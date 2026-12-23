@@ -35,7 +35,7 @@ fn sum_to(n: i64) -> i64
   let i: i64 = 0
   let acc: i64 = 0
   while i < n
-    inv i >= 0 && i <= n && acc >= 0
+    inv i >= 0 && i <= n && acc >= 0 && acc <= i * 100000
     dec n - i
   {
     acc = acc + i
@@ -45,12 +45,13 @@ fn sum_to(n: i64) -> i64
 }
 
 // 4. Zero-bounds-check array summation: SMT proves 0 <= i < 5 at compile time
-fn sum_arr5(arr: [i64; 5]) -> i64
+fn sum_arr5(arr: [i32; 5]) -> i64
 {
   let i: i64 = 0
   let total: i64 = 0
   while i < 5
     inv i >= 0 && i <= 5
+    inv total >= i * -2147483648 && total <= i * 2147483647
     dec 5 - i
   {
     total = total + arr[i]
@@ -94,7 +95,7 @@ fn main() -> i64
   let s: i64 = sum_to(101)
   io.println(s)
 
-  let data: [i64; 5] = [10, 20, 30, 40, 50]
+  let data: [i32; 5] = [10, 20, 30, 40, 50]
   let arr_total: i64 = sum_arr5(data)
   io.println(arr_total)
 
