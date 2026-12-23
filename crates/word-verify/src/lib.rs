@@ -3,6 +3,9 @@ mod consts;
 pub mod diag;
 mod expr;
 mod interval;
+mod items;
+mod numeric;
+mod own;
 mod slice;
 mod smt_bridge;
 mod state;
@@ -18,6 +21,7 @@ pub use cap::{
 pub use diag::{Diagnostic, VerifyReport};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use word_ast::ast::*;
 use word_ast::SourceMap;
 use word_hash::{cap_policy_hash, proof_unit_hash_v2, CrateProofCache, ProofCache};
@@ -36,7 +40,10 @@ pub struct Verifier<'a> {
     sourcemap: Option<SourceMap>,
     cap_policy: CrateCapPolicy,
     dep_abi_hashes: BTreeMap<String, String>,
-    fn_sigs: HashMap<String, &'a FnDecl>,
+    fn_sigs: HashMap<String, Rc<FnDecl>>,
+    items: items::Items,
+    item_diags: Vec<items::ItemDiag>,
+    drop_info: DropInfo,
     fn_trans_effects: BTreeMap<String, BTreeSet<String>>,
     /// Conservative fixed-point summary: true if a `Slice`-returning function may return `.rodata`
     /// or a read-only `view` slice (prevents mutability laundering across function calls).
@@ -72,11 +79,13 @@ impl<'a> Verifier<'a> {
     }
 
     pub fn new_for_target(program: &'a Program, target: &str) -> Self {
+        let (items, item_diags) = items::build(program);
         let mut fn_sigs = HashMap::new();
-        for f in &program.functions {
-            fn_sigs.insert(f.name.clone(), f);
+        for f in items.externs.iter().chain(&program.functions) {
+            let shared = Rc::new(f.clone());
+            fn_sigs.insert(f.name.clone(), Rc::clone(&shared));
             if !f.crate_name.is_empty() {
-                fn_sigs.insert(format!("{}::{}", f.crate_name, f.name), f);
+                fn_sigs.insert(format!("{}::{}", f.crate_name, f.name), shared);
             }
         }
         let mut resource_states = HashMap::new();
@@ -138,7 +147,7 @@ impl<'a> Verifier<'a> {
                 enum_discs.insert(qual, discs);
             }
         }
-        let (_, fn_trans_effects, _) = compute_transitive_effects(program);
+        let (_, fn_trans_effects, _) = compute_transitive_effects(&items.shadow);
         let (
             fn_returns_ro_slice,
             fn_returns_ro_struct_fields,
@@ -146,13 +155,13 @@ impl<'a> Verifier<'a> {
             fn_writes_ro_to_param_fields,
         ) = compute_ro_return_summaries(program, &structs, &enums);
         let mut fn_name_to_key: BTreeMap<String, String> = BTreeMap::new();
-        for f in &program.functions {
+        for f in items.externs.iter().chain(&program.functions) {
             let key = fn_canonical_key(f);
             fn_name_to_key.insert(key.clone(), key.clone());
             fn_name_to_key.entry(f.name.clone()).or_insert(key);
         }
-        let fn_frees_params = compute_fn_frees_params(program);
-        let call_graph = CallGraph::build(program);
+        let fn_frees_params = compute_fn_frees_params(&items.frees_shadow);
+        let call_graph = CallGraph::build(&items.shadow);
         Self {
             program,
             target: target.to_string(),
@@ -160,6 +169,9 @@ impl<'a> Verifier<'a> {
             cap_policy: CrateCapPolicy::unrestricted(),
             dep_abi_hashes: BTreeMap::new(),
             fn_sigs,
+            items,
+            item_diags,
+            drop_info: DropInfo::new(program),
             fn_trans_effects,
             fn_returns_ro_slice,
             fn_returns_ro_struct_fields,
@@ -296,8 +308,29 @@ impl<'a> Verifier<'a> {
     }
 
 
+    fn emit_item_diags(&mut self, only_crate: &str) {
+        let diags = std::mem::take(&mut self.item_diags);
+        for d in &diags {
+            if only_crate.is_empty() || d.crate_name.is_empty() || d.crate_name == only_crate {
+                self.emit_diag(
+                    d.code,
+                    &d.item,
+                    &d.crate_name,
+                    &d.span,
+                    d.message.clone(),
+                    None,
+                    None,
+                    d.hint.to_string(),
+                );
+            }
+        }
+        self.item_diags = diags;
+    }
+
     pub fn verify_program(&mut self, cache: &mut ProofCache, use_cache: bool) -> VerifyReport {
         self.ensure_consts_evaluated();
+
+        self.emit_item_diags("");
 
         let mut cached_hits = 0usize;
         let mut total_obligations = 0usize;
@@ -305,7 +338,18 @@ impl<'a> Verifier<'a> {
         let mut total_divs = 0usize;
         let mut proof_hashes = BTreeMap::new();
 
-        for f in &self.program.functions {
+        let mut units: Vec<FnDecl> = self.program.functions.clone();
+        let root = self.cap_policy.crate_name.clone();
+        units.extend(self.items.units.iter().map(|u| u.function.clone()).filter(|u| {
+            let stripped = u.body.is_empty()
+                && !root.is_empty()
+                && !u.crate_name.is_empty()
+                && u.crate_name != root;
+            !stripped
+        }));
+        let total_functions = units.len();
+
+        for f in &units {
             let phash = self.proof_hash_for_fn(f);
             proof_hashes.insert(fn_canonical_key(f), phash.clone());
             if !f.crate_name.is_empty() {
@@ -329,7 +373,7 @@ impl<'a> Verifier<'a> {
         }
 
         VerifyReport {
-            total_functions: self.program.functions.len(),
+            total_functions,
             cached_hits,
             proven_obligations: total_obligations,
             eliminated_bounds_checks: total_bounds,
@@ -347,6 +391,7 @@ impl<'a> Verifier<'a> {
         self.ensure_consts_evaluated();
 
         let crate_name = cache.crate_name();
+        self.emit_item_diags(crate_name);
         let mut total_functions = 0usize;
         let mut cached_hits = 0usize;
         let mut total_obligations = 0usize;
@@ -354,9 +399,25 @@ impl<'a> Verifier<'a> {
         let mut total_divs = 0usize;
         let mut proof_hashes = BTreeMap::new();
 
-        for f in &self.program.functions {
+        let mut units: Vec<FnDecl> = self.program.functions.clone();
+        units.extend(self.items.units.iter().map(|u| {
+            let mut f = u.function.clone();
+            let instance = self.program.drops.iter().any(|d| {
+                d.mono_origin.is_some() && d.type_name == u.type_name && d.crate_name == f.crate_name
+            });
+            if instance {
+                f.mono_origin = Some(u.type_name.clone());
+            }
+            f
+        }));
+
+        for f in &units {
             // Neon #4: Skip external imported dep `pub fn` empty-body stubs (verified in their own crate).
-            if !crate_name.is_empty() && !f.crate_name.is_empty() && f.crate_name != crate_name {
+            if !crate_name.is_empty()
+                && !f.crate_name.is_empty()
+                && f.crate_name != crate_name
+                && f.mono_origin.is_none()
+            {
                 continue;
             }
             total_functions += 1;
@@ -450,3 +511,6 @@ impl<'a> Verifier<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_v3;

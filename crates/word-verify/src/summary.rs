@@ -93,7 +93,7 @@ pub(crate) fn expr_contains_ro_slice_source(
     fn_returns_ro_slice: &BTreeMap<String, bool>,
 ) -> bool {
     match &e.kind {
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             if callee == "slice.from_str" {
                 return true;
             }
@@ -110,6 +110,7 @@ pub(crate) fn expr_contains_ro_slice_source(
                 || expr_contains_ro_slice_source(r, caller_crate, name_to_key, fn_returns_ro_slice)
         }
         ExprKind::UnOp(_, x)
+        | ExprKind::Cast(x, _)
         | ExprKind::FieldAccess(x, _)
         | ExprKind::ArrayRepeat(x, _)
         | ExprKind::ArrayRepeatConst(x, _) => {
@@ -217,7 +218,7 @@ pub(crate) fn expr_loop_uaf_origins(
             }
             (BTreeSet::new(), false)
         }
-        ExprKind::Call { callee, args } => match callee.as_str() {
+        ExprKind::Call { callee, args, .. } => match callee.as_str() {
             "slice.from_buf" => {
                 if let Some(Expr { kind: ExprKind::Var(b), .. }) = args.first() {
                     let mut orig = BTreeSet::new();
@@ -350,7 +351,7 @@ impl<'a> RoSummaryCtx<'a> {
         ro_struct_fields: &mut BTreeMap<String, BTreeSet<String>>,
     ) {
         match &e.kind {
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 for a in args {
                     self.scan_expr_call_ro_writes(a, ro_struct_fields);
                 }
@@ -379,6 +380,7 @@ impl<'a> RoSummaryCtx<'a> {
                 self.scan_expr_call_ro_writes(r, ro_struct_fields);
             }
             ExprKind::UnOp(_, x)
+            | ExprKind::Cast(x, _)
             | ExprKind::FieldAccess(x, _)
             | ExprKind::ArrayRepeat(x, _)
             | ExprKind::ArrayRepeatConst(x, _) => {
@@ -437,7 +439,7 @@ impl<'a> RoSummaryCtx<'a> {
                 }
                 false
             }
-            ExprKind::Call { callee, args } => match callee.as_str() {
+            ExprKind::Call { callee, args, .. } => match callee.as_str() {
                 "slice.from_str" => true,
                 "slice.sub" | "slice.subslice" | "slice.from_array" => args
                     .first()
@@ -469,7 +471,7 @@ impl<'a> RoSummaryCtx<'a> {
     ) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         match &e.kind {
-            ExprKind::StructLit { name: sname, fields } => {
+            ExprKind::StructLit { name: sname, fields, .. } => {
                 let provided_map: HashMap<&str, &Expr> =
                     fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
                 if let Some(decl_fields) = self.structs.get(sname) {
@@ -884,7 +886,7 @@ fn scan_expr_param_frees(
     out: &mut BTreeSet<usize>,
 ) {
     match &e.kind {
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             for a in args {
                 scan_expr_param_frees(a, caller_crate, param_idx, name_to_key, fn_frees_params, out);
             }
@@ -911,6 +913,7 @@ fn scan_expr_param_frees(
             scan_expr_param_frees(r, caller_crate, param_idx, name_to_key, fn_frees_params, out);
         }
         ExprKind::UnOp(_, x)
+        | ExprKind::Cast(x, _)
         | ExprKind::FieldAccess(x, _)
         | ExprKind::ArrayRepeat(x, _)
         | ExprKind::ArrayRepeatConst(x, _) => {

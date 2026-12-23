@@ -7,7 +7,8 @@ use word_ast::lexer::{tokenize_with_file, Token, TokenKind};
 use word_ast::parser::Parser;
 use word_ast::sourcemap::SourceMap;
 
-use crate::dce::{eliminate_dead_code, DceStats};
+use crate::dce::{eliminate_dead_code, reachable, retain_live, DceStats};
+use crate::ffi::{extern_signature, unify_foreign_symbols};
 use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::manifest::{is_safe_relative_subpath, CrateKind};
 use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
@@ -154,6 +155,9 @@ impl ResolvedWorkspace {
                 )?;
             }
             for (fname, &is_pub) in &cat.fns {
+                if cat.raw_fns.contains(fname) {
+                    continue;
+                }
                 insert_sym_vis(
                     &mut global_fn_vis,
                     mangle(other_ident, fname),
@@ -270,8 +274,12 @@ impl ResolvedWorkspace {
             let mut raw_enums: Vec<(usize, EnumDecl)> = Vec::new();
             let mut raw_aliases: Vec<(usize, TypeAlias)> = Vec::new();
             let mut raw_fns: Vec<(usize, FnDecl)> = Vec::new();
+            let mut raw_externs: Vec<(usize, ExternFnDecl)> = Vec::new();
+            let mut raw_drops: Vec<(usize, DropDecl)> = Vec::new();
 
             for (file_idx, prog) in parsed_files {
+                raw_externs.extend(prog.extern_fns.into_iter().map(|d| (file_idx, d)));
+                raw_drops.extend(prog.drops.into_iter().map(|d| (file_idx, d)));
                 for mut c in prog.consts {
                     c.crate_name = spec.name.clone();
                     if local_symbols.consts.insert(c.name.clone(), c.is_pub).is_some() {
@@ -361,9 +369,44 @@ impl ResolvedWorkspace {
                             "rename or remove the duplicate function",
                         ));
                     }
+                    if f.is_extern_c {
+                        check_raw_symbol(&f.name, spec, &graph, f.span, &source_map)?;
+                        local_symbols.raw_fns.insert(f.name.clone());
+                    }
                     raw_fns.push((file_idx, f));
                 }
             }
+
+            let mut unique_externs: Vec<(usize, ExternFnDecl)> = Vec::new();
+            for (file_idx, mut d) in raw_externs {
+                d.crate_name = spec.name.clone();
+                check_raw_symbol(&d.name, spec, &graph, d.span, &source_map)?;
+                if let Some((_, prev)) = unique_externs.iter_mut().find(|(_, p)| p.name == d.name) {
+                    if extern_signature(prev) == extern_signature(&d) {
+                        prev.is_pub |= d.is_pub;
+                        local_symbols.fns.insert(d.name.clone(), prev.is_pub);
+                        continue;
+                    }
+                }
+                if local_symbols.fns.insert(d.name.clone(), d.is_pub).is_some() {
+                    return Err(span_error(
+                        PkgErrorCode::DuplicateSymbol,
+                        format!("duplicate or conflicting function '{}' in crate '{}'", d.name, spec.name),
+                        &spec.name,
+                        d.span,
+                        &source_map,
+                        "declare each C symbol once per crate with a single signature",
+                    ));
+                }
+                local_symbols.raw_fns.insert(d.name.clone());
+                unique_externs.push((file_idx, d));
+            }
+
+            let type_arity: BTreeMap<String, usize> = raw_structs
+                .iter()
+                .map(|(_, s)| (s.name.clone(), s.type_params.len()))
+                .chain(raw_enums.iter().map(|(_, e)| (e.name.clone(), e.type_params.len())))
+                .collect();
 
             // Record authoritative crate-local mangled visibility entries for E_PRIVATE_IN_PUBLIC
             // and alias / anti-spoofing checking.
@@ -407,6 +450,9 @@ impl ResolvedWorkspace {
                 )?;
             }
             for (fname, &is_pub) in &local_symbols.fns {
+                if local_symbols.raw_fns.contains(fname) {
+                    continue;
+                }
                 insert_sym_vis(
                     &mut global_fn_vis,
                     mangle(&spec.ident, fname),
@@ -445,7 +491,7 @@ impl ResolvedWorkspace {
                 .collect();
             let mut visiting_consts = BTreeSet::new();
             for (mangled_name, (c, _)) in &local_const_exprs {
-                if matches!(c.ty, Type::I64 | Type::U8) && !global_const_values.contains_key(mangled_name) {
+                if c.ty.is_integer() && !global_const_values.contains_key(mangled_name) {
                     eval_const_recursive(
                         mangled_name,
                         &local_const_exprs,
@@ -694,7 +740,7 @@ impl ResolvedWorkspace {
             let mut resolved_fns = Vec::with_capacity(raw_fns.len());
             for (file_idx, mut f) in raw_fns {
                 let orig_name = f.name.clone();
-                let mangled = mangled_fn_name(spec, &orig_name);
+                let mangled = local_symbols.symbol_name(spec, &orig_name);
                 let ctx = ResolveCtx {
                     spec,
                     scope: &file_scopes[file_idx],
@@ -844,10 +890,136 @@ impl ResolvedWorkspace {
 
                 f.name = mangled;
                 if f.is_pub {
-                    let exported_name = mangle(&spec.ident, &orig_name);
+                    let exported_name = if f.is_extern_c {
+                        orig_name.clone()
+                    } else {
+                        mangle(&spec.ident, &orig_name)
+                    };
                     exports.pub_fns.insert(orig_name, exported_name);
                 }
                 resolved_fns.push(f);
+            }
+
+            let mut resolved_externs = Vec::with_capacity(unique_externs.len());
+            for (file_idx, mut d) in unique_externs {
+                let ctx = ResolveCtx {
+                    spec,
+                    scope: &file_scopes[file_idx],
+                    local: &local_symbols,
+                    graph: &graph,
+                    raw_catalogs: &raw_catalogs,
+                    exports: &crate_exports,
+                    const_values: &global_const_values,
+                    type_vis: &global_type_vis,
+                    const_vis: &global_const_vis,
+                    fn_vis: &global_fn_vis,
+                    source_map: &source_map,
+                };
+                let mut bound_locals = BTreeSet::new();
+                for p in &mut d.params {
+                    ctx.resolve_type(&mut p.ty, p.span)?;
+                    if d.is_pub {
+                        check_type_visibility_for_pub(
+                            &p.ty,
+                            &d.name,
+                            "extern fn",
+                            p.span,
+                            spec,
+                            &global_type_vis,
+                            &source_map,
+                        )?;
+                    }
+                    bound_locals.insert(p.name.clone());
+                    if let Some(ref mut r) = p.refinement {
+                        let mut rl = bound_locals.clone();
+                        rl.insert("v".to_string());
+                        ctx.resolve_refinement_expr(r, &rl)?;
+                        if d.is_pub {
+                            check_expr_visibility_for_pub(
+                                r,
+                                &rl,
+                                &d.name,
+                                "extern fn",
+                                r.span,
+                                spec,
+                                &local_symbols,
+                                &global_type_vis,
+                                &global_const_vis,
+                                &global_fn_vis,
+                                &source_map,
+                            )?;
+                        }
+                    }
+                }
+                ctx.resolve_type(&mut d.ret_ty, d.span)?;
+                if d.is_pub {
+                    check_type_visibility_for_pub(
+                        &d.ret_ty,
+                        &d.name,
+                        "extern fn",
+                        d.span,
+                        spec,
+                        &global_type_vis,
+                        &source_map,
+                    )?;
+                    exports.pub_fns.insert(d.name.clone(), d.name.clone());
+                }
+                resolved_externs.push(d);
+            }
+
+            let mut resolved_drops: Vec<DropDecl> = Vec::with_capacity(raw_drops.len());
+            for (file_idx, mut d) in raw_drops {
+                let fail = |code, message: String, hint: &str| {
+                    span_error(code, message, &spec.name, d.span, &source_map, hint)
+                };
+                let Some(&arity) = type_arity.get(&d.type_name) else {
+                    return Err(fail(
+                        PkgErrorCode::UnresolvedSymbol,
+                        format!(
+                            "`drop {}` requires a struct or enum declared in crate '{}'",
+                            d.type_name, spec.name
+                        ),
+                        "move the drop declaration into the crate that owns the type",
+                    ));
+                };
+                if arity != d.type_params.len() {
+                    return Err(fail(
+                        PkgErrorCode::UnresolvedSymbol,
+                        format!(
+                            "`drop {}` has {} type parameters but the type declares {}",
+                            d.type_name,
+                            d.type_params.len(),
+                            arity
+                        ),
+                        "repeat the type parameters of the type declaration",
+                    ));
+                }
+                let mangled = mangle(&spec.ident, &d.type_name);
+                if resolved_drops.iter().any(|x| x.type_name == mangled) {
+                    return Err(fail(
+                        PkgErrorCode::DuplicateSymbol,
+                        format!("duplicate drop declaration for type '{}'", d.type_name),
+                        "keep exactly one `drop` per type",
+                    ));
+                }
+                let ctx = ResolveCtx {
+                    spec,
+                    scope: &file_scopes[file_idx],
+                    local: &local_symbols,
+                    graph: &graph,
+                    raw_catalogs: &raw_catalogs,
+                    exports: &crate_exports,
+                    const_values: &global_const_values,
+                    type_vis: &global_type_vis,
+                    const_vis: &global_const_vis,
+                    fn_vis: &global_fn_vis,
+                    source_map: &source_map,
+                };
+                let mut bound_locals = BTreeSet::from([d.self_name.clone()]);
+                ctx.resolve_stmts(&mut d.body, &mut bound_locals)?;
+                d.crate_name = spec.name.clone();
+                d.type_name = mangled;
+                resolved_drops.push(d);
             }
 
             let own_program = Program {
@@ -859,6 +1031,8 @@ impl ResolvedWorkspace {
                 enums: resolved_enums,
                 type_aliases: resolved_aliases,
                 functions: resolved_fns,
+                drops: resolved_drops,
+                extern_fns: resolved_externs,
             };
 
             // 2k. Compute direct dep ABI hashes and this crate's Merkle ABI hash.
@@ -956,16 +1130,7 @@ impl ResolvedWorkspace {
             }
         }
 
-        let mut merged = Program {
-            imports: Vec::new(),
-            uses: Vec::new(),
-            consts: Vec::new(),
-            resources: Vec::new(),
-            structs: Vec::new(),
-            enums: Vec::new(),
-            type_aliases: Vec::new(),
-            functions: Vec::new(),
-        };
+        let mut merged = Program::default();
 
         for cname in &closure {
             let rc = &self.crates[cname];
@@ -992,8 +1157,11 @@ impl ResolvedWorkspace {
             merged.enums.extend(prog.enums);
             merged.type_aliases.extend(prog.type_aliases);
             merged.functions.extend(prog.functions);
+            merged.drops.extend(prog.drops);
+            merged.extern_fns.extend(prog.extern_fns);
         }
 
+        unify_foreign_symbols(&mut merged, &BTreeSet::new())?;
         Ok(merged)
     }
 
@@ -1039,6 +1207,7 @@ struct RawCatalog {
     consts: BTreeMap<String, bool>,
     type_aliases: BTreeMap<String, bool>,
     fns: BTreeMap<String, bool>,
+    raw_fns: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -1059,9 +1228,18 @@ struct LocalCrateSymbols {
     consts: BTreeMap<String, bool>,
     type_aliases: BTreeMap<String, bool>,
     fns: BTreeMap<String, bool>,
+    raw_fns: BTreeSet<String>,
 }
 
 impl LocalCrateSymbols {
+    fn symbol_name(&self, spec: &CrateSpec, name: &str) -> String {
+        if self.raw_fns.contains(name) {
+            name.to_string()
+        } else {
+            mangled_fn_name(spec, name)
+        }
+    }
+
     fn has_type_name(&self, name: &str) -> bool {
         self.structs.contains_key(name)
             || self.enums.contains_key(name)
@@ -1138,6 +1316,30 @@ fn insert_sym_vis(
         }
     }
     table.insert(key, (owner_crate, orig_name, is_pub));
+    Ok(())
+}
+
+fn check_raw_symbol(
+    name: &str,
+    spec: &CrateSpec,
+    graph: &WorkspaceGraph,
+    span: Span,
+    source_map: &SourceMap,
+) -> Result<(), PkgError> {
+    let shadows_mangled = graph.crates.values().any(|c| {
+        name.strip_prefix(c.ident.as_str())
+            .is_some_and(|rest| rest.starts_with("__"))
+    });
+    if name == "main" || is_intrinsic_callee(name) || shadows_mangled {
+        return Err(span_error(
+            PkgErrorCode::DuplicateSymbol,
+            format!("C symbol '{}' is reserved by WORD", name),
+            &spec.name,
+            span,
+            source_map,
+            "C symbols may not be `main`, a builtin, or start with `<crate_name>__`",
+        ));
+    }
     Ok(())
 }
 
@@ -1452,6 +1654,33 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
             break;
         }
 
+        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "extern")
+            && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Str(_)))
+        {
+            i += 2;
+            if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::LBrace) {
+                let mut depth = 0usize;
+                i += 1;
+                while i < tokens.len() {
+                    match tokens[i].kind {
+                        TokenKind::LBrace => depth += 1,
+                        TokenKind::RBrace if depth == 0 => {
+                            i += 1;
+                            break;
+                        }
+                        TokenKind::RBrace => depth -= 1,
+                        TokenKind::Fn if depth == 0 => scan_raw_fn(tokens.get(i + 1), is_pub, catalog),
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            } else if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::Fn) {
+                scan_raw_fn(tokens.get(i + 1), is_pub, catalog);
+                i += 2;
+            }
+            continue;
+        }
+
         let decl_kind = match tokens[i].kind {
             TokenKind::Fn => Some(RawSymKind::Fn),
             TokenKind::Struct => Some(RawSymKind::Struct),
@@ -1500,6 +1729,21 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
     }
 
     uses
+}
+
+fn scan_raw_fn(name: Option<&Token>, is_pub: bool, catalog: &mut RawCatalog) {
+    if let Some(Token {
+        kind: TokenKind::Ident(name),
+        ..
+    }) = name
+    {
+        catalog
+            .symbols
+            .entry(name.clone())
+            .or_insert((RawSymKind::Fn, is_pub));
+        *catalog.fns.entry(name.clone()).or_insert(is_pub) |= is_pub;
+        catalog.raw_fns.insert(name.clone());
+    }
 }
 
 fn build_file_scope(
@@ -1818,6 +2062,18 @@ fn pre_parse_type_aliases(
                 {
                     break;
                 }
+                TokenKind::Ident(ref word)
+                    if d_brace == 0
+                        && d_paren == 0
+                        && d_brack == 0
+                        && matches!(
+                            (word.as_str(), tokens.get(j + 1).map(|t| &t.kind)),
+                            ("drop", Some(TokenKind::Ident(_)))
+                                | ("extern", Some(TokenKind::Str(_)))
+                        ) =>
+                {
+                    break;
+                }
                 _ => {}
             }
             j += 1;
@@ -1869,7 +2125,51 @@ struct ResolveCtx<'a> {
 impl<'a> ResolveCtx<'a> {
     fn resolve_type(&self, ty: &mut Type, span: Span) -> Result<(), PkgError> {
         match ty {
-            Type::I64 | Type::U8 | Type::Bool | Type::Unit => Ok(()),
+            Type::I64
+            | Type::U8
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::Usize
+            | Type::F32
+            | Type::F64
+            | Type::Bool
+            | Type::Unit
+            | Type::TypeParam(_)
+            | Type::Infer => Ok(()),
+            Type::Generic { name, args } => {
+                for a in args {
+                    self.resolve_type(a, span)?;
+                }
+                let is_enum = !self.local.has_type_name(name.as_str())
+                    && matches!(
+                        self.type_vis.get(name.as_str()),
+                        Some((_, _, _, RawSymKind::Enum))
+                    );
+                let mut head = if is_enum {
+                    Type::Enum(name.clone())
+                } else {
+                    Type::Struct(name.clone())
+                };
+                self.resolve_type(&mut head, span)?;
+                match head {
+                    Type::Struct(canonical) | Type::Enum(canonical) => {
+                        *name = canonical;
+                        Ok(())
+                    }
+                    _ => Err(span_error(
+                        PkgErrorCode::UnresolvedSymbol,
+                        format!("'{}' does not take type arguments", name),
+                        &self.spec.name,
+                        span,
+                        self.source_map,
+                        "apply type arguments only to a generic struct or enum",
+                    )),
+                }
+            }
             Type::Array(elem, _) | Type::Slice(elem) => self.resolve_type(elem, span),
             Type::NamedArray(elem, const_name) => {
                 self.resolve_type(elem, span)?;
@@ -2580,7 +2880,15 @@ impl<'a> ResolveCtx<'a> {
     ) -> Result<(), PkgError> {
         let span = expr.span;
         match &mut expr.kind {
-            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Unit => Ok(()),
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit => Ok(()),
+            ExprKind::Cast(x, ty) => {
+                self.resolve_type(ty, span)?;
+                self.resolve_expr_inner(x, bound_locals, allow_expanded_mangled)
+            }
             ExprKind::Var(name) => {
                 if bound_locals.contains(name.as_str()) {
                     return Ok(());
@@ -2657,7 +2965,14 @@ impl<'a> ResolveCtx<'a> {
             ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) => {
                 self.resolve_expr_inner(x, bound_locals, allow_expanded_mangled)
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
+                for t in type_args {
+                    self.resolve_type(t, span)?;
+                }
                 for a in args {
                     self.resolve_expr_inner(a, bound_locals, allow_expanded_mangled)?;
                 }
@@ -2678,7 +2993,7 @@ impl<'a> ResolveCtx<'a> {
                     let target_crate = self.resolve_target_crate(crate_part, span)?;
                     if target_crate == self.spec.name {
                         if self.local.fns.contains_key(fn_name) {
-                            *callee = mangled_fn_name(self.spec, fn_name);
+                            *callee = self.local.symbol_name(self.spec, fn_name);
                             return Ok(());
                         }
                         return Err(span_error(
@@ -2710,14 +3025,14 @@ impl<'a> ResolveCtx<'a> {
 
                 // Unqualified call
                 if self.local.fns.contains_key(callee.as_str()) {
-                    *callee = mangled_fn_name(self.spec, callee);
+                    *callee = self.local.symbol_name(self.spec, callee);
                     return Ok(());
                 }
                 if let Some((dep_crate, orig_sym, RawSymKind::Fn)) =
                     self.scope.explicit.get(callee.as_str())
                 {
                     *callee = if dep_crate == &self.spec.name {
-                        mangled_fn_name(self.spec, orig_sym)
+                        self.local.symbol_name(self.spec, orig_sym)
                     } else {
                         self.exports[dep_crate].pub_fns[orig_sym].clone()
                     };
@@ -2806,7 +3121,14 @@ impl<'a> ResolveCtx<'a> {
                 self.resolve_expr_inner(arr, bound_locals, allow_expanded_mangled)?;
                 self.resolve_expr_inner(idx, bound_locals, allow_expanded_mangled)
             }
-            ExprKind::StructLit { name, fields } => {
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } => {
+                for t in type_args {
+                    self.resolve_type(t, span)?;
+                }
                 for (_, v) in fields {
                     self.resolve_expr_inner(v, bound_locals, allow_expanded_mangled)?;
                 }
@@ -2843,7 +3165,11 @@ impl<'a> ResolveCtx<'a> {
                 enum_name,
                 variant,
                 payload,
+                type_args,
             } => {
+                for t in type_args.iter_mut() {
+                    self.resolve_type(t, span)?;
+                }
                 if let Some(p) = payload {
                     self.resolve_expr_inner(p, bound_locals, allow_expanded_mangled)?;
                 }
@@ -2993,6 +3319,7 @@ impl<'a> ResolveCtx<'a> {
                 // (`word-ast` parses two-segment `a::b` without `(` as `EnumVariant { enum_name: "a", variant: "b", payload: None }`).
                 let norm_head = normalize_crate_ident(enum_name);
                 if payload.is_none()
+                    && type_args.is_empty()
                     && (norm_head == self.spec.ident
                         || self.graph.resolve_crate_name(enum_name).is_some())
                 {
@@ -3249,15 +3576,24 @@ fn eval_const_recursive(
     )?;
 
     visiting.remove(mangled_name);
-    if decl.ty == Type::U8 && !(0..=255).contains(&val) {
-        return Err(span_error(
-            PkgErrorCode::ConstEval,
-            format!("u8 const '{}' value {} out of range 0..=255", decl.name, val),
-            &spec.name,
-            decl.span,
-            source_map,
-            "ensure u8 constants evaluate within 0..=255",
-        ));
+    if let Some((lo, hi)) = decl.ty.int_bounds() {
+        if !(lo..=hi).contains(&i128::from(val)) {
+            return Err(span_error(
+                PkgErrorCode::ConstEval,
+                format!(
+                    "{} const '{}' value {} out of range {}..={}",
+                    decl.ty.display(),
+                    decl.name,
+                    val,
+                    lo,
+                    hi
+                ),
+                &spec.name,
+                decl.span,
+                source_map,
+                "ensure the constant fits its declared type",
+            ));
+        }
     }
     values.insert(mangled_name.to_string(), val);
     Ok(val)
@@ -3351,6 +3687,28 @@ fn eval_const_expr(
                 )
             })
         }
+        ExprKind::Cast(x, ty) => {
+            let v = eval_const_expr(
+                x,
+                local_consts,
+                values,
+                const_vis,
+                visiting,
+                spec,
+                source_map,
+            )?;
+            match ty.int_bounds() {
+                Some((lo, hi)) if (lo..=hi).contains(&i128::from(v)) => Ok(v),
+                _ => Err(span_error(
+                    PkgErrorCode::ConstEval,
+                    format!("cast of constant {} to {} is not value-preserving", v, ty.display()),
+                    &spec.name,
+                    expr.span,
+                    source_map,
+                    "cast only to an integer type that holds the value",
+                )),
+            }
+        }
         ExprKind::BinOp(op, l, r) => {
             let lv = eval_const_expr(
                 l,
@@ -3436,7 +3794,35 @@ fn check_type_visibility_for_pub(
     source_map: &SourceMap,
 ) -> Result<(), PkgError> {
     match ty {
-        Type::I64 | Type::U8 | Type::Bool | Type::Unit => Ok(()),
+        Type::I64
+        | Type::U8
+        | Type::I8
+        | Type::I16
+        | Type::I32
+        | Type::U16
+        | Type::U32
+        | Type::U64
+        | Type::Usize
+        | Type::F32
+        | Type::F64
+        | Type::Bool
+        | Type::Unit
+        | Type::TypeParam(_)
+        | Type::Infer => Ok(()),
+        Type::Generic { name, args } => {
+            for t in args.iter().chain([&Type::Struct(name.clone())]) {
+                check_type_visibility_for_pub(
+                    t,
+                    pub_item_name,
+                    pub_item_kind,
+                    span,
+                    spec,
+                    type_vis,
+                    source_map,
+                )?;
+            }
+            Ok(())
+        }
         Type::Array(elem, _) | Type::Slice(elem) | Type::NamedArray(elem, _) => {
             check_type_visibility_for_pub(
                 elem,
@@ -3487,8 +3873,40 @@ fn check_expr_visibility_for_pub(
     source_map: &SourceMap,
 ) -> Result<(), PkgError> {
     let err_span = if expr.span.line > 0 { expr.span } else { span };
+    let type_refs: Vec<&Type> = match &expr.kind {
+        ExprKind::Cast(_, ty) => vec![ty],
+        ExprKind::Call { type_args, .. }
+        | ExprKind::StructLit { type_args, .. }
+        | ExprKind::EnumVariant { type_args, .. } => type_args.iter().collect(),
+        _ => Vec::new(),
+    };
+    for ty in type_refs {
+        check_type_visibility_for_pub(
+            ty,
+            pub_item_name,
+            pub_item_kind,
+            err_span,
+            spec,
+            type_vis,
+            source_map,
+        )?;
+    }
     match &expr.kind {
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Unit => Ok(()),
+        ExprKind::Cast(x, _) => check_expr_visibility_for_pub(
+            x,
+            bound_locals,
+            pub_item_name,
+            pub_item_kind,
+            err_span,
+            spec,
+            local,
+            type_vis,
+            const_vis,
+            fn_vis,
+            source_map,
+        ),
+        ExprKind::Int(_)
+        | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Unit => Ok(()),
         ExprKind::Var(name) => {
             if bound_locals.contains(name.as_str()) {
                 return Ok(());
@@ -3554,7 +3972,7 @@ fn check_expr_visibility_for_pub(
             fn_vis,
             source_map,
         ),
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             for a in args {
                 check_expr_visibility_for_pub(
                     a,
@@ -3569,6 +3987,19 @@ fn check_expr_visibility_for_pub(
                     fn_vis,
                     source_map,
                 )?;
+            }
+            if local.raw_fns.contains(callee) && local.fns.get(callee) == Some(&false) {
+                return Err(span_error(
+                    PkgErrorCode::PrivateInPublic,
+                    format!(
+                        "public {} '{}' references private fn '{}' from crate '{}'",
+                        pub_item_kind, pub_item_name, callee, spec.name
+                    ),
+                    &spec.name,
+                    err_span,
+                    source_map,
+                    &format!("mark fn '{}' as `pub` or make '{}' private", callee, pub_item_name),
+                ));
             }
             if !is_intrinsic_callee(callee) {
                 if callee == "main" && spec.kind == CrateKind::Bin {
@@ -3704,7 +4135,7 @@ fn check_expr_visibility_for_pub(
                 source_map,
             )
         }
-        ExprKind::StructLit { name, fields } => {
+        ExprKind::StructLit { name, fields, .. } => {
             if let Some((owner_crate, orig_name, is_pub, _)) = type_vis.get(name.as_str()) {
                 if !is_pub {
                     return Err(span_error(
@@ -3811,66 +4242,68 @@ fn build_verify_program(
     resolved_crates: &BTreeMap<String, ResolvedCrate>,
 ) -> Result<Program, PkgError> {
     let closure = graph.transitive_closure(target_crate)?;
-    let mut prog = Program {
-        imports: Vec::new(),
-        uses: Vec::new(),
-        consts: Vec::new(),
-        resources: Vec::new(),
-        structs: Vec::new(),
-        enums: Vec::new(),
-        type_aliases: Vec::new(),
-        functions: Vec::new(),
-    };
+    let mut upstream = Program::default();
+    let mut roots: Vec<String> = Vec::new();
 
     for dep in &closure {
         if dep == target_crate {
             continue;
         }
-        let dep_own = &resolved_crates[dep].own_program;
-        for c in &dep_own.consts {
-            if c.is_pub {
-                prog.consts.push(c.clone());
+        let mut dep_own = resolved_crates[dep].own_program.clone();
+        let mangled_main = mangle(&graph.crates[dep].ident, "main");
+        if dep_own.functions.iter().any(|f| f.name == "main") {
+            rename_fn_in_program(&mut dep_own, "main", &mangled_main);
+        }
+        for f in &mut dep_own.functions {
+            if f.type_params.is_empty() {
+                f.body.clear();
             }
         }
-        for r in &dep_own.resources {
-            if r.is_pub {
-                prog.resources.push(r.clone());
+        for d in &mut dep_own.drops {
+            if d.type_params.is_empty() {
+                d.body.clear();
             }
         }
-        for s in &dep_own.structs {
-            if s.is_pub {
-                prog.structs.push(s.clone());
-            }
-        }
-        for e in &dep_own.enums {
-            if e.is_pub {
-                prog.enums.push(e.clone());
-            }
-        }
-        for ta in &dep_own.type_aliases {
-            if ta.is_pub {
-                prog.type_aliases.push(ta.clone());
-            }
-        }
-        let dep_ident = &graph.crates[dep].ident;
-        for f in &dep_own.functions {
-            if f.is_pub {
-                let mut stub = f.clone();
-                stub.body.clear();
-                if stub.name == "main" {
-                    stub.name = mangle(dep_ident, "main");
-                }
-                prog.functions.push(stub);
-            }
-        }
+
+        let public = |is_pub: bool, name: &String| is_pub.then(|| name.clone());
+        roots.extend(dep_own.consts.iter().filter_map(|c| public(c.is_pub, &c.name)));
+        roots.extend(dep_own.resources.iter().filter_map(|r| public(r.is_pub, &r.name)));
+        roots.extend(dep_own.structs.iter().filter_map(|x| public(x.is_pub, &x.name)));
+        roots.extend(dep_own.enums.iter().filter_map(|e| public(e.is_pub, &e.name)));
+        roots.extend(dep_own.type_aliases.iter().filter_map(|t| public(t.is_pub, &t.name)));
+        roots.extend(dep_own.functions.iter().filter_map(|f| public(f.is_pub, &f.name)));
+        roots.extend(dep_own.extern_fns.iter().filter_map(|f| public(f.is_pub, &f.name)));
+
+        upstream.consts.extend(dep_own.consts);
+        upstream.resources.extend(dep_own.resources);
+        upstream.structs.extend(dep_own.structs);
+        upstream.enums.extend(dep_own.enums);
+        upstream.type_aliases.extend(dep_own.type_aliases);
+        upstream.functions.extend(dep_own.functions);
+        upstream.drops.extend(dep_own.drops);
+        upstream.extern_fns.extend(dep_own.extern_fns);
     }
 
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let live = reachable(&upstream, &roots);
+    retain_live(&mut upstream, &live);
+
+    let mut prog = upstream;
     prog.consts.extend(own_program.consts.clone());
     prog.resources.extend(own_program.resources.clone());
     prog.structs.extend(own_program.structs.clone());
     prog.enums.extend(own_program.enums.clone());
     prog.type_aliases.extend(own_program.type_aliases.clone());
     prog.functions.extend(own_program.functions.clone());
+    prog.drops.extend(own_program.drops.clone());
+    prog.extern_fns.extend(own_program.extern_fns.clone());
+
+    let own_imports = own_program
+        .extern_fns
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    unify_foreign_symbols(&mut prog, &own_imports)?;
 
     Ok(prog)
 }
@@ -3898,6 +4331,9 @@ fn rename_fn_in_program(prog: &mut Program, old_name: &str, new_name: &str) {
             rename_callee_in_expr(dec, old_name, new_name);
         }
         rename_callee_in_stmts(&mut f.body, old_name, new_name);
+    }
+    for d in &mut prog.drops {
+        rename_callee_in_stmts(&mut d.body, old_name, new_name);
     }
 }
 
@@ -3979,7 +4415,7 @@ fn rename_callee_in_stmts(stmts: &mut [Stmt], old_name: &str, new_name: &str) {
 
 fn rename_callee_in_expr(expr: &mut Expr, old_name: &str, new_name: &str) {
     match &mut expr.kind {
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             if callee == old_name {
                 *callee = new_name.to_string();
             }
@@ -3991,7 +4427,7 @@ fn rename_callee_in_expr(expr: &mut Expr, old_name: &str, new_name: &str) {
             rename_callee_in_expr(l, old_name, new_name);
             rename_callee_in_expr(r, old_name, new_name);
         }
-        ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) => {
+        ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) | ExprKind::Cast(x, _) => {
             rename_callee_in_expr(x, old_name, new_name);
         }
         ExprKind::ArrayLit(elems) => {
@@ -4017,6 +4453,7 @@ fn rename_callee_in_expr(expr: &mut Expr, old_name: &str, new_name: &str) {
             }
         }
         ExprKind::Int(_)
+        | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Unit

@@ -25,9 +25,10 @@ use word_verify::{audit_program_effects, CrateCapPolicy, Diagnostic, Verifier};
 
 use crate::json::{
     diag_to_json, emit_error, emit_human_diag, emit_pkg_error, json_opt_str, json_str,
-    json_str_array, wants_agent_format,
+    generic_suffix, json_str_array, ownership_prefix, wants_agent_format,
 };
 use crate::merge;
+use crate::pipeline;
 
 pub const ALL_TARGETS: &[&str] = &[
     "linux-x64",
@@ -111,6 +112,8 @@ pub struct CrateVerifyResult {
     pub eliminated_div_checks: usize,
     pub verify_us: u128,
     pub diagnostics: Vec<Diagnostic>,
+    pub templates: BTreeSet<String>,
+    pub instantiated: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +148,16 @@ impl WorkspaceVerifySummary {
 
     pub fn total_cache_hits(&self) -> usize {
         self.results.iter().map(|r| r.cache_hits).sum()
+    }
+
+    pub fn unverified_generics(&self) -> Vec<String> {
+        let instantiated: BTreeSet<&String> =
+            self.results.iter().flat_map(|r| &r.instantiated).collect();
+        let templates: BTreeSet<&String> = self.results.iter().flat_map(|r| &r.templates).collect();
+        templates
+            .difference(&instantiated)
+            .map(|t| (*t).clone())
+            .collect()
     }
 
     pub fn total_eliminated_bounds(&self) -> usize {
@@ -337,15 +350,36 @@ fn verify_single_crate(
     };
     policy.crate_budgets = all_budgets.clone();
 
+    let templates = pipeline::generic_templates(&rc.own_program);
+    let program = match pipeline::monomorphize(&rc.verify_program, "", &rc.name) {
+        Ok(p) => p,
+        Err(d) => {
+            return CrateVerifyResult {
+                crate_name: rc.name.clone(),
+                abi_hash: rc.crate_abi_hash.clone(),
+                functions_verified: 0,
+                cache_hits: 0,
+                proven_obligations: 0,
+                eliminated_bounds_checks: 0,
+                eliminated_div_checks: 0,
+                verify_us: t0.elapsed().as_micros(),
+                diagnostics: vec![*d],
+                templates: BTreeSet::new(),
+                instantiated: BTreeSet::new(),
+            };
+        }
+    };
+
     let cap_hash = cap_policy_hash(policy.budget_for_crate(&rc.name));
     let own_cache_hits = if use_cache {
-        rc.own_program
+        program
             .functions
             .iter()
+            .filter(|f| f.crate_name == rc.name || f.mono_origin.is_some())
             .filter(|f| {
                 let ph = proof_unit_hash_v2(
                     f,
-                    &rc.verify_program,
+                    &program,
                     target,
                     &cap_hash,
                     &rc.dep_abi_hashes,
@@ -357,7 +391,7 @@ fn verify_single_crate(
         0
     };
 
-    let mut verifier = Verifier::new_for_target(&rc.verify_program, target)
+    let mut verifier = Verifier::new_for_target(&program, target)
         .with_sourcemap(&ws.source_map)
         .with_cap_policy(policy)
         .with_crate_budgets(all_budgets.clone())
@@ -370,19 +404,37 @@ fn verify_single_crate(
     let own_diags: Vec<Diagnostic> = report
         .diagnostics
         .into_iter()
-        .filter(|d| d.crate_name.is_empty() || d.crate_name == rc.name)
+        .filter(|d| {
+            d.crate_name.is_empty()
+                || d.crate_name == rc.name
+                || program
+                    .functions
+                    .iter()
+                    .any(|f| f.mono_origin.is_some() && f.name == d.function)
+                || program
+                    .drops
+                    .iter()
+                    .any(|x| x.mono_origin.is_some() && d.function.ends_with(&x.type_name))
+        })
         .collect();
+    let functions_verified = if rc.own_program.has_generics() {
+        report.total_functions
+    } else {
+        rc.own_program.functions.len()
+    };
 
     CrateVerifyResult {
         crate_name: rc.name.clone(),
         abi_hash: rc.crate_abi_hash.clone(),
-        functions_verified: rc.own_program.functions.len(),
+        functions_verified,
         cache_hits: own_cache_hits,
         proven_obligations: report.proven_obligations,
         eliminated_bounds_checks: report.eliminated_bounds_checks,
         eliminated_div_checks: report.eliminated_div_checks,
         verify_us: t0.elapsed().as_micros(),
         diagnostics: own_diags,
+        templates,
+        instantiated: pipeline::instantiated_templates(&program),
     }
 }
 
@@ -684,7 +736,7 @@ fn cmd_ws_verify(args: &[String]) {
             .map(diag_to_json)
             .collect();
         println!(
-            "{{\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}]}}",
+            "{{\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}}}",
             ok,
             json_str(if ok { "proven" } else { "rejected" }),
             json_str(&target),
@@ -698,8 +750,10 @@ fn cmd_ws_verify(args: &[String]) {
             total_us,
             crates_json.join(", "),
             all_diags.join(", "),
+            pipeline::warnings_json(&summary.unverified_generics()),
         );
     } else if ok {
+        pipeline::print_unverified_warning(&summary.unverified_generics());
         println!(
             "WS PROVEN OK [{}] | crates={} fns={} (cached={}) | bounds_eliminated={} | parse={}µs verify={}µs total={}µs",
             target,
@@ -1156,6 +1210,12 @@ fn cmd_ws_build(args: &[String]) {
     let mut artifacts: Vec<BuildArtifactTelemetry> = Vec::with_capacity(plan.len());
     let total_artifacts = plan.len();
 
+    let mut unverified: BTreeSet<String> = BTreeSet::new();
+    for summary in target_summaries.values() {
+        unverified.extend(summary.unverified_generics());
+    }
+    let unverified: Vec<String> = unverified.into_iter().collect();
+
     for (bin_crate, target) in &plan {
         let t_cg = Instant::now();
         let mut linked = match ws.linked_program(bin_crate, target) {
@@ -1191,6 +1251,21 @@ fn cmd_ws_build(args: &[String]) {
             eliminate_dead_code(&mut linked, &root_refs)
         } else {
             eliminate_dead_code(&mut linked, &["main"])
+        };
+
+        let linked = match pipeline::monomorphize(&linked, "", bin_crate) {
+            Ok(p) => p,
+            Err(d) => {
+                if agent_fmt {
+                    println!(
+                        "{{\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}]}}",
+                        diag_to_json(&d)
+                    );
+                } else {
+                    emit_human_diag(&d);
+                }
+                process::exit(1);
+            }
         };
 
         let bytes = compile_target_bytes(&linked, target);
@@ -1353,13 +1428,15 @@ fn cmd_ws_build(args: &[String]) {
             })
             .collect();
         println!(
-            "{{\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}]}}",
+            "{{\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], \"warnings\": {}}}",
             release,
             parse_us,
             total_us,
             items.join(", "),
+            pipeline::warnings_json(&unverified),
         );
     } else {
+        pipeline::print_unverified_warning(&unverified);
         println!(
             "WS BUILT {} artifact(s) in {}µs (PROVEN, 0 tests needed):",
             artifacts.len(),
@@ -1402,10 +1479,6 @@ fn format_demangled_symbol(own_ident: &str, sym: &str) -> String {
 
 fn format_demangled_type(own_ident: &str, ty: &ast::Type) -> String {
     match ty {
-        ast::Type::I64 => "i64".to_string(),
-        ast::Type::U8 => "u8".to_string(),
-        ast::Type::Bool => "bool".to_string(),
-        ast::Type::Unit => "()".to_string(),
         ast::Type::Array(elem, n) => format!("[{}; {}]", format_demangled_type(own_ident, elem), n),
         ast::Type::NamedArray(elem, name) => format!(
             "[{}; {}]",
@@ -1414,10 +1487,73 @@ fn format_demangled_type(own_ident: &str, ty: &ast::Type) -> String {
         ),
         ast::Type::Slice(elem) => format!("Slice<{}>", format_demangled_type(own_ident, elem)),
         ast::Type::Struct(name) | ast::Type::Enum(name) => format_demangled_symbol(own_ident, name),
+        ast::Type::Generic { name, args } => {
+            let args: Vec<String> = args
+                .iter()
+                .map(|a| format_demangled_type(own_ident, a))
+                .collect();
+            format!(
+                "{}<{}>",
+                format_demangled_symbol(own_ident, name),
+                args.join(", ")
+            )
+        }
         ast::Type::Resource { name, state } => {
             format!("{}@{}", format_demangled_symbol(own_ident, name), state)
         }
+        ast::Type::I8
+        | ast::Type::I16
+        | ast::Type::I32
+        | ast::Type::I64
+        | ast::Type::U8
+        | ast::Type::U16
+        | ast::Type::U32
+        | ast::Type::U64
+        | ast::Type::Usize
+        | ast::Type::F32
+        | ast::Type::F64
+        | ast::Type::Bool
+        | ast::Type::Unit
+        | ast::Type::TypeParam(_)
+        | ast::Type::Infer => ty.display(),
     }
+}
+
+fn format_compact_drop(own_ident: &str, d: &ast::DropDecl) -> String {
+    let mut sig = format!(
+        "drop {}{}({})",
+        demangle_local(own_ident, &d.type_name),
+        generic_suffix(&d.type_params),
+        d.self_name
+    );
+    if !d.effects.is_empty() {
+        sig.push_str(&format!(" eff {{{}}}", d.effects.join(", ")));
+    }
+    sig
+}
+
+fn format_compact_extern(own_ident: &str, x: &ast::ExternFnDecl) -> String {
+    let params: Vec<String> = x
+        .params
+        .iter()
+        .map(|p| {
+            format!(
+                "{}{}: {}",
+                ownership_prefix(p.ownership),
+                p.name,
+                format_demangled_type(own_ident, &p.ty)
+            )
+        })
+        .collect();
+    let vis = if x.is_pub { "pub " } else { "" };
+    format!(
+        "{}extern \"C\" fn {}({}) -> {} eff {{{}}}",
+        vis,
+        x.name,
+        params.join(", "),
+        format_demangled_type(own_ident, &x.ret_ty),
+        x.effects.join(", ")
+    )
 }
 
 fn format_compact_fn(own_ident: &str, f: &ast::FnDecl) -> String {
@@ -1426,11 +1562,7 @@ fn format_compact_fn(own_ident: &str, f: &ast::FnDecl) -> String {
         .params
         .iter()
         .map(|p| {
-            let own = match p.ownership {
-                ast::Ownership::Own => "own ",
-                ast::Ownership::View => "view ",
-                ast::Ownership::Copy => "",
-            };
+            let own = ownership_prefix(p.ownership);
             let rf = p
                 .refinement
                 .as_ref()
@@ -1445,9 +1577,12 @@ fn format_compact_fn(own_ident: &str, f: &ast::FnDecl) -> String {
             )
         })
         .collect();
+    let abi = if f.is_extern_c { "extern \"C\" " } else { "" };
     let mut sig = format!(
-        "pub fn {}({}) -> {}",
+        "pub {}fn {}{}({}) -> {}",
+        abi,
         name,
+        generic_suffix(&f.type_params),
         params.join(", "),
         format_demangled_type(own_ident, &f.ret_ty)
     );
@@ -1608,8 +1743,9 @@ fn cmd_ws_inspect(args: &[String]) {
                         .map(|(k, t)| format!("{}: {}", k, format_demangled_type(&rc.ident, t)))
                         .collect();
                     println!(
-                        "    pub struct {} {{ {} }}",
+                        "    pub struct {}{} {{ {} }}",
                         demangle_local(&rc.ident, &s.name),
+                        generic_suffix(&s.type_params),
                         fs.join(", ")
                     );
                 }
@@ -1630,8 +1766,9 @@ fn cmd_ws_inspect(args: &[String]) {
                         })
                         .collect();
                     println!(
-                        "    pub enum {} {{ {} }}",
+                        "    pub enum {}{} {{ {} }}",
                         demangle_local(&rc.ident, &e.name),
+                        generic_suffix(&e.type_params),
                         vs.join(", ")
                     );
                 }
@@ -1644,6 +1781,12 @@ fn cmd_ws_inspect(args: &[String]) {
                         r.states.join(", ")
                     );
                 }
+            }
+            for d in &rc.own_program.drops {
+                println!("    {}", format_compact_drop(&rc.ident, d));
+            }
+            for x in &rc.own_program.extern_fns {
+                println!("    {}", format_compact_extern(&rc.ident, x));
             }
             for f in &rc.own_program.functions {
                 if f.is_pub {
@@ -1698,8 +1841,9 @@ fn cmd_ws_inspect(args: &[String]) {
                         .map(|(k, t)| format!("{}: {}", k, format_demangled_type(&rc.ident, t)))
                         .collect();
                     json_str(&format!(
-                        "pub struct {} {{ {} }}",
+                        "pub struct {}{} {{ {} }}",
                         demangle_local(&rc.ident, &s.name),
+                        generic_suffix(&s.type_params),
                         fs.join(", ")
                     ))
                 })
@@ -1724,8 +1868,9 @@ fn cmd_ws_inspect(args: &[String]) {
                         })
                         .collect();
                     json_str(&format!(
-                        "pub enum {} {{ {} }}",
+                        "pub enum {}{} {{ {} }}",
                         demangle_local(&rc.ident, &e.name),
+                        generic_suffix(&e.type_params),
                         vs.join(", ")
                     ))
                 })
@@ -1752,7 +1897,7 @@ fn cmd_ws_inspect(args: &[String]) {
                 .collect();
 
             crates_json.push(format!(
-                "{{\"name\": {}, \"kind\": {}, \"deps\": {}, \"targets\": {}, \"allowed_effects\": {}, \"abi_hash\": {}, \"pub_consts\": [{}], \"pub_structs\": [{}], \"pub_enums\": [{}], \"pub_resources\": [{}], \"pub_functions\": [{}]}}",
+                "{{\"name\": {}, \"kind\": {}, \"deps\": {}, \"targets\": {}, \"allowed_effects\": {}, \"abi_hash\": {}, \"pub_consts\": [{}], \"pub_structs\": [{}], \"pub_enums\": [{}], \"pub_resources\": [{}], \"pub_functions\": [{}], \"drops\": [{}], \"extern_fns\": [{}]}}",
                 json_str(&rc.name),
                 json_str(kind_str),
                 deps_j,
@@ -1764,6 +1909,18 @@ fn cmd_ws_inspect(args: &[String]) {
                 pub_enums.join(", "),
                 pub_resources.join(", "),
                 pub_fns.join(", "),
+                rc.own_program
+                    .drops
+                    .iter()
+                    .map(|d| json_str(&format_compact_drop(&rc.ident, d)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                rc.own_program
+                    .extern_fns
+                    .iter()
+                    .map(|x| json_str(&format_compact_extern(&rc.ident, x)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
             ));
         } else {
             let pub_consts: Vec<String> = rc
@@ -1850,11 +2007,7 @@ fn cmd_ws_inspect(args: &[String]) {
                         .params
                         .iter()
                         .map(|p| {
-                            let own = match p.ownership {
-                                ast::Ownership::Own => "own ",
-                                ast::Ownership::View => "view ",
-                                ast::Ownership::Copy => "",
-                            };
+                            let own = ownership_prefix(p.ownership);
                             let rf = p
                                 .refinement
                                 .as_ref()
@@ -1894,7 +2047,7 @@ fn cmd_ws_inspect(args: &[String]) {
                 .collect();
 
             crates_json.push(format!(
-                "{{\"name\": {}, \"kind\": {}, \"deps\": {}, \"targets\": {}, \"allowed_effects\": {}, \"abi_hash\": {}, \"pub_consts\": [{}], \"pub_structs\": [{}], \"pub_enums\": [{}], \"pub_resources\": [{}], \"pub_functions\": [{}]}}",
+                "{{\"name\": {}, \"kind\": {}, \"deps\": {}, \"targets\": {}, \"allowed_effects\": {}, \"abi_hash\": {}, \"pub_consts\": [{}], \"pub_structs\": [{}], \"pub_enums\": [{}], \"pub_resources\": [{}], \"pub_functions\": [{}], \"drops\": [{}], \"extern_fns\": [{}]}}",
                 json_str(&rc.name),
                 json_str(kind_str),
                 deps_j,
@@ -1906,6 +2059,18 @@ fn cmd_ws_inspect(args: &[String]) {
                 pub_enums.join(", "),
                 pub_resources.join(", "),
                 pub_fns.join(", "),
+                rc.own_program
+                    .drops
+                    .iter()
+                    .map(|d| json_str(&format_compact_drop(&rc.ident, d)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                rc.own_program
+                    .extern_fns
+                    .iter()
+                    .map(|x| json_str(&format_compact_extern(&rc.ident, x)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
             ));
         }
     }
@@ -2013,16 +2178,7 @@ fn cmd_ws_audit(args: &[String]) {
     };
 
     // Assemble full workspace program preserving per-crate `crate_name` for transitive effect auditing.
-    let mut combined = ast::Program {
-        imports: Vec::new(),
-        uses: Vec::new(),
-        consts: Vec::new(),
-        resources: Vec::new(),
-        structs: Vec::new(),
-        enums: Vec::new(),
-        type_aliases: Vec::new(),
-        functions: Vec::new(),
-    };
+    let mut combined = ast::Program::default();
     let budgets = collect_all_budgets(&ws);
     for cname in &ws.graph.topo_order {
         let rc = &ws.crates[cname];
@@ -2034,6 +2190,10 @@ fn cmd_ws_audit(args: &[String]) {
             .type_aliases
             .extend(rc.own_program.type_aliases.clone());
         combined.functions.extend(rc.own_program.functions.clone());
+        combined.drops.extend(rc.own_program.drops.clone());
+        combined
+            .extern_fns
+            .extend(rc.own_program.extern_fns.clone());
     }
 
     let report = audit_program_effects(&combined, &budgets);

@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
-use word_smt::{prove_implication, Formula, LinExpr};
+use word_smt::{Formula, LinExpr};
 use crate::cap::fn_canonical_key;
-use crate::interval::extract_lin_bounds;
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{
     collect_all_struct_slice_fields, enum_may_contain_slice, field_path, field_root, op_kind_of,
@@ -15,27 +14,18 @@ impl<'a> Verifier<'a> {
         self.verify_expr_info(f, expr, st).lin
     }
 
-    /// Side-effect-free lookup of an already-verified expression's linear form & inferred type.
-    pub(crate) fn verify_expr_info_readonly(&self, expr: &Expr, st: &VerifyState) -> ExprInfo {
-        let lin = self.expr_to_lin(expr, st, &HashMap::new());
-        let ty = match &expr.kind {
-            ExprKind::Int(_) => Some(Type::I64),
-            ExprKind::Bool(_) => Some(Type::Bool),
-            ExprKind::Unit => Some(Type::Unit),
-            ExprKind::Var(v) => st.var_types.get(v).cloned().or_else(|| self.const_types.get(v).cloned()),
-            ExprKind::FieldAccess(_, _) => field_path(expr).and_then(|p| self.resolve_ssa_key_type(st, &p)),
-            _ => None,
-        };
-        ExprInfo {
-            lin,
-            ty,
-            slice_len: self.expr_slice_len_static(expr, st),
-            ..ExprInfo::none()
+    pub(crate) fn verify_expr_info(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState) -> ExprInfo {
+        let mut info = self.verify_expr_kind(f, expr, st);
+        if info.ty.as_ref().is_some_and(Type::is_float) {
+            info.lin = None;
         }
+        info
     }
 
-    pub(crate) fn verify_expr_info(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState) -> ExprInfo {
+    fn verify_expr_kind(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState) -> ExprInfo {
         match &expr.kind {
+            ExprKind::Float(_) => ExprInfo::with_ty(Type::F64),
+            ExprKind::Cast(inner, to) => self.verify_cast(f, st, inner, to, expr),
             ExprKind::Int(n) => ExprInfo::with_lin(LinExpr::constant(*n as i128), Type::I64),
             ExprKind::Bool(b) => ExprInfo::with_lin(LinExpr::constant(if *b { 1 } else { 0 }), Type::Bool),
             ExprKind::Str(_) => ExprInfo::none(),
@@ -60,12 +50,12 @@ impl<'a> Verifier<'a> {
                     state: state.clone(),
                 })
             }
-            ExprKind::EnumVariant { enum_name, variant, payload } => {
+            ExprKind::EnumVariant { enum_name, variant, payload, .. } => {
                 if let Some(vdecl) = self.enums.get(enum_name).and_then(|m| m.get(variant)).cloned() {
                     if let Some(ref raw_pty) = vdecl.payload {
                         let pty = self.resolve_type(raw_pty, &f.name, &f.crate_name, &expr.span);
                         if let Some(pexpr) = payload {
-                            let mut pinfo = self.verify_expr_info(f, pexpr, st);
+                            let mut pinfo = self.verify_value(f, pexpr, &pty, st);
                             if let (Type::Slice(ref elem), ExprKind::Str(lit)) = (&pty, &pexpr.kind) {
                                 if **elem == Type::U8 {
                                     pinfo.ty = Some(Type::Slice(Box::new(Type::U8)));
@@ -114,9 +104,7 @@ impl<'a> Verifier<'a> {
                                     format!("pass a payload of type `{}` to `{}::{}`", pty.display(), enum_name, variant),
                                 );
                             }
-                            if pty == Type::U8 {
-                                self.check_u8_narrowing(f, st, &pinfo, pexpr, &pexpr.span);
-                            }
+                            self.check_flow(f, st, &pty, &pinfo, pexpr, &pexpr.span);
                             if pinfo.is_freed_slice {
                                 self.emit_fn_diag(
                                     f,
@@ -224,7 +212,7 @@ impl<'a> Verifier<'a> {
                 );
                 ExprInfo::none()
             }
-            ExprKind::StructLit { name: sname, fields } => {
+            ExprKind::StructLit { name: sname, fields, .. } => {
                 if let Some(decl_fields) = self.structs.get(sname).cloned() {
                     let mut provided_map: HashMap<&str, &Expr> = HashMap::new();
                     for (fname, fexpr) in fields {
@@ -258,7 +246,7 @@ impl<'a> Verifier<'a> {
                     let mut is_freed_slice = false;
                     for (dfname, dfty, default_opt) in &decl_fields {
                         let finfo_opt = if let Some(&fexpr) = provided_map.get(dfname.as_str()) {
-                            let mut finfo = self.verify_expr_info(f, fexpr, st);
+                            let mut finfo = self.verify_value(f, fexpr, dfty, st);
                             if let (Type::Slice(ref elem), ExprKind::Str(lit)) = (dfty, &fexpr.kind) {
                                 if **elem == Type::U8 {
                                     finfo.ty = Some(Type::Slice(Box::new(Type::U8)));
@@ -266,12 +254,11 @@ impl<'a> Verifier<'a> {
                                     finfo.is_view = true;
                                 }
                             }
-                            if *dfty == Type::U8 {
-                                self.check_u8_narrowing(f, st, &finfo, fexpr, &fexpr.span);
-                            }
+                            self.check_flow(f, st, dfty, &finfo, fexpr, &fexpr.span);
+                            self.consume_stored_linear(f, st, dfty, fexpr);
                             Some(finfo)
                         } else if let Some(def_expr) = default_opt {
-                            let mut finfo = self.verify_expr_info(f, def_expr, st);
+                            let mut finfo = self.verify_value(f, def_expr, dfty, st);
                             if let (Type::Slice(ref elem), ExprKind::Str(lit)) = (dfty, &def_expr.kind) {
                                 if **elem == Type::U8 {
                                     finfo.ty = Some(Type::Slice(Box::new(Type::U8)));
@@ -279,9 +266,7 @@ impl<'a> Verifier<'a> {
                                     finfo.is_view = true;
                                 }
                             }
-                            if *dfty == Type::U8 {
-                                self.check_u8_narrowing(f, st, &finfo, def_expr, &expr.span);
-                            }
+                            self.check_flow(f, st, dfty, &finfo, def_expr, &expr.span);
                             Some(finfo)
                         } else {
                             self.emit_fn_diag(
@@ -329,6 +314,10 @@ impl<'a> Verifier<'a> {
                                 _ => {}
                             }
                         }
+                    }
+                    let droppable = Type::Struct(sname.clone());
+                    if self.drop_info.needs_drop(&droppable) && self.drop_may_free(&droppable, 0) {
+                        self.absorb_into_droppable(f, st, fields);
                     }
                     ExprInfo {
                         ty: Some(Type::Struct(sname.clone())),
@@ -642,23 +631,28 @@ impl<'a> Verifier<'a> {
                 if let Some(&cval) = self.const_env.get(name) {
                     let cty = self.const_types.get(name).cloned().unwrap_or(Type::I64);
                     let n = match cval {
-                        ConstVal::Int(v) => v as i128,
+                        ConstVal::Int(v) => v,
                         ConstVal::Bool(b) => if b { 1 } else { 0 },
+                        ConstVal::Float(_) => return ExprInfo::with_ty(cty),
                     };
                     return ExprInfo::with_lin(LinExpr::constant(n), cty);
                 }
                 ExprInfo::with_lin(LinExpr::var(st.current_ssa(name)), Type::I64)
             }
             ExprKind::UnOp(UnOp::Neg, inner) => {
-                let inner_e = match self.verify_expr(f, inner, st) {
-                    Some(e) => e,
-                    None => return ExprInfo::none(),
+                let info = self.verify_expr_info(f, inner, st);
+                if info.ty.as_ref().is_some_and(Type::is_float) {
+                    return ExprInfo { lin: None, ..info };
+                }
+                let ty = info.ty.filter(|t| t.is_integer() && *t != Type::U8).unwrap_or(Type::I64);
+                let Some(inner_e) = info.lin else {
+                    return ExprInfo::none();
                 };
                 let neg = inner_e.checked_scale(-1);
-                let checked = self.check_i64_no_overflow(f, st, neg, expr);
+                let checked = self.check_int_overflow(f, st, &ty, neg, expr);
                 ExprInfo {
                     lin: checked,
-                    ty: Some(Type::I64),
+                    ty: Some(ty),
                     ..ExprInfo::none()
                 }
             }
@@ -715,290 +709,7 @@ impl<'a> Verifier<'a> {
                 st.eliminated_div_checks += rhs_st.eliminated_div_checks - st.eliminated_div_checks;
                 ExprInfo::with_ty(Type::Bool)
             }
-            ExprKind::BinOp(op, l, r) => {
-                let le = self.verify_expr(f, l, st);
-                let re = self.verify_expr(f, r, st);
-                let lin = match op {
-                    BinOp::Add => match (le, re) {
-                        (Some(a), Some(b)) => self.check_i64_no_overflow(f, st, a.checked_add(&b), expr),
-                        _ => None,
-                    },
-                    BinOp::Sub => match (le, re) {
-                        (Some(a), Some(b)) => self.check_i64_no_overflow(f, st, a.checked_sub(&b), expr),
-                        _ => None,
-                    },
-                    BinOp::Mul => match (le, re) {
-                        (Some(a), Some(b)) => {
-                            if let Some(c) = a.as_const() {
-                                self.check_i64_no_overflow(f, st, b.checked_scale(c), expr)
-                            } else if let Some(c) = b.as_const() {
-                                self.check_i64_no_overflow(f, st, a.checked_scale(c), expr)
-                            } else {
-                                let tmp = st.fresh("mul");
-                                st.assume_i64_range(&tmp);
-                                // DX #4: Nonlinear `a * b` interval propagation into SMT!
-                                let mut propagated_bounds = false;
-                                if let (Some((a_lo, a_hi)), Some((b_lo, b_hi))) = (
-                                    extract_lin_bounds(&st.path_conds, &a),
-                                    extract_lin_bounds(&st.path_conds, &b),
-                                ) {
-                                    if let (Some(p1), Some(p2), Some(p3), Some(p4)) = (
-                                        a_lo.checked_mul(b_lo),
-                                        a_lo.checked_mul(b_hi),
-                                        a_hi.checked_mul(b_lo),
-                                        a_hi.checked_mul(b_hi),
-                                    ) {
-                                        let min_p = p1.min(p2).min(p3).min(p4);
-                                        let max_p = p1.max(p2).max(p3).max(p4);
-                                        if min_p >= i64::MIN as i128 && max_p <= i64::MAX as i128 {
-                                            st.path_conds.push(Formula::ge(
-                                                LinExpr::var(&tmp),
-                                                LinExpr::constant(min_p),
-                                            ));
-                                            st.path_conds.push(Formula::le(
-                                                LinExpr::var(&tmp),
-                                                LinExpr::constant(max_p),
-                                            ));
-                                            propagated_bounds = true;
-                                        }
-                                    }
-                                }
-                                if !propagated_bounds {
-                                    let safe_max: i128 = 3_037_000_499;
-                                    let a_safe = prove_implication(
-                                        &st.path_conds,
-                                        &Formula::And(vec![
-                                            Formula::ge(a.clone(), LinExpr::constant(0)),
-                                            Formula::le(a, LinExpr::constant(safe_max)),
-                                        ]),
-                                    )
-                                    .is_ok();
-                                    let b_safe = prove_implication(
-                                        &st.path_conds,
-                                        &Formula::And(vec![
-                                            Formula::ge(b.clone(), LinExpr::constant(0)),
-                                            Formula::le(b, LinExpr::constant(safe_max)),
-                                        ]),
-                                    )
-                                    .is_ok();
-                                    if a_safe && b_safe {
-                                        st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)));
-                                    } else {
-                                        self.emit_fn_diag(
-                                            f,
-                                            "E_INT_OVERFLOW",
-                                            &expr.span,
-                                            format!(
-                                                "potential integer overflow in nonlinear multiplication `{}`",
-                                                expr.to_source()
-                                            ),
-                                            Some("operands bounded so product fits in i64".to_string()),
-                                            None,
-                                            "add `req` / `inv` bounds on both operands so their product fits in i64".to_string(),
-                                        );
-                                    }
-                                }
-                                Some(LinExpr::var(tmp))
-                            }
-                        }
-                        _ => None,
-                    },
-                    BinOp::Div | BinOp::Mod => {
-                        if let Some(ref denom) = re {
-                            let nz = Formula::ne(denom.clone(), LinExpr::constant(0));
-                            let safe_trap = if let Some(ref num) = le {
-                                Formula::And(vec![
-                                    nz,
-                                    Formula::Or(vec![
-                                        Formula::ne(denom.clone(), LinExpr::constant(-1)),
-                                        Formula::gt(num.clone(), LinExpr::constant(i64::MIN as i128)),
-                                    ]),
-                                ])
-                            } else {
-                                Formula::And(vec![
-                                    nz,
-                                    Formula::ne(denom.clone(), LinExpr::constant(-1)),
-                                ])
-                            };
-                            if self.check_obligation(
-                                f,
-                                st,
-                                &safe_trap,
-                                "E_DIV_BY_ZERO",
-                                &format!("division/modulo trap possible (divisor == 0 or INT64_MIN / -1) for `{}`", r.to_source()),
-                                Some(format!("{} != 0 && !({} == INT64_MIN && {} == -1)", r.to_source(), l.to_source(), r.to_source())),
-                                &expr.span,
-                                &format!("add precondition `req {} > 0` or guard `{} != 0` and avoid `INT64_MIN / -1`", r.to_source(), r.to_source()),
-                            ) {
-                                st.eliminated_div_checks += 1;
-                            }
-                        } else {
-                            self.emit_fn_diag(
-                                f,
-                                "E_DIV_BY_ZERO",
-                                &expr.span,
-                                format!("cannot prove non-linear divisor `{}` != 0", r.to_source()),
-                                Some(format!("{} != 0", r.to_source())),
-                                None,
-                                "guard divisor with explicit `if d > 0`".to_string(),
-                            );
-                        }
-                        let tmp = st.fresh("div");
-                        st.assume_i64_range(&tmp);
-                        if matches!(op, BinOp::Mod) {
-                            if let (Some(ref num), Some(ref denom)) = (&le, &re) {
-                                let num_nn = prove_implication(&st.path_conds, &Formula::ge(num.clone(), LinExpr::constant(0))).is_ok();
-                                // DX #1: Exact modulo bounds for positive constant divisor `c > 0` (and general positive divisor)
-                                if let Some(c) = denom.as_const() {
-                                    if c > 0 && num_nn {
-                                        st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)));
-                                        st.path_conds.push(Formula::lt(LinExpr::var(&tmp), LinExpr::constant(c)));
-                                        st.path_conds.push(Formula::le(LinExpr::var(&tmp), num.clone()));
-                                    }
-                                } else {
-                                    let den_pos = prove_implication(&st.path_conds, &Formula::gt(denom.clone(), LinExpr::constant(0))).is_ok();
-                                    if num_nn && den_pos {
-                                        st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)));
-                                        st.path_conds.push(Formula::lt(LinExpr::var(&tmp), denom.clone()));
-                                    }
-                                }
-                            }
-                        } else if let (Some(ref num), Some(ref denom)) = (&le, &re) {
-                            // DX #1: Exact QF_LIA Euclidean division axioms for positive constant divisor `0 < c <= 1_000_000_000`
-                            let mut handled_const_div = false;
-                            if let Some(c) = denom.as_const() {
-                                if c > 0 && c <= 1_000_000_000 {
-                                    if let (Some(cq), Some(cq_plus), Some(cq_minus)) = (
-                                        LinExpr::var(&tmp).checked_scale(c),
-                                        LinExpr::var(&tmp)
-                                            .checked_scale(c)
-                                            .and_then(|e| e.checked_add(&LinExpr::constant(c - 1))),
-                                        LinExpr::var(&tmp)
-                                            .checked_scale(c)
-                                            .and_then(|e| e.checked_sub(&LinExpr::constant(c - 1))),
-                                    ) {
-                                        let num_nn = prove_implication(
-                                            &st.path_conds,
-                                            &Formula::ge(num.clone(), LinExpr::constant(0)),
-                                        )
-                                        .is_ok();
-                                        if num_nn {
-                                            st.path_conds.push(Formula::le(cq, num.clone()));
-                                            st.path_conds.push(Formula::le(num.clone(), cq_plus));
-                                            st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)));
-                                        } else {
-                                            let num_np = prove_implication(
-                                                &st.path_conds,
-                                                &Formula::le(num.clone(), LinExpr::constant(0)),
-                                            )
-                                            .is_ok();
-                                            if num_np {
-                                                st.path_conds.push(Formula::ge(cq, num.clone()));
-                                                st.path_conds.push(Formula::ge(num.clone(), cq_minus));
-                                                st.path_conds.push(Formula::le(LinExpr::var(&tmp), LinExpr::constant(0)));
-                                            } else {
-                                                st.path_conds.push(Formula::Or(vec![
-                                                    Formula::And(vec![
-                                                        Formula::ge(num.clone(), LinExpr::constant(0)),
-                                                        Formula::le(cq.clone(), num.clone()),
-                                                        Formula::le(num.clone(), cq_plus),
-                                                        Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)),
-                                                    ]),
-                                                    Formula::And(vec![
-                                                        Formula::lt(num.clone(), LinExpr::constant(0)),
-                                                        Formula::ge(cq, num.clone()),
-                                                        Formula::ge(num.clone(), cq_minus),
-                                                        Formula::le(LinExpr::var(&tmp), LinExpr::constant(0)),
-                                                    ]),
-                                                ]));
-                                            }
-                                        }
-                                        handled_const_div = true;
-                                    }
-                                }
-                            }
-                            if !handled_const_div {
-                                let num_nn = prove_implication(&st.path_conds, &Formula::ge(num.clone(), LinExpr::constant(0))).is_ok();
-                                let den_pos = prove_implication(&st.path_conds, &Formula::gt(denom.clone(), LinExpr::constant(0))).is_ok();
-                                if num_nn && den_pos {
-                                    st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)));
-                                    st.path_conds.push(Formula::le(LinExpr::var(&tmp), num.clone()));
-                                }
-                            }
-                        }
-                        Some(LinExpr::var(tmp))
-                    }
-                    BinOp::BitAnd => {
-                        let tmp = st.fresh("band");
-                        st.assume_i64_range(&tmp);
-                        if let Some(ref b) = re {
-                            if let Some(mask) = b.as_const() {
-                                if mask >= 0 {
-                                    st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)));
-                                    st.path_conds.push(Formula::le(LinExpr::var(&tmp), LinExpr::constant(mask)));
-                                }
-                            }
-                        }
-                        Some(LinExpr::var(tmp))
-                    }
-                    BinOp::Shl | BinOp::Shr => {
-                        // WORD v2.0 soundness hardening: require SMT proof 0 <= rhs && rhs < 64!
-                        if let Some(ref shift_amt) = re {
-                            let shift_goal = Formula::And(vec![
-                                Formula::ge(shift_amt.clone(), LinExpr::constant(0)),
-                                Formula::lt(shift_amt.clone(), LinExpr::constant(64)),
-                            ]);
-                            self.check_obligation(
-                                f,
-                                st,
-                                &shift_goal,
-                                "E_SHIFT_OVERFLOW",
-                                &format!("shift amount `{}` out of bounds [0, 64) in `{}`", r.to_source(), expr.to_source()),
-                                Some(format!("0 <= {} && {} < 64", r.to_source(), r.to_source())),
-                                &expr.span,
-                                &format!("add `req {0} >= 0 && {0} < 64` or mask shift amount with `({0} & 63)`", r.to_source()),
-                            );
-                        } else {
-                            self.emit_fn_diag(
-                                f,
-                                "E_SHIFT_OVERFLOW",
-                                &expr.span,
-                                format!("cannot prove non-linear shift amount `{}` is in [0, 64)", r.to_source()),
-                                Some(format!("0 <= {} && {} < 64", r.to_source(), r.to_source())),
-                                None,
-                                format!("mask shift amount with `({} & 63)` or prove `0 <= rhs && rhs < 64`", r.to_source()),
-                            );
-                        }
-                        let tmp = st.fresh("bit");
-                        st.assume_i64_range(&tmp);
-                        if matches!(op, BinOp::Shr) {
-                            if let Some(ref a) = le {
-                                let a_nn = prove_implication(&st.path_conds, &Formula::ge(a.clone(), LinExpr::constant(0))).is_ok();
-                                if a_nn {
-                                    st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)));
-                                    st.path_conds.push(Formula::le(LinExpr::var(&tmp), a.clone()));
-                                }
-                            }
-                        }
-                        Some(LinExpr::var(tmp))
-                    }
-                    BinOp::BitOr | BinOp::BitXor => {
-                        let tmp = st.fresh("bit");
-                        st.assume_i64_range(&tmp);
-                        Some(LinExpr::var(tmp))
-                    }
-                    _ => None,
-                };
-                let res_ty = match op {
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Type::Bool,
-                    _ => Type::I64,
-                };
-                ExprInfo {
-                    lin,
-                    ty: Some(res_ty),
-                    ..ExprInfo::none()
-                }
-            }
+            ExprKind::BinOp(op, l, r) => self.verify_binop(f, st, *op, expr, l, r),
             ExprKind::ArrayLit(elems) => {
                 let mut elem_ty = Type::I64;
                 for (i, el) in elems.iter().enumerate() {
@@ -1007,6 +718,8 @@ impl<'a> Verifier<'a> {
                         if let Some(t) = info.ty {
                             elem_ty = t;
                         }
+                    } else {
+                        self.check_flow(f, st, &elem_ty, &info, el, &el.span);
                     }
                 }
                 ExprInfo::with_ty(Type::Array(Box::new(elem_ty), elems.len()))
@@ -1020,7 +733,7 @@ impl<'a> Verifier<'a> {
                 let val_info = self.verify_expr_info(f, val, st);
                 let elem_ty = val_info.ty.unwrap_or(Type::I64);
                 match self.const_env.get(const_name) {
-                    Some(ConstVal::Int(n)) if *n >= 0 && (*n as i128) <= MAX_SLICE_LEN => {
+                    Some(ConstVal::Int(n)) if *n >= 0 && *n <= MAX_SLICE_LEN => {
                         ExprInfo::with_ty(Type::Array(Box::new(elem_ty), *n as usize))
                     }
                     Some(ConstVal::Int(n)) => {
@@ -1153,68 +866,99 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
+                let expected: Vec<Type> = match self.resolve_callee_sig(f, callee) {
+                    Some(sig) => sig
+                        .params
+                        .iter()
+                        .map(|p| self.resolve_type(&p.ty, &sig.name, &sig.crate_name, &p.span))
+                        .collect(),
+                    None => Vec::new(),
+                };
                 let mut arg_infos = Vec::with_capacity(args.len());
-                for a in args {
-                    arg_infos.push(self.verify_expr_info(f, a, st));
+                for (i, a) in args.iter().enumerate() {
+                    arg_infos.push(match expected.get(i) {
+                        Some(ty) => self.verify_value(f, a, ty, st),
+                        None => self.verify_expr_info(f, a, st),
+                    });
                 }
                 let arg_lins: Vec<Option<LinExpr>> = arg_infos.iter().map(|i| i.lin.clone()).collect();
 
-                // Explicit 64-bit wrapping arithmetic intrinsics
-                if matches!(callee.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul") && args.len() == 2 {
-                    let r = st.fresh("wrap");
-                    st.assume_i64_range(&r);
-                    return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
-                }
-
-                if callee == "min" && args.len() == 2 {
-                    let r = st.fresh("min");
-                    st.assume_i64_range(&r);
-                    if let (Some(a), Some(b)) = (&arg_lins[0], &arg_lins[1]) {
-                        st.path_conds.push(Formula::Or(vec![
-                            Formula::And(vec![Formula::le(a.clone(), b.clone()), Formula::eq(LinExpr::var(&r), a.clone())]),
-                            Formula::And(vec![Formula::gt(a.clone(), b.clone()), Formula::eq(LinExpr::var(&r), b.clone())]),
-                        ]));
-                    }
-                    return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
-                }
-                if callee == "max" && args.len() == 2 {
-                    let r = st.fresh("max");
-                    st.assume_i64_range(&r);
-                    if let (Some(a), Some(b)) = (&arg_lins[0], &arg_lins[1]) {
-                        st.path_conds.push(Formula::Or(vec![
-                            Formula::And(vec![Formula::ge(a.clone(), b.clone()), Formula::eq(LinExpr::var(&r), a.clone())]),
-                            Formula::And(vec![Formula::lt(a.clone(), b.clone()), Formula::eq(LinExpr::var(&r), b.clone())]),
-                        ]));
-                    }
-                    return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
-                }
-                if callee == "sat_sub" && args.len() == 2 {
-                    let r = st.fresh("satsub");
-                    st.assume_i64_range(&r);
-                    if let (Some(a), Some(b)) = (&arg_lins[0], &arg_lins[1]) {
-                        if let Some(diff) = a.checked_sub(b) {
-                            let no_ovf = Formula::Or(vec![
-                                Formula::lt(a.clone(), b.clone()),
-                                Formula::le(diff.clone(), LinExpr::constant(i64::MAX as i128)),
-                            ]);
-                            self.check_obligation(
-                                f,
-                                st,
-                                &no_ovf,
-                                "E_INT_OVERFLOW",
-                                &format!("signed 64-bit overflow possible in `sat_sub({}, {})`", args[0].to_source(), args[1].to_source()),
-                                Some(format!("{} < {} || {} - {} <= INT64_MAX", args[0].to_source(), args[1].to_source(), args[0].to_source(), args[1].to_source())),
-                                &expr.span,
-                                "ensure second argument to `sat_sub` is non-negative (`req b >= 0`)",
-                            );
-                            st.path_conds.push(Formula::Or(vec![
-                                Formula::And(vec![Formula::ge(a.clone(), b.clone()), Formula::eq(LinExpr::var(&r), diff)]),
-                                Formula::And(vec![Formula::lt(a.clone(), b.clone()), Formula::eq(LinExpr::var(&r), LinExpr::constant(0))]),
-                            ]));
+                if callee.contains('.') && !callee.starts_with("slice.") {
+                    for (info, a) in arg_infos.iter().zip(args) {
+                        if info.ty.as_ref().is_some_and(Type::is_float) {
+                            self.type_mismatch(f, &a.span, format!("`{}` does not accept the float `{}`", callee, a.to_source()));
                         }
                     }
-                    return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
+                }
+
+                if matches!(callee.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" | "sat_sub")
+                    && args.len() == 2
+                    && self.resolve_callee_sig(f, callee).is_none()
+                {
+                    for (info, a) in arg_infos.iter().zip(args) {
+                        if info.ty.as_ref().is_some_and(Type::is_float) {
+                            self.type_mismatch(f, &a.span, format!("`{}` does not accept the float `{}`", callee, a.to_source()));
+                        }
+                    }
+                    let ty = self.common_int_type(f, (&arg_infos[0], &args[0]), (&arg_infos[1], &args[1]), &expr.span);
+                    let r = st.fresh(match callee.as_str() {
+                        "min" => "min",
+                        "max" => "max",
+                        "sat_sub" => "satsub",
+                        _ => "wrap",
+                    });
+                    self.assume_range_for_type(st, &ty, &r);
+                    let result = LinExpr::var(&r);
+                    if let (Some(a), Some(b)) = (&arg_lins[0], &arg_lins[1]) {
+                        let pick = |first: Formula, x: &LinExpr, second: Formula, y: &LinExpr| {
+                            Formula::Or(vec![
+                                Formula::And(vec![first, Formula::eq(result.clone(), x.clone())]),
+                                Formula::And(vec![second, Formula::eq(result.clone(), y.clone())]),
+                            ])
+                        };
+                        match callee.as_str() {
+                            "min" => st.path_conds.push(pick(
+                                Formula::le(a.clone(), b.clone()),
+                                a,
+                                Formula::gt(a.clone(), b.clone()),
+                                b,
+                            )),
+                            "max" => st.path_conds.push(pick(
+                                Formula::ge(a.clone(), b.clone()),
+                                a,
+                                Formula::lt(a.clone(), b.clone()),
+                                b,
+                            )),
+                            "sat_sub" => {
+                                if let Some(diff) = a.checked_sub(b) {
+                                    let max = ty.int_bounds().map_or(i64::MAX as i128, |(_, hi)| hi);
+                                    let no_ovf = Formula::Or(vec![
+                                        Formula::lt(a.clone(), b.clone()),
+                                        Formula::le(diff.clone(), LinExpr::constant(max)),
+                                    ]);
+                                    self.check_obligation(
+                                        f,
+                                        st,
+                                        &no_ovf,
+                                        "E_INT_OVERFLOW",
+                                        &format!("`{}` overflow possible in `sat_sub({}, {})`", ty.display(), args[0].to_source(), args[1].to_source()),
+                                        Some(format!("{} < {} || {} - {} <= {}", args[0].to_source(), args[1].to_source(), args[0].to_source(), args[1].to_source(), max)),
+                                        &expr.span,
+                                        "ensure second argument to `sat_sub` is non-negative (`req b >= 0`)",
+                                    );
+                                    st.path_conds.push(pick(
+                                        Formula::ge(a.clone(), b.clone()),
+                                        &diff,
+                                        Formula::lt(a.clone(), b.clone()),
+                                        &LinExpr::constant(0),
+                                    ));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return ExprInfo::with_lin(result, ty);
                 }
                 if callee == "str.ptr" || callee == "str.len" {
                     if callee == "str.len" {
@@ -1513,6 +1257,16 @@ impl<'a> Verifier<'a> {
                             }
                         } else {
                             self.require_effect(f, "raw_mem", callee, &expr.span);
+                        }
+                        let stored = match callee.as_str() {
+                            "mem.store_i64" => Some(Type::I64),
+                            "mem.store_u64" => Some(Type::U64),
+                            _ => None,
+                        };
+                        if let (Some(ty), Some(info), Some(a)) = (stored, arg_infos.get(2), args.get(2)) {
+                            if info.ty.as_ref().is_some_and(|t| t.is_float() || (ty == Type::I64 && *t != Type::I64)) {
+                                self.check_flow(f, st, &ty, info, a, &a.span);
+                            }
                         }
                         if callee == "mem.store_u8" && args.len() >= 3 {
                             self.check_u8_narrowing(f, st, &arg_infos[2], &args[2], &args[2].span);
@@ -2167,7 +1921,7 @@ impl<'a> Verifier<'a> {
                     }
 
                     // Per-crate capability budget check for EVERY direct + transitive effect of callee!
-                    let callee_key = fn_canonical_key(sig);
+                    let callee_key = fn_canonical_key(&sig);
                     let mut all_callee_effs: BTreeSet<String> = sig.effects.iter().cloned().collect();
                     if let Some(trans) = self.fn_trans_effects.get(&callee_key) {
                         all_callee_effs.extend(trans.iter().cloned());
@@ -2196,10 +1950,31 @@ impl<'a> Verifier<'a> {
                     let mut any_view_enum_arg = false;
 
                     let mut subst = HashMap::new();
+                    let mut inout_args: Vec<(usize, Type)> = Vec::new();
+                    let mut float_args: Vec<(String, String)> = Vec::new();
                     for (i, (param, arg)) in sig.params.iter().zip(args.iter()).enumerate() {
                         let p_ty = self.resolve_type(&param.ty, &sig.name, &sig.crate_name, &param.span);
-                        if let Some(ref le) = arg_lins[i] {
+                        if p_ty.is_float() {
+                            if let Some(key) = self.float_term(arg, st, &HashMap::new()) {
+                                float_args.push((param.name.clone(), key));
+                            }
+                        } else if let Some(ref le) = arg_lins[i] {
                             subst.insert(param.name.clone(), le.clone());
+                        }
+                        if param.ownership == Ownership::Inout {
+                            let exact = arg_infos[i].ty.as_ref().is_some_and(|t| *t == p_ty);
+                            if !exact || p_ty.is_linear() {
+                                self.type_mismatch(
+                                    f,
+                                    &arg.span,
+                                    format!(
+                                        "`inout` argument `{}` must have exactly the non-linear type `{}`",
+                                        arg.to_source(),
+                                        p_ty.display()
+                                    ),
+                                );
+                            }
+                            inout_args.push((i, p_ty.clone()));
                         }
                         if arg_infos[i].is_freed_slice {
                             self.emit_fn_diag(
@@ -2216,8 +1991,8 @@ impl<'a> Verifier<'a> {
                                 format!("do not pass `{}` to `{}` after freeing its backing buffer", arg.to_source(), callee),
                             );
                         }
-                        if p_ty == Type::U8 {
-                            self.check_u8_narrowing(f, st, &arg_infos[i], arg, &arg.span);
+                        if param.ownership != Ownership::Inout {
+                            self.check_flow(f, st, &p_ty, &arg_infos[i], arg, &arg.span);
                         }
                         if let Type::Slice(ref p_elem) = p_ty {
                             let (arg_slen, arg_is_view) = if let ExprKind::Str(lit) = &arg.kind {
@@ -2293,7 +2068,7 @@ impl<'a> Verifier<'a> {
                                     mutated_struct_args.push((arg_path.clone(), param.name.clone(), sname.clone(), i));
                                 }
                                 self.bind_struct_arg_subst(st, &arg_path, &param.name, sname, &mut subst, 0);
-                            } else if let ExprKind::StructLit { name: lit_name, fields: lit_fields } = &arg.kind {
+                            } else if let ExprKind::StructLit { name: lit_name, fields: lit_fields, .. } = &arg.kind {
                                 self.bind_struct_lit_subst(st, &param.name, lit_name, lit_fields, &mut subst, 0);
                             }
                         }
@@ -2319,8 +2094,16 @@ impl<'a> Verifier<'a> {
                             }
                         }
                         if let Some(ref p_ref) = param.refinement {
-                            if let Some(ref le) = arg_lins[i] {
+                            let float_value = float_args
+                                .iter()
+                                .find(|(n, _)| *n == param.name)
+                                .map(|(_, key)| LinExpr::var(key));
+                            if let Some(ref key) = float_value {
+                                st.float_ssas.extend(key.coeffs.keys().cloned());
+                            }
+                            if let Some(le) = float_value.or_else(|| arg_lins[i].clone()) {
                                 let mut p_subst = subst.clone();
+                                p_subst.insert(param.name.clone(), le.clone());
                                 p_subst.insert("v".to_string(), le.clone());
                                 match self.expr_to_formula(p_ref, st, &p_subst) {
                                     Some(goal) => {
@@ -2406,6 +2189,12 @@ impl<'a> Verifier<'a> {
                             }
                         }
                     }
+
+                    for (name, key) in float_args {
+                        st.float_ssas.insert(key.clone());
+                        subst.insert(name, LinExpr::var(key));
+                    }
+                    self.bind_unbound_params(f, st, &sig, &mut subst);
 
                     for req in &sig.requires {
                         match self.expr_to_formula(req, st, &subst) {
@@ -2551,6 +2340,11 @@ impl<'a> Verifier<'a> {
                                 }
                             }
                         }
+                    }
+
+                    for (i, p_ty) in inout_args {
+                        let param = &sig.params[i];
+                        self.havoc_inout(st, &args[i], &param.name, &p_ty, &mut ens_subst);
                     }
 
                     let callee_ret_ty = self.resolve_type(&sig.ret_ty, &sig.name, &sig.crate_name, &sig.span);
@@ -2743,4 +2537,179 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn bind_unbound_params(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        sig: &FnDecl,
+        subst: &mut HashMap<String, LinExpr>,
+    ) {
+        for param in &sig.params {
+            let p_ty = self.resolve_type(&param.ty, &f.name, &f.crate_name, &param.span);
+            self.bind_unbound(st, &param.name, &p_ty, subst, 0);
+        }
+    }
+
+    fn bind_unbound(
+        &self,
+        st: &mut VerifyState,
+        key: &str,
+        ty: &Type,
+        subst: &mut HashMap<String, LinExpr>,
+        depth: usize,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        if !subst.contains_key(key) {
+            let fresh = st.fresh("unbound");
+            self.assume_range_for_type(st, ty, &fresh);
+            subst.insert(key.to_string(), LinExpr::var(fresh));
+        }
+        match ty {
+            Type::Slice(_) => {
+                let len_key = format!("{}.len", key);
+                if !subst.contains_key(&len_key) {
+                    let fresh = st.fresh("unbound_len");
+                    st.assume_slice_len_range(&fresh);
+                    subst.insert(len_key, LinExpr::var(fresh));
+                }
+            }
+            Type::Struct(sname) => {
+                for (fname, fty, _) in self.structs.get(sname).cloned().unwrap_or_default() {
+                    self.bind_unbound(st, &format!("{}.{}", key, fname), &fty, subst, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn havoc_inout(
+        &mut self,
+        st: &mut VerifyState,
+        arg: &Expr,
+        param: &str,
+        ty: &Type,
+        ens_subst: &mut HashMap<String, LinExpr>,
+    ) {
+        if matches!(ty, Type::Struct(_) | Type::Slice(_) | Type::Array(..)) {
+            return;
+        }
+        let fresh = match field_path(arg) {
+            Some(path) => {
+                let ssa = st.fresh(&path);
+                st.ssa_map.insert(path.clone(), ssa.clone());
+                st.buf_caps.remove(&path);
+                ssa
+            }
+            None => st.fresh("inout"),
+        };
+        self.assume_range_for_type(st, ty, &fresh);
+        ens_subst.insert(param.to_string(), LinExpr::var(fresh));
+    }
+
+    pub(crate) fn consume_stored_linear(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        target: &Type,
+        value: &Expr,
+    ) {
+        if !target.is_linear() {
+            return;
+        }
+        let ExprKind::Var(name) = &value.kind else { return };
+        let Some((rname, own, status)) = st.linear_state.get(name).cloned() else { return };
+        if own == Ownership::View {
+            self.emit_fn_diag(
+                f,
+                "E_VIEW_MOVE",
+                &value.span,
+                format!("cannot move `view` linear value '{}' into a struct field", name),
+                Some(format!("own {}", name)),
+                None,
+                "store an `own` value".to_string(),
+            );
+        }
+        if let ResourceStatus::Live(current) = status {
+            if let Type::Resource { name: exp_r, state: exp_s } = target {
+                if *exp_r != rname || *exp_s != current {
+                    self.emit_fn_diag(
+                        f,
+                        "E_STATE_MISMATCH",
+                        &value.span,
+                        format!("expected {}@{}, got {}@{}", exp_r, exp_s, rname, current),
+                        Some(format!("{}@{}", exp_r, exp_s)),
+                        None,
+                        format!("transition `{}` to `{}` first", name, exp_s),
+                    );
+                }
+            }
+            st.linear_state
+                .insert(name.clone(), (rname, own, ResourceStatus::Consumed(value.span.line)));
+        }
+    }
+
+    pub(crate) fn absorb_into_droppable(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        fields: &[(String, Expr)],
+    ) {
+        let mut absorbed = BTreeSet::new();
+        for (_, value) in fields {
+            let mut names = Vec::new();
+            if let ExprKind::Var(name) = &value.kind {
+                if st.freed_bufs.contains(name) {
+                    names.push(name.clone());
+                }
+                if st.buf_caps.contains_key(name) || st.var_types.get(name) == Some(&Type::I64) {
+                    absorbed.insert(name.clone());
+                }
+            }
+            if let ExprKind::Var(name) = &value.kind {
+                if let Some(origins) = st.slice_buf_origin.get(name) {
+                    absorbed.extend(origins.iter().cloned());
+                }
+                if st.is_slice_freed(name) {
+                    names.push(name.clone());
+                }
+            }
+            for name in names {
+                self.emit_fn_diag(
+                    f,
+                    "E_USE_AFTER_FREE",
+                    &value.span,
+                    format!("use-after-free: `{}` was already released before being stored", name),
+                    Some(format!("`{}` live", name)),
+                    None,
+                    "move each buffer into exactly one droppable owner".to_string(),
+                );
+            }
+        }
+        for name in absorbed {
+            st.mark_buf_freed(&name);
+        }
+    }
+
+    fn drop_may_free(&self, ty: &Type, depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        if let Type::Struct(n) | Type::Enum(n) = ty {
+            if let Some(decl) = self.drop_info.decl(n) {
+                if decl.effects.iter().any(|e| e == "mem" || e == "raw_mem") {
+                    return true;
+                }
+            }
+        }
+        let members: Vec<Type> = match ty {
+            Type::Struct(n) => self.structs.get(n).into_iter().flatten().map(|(_, t, _)| t.clone()).collect(),
+            Type::Enum(n) => self.enums.get(n).into_iter().flat_map(|m| m.values().filter_map(|v| v.payload.clone())).collect(),
+            _ => Vec::new(),
+        };
+        members
+            .iter()
+            .any(|m| self.drop_info.needs_drop(m) && self.drop_may_free(m, depth + 1))
+    }
 }

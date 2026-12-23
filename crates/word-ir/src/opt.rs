@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ir::{
-    BlockId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrRetTy, IrType, IrUnOp, MemWidth,
-    SlotId, Terminator, ValueId,
+    eval_cast, BlockId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrRetTy, IrType, IrUnOp,
+    MemWidth, SlotId, Terminator, ValueId,
 };
 
 const MAX_OPT_ITERS: usize = 64;
@@ -82,7 +82,16 @@ fn rewrite_inst_uses(inst: &mut Inst, alias: &BTreeMap<ValueId, ValueId>) -> boo
         Inst::ConstInt { .. }
         | Inst::StrPtr { .. }
         | Inst::SlotAddr { .. }
-        | Inst::SRetAddr { .. } => {}
+        | Inst::SRetAddr { .. }
+        | Inst::ConstFloat { .. } => {}
+        Inst::Cast { val, .. } => {
+            rw(val);
+        }
+        Inst::ExternCall { args, .. } => {
+            for arg in args {
+                rw(arg);
+            }
+        }
         Inst::BinOp { lhs, rhs, .. } => {
             rw(lhs);
             rw(rhs);
@@ -177,8 +186,83 @@ fn rewrite_func_aliases(func: &mut IrFunc, alias: &BTreeMap<ValueId, ValueId>) -
     changed
 }
 
+fn collect_float_consts(func: &IrFunc) -> BTreeMap<ValueId, u64> {
+    func.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|inst| match *inst {
+            Inst::ConstFloat { dst, bits, .. } => Some((dst, bits)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Bit-exact float folding. NaN results are left to the target, whose default
+/// NaN payload may differ from the host's.
+fn fold_float(op: IrBinOp, ty: IrType, a: u64, b: u64) -> Option<FoldedFloat> {
+    macro_rules! fold {
+        ($x:expr, $y:expr) => {{
+            let (x, y) = ($x, $y);
+            let arith = match op {
+                IrBinOp::FAdd => x + y,
+                IrBinOp::FSub => x - y,
+                IrBinOp::FMul => x * y,
+                IrBinOp::FDiv => x / y,
+                IrBinOp::FEq => return Some(FoldedFloat::Bool(x == y)),
+                IrBinOp::FNe => return Some(FoldedFloat::Bool(x != y)),
+                IrBinOp::FLt => return Some(FoldedFloat::Bool(x < y)),
+                IrBinOp::FLe => return Some(FoldedFloat::Bool(x <= y)),
+                IrBinOp::FGt => return Some(FoldedFloat::Bool(x > y)),
+                IrBinOp::FGe => return Some(FoldedFloat::Bool(x >= y)),
+                _ => return None,
+            };
+            (!arith.is_nan()).then(|| FoldedFloat::Bits(arith.to_bits() as u64))
+        }};
+    }
+    match ty {
+        IrType::F32 => fold!(f32::from_bits(a as u32), f32::from_bits(b as u32)),
+        IrType::F64 => fold!(f64::from_bits(a), f64::from_bits(b)),
+        _ => None,
+    }
+}
+
+enum FoldedFloat {
+    Bits(u64),
+    Bool(bool),
+}
+
+fn fold_unsigned(op: IrBinOp, a: i64, b: i64) -> Option<i64> {
+    let (x, y) = (a as u64, b as u64);
+    let v = match op {
+        IrBinOp::Add => x.checked_add(y)?,
+        IrBinOp::Sub => x.checked_sub(y)?,
+        IrBinOp::Mul => x.checked_mul(y)?,
+        IrBinOp::Div => x.checked_div(y)?,
+        IrBinOp::Mod => x.checked_rem(y)?,
+        IrBinOp::Lt => (x < y) as u64,
+        IrBinOp::Le => (x <= y) as u64,
+        IrBinOp::Gt => (x > y) as u64,
+        IrBinOp::Ge => (x >= y) as u64,
+        IrBinOp::Min => x.min(y),
+        IrBinOp::Max => x.max(y),
+        IrBinOp::SatSub => x.saturating_sub(y),
+        _ => return fold_binop(op, a, b),
+    };
+    Some(v as i64)
+}
+
 fn fold_binop(op: IrBinOp, a: i64, b: i64) -> Option<i64> {
     match op {
+        IrBinOp::FAdd
+        | IrBinOp::FSub
+        | IrBinOp::FMul
+        | IrBinOp::FDiv
+        | IrBinOp::FEq
+        | IrBinOp::FNe
+        | IrBinOp::FLt
+        | IrBinOp::FLe
+        | IrBinOp::FGt
+        | IrBinOp::FGe => None,
         IrBinOp::Add => a.checked_add(b),
         IrBinOp::Sub => a.checked_sub(b),
         IrBinOp::Mul => a.checked_mul(b),
@@ -232,6 +316,7 @@ fn fold_unop(op: IrUnOp, v: i64) -> Option<i64> {
     match op {
         IrUnOp::Neg => v.checked_neg(),
         IrUnOp::Not => Some(if v == 0 { 1 } else { 0 }),
+        IrUnOp::FNeg => None,
     }
 }
 
@@ -340,12 +425,23 @@ fn simplify_binop(
                 return Some(AlgebraicSimplification::Const(0));
             }
         }
+        IrBinOp::FAdd
+        | IrBinOp::FSub
+        | IrBinOp::FMul
+        | IrBinOp::FDiv
+        | IrBinOp::FEq
+        | IrBinOp::FNe
+        | IrBinOp::FLt
+        | IrBinOp::FLe
+        | IrBinOp::FGt
+        | IrBinOp::FGe => {}
     }
     None
 }
 
 fn fold_and_simplify_func(func: &mut IrFunc) -> bool {
     let mut const_map = collect_consts(func);
+    let mut float_map = collect_float_consts(func);
     let mut alias: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     let mut changed = false;
 
@@ -363,11 +459,87 @@ fn fold_and_simplify_func(func: &mut IrFunc) -> bool {
                     const_map.insert(dst, val);
                     new_insts.push(inst);
                 }
+                Inst::ConstFloat { dst, bits, .. } => {
+                    float_map.insert(dst, bits);
+                    new_insts.push(inst);
+                }
+                Inst::Cast { dst, val, from, to } => {
+                    let source = if from.is_float() {
+                        float_map.get(&val).map(|&b| b as i64)
+                    } else {
+                        const_map.get(&val).copied()
+                    };
+                    if let Some(c) = source {
+                        let out = eval_cast(c, from, to);
+                        let nan = match to {
+                            IrType::F32 => f32::from_bits(out as u32).is_nan(),
+                            IrType::F64 => f64::from_bits(out as u64).is_nan(),
+                            _ => false,
+                        };
+                        if to.is_float() && !nan {
+                            let bits = out as u64;
+                            float_map.insert(dst, bits);
+                            new_insts.push(Inst::ConstFloat { dst, bits, ty: to });
+                            changed = true;
+                            continue;
+                        }
+                        if !to.is_float() {
+                            const_map.insert(dst, out);
+                            new_insts.push(Inst::ConstInt {
+                                dst,
+                                val: out,
+                                ty: to,
+                            });
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    new_insts.push(Inst::Cast { dst, val, from, to });
+                }
+                Inst::BinOp { dst, op, lhs, rhs } if op.is_float() => {
+                    let operands = float_map.get(&lhs).zip(float_map.get(&rhs));
+                    let folded = operands.and_then(|(&a, &b)| {
+                        fold_float(op, value_type(func, lhs)?, a, b)
+                    });
+                    match (folded, value_type(func, dst)) {
+                        (Some(FoldedFloat::Bits(bits)), Some(ty)) => {
+                            float_map.insert(dst, bits);
+                            new_insts.push(Inst::ConstFloat { dst, bits, ty });
+                            changed = true;
+                        }
+                        (Some(FoldedFloat::Bool(b)), Some(ty)) => {
+                            const_map.insert(dst, b as i64);
+                            new_insts.push(Inst::ConstInt {
+                                dst,
+                                val: b as i64,
+                                ty,
+                            });
+                            changed = true;
+                        }
+                        _ => new_insts.push(inst),
+                    }
+                }
+                Inst::UnOp {
+                    dst,
+                    op: IrUnOp::FNeg,
+                    val,
+                } => match (float_map.get(&val).copied(), value_type(func, dst)) {
+                    (Some(c), Some(ty)) => {
+                        let sign = if ty == IrType::F32 { 1u64 << 31 } else { 1u64 << 63 };
+                        let bits = c ^ sign;
+                        float_map.insert(dst, bits);
+                        new_insts.push(Inst::ConstFloat { dst, bits, ty });
+                        changed = true;
+                    }
+                    _ => new_insts.push(inst),
+                },
                 Inst::BinOp { dst, op, lhs, rhs } => {
+                    let unsigned = value_type(func, lhs).is_some_and(IrType::is_unsigned64);
                     let lc = const_map.get(&lhs).copied();
                     let rc = const_map.get(&rhs).copied();
                     if let (Some(a), Some(b), Some(ty)) = (lc, rc, value_type(func, dst)) {
-                        if let Some(val) = fold_binop(op, a, b) {
+                        let fold = if unsigned { fold_unsigned } else { fold_binop };
+                        if let Some(val) = fold(op, a, b) {
                             const_map.insert(dst, val);
                             new_insts.push(Inst::ConstInt { dst, val, ty });
                             changed = true;
@@ -513,9 +685,22 @@ fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
 }
 
 fn width_bytes(width: MemWidth) -> i64 {
+    width.bytes() as i64
+}
+
+/// Whether a value of type `ty` survives a store/load round trip at `width`.
+fn width_matches(width: MemWidth, ty: IrType) -> bool {
     match width {
-        MemWidth::U8 => 1,
-        MemWidth::I64 => 8,
+        MemWidth::I64 => true,
+        MemWidth::U64 => ty.is_unsigned64(),
+        MemWidth::I8 => ty == IrType::I8,
+        MemWidth::U8 => false,
+        MemWidth::I16 => ty == IrType::I16,
+        MemWidth::U16 => ty == IrType::U16,
+        MemWidth::I32 => ty == IrType::I32,
+        MemWidth::U32 => ty == IrType::U32,
+        MemWidth::F32 => ty == IrType::F32,
+        MemWidth::F64 => ty == IrType::F64,
     }
 }
 
@@ -584,18 +769,9 @@ fn forward_local_stores(func: &mut IrFunc) -> bool {
                             if let Some(&(stored_w, stored_val)) = slot_state.get(&(slot, offset)) {
                                 if stored_w == width {
                                     let resolved = resolve_alias(&alias, stored_val);
+                                    let natural = value_type(func, dst)
+                                        .is_some_and(|t| width_matches(width, t));
                                     match width {
-                                        MemWidth::I64 => {
-                                            if resolved != dst
-                                                && value_type(func, dst).is_some()
-                                                && value_type(func, dst)
-                                                    == value_type(func, resolved)
-                                            {
-                                                alias.insert(dst, resolved);
-                                                changed = true;
-                                                continue;
-                                            }
-                                        }
                                         MemWidth::U8 => {
                                             if let (Some(&c), Some(ty)) =
                                                 (const_map.get(&resolved), value_type(func, dst))
@@ -611,6 +787,18 @@ fn forward_local_stores(func: &mut IrFunc) -> bool {
                                                 continue;
                                             }
                                         }
+                                        _ if natural => {
+                                            if resolved != dst
+                                                && value_type(func, dst).is_some()
+                                                && value_type(func, dst)
+                                                    == value_type(func, resolved)
+                                            {
+                                                alias.insert(dst, resolved);
+                                                changed = true;
+                                                continue;
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -626,7 +814,8 @@ fn forward_local_stores(func: &mut IrFunc) -> bool {
                 Inst::MemCopy { .. }
                 | Inst::MemZero { .. }
                 | Inst::Call { .. }
-                | Inst::Intrinsic { .. } => {
+                | Inst::Intrinsic { .. }
+                | Inst::ExternCall { .. } => {
                     slot_state.clear();
                     new_insts.push(inst);
                 }
@@ -954,6 +1143,17 @@ fn recompute_used_intrinsics(module: &mut IrModule) {
         }
     }
     module.used_intrinsics = used;
+    let called: BTreeSet<&str> = module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .filter_map(|inst| match inst {
+            Inst::ExternCall { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    module.externs.retain(|e| called.contains(e.name.as_str()));
 }
 
 #[cfg(test)]
@@ -986,6 +1186,7 @@ mod tests {
             layouts: TypeLayouts::default(),
             consts: ConstEnv::default(),
             used_intrinsics,
+            externs: Vec::new(),
         }
     }
 
@@ -1007,6 +1208,8 @@ mod tests {
             blocks,
             value_types,
             leaf_const_ret: None,
+            is_extern_c: false,
+            export_name: None,
         }
     }
 

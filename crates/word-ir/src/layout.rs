@@ -1,11 +1,104 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
 
+use crate::ir::{canonical_int, eval_cast, IrType, MemWidth};
+
+/// Register type of a value of source type `ty`. Aggregates and slices map to `Ptr`;
+/// resources and payload-free enums are `I64`.
+pub fn ir_type_of(ty: &Type) -> IrType {
+    match ty {
+        Type::I8 => IrType::I8,
+        Type::I16 => IrType::I16,
+        Type::I32 => IrType::I32,
+        Type::U8 => IrType::U8,
+        Type::U16 => IrType::U16,
+        Type::U32 => IrType::U32,
+        Type::U64 => IrType::U64,
+        Type::Usize => IrType::Usize,
+        Type::F32 => IrType::F32,
+        Type::F64 => IrType::F64,
+        Type::Bool => IrType::Bool,
+        Type::Unit => IrType::Unit,
+        Type::Slice(_) | Type::Array(_, _) | Type::NamedArray(_, _) | Type::Struct(_) => IrType::Ptr,
+        _ => IrType::I64,
+    }
+}
+
+/// Memory width of a scalar stored as `ty`. `Bool`, `Unit`, resources and
+/// payload-free enums occupy an 8-byte slot.
+pub fn mem_width_of(ty: &Type) -> MemWidth {
+    match ir_type_of(ty) {
+        IrType::I8 => MemWidth::I8,
+        IrType::I16 => MemWidth::I16,
+        IrType::I32 => MemWidth::I32,
+        IrType::U8 => MemWidth::U8,
+        IrType::U16 => MemWidth::U16,
+        IrType::U32 => MemWidth::U32,
+        IrType::U64 | IrType::Usize => MemWidth::U64,
+        IrType::F32 => MemWidth::F32,
+        IrType::F64 => MemWidth::F64,
+        _ => MemWidth::I64,
+    }
+}
+
+fn scalar_size(ty: &Type) -> Option<i32> {
+    match ty {
+        Type::Struct(_)
+        | Type::Enum(_)
+        | Type::Slice(_)
+        | Type::Array(_, _)
+        | Type::NamedArray(_, _)
+        | Type::Generic { .. }
+        | Type::TypeParam(_)
+        | Type::Infer => None,
+        _ => Some(mem_width_of(ty).bytes() as i32),
+    }
+}
+
+/// True for expressions made only of numeric literals, which adapt to their context.
+pub fn is_numeric_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) => true,
+        ExprKind::UnOp(UnOp::Neg, x) => is_numeric_literal(x),
+        ExprKind::BinOp(op, l, r) => {
+            is_arithmetic(*op) && is_numeric_literal(l) && is_numeric_literal(r)
+        }
+        _ => false,
+    }
+}
+
+fn is_arithmetic(op: BinOp) -> bool {
+    !matches!(
+        op,
+        BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or
+    )
+}
+
+fn has_float_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Float(_) => true,
+        ExprKind::UnOp(_, x) => has_float_literal(x),
+        ExprKind::BinOp(_, l, r) => has_float_literal(l) || has_float_literal(r),
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ConstEnv {
     pub ints: BTreeMap<String, i64>,
     pub bools: BTreeMap<String, bool>,
     pub strs: BTreeMap<String, String>,
+    /// Float constants as raw bits in the representation of their declared type.
+    pub floats: BTreeMap<String, u64>,
+    /// Declared type of every constant.
+    pub types: BTreeMap<String, Type>,
 }
 
 impl ConstEnv {
@@ -29,6 +122,7 @@ enum ConstVal {
     Int(i64),
     Bool(bool),
     Str(String),
+    Float(f64),
 }
 
 impl ConstVal {
@@ -37,7 +131,24 @@ impl ConstVal {
             ConstVal::Int(v) => Ok(*v),
             ConstVal::Bool(b) => Ok(if *b { 1 } else { 0 }),
             ConstVal::Str(_) => Err("codegen: cannot use string const as integer".to_string()),
+            ConstVal::Float(_) => Err("codegen: cannot use float const as integer".to_string()),
         }
+    }
+
+    fn as_f64(&self) -> Result<f64, String> {
+        match self {
+            ConstVal::Float(f) => Ok(*f),
+            ConstVal::Int(v) => Ok(*v as f64),
+            _ => Err("codegen: expected a numeric const".to_string()),
+        }
+    }
+}
+
+fn round_to(ty: &Type, f: f64) -> f64 {
+    if *ty == Type::F32 {
+        f as f32 as f64
+    } else {
+        f
     }
 }
 
@@ -98,6 +209,15 @@ pub fn validate_program_ast(program: &Program) -> Result<(), String> {
         validate_type(&f.ret_ty)?;
         validate_stmts(&f.body)?;
     }
+    for f in &program.extern_fns {
+        for p in &f.params {
+            validate_type(&p.ty)?;
+        }
+        validate_type(&f.ret_ty)?;
+    }
+    for d in &program.drops {
+        validate_stmts(&d.body)?;
+    }
     Ok(())
 }
 
@@ -108,6 +228,10 @@ fn validate_type(ty: &Type) -> Result<(), String> {
             name
         )),
         Type::Array(elem, _) | Type::Slice(elem) => validate_type(elem),
+        Type::Generic { .. } | Type::TypeParam(_) => Err(format!(
+            "codegen: generic type '{}' survived monomorphization",
+            ty.display()
+        )),
         _ => Ok(()),
     }
 }
@@ -188,6 +312,10 @@ fn validate_expr(expr: &Expr) -> Result<(), String> {
             validate_expr(r)
         }
         ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) => validate_expr(x),
+        ExprKind::Cast(x, ty) => {
+            validate_type(ty)?;
+            validate_expr(x)
+        }
         ExprKind::Index(a, i) => {
             validate_expr(a)?;
             validate_expr(i)
@@ -236,7 +364,26 @@ pub fn eval_program_consts(
         let val = resolved
             .get(&c.name)
             .ok_or_else(|| format!("codegen: unresolved const '{}'", c.name))?;
+        env.types.insert(c.name.clone(), c.ty.clone());
         match (&c.ty, val) {
+            (Type::F32, ConstVal::Float(f)) => {
+                env.floats.insert(c.name.clone(), (*f as f32).to_bits() as u64);
+            }
+            (Type::F64, ConstVal::Float(f)) => {
+                env.floats.insert(c.name.clone(), f.to_bits());
+            }
+            (Type::F32, ConstVal::Int(n)) => {
+                env.floats.insert(c.name.clone(), (*n as f32).to_bits() as u64);
+            }
+            (Type::F64, ConstVal::Int(n)) => {
+                env.floats.insert(c.name.clone(), (*n as f64).to_bits());
+            }
+            (_, ConstVal::Float(_)) => {
+                return Err(format!(
+                    "codegen: float value for non-float const '{}'",
+                    c.name
+                ));
+            }
             (Type::Bool, ConstVal::Bool(b)) => {
                 env.bools.insert(c.name.clone(), *b);
             }
@@ -255,7 +402,17 @@ pub fn eval_program_consts(
             (_, ConstVal::Str(s)) => {
                 env.strs.insert(c.name.clone(), s.clone());
             }
-            (_, ConstVal::Int(n)) => {
+            (ty, ConstVal::Int(n)) => {
+                if let Some((lo, hi)) = ty.int_bounds() {
+                    if (*n as i128) < lo || (*n as i128) > hi {
+                        return Err(format!(
+                            "codegen: const '{}' of type {} out of range: {}",
+                            c.name,
+                            ty.display(),
+                            n
+                        ));
+                    }
+                }
                 env.ints.insert(c.name.clone(), *n);
             }
             (_, ConstVal::Bool(b)) => {
@@ -282,7 +439,7 @@ fn resolve_const_decl(
     let decl = decls
         .get(name)
         .ok_or_else(|| format!("codegen: unknown const '{}'", name))?;
-    let val = eval_const_decl_expr(&decl.value, decls, enums, resolved, visiting)?;
+    let val = eval_const_decl_expr(&decl.value, &decl.ty, decls, enums, resolved, visiting)?;
     visiting.remove(name);
     resolved.insert(name.to_string(), val.clone());
     Ok(val)
@@ -290,12 +447,30 @@ fn resolve_const_decl(
 
 fn eval_const_decl_expr(
     e: &Expr,
+    want: &Type,
     decls: &BTreeMap<String, &ConstDecl>,
     enums: &BTreeMap<String, BTreeMap<String, i64>>,
     resolved: &mut BTreeMap<String, ConstVal>,
     visiting: &mut BTreeSet<String>,
 ) -> Result<ConstVal, String> {
     match &e.kind {
+        ExprKind::Float(bits) => Ok(ConstVal::Float(round_to(want, f64::from_bits(*bits)))),
+        ExprKind::Cast(x, to) => {
+            let v = eval_const_decl_expr(x, to, decls, enums, resolved, visiting)?;
+            if to.is_float() {
+                return Ok(ConstVal::Float(round_to(to, v.as_f64()?)));
+            }
+            if !to.is_integer() {
+                return Err(format!("codegen: unsupported const cast to {}", to.display()));
+            }
+            let out = match v {
+                ConstVal::Float(f) => {
+                    eval_cast(f.to_bits() as i64, IrType::F64, ir_type_of(to))
+                }
+                other => canonical_int(other.as_i64()?, ir_type_of(to)),
+            };
+            Ok(ConstVal::Int(out))
+        }
         ExprKind::Int(n) => Ok(ConstVal::Int(*n)),
         ExprKind::Bool(b) => Ok(ConstVal::Bool(*b)),
         ExprKind::Str(s) => Ok(ConstVal::Str(s.clone())),
@@ -303,6 +478,7 @@ fn eval_const_decl_expr(
             enum_name,
             variant,
             payload,
+            ..
         } => {
             if payload.is_some() {
                 return Err(format!(
@@ -321,39 +497,67 @@ fn eval_const_decl_expr(
         }
         ExprKind::Var(name) => resolve_const_decl(name, decls, enums, resolved, visiting),
         ExprKind::UnOp(UnOp::Neg, x) => {
-            let v = eval_const_decl_expr(x, decls, enums, resolved, visiting)?.as_i64()?;
+            let inner = eval_const_decl_expr(x, want, decls, enums, resolved, visiting)?;
+            if let ConstVal::Float(f) = inner {
+                return Ok(ConstVal::Float(-f));
+            }
+            let v = inner.as_i64()?;
             let res = v
                 .checked_neg()
                 .ok_or_else(|| "codegen: integer overflow in const negation".to_string())?;
             Ok(ConstVal::Int(res))
         }
         ExprKind::UnOp(UnOp::Not, x) => {
-            let v = eval_const_decl_expr(x, decls, enums, resolved, visiting)?;
+            let v = eval_const_decl_expr(x, want, decls, enums, resolved, visiting)?;
             match v {
                 ConstVal::Bool(b) => Ok(ConstVal::Bool(!b)),
                 ConstVal::Int(n) => Ok(ConstVal::Bool(n == 0)),
                 ConstVal::Str(_) => Err("codegen: cannot apply '!' to string const".to_string()),
+                ConstVal::Float(_) => Err("codegen: cannot apply '!' to float const".to_string()),
             }
         }
         ExprKind::BinOp(BinOp::And, l, r) => {
-            let lv = eval_const_decl_expr(l, decls, enums, resolved, visiting)?.as_i64()?;
+            let lv = eval_const_decl_expr(l, want, decls, enums, resolved, visiting)?.as_i64()?;
             if lv == 0 {
                 return Ok(ConstVal::Bool(false));
             }
-            let rv = eval_const_decl_expr(r, decls, enums, resolved, visiting)?.as_i64()?;
+            let rv = eval_const_decl_expr(r, want, decls, enums, resolved, visiting)?.as_i64()?;
             Ok(ConstVal::Bool(rv != 0))
         }
         ExprKind::BinOp(BinOp::Or, l, r) => {
-            let lv = eval_const_decl_expr(l, decls, enums, resolved, visiting)?.as_i64()?;
+            let lv = eval_const_decl_expr(l, want, decls, enums, resolved, visiting)?.as_i64()?;
             if lv != 0 {
                 return Ok(ConstVal::Bool(true));
             }
-            let rv = eval_const_decl_expr(r, decls, enums, resolved, visiting)?.as_i64()?;
+            let rv = eval_const_decl_expr(r, want, decls, enums, resolved, visiting)?.as_i64()?;
             Ok(ConstVal::Bool(rv != 0))
         }
         ExprKind::BinOp(op, l, r) => {
-            let a = eval_const_decl_expr(l, decls, enums, resolved, visiting)?.as_i64()?;
-            let b = eval_const_decl_expr(r, decls, enums, resolved, visiting)?.as_i64()?;
+            let lv = eval_const_decl_expr(l, want, decls, enums, resolved, visiting)?;
+            let rv = eval_const_decl_expr(r, want, decls, enums, resolved, visiting)?;
+            if matches!(lv, ConstVal::Float(_)) || matches!(rv, ConstVal::Float(_)) {
+                let (a, b) = (lv.as_f64()?, rv.as_f64()?);
+                return Ok(match op {
+                    BinOp::Add => ConstVal::Float(round_to(want, a + b)),
+                    BinOp::Sub => ConstVal::Float(round_to(want, a - b)),
+                    BinOp::Mul => ConstVal::Float(round_to(want, a * b)),
+                    BinOp::Div => ConstVal::Float(round_to(want, a / b)),
+                    BinOp::Eq => ConstVal::Bool(a == b),
+                    BinOp::Ne => ConstVal::Bool(a != b),
+                    BinOp::Lt => ConstVal::Bool(a < b),
+                    BinOp::Le => ConstVal::Bool(a <= b),
+                    BinOp::Gt => ConstVal::Bool(a > b),
+                    BinOp::Ge => ConstVal::Bool(a >= b),
+                    _ => {
+                        return Err(format!(
+                            "codegen: operator '{}' is not defined on floats",
+                            op.sym()
+                        ))
+                    }
+                });
+            }
+            let a = lv.as_i64()?;
+            let b = rv.as_i64()?;
             let res = checked_binop(*op, a, b)?;
             match op {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -362,9 +566,9 @@ fn eval_const_decl_expr(
                 _ => Ok(ConstVal::Int(res)),
             }
         }
-        ExprKind::Call { callee, args } if args.len() == 2 => {
-            let a = eval_const_decl_expr(&args[0], decls, enums, resolved, visiting)?.as_i64()?;
-            let b = eval_const_decl_expr(&args[1], decls, enums, resolved, visiting)?.as_i64()?;
+        ExprKind::Call { callee, args, .. } if args.len() == 2 => {
+            let a = eval_const_decl_expr(&args[0], want, decls, enums, resolved, visiting)?.as_i64()?;
+            let b = eval_const_decl_expr(&args[1], want, decls, enums, resolved, visiting)?.as_i64()?;
             match callee.as_str() {
                 "min" => Ok(ConstVal::Int(a.min(b))),
                 "max" => Ok(ConstVal::Int(a.max(b))),
@@ -375,8 +579,8 @@ fn eval_const_decl_expr(
                 _ => Err(format!("codegen: non-const call '{}' in const expr", callee)),
             }
         }
-        ExprKind::Call { callee, args } if callee == "str.len" && args.len() == 1 => {
-            let v = eval_const_decl_expr(&args[0], decls, enums, resolved, visiting)?;
+        ExprKind::Call { callee, args, .. } if callee == "str.len" && args.len() == 1 => {
+            let v = eval_const_decl_expr(&args[0], want, decls, enums, resolved, visiting)?;
             match v {
                 ConstVal::Str(s) => Ok(ConstVal::Int(s.len() as i64)),
                 _ => Err("codegen: str.len expects a string constant".to_string()),
@@ -459,6 +663,7 @@ where
             enum_name,
             variant,
             payload: None,
+            ..
         } => enums.get(enum_name)?.get(variant).copied(),
         ExprKind::Var(name) => match lookup_local_const(name) {
             Some(Some(v)) => Some(v),
@@ -496,7 +701,7 @@ where
             let b = eval_checked_const_i64(r, enums, consts, lookup_local_const)?;
             checked_binop(*op, a, b).ok()
         }
-        ExprKind::Call { callee, args } if args.len() == 2 => {
+        ExprKind::Call { callee, args, .. } if args.len() == 2 => {
             let a = eval_checked_const_i64(&args[0], enums, consts, lookup_local_const)?;
             let b = eval_checked_const_i64(&args[1], enums, consts, lookup_local_const)?;
             match callee.as_str() {
@@ -509,7 +714,7 @@ where
                 _ => None,
             }
         }
-        ExprKind::Call { callee, args } if callee == "str.len" && args.len() == 1 => {
+        ExprKind::Call { callee, args, .. } if callee == "str.len" && args.len() == 1 => {
             match &args[0].kind {
                 ExprKind::Str(s) => Some(s.len() as i64),
                 ExprKind::Var(name) if lookup_local_const(name).is_none() => {
@@ -614,7 +819,8 @@ impl TypeLayouts {
 
     pub fn is_scalar8_type(&self, ty: &Type) -> bool {
         match ty {
-            Type::I64 | Type::Bool | Type::Unit | Type::Resource { .. } => true,
+            Type::I64 | Type::U64 | Type::Usize | Type::F64 => true,
+            Type::Bool | Type::Unit | Type::Resource { .. } => true,
             Type::Enum(name) => !self.is_payload_enum(name),
             _ => false,
         }
@@ -749,9 +955,10 @@ impl TypeLayouts {
         computed_enums: &mut BTreeMap<String, EnumLayout>,
         visiting: &mut BTreeSet<String>,
     ) -> Result<(i32, i32), String> {
+        if let Some(size) = scalar_size(ty) {
+            return Ok((size, size));
+        }
         match ty {
-            Type::U8 => Ok((1, 1)),
-            Type::I64 | Type::Bool | Type::Unit | Type::Resource { .. } => Ok((8, 8)),
             Type::Enum(ename) => {
                 if let Some(l) = Self::compute_enum(
                     ename,
@@ -798,13 +1005,15 @@ impl TypeLayouts {
                 )?;
                 Ok((l.size, l.align))
             }
+            _ => Err(format!("codegen: unsupported type '{}'", ty.display())),
         }
     }
 
     pub fn type_size(&self, ty: &Type) -> Result<i32, String> {
+        if let Some(size) = scalar_size(ty) {
+            return Ok(size);
+        }
         match ty {
-            Type::U8 => Ok(1),
-            Type::I64 | Type::Bool | Type::Unit | Type::Resource { .. } => Ok(8),
             Type::Enum(ename) => Ok(self.enums.get(ename).map(|l| l.total_size).unwrap_or(8)),
             Type::Slice(_) => Ok(16),
             Type::NamedArray(_, name) => Err(format!(
@@ -824,6 +1033,7 @@ impl TypeLayouts {
                 .get(sname)
                 .map(|l| l.size)
                 .ok_or_else(|| format!("codegen: unknown struct '{}'", sname)),
+            _ => Err(format!("codegen: unsupported type '{}'", ty.display())),
         }
     }
 
@@ -889,8 +1099,15 @@ pub fn infer_expr_type_with_env(
     layouts: &TypeLayouts,
     consts: &ConstEnv,
 ) -> Option<Type> {
+    let infer = |e: &Expr| infer_expr_type_with_env(e, fn_sigs, var_tys, layouts, consts);
     match &expr.kind {
         ExprKind::Int(_) => Some(Type::I64),
+        ExprKind::Float(_) => Some(Type::F64),
+        ExprKind::Cast(_, ty) => Some(ty.clone()),
+        ExprKind::UnOp(UnOp::Neg, x) => Some(match infer(x) {
+            Some(Type::U8) | None => Type::I64,
+            Some(ty) => ty,
+        }),
         ExprKind::Bool(_) => Some(Type::Bool),
         ExprKind::Str(_) => Some(Type::Slice(Box::new(Type::U8))),
         ExprKind::Unit => Some(Type::Unit),
@@ -910,6 +1127,12 @@ pub fn infer_expr_type_with_env(
             if consts.bools.contains_key(name) {
                 return Some(Type::Bool);
             }
+            if let Some(ty) = consts.types.get(name) {
+                return Some(match ty {
+                    Type::U8 => Type::I64,
+                    other => other.clone(),
+                });
+            }
             if consts.ints.contains_key(name) {
                 return Some(Type::I64);
             }
@@ -917,7 +1140,9 @@ pub fn infer_expr_type_with_env(
         }
         ExprKind::ArrayLit(elems) => {
             let elem_ty = elems
-                .first()
+                .iter()
+                .find(|e| !is_numeric_literal(e))
+                .or_else(|| elems.first())
                 .and_then(|e| infer_expr_type_with_env(e, fn_sigs, var_tys, layouts, consts))
                 .unwrap_or(Type::I64);
             Some(Type::Array(Box::new(elem_ty), elems.len()))
@@ -951,9 +1176,20 @@ pub fn infer_expr_type_with_env(
             | BinOp::Ge
             | BinOp::And
             | BinOp::Or => Some(Type::Bool),
-            _ => Some(Type::I64),
+            _ => {
+                let ExprKind::BinOp(_, l, r) = &expr.kind else {
+                    return None;
+                };
+                let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+                Some(common_result_type(l, r, shift, &infer))
+            }
         },
-        ExprKind::Call { callee, args } => match callee.as_str() {
+        ExprKind::Call { callee, args, .. } => match callee.as_str() {
+            "min" | "max" | "sat_sub" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+                if args.len() == 2 && !fn_sigs.contains_key(callee) =>
+            {
+                Some(common_result_type(&args[0], &args[1], false, &infer))
+            }
             "slice.from_buf" | "slice.from_str" => Some(Type::Slice(Box::new(Type::U8))),
             "slice.from_array" => {
                 let arg_ty = args
@@ -995,6 +1231,43 @@ pub fn infer_expr_type_with_env(
     }
 }
 
+fn common_result_type(
+    l: &Expr,
+    r: &Expr,
+    shift: bool,
+    infer: &dyn Fn(&Expr) -> Option<Type>,
+) -> Type {
+    let widen = |t: Type| if t == Type::U8 { Type::I64 } else { t };
+    let (ll, rl) = (is_numeric_literal(l), is_numeric_literal(r));
+    if ll && (rl || shift) {
+        return if has_float_literal(l) || has_float_literal(r) {
+            Type::F64
+        } else {
+            Type::I64
+        };
+    }
+    let lt = || infer(l).unwrap_or(Type::I64);
+    let rt = || infer(r).unwrap_or(Type::I64);
+    if shift || rl {
+        return widen(lt());
+    }
+    if ll {
+        return widen(rt());
+    }
+    let (a, b) = (lt(), rt());
+    if a == b {
+        return widen(a);
+    }
+    if matches!(a, Type::U8 | Type::I64) && matches!(b, Type::U8 | Type::I64) {
+        return Type::I64;
+    }
+    if a.can_widen_to(&b) {
+        b
+    } else {
+        a
+    }
+}
+
 /// DX Fix #2: Infers the real type of an untyped `let` binding (which the parser defaults to `Type::I64`)
 /// from `Call` return types, `FieldAccess`, `EnumVariant`, `StructLit`, `Var`, `slice.*` builtins, etc.
 pub fn infer_effective_let_type(
@@ -1005,20 +1278,12 @@ pub fn infer_effective_let_type(
     layouts: &TypeLayouts,
     consts: &ConstEnv,
 ) -> Type {
-    if *declared_ty != Type::I64 {
+    if *declared_ty != Type::Infer {
         return declared_ty.clone();
     }
     match infer_expr_type_with_env(value, fn_sigs, var_tys, layouts, consts) {
-        Some(
-            ty @ (Type::Struct(_)
-            | Type::Enum(_)
-            | Type::Slice(_)
-            | Type::Bool
-            | Type::U8
-            | Type::Array(_, _)
-            | Type::Resource { .. }),
-        ) => ty,
-        _ => Type::I64,
+        Some(Type::U8) | Some(Type::Infer) | None => Type::I64,
+        Some(ty) => ty,
     }
 }
 
@@ -1052,47 +1317,53 @@ pub fn infer_effective_let_match_type(
     layouts: &TypeLayouts,
     consts: &ConstEnv,
 ) -> Type {
-    if *declared_ty != Type::I64 {
+    if *declared_ty != Type::Infer {
         return declared_ty.clone();
     }
+    let mut literal_ty = None;
     for arm in arms {
         let mut arm_vars = var_tys.clone();
         if let Some((bname, bty)) = resolve_match_arm_binding_type(arm, layouts) {
             arm_vars.insert(bname, bty);
         }
-        if let Some((last, prefix)) = arm.body.split_last() {
-            for s in prefix {
-                match &s.kind {
-                    StmtKind::Let {
-                        name, ty, value, ..
-                    } => {
-                        let eff = infer_effective_let_type(
-                            ty, value, fn_sigs, &arm_vars, layouts, consts,
-                        );
-                        arm_vars.insert(name.clone(), eff);
-                    }
-                    StmtKind::LetMatch {
-                        name, ty, arms, ..
-                    } => {
-                        let eff = infer_effective_let_match_type(
-                            ty, arms, fn_sigs, &arm_vars, layouts, consts,
-                        );
-                        arm_vars.insert(name.clone(), eff);
-                    }
-                    _ => {}
+        let Some((last, prefix)) = arm.body.split_last() else {
+            continue;
+        };
+        for s in prefix {
+            match &s.kind {
+                StmtKind::Let {
+                    name, ty, value, ..
+                } => {
+                    let eff = infer_effective_let_type(
+                        ty, value, fn_sigs, &arm_vars, layouts, consts,
+                    );
+                    arm_vars.insert(name.clone(), eff);
                 }
+                StmtKind::LetMatch { name, ty, arms, .. } => {
+                    let eff = infer_effective_let_match_type(
+                        ty, arms, fn_sigs, &arm_vars, layouts, consts,
+                    );
+                    arm_vars.insert(name.clone(), eff);
+                }
+                _ => {}
             }
-            if let StmtKind::Expr(val) = &last.kind {
-                return infer_effective_let_type(
-                    declared_ty,
-                    val,
-                    fn_sigs,
-                    &arm_vars,
-                    layouts,
-                    consts,
-                );
+        }
+        if let StmtKind::Expr(val) = &last.kind {
+            let ty = infer_effective_let_type(
+                declared_ty,
+                val,
+                fn_sigs,
+                &arm_vars,
+                layouts,
+                consts,
+            );
+            if !is_numeric_literal(val) {
+                return ty;
+            }
+            if literal_ty.is_none() || ty == Type::F64 {
+                literal_ty = Some(ty);
             }
         }
     }
-    declared_ty.clone()
+    literal_ty.unwrap_or(Type::I64)
 }

@@ -3,6 +3,7 @@ pub use word_codegen_aarch64::macho64;
 pub use word_codegen_pe64 as pe64;
 pub use word_codegen_wasm as wasm;
 pub use word_codegen_x64 as x64;
+pub use word_ir as ir;
 pub use word_ir::c_header;
 
 #[allow(unused_imports)]
@@ -15,6 +16,9 @@ pub(crate) use word_ir::layout::{
 
 #[cfg(test)]
 use word_ast::ast::*;
+
+#[cfg(test)]
+mod conformance;
 
 #[cfg(test)]
 mod tests {
@@ -60,6 +64,7 @@ mod tests {
 
     fn call(callee: &str, args: Vec<Expr>) -> Expr {
         ex(ExprKind::Call {
+            type_args: Vec::new(),
             callee: callee.to_string(),
             args,
         })
@@ -89,6 +94,9 @@ mod tests {
 
     fn func(name: &str, params: Vec<Param>, ret_ty: Type, body: Vec<Stmt>) -> FnDecl {
         FnDecl {
+            type_params: Vec::new(),
+            mono_origin: None,
+            is_extern_c: false,
             is_pub: true,
             crate_name: "main".to_string(),
             name: name.to_string(),
@@ -106,6 +114,8 @@ mod tests {
 
     fn empty_prog(functions: Vec<FnDecl>) -> Program {
         Program {
+            drops: Vec::new(),
+            extern_fns: Vec::new(),
             imports: Vec::new(),
             uses: Vec::new(),
             consts: Vec::new(),
@@ -767,10 +777,12 @@ mod tests {
                         ty: Type::Struct("Outer".to_string()),
                         refinement: None,
                         value: ex(ExprKind::StructLit {
+                            type_args: Vec::new(),
                             name: "Outer".to_string(),
                             fields: vec![(
                                 "inner".to_string(),
                                 ex(ExprKind::StructLit {
+                                    type_args: Vec::new(),
                                     name: "Inner".to_string(),
                                     fields: vec![], // uses defaults: x=10, tag=7
                                 }),
@@ -792,6 +804,7 @@ mod tests {
                         ty: Type::Enum("Status".to_string()),
                         refinement: None,
                         value: ex(ExprKind::EnumVariant {
+                            type_args: Vec::new(),
                             enum_name: "Status".to_string(),
                             variant: "NotFound".to_string(),
                             payload: None,
@@ -817,6 +830,7 @@ mod tests {
                                 BinOp::Add,
                                 bin(BinOp::Sub, var("e"), int(100)),
                                 ex(ExprKind::EnumVariant {
+                                    type_args: Vec::new(),
                                     enum_name: "Status".to_string(),
                                     variant: "Err".to_string(),
                                     payload: None,
@@ -829,6 +843,8 @@ mod tests {
         ]);
 
         prog.enums.push(EnumDecl {
+            type_params: Vec::new(),
+            mono_origin: None,
             is_pub: true,
             crate_name: "main".to_string(),
             name: "Status".to_string(),
@@ -853,6 +869,8 @@ mod tests {
         });
 
         prog.structs.push(StructDecl {
+            type_params: Vec::new(),
+            mono_origin: None,
             is_pub: true,
             crate_name: "main".to_string(),
             name: "Inner".to_string(),
@@ -862,6 +880,8 @@ mod tests {
         });
 
         prog.structs.push(StructDecl {
+            type_params: Vec::new(),
+            mono_origin: None,
             is_pub: true,
             crate_name: "main".to_string(),
             name: "Outer".to_string(),

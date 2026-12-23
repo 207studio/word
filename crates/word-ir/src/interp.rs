@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy,
-    IrType, IrUnOp, MemWidth, Terminator, ValueId,
+    canonical_int, eval_cast, BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc,
+    IrModule, IrParam, IrRetTy, IrType, IrUnOp, MemWidth, Terminator, ValueId,
 };
 
 const GUARD_END: i64 = 16;
@@ -11,6 +11,88 @@ const MAX_HEAP_BYTES: usize = 256 * 1024 * 1024;
 const MAX_STEPS: usize = 10_000_000;
 const MAX_CALL_DEPTH: usize = 512;
 
+/// Memory and stdout as seen by a registered host function.
+pub struct HostCtx<'m> {
+    mem: &'m mut LinearMem,
+    stdout: &'m mut Vec<u8>,
+}
+
+impl HostCtx<'_> {
+    pub fn read(&self, addr: i64, len: usize) -> Result<Vec<u8>, String> {
+        self.mem.read_bytes(addr, len)
+    }
+
+    pub fn write(&mut self, addr: i64, bytes: &[u8]) -> Result<(), String> {
+        self.mem.write_bytes(addr, bytes)
+    }
+
+    pub fn print(&mut self, bytes: &[u8]) {
+        self.stdout.extend_from_slice(bytes);
+    }
+}
+
+/// Raw register arguments in, raw register result out (floats as bits). The
+/// result is canonicalised to the call's return type; it is ignored for `void`.
+pub type HostFn = Box<dyn Fn(&mut HostCtx<'_>, &[i64]) -> Result<i64, String>>;
+
+/// Host implementations of `extern "C"` symbols. Registered functions take
+/// precedence over the built-ins `abs labs sqrt sin cos fabs pow`.
+#[derive(Default)]
+pub struct HostRegistry {
+    fns: BTreeMap<String, HostFn>,
+}
+
+impl HostRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register<F>(&mut self, name: &str, f: F)
+    where
+        F: Fn(&mut HostCtx<'_>, &[i64]) -> Result<i64, String> + 'static,
+    {
+        self.fns.insert(name.to_string(), Box::new(f));
+    }
+}
+
+fn builtin_extern(
+    name: &str,
+    args: &[i64],
+    arg_tys: &[IrType],
+    ret_ty: IrType,
+) -> Result<i64, String> {
+    let ints = |bits: u32| {
+        arg_tys.len() == 1
+            && args.len() == 1
+            && !arg_tys[0].is_float()
+            && arg_tys[0].bits() == bits
+            && ret_ty.bits() == bits
+    };
+    let doubles = |n: usize| {
+        args.len() == n && ret_ty == IrType::F64 && arg_tys.iter().all(|&t| t == IrType::F64)
+    };
+    let f = |i: usize| f64::from_bits(args[i] as u64);
+    let out = |v: f64| Ok(v.to_bits() as i64);
+    match name {
+        "abs" if ints(32) => Ok((args[0] as i32).wrapping_abs() as i64),
+        "labs" if ints(64) => Ok(args[0].wrapping_abs()),
+        "sqrt" if doubles(1) => out(f(0).sqrt()),
+        "sin" if doubles(1) => out(f(0).sin()),
+        "cos" if doubles(1) => out(f(0).cos()),
+        "fabs" if doubles(1) => out(f(0).abs()),
+        "pow" if doubles(2) => out(f(0).powf(f(1))),
+        "abs" | "labs" | "sqrt" | "sin" | "cos" | "fabs" | "pow" => Err(format!(
+            "interpreter: extern '{}' declared with a signature unlike its C prototype",
+            name
+        )),
+        _ => Err(format!(
+            "interpreter: no host function registered for extern '{}'",
+            name
+        )),
+    }
+}
+
+/// `Scalar` holds the raw register: canonical integers, float bits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InterpVal {
     Unit,
@@ -320,6 +402,7 @@ struct Frame<'a> {
 
 struct Interpreter<'a> {
     module: &'a IrModule,
+    hosts: Option<&'a HostRegistry>,
     mem: LinearMem,
     stdout: Vec<u8>,
     steps: usize,
@@ -330,6 +413,7 @@ impl<'a> Interpreter<'a> {
     fn new(module: &'a IrModule) -> Result<Self, String> {
         Ok(Self {
             module,
+            hosts: None,
             mem: LinearMem::new(&module.strings)?,
             stdout: Vec::new(),
             steps: 0,
@@ -699,13 +783,61 @@ impl<'a> Interpreter<'a> {
             Inst::BinOp { dst, op, lhs, rhs } => {
                 let a = get_val(vals, *lhs, func_name)?;
                 let b = get_val(vals, *rhs, func_name)?;
-                let res = eval_binop(*op, a, b)?;
+                let ty = frame
+                    .func
+                    .value_types
+                    .get(lhs.0 as usize)
+                    .copied()
+                    .unwrap_or(IrType::I64);
+                let res = eval_typed_binop(*op, ty, a, b)?;
                 set_val(vals, *dst, res);
             }
             Inst::UnOp { dst, op, val } => {
                 let v = get_val(vals, *val, func_name)?;
-                let res = eval_unop(*op, v)?;
+                let res = if *op == IrUnOp::FNeg {
+                    let f32_op = frame.func.value_types.get(val.0 as usize) == Some(&IrType::F32);
+                    v ^ if f32_op { 1i64 << 31 } else { i64::MIN }
+                } else {
+                    eval_unop(*op, v)?
+                };
                 set_val(vals, *dst, res);
+            }
+            Inst::ConstFloat { dst, bits, .. } => {
+                set_val(vals, *dst, *bits as i64);
+            }
+            Inst::Cast { dst, val, from, to } => {
+                let v = get_val(vals, *val, func_name)?;
+                set_val(vals, *dst, eval_cast(v, *from, *to));
+            }
+            Inst::ExternCall {
+                dst,
+                name,
+                args,
+                arg_tys,
+                ret_ty,
+            } => {
+                let mut argv = Vec::with_capacity(args.len());
+                for &a in args {
+                    argv.push(get_val(vals, a, func_name)?);
+                }
+                let raw = match self.hosts.and_then(|h| h.fns.get(name)) {
+                    Some(host) => {
+                        let mut ctx = HostCtx {
+                            mem: &mut self.mem,
+                            stdout: &mut self.stdout,
+                        };
+                        host(&mut ctx, &argv)?
+                    }
+                    None => builtin_extern(name, &argv, arg_tys, *ret_ty)?,
+                };
+                if let Some(d) = dst {
+                    let v = match *ret_ty {
+                        IrType::Bool => (raw as u8 != 0) as i64,
+                        IrType::F32 => raw as u32 as i64,
+                        t => canonical_int(raw, t),
+                    };
+                    set_val(vals, *d, v);
+                }
             }
             Inst::MaskU8 { dst, val } => {
                 let v = get_val(vals, *val, func_name)?;
@@ -743,15 +875,15 @@ impl<'a> Interpreter<'a> {
                 let ea = base
                     .checked_add(*offset as i64)
                     .ok_or_else(|| "interpreter: load address overflow".to_string())?;
+                let size = width.bytes();
+                let mut raw = [0u8; 8];
+                raw[..size].copy_from_slice(self.mem.read_slice(ea, size)?);
+                let bits = u64::from_le_bytes(raw);
                 let loaded = match width {
-                    MemWidth::U8 => {
-                        let b = self.mem.read_slice(ea, 1)?;
-                        b[0] as i64
-                    }
-                    MemWidth::I64 => {
-                        let b = self.mem.read_slice(ea, 8)?;
-                        i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-                    }
+                    MemWidth::I8 => bits as i8 as i64,
+                    MemWidth::I16 => bits as i16 as i64,
+                    MemWidth::I32 => bits as i32 as i64,
+                    _ => bits as i64,
                 };
                 set_val(vals, *dst, loaded);
             }
@@ -766,14 +898,8 @@ impl<'a> Interpreter<'a> {
                 let ea = base
                     .checked_add(*offset as i64)
                     .ok_or_else(|| "interpreter: store address overflow".to_string())?;
-                match width {
-                    MemWidth::U8 => {
-                        self.mem.write_bytes(ea, &[(v & 0xFF) as u8])?;
-                    }
-                    MemWidth::I64 => {
-                        self.mem.write_bytes(ea, &v.to_le_bytes())?;
-                    }
-                }
+                self.mem
+                    .write_bytes(ea, &v.to_le_bytes()[..width.bytes()])?;
             }
             Inst::MemCopy { dst, src, size } => {
                 if *size < 0 {
@@ -1139,6 +1265,69 @@ fn eval_binop(op: IrBinOp, lhs: i64, rhs: i64) -> Result<i64, String> {
         IrBinOp::WrappingAdd => Ok(lhs.wrapping_add(rhs)),
         IrBinOp::WrappingSub => Ok(lhs.wrapping_sub(rhs)),
         IrBinOp::WrappingMul => Ok(lhs.wrapping_mul(rhs)),
+        IrBinOp::FAdd
+        | IrBinOp::FSub
+        | IrBinOp::FMul
+        | IrBinOp::FDiv
+        | IrBinOp::FEq
+        | IrBinOp::FNe
+        | IrBinOp::FLt
+        | IrBinOp::FLe
+        | IrBinOp::FGt
+        | IrBinOp::FGe => Err(format!("interpreter: float op {:?} on integers", op)),
+    }
+}
+
+fn eval_typed_binop(op: IrBinOp, ty: IrType, lhs: i64, rhs: i64) -> Result<i64, String> {
+    if op.is_float() {
+        return eval_float_binop(op, ty, lhs, rhs);
+    }
+    if !ty.is_unsigned64() {
+        return eval_binop(op, lhs, rhs);
+    }
+    let (a, b) = (lhs as u64, rhs as u64);
+    let overflow = || format!("interpreter: unsigned overflow or division by zero in {:?}", op);
+    let v = match op {
+        IrBinOp::Add => a.checked_add(b).ok_or_else(overflow)?,
+        IrBinOp::Sub => a.checked_sub(b).ok_or_else(overflow)?,
+        IrBinOp::Mul => a.checked_mul(b).ok_or_else(overflow)?,
+        IrBinOp::Div => a.checked_div(b).ok_or_else(overflow)?,
+        IrBinOp::Mod => a.checked_rem(b).ok_or_else(overflow)?,
+        IrBinOp::Lt => (a < b) as u64,
+        IrBinOp::Le => (a <= b) as u64,
+        IrBinOp::Gt => (a > b) as u64,
+        IrBinOp::Ge => (a >= b) as u64,
+        IrBinOp::Min => a.min(b),
+        IrBinOp::Max => a.max(b),
+        IrBinOp::SatSub => a.saturating_sub(b),
+        _ => return eval_binop(op, lhs, rhs),
+    };
+    Ok(v as i64)
+}
+
+fn eval_float_binop(op: IrBinOp, ty: IrType, lhs: i64, rhs: i64) -> Result<i64, String> {
+    macro_rules! eval {
+        ($x:expr, $y:expr) => {{
+            let (x, y) = ($x, $y);
+            Ok(match op {
+                IrBinOp::FAdd => (x + y).to_bits() as i64,
+                IrBinOp::FSub => (x - y).to_bits() as i64,
+                IrBinOp::FMul => (x * y).to_bits() as i64,
+                IrBinOp::FDiv => (x / y).to_bits() as i64,
+                IrBinOp::FEq => (x == y) as i64,
+                IrBinOp::FNe => (x != y) as i64,
+                IrBinOp::FLt => (x < y) as i64,
+                IrBinOp::FLe => (x <= y) as i64,
+                IrBinOp::FGt => (x > y) as i64,
+                IrBinOp::FGe => (x >= y) as i64,
+                _ => return Err(format!("interpreter: {:?} is not a float op", op)),
+            })
+        }};
+    }
+    match ty {
+        IrType::F32 => eval!(f32::from_bits(lhs as u32), f32::from_bits(rhs as u32)),
+        IrType::F64 => eval!(f64::from_bits(lhs as u64), f64::from_bits(rhs as u64)),
+        _ => Err(format!("interpreter: float op {:?} on {:?}", op, ty)),
     }
 }
 
@@ -1148,14 +1337,23 @@ fn eval_unop(op: IrUnOp, val: i64) -> Result<i64, String> {
             .checked_neg()
             .ok_or_else(|| "interpreter: integer overflow in Neg".to_string()),
         IrUnOp::Not => Ok(if val == 0 { 1 } else { 0 }),
+        IrUnOp::FNeg => Err("interpreter: FNeg needs an operand type".to_string()),
     }
 }
 
 pub fn interpret_entry(module: &IrModule) -> Result<InterpResult, String> {
+    interpret_entry_with_hosts(module, &HostRegistry::default())
+}
+
+pub fn interpret_entry_with_hosts(
+    module: &IrModule,
+    hosts: &HostRegistry,
+) -> Result<InterpResult, String> {
     let entry_id = module
         .entry
         .ok_or_else(|| "interpreter: module has no entry function".to_string())?;
     let mut interp = Interpreter::new(module)?;
+    interp.hosts = Some(hosts);
     let func = interp.resolve_func(entry_id)?;
     interp.run_root(func, &[])
 }
@@ -1165,7 +1363,17 @@ pub fn interpret_fn(
     fn_name: &str,
     args: &[i64],
 ) -> Result<InterpResult, String> {
+    interpret_fn_with_hosts(module, fn_name, args, &HostRegistry::default())
+}
+
+pub fn interpret_fn_with_hosts(
+    module: &IrModule,
+    fn_name: &str,
+    args: &[i64],
+    hosts: &HostRegistry,
+) -> Result<InterpResult, String> {
     let mut interp = Interpreter::new(module)?;
+    interp.hosts = Some(hosts);
     let func = if let Some(&id) = module.fn_index.get(fn_name) {
         interp.resolve_func(id)?
     } else {
@@ -1198,6 +1406,7 @@ mod tests {
             layouts: TypeLayouts::default(),
             consts: ConstEnv::default(),
             used_intrinsics: BTreeSet::new(),
+            externs: Vec::new(),
         }
     }
 
@@ -1213,6 +1422,8 @@ mod tests {
             blocks,
             value_types: Vec::new(),
             leaf_const_ret: None,
+            is_extern_c: false,
+            export_name: None,
         }
     }
 

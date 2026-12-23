@@ -1,0 +1,534 @@
+use word_ast::ast::*;
+
+use crate::ir::{
+    FuncId, Inst, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, MemWidth, SlotId, Terminator, ValueId,
+};
+use crate::layout::{mem_width_of, resolve_match_arm_binding_type};
+use crate::lower::{Binding, Droppable, FnLowerCtx, ModuleLowerCtx, Place};
+
+pub(crate) fn drop_fn_name(type_name: &str) -> String {
+    format!("drop${}", type_name)
+}
+
+fn nominal_name(ty: &Type) -> Option<&str> {
+    match ty {
+        Type::Struct(n) | Type::Enum(n) => Some(n),
+        _ => None,
+    }
+}
+
+impl<'a> FnLowerCtx<'a> {
+    pub(crate) fn check_supported(&self, ty: &Type) -> Result<(), String> {
+        check_supported_type(self.mod_ctx, ty)
+    }
+
+    pub(crate) fn push_scope(&mut self) {
+        self.scopes.push(Vec::new());
+    }
+
+    pub(crate) fn pop_scope(&mut self) -> Result<(), String> {
+        if !self.cur_terminated {
+            let depth = self.scopes.len().saturating_sub(1);
+            self.emit_scope_drops(depth)?;
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    pub(crate) fn register_droppable(&mut self, place: Place, ty: Type) -> usize {
+        let flag = self.alloc_slot(8, 8);
+        let idx = self.droppables.len();
+        self.droppables.push(Droppable { place, ty, flag });
+        self.store_flag(flag, true);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push(idx);
+        }
+        idx
+    }
+
+    fn store_flag(&mut self, flag: SlotId, live: bool) {
+        let addr = self.emit_slot_addr(flag);
+        let v = self.emit_const_int(live as i64, IrType::I64);
+        self.emit_store(addr, 0, v, MemWidth::I64);
+    }
+
+    pub(crate) fn set_drop_flag(&mut self, binding: &Binding, live: bool) {
+        if let Some(i) = binding.drop {
+            let flag = self.droppables[i].flag;
+            self.store_flag(flag, live);
+        }
+    }
+
+    pub(crate) fn emit_scope_drops(&mut self, from_depth: usize) -> Result<(), String> {
+        if self.cur_terminated {
+            return Ok(());
+        }
+        let pending: Vec<usize> = self
+            .scopes
+            .iter()
+            .skip(from_depth)
+            .rev()
+            .flat_map(|s| s.iter().rev())
+            .copied()
+            .collect();
+        for i in pending {
+            let entry = self.droppables[i].clone();
+            self.emit_flagged_drop(entry.flag, entry.place, &entry.ty)?;
+        }
+        Ok(())
+    }
+
+    fn emit_flagged_drop(&mut self, flag: SlotId, place: Place, ty: &Type) -> Result<(), String> {
+        let flag_addr = self.emit_slot_addr(flag);
+        let live = self.emit_load(flag_addr, 0, MemWidth::I64, IrType::I64);
+        let cond = self.ensure_bool(live);
+        let drop_bb = self.new_block();
+        let next_bb = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond,
+            then_bb: drop_bb,
+            then_args: Vec::new(),
+            else_bb: next_bb,
+            else_args: Vec::new(),
+        });
+        self.switch_to(drop_bb);
+        let addr = self.place_addr(place);
+        self.emit_drop(addr, ty)?;
+        self.terminate(Terminator::Jump {
+            target: next_bb,
+            args: Vec::new(),
+        });
+        self.switch_to(next_bb);
+        Ok(())
+    }
+
+    pub(crate) fn drop_old_value(&mut self, binding: &Binding) -> Result<(), String> {
+        match binding.drop {
+            Some(i) => {
+                let flag = self.droppables[i].flag;
+                self.emit_flagged_drop(flag, binding.place, &binding.ty)
+            }
+            None => {
+                let addr = self.place_addr(binding.place);
+                self.emit_drop(addr, &binding.ty)
+            }
+        }
+    }
+
+    pub(crate) fn emit_drop(&mut self, addr: ValueId, ty: &Type) -> Result<(), String> {
+        if !self.mod_ctx.drops.needs_drop(ty) {
+            return Ok(());
+        }
+        let callee = nominal_name(ty)
+            .and_then(|n| self.mod_ctx.drop_fns.get(n))
+            .copied()
+            .ok_or_else(|| {
+                format!(
+                    "lower: E_UNSUPPORTED_DROP: cannot drop a value of type '{}'",
+                    ty.display()
+                )
+            })?;
+        self.emit(Inst::Call {
+            dst: None,
+            dst_len: None,
+            callee,
+            args: vec![addr],
+            sret: None,
+        });
+        Ok(())
+    }
+
+    /// Marks the source of a by-value use of a droppable value as moved.
+    pub(crate) fn consume(&mut self, expr: &Expr) -> Result<(), String> {
+        match &expr.kind {
+            ExprKind::Var(name) => {
+                if let Some(binding) = self.vars.get(name).cloned() {
+                    if binding.borrowed {
+                        return Err(format!(
+                            "lower: E_PARTIAL_MOVE: cannot move borrowed value '{}'",
+                            name
+                        ));
+                    }
+                    self.set_drop_flag(&binding, false);
+                }
+                Ok(())
+            }
+            ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _) => Err(format!(
+                "lower: E_PARTIAL_MOVE: cannot move '{}' out of its owner",
+                expr.to_source()
+            )),
+            ExprKind::Call { callee, .. } if callee == "slice.get" => {
+                Err("lower: E_PARTIAL_MOVE: cannot move out of a slice".to_string())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn lower_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        let_target: Option<(SlotId, &Type)>,
+    ) -> Result<(), String> {
+        let scrut_ty = self.infer_expr_type(scrutinee);
+        let is_payload = matches!(
+            &scrut_ty,
+            Some(Type::Enum(n)) if self.mod_ctx.layouts.is_payload_enum(n)
+        );
+        let droppable = scrut_ty
+            .as_ref()
+            .filter(|t| self.mod_ctx.drops.needs_drop(t))
+            .cloned();
+        let owned = droppable.is_some()
+            && match &scrutinee.kind {
+                ExprKind::Var(n) => self.vars.get(n).is_some_and(|b| !b.borrowed),
+                ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _) => false,
+                _ => true,
+            };
+        let has_own_decl = droppable
+            .as_ref()
+            .and_then(nominal_name)
+            .is_some_and(|n| self.mod_ctx.drops.decl(n).is_some());
+
+        let (scrut_addr, scrut_tag) = match &droppable {
+            Some(ty) if owned => {
+                let size = self.mod_ctx.layouts.type_size(ty)?;
+                let tmp = self.alloc_slot(size, 8);
+                let addr = self.emit_slot_addr(tmp);
+                self.lower_init_at_addr(addr, ty, scrutinee)?;
+                let tag = self.emit_load(addr, 0, MemWidth::I64, IrType::I64);
+                (Some(addr), tag)
+            }
+            _ if is_payload || droppable.is_some() => {
+                let addr = match &scrutinee.kind {
+                    ExprKind::Var(n) if self.vars.contains_key(n) => self.var_addr(n)?,
+                    _ => match self.lower_place(scrutinee)? {
+                        Some((addr, _)) => addr,
+                        None => self.lower_agg_addr(scrutinee)?,
+                    },
+                };
+                let tag = self.emit_load(addr, 0, MemWidth::I64, IrType::I64);
+                (Some(addr), tag)
+            }
+            _ => (None, self.lower_scalar_expr(scrutinee)?),
+        };
+        let tag_ty = self.val_type(scrut_tag);
+        let splits = owned && !has_own_decl;
+
+        let saved_vars = self.vars.clone();
+        let mut end_jumps = Vec::new();
+        let mut saw_wildcard = false;
+
+        for arm in arms {
+            self.vars = saved_vars.clone();
+            let next_bb = match &arm.pattern {
+                Some(pat) => {
+                    let pat_tag = self.lower_match_pattern_tag(pat, tag_ty)?;
+                    let eq = if tag_ty.is_float() {
+                        IrBinOp::FEq
+                    } else {
+                        IrBinOp::Eq
+                    };
+                    let cmp = self.emit_binop(eq, scrut_tag, pat_tag, IrType::Bool);
+                    let arm_bb = self.new_block();
+                    let next_bb = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: cmp,
+                        then_bb: arm_bb,
+                        then_args: Vec::new(),
+                        else_bb: next_bb,
+                        else_args: Vec::new(),
+                    });
+                    self.switch_to(arm_bb);
+                    Some(next_bb)
+                }
+                None => {
+                    saw_wildcard = true;
+                    None
+                }
+            };
+
+            self.push_scope();
+            if let (true, Some(ty), Some(addr)) = (owned && has_own_decl, &droppable, scrut_addr) {
+                self.register_droppable(Place::Ptr(addr), ty.clone());
+            }
+            if let (Some(_), Some(addr)) = (&arm.pattern, scrut_addr) {
+                self.bind_arm_payload(arm, addr, splits)?;
+            } else if let (true, Some(ty), Some(addr)) = (splits, &droppable, scrut_addr) {
+                self.register_droppable(Place::Ptr(addr), ty.clone());
+            }
+            self.lower_match_arm_body(&arm.body, let_target)?;
+            self.pop_scope()?;
+
+            if !self.cur_terminated {
+                end_jumps.push(self.cur_bb);
+            }
+            match next_bb {
+                Some(bb) => self.switch_to(bb),
+                None => break,
+            }
+        }
+
+        if !saw_wildcard && !self.cur_terminated {
+            if let (true, Some(ty), Some(addr)) = (owned, &droppable, scrut_addr) {
+                self.emit_drop(addr, ty)?;
+            }
+            end_jumps.push(self.cur_bb);
+        }
+
+        self.vars = saved_vars;
+        self.join(end_jumps);
+        Ok(())
+    }
+
+    pub(crate) fn join(&mut self, ends: Vec<crate::ir::BlockId>) {
+        match ends.len() {
+            0 => self.cur_terminated = true,
+            1 => self.switch_to(ends[0]),
+            _ => {
+                let merge_bb = self.new_block();
+                for bb in ends {
+                    self.set_block_term(
+                        bb,
+                        Terminator::Jump {
+                            target: merge_bb,
+                            args: Vec::new(),
+                        },
+                    );
+                }
+                self.switch_to(merge_bb);
+            }
+        }
+    }
+
+    fn lower_match_arm_body(
+        &mut self,
+        body: &[Stmt],
+        let_target: Option<(SlotId, &Type)>,
+    ) -> Result<(), String> {
+        let Some((target_slot, target_ty)) = let_target else {
+            return self.lower_stmts(body);
+        };
+        if let Some((last, prefix)) = body.split_last() {
+            self.lower_stmts(prefix)?;
+            if self.cur_terminated {
+                return Ok(());
+            }
+            if let StmtKind::Expr(val) = &last.kind {
+                let target_addr = self.emit_slot_addr(target_slot);
+                self.lower_init_at_addr(target_addr, target_ty, val)?;
+            } else {
+                self.lower_stmt(last)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_match_pattern_tag(&mut self, pat: &Expr, tag_ty: IrType) -> Result<ValueId, String> {
+        if let ExprKind::EnumVariant {
+            enum_name, variant, ..
+        } = &pat.kind
+        {
+            let disc = self
+                .mod_ctx
+                .enums
+                .get(enum_name)
+                .and_then(|m| m.get(variant))
+                .copied()
+                .ok_or_else(|| format!("lower: unknown enum variant {}::{}", enum_name, variant))?;
+            return Ok(self.emit_const_int(disc, IrType::I64));
+        }
+        let v = self.lower_typed(pat, Some(tag_ty))?;
+        self.coerce(v, tag_ty)
+    }
+
+    fn bind_arm_payload(
+        &mut self,
+        arm: &MatchArm,
+        scrut_addr: ValueId,
+        splits: bool,
+    ) -> Result<(), String> {
+        let Some((bname, bty)) = resolve_match_arm_binding_type(arm, &self.mod_ctx.layouts) else {
+            if splits {
+                if let Some(pty) = self.arm_payload_type(arm) {
+                    if self.mod_ctx.drops.needs_drop(&pty) {
+                        let addr = self.add_const_offset(scrut_addr, 8);
+                        self.register_droppable(Place::Ptr(addr), pty);
+                    }
+                }
+            }
+            return Ok(());
+        };
+        let slot = self.alloc_slot_for_type(&bty)?;
+        let dst = self.emit_slot_addr(slot);
+        match &bty {
+            Type::Slice(_) => {
+                let p = self.emit_load(scrut_addr, 8, MemWidth::I64, IrType::Ptr);
+                let l = self.emit_load(scrut_addr, 16, MemWidth::I64, IrType::I64);
+                self.emit_store(dst, 0, p, MemWidth::I64);
+                self.emit_store(dst, 8, l, MemWidth::I64);
+            }
+            ty if self.mod_ctx.layouts.is_aggregate_type(ty) => {
+                let sz = self.mod_ctx.layouts.type_size(ty)?;
+                if sz > 0 {
+                    let src = self.add_const_offset(scrut_addr, 8);
+                    self.emit(Inst::MemCopy { dst, src, size: sz });
+                }
+            }
+            _ => {
+                let v = self.load_element_at(scrut_addr, 8, &bty);
+                self.emit_store(dst, 0, v, mem_width_of(&bty));
+            }
+        }
+        let droppable = self.mod_ctx.drops.needs_drop(&bty);
+        let mut binding = Binding::new(Place::Slot(slot), bty.clone(), droppable && !splits);
+        if droppable && splits {
+            binding.drop = Some(self.register_droppable(Place::Slot(slot), bty));
+        }
+        self.vars.insert(bname, binding);
+        Ok(())
+    }
+
+    fn load_element_at(&mut self, addr: ValueId, offset: i32, ty: &Type) -> ValueId {
+        let addr = self.add_const_offset(addr, offset);
+        self.load_element(addr, ty)
+    }
+
+    fn arm_payload_type(&self, arm: &MatchArm) -> Option<Type> {
+        let ExprKind::EnumVariant {
+            enum_name, variant, ..
+        } = &arm.pattern.as_ref()?.kind
+        else {
+            return None;
+        };
+        self.mod_ctx
+            .layouts
+            .enums
+            .get(enum_name)?
+            .variants
+            .get(variant)?
+            .1
+            .clone()
+    }
+
+    /// Drops the fields (in declaration order) or the active payload behind `ptr`.
+    fn emit_member_drops(&mut self, ptr: ValueId, ty: &Type) -> Result<(), String> {
+        match ty {
+            Type::Struct(name) => {
+                let fields = self
+                    .mod_ctx
+                    .layouts
+                    .structs
+                    .get(name)
+                    .map(|l| l.fields.clone())
+                    .ok_or_else(|| format!("lower: unknown struct '{}'", name))?;
+                for (_, off, fty) in fields {
+                    if self.mod_ctx.drops.needs_drop(&fty) {
+                        let addr = self.add_const_offset(ptr, off);
+                        self.emit_drop(addr, &fty)?;
+                    }
+                }
+            }
+            Type::Enum(name) => {
+                let Some(layout) = self.mod_ctx.layouts.enums.get(name).cloned() else {
+                    return Ok(());
+                };
+                let mut payloads: Vec<(i64, Type)> = layout
+                    .variants
+                    .values()
+                    .filter_map(|(disc, p)| p.clone().map(|p| (*disc, p)))
+                    .filter(|(_, p)| self.mod_ctx.drops.needs_drop(p))
+                    .collect();
+                payloads.sort_by_key(|(disc, _)| *disc);
+                if payloads.is_empty() {
+                    return Ok(());
+                }
+                let tag = self.emit_load(ptr, 0, MemWidth::I64, IrType::I64);
+                for (disc, pty) in payloads {
+                    let want = self.emit_const_int(disc, IrType::I64);
+                    let cond = self.emit_binop(IrBinOp::Eq, tag, want, IrType::Bool);
+                    let drop_bb = self.new_block();
+                    let next_bb = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond,
+                        then_bb: drop_bb,
+                        then_args: Vec::new(),
+                        else_bb: next_bb,
+                        else_args: Vec::new(),
+                    });
+                    self.switch_to(drop_bb);
+                    let addr = self.add_const_offset(ptr, layout.payload_offset);
+                    self.emit_drop(addr, &pty)?;
+                    self.terminate(Terminator::Jump {
+                        target: next_bb,
+                        args: Vec::new(),
+                    });
+                    self.switch_to(next_bb);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "lower: E_UNSUPPORTED_DROP: cannot drop '{}'",
+                    other.display()
+                ))
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn check_supported_type(mod_ctx: &ModuleLowerCtx, ty: &Type) -> Result<(), String> {
+    match ty {
+        Type::Array(elem, _) | Type::NamedArray(elem, _) | Type::Slice(elem) => {
+            if mod_ctx.drops.needs_drop(elem) {
+                return Err(format!(
+                    "lower: E_UNSUPPORTED_DROP: arrays and slices of droppable '{}' are not supported",
+                    elem.display()
+                ));
+            }
+            check_supported_type(mod_ctx, elem)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Lowers `drop$<Type>`: the user drop body (if any) followed by member drops.
+pub(crate) fn lower_drop_fn(
+    id: FuncId,
+    ty: &Type,
+    crate_name: &str,
+    mod_ctx: &mut ModuleLowerCtx,
+) -> Result<IrFunc, String> {
+    let type_name = nominal_name(ty).unwrap_or_default().to_string();
+    let size = mod_ctx.layouts.type_size(ty)?;
+    let decl = mod_ctx.drops.decl(&type_name).cloned();
+    let mut ctx = FnLowerCtx::new(mod_ctx, Type::Unit, IrRetTy::Unit);
+    let ptr = ctx.alloc_val(IrType::Ptr);
+    let self_name = decl
+        .as_ref()
+        .map_or_else(|| "self".to_string(), |d| d.self_name.clone());
+    ctx.params.push(IrParam::AggPtr {
+        name: self_name.clone(),
+        ptr,
+        size,
+    });
+    if let Some(decl) = &decl {
+        let epilogue = ctx.new_block();
+        ctx.epilogue = Some(epilogue);
+        ctx.vars.insert(
+            self_name,
+            Binding::new(Place::Ptr(ptr), ty.clone(), true),
+        );
+        ctx.lower_block(&decl.body)?;
+        ctx.terminate(Terminator::Jump {
+            target: epilogue,
+            args: Vec::new(),
+        });
+        ctx.switch_to(epilogue);
+        ctx.epilogue = None;
+        ctx.vars.clear();
+    }
+    ctx.emit_member_drops(ptr, ty)?;
+    ctx.emit_return(None, None);
+    Ok(ctx.finish(id, drop_fn_name(&type_name), false, crate_name.to_string(), false))
+}

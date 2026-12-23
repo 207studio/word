@@ -9,9 +9,69 @@ use word_ast::ast::*;
 
 use crate::layout::{build_scalar_enum_map, eval_program_consts, ConstEnv};
 
-/// Generates a deterministic C11/C++ ABI header for all exported (`pub`) items
-/// and `main` (if present) in `prog`.
+const C_KEYWORDS: &[&str] = &[
+    "alignas", "alignof", "asm", "auto", "bool", "break", "case", "catch", "char", "class",
+    "const", "constexpr", "continue", "decltype", "default", "delete", "do", "double", "else",
+    "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto", "if",
+    "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "nullptr", "operator",
+    "private", "protected", "public", "register", "restrict", "return", "short", "signed",
+    "sizeof", "static", "struct", "switch", "template", "this", "throw", "true", "try",
+    "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void", "volatile",
+    "while", "NULL", "size_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t",
+    "uint16_t", "uint32_t", "uint64_t", "word_slice_t",
+];
+
+/// Turns a WORD name (possibly `crate::Name`) into a valid C identifier.
+fn ident(name: &str) -> String {
+    let mut out: String = name
+        .replace("::", "__")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    if C_KEYWORDS.contains(&out.as_str()) {
+        out.push('_');
+    }
+    out
+}
+
+/// C type of a numeric type; `None` for everything else.
+fn numeric_c_type(ty: &Type) -> Option<&'static str> {
+    Some(match ty {
+        Type::I8 => "int8_t",
+        Type::I16 => "int16_t",
+        Type::I32 => "int32_t",
+        Type::I64 => "int64_t",
+        Type::U8 => "uint8_t",
+        Type::U16 => "uint16_t",
+        Type::U32 => "uint32_t",
+        Type::U64 => "uint64_t",
+        Type::Usize => "size_t",
+        Type::F32 => "float",
+        Type::F64 => "double",
+        _ => return None,
+    })
+}
+
+/// Generates a deterministic C11/C++ ABI header for all exported (`pub`) items,
+/// `extern "C"` functions and `main` (if present) in `prog`. Generic instances
+/// appear under their mangled names.
 pub fn generate_c_header(prog: &Program, guard_name: &str) -> String {
+    if prog.has_generics() {
+        return match word_mono::monomorphize_program(prog) {
+            Ok(mono) => emit_header(&mono, guard_name),
+            Err(e) => format!(
+                "#error \"word: cannot generate header: {}\"\n",
+                e.replace(['"', '\\', '\n'], " ")
+            ),
+        };
+    }
+    emit_header(prog, guard_name)
+}
+
+fn emit_header(prog: &Program, guard_name: &str) -> String {
     let guard = sanitize_guard(guard_name);
     let scalar_enums = build_scalar_enum_map(prog);
     let consts = eval_program_consts(prog, &scalar_enums).unwrap_or_default();
@@ -53,7 +113,7 @@ pub fn generate_c_header(prog: &Program, guard_name: &str) -> String {
         }
     }
     for f in &prog.functions {
-        if f.is_pub || f.name == "main" {
+        if f.is_pub || f.is_extern_c || f.name == "main" {
             collect_type_deps(&f.ret_ty, &mut needed_structs, &mut needed_enums);
             for p in &f.params {
                 collect_type_deps(&p.ty, &mut needed_structs, &mut needed_enums);
@@ -119,12 +179,13 @@ pub fn generate_c_header(prog: &Program, guard_name: &str) -> String {
         .collect();
     if !scalar_emitted_enums.is_empty() {
         for e in scalar_emitted_enums {
-            out.push_str(&format!("typedef int64_t {};\n", e.name));
+            let ename = ident(&e.name);
+            out.push_str(&format!("typedef int64_t {};\n", ename));
             for v in &e.variants {
                 out.push_str(&format!(
                     "static const {} {}_{} = {};\n",
-                    e.name,
-                    e.name,
+                    ename,
+                    ename,
                     v.name,
                     format_i64_literal(v.discriminant)
                 ));
@@ -147,7 +208,8 @@ pub fn generate_c_header(prog: &Program, guard_name: &str) -> String {
     for item in ordered_aggs {
         match item {
             AggregateItem::Struct(s) => {
-                out.push_str(&format!("typedef struct {} {{\n", s.name));
+                let sname = ident(&s.name);
+                out.push_str(&format!("typedef struct {} {{\n", sname));
                 if s.fields.is_empty() {
                     // ISO C11 requires at least one struct member; WORD matches with size 1, align 1.
                     out.push_str("    uint8_t _empty; /* C11 placeholder (WORD empty struct: size 1, align 1) */\n");
@@ -156,18 +218,19 @@ pub fn generate_c_header(prog: &Program, guard_name: &str) -> String {
                         out.push_str(&format!("    {};\n", format_struct_field(fname, fty)));
                     }
                 }
-                out.push_str(&format!("}} {};\n\n", s.name));
+                out.push_str(&format!("}} {};\n\n", sname));
             }
             AggregateItem::PayloadEnum(e) => {
+                let ename = ident(&e.name);
                 for v in &e.variants {
                     out.push_str(&format!(
                         "static const int64_t {}_{} = {};\n",
-                        e.name,
+                        ename,
                         v.name,
                         format_i64_literal(v.discriminant)
                     ));
                 }
-                out.push_str(&format!("typedef struct {} {{\n", e.name));
+                out.push_str(&format!("typedef struct {} {{\n", ename));
                 out.push_str("    int64_t tag;\n");
                 out.push_str("    union {\n");
                 for v in &e.variants {
@@ -176,19 +239,32 @@ pub fn generate_c_header(prog: &Program, guard_name: &str) -> String {
                     }
                 }
                 out.push_str("    } payload;\n");
-                out.push_str(&format!("}} {};\n\n", e.name));
+                out.push_str(&format!("}} {};\n\n", ename));
             }
         }
     }
 
     // Emit `extern "C"` prototypes for every `pub fn` (and `main` if present).
     for f in &prog.functions {
-        if !f.is_pub && f.name != "main" {
+        if !f.is_pub && !f.is_extern_c && f.name != "main" {
             continue;
         }
+        let symbol = if f.is_extern_c {
+            let raw = f.name.rsplit("::").next().unwrap_or(&f.name);
+            if ident(raw) != raw {
+                out.push_str(&format!(
+                    "#error \"word: exported symbol {} is not a valid C identifier\"\n",
+                    ident(raw)
+                ));
+                continue;
+            }
+            raw.to_string()
+        } else {
+            ident(&f.name)
+        };
         let ret_str = format_return_type(&f.ret_ty, &payload_enums);
         let mut param_list: Vec<String> = Vec::with_capacity(f.params.len() + 1);
-        if is_aggregate_return_type(&f.ret_ty, &payload_enums) {
+        if !f.is_extern_c && is_aggregate_return_type(&f.ret_ty, &payload_enums) {
             let out_name = if f.params.iter().any(|p| p.name == "_out") {
                 "_word_sret_out"
             } else {
@@ -197,7 +273,11 @@ pub fn generate_c_header(prog: &Program, guard_name: &str) -> String {
             param_list.push(format!("{} {}", ret_str, out_name));
         }
         for p in &f.params {
-            param_list.push(format_param(&p.name, &p.ty, p.ownership, &payload_enums));
+            param_list.push(if f.is_extern_c {
+                format_export_param(f, p, &payload_enums)
+            } else {
+                format_param(&ident(&p.name), &p.ty, p.ownership, &payload_enums)
+            });
         }
         let params_str = if param_list.is_empty() {
             "void".to_string()
@@ -213,7 +293,7 @@ pub fn generate_c_header(prog: &Program, guard_name: &str) -> String {
                 ret_str
             ));
         } else {
-            out.push_str(&format!("{} {}({});\n", ret_str, f.name, params_str));
+            out.push_str(&format!("{} {}({});\n", ret_str, symbol, params_str));
         }
     }
 
@@ -402,10 +482,53 @@ fn topo_sort_aggregates<'a>(
 }
 
 fn emit_const_decl(out: &mut String, c: &ConstDecl, consts: &ConstEnv) {
+    if let Some(&bits) = consts.floats.get(&c.name) {
+        let (ty, value, suffix) = if c.ty == Type::F32 {
+            ("float", f32::from_bits(bits as u32) as f64, "f")
+        } else {
+            ("double", f64::from_bits(bits), "")
+        };
+        let text = if value.is_nan() {
+            "(0.0 / 0.0)".to_string()
+        } else if value.is_infinite() {
+            let sign = if value < 0.0 { "-" } else { "" };
+            format!("({}1.0 / 0.0)", sign)
+        } else if suffix == "f" {
+            format!("{:?}f", value as f32)
+        } else {
+            format!("{:?}", value)
+        };
+        out.push_str(&format!(
+            "static const {} {} = {};\n",
+            ty,
+            ident(&c.name),
+            text
+        ));
+        return;
+    }
+    if let (Some(cty), Some(v)) = (numeric_c_type(&c.ty), consts.get_i64(&c.name)) {
+        if !matches!(c.ty, Type::I64 | Type::U8) {
+            let bits = c.ty.bit_width().unwrap_or(64);
+            let literal = if c.ty.is_unsigned_int() {
+                format!("({})UINT64_C({})", cty, v)
+            } else if v < 0 {
+                format!("({})(-INT{}_C({}) - 1)", cty, bits, -(v + 1))
+            } else {
+                format!("({})INT{}_C({})", cty, bits, v)
+            };
+            out.push_str(&format!(
+                "static const {} {} = {};\n",
+                cty,
+                ident(&c.name),
+                literal
+            ));
+            return;
+        }
+    }
     if let Some(s) = consts.get_str(&c.name) {
         out.push_str(&format!(
             "static const char* const {} = \"{}\";\n",
-            c.name,
+            ident(&c.name),
             escape_c_str(s)
         ));
         return;
@@ -415,20 +538,24 @@ fn emit_const_decl(out: &mut String, c: &ConstDecl, consts: &ConstEnv) {
             let b = consts.bools.get(&c.name).copied().unwrap_or(false);
             out.push_str(&format!(
                 "static const bool {} = {};\n",
-                c.name,
+                ident(&c.name),
                 if b { "true" } else { "false" }
             ));
         }
         Type::U8 => {
             let v = consts.get_i64(&c.name).unwrap_or(0) & 0xff;
-            out.push_str(&format!("static const uint8_t {} = {}U;\n", c.name, v));
+            out.push_str(&format!(
+                "static const uint8_t {} = {}U;\n",
+                ident(&c.name),
+                v
+            ));
         }
         Type::Enum(ename) => {
             let v = consts.get_i64(&c.name).unwrap_or(0);
             out.push_str(&format!(
                 "static const {} {} = {};\n",
-                ename,
-                c.name,
+                ident(ename),
+                ident(&c.name),
                 format_i64_literal(v)
             ));
         }
@@ -436,7 +563,7 @@ fn emit_const_decl(out: &mut String, c: &ConstDecl, consts: &ConstEnv) {
             let v = consts.get_i64(&c.name).unwrap_or(0);
             out.push_str(&format!(
                 "static const int64_t {} = {};\n",
-                c.name,
+                ident(&c.name),
                 format_i64_literal(v)
             ));
         }
@@ -479,16 +606,19 @@ fn format_struct_field(name: &str, ty: &Type) -> String {
         dims.push(format!("[{}]", n));
         cur = elem;
     }
-    let (base, suffix_comment) = match cur {
-        Type::U8 => ("uint8_t".to_string(), ""),
-        Type::I64 | Type::Unit | Type::Resource { .. } => ("int64_t".to_string(), ""),
+    let suffix_comment = if *cur == Type::Bool {
         // WORD TypeLayouts aligns Bool fields to 8 bytes (size 8, align 8).
-        Type::Bool => ("int64_t".to_string(), " /* bool (8-byte WORD slot) */"),
-        Type::Slice(_) => ("word_slice_t".to_string(), ""),
-        Type::Struct(s) | Type::Enum(s) => (s.clone(), ""),
-        Type::NamedArray(_, _) | Type::Array(_, _) => ("int64_t".to_string(), ""),
+        " /* bool (8-byte WORD slot) */"
+    } else {
+        ""
     };
-    format!("{} {}{}{}", base, name, dims.concat(), suffix_comment)
+    format!(
+        "{} {}{}{}",
+        format_elem_c_type(cur),
+        ident(name),
+        dims.concat(),
+        suffix_comment
+    )
 }
 
 fn is_aggregate_return_type(ty: &Type, payload_enums: &BTreeSet<String>) -> bool {
@@ -502,61 +632,86 @@ fn is_aggregate_return_type(ty: &Type, payload_enums: &BTreeSet<String>) -> bool
 fn format_return_type(ty: &Type, payload_enums: &BTreeSet<String>) -> String {
     match ty {
         Type::Unit => "void".to_string(),
-        Type::I64 | Type::Resource { .. } => "int64_t".to_string(),
-        Type::U8 => "uint8_t".to_string(),
         Type::Bool => "bool".to_string(),
         Type::Slice(_) => "word_slice_t".to_string(),
-        Type::Enum(e) => {
-            if payload_enums.contains(e) {
-                format!("{}*", e)
-            } else {
-                e.clone()
-            }
-        }
-        Type::Struct(s) => format!("{}*", s),
+        Type::Enum(e) if payload_enums.contains(e) => format!("{}*", ident(e)),
+        Type::Struct(s) => format!("{}*", ident(s)),
         Type::Array(elem, _) | Type::NamedArray(elem, _) => {
             format!("{}*", format_elem_c_type(elem))
         }
+        other => format_elem_c_type(other),
     }
 }
 
+/// Parameter of a WORD-ABI (`pub`, non `extern "C"`) function.
 fn format_param(
     name: &str,
     ty: &Type,
     ownership: Ownership,
     payload_enums: &BTreeSet<String>,
 ) -> String {
+    let inout = ownership == Ownership::Inout;
     let const_qual = if ownership == Ownership::View {
         "const "
     } else {
         ""
     };
     match ty {
-        Type::I64 | Type::Unit | Type::Resource { .. } => format!("int64_t {}", name),
-        Type::U8 => format!("uint8_t {}", name),
-        Type::Bool => format!("bool {}", name),
+        Type::Slice(_) if inout => format!("word_slice_t* {}", name),
         Type::Slice(_) => format!("word_slice_t {}", name),
-        Type::Enum(e) => {
-            if payload_enums.contains(e) {
-                format!("{}{}* {}", const_qual, e, name)
-            } else {
-                format!("{} {}", e, name)
-            }
+        Type::Enum(e) if payload_enums.contains(e) => {
+            format!("{}{}* {}", const_qual, ident(e), name)
         }
-        Type::Struct(s) => format!("{}{}* {}", const_qual, s, name),
+        Type::Struct(s) => format!("{}{}* {}", const_qual, ident(s), name),
         Type::Array(elem, _) | Type::NamedArray(elem, _) => {
             format!("{}{}* {}", const_qual, format_elem_c_type(elem), name)
         }
+        Type::Bool if inout => format!("bool* {}", name),
+        Type::Bool => format!("bool {}", name),
+        other if inout => format!("{}* {}", format_elem_c_type(other), name),
+        other => format!("{} {}", format_elem_c_type(other), name),
     }
 }
 
+/// Parameter of an exported `extern "C"` function: `view`/`inout` are pointers
+/// and a `view Slice<T>` is a `(const T*, size_t)` pair.
+fn format_export_param(f: &FnDecl, p: &Param, payload_enums: &BTreeSet<String>) -> String {
+    let name = ident(&p.name);
+    match (&p.ty, p.ownership) {
+        (Type::Slice(elem), Ownership::View) => {
+            let mut len = format!("{}_len", name);
+            while f.params.iter().any(|q| ident(&q.name) == len) {
+                len.push('_');
+            }
+            format!(
+                "const {}* {}, size_t {}",
+                format_elem_c_type(elem),
+                name,
+                len
+            )
+        }
+        (Type::Bool, Ownership::View) => format!("const bool* {}", name),
+        (Type::Struct(_) | Type::Array(_, _) | Type::NamedArray(_, _) | Type::Slice(_), _) => {
+            format_param(&name, &p.ty, p.ownership, payload_enums)
+        }
+        (Type::Enum(e), _) if payload_enums.contains(e) => {
+            format_param(&name, &p.ty, p.ownership, payload_enums)
+        }
+        (ty, Ownership::View) => format!("const {}* {}", format_elem_c_type(ty), name),
+        (ty, own) => format_param(&name, ty, own, payload_enums),
+    }
+}
+
+/// Storage type of a value inside an aggregate or array.
 fn format_elem_c_type(ty: &Type) -> String {
+    if let Some(c) = numeric_c_type(ty) {
+        return c.to_string();
+    }
     match ty {
-        Type::U8 => "uint8_t".to_string(),
-        Type::I64 | Type::Bool | Type::Unit | Type::Resource { .. } => "int64_t".to_string(),
         Type::Slice(_) => "word_slice_t".to_string(),
-        Type::Struct(s) | Type::Enum(s) => s.clone(),
+        Type::Struct(s) | Type::Enum(s) => ident(s),
         Type::Array(inner, _) | Type::NamedArray(inner, _) => format_elem_c_type(inner),
+        _ => "int64_t".to_string(),
     }
 }
 

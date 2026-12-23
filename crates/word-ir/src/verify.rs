@@ -1,5 +1,6 @@
 use crate::ir::{
-    BlockId, FuncId, Inst, IrFunc, IrModule, IrParam, IrRetTy, IrType, SlotId, Terminator, ValueId,
+    BlockId, FuncId, Inst, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy, IrType, IrUnOp, MemWidth,
+    SlotId, Terminator, ValueId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +34,15 @@ pub fn verify_module(module: &IrModule) -> Result<(), Vec<String>> {
             errors.push(format!(
                 "fn_index entry '{}' -> FuncId({}) mismatches function name '{}'",
                 name, fid.0, module.functions[idx].name
+            ));
+        }
+    }
+
+    for pair in module.externs.windows(2) {
+        if pair[0].name >= pair[1].name {
+            errors.push(format!(
+                "module externs are not sorted and unique at '{}'",
+                pair[1].name
             ));
         }
     }
@@ -159,7 +169,7 @@ fn verify_func(module: &IrModule, fn_idx: usize, func: &IrFunc, errors: &mut Vec
 
         for (inst_idx, inst) in bb.insts.iter().enumerate() {
             let expected_ty = match inst {
-                Inst::ConstInt { ty, .. } => Some(*ty),
+                Inst::ConstInt { ty, .. } | Inst::ConstFloat { ty, .. } => Some(*ty),
                 _ => None,
             };
             let defs = inst.defs();
@@ -230,6 +240,16 @@ fn verify_func(module: &IrModule, fn_idx: usize, func: &IrFunc, errors: &mut Vec
                     IrRetTy::Scalar(_) => val.is_some() && len.is_none(),
                     IrRetTy::Slice => val.is_some() && len.is_some(),
                 };
+                if let (IrRetTy::Scalar(want), Some(v)) = (func.ret_ty, val) {
+                    if let Some(got) = type_of(func, *v) {
+                        if !compatible(got, want) {
+                            errors.push(format!(
+                                "{}: Return value has type {:?}, expected {:?}",
+                                tctx, got, want
+                            ));
+                        }
+                    }
+                }
                 if !valid {
                     errors.push(format!(
                         "{}: Return(val={}, len={}) mismatches ret_ty {:?}",
@@ -413,6 +433,23 @@ fn verify_inst(
                     ctx, target.name
                 ));
             }
+            if args.len() == non_sret_param_count(target) {
+                let expected = target.params.iter().flat_map(|p| match p {
+                    IrParam::Scalar { ty, .. } => vec![*ty],
+                    IrParam::Slice { .. } => vec![IrType::Ptr, IrType::I64],
+                    IrParam::AggPtr { .. } => vec![IrType::Ptr],
+                });
+                for (i, (&arg, want)) in args.iter().zip(expected).enumerate() {
+                    if let Some(got) = type_of(func, arg) {
+                        if !compatible(got, want) {
+                            errors.push(format!(
+                                "{}: Call to '{}' arg {} has type {:?}, expected {:?}",
+                                ctx, target.name, i, got, want
+                            ));
+                        }
+                    }
+                }
+            }
             let expected_args = non_sret_param_count(target);
             if args.len() != expected_args {
                 errors.push(format!(
@@ -434,14 +471,175 @@ fn verify_inst(
                 errors.push(format!("{}: MemZero has negative size {}", ctx, size));
             }
         }
-        Inst::ConstInt { .. }
-        | Inst::BinOp { .. }
-        | Inst::UnOp { .. }
-        | Inst::MaskU8 { .. }
-        | Inst::Load { .. }
-        | Inst::Store { .. }
-        | Inst::Intrinsic { .. } => {}
+        Inst::ConstInt { ty, .. } => {
+            if ty.is_float() {
+                errors.push(format!("{}: ConstInt of float type {:?}", ctx, ty));
+            }
+        }
+        Inst::ConstFloat { ty, bits, .. } => {
+            if !ty.is_float() {
+                errors.push(format!("{}: ConstFloat of non-float type {:?}", ctx, ty));
+            } else if *ty == IrType::F32 && *bits > u32::MAX as u64 {
+                errors.push(format!("{}: ConstFloat f32 has high bits set", ctx));
+            }
+        }
+        Inst::BinOp { dst, op, lhs, rhs } => {
+            if let (Some(a), Some(b), Some(d)) = (
+                type_of(func, *lhs),
+                type_of(func, *rhs),
+                type_of(func, *dst),
+            ) {
+                if let Some(why) = binop_error(*op, a, b, d) {
+                    errors.push(format!(
+                        "{}: {:?}({:?}, {:?}) -> {:?}: {}",
+                        ctx, op, a, b, d, why
+                    ));
+                }
+            }
+        }
+        Inst::UnOp { dst, op, val } => {
+            if let (Some(v), Some(d)) = (type_of(func, *val), type_of(func, *dst)) {
+                let ok = if *op == IrUnOp::FNeg {
+                    v.is_float() && d == v
+                } else {
+                    !v.is_float() && !d.is_float()
+                };
+                if !ok {
+                    errors.push(format!("{}: {:?} on {:?} -> {:?}", ctx, op, v, d));
+                }
+            }
+        }
+        Inst::MaskU8 { val, .. } => {
+            if type_of(func, *val).is_some_and(IrType::is_float) {
+                errors.push(format!("{}: MaskU8 of a float", ctx));
+            }
+        }
+        Inst::Cast { dst, val, from, to } => {
+            if type_of(func, *val).is_some_and(|t| t != *from)
+                || type_of(func, *dst).is_some_and(|t| t != *to)
+            {
+                errors.push(format!(
+                    "{}: Cast {:?} -> {:?} disagrees with value_types",
+                    ctx, from, to
+                ));
+            }
+            let bad_float = from.is_float() && matches!(to, IrType::Ptr | IrType::Unit)
+                || to.is_float() && matches!(from, IrType::Ptr | IrType::Unit)
+                || *to == IrType::Bool && *from != IrType::Bool
+                || *to == IrType::Unit;
+            if bad_float {
+                errors.push(format!("{}: invalid Cast {:?} -> {:?}", ctx, from, to));
+            }
+        }
+        Inst::Load { dst, width, .. } => {
+            if let Some(d) = type_of(func, *dst) {
+                if !width_class_ok(*width, d) {
+                    errors.push(format!("{}: load.{:?} into {:?}", ctx, width, d));
+                }
+            }
+        }
+        Inst::Store { val, width, .. } => {
+            if let Some(v) = type_of(func, *val) {
+                if !width_class_ok(*width, v) {
+                    errors.push(format!("{}: store.{:?} of {:?}", ctx, width, v));
+                }
+            }
+        }
+        Inst::ExternCall {
+            dst,
+            name,
+            args,
+            arg_tys,
+            ret_ty,
+        } => {
+            match module.externs.iter().find(|e| e.name == *name) {
+                None => errors.push(format!("{}: extern '{}' is not declared", ctx, name)),
+                Some(e) if e.arg_tys != *arg_tys || e.ret_ty != *ret_ty => errors.push(format!(
+                    "{}: extern '{}' signature differs from its declaration",
+                    ctx, name
+                )),
+                Some(_) => {}
+            }
+            if args.len() != arg_tys.len() {
+                errors.push(format!(
+                    "{}: extern '{}' passes {} args for {} types",
+                    ctx,
+                    name,
+                    args.len(),
+                    arg_tys.len()
+                ));
+            }
+            for (&arg, &want) in args.iter().zip(arg_tys) {
+                if let Some(got) = type_of(func, arg) {
+                    if got != want {
+                        errors.push(format!(
+                            "{}: extern '{}' arg has type {:?}, expected {:?}",
+                            ctx, name, got, want
+                        ));
+                    }
+                }
+            }
+            if dst.is_some() == (*ret_ty == IrType::Unit)
+                || dst.and_then(|d| type_of(func, d)).is_some_and(|t| t != *ret_ty)
+            {
+                errors.push(format!(
+                    "{}: extern '{}' result does not match ret_ty {:?}",
+                    ctx, name, ret_ty
+                ));
+            }
+        }
+        Inst::Intrinsic { args, .. } => {
+            if args
+                .iter()
+                .any(|&a| type_of(func, a).is_some_and(IrType::is_float))
+            {
+                errors.push(format!("{}: float passed to an intrinsic", ctx));
+            }
+        }
     }
+}
+
+fn type_of(func: &IrFunc, v: ValueId) -> Option<IrType> {
+    func.value_types.get(v.0 as usize).copied()
+}
+
+/// Floats must match exactly; integer-class types share 64-bit registers.
+fn compatible(got: IrType, want: IrType) -> bool {
+    if got.is_float() || want.is_float() {
+        got == want
+    } else {
+        true
+    }
+}
+
+fn width_class_ok(width: MemWidth, ty: IrType) -> bool {
+    match width {
+        MemWidth::F32 => ty == IrType::F32,
+        MemWidth::F64 => ty == IrType::F64,
+        _ => !ty.is_float(),
+    }
+}
+
+fn binop_error(op: IrBinOp, a: IrType, b: IrType, dst: IrType) -> Option<&'static str> {
+    if op.is_float() {
+        if !a.is_float() || a != b {
+            return Some("float operands must share one float type");
+        }
+        let want = if op.is_float_compare() {
+            IrType::Bool
+        } else {
+            a
+        };
+        return (dst != want).then_some("wrong float result type");
+    }
+    if a.is_float() || b.is_float() || dst.is_float() {
+        return Some("integer operator on a float");
+    }
+    let shift = matches!(op, IrBinOp::Shl | IrBinOp::Shr);
+    if !shift && a.is_unsigned64() != b.is_unsigned64() {
+        return Some("mixed signed and unsigned 64-bit operands");
+    }
+    None
 }
 
 fn non_sret_param_count(func: &IrFunc) -> usize {
@@ -643,6 +841,7 @@ mod tests {
             fn_index: BTreeMap::new(),
             entry: None,
             strings: Vec::new(),
+            externs: Vec::new(),
             layouts: TypeLayouts::default(),
             consts: ConstEnv::default(),
             used_intrinsics: BTreeSet::new(),
@@ -669,6 +868,8 @@ mod tests {
             }],
             value_types: Vec::new(),
             leaf_const_ret: None,
+            is_extern_c: false,
+            export_name: None,
         }
     }
 

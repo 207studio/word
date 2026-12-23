@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Span {
     pub file_id: u32,
@@ -23,6 +25,15 @@ impl Span {
 pub enum Type {
     I64,
     U8,
+    I8,
+    I16,
+    I32,
+    U16,
+    U32,
+    U64,
+    Usize,
+    F32,
+    F64,
     Bool,
     Unit,
     Array(Box<Type>, usize),
@@ -31,6 +42,9 @@ pub enum Type {
     Struct(String),
     Enum(String),
     Resource { name: String, state: String },
+    Generic { name: String, args: Vec<Type> },
+    TypeParam(String),
+    Infer,
 }
 
 impl Type {
@@ -45,6 +59,112 @@ impl Type {
             Type::Slice(elem) => format!("Slice<{}>", elem.display()),
             Type::Struct(name) | Type::Enum(name) => name.clone(),
             Type::Resource { name, state } => format!("{}@{}", name, state),
+            Type::Generic { name, args } => format!("{}<{}>", name, display_list(args)),
+            Type::TypeParam(name) => name.clone(),
+            Type::Infer => "_".to_string(),
+            Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::Usize
+            | Type::F32
+            | Type::F64 => self.numeric_name().to_string(),
+        }
+    }
+
+    fn numeric_name(&self) -> &'static str {
+        match self {
+            Type::I8 => "i8",
+            Type::I16 => "i16",
+            Type::I32 => "i32",
+            Type::U16 => "u16",
+            Type::U32 => "u32",
+            Type::U64 => "u64",
+            Type::Usize => "usize",
+            Type::F32 => "f32",
+            Type::F64 => "f64",
+            _ => "",
+        }
+    }
+
+    pub(crate) fn from_contextual_numeric(name: &str) -> Option<Type> {
+        Some(match name {
+            "i8" => Type::I8,
+            "i16" => Type::I16,
+            "i32" => Type::I32,
+            "u16" => Type::U16,
+            "u32" => Type::U32,
+            "u64" => Type::U64,
+            "usize" => Type::Usize,
+            "f32" => Type::F32,
+            "f64" => Type::F64,
+            _ => return None,
+        })
+    }
+
+    pub fn is_signed_int(&self) -> bool {
+        matches!(self, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+    }
+
+    pub fn is_unsigned_int(&self) -> bool {
+        matches!(
+            self,
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Usize
+        )
+    }
+
+    pub fn is_integer(&self) -> bool {
+        self.is_signed_int() || self.is_unsigned_int()
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Type::F32 | Type::F64)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+
+    pub fn bit_width(&self) -> Option<u32> {
+        match self {
+            Type::I8 | Type::U8 => Some(8),
+            Type::I16 | Type::U16 => Some(16),
+            Type::I32 | Type::U32 | Type::F32 => Some(32),
+            Type::I64 | Type::U64 | Type::Usize | Type::F64 => Some(64),
+            _ => None,
+        }
+    }
+
+    pub fn int_bounds(&self) -> Option<(i128, i128)> {
+        let bits = self.bit_width()?;
+        if self.is_signed_int() {
+            Some((-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1))
+        } else if self.is_unsigned_int() {
+            Some((0, (1i128 << bits) - 1))
+        } else {
+            None
+        }
+    }
+
+    pub fn contains_generic(&self) -> bool {
+        match self {
+            Type::Generic { .. } | Type::TypeParam(_) => true,
+            Type::Array(elem, _) | Type::NamedArray(elem, _) | Type::Slice(elem) => {
+                elem.contains_generic()
+            }
+            _ => false,
+        }
+    }
+
+    pub fn can_widen_to(&self, target: &Type) -> bool {
+        if self == target || (*self == Type::F32 && *target == Type::F64) {
+            return true;
+        }
+        match (self.int_bounds(), target.int_bounds()) {
+            (Some((lo, hi)), Some((to_lo, to_hi))) => to_lo <= lo && hi <= to_hi,
+            _ => false,
         }
     }
 
@@ -55,6 +175,11 @@ impl Type {
             _ => false,
         }
     }
+}
+
+fn display_list(types: &[Type]) -> String {
+    let parts: Vec<String> = types.iter().map(Type::display).collect();
+    parts.join(", ")
 }
 
 pub fn is_builtin_os_resource(name: &str) -> bool {
@@ -107,6 +232,8 @@ pub fn builtin_os_result_enums() -> Vec<EnumDecl> {
                     payload: Some(Type::I64),
                 },
             ],
+            type_params: Vec::new(),
+            mono_origin: None,
             span: sp,
         })
         .collect()
@@ -117,6 +244,7 @@ pub enum Ownership {
     Copy,
     Own,
     View,
+    Inout,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +290,8 @@ pub struct StructDecl {
     pub name: String,
     pub fields: Vec<(String, Type)>,
     pub defaults: Vec<Option<Expr>>,
+    pub type_params: Vec<String>,
+    pub mono_origin: Option<String>,
     #[allow(dead_code)]
     pub span: Span,
 }
@@ -179,6 +309,8 @@ pub struct EnumDecl {
     pub crate_name: String,
     pub name: String,
     pub variants: Vec<EnumVariantDecl>,
+    pub type_params: Vec<String>,
+    pub mono_origin: Option<String>,
     pub span: Span,
 }
 
@@ -212,10 +344,36 @@ pub struct FnDecl {
     pub ensures: Vec<Expr>,
     pub decreases: Option<Expr>,
     pub body: Vec<Stmt>,
+    pub type_params: Vec<String>,
+    pub mono_origin: Option<String>,
+    pub is_extern_c: bool,
     pub span: Span,
 }
 
 #[derive(Debug, Clone)]
+pub struct DropDecl {
+    pub crate_name: String,
+    pub type_name: String,
+    pub type_params: Vec<String>,
+    pub self_name: String,
+    pub effects: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub mono_origin: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternFnDecl {
+    pub is_pub: bool,
+    pub crate_name: String,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: Type,
+    pub effects: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Program {
     pub imports: Vec<String>,
     pub uses: Vec<UseDecl>,
@@ -226,6 +384,115 @@ pub struct Program {
     #[allow(dead_code)]
     pub type_aliases: Vec<TypeAlias>,
     pub functions: Vec<FnDecl>,
+    pub drops: Vec<DropDecl>,
+    pub extern_fns: Vec<ExternFnDecl>,
+}
+
+impl Program {
+    pub fn has_generics(&self) -> bool {
+        let params = |ps: &[Param]| {
+            ps.iter().any(|p| {
+                p.ty.contains_generic() || p.refinement.as_ref().is_some_and(Expr::has_generics)
+            })
+        };
+        let exprs = |es: &[Expr]| es.iter().any(Expr::has_generics);
+        let opt = |e: &Option<Expr>| e.as_ref().is_some_and(Expr::has_generics);
+        self.consts
+            .iter()
+            .any(|c| c.ty.contains_generic() || c.value.has_generics())
+            || self
+                .type_aliases
+                .iter()
+                .any(|a| a.base.contains_generic() || opt(&a.refinement))
+            || self.structs.iter().any(|s| {
+                !s.type_params.is_empty()
+                    || s.fields.iter().any(|(_, t)| t.contains_generic())
+                    || s.defaults.iter().any(opt)
+            })
+            || self.enums.iter().any(|e| {
+                !e.type_params.is_empty()
+                    || e.variants
+                        .iter()
+                        .any(|v| v.payload.as_ref().is_some_and(Type::contains_generic))
+            })
+            || self.functions.iter().any(|f| {
+                !f.type_params.is_empty()
+                    || params(&f.params)
+                    || f.ret_ty.contains_generic()
+                    || opt(&f.ret_refinement)
+                    || opt(&f.decreases)
+                    || exprs(&f.requires)
+                    || exprs(&f.ensures)
+                    || stmts_have_generics(&f.body)
+            })
+            || self
+                .drops
+                .iter()
+                .any(|d| !d.type_params.is_empty() || stmts_have_generics(&d.body))
+            || self
+                .extern_fns
+                .iter()
+                .any(|f| params(&f.params) || f.ret_ty.contains_generic())
+    }
+}
+
+fn stmts_have_generics(stmts: &[Stmt]) -> bool {
+    let arms_have = |arms: &[MatchArm]| {
+        arms.iter().any(|a| {
+            a.pattern.as_ref().is_some_and(Expr::has_generics) || stmts_have_generics(&a.body)
+        })
+    };
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Let {
+            ty,
+            refinement,
+            value,
+            ..
+        } => {
+            ty.contains_generic()
+                || refinement.as_ref().is_some_and(Expr::has_generics)
+                || value.has_generics()
+        }
+        StmtKind::LetMatch {
+            ty,
+            refinement,
+            scrutinee,
+            arms,
+            ..
+        } => {
+            ty.contains_generic()
+                || refinement.as_ref().is_some_and(Expr::has_generics)
+                || scrutinee.has_generics()
+                || arms_have(arms)
+        }
+        StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+            value.has_generics()
+        }
+        StmtKind::IndexAssign { index, value, .. } => index.has_generics() || value.has_generics(),
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            cond.has_generics()
+                || stmts_have_generics(then_body)
+                || stmts_have_generics(else_body)
+        }
+        StmtKind::Match { scrutinee, arms } => scrutinee.has_generics() || arms_have(arms),
+        StmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            body,
+        } => {
+            cond.has_generics()
+                || invariants.iter().any(Expr::has_generics)
+                || decreases.as_ref().is_some_and(Expr::has_generics)
+                || stmts_have_generics(body)
+        }
+        StmtKind::Return(e) | StmtKind::Expr(e) => e.has_generics(),
+        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -296,9 +563,12 @@ pub enum ExprKind {
     Var(String),
     BinOp(BinOp, Box<Expr>, Box<Expr>),
     UnOp(UnOp, Box<Expr>),
+    Float(u64),
+    Cast(Box<Expr>, Type),
     Call {
         callee: String,
         args: Vec<Expr>,
+        type_args: Vec<Type>,
     },
     ArrayLit(Vec<Expr>),
     ArrayRepeat(Box<Expr>, usize),
@@ -307,12 +577,14 @@ pub enum ExprKind {
     StructLit {
         name: String,
         fields: Vec<(String, Expr)>,
+        type_args: Vec<Type>,
     },
     FieldAccess(Box<Expr>, String),
     EnumVariant {
         enum_name: String,
         variant: String,
         payload: Option<Box<Expr>>,
+        type_args: Vec<Type>,
     },
     NewResource {
         name: String,
@@ -391,7 +663,59 @@ pub enum StmtKind {
     },
 }
 
+fn turbofish(type_args: &[Type]) -> String {
+    if type_args.is_empty() {
+        String::new()
+    } else {
+        format!("::<{}>", display_list(type_args))
+    }
+}
+
+fn float_source(bits: u64) -> String {
+    let v = f64::from_bits(bits);
+    if v.is_nan() {
+        "(0.0 / 0.0)".to_string()
+    } else if v.is_infinite() {
+        let sign = if v < 0.0 { "-" } else { "" };
+        format!("({}1.0 / 0.0)", sign)
+    } else if v.is_sign_negative() {
+        format!("(-{:?})", -v)
+    } else {
+        format!("{:?}", v)
+    }
+}
+
 impl Expr {
+    fn has_generics(&self) -> bool {
+        match &self.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit
+            | ExprKind::Var(_)
+            | ExprKind::NewResource { .. } => false,
+            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+                l.has_generics() || r.has_generics()
+            }
+            ExprKind::UnOp(_, e)
+            | ExprKind::ArrayRepeat(e, _)
+            | ExprKind::ArrayRepeatConst(e, _)
+            | ExprKind::FieldAccess(e, _) => e.has_generics(),
+            ExprKind::Cast(e, ty) => ty.contains_generic() || e.has_generics(),
+            ExprKind::ArrayLit(elems) => elems.iter().any(Expr::has_generics),
+            ExprKind::Call {
+                args, type_args, ..
+            } => !type_args.is_empty() || args.iter().any(Expr::has_generics),
+            ExprKind::StructLit {
+                fields, type_args, ..
+            } => !type_args.is_empty() || fields.iter().any(|(_, v)| v.has_generics()),
+            ExprKind::EnumVariant {
+                payload, type_args, ..
+            } => !type_args.is_empty() || payload.as_ref().is_some_and(|p| p.has_generics()),
+        }
+    }
+
     pub fn to_source(&self) -> String {
         match &self.kind {
             ExprKind::Int(n) => n.to_string(),
@@ -402,9 +726,15 @@ impl Expr {
             ExprKind::BinOp(op, l, r) => format!("({} {} {})", l.to_source(), op.sym(), r.to_source()),
             ExprKind::UnOp(UnOp::Neg, e) => format!("(-{})", e.to_source()),
             ExprKind::UnOp(UnOp::Not, e) => format!("(!{})", e.to_source()),
-            ExprKind::Call { callee, args } => {
+            ExprKind::Float(bits) => float_source(*bits),
+            ExprKind::Cast(e, ty) => format!("({} as {})", e.to_source(), ty.display()),
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
                 let a: Vec<String> = args.iter().map(|x| x.to_source()).collect();
-                format!("{}({})", callee, a.join(", "))
+                format!("{}{}({})", callee, turbofish(type_args), a.join(", "))
             }
             ExprKind::ArrayLit(elems) => {
                 let a: Vec<String> = elems.iter().map(|x| x.to_source()).collect();
@@ -413,20 +743,154 @@ impl Expr {
             ExprKind::ArrayRepeat(val, n) => format!("[{}; {}]", val.to_source(), n),
             ExprKind::ArrayRepeatConst(val, name) => format!("[{}; {}]", val.to_source(), name),
             ExprKind::Index(arr, idx) => format!("{}[{}]", arr.to_source(), idx.to_source()),
-            ExprKind::StructLit { name, fields } => {
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } => {
                 let fs: Vec<String> = fields.iter().map(|(k, v)| format!("{}: {}", k, v.to_source())).collect();
-                format!("{} {{ {} }}", name, fs.join(", "))
+                format!("{}{} {{ {} }}", name, turbofish(type_args), fs.join(", "))
             }
             ExprKind::FieldAccess(base, field) => format!("{}.{}", base.to_source(), field),
             ExprKind::EnumVariant {
                 enum_name,
                 variant,
                 payload,
-            } => match payload {
-                Some(p) => format!("{}::{}({})", enum_name, variant, p.to_source()),
-                None => format!("{}::{}", enum_name, variant),
-            },
+                type_args,
+            } => {
+                let base = format!("{}{}::{}", enum_name, turbofish(type_args), variant);
+                match payload {
+                    Some(p) => format!("{}({})", base, p.to_source()),
+                    None => base,
+                }
+            }
             ExprKind::NewResource { name, state } => format!("new {}@{}", name, state),
         }
+    }
+}
+
+const DROP_WALK_DEPTH: usize = 64;
+
+#[derive(Debug, Clone)]
+struct TypeShape {
+    type_params: Vec<String>,
+    members: Vec<Type>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DropInfo {
+    drops: HashMap<String, DropDecl>,
+    shapes: HashMap<String, Vec<TypeShape>>,
+}
+
+fn registry_keys(crate_name: &str, name: &str) -> Vec<String> {
+    let mut keys = vec![name.to_string()];
+    if !crate_name.is_empty() && !name.contains("::") {
+        keys.push(format!("{}::{}", crate_name, name));
+    }
+    keys
+}
+
+fn substitute(ty: &Type, params: &[String], args: &[Type]) -> Type {
+    let sub = |t: &Type| Box::new(substitute(t, params, args));
+    match ty {
+        Type::TypeParam(p) => params
+            .iter()
+            .position(|x| x == p)
+            .and_then(|i| args.get(i))
+            .unwrap_or(ty)
+            .clone(),
+        Type::Array(e, n) => Type::Array(sub(e), *n),
+        Type::NamedArray(e, n) => Type::NamedArray(sub(e), n.clone()),
+        Type::Slice(e) => Type::Slice(sub(e)),
+        Type::Generic { name, args: inner } => Type::Generic {
+            name: name.clone(),
+            args: inner.iter().map(|t| substitute(t, params, args)).collect(),
+        },
+        _ => ty.clone(),
+    }
+}
+
+impl DropInfo {
+    pub fn new(program: &Program) -> Self {
+        let mut info = DropInfo::default();
+        for d in &program.drops {
+            for key in registry_keys(&d.crate_name, &d.type_name) {
+                info.drops.entry(key).or_insert_with(|| d.clone());
+            }
+        }
+        for s in &program.structs {
+            info.add_shape(
+                &s.crate_name,
+                &s.name,
+                &s.type_params,
+                s.fields.iter().map(|(_, t)| t.clone()).collect(),
+            );
+        }
+        for e in program.enums.iter().chain(builtin_os_result_enums().iter()) {
+            info.add_shape(
+                &e.crate_name,
+                &e.name,
+                &e.type_params,
+                e.variants.iter().filter_map(|v| v.payload.clone()).collect(),
+            );
+        }
+        info
+    }
+
+    fn add_shape(&mut self, crate_name: &str, name: &str, params: &[String], members: Vec<Type>) {
+        for key in registry_keys(crate_name, name) {
+            self.shapes.entry(key).or_default().push(TypeShape {
+                type_params: params.to_vec(),
+                members: members.clone(),
+            });
+        }
+    }
+
+    pub fn decl(&self, name: &str) -> Option<&DropDecl> {
+        self.drops.get(name)
+    }
+
+    pub fn needs_drop(&self, ty: &Type) -> bool {
+        let has_decl = |t: &Type| match t {
+            Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
+                self.drops.contains_key(n)
+            }
+            _ => false,
+        };
+        self.reaches(ty, &has_decl, &mut HashSet::new(), 0)
+    }
+
+    pub fn is_move_only(&self, ty: &Type) -> bool {
+        self.needs_drop(ty) || self.reaches(ty, &Type::is_linear, &mut HashSet::new(), 0)
+    }
+
+    fn reaches(
+        &self,
+        ty: &Type,
+        found: &dyn Fn(&Type) -> bool,
+        seen: &mut HashSet<Type>,
+        depth: usize,
+    ) -> bool {
+        if found(ty) || depth > DROP_WALK_DEPTH {
+            return true;
+        }
+        if !seen.insert(ty.clone()) {
+            return false;
+        }
+        let (name, args): (&str, &[Type]) = match ty {
+            Type::Array(e, _) | Type::NamedArray(e, _) => {
+                return self.reaches(e, found, seen, depth + 1)
+            }
+            Type::Struct(n) | Type::Enum(n) => (n, &[]),
+            Type::Generic { name, args } => (name, args),
+            _ => return false,
+        };
+        self.shapes.get(name).into_iter().flatten().any(|shape| {
+            shape.members.iter().any(|m| {
+                let member = substitute(m, &shape.type_params, args);
+                self.reaches(&member, found, seen, depth + 1)
+            })
+        })
     }
 }

@@ -1723,3 +1723,299 @@ pub fn main() -> i64 {
 
 
 
+
+fn repo_example(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples")
+        .join(name)
+}
+
+fn wordc_in(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(wordc_bin())
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run wordc");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn showcase_path() -> String {
+    repo_example("v3_phase2_showcase.word")
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn test_showcase_verifies_and_inspects_with_generics_drops_and_externs() {
+    let dir = temp_dir("v3_verify");
+    let src = showcase_path();
+    let (code, out, err) = wordc_in(&dir, &["verify", &src, "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(0), "{}{}", out, err);
+    assert!(out.contains("\"status\": \"proven\"") && out.contains("\"warnings\": []"), "{}", out);
+
+    let (code, out, _) = wordc_in(&dir, &["inspect", &src]);
+    assert_eq!(code, Some(0));
+    for needle in [
+        "\"type_params\": [\"A\", \"B\"]",
+        "\"drops\": [{\"type\": \"Tracer\"",
+        "\"name\": \"sqrt\", \"pub\": false, \"abi\": \"C\"",
+        "\"inout total: i64\"",
+        "\"extern_c\": true",
+    ] {
+        assert!(out.contains(needle), "missing {} in {}", needle, out);
+    }
+    let (_, human, _) = wordc_in(&dir, &["inspect", &src, "--format=human"]);
+    assert!(human.contains("fn pick<T>(") && human.contains("drop Tracer(self) eff {ffi}"), "{}", human);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn test_showcase_run_links_libsystem_and_drops_in_order() {
+    let dir = temp_dir("v3_run");
+    let (code, out, err) = wordc_in(&dir, &["run", &showcase_path(), "--no-cache"]);
+    assert_eq!(code, Some(42), "{}{}", out, err);
+    assert_eq!(out, "CBDA\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_showcase_build_targets_and_static_extern_failures() {
+    let dir = temp_dir("v3_build");
+    let src = showcase_path();
+    for target in ["wasm32", "windows-x64", "macos-arm64", "ios-arm64"] {
+        let out_path = dir.join(target);
+        let (code, out, err) = wordc_in(
+            &dir,
+            &["build", &src, "--target", target, "-o", out_path.to_str().unwrap(), "--no-cache"],
+        );
+        assert_eq!(code, Some(0), "{}: {}{}", target, out, err);
+        assert!(!fs::read(&out_path).unwrap().is_empty());
+    }
+    let header = fs::read_to_string(dir.join("macos-arm64.h")).expect("apple header");
+    assert!(header.contains("int64_t showcase_add(int32_t a, int32_t b);"), "{}", header);
+
+    let (code, out, err) = wordc_in(&dir, &["build", &src, "--emit=obj", "--no-cache"]);
+    assert_eq!(code, Some(0), "{}{}", out, err);
+    let object = fs::read(dir.join("a.word.o")).expect("elf object");
+    assert!(object.starts_with(b"\x7fELF"));
+    assert_eq!(u16::from_le_bytes([object[16], object[17]]), 1, "ET_REL");
+    assert!(dir.join("a.word.h").exists());
+
+    for target in ["linux-x64", "baremetal-x64", "linux-arm64", "android-arm64"] {
+        let out_path = dir.join(format!("fail_{}", target));
+        let flag = format!("--target={}", target);
+        let (code, out, _) = wordc_in(
+            &dir,
+            &["build", &src, &flag, "-o", out_path.to_str().unwrap(), "--format=agent", "--no-cache"],
+        );
+        assert_eq!(code, Some(4), "{}: {}", target, out);
+        assert!(out.contains("E_CODEGEN") && out.contains("putchar"), "{}", out);
+        assert!(!out_path.exists());
+    }
+
+    let (code, out, _) = wordc_in(
+        &dir,
+        &["build", &src, "--emit=obj", "--target=wasm32", "--format=agent", "--no-cache"],
+    );
+    assert_eq!(code, Some(2), "{}", out);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ffi_effect_denied_and_use_after_move_diagnostics() {
+    let dir = temp_dir("v3_neg");
+    write_file(
+        &dir.join("ffi.word"),
+        "extern \"C\" fn abs(x: i32) -> i32 eff {ffi};\nfn main() -> i64 {\n  let v: i32 = abs(1);\n  ret 0;\n}\n",
+    );
+    let (code, out, _) = wordc_in(&dir, &["verify", "ffi.word", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "{}", out);
+    assert!(out.contains("E_EFFECT_DENIED") && out.contains("ffi"), "{}", out);
+
+    write_file(
+        &dir.join("moved.word"),
+        "struct R {\n  id: i64\n}\ndrop R(self) {}\nfn sink(own r: R) {}\nfn main() -> i64 {\n  let r = R { id: 1 };\n  sink(r);\n  ret r.id;\n}\n",
+    );
+    let (code, out, _) = wordc_in(&dir, &["verify", "moved.word", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "{}", out);
+    assert!(out.contains("E_USE_AFTER_MOVE") && out.contains("\"line\": 9"), "{}", out);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_mono_errors_and_uninstantiated_templates_are_reported() {
+    let dir = temp_dir("v3_mono");
+    write_file(
+        &dir.join("unused.word"),
+        "fn id<T>(x: T) -> T {\n  ret x;\n}\nfn main() -> i64 {\n  ret 0;\n}\n",
+    );
+    let (code, out, _) = wordc_in(&dir, &["verify", "unused.word", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(0), "{}", out);
+    assert!(out.contains("W_UNVERIFIED_GENERIC") && out.contains("\"fn id\""), "{}", out);
+    let (code, _, err) = wordc_in(&dir, &["verify", "unused.word", "--no-cache"]);
+    assert_eq!(code, Some(0));
+    assert!(err.contains("W_UNVERIFIED_GENERIC") && err.contains("fn id"), "{}", err);
+
+    write_file(
+        &dir.join("arity.word"),
+        "fn id<T>(x: T) -> T {\n  ret x;\n}\nfn main() -> i64 {\n  ret id::<i64, i64>(1);\n}\n",
+    );
+    let (code, out, _) = wordc_in(&dir, &["verify", "arity.word", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "{}", out);
+    assert!(
+        out.contains("\"code\": \"E_MONO_ARITY\"") && out.contains("\"line\": 5") && out.contains("\"fix_hint\": \"pass exactly"),
+        "{}",
+        out
+    );
+    let (code, _, err) = wordc_in(&dir, &["verify", "arity.word", "--no-cache"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("[E_MONO_ARITY] arity.word:5:") && err.contains("fix hint"), "{}", err);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_imported_generic_file_parses_and_verifies() {
+    let dir = temp_dir("v3_import");
+    write_file(
+        &dir.join("lib.word"),
+        "struct Pair<A, B> {\n  left: A,\n  right: B\n}\nstruct Tag {\n  n: i64\n}\ndrop Tag(self) {}\nfn first<T>(a: T, b: T) -> T {\n  ret a;\n}\n",
+    );
+    write_file(
+        &dir.join("main.word"),
+        "import \"lib.word\"\nfn main() -> i64 {\n  let t = Tag { n: 1 };\n  let p = Pair<i64, u8> { left: 40, right: 2 };\n  let q = first::<u8>(p.right, 9);\n  ret 0;\n}\n",
+    );
+    let (code, out, err) = wordc_in(&dir, &["verify", "main.word", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(0), "{}{}", out, err);
+    let (code, out, err) = wordc_in(&dir, &["ir", "main.word"]);
+    assert_eq!(code, Some(0), "{}{}", out, err);
+    assert!(out.contains("first__u8") && out.contains("drop"), "{}", out);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn generic_workspace(dir: &Path, lib_body: &str, main: &str) {
+    write_file(&dir.join("Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
+    write_file(
+        &dir.join("crates/gen-lib/Word.toml"),
+        "[package]\nname = \"gen-lib\"\nkind = \"lib\"\nallowed_effects = []\n",
+    );
+    write_file(&dir.join("crates/gen-lib/src/lib.word"), lib_body);
+    write_file(
+        &dir.join("crates/app/Word.toml"),
+        "[package]\nname = \"app\"\nkind = \"bin\"\ndeps = [\"gen-lib\"]\nallowed_effects = []\n",
+    );
+    write_file(&dir.join("crates/app/src/main.word"), main);
+}
+
+#[test]
+fn test_ws_generic_across_crates_verifies_builds_and_reports_instance_errors() {
+    let dir = temp_dir("v3_ws_generic");
+    generic_workspace(
+        &dir,
+        "pub struct Cell<T> {\n  value: T\n}\npub fn keep<T>(x: T) -> T {\n  ret x\n}\npub fn never<T>(x: T) -> T {\n  ret x\n}\n",
+        "use gen_lib::{Cell, keep}\nfn main() -> i64 {\n  let c = Cell<i64> { value: 42 }\n  ret keep::<i64>(c.value)\n}\n",
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(0), "{}{}", out, err);
+    assert!(out.contains("gen_lib__never") && !out.contains("\"fn gen_lib__keep\""), "{}", out);
+
+    let (code, out, err) = wordc_in(
+        &dir,
+        &["ws", "build", ".", "--target=linux-x64,wasm32,macos-arm64", "-o", "out", "--format=agent", "--no-cache"],
+    );
+    assert_eq!(code, Some(0), "{}{}", out, err);
+    assert!(out.contains("\"status\": \"built\"") && out.contains("W_UNVERIFIED_GENERIC"), "{}", out);
+
+    generic_workspace(
+        &dir,
+        "pub fn bump<T>(x: T) -> T {\n  ret x + 1\n}\n",
+        "use gen_lib::bump\nfn main() -> i64 {\n  let v: u8 = bump::<u8>(255)\n  ret 0\n}\n",
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "{}{}", out, err);
+    assert!(out.contains("\"ok\": false") && out.contains("E_INT_OVERFLOW"), "{}", out);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ws_ffi_budget_is_enforced_and_drops_externs_are_audited() {
+    let dir = temp_dir("v3_ws_ffi");
+    generic_workspace(
+        &dir,
+        "extern \"C\" fn abs(x: i32) -> i32 eff {ffi};\npub struct G {\n  n: i32\n}\ndrop G(self) eff {ffi} {\n  let v: i32 = abs(self.n)\n}\npub fn use_it() eff {ffi} {\n  let g = G { n: 1 }\n}\n",
+        "fn main() -> i64 {\n  ret 0\n}\n",
+    );
+    let (code, out, _) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(3), "{}", out);
+    assert!(out.contains("E_CAP_BUDGET_EXCEEDED") && out.contains("ffi"), "{}", out);
+    let (code, out, _) = wordc_in(&dir, &["ws", "audit", ".", "--format=agent"]);
+    assert_eq!(code, Some(3), "{}", out);
+    let (code, out, _) = wordc_in(&dir, &["ws", "inspect", ".", "--format=agent"]);
+    assert_eq!(code, Some(0), "{}", out);
+    assert!(out.contains("drop G(self) eff {ffi}") && out.contains("extern \\\"C\\\" fn abs("), "{}", out);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_parallel_merge_keeps_drops_externs_and_generics() {
+    let dir = temp_dir("v3_merge");
+    let base = "struct R {\n  id: i64\n}\n\nfn keep<T>(x: T) -> T {\n  ret x;\n}\n\nfn main() -> i64 {\n  ret keep::<i64>(0);\n}\n";
+    let a = format!("{}\ndrop R(self) {{\n}}\n\nfn other<T>(x: T) -> T {{\n  ret x;\n}}\n", base);
+    let b = format!(
+        "extern \"C\" fn abs(x: i32) -> i32\n  eff {{ffi}};\n\nextern \"C\" {{\n  fn labs(x: i64) -> i64 eff {{ffi}};\n}}\n\n{}\npub extern \"C\" fn twice(x: u8) -> i64 {{\n  ret (x as i64) * 2;\n}}\n",
+        base
+    );
+    write_file(&dir.join("base.word"), base);
+    write_file(&dir.join("a.word"), &a);
+    write_file(&dir.join("b.word"), &b);
+    let (code, out, err) = wordc_in(
+        &dir,
+        &["parallel-merge", "base.word", "a.word", "b.word", "-o", "m.word", "--format=agent"],
+    );
+    assert_eq!(code, Some(0), "{}{}", out, err);
+    assert!(out.contains("\"drop:R\"") && out.contains("\"extern:abs\""), "{}", out);
+    let merged = fs::read_to_string(dir.join("m.word")).expect("merged");
+    for needle in ["drop R(self)", "fn other<T>", "fn abs(x: i32) -> i32\n  eff {ffi};", "fn labs(", "pub extern \"C\" fn twice"] {
+        assert_eq!(merged.matches(needle).count(), 1, "{} in {}", needle, merged);
+    }
+
+    write_file(&dir.join("a2.word"), &format!("{}\ndrop R(self) {{\n  let x = 1;\n}}\n", base));
+    write_file(&dir.join("b2.word"), &format!("{}\ndrop R(self) {{\n  let x = 2;\n}}\n", base));
+    let (code, out, _) = wordc_in(
+        &dir,
+        &["parallel-merge", "base.word", "a2.word", "b2.word", "-o", "m2.word", "--format=agent"],
+    );
+    assert_eq!(code, Some(1), "{}", out);
+    assert!(out.contains("E_MERGE_CONFLICT") && out.contains("drop:R"), "{}", out);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_all_shipped_examples_still_verify() {
+    let dir = temp_dir("v3_examples");
+    for name in [
+        "ergonomic_parallel.word",
+        "http_loopback_demo.word",
+        "universal_app.word",
+        "universal_types.word",
+        "v2_1_showcase.word",
+        "v3_phase2_showcase.word",
+        "verified_showcase.word",
+    ] {
+        let path = repo_example(name).to_string_lossy().into_owned();
+        let (code, out, err) = wordc_in(&dir, &["verify", &path, "--format=agent", "--no-cache"]);
+        assert_eq!(code, Some(0), "{}: {}{}", name, out, err);
+    }
+
+    // v1_soundness_regressions.word is a deliberate negative fixture (16 attacks):
+    // it must be REJECTED, not verified. See word-verify::tests::test_all_16_v1_soundness_regressions_rejected
+    // and .github/workflows/ci.yml's `! wordc verify examples/v1_soundness_regressions.word`.
+    let path = repo_example("v1_soundness_regressions.word").to_string_lossy().into_owned();
+    let (code, out, _err) = wordc_in(&dir, &["verify", &path, "--format=agent", "--no-cache"]);
+    assert_ne!(code, Some(0), "v1_soundness_regressions.word must fail verification: {}", out);
+    let _ = fs::remove_dir_all(&dir);
+}

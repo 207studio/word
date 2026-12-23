@@ -520,7 +520,7 @@ mod tests {
         let body = &prog.functions[0].body;
         match &body[0].kind {
             StmtKind::Let { value, .. } => match &value.kind {
-                ExprKind::Call { callee, args } => {
+                ExprKind::Call { callee, args, .. } => {
                     assert_eq!(callee, "aether_core::compute");
                     assert_eq!(args.len(), 2);
                 }
@@ -530,7 +530,7 @@ mod tests {
         }
         match &body[1].kind {
             StmtKind::Let { value, .. } => match &value.kind {
-                ExprKind::Call { callee, args } => {
+                ExprKind::Call { callee, args, .. } => {
                     assert_eq!(callee, "aether_core::sub::helper");
                     assert_eq!(args.len(), 1);
                 }
@@ -542,7 +542,7 @@ mod tests {
             StmtKind::Return(e) => {
                 assert!(matches!(
                     &e.kind,
-                    ExprKind::EnumVariant { enum_name, variant, payload }
+                    ExprKind::EnumVariant { enum_name, variant, payload, .. }
                         if enum_name == "Status" && variant == "Err" && payload.is_none()
                 ));
             }
@@ -654,7 +654,7 @@ mod tests {
                 assert!(matches!(
                     &arms[1].body[0].kind,
                     StmtKind::Return(Expr {
-                        kind: ExprKind::EnumVariant { enum_name, variant, payload },
+                        kind: ExprKind::EnumVariant { enum_name, variant, payload, .. },
                         ..
                     }) if enum_name == "Color" && variant == "Blue" && payload.is_none()
                 ));
@@ -835,7 +835,7 @@ mod tests {
             StmtKind::Let { ty, value, .. } => {
                 assert_eq!(*ty, Type::Struct("a::MyStruct".to_string()));
                 match &value.kind {
-                    ExprKind::StructLit { name, fields } => {
+                    ExprKind::StructLit { name, fields, .. } => {
                         assert_eq!(name, "a::MyStruct");
                         assert_eq!(fields.len(), 2);
                         assert_eq!(fields[0].0, "x");
@@ -1040,7 +1040,7 @@ mod tests {
                 assert_eq!(value.to_source(), "Event::Delta(s)");
                 assert!(matches!(
                     &value.kind,
-                    ExprKind::EnumVariant { enum_name, variant, payload: Some(p) }
+                    ExprKind::EnumVariant { enum_name, variant, payload: Some(p), .. }
                         if enum_name == "Event" && variant == "Delta" && matches!(&p.kind, ExprKind::Var(v) if v == "s")
                 ));
             }
@@ -1053,7 +1053,7 @@ mod tests {
                 assert_eq!(value.to_source(), "Event::Err(42)");
                 assert!(matches!(
                     &value.kind,
-                    ExprKind::EnumVariant { enum_name, variant, payload: Some(p) }
+                    ExprKind::EnumVariant { enum_name, variant, payload: Some(p), .. }
                         if enum_name == "Event" && variant == "Err" && matches!(p.kind, ExprKind::Int(42))
                 ));
             }
@@ -1067,7 +1067,7 @@ mod tests {
                 assert_eq!(value.to_source(), "Event::Done");
                 assert!(matches!(
                     &value.kind,
-                    ExprKind::EnumVariant { enum_name, variant, payload: None }
+                    ExprKind::EnumVariant { enum_name, variant, payload: None, .. }
                         if enum_name == "Event" && variant == "Done"
                 ));
             }
@@ -1081,7 +1081,7 @@ mod tests {
                 assert_eq!(value.to_source(), "ImportedEvent::Delta(s)");
                 assert!(matches!(
                     &value.kind,
-                    ExprKind::EnumVariant { enum_name, variant, payload: Some(_) }
+                    ExprKind::EnumVariant { enum_name, variant, payload: Some(_), .. }
                         if enum_name == "ImportedEvent" && variant == "Delta"
                 ));
             }
@@ -1095,7 +1095,7 @@ mod tests {
                 assert_eq!(value.to_source(), "dep::Event::Delta(s)");
                 assert!(matches!(
                     &value.kind,
-                    ExprKind::EnumVariant { enum_name, variant, payload: Some(_) }
+                    ExprKind::EnumVariant { enum_name, variant, payload: Some(_), .. }
                         if enum_name == "dep::Event" && variant == "Delta"
                 ));
             }
@@ -1109,7 +1109,7 @@ mod tests {
                 assert_eq!(value.to_source(), "dep::Event::Done");
                 assert!(matches!(
                     &value.kind,
-                    ExprKind::EnumVariant { enum_name, variant, payload: None }
+                    ExprKind::EnumVariant { enum_name, variant, payload: None, .. }
                         if enum_name == "dep::Event" && variant == "Done"
                 ));
             }
@@ -1121,7 +1121,7 @@ mod tests {
             StmtKind::Let { value, .. } => {
                 assert!(matches!(
                     &value.kind,
-                    ExprKind::Call { callee, args } if callee == "aether_core::foo" && args.len() == 1
+                    ExprKind::Call { callee, args, .. } if callee == "aether_core::foo" && args.len() == 1
                 ));
             }
             other => panic!("expected Call aether_core::foo, got {:?}", other),
@@ -1130,7 +1130,7 @@ mod tests {
             StmtKind::Let { value, .. } => {
                 assert!(matches!(
                     &value.kind,
-                    ExprKind::Call { callee, args } if callee == "aether_core::sub::helper" && args.len() == 1
+                    ExprKind::Call { callee, args, .. } if callee == "aether_core::sub::helper" && args.len() == 1
                 ));
             }
             other => panic!("expected Call aether_core::sub::helper, got {:?}", other),
@@ -1139,7 +1139,7 @@ mod tests {
             StmtKind::Let { value, .. } => {
                 assert!(matches!(
                     &value.kind,
-                    ExprKind::Call { callee, args } if callee == "aether_core::pair" && args.len() == 2
+                    ExprKind::Call { callee, args, .. } if callee == "aether_core::pair" && args.len() == 2
                 ));
             }
             other => panic!("expected Call aether_core::pair, got {:?}", other),
@@ -1201,19 +1201,19 @@ mod tests {
                 assert_eq!(arms[0].binding.as_deref(), Some("s"));
                 assert!(matches!(
                     arms[0].pattern.as_ref().map(|p| &p.kind),
-                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None })
+                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None, .. })
                         if enum_name == "Event" && variant == "Delta"
                 ));
                 assert_eq!(arms[1].binding.as_deref(), Some("code"));
                 assert!(matches!(
                     arms[1].pattern.as_ref().map(|p| &p.kind),
-                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None })
+                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None, .. })
                         if enum_name == "Event" && variant == "Err"
                 ));
                 assert_eq!(arms[2].binding, None);
                 assert!(matches!(
                     arms[2].pattern.as_ref().map(|p| &p.kind),
-                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None })
+                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None, .. })
                         if enum_name == "Event" && variant == "Done"
                 ));
             }
@@ -1227,14 +1227,14 @@ mod tests {
                 assert_eq!(arms[0].binding, None); // Event::Delta(_) -> None
                 assert!(matches!(
                     arms[0].pattern.as_ref().map(|p| &p.kind),
-                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None })
+                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None, .. })
                         if enum_name == "Event" && variant == "Delta"
                 ));
                 assert_eq!(arms[1].binding.as_deref(), Some("code"));
                 assert_eq!(arms[2].binding, None);
                 assert!(matches!(
                     arms[2].pattern.as_ref().map(|p| &p.kind),
-                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None })
+                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None, .. })
                         if enum_name == "dep::Event" && variant == "Done"
                 ));
                 assert!(arms[3].pattern.is_none());
@@ -1308,7 +1308,7 @@ mod tests {
         for (idx, (expected_callee, expected_argc)) in expected.iter().enumerate() {
             match &f.body[idx].kind {
                 StmtKind::Let { value, .. } => match &value.kind {
-                    ExprKind::Call { callee, args } => {
+                    ExprKind::Call { callee, args, .. } => {
                         assert_eq!(callee, expected_callee);
                         assert_eq!(args.len(), *expected_argc);
                     }
@@ -1566,6 +1566,354 @@ mod tests {
                 ));
             }
             other => panic!("expected peeled LetMatch lowered to Match, got {:?}", other),
+        }
+    }
+}
+
+#[cfg(test)]
+mod v3_tests {
+    use super::*;
+    use crate::lexer::{tokenize, TokenKind};
+    use crate::parser::Parser;
+
+    fn parse(src: &str) -> Result<Program, String> {
+        Parser::new(tokenize(src)?).parse_program()
+    }
+
+    fn body(src: &str) -> Vec<Stmt> {
+        parse(src).unwrap().functions.pop().unwrap().body
+    }
+
+    fn lets(src: &str) -> Vec<(Type, Expr)> {
+        body(src)
+            .into_iter()
+            .filter_map(|s| match s.kind {
+                StmtKind::Let { ty, value, .. } => Some((ty, value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn expr(src: &str) -> String {
+        let prelude = "struct Pair<A,B> { a: A, b: B } enum Option<T> { Some(T), None } fn id<T>(x: T) -> T { ret x }";
+        lets(&format!("{prelude} fn f() {{ let v = {src}; }}"))[0]
+            .1
+            .to_source()
+    }
+
+    fn assert_err(src: &str, needle: &str) {
+        let err = parse(src).unwrap_err();
+        assert!(err.starts_with("line "), "{err}");
+        assert!(err.contains(needle), "{err} lacks {needle}");
+    }
+
+    #[test]
+    fn floats_lex_only_with_a_digit_after_dot() {
+        let kinds = |s: &str| -> Vec<TokenKind> {
+            tokenize(s).unwrap().into_iter().map(|t| t.kind).collect()
+        };
+        for (src, v) in [("3.14", 3.14), ("0.5", 0.5), ("1.0e-3", 1.0e-3), ("1e9", 1e9)] {
+            assert_eq!(kinds(src)[0], TokenKind::Float(f64::to_bits(v)), "{src}");
+        }
+        assert_eq!(
+            kinds("0..10")[..3],
+            [TokenKind::Int(0), TokenKind::DotDot, TokenKind::Int(10)]
+        );
+        assert_eq!(kinds("1.max")[0], TokenKind::Int(1));
+        assert_eq!(
+            kinds("a.0.5")[2..5],
+            [TokenKind::Int(0), TokenKind::Dot, TokenKind::Int(5)]
+        );
+        assert!(tokenize("1e999").unwrap_err().starts_with("line 1:1:"));
+        assert!(tokenize("1e-999").is_err());
+    }
+
+    #[test]
+    fn float_to_source_relexes_to_same_bits() {
+        for v in [0.0, 1.0, 0.1, 1e300, 1.5e-7, f64::MAX, 5e-324, 1e16] {
+            let e = Expr {
+                kind: ExprKind::Float(v.to_bits()),
+                span: Span::new(1, 1),
+            };
+            let tok = tokenize(&e.to_source()).unwrap().remove(0);
+            assert_eq!(tok.kind, TokenKind::Float(v.to_bits()), "{v}");
+        }
+    }
+
+    #[test]
+    fn casts_bind_between_unary_and_mul_and_chain() {
+        assert_eq!(expr("-a as u8 * b as i32 as f64"), "(((-a) as u8) * ((b as i32) as f64))");
+        assert_eq!(expr("a.b[0] as usize < 3"), "((a.b[0] as usize) < 3)");
+        assert_eq!(lets("fn f() { let as = 1; as = 2; let y = as + 1; }").len(), 2);
+        assert_err("fn f() { let v = 1 as bool; }", "cast target");
+        assert_err("struct S { a: i64 } fn f() { let v = 1 as S; }", "cast target");
+        assert_err("type P = i64 { v > 0 } fn f() { let v = 1 as P; }", "cast target");
+    }
+
+    #[test]
+    fn numeric_type_names_are_contextual() {
+        let p = parse("fn f(i32: i32, b: u64, c: usize, d: f32, e: i8, g: i16, h: u16, j: u32, k: f64) {}").unwrap();
+        let tys: Vec<String> = p.functions[0].params.iter().map(|p| p.ty.display()).collect();
+        assert_eq!(tys, ["i32", "u64", "usize", "f32", "i8", "i16", "u16", "u32", "f64"]);
+        assert_eq!(p.functions[0].params[0].name, "i32");
+    }
+
+    #[test]
+    fn untyped_lets_use_infer_only_where_type_is_unknown() {
+        let tys: Vec<Type> = lets(
+            "struct B<T> { v: T } fn f(x: u8) { let a = 1; let b = x; let c = 1.5; let d = [x]; let e = [1, -2]; let g = B { v: 1 }; let h = B<u8> { v: 1 }; let i = true; let j = match x { _ => 1 }; }",
+        )
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+        assert_eq!(tys[..4], [Type::Infer, Type::Infer, Type::Infer, Type::Infer]);
+        assert_eq!(tys[4], Type::Array(Box::new(Type::I64), 2));
+        assert_eq!(tys[5], Type::Infer);
+        assert_eq!(tys[6].display(), "B<u8>");
+        assert_eq!(tys[7], Type::Bool);
+        assert!(matches!(
+            body("fn f(x: i64) { let j = match x { _ => 1 }; }")[0].kind,
+            StmtKind::LetMatch { ty: Type::Infer, .. }
+        ));
+    }
+
+    #[test]
+    fn for_counters_stay_i64_with_casts_and_type_args() {
+        let b = body("fn id<T>(x: T) -> T { ret x } fn f(n: u8) { for i in 0..=id::<i64>(n as i64) { if i == 1 { break; } } }");
+        let mut counters = 0;
+        for s in &b {
+            if let StmtKind::Let { name, ty, .. } = &s.kind {
+                if name.starts_with("__for_lo") || name.starts_with("__for_hi") {
+                    assert_eq!(*ty, Type::I64);
+                    counters += 1;
+                }
+            }
+        }
+        assert_eq!(counters, 2);
+    }
+
+    #[test]
+    fn generic_declarations_and_type_uses() {
+        let p = parse(
+            "struct Node<T> { v: T, next: Slice<Node<T>> } enum Option<T> { Some(T), None } struct Pair<A, B> { a: A, b: B } fn f<T>(x: T, y: Pair<Pair<T, u8>, Option<i64>>, s: Slice<Slice<u8>>) -> T { let z: Option<Option<T>>= Option::None; ret x }",
+        )
+        .unwrap();
+        assert_eq!(p.structs[0].type_params, ["T"]);
+        assert_eq!(p.structs[0].fields[0].1, Type::TypeParam("T".to_string()));
+        assert_eq!(p.enums[0].type_params, ["T"]);
+        let f = &p.functions[0];
+        assert_eq!(f.type_params, ["T"]);
+        assert_eq!(f.params[1].ty.display(), "Pair<Pair<T, u8>, Option<i64>>");
+        assert!(f.params[1].ty.contains_generic());
+        assert!(p.has_generics());
+        assert!(!parse("struct S { a: i64 } fn f(s: S) {}").unwrap().has_generics());
+        assert_err("fn f<T, T>() {}", "duplicate type parameter");
+        assert_err("fn f<u8>() {}", "shadows");
+        assert_err("fn f(x: Nope<i64>) {}", "unknown type");
+        assert_err("fn g<T>() {} fn f(x: T) {}", "unknown type");
+    }
+
+    #[test]
+    fn generic_expressions() {
+        for (src, out) in [
+            ("id::<i64>(x)", "id::<i64>(x)"),
+            ("id<i64>(x)", "id::<i64>(x)"),
+            ("id<Pair<i64, u8>>(x)", "id::<Pair<i64, u8>>(x)"),
+            ("Pair<i64,u8> { a: 1, b: 2 }", "Pair::<i64, u8> { a: 1, b: 2 }"),
+            ("Pair::<i64,u8> { a: 1, b: 2 }", "Pair::<i64, u8> { a: 1, b: 2 }"),
+            ("Option<i64>::Some(1)", "Option::<i64>::Some(1)"),
+            ("Option::<i64>::None", "Option::<i64>::None"),
+            ("later<i64>(x)", "later::<i64>(x)"),
+            ("other<u32>(x)", "other::<u32>(x)"),
+        ] {
+            assert_eq!(expr(src), out, "{src}");
+            assert_eq!(expr(out), out, "{out}");
+        }
+    }
+
+    #[test]
+    fn comparisons_are_not_mistaken_for_generics() {
+        assert_eq!(expr("a < b"), "(a < b)");
+        assert_eq!(expr("a < b >> (c)"), "(a < (b >> c))");
+        assert_eq!(expr("g(a < b, c > (d))"), "g((a < b), (c > d))");
+        assert_eq!(expr("a < b > c"), "((a < b) > c)");
+        assert!(matches!(
+            body("fn f() { while a < b > 0 {} }")[0].kind,
+            StmtKind::While { .. }
+        ));
+    }
+
+    #[test]
+    fn split_shift_token_survives_backtracking() {
+        let b = body("struct B<T> { v: T } fn g<T>() -> i64 { ret 0 } fn f(a: [i64; 1]) { a[g<B<i64>>()]; }");
+        assert!(matches!(&b[0].kind, StmtKind::Expr(e) if e.to_source() == "a[g::<B<i64>>()]"));
+    }
+
+    #[test]
+    fn generic_match_patterns() {
+        let b = body("enum Option<T> { Some(T), None } fn f(o: Option<i64>) { match o { Option<i64>::Some(v) => ret, Option::<i64>::None => ret, Option::Some(w) => ret, _ => ret } }");
+        let StmtKind::Match { arms, .. } = &b[0].kind else {
+            panic!("expected match");
+        };
+        let pats: Vec<String> = arms
+            .iter()
+            .filter_map(|a| a.pattern.as_ref().map(Expr::to_source))
+            .collect();
+        assert_eq!(pats, ["Option::<i64>::Some", "Option::<i64>::None", "Option::Some"]);
+        assert_eq!(arms[0].binding.as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn inout_is_contextual() {
+        let p = parse("fn f(inout x: i64, inout: i64, own y: u8) { f(x, inout, y) }").unwrap();
+        let params = &p.functions[0].params;
+        assert_eq!(params[0].ownership, Ownership::Inout);
+        assert_eq!(params[1].name, "inout");
+        assert_eq!(params[1].ownership, Ownership::Copy);
+    }
+
+    #[test]
+    fn drop_declarations() {
+        let p = parse("struct B<T> { v: T } drop B<T>(own s) eff { io.print } { consume s; } fn drop() {}").unwrap();
+        let d = &p.drops[0];
+        assert_eq!((d.type_name.as_str(), d.self_name.as_str()), ("B", "s"));
+        assert_eq!(d.type_params, ["T"]);
+        assert_eq!(d.effects, ["io.print"]);
+        assert_eq!(p.functions[0].name, "drop");
+        assert_err("struct S { a: i64 } drop S(s) {} drop S(t) {}", "duplicate drop");
+        assert!(parse("pub drop S(s) {}").is_err());
+        assert!(parse("drop S(s);").is_err());
+    }
+
+    #[test]
+    fn extern_forms() {
+        let p = parse(
+            "pub extern \"C\" fn a(x: i32) -> f64 eff { ffi, io, ffi }; extern \"C\" { fn b(); fn c(view s: Slice<u8>); } pub extern \"C\" fn d(x: i64) -> i64 eff { io } req x > 0 { ret x } fn extern() {}",
+        )
+        .unwrap();
+        let names: Vec<&str> = p.extern_fns.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert!(p.extern_fns[0].is_pub);
+        assert_eq!(p.extern_fns[0].effects, ["ffi", "io"]);
+        assert_eq!(p.extern_fns[1].effects, ["ffi"]);
+        let d = &p.functions[0];
+        assert!(d.is_extern_c && d.is_pub);
+        assert_eq!(d.effects, ["io"]);
+        assert_eq!(d.requires.len(), 1);
+        assert!(!p.functions[1].is_extern_c);
+        assert_err("extern \"Rust\" fn a();", "ABI");
+        assert_err("extern \"C\" fn a<T>();", "generic");
+        assert_err("extern \"C\" { fn a() {} }", "expected ';'");
+        assert_err("extern \"C\" fn a() req true;", "expected LBrace");
+        assert_err("type P = i64 { v > 0 } extern \"C\" fn a() -> P;", "return refinement");
+    }
+
+    #[test]
+    fn type_helpers() {
+        assert!(Type::U8.can_widen_to(&Type::I16));
+        assert!(Type::I32.can_widen_to(&Type::I64));
+        assert!(Type::F32.can_widen_to(&Type::F64));
+        assert!(Type::Bool.can_widen_to(&Type::Bool));
+        assert!(!Type::U64.can_widen_to(&Type::I64));
+        assert!(!Type::I8.can_widen_to(&Type::U64));
+        assert!(!Type::I32.can_widen_to(&Type::F64));
+        assert_eq!(Type::Usize.bit_width(), Some(64));
+        assert_eq!(Type::I8.int_bounds(), Some((-128, 127)));
+        assert_eq!(Type::U64.int_bounds(), Some((0, u64::MAX as i128)));
+        assert_eq!(Type::F64.int_bounds(), None);
+        assert_eq!(Type::Infer.display(), "_");
+    }
+
+    #[test]
+    fn drop_info_is_transitive_and_recursion_safe() {
+        let mut p = parse(
+            "resource R [Open] struct H { r: R@Open } struct W { h: Slice<H>, n: Option<H> } enum Option<T> { Some(T), None } struct D { a: i64 } struct O { d: Option<D> } struct L { next: Slice<L>, a: [i64; 2] } drop D(s) {}",
+        );
+        assert!(p.is_err());
+        p = parse(
+            "resource R [Open] struct H { r: R@Open } enum Option<T> { Some(T), None } struct D { a: i64 } struct O { d: Option<D> } struct G<T> { g: Slice<T>, n: T } drop D(s) {}",
+        );
+        let mut p = p.unwrap();
+        p.structs[0].crate_name = "k".to_string();
+        let mut rec = p.structs[1].clone();
+        rec.name = "Rec".to_string();
+        rec.fields = vec![("x".to_string(), Type::Struct("Rec".to_string()))];
+        p.structs.push(rec);
+        let info = DropInfo::new(&p);
+        let s = |n: &str| Type::Struct(n.to_string());
+        assert!(info.needs_drop(&s("D")) && info.needs_drop(&s("O")));
+        assert!(info.needs_drop(&Type::Array(Box::new(s("D")), 2)));
+        assert!(!info.needs_drop(&Type::Slice(Box::new(s("D")))));
+        assert!(!info.needs_drop(&s("H")) && !info.needs_drop(&s("Rec")));
+        assert!(info.is_move_only(&s("H")) && info.is_move_only(&s("k::H")));
+        assert!(!info.is_move_only(&s("Rec")) && !info.is_move_only(&Type::I64));
+        let g = |arg| Type::Generic {
+            name: "G".to_string(),
+            args: vec![arg],
+        };
+        assert!(info.needs_drop(&g(s("D"))) && !info.needs_drop(&g(Type::I64)));
+        assert!(info.decl("D").is_some() && info.decl("H").is_none());
+    }
+
+    #[test]
+    fn every_repository_word_file_still_parses() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "word") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        for dir in ["examples", "selfhost", "std"] {
+            walk(&root.join(dir), &mut files);
+        }
+        files.sort();
+        assert!(!files.is_empty());
+        let tokens: Vec<_> = files
+            .iter()
+            .map(|f| {
+                let src = std::fs::read_to_string(f).unwrap();
+                tokenize(&src).unwrap_or_else(|e| panic!("{}: {e}", f.display()))
+            })
+            .collect();
+        let mut structs = std::collections::HashSet::new();
+        let mut enums = std::collections::HashSet::new();
+        let mut aliases = std::collections::HashMap::new();
+        let mut pending: Vec<usize> = (0..files.len()).collect();
+        loop {
+            let before = pending.len();
+            let mut errors = Vec::new();
+            pending.retain(|&i| {
+                let mut p = Parser::with_known_types(
+                    tokens[i].clone(),
+                    aliases.clone(),
+                    structs.clone(),
+                    enums.clone(),
+                );
+                match p.parse_program() {
+                    Ok(prog) => {
+                        structs.extend(prog.structs.iter().map(|s| s.name.clone()));
+                        enums.extend(prog.enums.iter().map(|e| e.name.clone()));
+                        for a in prog.type_aliases {
+                            aliases.insert(a.name, (a.base, a.refinement));
+                        }
+                        false
+                    }
+                    Err(e) => {
+                        errors.push(format!("{}: {e}", files[i].display()));
+                        true
+                    }
+                }
+            });
+            if pending.is_empty() {
+                break;
+            }
+            assert!(pending.len() < before, "{}", errors.join("\n"));
         }
     }
 }

@@ -68,41 +68,39 @@ impl<'a> Verifier<'a> {
         }
 
         marks.insert(key.clone(), ConstEvalMark::Visiting);
-        let val = self.eval_const_expr(&c.value, c, decl_map, marks);
+        let val = self.eval_const_expr(&c.value, &c.ty, c, decl_map, marks);
         marks.insert(key.clone(), ConstEvalMark::Done);
 
         if let Some(v) = val {
             match (&c.ty, v) {
-                (Type::I64, ConstVal::Int(_)) | (Type::Bool, ConstVal::Bool(_)) => {
-                    self.const_env.insert(c.name.clone(), v);
-                    self.const_types.insert(c.name.clone(), c.ty.clone());
-                    if !c.crate_name.is_empty() {
-                        let qual = format!("{}::{}", c.crate_name, c.name);
-                        self.const_env.insert(qual.clone(), v);
-                        self.const_types.insert(qual, c.ty.clone());
-                    }
+                (Type::Bool, ConstVal::Bool(_)) => {
+                    self.define_const(c, v, Type::Bool);
                     Some(v)
                 }
-                (Type::U8, ConstVal::Int(n)) => {
-                    if (0..=255).contains(&n) {
-                        self.const_env.insert(c.name.clone(), v);
-                        self.const_types.insert(c.name.clone(), Type::U8);
-                        if !c.crate_name.is_empty() {
-                            let qual = format!("{}::{}", c.crate_name, c.name);
-                            self.const_env.insert(qual.clone(), v);
-                            self.const_types.insert(qual, Type::U8);
-                        }
+                (ty, ConstVal::Float(bits))
+                    if ty.is_float()
+                        && self.const_float_ty(&c.value).is_none_or(|src| src.can_widen_to(ty)) =>
+                {
+                    let v = ConstVal::Float(round_float(ty, f64::from_bits(bits)));
+                    self.define_const(c, v, ty.clone());
+                    Some(v)
+                }
+                (ty, ConstVal::Int(n)) if ty.is_integer() => {
+                    let (lo, hi) = ty.int_bounds().unwrap_or((i64::MIN as i128, i64::MAX as i128));
+                    if (lo..=hi).contains(&n) {
+                        self.define_const(c, v, ty.clone());
                         Some(v)
                     } else {
+                        let name = ty.display();
                         self.emit_diag(
                             "E_CONST_OVERFLOW",
                             &format!("const {}", c.name),
                             &c.crate_name,
                             &c.span,
-                            format!("const `{}: u8` value {} is outside valid u8 range [0, 255]", c.name, n),
-                            Some(format!("0 <= {} <= 255", c.name)),
+                            format!("const `{}: {}` value {} is outside valid {} range [{}, {}]", c.name, name, n, name, lo, hi),
+                            Some(format!("{} <= {} <= {}", lo, c.name, hi)),
                             None,
-                            format!("change `{}` value to fit in 0..=255 or use `i64`", c.name),
+                            format!("change `{}` value to fit in {}..={}", c.name, lo, hi),
                         );
                         None
                     }
@@ -111,7 +109,7 @@ impl<'a> Verifier<'a> {
                     let valid = self
                         .enum_discs
                         .get(ename)
-                        .map(|ds| ds.contains(&n))
+                        .map(|ds| ds.iter().any(|d| *d as i128 == n))
                         .unwrap_or(false);
                     if valid {
                         self.const_env.insert(c.name.clone(), v);
@@ -153,15 +151,65 @@ impl<'a> Verifier<'a> {
     pub(crate) fn eval_const_expr(
         &mut self,
         expr: &Expr,
+        want: &Type,
         owner: &'a ConstDecl,
         decl_map: &BTreeMap<String, &'a ConstDecl>,
         marks: &mut BTreeMap<String, ConstEvalMark>,
     ) -> Option<ConstVal> {
         let ctx_fn = format!("const {}", owner.name);
         match &expr.kind {
-            ExprKind::Int(n) => Some(ConstVal::Int(*n)),
+            ExprKind::Int(n) => Some(ConstVal::Int(*n as i128)),
+            ExprKind::Float(bits) => Some(ConstVal::Float(round_float(want, f64::from_bits(*bits)))),
+            ExprKind::Cast(inner, to) => {
+                let v = self.eval_const_expr(inner, to, owner, decl_map, marks)?;
+                if to.is_float() {
+                    let x = match v {
+                        ConstVal::Int(n) => n as f64,
+                        ConstVal::Float(bits) => f64::from_bits(bits),
+                        ConstVal::Bool(_) => {
+                            self.emit_diag(
+                                "E_TYPE_MISMATCH",
+                                &ctx_fn,
+                                &owner.crate_name,
+                                &expr.span,
+                                format!("`{}` cannot cast a bool to a float in `const {}`", expr.to_source(), owner.name),
+                                None,
+                                None,
+                                "cast only integers or floats to a float type".to_string(),
+                            );
+                            return None;
+                        }
+                    };
+                    return Some(ConstVal::Float(round_float(to, x)));
+                }
+                let n = match v {
+                    ConstVal::Int(n) => n,
+                    ConstVal::Bool(b) => i128::from(b),
+                    ConstVal::Float(bits) => {
+                        let n = f64::from_bits(bits) as i128;
+                        to.int_bounds().map_or(n, |(lo, hi)| n.clamp(lo, hi))
+                    }
+                };
+                let from_float = matches!(v, ConstVal::Float(_));
+                match to.int_bounds() {
+                    Some((lo, hi)) if (lo..=hi).contains(&n) && !(from_float && n > i64::MAX as i128) => Some(ConstVal::Int(n)),
+                    _ => {
+                        self.emit_diag(
+                            "E_CAST_RANGE",
+                            &ctx_fn,
+                            &owner.crate_name,
+                            &expr.span,
+                            format!("`{}` is not a value-preserving cast in `const {}`", expr.to_source(), owner.name),
+                            None,
+                            None,
+                            "cast only values that fit the target integer type".to_string(),
+                        );
+                        None
+                    }
+                }
+            }
             ExprKind::Bool(b) => Some(ConstVal::Bool(*b)),
-            ExprKind::EnumVariant { enum_name, variant, payload } => {
+            ExprKind::EnumVariant { enum_name, variant, payload, .. } => {
                 if let Some(vdecl) = self.enums.get(enum_name).and_then(|m| m.get(variant)) {
                     if payload.is_some() || vdecl.payload.is_some() {
                         self.emit_diag(
@@ -179,7 +227,7 @@ impl<'a> Verifier<'a> {
                         );
                         return None;
                     }
-                    Some(ConstVal::Int(vdecl.discriminant))
+                    Some(ConstVal::Int(vdecl.discriminant as i128))
                 } else {
                     self.emit_diag(
                         "E_UNKNOWN_VARIANT",
@@ -215,9 +263,10 @@ impl<'a> Verifier<'a> {
                 }
             }
             ExprKind::UnOp(UnOp::Neg, inner) => {
-                let v = self.eval_const_expr(inner, owner, decl_map, marks)?;
+                let v = self.eval_const_expr(inner, want, owner, decl_map, marks)?;
                 match v {
-                    ConstVal::Int(n) => match n.checked_neg() {
+                    ConstVal::Float(bits) => Some(ConstVal::Float((-f64::from_bits(bits)).to_bits())),
+                    ConstVal::Int(n) => match n.checked_neg().filter(|r| const_fits(*r, &owner.ty)) {
                         Some(res) => Some(ConstVal::Int(res)),
                         None => {
                             self.emit_diag(
@@ -249,16 +298,16 @@ impl<'a> Verifier<'a> {
                 }
             }
             ExprKind::UnOp(UnOp::Not, inner) => {
-                let v = self.eval_const_expr(inner, owner, decl_map, marks)?;
+                let v = self.eval_const_expr(inner, want, owner, decl_map, marks)?;
                 match v {
                     ConstVal::Bool(b) => Some(ConstVal::Bool(!b)),
-                    ConstVal::Int(_) => {
+                    ConstVal::Int(_) | ConstVal::Float(_) => {
                         self.emit_diag(
                             "E_TYPE_MISMATCH",
                             &ctx_fn,
                             &owner.crate_name,
                             &expr.span,
-                            format!("cannot apply `!` to integer in `const {}`", owner.name),
+                            format!("cannot apply `!` to a number in `const {}`", owner.name),
                             None,
                             None,
                             "apply `!` only to boolean expressions".to_string(),
@@ -268,11 +317,41 @@ impl<'a> Verifier<'a> {
                 }
             }
             ExprKind::BinOp(op, l, r) => {
-                let lv = self.eval_const_expr(l, owner, decl_map, marks)?;
-                let rv = self.eval_const_expr(r, owner, decl_map, marks)?;
+                let lv = self.eval_const_expr(l, want, owner, decl_map, marks)?;
+                let rv = self.eval_const_expr(r, want, owner, decl_map, marks)?;
                 match (lv, rv) {
+                    (ConstVal::Float(a), ConstVal::Float(b)) => {
+                        let (a, b) = (f64::from_bits(a), f64::from_bits(b));
+                        let mixed = matches!(
+                            (self.const_float_ty(l), self.const_float_ty(r)),
+                            (Some(x), Some(y)) if x != y
+                        );
+                        let res = match op {
+                            BinOp::Add => Some(a + b),
+                            BinOp::Sub => Some(a - b),
+                            BinOp::Mul => Some(a * b),
+                            BinOp::Div => Some(a / b),
+                            _ => None,
+                        };
+                        match res.filter(|_| !mixed) {
+                            Some(x) => Some(ConstVal::Float(round_float(want, x))),
+                            None => {
+                                self.emit_diag(
+                                    "E_TYPE_MISMATCH",
+                                    &ctx_fn,
+                                    &owner.crate_name,
+                                    &expr.span,
+                                    format!("operator `{}` is not valid for these float operands in `const {}`", op.sym(), owner.name),
+                                    None,
+                                    None,
+                                    "use `+ - * /` on floats of one type, with `as` to convert".to_string(),
+                                );
+                                None
+                            }
+                        }
+                    }
                     (ConstVal::Int(a), ConstVal::Int(b)) => match op {
-                        BinOp::Add => match a.checked_add(b) {
+                        BinOp::Add => match a.checked_add(b).filter(|r| const_fits(*r, &owner.ty)) {
                             Some(res) => Some(ConstVal::Int(res)),
                             None => {
                                 self.emit_diag(
@@ -288,7 +367,7 @@ impl<'a> Verifier<'a> {
                                 None
                             }
                         },
-                        BinOp::Sub => match a.checked_sub(b) {
+                        BinOp::Sub => match a.checked_sub(b).filter(|r| const_fits(*r, &owner.ty)) {
                             Some(res) => Some(ConstVal::Int(res)),
                             None => {
                                 self.emit_diag(
@@ -304,7 +383,7 @@ impl<'a> Verifier<'a> {
                                 None
                             }
                         },
-                        BinOp::Mul => match a.checked_mul(b) {
+                        BinOp::Mul => match a.checked_mul(b).filter(|r| const_fits(*r, &owner.ty)) {
                             Some(res) => Some(ConstVal::Int(res)),
                             None => {
                                 self.emit_diag(
@@ -334,7 +413,7 @@ impl<'a> Verifier<'a> {
                                 );
                                 None
                             } else {
-                                match a.checked_div(b) {
+                                match a.checked_div(b).filter(|r| const_fits(*r, &owner.ty)) {
                                     Some(res) => Some(ConstVal::Int(res)),
                                     None => {
                                         self.emit_diag(
@@ -366,7 +445,7 @@ impl<'a> Verifier<'a> {
                                 );
                                 None
                             } else {
-                                match a.checked_rem(b) {
+                                match a.checked_rem(b).filter(|r| const_fits(*r, &owner.ty)) {
                                     Some(res) => Some(ConstVal::Int(res)),
                                     None => {
                                         self.emit_diag(
@@ -401,7 +480,11 @@ impl<'a> Verifier<'a> {
                                 );
                                 None
                             } else {
-                                Some(ConstVal::Int(a.wrapping_shl(b as u32)))
+                                Some(ConstVal::Int(if owner.ty.int_bounds().is_some_and(|(_, hi)| hi > i64::MAX as i128) {
+                                    (a as u64).wrapping_shl(b as u32) as i128
+                                } else {
+                                    (a as i64).wrapping_shl(b as u32) as i128
+                                }))
                             }
                         }
                         BinOp::Shr => {
@@ -418,7 +501,7 @@ impl<'a> Verifier<'a> {
                                 );
                                 None
                             } else {
-                                Some(ConstVal::Int(a.wrapping_shr(b as u32)))
+                                Some(ConstVal::Int(a >> (b as u32)))
                             }
                         }
                         BinOp::Eq => Some(ConstVal::Bool(a == b)),
@@ -491,6 +574,16 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn const_float_ty(&self, e: &Expr) -> Option<Type> {
+        match &e.kind {
+            ExprKind::Var(name) => self.const_types.get(name).filter(|t| t.is_float()).cloned(),
+            ExprKind::Cast(_, to) => Some(to.clone()).filter(Type::is_float),
+            ExprKind::UnOp(UnOp::Neg, x) => self.const_float_ty(x),
+            ExprKind::BinOp(_, l, r) => self.const_float_ty(l).or_else(|| self.const_float_ty(r)),
+            _ => None,
+        }
+    }
+
     /// Resolves `Type::NamedArray` using `self.const_env`, rejecting unresolved or negative lengths cleanly.
     pub(crate) fn resolve_type(&mut self, ty: &Type, fn_name: &str, crate_hint: &str, span: &Span) -> Type {
         match ty {
@@ -505,7 +598,7 @@ impl<'a> Verifier<'a> {
             Type::NamedArray(elem, const_name) => {
                 let re = self.resolve_type(elem, fn_name, crate_hint, span);
                 match self.const_env.get(const_name) {
-                    Some(ConstVal::Int(n)) if *n >= 0 && (*n as i128) <= MAX_SLICE_LEN => {
+                    Some(ConstVal::Int(n)) if *n >= 0 && *n <= MAX_SLICE_LEN => {
                         Type::Array(Box::new(re), *n as usize)
                     }
                     Some(ConstVal::Int(n)) => {
@@ -539,4 +632,27 @@ impl<'a> Verifier<'a> {
             other => other.clone(),
         }
     }
+
+    fn define_const(&mut self, c: &ConstDecl, v: ConstVal, ty: Type) {
+        self.const_env.insert(c.name.clone(), v);
+        self.const_types.insert(c.name.clone(), ty.clone());
+        if !c.crate_name.is_empty() {
+            let qual = format!("{}::{}", c.crate_name, c.name);
+            self.const_env.insert(qual.clone(), v);
+            self.const_types.insert(qual, ty);
+        }
+    }
+}
+
+fn round_float(ty: &Type, x: f64) -> u64 {
+    if *ty == Type::F32 {
+        f64::from(x as f32).to_bits()
+    } else {
+        x.to_bits()
+    }
+}
+
+fn const_fits(v: i128, ty: &Type) -> bool {
+    let hi = ty.int_bounds().map_or(i64::MAX as i128, |(_, hi)| hi.max(i64::MAX as i128));
+    v >= i64::MIN as i128 && v <= hi
 }

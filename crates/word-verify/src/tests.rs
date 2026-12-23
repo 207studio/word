@@ -50,7 +50,7 @@ fn unique_tmp_dir(label: &str) -> PathBuf {
 
 fn normalize_slice_expr(e: &mut Expr) {
     match &mut e.kind {
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             if let Some(rest) = callee.strip_prefix("slice::") {
                 *callee = format!("slice.{}", rest);
             }
@@ -65,7 +65,8 @@ fn normalize_slice_expr(e: &mut Expr) {
         ExprKind::UnOp(_, x)
         | ExprKind::FieldAccess(x, _)
         | ExprKind::ArrayRepeat(x, _)
-        | ExprKind::ArrayRepeatConst(x, _) => normalize_slice_expr(x),
+        | ExprKind::ArrayRepeatConst(x, _)
+        | ExprKind::Cast(x, _) => normalize_slice_expr(x),
         ExprKind::ArrayLit(xs) => {
             for x in xs {
                 normalize_slice_expr(x);

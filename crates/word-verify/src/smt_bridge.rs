@@ -38,7 +38,13 @@ impl<'a> Verifier<'a> {
         span: &Span,
         hint: &str,
     ) -> bool {
-        match prove_implication(&st.path_conds, goal) {
+        let outcome = match prove_implication(&st.path_conds, goal) {
+            Err(ProveErr::Counterexample(_)) if format!("{:?}", goal).contains(crate::numeric::FLOAT_ATOM) => {
+                Err(ProveErr::Unknown("float comparisons are only provable from identical assumptions".to_string()))
+            }
+            other => other,
+        };
+        match outcome {
             Ok(()) => {
                 st.proven_obligations += 1;
                 true
@@ -103,6 +109,9 @@ impl<'a> Verifier<'a> {
             }
             ExprKind::FieldAccess(_, _) => {
                 if let Some(key) = field_path(e) {
+                    if self.is_float_expr(e, st, subst) {
+                        return None;
+                    }
                     if let Some(s) = subst.get(&key) {
                         return Some(s.clone());
                     }
@@ -110,7 +119,32 @@ impl<'a> Verifier<'a> {
                 }
                 None
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Cast(x, to) => {
+                if !to.is_integer() {
+                    return None;
+                }
+                if let Some(c) = self.expr_to_lin(x, st, subst).and_then(|l| l.as_const()) {
+                    let (lo, hi) = to.int_bounds()?;
+                    return (c >= lo && c <= hi).then(|| LinExpr::constant(c));
+                }
+                let from = match &x.kind {
+                    ExprKind::Var(_) | ExprKind::FieldAccess(..) => {
+                        let key = field_path(x)?;
+                        if subst.contains_key(&key) {
+                            return None;
+                        }
+                        self.resolve_ssa_key_type(st, &key)?
+                    }
+                    ExprKind::Cast(_, t) => t.clone(),
+                    _ => return None,
+                };
+                if from.can_widen_to(to) {
+                    self.expr_to_lin(x, st, subst)
+                } else {
+                    None
+                }
+            }
+            ExprKind::Call { callee, args, .. } => {
                 if callee == "slice.len" && args.len() == 1 {
                     if let Some(path) = field_path(&args[0]) {
                         let key = format!("{}.len", path);
@@ -130,14 +164,18 @@ impl<'a> Verifier<'a> {
                 None
             }
             ExprKind::Var(name) => {
+                if self.is_float_expr(e, st, subst) {
+                    return None;
+                }
                 if let Some(s) = subst.get(name) {
                     Some(s.clone())
                 } else if st.var_types.contains_key(name) || st.ssa_map.contains_key(name) {
                     Some(LinExpr::var(st.current_ssa(name)))
                 } else if let Some(&cval) = self.const_env.get(name) {
                     match cval {
-                        ConstVal::Int(v) => Some(LinExpr::constant(v as i128)),
+                        ConstVal::Int(v) => Some(LinExpr::constant(v)),
                         ConstVal::Bool(b) => Some(LinExpr::constant(if b { 1 } else { 0 })),
+                        ConstVal::Float(_) => None,
                     }
                 } else {
                     Some(LinExpr::var(st.current_ssa(name)))
@@ -193,6 +231,9 @@ impl<'a> Verifier<'a> {
                 self.expr_to_formula(l, st, subst)?,
                 self.expr_to_formula(r, st, subst)?,
             ])),
+            ExprKind::BinOp(op, l, r) if self.is_float_expr(l, st, subst) || self.is_float_expr(r, st, subst) => {
+                self.float_atom(*op, l, r, st, subst)
+            }
             ExprKind::BinOp(op, l, r) => {
                 let a = self.expr_to_lin(l, st, subst)?;
                 let b = self.expr_to_lin(r, st, subst)?;
@@ -297,6 +338,7 @@ impl<'a> Verifier<'a> {
                 self.collect_expr_mutated_structs(f, r, out);
             }
             ExprKind::UnOp(_, x)
+            | ExprKind::Cast(x, _)
             | ExprKind::FieldAccess(x, _)
             | ExprKind::ArrayRepeat(x, _)
             | ExprKind::ArrayRepeatConst(x, _) => {
@@ -316,12 +358,17 @@ impl<'a> Verifier<'a> {
                     self.collect_expr_mutated_structs(f, fe, out);
                 }
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 for a in args {
                     self.collect_expr_mutated_structs(f, a, out);
                 }
                 if let Some(sig) = self.resolve_callee_sig(f, callee) {
                     for (param, arg) in sig.params.iter().zip(args.iter()) {
+                        if param.ownership == Ownership::Inout {
+                            if let Some(arg_path) = field_path(arg) {
+                                out.insert(arg_path);
+                            }
+                        }
                         if let Type::Struct(sname) = &param.ty {
                             if param.ownership != Ownership::View {
                                 if let Some(arg_path) = field_path(arg) {
@@ -496,6 +543,7 @@ impl<'a> Verifier<'a> {
                 self.collect_expr_freed_bufs(f, r, out);
             }
             ExprKind::UnOp(_, x)
+            | ExprKind::Cast(x, _)
             | ExprKind::FieldAccess(x, _)
             | ExprKind::ArrayRepeat(x, _)
             | ExprKind::ArrayRepeatConst(x, _) => {
@@ -515,7 +563,7 @@ impl<'a> Verifier<'a> {
                     self.collect_expr_freed_bufs(f, fe, out);
                 }
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
                 for a in args {
                     self.collect_expr_freed_bufs(f, a, out);
                 }
@@ -524,7 +572,7 @@ impl<'a> Verifier<'a> {
                         out.insert(bname.clone());
                     }
                 } else if let Some(sig) = self.resolve_callee_sig(f, callee) {
-                    let ckey = fn_canonical_key(sig);
+                    let ckey = fn_canonical_key(&sig);
                     if let Some(freed_idxs) = self.fn_frees_params.get(&ckey) {
                         for &idx in freed_idxs {
                             if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.get(idx) {

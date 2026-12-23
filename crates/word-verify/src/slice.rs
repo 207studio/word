@@ -570,9 +570,7 @@ impl<'a> Verifier<'a> {
                         format!("guard index with `0 <= idx && idx < {}.len`", args[0].to_source()),
                     );
                 }
-                if callee == "slice.store_u8" || (callee == "slice.set" && elem_ty == Type::U8) {
-                    self.check_u8_narrowing(f, st, &arg_infos[2], &args[2], &args[2].span);
-                }
+                self.check_flow(f, st, &elem_ty, &arg_infos[2], &args[2], &args[2].span);
                 ExprInfo::with_lin(LinExpr::constant(0), Type::Unit)
             }
             _ => {

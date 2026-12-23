@@ -1,12 +1,18 @@
+mod abi;
 pub mod macho64;
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod native_tests;
+mod num;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
+use abi::{AbiArg, AbiAssigner, ArgLoc};
+use num::{enc_fmov_from_gpr, enc_fmov_to_gpr, enc_mem};
 use word_ast::ast::Program;
 use word_ir::{
-    compile_to_ir, BasicBlock, BlockId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrParam,
+    compile_to_ir, BasicBlock, BlockId, Inst, IntrinsicKind, IrFunc, IrModule, IrParam,
     IrRetTy, IrType, IrUnOp, LowerOptions, MemWidth, Terminator, ValueId,
 };
 
@@ -58,9 +64,12 @@ const XZR: u32 = 31;
 
 const COND_EQ: u32 = 0x0;
 const COND_NE: u32 = 0x1;
+const COND_CS: u32 = 0x2;
 const COND_CC: u32 = 0x3;
+const COND_MI: u32 = 0x4;
 const COND_VS: u32 = 0x6;
 const COND_HI: u32 = 0x8;
+const COND_LS: u32 = 0x9;
 const COND_GE: u32 = 0xA;
 const COND_LT: u32 = 0xB;
 const COND_GT: u32 = 0xC;
@@ -73,6 +82,12 @@ pub struct Arm64Reloc {
     pub reg: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arm64ExternReloc {
+    pub code_offset: usize,
+    pub symbol: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Arm64Artifact {
     pub code: Vec<u8>,
@@ -80,6 +95,7 @@ pub struct Arm64Artifact {
     pub entry_offset: usize,
     pub exports: BTreeMap<String, usize>,
     pub rodata_relocs: Vec<Arm64Reloc>,
+    pub extern_relocs: Vec<Arm64ExternReloc>,
 }
 
 #[inline]
@@ -354,33 +370,8 @@ fn enc_str_uimm(rt: u32, rn: u32, scaled_imm12: u32) -> u32 {
 }
 
 #[inline]
-fn enc_ldur(rt: u32, rn: u32, simm9: i32) -> u32 {
-    0xF840_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
-}
-
-#[inline]
-fn enc_stur(rt: u32, rn: u32, simm9: i32) -> u32 {
-    0xF800_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
-}
-
-#[inline]
-fn enc_ldrb_uimm(rt: u32, rn: u32, imm12: u32) -> u32 {
-    0x3940_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
-}
-
-#[inline]
 fn enc_strb_uimm(rt: u32, rn: u32, imm12: u32) -> u32 {
     0x3900_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
-}
-
-#[inline]
-fn enc_ldurb(rt: u32, rn: u32, simm9: i32) -> u32 {
-    0x3840_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
-}
-
-#[inline]
-fn enc_sturb(rt: u32, rn: u32, simm9: i32) -> u32 {
-    0x3800_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
 }
 
 #[inline]
@@ -446,18 +437,6 @@ fn enc_mrs_cntvct_el0(rd: u32) -> u32 {
     0xD53B_E040 | (rd & 31)
 }
 
-fn ir_cmp_cond(op: IrBinOp) -> u32 {
-    match op {
-        IrBinOp::Eq => COND_EQ,
-        IrBinOp::Ne => COND_NE,
-        IrBinOp::Lt => COND_LT,
-        IrBinOp::Le => COND_LE,
-        IrBinOp::Gt => COND_GT,
-        IrBinOp::Ge => COND_GE,
-        _ => unreachable!(),
-    }
-}
-
 #[derive(Default)]
 struct RuntimeNeeds {
     os_rsp: bool,
@@ -506,22 +485,17 @@ impl RuntimeNeeds {
     }
 }
 
-enum IncomingLoc {
-    Reg { reg: u32, dst: ValueId, ty: IrType },
-    Stack { caller_disp: i32, dst: ValueId, ty: IrType },
-}
-
 struct FnLayout {
     sret_disp: Option<i32>,
     slot_disps: Vec<i32>,
     val_disps: Vec<Option<i32>>,
     edge_tmp_disp: Option<i32>,
-    incoming: Vec<IncomingLoc>,
+    incoming: Vec<AbiArg>,
     frame_size: u32,
 }
 
 impl FnLayout {
-    fn build(func: &IrFunc) -> Result<Self, String> {
+    fn build(func: &IrFunc, apple: bool) -> Result<Self, String> {
         let mut next_off: i32 = 0;
 
         let has_sret = matches!(func.ret_ty, IrRetTy::SRet(_));
@@ -607,76 +581,7 @@ impl FnLayout {
             None
         };
 
-        let mut incoming = Vec::new();
-        let mut reg_idx: usize = if has_sret { 1 } else { 0 };
-        let mut stack_off: i32 = 0;
-
-        for p in &func.params {
-            match *p {
-                IrParam::Slice { ptr, len, .. } => {
-                    if reg_idx + 2 <= 8 {
-                        incoming.push(IncomingLoc::Reg {
-                            reg: reg_idx as u32,
-                            dst: ptr,
-                            ty: IrType::Ptr,
-                        });
-                        incoming.push(IncomingLoc::Reg {
-                            reg: (reg_idx + 1) as u32,
-                            dst: len,
-                            ty: IrType::I64,
-                        });
-                        reg_idx += 2;
-                    } else {
-                        reg_idx = 8;
-                        incoming.push(IncomingLoc::Stack {
-                            caller_disp: 16 + stack_off,
-                            dst: ptr,
-                            ty: IrType::Ptr,
-                        });
-                        incoming.push(IncomingLoc::Stack {
-                            caller_disp: 16 + stack_off + 8,
-                            dst: len,
-                            ty: IrType::I64,
-                        });
-                        stack_off += 16;
-                    }
-                }
-                IrParam::Scalar { val, ty, .. } => {
-                    if reg_idx < 8 {
-                        incoming.push(IncomingLoc::Reg {
-                            reg: reg_idx as u32,
-                            dst: val,
-                            ty,
-                        });
-                        reg_idx += 1;
-                    } else {
-                        incoming.push(IncomingLoc::Stack {
-                            caller_disp: 16 + stack_off,
-                            dst: val,
-                            ty,
-                        });
-                        stack_off += 8;
-                    }
-                }
-                IrParam::AggPtr { ptr, .. } => {
-                    if reg_idx < 8 {
-                        incoming.push(IncomingLoc::Reg {
-                            reg: reg_idx as u32,
-                            dst: ptr,
-                            ty: IrType::Ptr,
-                        });
-                        reg_idx += 1;
-                    } else {
-                        incoming.push(IncomingLoc::Stack {
-                            caller_disp: 16 + stack_off,
-                            dst: ptr,
-                            ty: IrType::Ptr,
-                        });
-                        stack_off += 8;
-                    }
-                }
-            }
-        }
+        let incoming = AbiAssigner::new(apple, has_sret).params(&func.params, func.is_extern_c);
 
         let raw = u32::try_from(-(next_off as i64))
             .map_err(|_| "codegen (aarch64): stack frame size overflow".to_string())?;
@@ -717,6 +622,8 @@ struct CodegenAArch64 {
     bss_relocs: Vec<(usize, u32)>,
     fn_offsets: BTreeMap<String, usize>,
     call_fixups: Vec<(usize, String)>,
+    extern_relocs: Vec<Arm64ExternReloc>,
+    apple_abi: bool,
 }
 
 pub fn compile_to_object_artifact(prog: &Program) -> Result<Arm64Artifact, String> {
@@ -727,10 +634,14 @@ pub fn compile_to_object_artifact(prog: &Program) -> Result<Arm64Artifact, Strin
         },
     )?;
 
+    object_artifact_from_module(&module)
+}
+
+fn object_artifact_from_module(module: &IrModule) -> Result<Arm64Artifact, String> {
     let has_export = module
         .functions
         .iter()
-        .any(|f| f.is_pub || f.name == "main");
+        .any(|f| f.is_pub || f.is_extern_c || f.name == "main");
     if !has_export {
         return Err(
             "codegen (macho-arm64): no exported `pub fn` or `main` function found".to_string(),
@@ -744,17 +655,32 @@ pub fn compile_to_object_artifact(prog: &Program) -> Result<Arm64Artifact, Strin
         ));
     }
 
+    check_main_return(module, "macho-arm64")?;
+
     let mut cg = CodegenAArch64::new();
+    cg.apple_abi = true;
     for func in &module.functions {
-        cg.compile_fn(func, &module, true)?;
+        cg.compile_fn(func, module, true)?;
     }
     cg.patch_calls()?;
 
     let mut exports = BTreeMap::new();
     for func in &module.functions {
-        if func.is_pub || func.name == "main" {
+        if func.is_pub || func.is_extern_c || func.name == "main" {
+            let symbol = func.export_name.as_ref().unwrap_or(&func.name);
+            if module.externs.iter().any(|e| &e.name == symbol) {
+                return Err(format!(
+                    "codegen (macho-arm64): symbol '{}' is both imported and exported",
+                    symbol
+                ));
+            }
             if let Some(&off) = cg.fn_offsets.get(&func.name) {
-                exports.insert(func.name.clone(), off);
+                if exports.insert(symbol.clone(), off).is_some() {
+                    return Err(format!(
+                        "codegen (macho-arm64): duplicate exported symbol '{}'",
+                        symbol
+                    ));
+                }
             }
         }
     }
@@ -766,6 +692,7 @@ pub fn compile_to_object_artifact(prog: &Program) -> Result<Arm64Artifact, Strin
         entry_offset,
         exports,
         rodata_relocs: cg.rodata_relocs,
+        extern_relocs: cg.extern_relocs,
     })
 }
 
@@ -776,6 +703,15 @@ pub fn compile_to_elf_arm64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
             keep_pub_exports: false,
         },
     )?;
+
+    if !module.externs.is_empty() {
+        let names: Vec<&str> = module.externs.iter().map(|e| e.name.as_str()).collect();
+        return Err(format!(
+            "codegen (elf-arm64): static executables are not linked; unresolved extern symbol(s): {}",
+            names.join(", ")
+        ));
+    }
+    check_main_return(&module, "elf-arm64")?;
 
     let entry_id = module
         .entry
@@ -858,6 +794,30 @@ pub fn compile_to_elf_arm64(prog: &Program, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_main_return(module: &IrModule, target: &str) -> Result<(), String> {
+    let main = module
+        .entry
+        .and_then(|id| module.functions.get(id.0 as usize));
+    match main.map(|f| f.ret_ty) {
+        Some(IrRetTy::Scalar(ty)) if ty.is_float() => Err(format!(
+            "codegen ({}): 'main' cannot return a float",
+            target
+        )),
+        Some(IrRetTy::SRet(_)) => Err(format!(
+            "codegen ({}): 'main' cannot return an aggregate",
+            target
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn value_ty(func: &IrFunc, v: ValueId) -> Result<IrType, String> {
+    func.value_types
+        .get(v.0 as usize)
+        .copied()
+        .ok_or_else(|| format!("codegen (aarch64): untyped value v{}", v.0))
+}
+
 impl CodegenAArch64 {
     fn new() -> Self {
         Self {
@@ -868,6 +828,8 @@ impl CodegenAArch64 {
             bss_relocs: Vec::new(),
             fn_offsets: BTreeMap::new(),
             call_fixups: Vec::new(),
+            extern_relocs: Vec::new(),
+            apple_abi: false,
         }
     }
 
@@ -964,7 +926,11 @@ impl CodegenAArch64 {
             let tmp = if dst != base { dst } else { X15 };
             if disp > 0 {
                 self.emit_mov_imm64(tmp, disp as u64);
-                self.emit_u32(enc_add_reg(dst, base, tmp));
+                if base == SP {
+                    self.emit_u32(enc_add_ext_uxtx(dst, base, tmp));
+                } else {
+                    self.emit_u32(enc_add_reg(dst, base, tmp));
+                }
             } else {
                 self.emit_mov_imm64(tmp, (-(disp as i64)) as u64);
                 self.emit_u32(enc_sub_reg(dst, base, tmp));
@@ -973,52 +939,21 @@ impl CodegenAArch64 {
     }
 
     fn emit_load_reg_disp(&mut self, rt: u32, base: u32, disp: i32, width: MemWidth) {
-        match width {
-            MemWidth::U8 => {
-                if (0..=4095).contains(&disp) {
-                    self.emit_u32(enc_ldrb_uimm(rt, base, disp as u32));
-                } else if (-256..=255).contains(&disp) {
-                    self.emit_u32(enc_ldurb(rt, base, disp));
-                } else {
-                    self.emit_add_disp(X15, base, disp);
-                    self.emit_u32(enc_ldrb_uimm(rt, X15, 0));
-                }
-            }
-            MemWidth::I64 => {
-                if disp >= 0 && (disp % 8 == 0) && (disp / 8) <= 4095 {
-                    self.emit_u32(enc_ldr_uimm(rt, base, (disp / 8) as u32));
-                } else if (-256..=255).contains(&disp) {
-                    self.emit_u32(enc_ldur(rt, base, disp));
-                } else {
-                    self.emit_add_disp(X15, base, disp);
-                    self.emit_u32(enc_ldr_uimm(rt, X15, 0));
-                }
-            }
-        }
+        self.emit_mem(true, rt, base, disp, width);
     }
 
     fn emit_store_reg_disp(&mut self, base: u32, disp: i32, rt: u32, width: MemWidth) {
-        match width {
-            MemWidth::U8 => {
-                if (0..=4095).contains(&disp) {
-                    self.emit_u32(enc_strb_uimm(rt, base, disp as u32));
-                } else if (-256..=255).contains(&disp) {
-                    self.emit_u32(enc_sturb(rt, base, disp));
-                } else {
-                    self.emit_add_disp(X15, base, disp);
-                    self.emit_u32(enc_strb_uimm(rt, X15, 0));
-                }
-            }
-            MemWidth::I64 => {
-                if disp >= 0 && (disp % 8 == 0) && (disp / 8) <= 4095 {
-                    self.emit_u32(enc_str_uimm(rt, base, (disp / 8) as u32));
-                } else if (-256..=255).contains(&disp) {
-                    self.emit_u32(enc_stur(rt, base, disp));
-                } else {
-                    self.emit_add_disp(X15, base, disp);
-                    self.emit_u32(enc_str_uimm(rt, X15, 0));
-                }
-            }
+        self.emit_mem(false, rt, base, disp, width);
+    }
+
+    fn emit_mem(&mut self, load: bool, rt: u32, base: u32, disp: i32, width: MemWidth) {
+        if let Some(inst) = enc_mem(load, width, rt, base, disp) {
+            self.emit_u32(inst);
+            return;
+        }
+        self.emit_add_disp(X15, base, disp);
+        if let Some(inst) = enc_mem(load, width, rt, X15, 0) {
+            self.emit_u32(inst);
         }
     }
 
@@ -1204,56 +1139,6 @@ impl CodegenAArch64 {
         Ok(())
     }
 
-    fn emit_ir_binop(&mut self, op: IrBinOp, dst: u32, lhs: u32, rhs: u32) {
-        match op {
-            IrBinOp::Add | IrBinOp::WrappingAdd => self.emit_u32(enc_add_reg(dst, lhs, rhs)),
-            IrBinOp::Sub | IrBinOp::WrappingSub => self.emit_u32(enc_sub_reg(dst, lhs, rhs)),
-            IrBinOp::Mul | IrBinOp::WrappingMul => self.emit_u32(enc_mul(dst, lhs, rhs)),
-            IrBinOp::Div => self.emit_u32(enc_sdiv(dst, lhs, rhs)),
-            IrBinOp::Mod => {
-                self.emit_u32(enc_sdiv(X11, lhs, rhs));
-                self.emit_u32(enc_msub(dst, X11, rhs, lhs));
-            }
-            IrBinOp::BitAnd => self.emit_u32(enc_and(dst, lhs, rhs)),
-            IrBinOp::BitOr => self.emit_u32(enc_orr(dst, lhs, rhs)),
-            IrBinOp::BitXor => self.emit_u32(enc_eor(dst, lhs, rhs)),
-            IrBinOp::Shl => self.emit_u32(enc_lslv(dst, lhs, rhs)),
-            IrBinOp::Shr => self.emit_u32(enc_lsrv(dst, lhs, rhs)),
-            IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
-                self.emit_u32(enc_cmp_reg(lhs, rhs));
-                self.emit_u32(enc_cset(dst, ir_cmp_cond(op)));
-            }
-            IrBinOp::Min => {
-                self.emit_u32(enc_cmp_reg(lhs, rhs));
-                self.emit_u32(enc_csel(dst, lhs, rhs, COND_LE));
-            }
-            IrBinOp::Max => {
-                self.emit_u32(enc_cmp_reg(lhs, rhs));
-                self.emit_u32(enc_csel(dst, lhs, rhs, COND_GE));
-            }
-            IrBinOp::SatSub => {
-                self.emit_u32(enc_subs_reg(X11, lhs, rhs));
-                self.emit_mov_imm64(X12, i64::MAX as u64);
-                self.emit_u32(enc_csel(X11, X12, X11, COND_VS));
-                self.emit_u32(enc_csel(dst, X11, XZR, COND_GT));
-            }
-        }
-    }
-
-    fn emit_normalize_param_reg(&mut self, reg: u32, ty: IrType) {
-        match ty {
-            IrType::U8 => {
-                self.emit_u32(enc_and_u8(reg, reg));
-            }
-            IrType::Bool => {
-                self.emit_u32(enc_and_u8(reg, reg));
-                self.emit_u32(enc_cmp_imm(reg, 0));
-                self.emit_u32(enc_cset(reg, COND_NE));
-            }
-            _ => {}
-        }
-    }
-
     fn try_compile_leaf(&mut self, func: &IrFunc) -> bool {
         if let Some(val) = func.leaf_const_ret {
             let imm = if matches!(func.ret_ty, IrRetTy::Scalar(IrType::U8)) {
@@ -1270,6 +1155,11 @@ impl CodegenAArch64 {
             || !func.blocks[0].params.is_empty()
             || func.params.len() > 8
             || matches!(func.ret_ty, IrRetTy::SRet(_) | IrRetTy::Slice)
+            || matches!(func.ret_ty, IrRetTy::Scalar(ty) if ty.is_float())
+            || func
+                .params
+                .iter()
+                .any(|p| matches!(p, IrParam::Scalar { ty, .. } if ty.is_float()))
         {
             return false;
         }
@@ -1327,14 +1217,18 @@ impl CodegenAArch64 {
                 }
                 self.emit_leaf_atom(ret_val, X0, &param_regs, &consts);
             }
-            Some(Inst::UnOp { dst, op, val }) if *dst == ret_val && is_atom(*val) => {
+            Some(Inst::UnOp { dst, op, val })
+                if *dst == ret_val && is_atom(*val) && *op != IrUnOp::FNeg =>
+            {
+                let Ok(ty) = value_ty(func, *val) else {
+                    return false;
+                };
+                if ty.is_float() {
+                    return false;
+                }
                 self.emit_leaf_atom(*val, X0, &param_regs, &consts);
-                match op {
-                    IrUnOp::Neg => self.emit_u32(enc_sub_reg(X0, XZR, X0)),
-                    IrUnOp::Not => {
-                        self.emit_u32(enc_cmp_imm(X0, 0));
-                        self.emit_u32(enc_cset(X0, COND_EQ));
-                    }
+                if self.emit_unop(*op, ty, X0).is_err() {
+                    return false;
                 }
             }
             Some(Inst::MaskU8 { dst, val }) if *dst == ret_val && is_atom(*val) => {
@@ -1342,23 +1236,31 @@ impl CodegenAArch64 {
                 self.emit_u32(enc_and_u8(X0, X0));
             }
             Some(Inst::BinOp { dst, op, lhs, rhs })
-                if *dst == ret_val && is_atom(*lhs) && is_atom(*rhs) =>
+                if *dst == ret_val && is_atom(*lhs) && is_atom(*rhs) && !op.is_float() =>
             {
+                let Ok(ty) = value_ty(func, *lhs) else {
+                    return false;
+                };
+                if ty.is_float() {
+                    return false;
+                }
                 let lr = match param_regs.get(lhs) {
-                    Some(&(r, ty)) if !matches!(ty, IrType::U8 | IrType::Bool) => r,
+                    Some(&(r, ty)) if matches!(ty, IrType::I64 | IrType::U64 | IrType::Usize | IrType::Ptr) => r,
                     _ => {
                         self.emit_leaf_atom(*lhs, X9, &param_regs, &consts);
                         X9
                     }
                 };
                 let rr = match param_regs.get(rhs) {
-                    Some(&(r, ty)) if !matches!(ty, IrType::U8 | IrType::Bool) => r,
+                    Some(&(r, ty)) if matches!(ty, IrType::I64 | IrType::U64 | IrType::Usize | IrType::Ptr) => r,
                     _ => {
                         self.emit_leaf_atom(*rhs, X10, &param_regs, &consts);
                         X10
                     }
                 };
-                self.emit_ir_binop(*op, X0, lr, rr);
+                if self.emit_ir_binop(*op, ty, X0, lr, rr).is_err() {
+                    return false;
+                }
             }
             _ => return false,
         }
@@ -1385,18 +1287,20 @@ impl CodegenAArch64 {
             if r != dst {
                 self.emit_u32(enc_mov_reg(dst, r));
             }
-            self.emit_normalize_param_reg(dst, ty);
+            self.emit_canonical(dst, ty);
         }
     }
 
     fn compile_fn(&mut self, func: &IrFunc, module: &IrModule, is_object: bool) -> Result<(), String> {
         self.fn_offsets.insert(func.name.clone(), self.code.len());
 
+        let start = self.code.len();
         if self.try_compile_leaf(func) {
             return Ok(());
         }
+        self.code.truncate(start);
 
-        let layout = FnLayout::build(func)?;
+        let layout = FnLayout::build(func, self.apple_abi)?;
 
         self.emit_u32(enc_stp_pre(FP, LR, SP, -2));
         self.emit_u32(enc_mov_sp(FP, SP));
@@ -1407,25 +1311,23 @@ impl CodegenAArch64 {
         }
 
         for inc in &layout.incoming {
-            match *inc {
-                IncomingLoc::Reg { reg, dst, ty } => {
-                    self.emit_normalize_param_reg(reg, ty);
-                    self.emit_store_val(dst, reg, &layout)?;
+            match inc.loc {
+                ArgLoc::Gpr(reg) => {
+                    self.emit_canonical(reg, inc.ty);
+                    self.emit_store_val(inc.val, reg, &layout)?;
                 }
-                IncomingLoc::Stack {
-                    caller_disp,
-                    dst,
-                    ty,
-                } => {
-                    let width = match ty {
-                        IrType::U8 | IrType::Bool => MemWidth::U8,
-                        _ => MemWidth::I64,
-                    };
-                    self.emit_load_fp(X9, caller_disp, width);
-                    if ty == IrType::Bool {
-                        self.emit_normalize_param_reg(X9, IrType::Bool);
-                    }
-                    self.emit_store_val(dst, X9, &layout)?;
+                ArgLoc::Fpr(reg) => {
+                    self.emit_u32(enc_fmov_to_gpr(X9, reg, inc.ty));
+                    self.emit_store_val(inc.val, X9, &layout)?;
+                }
+                ArgLoc::Stack { off, width } => {
+                    let disp = i32::try_from(off)
+                        .ok()
+                        .and_then(|o| o.checked_add(16))
+                        .ok_or_else(|| "codegen (aarch64): argument area overflow".to_string())?;
+                    self.emit_load_fp(X9, disp, width);
+                    self.emit_canonical(X9, inc.ty);
+                    self.emit_store_val(inc.val, X9, &layout)?;
                 }
             }
         }
@@ -1563,6 +1465,9 @@ impl CodegenAArch64 {
                         } else {
                             self.emit_u32(enc_movz(X0, 0, 0));
                         }
+                        if ir_ty.is_float() {
+                            self.emit_u32(enc_fmov_from_gpr(0, X0, ir_ty));
+                        }
                     }
                     IrRetTy::Slice => {
                         let p = val.ok_or_else(|| {
@@ -1609,21 +1514,82 @@ impl CodegenAArch64 {
                 self.emit_store_val(*dst, X9, layout)?;
             }
             Inst::BinOp { dst, op, lhs, rhs } => {
+                let ty = value_ty(func, *lhs)?;
                 self.emit_load_val(X9, *lhs, layout)?;
                 self.emit_load_val(X10, *rhs, layout)?;
-                self.emit_ir_binop(*op, X9, X9, X10);
+                self.emit_ir_binop(*op, ty, X9, X9, X10)?;
                 self.emit_store_val(*dst, X9, layout)?;
             }
             Inst::UnOp { dst, op, val } => {
+                let ty = value_ty(func, *val)?;
                 self.emit_load_val(X9, *val, layout)?;
-                match op {
-                    IrUnOp::Neg => self.emit_u32(enc_sub_reg(X9, XZR, X9)),
-                    IrUnOp::Not => {
-                        self.emit_u32(enc_cmp_imm(X9, 0));
-                        self.emit_u32(enc_cset(X9, COND_EQ));
-                    }
-                }
+                self.emit_unop(*op, ty, X9)?;
                 self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::ConstFloat { dst, bits, ty } => {
+                let bits = match ty {
+                    IrType::F32 => *bits & 0xFFFF_FFFF,
+                    IrType::F64 => *bits,
+                    other => {
+                        return Err(format!(
+                            "codegen (aarch64): float constant of type {:?}",
+                            other
+                        ))
+                    }
+                };
+                self.emit_mov_imm64(X9, bits);
+                self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::Cast { dst, val, from, to } => {
+                self.emit_load_val(X9, *val, layout)?;
+                self.emit_cast(X9, *from, *to)?;
+                self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::ExternCall {
+                dst,
+                name,
+                args,
+                arg_tys,
+                ret_ty,
+            } => {
+                if !is_object {
+                    return Err(format!(
+                        "codegen (elf-arm64): unresolved extern symbol(s): {}",
+                        name
+                    ));
+                }
+                if args.len() != arg_tys.len() {
+                    return Err(format!(
+                        "codegen (aarch64): extern '{}' argument/type count mismatch",
+                        name
+                    ));
+                }
+                let mut abi = AbiAssigner::new(self.apple_abi, false);
+                let moves: Vec<AbiArg> = args
+                    .iter()
+                    .zip(arg_tys)
+                    .map(|(&val, &ty)| AbiArg {
+                        val,
+                        ty,
+                        loc: abi.scalar(ty),
+                    })
+                    .collect();
+                let stack = abi.stack_bytes();
+                self.emit_args(&moves, stack, layout)?;
+                self.extern_relocs.push(Arm64ExternReloc {
+                    code_offset: self.code.len(),
+                    symbol: name.clone(),
+                });
+                self.emit_u32(enc_bl(0));
+                self.emit_sp_add(stack);
+                if let Some(d) = dst {
+                    if ret_ty.is_float() {
+                        self.emit_u32(enc_fmov_to_gpr(X0, 0, *ret_ty));
+                    } else {
+                        self.emit_canonical(X0, *ret_ty);
+                    }
+                    self.emit_store_val(*d, X0, layout)?;
+                }
             }
             Inst::MaskU8 { dst, val } => {
                 self.emit_load_val(X9, *val, layout)?;
@@ -1761,80 +1727,72 @@ impl CodegenAArch64 {
             .get(callee.0 as usize)
             .ok_or_else(|| format!("codegen (aarch64): invalid FuncId({})", callee.0))?;
 
-        let mut reg_moves: Vec<(u32, ValueId)> = Vec::new();
-        let mut stack_moves: Vec<(u32, ValueId)> = Vec::new();
-        let mut reg_idx: usize = 0;
-        let mut stack_bytes: u32 = 0;
-
+        let mut abi = AbiAssigner::new(self.apple_abi, sret.is_some());
+        let mut moves = abi.params(&callee_fn.params, callee_fn.is_extern_c);
+        if moves.len() != args.len() {
+            return Err(format!(
+                "codegen (aarch64): call to '{}' has a mismatched argument count",
+                callee_fn.name
+            ));
+        }
+        for (slot, &arg) in moves.iter_mut().zip(args) {
+            slot.val = arg;
+        }
         if let Some(sv) = sret {
-            reg_moves.push((X0, sv));
-            reg_idx = 1;
+            moves.push(AbiArg {
+                val: sv,
+                ty: IrType::Ptr,
+                loc: ArgLoc::Gpr(X0),
+            });
         }
 
-        let mut arg_cursor = 0usize;
-        for p in &callee_fn.params {
-            match p {
-                IrParam::Slice { .. } => {
-                    let v_ptr = args[arg_cursor];
-                    let v_len = args[arg_cursor + 1];
-                    arg_cursor += 2;
-                    if reg_idx + 2 <= 8 {
-                        reg_moves.push((reg_idx as u32, v_ptr));
-                        reg_moves.push(((reg_idx + 1) as u32, v_len));
-                        reg_idx += 2;
-                    } else {
-                        reg_idx = 8;
-                        stack_moves.push((stack_bytes, v_ptr));
-                        stack_moves.push((stack_bytes + 8, v_len));
-                        stack_bytes += 16;
-                    }
-                }
-                IrParam::Scalar { .. } | IrParam::AggPtr { .. } => {
-                    let v = args[arg_cursor];
-                    arg_cursor += 1;
-                    if reg_idx < 8 {
-                        reg_moves.push((reg_idx as u32, v));
-                        reg_idx += 1;
-                    } else {
-                        stack_moves.push((stack_bytes, v));
-                        stack_bytes += 8;
-                    }
-                }
-            }
-        }
-
-        let aligned_out = (stack_bytes + 15) & !15;
-        if aligned_out > 0 {
-            self.emit_sp_sub(aligned_out);
-            for (out_off, v) in stack_moves {
-                self.emit_load_val(X9, v, layout)?;
-                if out_off % 8 == 0 && (out_off / 8) <= 4095 {
-                    self.emit_u32(enc_str_uimm(X9, SP, out_off / 8));
-                } else {
-                    self.emit_mov_imm64(X15, out_off as u64);
-                    self.emit_u32(enc_add_ext_uxtx(X15, SP, X15));
-                    self.emit_u32(enc_str_uimm(X9, X15, 0));
-                }
-            }
-        }
-
-        for (reg, v) in reg_moves {
-            self.emit_load_val(reg, v, layout)?;
-        }
-
+        let stack = abi.stack_bytes();
+        self.emit_args(&moves, stack, layout)?;
         self.emit_bl_placeholder(&callee_fn.name);
-
-        if aligned_out > 0 {
-            self.emit_sp_add(aligned_out);
-        }
+        self.emit_sp_add(stack);
 
         if let Some(d) = dst {
+            if let IrRetTy::Scalar(ty) = callee_fn.ret_ty {
+                if ty.is_float() {
+                    self.emit_u32(enc_fmov_to_gpr(X0, 0, ty));
+                }
+            }
             self.emit_store_val(d, X0, layout)?;
         }
         if let Some(dl) = dst_len {
             self.emit_store_val(dl, X1, layout)?;
         }
 
+        Ok(())
+    }
+
+    fn emit_args(
+        &mut self,
+        moves: &[AbiArg],
+        stack: u32,
+        layout: &FnLayout,
+    ) -> Result<(), String> {
+        self.emit_sp_sub(stack);
+        for m in moves {
+            if let ArgLoc::Stack { off, width } = m.loc {
+                let off = i32::try_from(off)
+                    .map_err(|_| "codegen (aarch64): argument area overflow".to_string())?;
+                let width = if self.apple_abi { width } else { MemWidth::I64 };
+                self.emit_load_val(X9, m.val, layout)?;
+                self.emit_store_reg_disp(SP, off, X9, width);
+            }
+        }
+        for m in moves {
+            if let ArgLoc::Fpr(reg) = m.loc {
+                self.emit_load_val(X9, m.val, layout)?;
+                self.emit_u32(enc_fmov_from_gpr(reg, X9, m.ty));
+            }
+        }
+        for m in moves {
+            if let ArgLoc::Gpr(reg) = m.loc {
+                self.emit_load_val(reg, m.val, layout)?;
+            }
+        }
         Ok(())
     }
 
@@ -2508,6 +2466,7 @@ mod tests {
 
     fn call(callee: &str, args: Vec<Expr>) -> Expr {
         ex(ExprKind::Call {
+            type_args: Vec::new(),
             callee: callee.to_string(),
             args,
         })
@@ -2533,6 +2492,9 @@ mod tests {
 
     fn func(is_pub: bool, name: &str, params: Vec<Param>, ret_ty: Type, body: Vec<Stmt>) -> FnDecl {
         FnDecl {
+            type_params: Vec::new(),
+            mono_origin: None,
+            is_extern_c: false,
             is_pub,
             crate_name: "main".to_string(),
             name: name.to_string(),
@@ -2550,6 +2512,8 @@ mod tests {
 
     fn empty_prog(functions: Vec<FnDecl>) -> Program {
         Program {
+            drops: Vec::new(),
+            extern_fns: Vec::new(),
             imports: Vec::new(),
             uses: Vec::new(),
             consts: Vec::new(),
@@ -2848,6 +2812,8 @@ mod tests {
     #[test]
     fn test_complex_program_determinism_elf_macho_and_c_header() {
         let prog = Program {
+            drops: Vec::new(),
+            extern_fns: Vec::new(),
             imports: vec![],
             uses: vec![],
             consts: vec![
@@ -2871,6 +2837,8 @@ mod tests {
             resources: vec![],
             structs: vec![
                 StructDecl {
+                    type_params: Vec::new(),
+                    mono_origin: None,
                     is_pub: true,
                     crate_name: "main".to_string(),
                     name: "Inner".to_string(),
@@ -2882,6 +2850,8 @@ mod tests {
                     span: sp(),
                 },
                 StructDecl {
+                    type_params: Vec::new(),
+                    mono_origin: None,
                     is_pub: true,
                     crate_name: "main".to_string(),
                     name: "Outer".to_string(),
@@ -2895,6 +2865,8 @@ mod tests {
                 },
             ],
             enums: vec![EnumDecl {
+                type_params: Vec::new(),
+                mono_origin: None,
                 is_pub: true,
                 crate_name: "main".to_string(),
                 name: "Status".to_string(),
@@ -2947,11 +2919,13 @@ mod tests {
                             ty: Type::Struct("Outer".to_string()),
                             refinement: None,
                             value: ex(ExprKind::StructLit {
+                                type_args: Vec::new(),
                                 name: "Outer".to_string(),
                                 fields: vec![
                                     (
                                         "inner".to_string(),
                                         ex(ExprKind::StructLit {
+                                            type_args: Vec::new(),
                                             name: "Inner".to_string(),
                                             fields: vec![],
                                         }),
@@ -3015,6 +2989,7 @@ mod tests {
                             arms: vec![
                                 MatchArm {
                                     pattern: Some(ex(ExprKind::EnumVariant {
+                                        type_args: Vec::new(),
                                         enum_name: "Status".to_string(),
                                         variant: "Ok".to_string(),
                                         payload: None,
@@ -3071,6 +3046,7 @@ mod tests {
                                 vec![
                                     var("sl"),
                                     ex(ExprKind::EnumVariant {
+                                        type_args: Vec::new(),
                                         enum_name: "Status".to_string(),
                                         variant: "Ok".to_string(),
                                         payload: None,

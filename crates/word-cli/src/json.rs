@@ -245,9 +245,14 @@ pub fn emit_human_diag(d: &Diagnostic) {
     if !d.file.is_empty() {
         loc.push_str(&format!("{}:", d.file));
     }
+    let scope = if d.function.is_empty() {
+        String::new()
+    } else {
+        format!(" in fn `{}`", d.function)
+    };
     eprintln!(
-        "  [{}] {}{}:{} in fn `{}`: {}",
-        d.code, loc, d.line, d.col, d.function, d.message
+        "  [{}] {}{}:{}{}: {}",
+        d.code, loc, d.line, d.col, scope, d.message
     );
     if let Some(ref vc) = d.violated_contract {
         eprintln!("    violated : {}", vc);
@@ -260,6 +265,60 @@ pub fn emit_human_diag(d: &Diagnostic) {
     if !hint.is_empty() {
         eprintln!("    fix hint : {}", hint);
     }
+}
+
+pub fn ownership_prefix(ownership: ast::Ownership) -> &'static str {
+    match ownership {
+        ast::Ownership::Own => "own ",
+        ast::Ownership::View => "view ",
+        ast::Ownership::Inout => "inout ",
+        ast::Ownership::Copy => "",
+    }
+}
+
+pub fn generic_suffix(type_params: &[String]) -> String {
+    if type_params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", type_params.join(", "))
+    }
+}
+
+fn param_json(p: &ast::Param) -> String {
+    let refinement = p
+        .refinement
+        .as_ref()
+        .map(|r| format!("{{{}}}", r.to_source()))
+        .unwrap_or_default();
+    json_str(&format!(
+        "{}{}: {}{}",
+        ownership_prefix(p.ownership),
+        p.name,
+        p.ty.display(),
+        refinement
+    ))
+}
+
+fn drop_json(d: &ast::DropDecl) -> String {
+    format!(
+        "{{\"type\": {}, \"type_params\": {}, \"self\": {}, \"eff\": {}}}",
+        json_str(&d.type_name),
+        json_str_array(d.type_params.iter().map(String::as_str)),
+        json_str(&d.self_name),
+        json_str_array(d.effects.iter().map(String::as_str)),
+    )
+}
+
+fn extern_json(x: &ast::ExternFnDecl) -> String {
+    let params: Vec<String> = x.params.iter().map(param_json).collect();
+    format!(
+        "{{\"name\": {}, \"pub\": {}, \"abi\": \"C\", \"params\": [{}], \"ret\": {}, \"eff\": {}}}",
+        json_str(&x.name),
+        x.is_pub,
+        params.join(", "),
+        json_str(&x.ret_ty.display()),
+        json_str_array(x.effects.iter().map(String::as_str)),
+    )
 }
 
 pub fn contract_projection_json(program: &ast::Program) -> String {
@@ -286,9 +345,10 @@ pub fn contract_projection_json(program: &ast::Program) -> String {
                 .map(|(k, t)| json_str(&format!("{}: {}", k, t.display())))
                 .collect();
             format!(
-                "{{\"name\": {}, \"pub\": {}, \"fields\": [{}]}}",
+                "{{\"name\": {}, \"pub\": {}, \"type_params\": {}, \"fields\": [{}]}}",
                 json_str(&s.name),
                 s.is_pub,
+                json_str_array(s.type_params.iter().map(String::as_str)),
                 fs.join(", ")
             )
         })
@@ -306,9 +366,10 @@ pub fn contract_projection_json(program: &ast::Program) -> String {
                 })
                 .collect();
             format!(
-                "{{\"name\": {}, \"pub\": {}, \"variants\": [{}]}}",
+                "{{\"name\": {}, \"pub\": {}, \"type_params\": {}, \"variants\": [{}]}}",
                 json_str(&e.name),
                 e.is_pub,
+                json_str_array(e.type_params.iter().map(String::as_str)),
                 vs.join(", ")
             )
         })
@@ -331,23 +392,7 @@ pub fn contract_projection_json(program: &ast::Program) -> String {
         let ch = contract_hash(f);
         let callees = collect_fn_callees(f);
         let callees_j: Vec<String> = callees.iter().map(|c| json_str(c)).collect();
-        let params: Vec<String> = f
-            .params
-            .iter()
-            .map(|p| {
-                let own = match p.ownership {
-                    ast::Ownership::Own => "own ",
-                    ast::Ownership::View => "view ",
-                    ast::Ownership::Copy => "",
-                };
-                let rf = p
-                    .refinement
-                    .as_ref()
-                    .map(|r| format!("{{{}}}", r.to_source()))
-                    .unwrap_or_default();
-                json_str(&format!("{}{}: {}{}", own, p.name, p.ty.display(), rf))
-            })
-            .collect();
+        let params: Vec<String> = f.params.iter().map(param_json).collect();
         let reqs: Vec<String> = f
             .requires
             .iter()
@@ -365,7 +410,7 @@ pub fn contract_projection_json(program: &ast::Program) -> String {
             .unwrap_or_else(|| "null".to_string());
         let effs: Vec<String> = f.effects.iter().map(|e| json_str(e)).collect();
         fns_json.push(format!(
-            "{{\"name\": {}, \"pub\": {}, \"contract_hash\": {}, \"params\": [{}], \"ret\": {}, \"ret_refinement\": {}, \"eff\": [{}], \"req\": [{}], \"ens\": [{}], \"callees\": [{}]}}",
+            "{{\"name\": {}, \"pub\": {}, \"contract_hash\": {}, \"params\": [{}], \"ret\": {}, \"ret_refinement\": {}, \"eff\": [{}], \"req\": [{}], \"ens\": [{}], \"callees\": [{}], \"type_params\": {}, \"extern_c\": {}}}",
             json_str(&f.name),
             f.is_pub,
             json_str(&ch),
@@ -375,16 +420,22 @@ pub fn contract_projection_json(program: &ast::Program) -> String {
             effs.join(", "),
             reqs.join(", "),
             enss.join(", "),
-            callees_j.join(", ")
+            callees_j.join(", "),
+            json_str_array(f.type_params.iter().map(String::as_str)),
+            f.is_extern_c
         ));
     }
+    let drops_json: Vec<String> = program.drops.iter().map(drop_json).collect();
+    let externs_json: Vec<String> = program.extern_fns.iter().map(extern_json).collect();
     format!(
-        "{{\"consts\": [{}], \"structs\": [{}], \"enums\": [{}], \"resources\": [{}], \"functions\": [{}]}}",
+        "{{\"consts\": [{}], \"structs\": [{}], \"enums\": [{}], \"resources\": [{}], \"functions\": [{}], \"drops\": [{}], \"extern_fns\": [{}]}}",
         consts_json.join(", "),
         structs_json.join(", "),
         enums_json.join(", "),
         res_json.join(", "),
-        fns_json.join(", ")
+        fns_json.join(", "),
+        drops_json.join(", "),
+        externs_json.join(", ")
     )
 }
 

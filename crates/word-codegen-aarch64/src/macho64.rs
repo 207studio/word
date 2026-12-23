@@ -29,7 +29,9 @@ const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
 
 const N_EXT: u8 = 0x01;
 const N_SECT: u8 = 0x0E;
+const N_UNDF: u8 = 0x00;
 
+const ARM64_RELOC_BRANCH26: u32 = 2;
 const ARM64_RELOC_PAGE21: u32 = 3;
 const ARM64_RELOC_PAGEOFF12: u32 = 4;
 
@@ -124,7 +126,7 @@ fn pack_arm64_reloc_word(
         | ((reloc_type & 0xF) << 28)
 }
 
-fn wrap_macho64_arm64_object(
+pub(crate) fn wrap_macho64_arm64_object(
     artifact: &Arm64Artifact,
     platform: ApplePlatform,
 ) -> Result<Vec<u8>, String> {
@@ -194,6 +196,30 @@ fn wrap_macho64_arm64_object(
         });
     }
 
+    let mut extern_sym_indices: BTreeMap<&str, u32> = BTreeMap::new();
+    let extern_names: BTreeSet<&str> = artifact
+        .extern_relocs
+        .iter()
+        .map(|r| r.symbol.as_str())
+        .collect();
+    for name in extern_names {
+        let sym_idx = u32::try_from(syms.len())
+            .map_err(|_| "macho64: symbol table index overflow".to_string())?;
+        let strx = u32::try_from(strtab.len())
+            .map_err(|_| "macho64: string table offset overflow".to_string())?;
+        strtab.push(b'_');
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+        syms.push(MachSym {
+            strx,
+            n_type: N_EXT | N_UNDF,
+            n_sect: 0,
+            n_desc: 0,
+            n_value: 0,
+        });
+        extern_sym_indices.insert(name, sym_idx);
+    }
+
     // Pad string table to 4-byte boundary.
     while strtab.len() % 4 != 0 {
         strtab.push(0);
@@ -222,6 +248,18 @@ fn wrap_macho64_arm64_object(
         relocs.push((
             add_addr,
             pack_arm64_reloc_word(sym_idx, false, 2, true, ARM64_RELOC_PAGEOFF12),
+        ));
+    }
+
+    for r in &artifact.extern_relocs {
+        let &sym_idx = extern_sym_indices
+            .get(r.symbol.as_str())
+            .ok_or_else(|| format!("macho64: missing symbol for extern '{}'", r.symbol))?;
+        let addr = i32::try_from(r.code_offset)
+            .map_err(|_| "macho64: relocation offset exceeds i32::MAX".to_string())?;
+        relocs.push((
+            addr,
+            pack_arm64_reloc_word(sym_idx, true, 2, true, ARM64_RELOC_BRANCH26),
         ));
     }
 

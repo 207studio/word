@@ -22,6 +22,12 @@ pub struct DceStats {
     pub type_aliases_before: usize,
     pub type_aliases_after: usize,
     pub type_aliases_removed: usize,
+    pub drops_before: usize,
+    pub drops_after: usize,
+    pub drops_removed: usize,
+    pub extern_fns_before: usize,
+    pub extern_fns_after: usize,
+    pub extern_fns_removed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,13 +38,25 @@ enum WorkItem {
     Const(String),
     Resource(String),
     TypeAlias(String),
+    Drop(String),
+}
+
+pub(crate) struct Live {
+    fns: BTreeSet<String>,
+    structs: BTreeSet<String>,
+    enums: BTreeSet<String>,
+    consts: BTreeSet<String>,
+    resources: BTreeSet<String>,
+    aliases: BTreeSet<String>,
+    externs: BTreeSet<String>,
 }
 
 /// Performs deterministic BFS link-time dead code elimination on `prog` starting from `roots`
-/// (e.g. `&["main"]`).
+/// (e.g. `&["main"]`) plus every exported `extern "C"` function.
 ///
-/// Removes all functions, structs, enums, consts, resources, and type aliases unreachable from
-/// `roots` while preserving the original deterministic declaration order of all surviving items.
+/// Removes all functions, structs, enums, consts, resources, type aliases, drop declarations and
+/// extern declarations unreachable from those roots while preserving the original deterministic
+/// declaration order of all surviving items. A drop declaration survives with its type.
 pub fn eliminate_dead_code(prog: &mut Program, roots: &[&str]) -> DceStats {
     let functions_before = prog.functions.len();
     let structs_before = prog.structs.len();
@@ -46,7 +64,70 @@ pub fn eliminate_dead_code(prog: &mut Program, roots: &[&str]) -> DceStats {
     let consts_before = prog.consts.len();
     let resources_before = prog.resources.len();
     let type_aliases_before = prog.type_aliases.len();
+    let drops_before = prog.drops.len();
+    let extern_fns_before = prog.extern_fns.len();
 
+    let exported: Vec<String> = prog
+        .functions
+        .iter()
+        .filter(|f| f.is_extern_c)
+        .map(|f| f.name.clone())
+        .collect();
+    let mut all_roots = roots.to_vec();
+    all_roots.extend(exported.iter().map(String::as_str));
+    let live = reachable(prog, &all_roots);
+    retain_live(prog, &live);
+
+    let functions_after = prog.functions.len();
+    let structs_after = prog.structs.len();
+    let enums_after = prog.enums.len();
+    let consts_after = prog.consts.len();
+    let resources_after = prog.resources.len();
+    let type_aliases_after = prog.type_aliases.len();
+    let drops_after = prog.drops.len();
+    let extern_fns_after = prog.extern_fns.len();
+
+    DceStats {
+        functions_before,
+        functions_after,
+        functions_removed: functions_before - functions_after,
+        structs_before,
+        structs_after,
+        structs_removed: structs_before - structs_after,
+        enums_before,
+        enums_after,
+        enums_removed: enums_before - enums_after,
+        consts_before,
+        consts_after,
+        consts_removed: consts_before - consts_after,
+        resources_before,
+        resources_after,
+        resources_removed: resources_before - resources_after,
+        type_aliases_before,
+        type_aliases_after,
+        type_aliases_removed: type_aliases_before - type_aliases_after,
+        drops_before,
+        drops_after,
+        drops_removed: drops_before - drops_after,
+        extern_fns_before,
+        extern_fns_after,
+        extern_fns_removed: extern_fns_before - extern_fns_after,
+    }
+}
+
+pub(crate) fn retain_live(prog: &mut Program, live: &Live) {
+    prog.functions.retain(|f| live.fns.contains(&f.name));
+    prog.structs.retain(|s| live.structs.contains(&s.name));
+    prog.enums.retain(|e| live.enums.contains(&e.name));
+    prog.consts.retain(|c| live.consts.contains(&c.name));
+    prog.resources.retain(|r| live.resources.contains(&r.name));
+    prog.type_aliases.retain(|ta| live.aliases.contains(&ta.name));
+    prog.drops
+        .retain(|d| live.structs.contains(&d.type_name) || live.enums.contains(&d.type_name));
+    prog.extern_fns.retain(|f| live.externs.contains(&f.name));
+}
+
+pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
     let mut fn_index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, f) in prog.functions.iter().enumerate() {
         fn_index.entry(f.name.clone()).or_default().push(i);
@@ -72,7 +153,16 @@ pub fn eliminate_dead_code(prog: &mut Program, roots: &[&str]) -> DceStats {
         alias_index.entry(ta.name.clone()).or_default().push(i);
     }
 
+    let mut drop_index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, d) in prog.drops.iter().enumerate() {
+        drop_index.entry(d.type_name.clone()).or_default().push(i);
+    }
+    let extern_names: BTreeSet<String> = prog.extern_fns.iter().map(|f| f.name.clone()).collect();
+
     let mut state = DceState {
+        drop_index: &drop_index,
+        extern_names: &extern_names,
+        live_externs: BTreeSet::new(),
         fn_index: &fn_index,
         struct_index: &struct_index,
         enum_index: &enum_index,
@@ -89,9 +179,7 @@ pub fn eliminate_dead_code(prog: &mut Program, roots: &[&str]) -> DceStats {
     };
 
     for &root in roots {
-        if fn_index.contains_key(root) {
-            state.mark_fn(root);
-        }
+        state.mark_fn(root);
         if struct_index.contains_key(root) {
             state.mark_struct(root);
         }
@@ -112,6 +200,15 @@ pub fn eliminate_dead_code(prog: &mut Program, roots: &[&str]) -> DceStats {
     while let Some(item) = state.queue.pop_front() {
         match item {
             WorkItem::Fn(name) => {
+                for f in prog.extern_fns.iter().filter(|f| f.name == name) {
+                    for p in &f.params {
+                        state.visit_type(&p.ty);
+                        if let Some(r) = &p.refinement {
+                            state.visit_expr(r, &BTreeSet::from([p.name.clone(), "v".to_string()]));
+                        }
+                    }
+                    state.visit_type(&f.ret_ty);
+                }
                 if let Some(indices) = fn_index.get(&name) {
                     for &idx in indices {
                         let f = &prog.functions[idx];
@@ -200,49 +297,26 @@ pub fn eliminate_dead_code(prog: &mut Program, roots: &[&str]) -> DceStats {
                 }
             }
             WorkItem::Resource(_) => {}
+            WorkItem::Drop(name) => {
+                if let Some(indices) = drop_index.get(&name) {
+                    for &idx in indices {
+                        let d = &prog.drops[idx];
+                        let mut locals = BTreeSet::from([d.self_name.clone()]);
+                        state.visit_stmts(&d.body, &mut locals);
+                    }
+                }
+            }
         }
     }
 
-    let live_fns = state.live_fns;
-    let live_structs = state.live_structs;
-    let live_enums = state.live_enums;
-    let live_consts = state.live_consts;
-    let live_resources = state.live_resources;
-    let live_aliases = state.live_aliases;
-
-    prog.functions.retain(|f| live_fns.contains(&f.name));
-    prog.structs.retain(|s| live_structs.contains(&s.name));
-    prog.enums.retain(|e| live_enums.contains(&e.name));
-    prog.consts.retain(|c| live_consts.contains(&c.name));
-    prog.resources.retain(|r| live_resources.contains(&r.name));
-    prog.type_aliases.retain(|ta| live_aliases.contains(&ta.name));
-
-    let functions_after = prog.functions.len();
-    let structs_after = prog.structs.len();
-    let enums_after = prog.enums.len();
-    let consts_after = prog.consts.len();
-    let resources_after = prog.resources.len();
-    let type_aliases_after = prog.type_aliases.len();
-
-    DceStats {
-        functions_before,
-        functions_after,
-        functions_removed: functions_before - functions_after,
-        structs_before,
-        structs_after,
-        structs_removed: structs_before - structs_after,
-        enums_before,
-        enums_after,
-        enums_removed: enums_before - enums_after,
-        consts_before,
-        consts_after,
-        consts_removed: consts_before - consts_after,
-        resources_before,
-        resources_after,
-        resources_removed: resources_before - resources_after,
-        type_aliases_before,
-        type_aliases_after,
-        type_aliases_removed: type_aliases_before - type_aliases_after,
+    Live {
+        fns: state.live_fns,
+        structs: state.live_structs,
+        enums: state.live_enums,
+        consts: state.live_consts,
+        resources: state.live_resources,
+        aliases: state.live_aliases,
+        externs: state.live_externs,
     }
 }
 
@@ -253,6 +327,9 @@ struct DceState<'a> {
     const_index: &'a BTreeMap<String, Vec<usize>>,
     resource_index: &'a BTreeMap<String, Vec<usize>>,
     alias_index: &'a BTreeMap<String, Vec<usize>>,
+    drop_index: &'a BTreeMap<String, Vec<usize>>,
+    extern_names: &'a BTreeSet<String>,
+    live_externs: BTreeSet<String>,
     live_fns: BTreeSet<String>,
     live_structs: BTreeSet<String>,
     live_enums: BTreeSet<String>,
@@ -264,14 +341,24 @@ struct DceState<'a> {
 
 impl<'a> DceState<'a> {
     fn mark_fn(&mut self, name: &str) {
-        if self.fn_index.contains_key(name) && self.live_fns.insert(name.to_string()) {
+        let is_fn = self.fn_index.contains_key(name) && self.live_fns.insert(name.to_string());
+        let is_extern =
+            self.extern_names.contains(name) && self.live_externs.insert(name.to_string());
+        if is_fn || is_extern {
             self.queue.push_back(WorkItem::Fn(name.to_string()));
+        }
+    }
+
+    fn mark_drop(&mut self, name: &str) {
+        if self.drop_index.contains_key(name) {
+            self.queue.push_back(WorkItem::Drop(name.to_string()));
         }
     }
 
     fn mark_struct(&mut self, name: &str) {
         if self.struct_index.contains_key(name) && self.live_structs.insert(name.to_string()) {
             self.queue.push_back(WorkItem::Struct(name.to_string()));
+            self.mark_drop(name);
         }
         if self.alias_index.contains_key(name) {
             self.mark_alias(name);
@@ -281,6 +368,7 @@ impl<'a> DceState<'a> {
     fn mark_enum(&mut self, name: &str) {
         if self.enum_index.contains_key(name) && self.live_enums.insert(name.to_string()) {
             self.queue.push_back(WorkItem::Enum(name.to_string()));
+            self.mark_drop(name);
         }
     }
 
@@ -304,7 +392,28 @@ impl<'a> DceState<'a> {
 
     fn visit_type(&mut self, ty: &Type) {
         match ty {
-            Type::I64 | Type::U8 | Type::Bool | Type::Unit => {}
+            Type::I64
+            | Type::U8
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::Usize
+            | Type::F32
+            | Type::F64
+            | Type::Bool
+            | Type::Unit
+            | Type::TypeParam(_)
+            | Type::Infer => {}
+            Type::Generic { name, args } => {
+                self.mark_struct(name);
+                self.mark_enum(name);
+                for a in args {
+                    self.visit_type(a);
+                }
+            }
             Type::Array(elem, _) | Type::Slice(elem) => self.visit_type(elem),
             Type::NamedArray(elem, const_name) => {
                 self.visit_type(elem);
@@ -421,7 +530,7 @@ impl<'a> DceState<'a> {
 
     fn visit_expr(&mut self, expr: &Expr, locals: &BTreeSet<String>) {
         match &expr.kind {
-            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Unit => {}
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Unit => {}
             ExprKind::Var(name) => {
                 if !locals.contains(name) {
                     self.mark_const(name);
@@ -432,7 +541,18 @@ impl<'a> DceState<'a> {
                 self.visit_expr(r, locals);
             }
             ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) => self.visit_expr(x, locals),
-            ExprKind::Call { callee, args } => {
+            ExprKind::Cast(x, ty) => {
+                self.visit_type(ty);
+                self.visit_expr(x, locals);
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
+                for t in type_args {
+                    self.visit_type(t);
+                }
                 if !is_builtin_callee(callee) {
                     self.mark_fn(callee);
                 }
@@ -454,7 +574,14 @@ impl<'a> DceState<'a> {
                 self.visit_expr(arr, locals);
                 self.visit_expr(idx, locals);
             }
-            ExprKind::StructLit { name, fields } => {
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } => {
+                for t in type_args {
+                    self.visit_type(t);
+                }
                 self.mark_struct(name);
                 for (_, v) in fields {
                     self.visit_expr(v, locals);
@@ -463,8 +590,12 @@ impl<'a> DceState<'a> {
             ExprKind::EnumVariant {
                 enum_name,
                 payload,
+                type_args,
                 ..
             } => {
+                for t in type_args {
+                    self.visit_type(t);
+                }
                 self.mark_enum(enum_name);
                 if let Some(p) = payload {
                     self.visit_expr(p, locals);

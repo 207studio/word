@@ -5,8 +5,9 @@ use crate::MAX_SLICE_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConstVal {
-    Int(i64),
+    Int(i128),
     Bool(bool),
+    Float(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +103,7 @@ impl ExprInfo {
 
 #[derive(Debug, Clone)]
 pub(crate) struct VerifyState {
+    pub(crate) float_ssas: BTreeSet<String>,
     pub(crate) ssa_map: HashMap<String, String>,
     pub(crate) var_types: HashMap<String, Type>,
     pub(crate) var_ownership: HashMap<String, Ownership>,
@@ -151,6 +153,7 @@ pub(crate) struct BreakExitState {
 impl VerifyState {
     pub(crate) fn new() -> Self {
         Self {
+            float_ssas: BTreeSet::new(),
             ssa_map: HashMap::new(),
             var_types: HashMap::new(),
             var_ownership: HashMap::new(),

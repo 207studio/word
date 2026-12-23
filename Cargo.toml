@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/word-ast",
     "crates/word-smt",
+    "crates/word-mono",
     "crates/word-hash",
     "crates/word-pkg",
     "crates/word-verify",

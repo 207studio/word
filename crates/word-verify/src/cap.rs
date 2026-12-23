@@ -280,7 +280,7 @@ fn collect_stmts_invalidated_allocs(stmts: &[Stmt], out: &mut BTreeSet<String>) 
 
 fn collect_expr_freed_allocs(expr: &Expr, out: &mut BTreeSet<String>) {
     match &expr.kind {
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             if callee == "mem.free" {
                 if let Some(Expr {
                     kind: ExprKind::Var(b),
@@ -299,6 +299,7 @@ fn collect_expr_freed_allocs(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_expr_freed_allocs(r, out);
         }
         ExprKind::UnOp(_, x)
+        | ExprKind::Cast(x, _)
         | ExprKind::FieldAccess(x, _)
         | ExprKind::ArrayRepeat(x, _)
         | ExprKind::ArrayRepeatConst(x, _) => collect_expr_freed_allocs(x, out),
@@ -640,7 +641,7 @@ fn collect_expr_direct_calls_and_effects(
     intrinsic_effs: &mut BTreeSet<String>,
 ) {
     match &expr.kind {
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             for a in args {
                 collect_expr_direct_calls_and_effects(a, ctx, callees, intrinsic_effs);
             }
@@ -687,6 +688,7 @@ fn collect_expr_direct_calls_and_effects(
             collect_expr_direct_calls_and_effects(r, ctx, callees, intrinsic_effs);
         }
         ExprKind::UnOp(_, x)
+        | ExprKind::Cast(x, _)
         | ExprKind::FieldAccess(x, _)
         | ExprKind::ArrayRepeat(x, _)
         | ExprKind::ArrayRepeatConst(x, _) => {
@@ -710,6 +712,7 @@ fn collect_expr_direct_calls_and_effects(
             collect_expr_direct_calls_and_effects(p, ctx, callees, intrinsic_effs);
         }
         ExprKind::Int(_)
+        | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Unit
@@ -890,7 +893,9 @@ pub fn audit_program_effects(
     prog: &Program,
     budgets: &BTreeMap<String, BTreeSet<String>>,
 ) -> EffectAuditReport {
-    let (fn_direct_effects, fn_transitive_effects, provenance) = compute_transitive_effects(prog);
+    let (items, _) = crate::items::build(prog);
+    let (fn_direct_effects, fn_transitive_effects, provenance) =
+        compute_transitive_effects(&items.shadow);
     let mut crates: BTreeMap<String, CrateEffectAudit> = BTreeMap::new();
     let mut all_violations: Vec<EffectBudgetViolation> = Vec::new();
 
@@ -908,8 +913,12 @@ pub fn audit_program_effects(
         );
     }
 
-    for f in &prog.functions {
+    let externs: BTreeSet<String> = items.externs.iter().map(fn_canonical_key).collect();
+    for f in &items.shadow.functions {
         let key = fn_canonical_key(f);
+        if externs.contains(&key) {
+            continue;
+        }
         let crate_label = if f.crate_name.is_empty() {
             if budgets.contains_key("") {
                 String::new()

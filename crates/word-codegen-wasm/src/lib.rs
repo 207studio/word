@@ -1,9 +1,12 @@
-use std::collections::BTreeMap;
+mod abi;
+mod num;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use word_ast::ast::Program;
 use word_ir::{
-    align_up_i32, compile_to_ir, BasicBlock, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule,
-    IrParam, IrRetTy, IrUnOp, LowerOptions, MemWidth, Terminator, ValueId,
+    align_up_i32, compile_to_ir, BasicBlock, Inst, IntrinsicKind, IrExtern, IrFunc, IrModule,
+    IrParam, IrRetTy, IrType, LowerOptions, MemWidth, Terminator, ValueId,
 };
 
 const WASM_STACK_TOP: i32 = 65536;
@@ -43,6 +46,17 @@ struct ModuleEnv {
     str_addrs: Vec<i32>,
     sp_global: Option<u32>,
     ret1_global: Option<u32>,
+    imports: BTreeMap<String, (u32, IrExtern)>,
+    func_count: u32,
+}
+
+impl ModuleEnv {
+    fn func_index(&self, id: u32) -> Result<u32, String> {
+        if id >= self.func_count {
+            return Err(format!("wasm: unknown FuncId({})", id));
+        }
+        Ok(self.imports.len() as u32 + id)
+    }
 }
 
 struct FnLayout {
@@ -256,7 +270,42 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         data_buf.push(0);
     }
 
-    let needs_memory = !data_buf.is_empty() || module_uses_memory(module);
+    let mut imports = BTreeMap::new();
+    for (i, ext) in module.externs.iter().enumerate() {
+        if imports
+            .insert(ext.name.clone(), (i as u32, ext.clone()))
+            .is_some()
+        {
+            return Err(format!("wasm: duplicate extern symbol '{}'", ext.name));
+        }
+    }
+    let defined: Vec<&str> = module
+        .functions
+        .iter()
+        .filter_map(|f| f.export_name.as_deref())
+        .filter(|name| imports.contains_key(*name))
+        .collect();
+    if !defined.is_empty() {
+        return Err(format!(
+            "wasm: extern symbols both imported and defined in this module: {}",
+            defined.join(", ")
+        ));
+    }
+    for (i, func) in module.functions.iter().enumerate() {
+        if func.id.0 as usize != i {
+            return Err(format!("wasm: function '{}' has a non-dense FuncId", func.name));
+        }
+    }
+
+    let pointer_abi = module
+        .externs
+        .iter()
+        .any(|e| e.arg_tys.contains(&IrType::Ptr))
+        || module
+            .functions
+            .iter()
+            .any(|f| f.is_extern_c && abi::export_has_pointer(f));
+    let needs_memory = pointer_abi || !data_buf.is_empty() || module_uses_memory(module);
     let needs_slice_ret = module.has_slice_return();
     let sp_global = if needs_memory { Some(0) } else { None };
     let ret1_global = if needs_slice_ret {
@@ -269,6 +318,8 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         str_addrs,
         sp_global,
         ret1_global,
+        imports,
+        func_count: module.functions.len() as u32,
     };
 
     let mut compiled_bodies = Vec::with_capacity(module.functions.len());
@@ -276,35 +327,68 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         compiled_bodies.push(compile_func(func, &env)?);
     }
 
-    let mut arity_to_type_idx: BTreeMap<usize, u32> = BTreeMap::new();
-    let mut unique_arities: Vec<usize> = Vec::new();
+    let mut types = TypeTable::default();
+    let mut import_type_indices = Vec::with_capacity(module.externs.len());
+    for ext in &module.externs {
+        import_type_indices.push(types.intern(abi::c_sig(&ext.arg_tys, ext.ret_ty)?));
+    }
     let mut fn_type_indices: Vec<u32> = Vec::with_capacity(module.functions.len());
     for func in &module.functions {
-        let arity = func.abi_param_count();
-        let tidx = if let Some(&idx) = arity_to_type_idx.get(&arity) {
-            idx
-        } else {
-            let idx = unique_arities.len() as u32;
-            unique_arities.push(arity);
-            arity_to_type_idx.insert(arity, idx);
-            idx
-        };
-        fn_type_indices.push(tidx);
+        fn_type_indices.push(types.intern(abi::Sig {
+            params: vec![abi::VAL_I64; func.abi_param_count()],
+            results: vec![abi::VAL_I64],
+        }));
+    }
+
+    let mut exports: Vec<(&str, u8, u32)> = Vec::new();
+    if needs_memory {
+        exports.push(("memory", 0x02, 0));
+    }
+    for (i, func) in module.functions.iter().enumerate() {
+        let index = env.func_index(i as u32)?;
+        if func.is_extern_c {
+            let name = func.export_name.as_deref().ok_or_else(|| {
+                format!("wasm: extern \"C\" function '{}' has no export name", func.name)
+            })?;
+            let (sig, body) = abi::export_wrapper(func, index)?;
+            let wrapper = env.imports.len() + fn_type_indices.len();
+            fn_type_indices.push(types.intern(sig));
+            compiled_bodies.push(body);
+            exports.push((name, 0x00, wrapper as u32));
+        } else if func.name == "main" || func.is_pub {
+            exports.push((&func.name, 0x00, index));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    if let Some((name, _, _)) = exports.iter().find(|(name, _, _)| !seen.insert(*name)) {
+        return Err(format!("wasm: duplicate export name '{}'", name));
     }
 
     let mut wasm = Vec::with_capacity(1024);
     wasm.extend_from_slice(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 
     let mut type_sec = Vec::new();
-    write_uleb(&mut type_sec, unique_arities.len() as u32);
-    for &arity in &unique_arities {
+    write_uleb(&mut type_sec, types.sigs.len() as u32);
+    for sig in &types.sigs {
         type_sec.push(0x60);
-        write_uleb(&mut type_sec, arity as u32);
-        type_sec.resize(type_sec.len() + arity, 0x7e);
-        type_sec.push(1);
-        type_sec.push(0x7e);
+        write_uleb(&mut type_sec, sig.params.len() as u32);
+        type_sec.extend_from_slice(&sig.params);
+        write_uleb(&mut type_sec, sig.results.len() as u32);
+        type_sec.extend_from_slice(&sig.results);
     }
     emit_section(&mut wasm, 1, &type_sec);
+
+    if !module.externs.is_empty() {
+        let mut imp_sec = Vec::new();
+        write_uleb(&mut imp_sec, module.externs.len() as u32);
+        for (ext, tidx) in module.externs.iter().zip(&import_type_indices) {
+            write_str(&mut imp_sec, "env");
+            write_str(&mut imp_sec, &ext.name);
+            imp_sec.push(0x00);
+            write_uleb(&mut imp_sec, *tidx);
+        }
+        emit_section(&mut wasm, 2, &imp_sec);
+    }
 
     let mut func_sec = Vec::new();
     write_uleb(&mut func_sec, fn_type_indices.len() as u32);
@@ -344,15 +428,6 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         emit_section(&mut wasm, 6, &glob_sec);
     }
 
-    let mut exports: Vec<(&str, u8, u32)> = Vec::new();
-    if needs_memory {
-        exports.push(("memory", 0x02, 0));
-    }
-    for (i, func) in module.functions.iter().enumerate() {
-        if func.name == "main" || func.is_pub {
-            exports.push((&func.name, 0x00, i as u32));
-        }
-    }
     if !exports.is_empty() {
         let mut exp_sec = Vec::new();
         write_uleb(&mut exp_sec, exports.len() as u32);
@@ -385,6 +460,24 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     }
 
     Ok(wasm)
+}
+
+#[derive(Default)]
+struct TypeTable {
+    sigs: Vec<abi::Sig>,
+    index: BTreeMap<abi::Sig, u32>,
+}
+
+impl TypeTable {
+    fn intern(&mut self, sig: abi::Sig) -> u32 {
+        if let Some(&i) = self.index.get(&sig) {
+            return i;
+        }
+        let i = self.sigs.len() as u32;
+        self.sigs.push(sig.clone());
+        self.index.insert(sig, i);
+        i
+    }
 }
 
 fn module_uses_memory(module: &IrModule) -> bool {
@@ -440,7 +533,7 @@ fn compile_func(func: &IrFunc, env: &ModuleEnv) -> Result<Vec<u8>, String> {
     if layout.is_single_block {
         let bb = &func.blocks[0];
         for inst in &bb.insts {
-            emit_inst(inst, &layout, env, &mut body)?;
+            emit_inst(func, inst, &layout, env, &mut body)?;
         }
         match &bb.term {
             Terminator::Return { val, len } => {
@@ -474,7 +567,7 @@ fn compile_func(func: &IrFunc, env: &ModuleEnv) -> Result<Vec<u8>, String> {
         for (bb_idx, bb) in func.blocks.iter().enumerate() {
             body.push(0x0b);
             for inst in &bb.insts {
-                emit_inst(inst, &layout, env, &mut body)?;
+                emit_inst(func, inst, &layout, env, &mut body)?;
             }
             let dispatch_depth = ((n - 1) - bb_idx) as u32;
             emit_terminator(func, bb, dispatch_depth, pc, &layout, env, &mut body)?;
@@ -627,7 +720,15 @@ fn emit_return(
     Ok(())
 }
 
+fn value_type(func: &IrFunc, v: ValueId) -> Result<IrType, String> {
+    func.value_types
+        .get(v.0 as usize)
+        .copied()
+        .ok_or_else(|| format!("wasm: missing type for v{}", v.0))
+}
+
 fn emit_inst(
+    func: &IrFunc,
     inst: &Inst,
     layout: &FnLayout,
     env: &ModuleEnv,
@@ -646,94 +747,62 @@ fn emit_inst(
             emit_i64_const(out, addr as i64);
             emit_local_set(out, layout.local(*dst)?);
         }
-        Inst::BinOp { dst, op, lhs, rhs } => {
-            let l = layout.local(*lhs)?;
-            let r = layout.local(*rhs)?;
-            match op {
-                IrBinOp::Min => {
-                    emit_local_get(out, l);
-                    emit_local_get(out, r);
-                    emit_local_get(out, l);
-                    emit_local_get(out, r);
-                    out.push(0x53);
-                    out.push(0x1b);
-                }
-                IrBinOp::Max => {
-                    emit_local_get(out, l);
-                    emit_local_get(out, r);
-                    emit_local_get(out, l);
-                    emit_local_get(out, r);
-                    out.push(0x55);
-                    out.push(0x1b);
-                }
-                IrBinOp::SatSub => {
-                    emit_local_get(out, l);
-                    emit_local_get(out, r);
-                    out.push(0x7d);
-                    emit_i64_const(out, 0);
-                    emit_local_get(out, l);
-                    emit_local_get(out, r);
-                    out.push(0x55);
-                    out.push(0x1b);
-                }
-                _ => {
-                    emit_local_get(out, l);
-                    emit_local_get(out, r);
-                    match op {
-                        IrBinOp::Add | IrBinOp::WrappingAdd => out.push(0x7c),
-                        IrBinOp::Sub | IrBinOp::WrappingSub => out.push(0x7d),
-                        IrBinOp::Mul | IrBinOp::WrappingMul => out.push(0x7e),
-                        IrBinOp::Div => out.push(0x7f),
-                        IrBinOp::Mod => out.push(0x81),
-                        IrBinOp::BitAnd => out.push(0x83),
-                        IrBinOp::BitOr => out.push(0x84),
-                        IrBinOp::BitXor => out.push(0x85),
-                        IrBinOp::Shl => out.push(0x86),
-                        IrBinOp::Shr => out.push(0x88),
-                        IrBinOp::Eq => {
-                            out.push(0x51);
-                            out.push(0xad);
-                        }
-                        IrBinOp::Ne => {
-                            out.push(0x52);
-                            out.push(0xad);
-                        }
-                        IrBinOp::Lt => {
-                            out.push(0x53);
-                            out.push(0xad);
-                        }
-                        IrBinOp::Gt => {
-                            out.push(0x55);
-                            out.push(0xad);
-                        }
-                        IrBinOp::Le => {
-                            out.push(0x57);
-                            out.push(0xad);
-                        }
-                        IrBinOp::Ge => {
-                            out.push(0x59);
-                            out.push(0xad);
-                        }
-                        IrBinOp::Min | IrBinOp::Max | IrBinOp::SatSub => unreachable!(),
-                    }
+        Inst::ConstFloat { dst, bits, ty } => {
+            let bits = match ty {
+                IrType::F32 => bits & 0xffff_ffff,
+                IrType::F64 => *bits,
+                _ => return Err(format!("wasm: float constant of type {:?}", ty)),
+            };
+            emit_i64_const(out, bits as i64);
+            emit_local_set(out, layout.local(*dst)?);
+        }
+        Inst::Cast { dst, val, from, to } => {
+            num::emit_cast(out, layout.local(*val)?, *from, *to);
+            emit_local_set(out, layout.local(*dst)?);
+        }
+        Inst::ExternCall {
+            dst,
+            name,
+            args,
+            arg_tys,
+            ret_ty,
+        } => {
+            let (index, sig) = env
+                .imports
+                .get(name)
+                .ok_or_else(|| format!("wasm: unresolved extern symbol '{}'", name))?;
+            if sig.arg_tys != *arg_tys
+                || sig.ret_ty != *ret_ty
+                || args.len() != arg_tys.len()
+                || (dst.is_some() && *ret_ty == IrType::Unit)
+            {
+                return Err(format!("wasm: signature mismatch calling extern '{}'", name));
+            }
+            for (&arg, &ty) in args.iter().zip(arg_tys) {
+                abi::push_c_value(out, layout.local(arg)?, ty)?;
+            }
+            out.push(0x10);
+            write_uleb(out, *index);
+            if *ret_ty != IrType::Unit {
+                abi::emit_from_c(out, *ret_ty)?;
+                match dst {
+                    Some(d) => emit_local_set(out, layout.local(*d)?),
+                    None => out.push(0x1a),
                 }
             }
+        }
+        Inst::BinOp { dst, op, lhs, rhs } => {
+            num::emit_binop(
+                out,
+                *op,
+                value_type(func, *lhs)?,
+                layout.local(*lhs)?,
+                layout.local(*rhs)?,
+            )?;
             emit_local_set(out, layout.local(*dst)?);
         }
         Inst::UnOp { dst, op, val } => {
-            let v = layout.local(*val)?;
-            match op {
-                IrUnOp::Neg => {
-                    emit_i64_const(out, 0);
-                    emit_local_get(out, v);
-                    out.push(0x7d);
-                }
-                IrUnOp::Not => {
-                    emit_local_get(out, v);
-                    out.push(0x50);
-                    out.push(0xad);
-                }
-            }
+            num::emit_unop(out, *op, value_type(func, *val)?, layout.local(*val)?)?;
             emit_local_set(out, layout.local(*dst)?);
         }
         Inst::MaskU8 { dst, val } => {
@@ -779,18 +848,17 @@ fn emit_inst(
                 out.push(0x6a);
                 0
             };
-            match width {
-                MemWidth::U8 => {
-                    out.push(0x31);
-                    out.push(0x00);
-                    write_uleb(out, mem_off);
-                }
-                MemWidth::I64 => {
-                    out.push(0x29);
-                    out.push(0x03);
-                    write_uleb(out, mem_off);
-                }
-            }
+            let (opcode, align) = match width {
+                MemWidth::I8 => (0x30, 0),
+                MemWidth::U8 => (0x31, 0),
+                MemWidth::I16 => (0x32, 1),
+                MemWidth::U16 => (0x33, 1),
+                MemWidth::I32 => (0x34, 2),
+                MemWidth::U32 | MemWidth::F32 => (0x35, 2),
+                MemWidth::I64 | MemWidth::U64 | MemWidth::F64 => (0x29, 3),
+            };
+            out.extend_from_slice(&[opcode, align]);
+            write_uleb(out, mem_off);
             emit_local_set(out, layout.local(*dst)?);
         }
         Inst::Store {
@@ -809,18 +877,14 @@ fn emit_inst(
                 0
             };
             emit_local_get(out, layout.local(*val)?);
-            match width {
-                MemWidth::U8 => {
-                    out.push(0x3c);
-                    out.push(0x00);
-                    write_uleb(out, mem_off);
-                }
-                MemWidth::I64 => {
-                    out.push(0x37);
-                    out.push(0x03);
-                    write_uleb(out, mem_off);
-                }
-            }
+            let (opcode, align) = match width {
+                MemWidth::I8 | MemWidth::U8 => (0x3c, 0),
+                MemWidth::I16 | MemWidth::U16 => (0x3d, 1),
+                MemWidth::I32 | MemWidth::U32 | MemWidth::F32 => (0x3e, 2),
+                MemWidth::I64 | MemWidth::U64 | MemWidth::F64 => (0x37, 3),
+            };
+            out.extend_from_slice(&[opcode, align]);
+            write_uleb(out, mem_off);
         }
         Inst::MemCopy { dst, src, size } => {
             if *size <= 0 {
@@ -930,7 +994,7 @@ fn emit_inst(
                 emit_local_get(out, layout.local(arg)?);
             }
             out.push(0x10);
-            write_uleb(out, callee.0);
+            write_uleb(out, env.func_index(callee.0)?);
             if let Some(d) = dst {
                 emit_local_set(out, layout.local(*d)?);
             } else {
@@ -1040,11 +1104,14 @@ fn write_sleb(out: &mut Vec<u8>, mut val: i64) {
 }
 
 #[cfg(test)]
+mod matrix_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use word_ir::{interpret_entry, InterpVal};
+    use word_ir::{interpret_entry, InterpVal, IrBinOp};
 
     static WASM_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1550,6 +1617,8 @@ mod tests {
                     IrType::I64,
                 ],
                 leaf_const_ret: None,
+                is_extern_c: false,
+                export_name: None,
             }],
             fn_index: BTreeMap::from([("main".to_string(), FuncId(0))]),
             entry: Some(FuncId(0)),
@@ -1557,6 +1626,7 @@ mod tests {
             layouts: word_ir::TypeLayouts::default(),
             consts: word_ir::ConstEnv::default(),
             used_intrinsics: BTreeSet::new(),
+            externs: Vec::new(),
         };
         word_ir::verify_module(&module).expect("verify synthetic overlap module");
         let expected = match interpret_entry(&module).expect("interp").ret {

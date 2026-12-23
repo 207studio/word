@@ -14,6 +14,7 @@ dependencies = [
  "word-codegen",
  "word-hash",
  "word-ir",
+ "word-mono",
  "word-pkg",
  "word-verify",
 ]
@@ -71,6 +72,14 @@ dependencies = [
 
 [[package]]
 name = "word-ir"
+version = "3.0.0"
+dependencies = [
+ "word-ast",
+ "word-mono",
+]
+
+[[package]]
+name = "word-mono"
 version = "3.0.0"
 dependencies = [
  "word-ast",

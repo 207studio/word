@@ -11,6 +11,7 @@ path = "src/main.rs"
 word-ast = { path = "../word-ast" }
 word-hash = { path = "../word-hash" }
 word-ir = { path = "../word-ir" }
+word-mono = { path = "../word-mono" }
 word-pkg = { path = "../word-pkg" }
 word-verify = { path = "../word-verify" }
 word-codegen = { path = "../word-codegen" }

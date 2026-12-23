@@ -1,5 +1,6 @@
 mod json;
 mod merge;
+mod pipeline;
 mod ws;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -17,7 +18,7 @@ use word_verify::Verifier;
 
 use crate::json::{
     contract_projection_json, diag_to_json, emit_error, emit_human_diag, extract_line_col,
-    json_opt_usize, json_str, wants_agent_format,
+    generic_suffix, json_opt_usize, json_str, ownership_prefix, wants_agent_format,
 };
 use crate::ws::is_valid_target;
 
@@ -31,7 +32,7 @@ fn usage() {
     eprintln!("WORD v2.2 — Universal 6-Platform & Bare-Metal Proof-Carrying Language");
     eprintln!("Usage:");
     eprintln!("  wordc verify         <file.word> [--target=<t>] [--format=agent|human] [--no-cache]");
-    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--release] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--release] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc run            <file.word> [--format=agent|human] [--no-cache]");
     eprintln!("  wordc ir             <file.word> [--no-opt]");
     eprintln!("  wordc inspect        <file.word|dir> [--format=agent|human]");
@@ -50,16 +51,7 @@ pub fn load_program_with_imports(entry: &str) -> Result<(ast::Program, SourceMap
     let mut struct_names: BTreeSet<String> = BTreeSet::new();
     let mut enum_names: BTreeSet<String> = BTreeSet::new();
     let mut source_map = SourceMap::new();
-    let mut merged = ast::Program {
-        imports: Vec::new(),
-        uses: Vec::new(),
-        consts: Vec::new(),
-        resources: Vec::new(),
-        structs: Vec::new(),
-        enums: Vec::new(),
-        type_aliases: Vec::new(),
-        functions: Vec::new(),
-    };
+    let mut merged = ast::Program::default();
     load_recursive(
         Path::new(entry),
         &mut visited,
@@ -150,6 +142,8 @@ fn load_recursive(
     merged.enums.extend(prog.enums);
     merged.type_aliases.extend(prog.type_aliases);
     merged.functions.extend(prog.functions);
+    merged.drops.extend(prog.drops);
+    merged.extern_fns.extend(prog.extern_fns);
     Ok(())
 }
 
@@ -178,6 +172,57 @@ fn collect_word_files(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+fn codegen_hint(program: &ast::Program) -> &'static str {
+    if program.extern_fns.is_empty() {
+        "ensure all functions and builtins are supported on the selected target"
+    } else {
+        "this target may not link C symbols: use `--target=macos-arm64`, `--target=linux-x64 --emit=obj` or `--target=wasm32` and provide the extern symbols at link time"
+    }
+}
+
+fn link_object(object: &str, exe: &str) -> Result<(), String> {
+    let out = Command::new("cc")
+        .args([object, "-o", exe])
+        .output()
+        .map_err(|e| format!("failed to invoke the system linker `cc`: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "`cc` failed to link: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn report_rejection(
+    diagnostics: &[word_verify::Diagnostic],
+    format_agent: bool,
+    parse_us: u128,
+    verify_us: u128,
+) {
+    if format_agent {
+        let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
+        println!(
+            "{{\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"errors\": [{}], \"diagnostics\": [{}]}}",
+            parse_us,
+            verify_us,
+            diags.join(", "),
+            diags.join(", "),
+        );
+    } else {
+        eprintln!(
+            "WORD VERIFICATION FAILED ({} error(s), parse={}µs, verify={}µs):",
+            diagnostics.len(),
+            parse_us,
+            verify_us
+        );
+        for d in diagnostics {
+            emit_human_diag(d);
+        }
+    }
 }
 
 fn main() {
@@ -283,6 +328,13 @@ fn cmd_ir(args: &[String]) {
         Ok(p) => p,
         Err(LoadError::Parse(msg)) | Err(LoadError::Io(msg)) => {
             eprintln!("error: {}", msg);
+            process::exit(1);
+        }
+    };
+    let program = match pipeline::monomorphize(&program, pipeline::diag_file(&program, &file), "") {
+        Ok(p) => p,
+        Err(d) => {
+            emit_human_diag(&d);
             process::exit(1);
         }
     };
@@ -438,11 +490,7 @@ fn format_fn_contract_human(f: &ast::FnDecl) -> String {
         .params
         .iter()
         .map(|p| {
-            let own = match p.ownership {
-                ast::Ownership::Own => "own ",
-                ast::Ownership::View => "view ",
-                ast::Ownership::Copy => "",
-            };
+            let own = ownership_prefix(p.ownership);
             let rf = p
                 .refinement
                 .as_ref()
@@ -451,10 +499,13 @@ fn format_fn_contract_human(f: &ast::FnDecl) -> String {
             format!("{}{}: {}{}", own, p.name, p.ty.display(), rf)
         })
         .collect();
+    let abi = if f.is_extern_c { "extern \"C\" " } else { "" };
     let mut sig = format!(
-        "{}fn {}({}) -> {}",
+        "{}{}fn {}{}({}) -> {}",
         vis,
+        abi,
         f.name,
+        generic_suffix(&f.type_params),
         params.join(", "),
         f.ret_ty.display()
     );
@@ -492,7 +543,14 @@ fn print_human_program_contracts(prog: &ast::Program, indent: &str) {
             .iter()
             .map(|(k, t)| format!("{}: {}", k, t.display()))
             .collect();
-        println!("{}{}struct {} {{ {} }}", indent, vis, s.name, fs.join(", "));
+        println!(
+            "{}{}struct {}{} {{ {} }}",
+            indent,
+            vis,
+            s.name,
+            generic_suffix(&s.type_params),
+            fs.join(", ")
+        );
     }
     for e in &prog.enums {
         let vis = if e.is_pub { "pub " } else { "" };
@@ -504,7 +562,14 @@ fn print_human_program_contracts(prog: &ast::Program, indent: &str) {
                 None => format!("{}={}", v.name, v.discriminant),
             })
             .collect();
-        println!("{}{}enum {} {{ {} }}", indent, vis, e.name, vs.join(", "));
+        println!(
+            "{}{}enum {}{} {{ {} }}",
+            indent,
+            vis,
+            e.name,
+            generic_suffix(&e.type_params),
+            vs.join(", ")
+        );
     }
     for r in &prog.resources {
         let vis = if r.is_pub { "pub " } else { "" };
@@ -518,6 +583,45 @@ fn print_human_program_contracts(prog: &ast::Program, indent: &str) {
     }
     for f in &prog.functions {
         println!("{}{}", indent, format_fn_contract_human(f));
+    }
+    for d in &prog.drops {
+        let effects = if d.effects.is_empty() {
+            String::new()
+        } else {
+            format!(" eff {{{}}}", d.effects.join(", "))
+        };
+        println!(
+            "{}drop {}{}({}){}",
+            indent,
+            d.type_name,
+            generic_suffix(&d.type_params),
+            d.self_name,
+            effects
+        );
+    }
+    for x in &prog.extern_fns {
+        let vis = if x.is_pub { "pub " } else { "" };
+        let params: Vec<String> = x
+            .params
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}{}: {}",
+                    ownership_prefix(p.ownership),
+                    p.name,
+                    p.ty.display()
+                )
+            })
+            .collect();
+        println!(
+            "{}{}extern \"C\" fn {}({}) -> {} eff {{{}}}",
+            indent,
+            vis,
+            x.name,
+            params.join(", "),
+            x.ret_ty.display(),
+            x.effects.join(", ")
+        );
     }
 }
 
@@ -775,7 +879,10 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let mut format_agent = false;
     let mut use_cache = true;
     let mut out_path = String::from("a.word.out");
+    let mut out_explicit = false;
     let mut target = String::from("linux-x64");
+    let mut target_explicit = false;
+    let mut emit_obj = false;
     let mut _release = false;
 
     let mut i = 0;
@@ -823,8 +930,28 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             use_cache = false;
         } else if cmd == "build" && arg == "--release" {
             _release = true;
+        } else if cmd == "build" && arg == "--emit=obj" {
+            emit_obj = true;
+        } else if cmd == "build" && arg == "--emit" {
+            if args.get(i + 1).map(String::as_str) != Some("obj") {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "`--emit` only supports `obj`",
+                    Some("pass `--emit=obj`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            emit_obj = true;
         } else if let Some(t) = arg.strip_prefix("--target=") {
             target = t.to_string();
+            target_explicit = true;
         } else if arg == "--target" {
             if i + 1 >= args.len() {
                 emit_error(
@@ -845,6 +972,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             }
             i += 1;
             target = args[i].clone();
+            target_explicit = true;
         } else if cmd == "build" && arg == "-o" {
             if i + 1 >= args.len() {
                 emit_error(
@@ -862,8 +990,10 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             }
             i += 1;
             out_path = args[i].clone();
+            out_explicit = true;
         } else if cmd == "build" && arg.starts_with("-o=") {
             out_path = arg[3..].to_string();
+            out_explicit = true;
         } else if arg.starts_with('-') {
             emit_error(
                 agent_fmt_early,
@@ -936,7 +1066,12 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         process::exit(2);
     }
 
-    if cmd == "run" && target != "linux-x64" {
+    let native_macos = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    if cmd == "run" && native_macos && !target_explicit {
+        target = "macos-arm64".to_string();
+    }
+    let link_native = cmd == "run" && native_macos && target == "macos-arm64";
+    if cmd == "run" && target != "linux-x64" && !link_native {
         emit_error(
             format_agent,
             "E_CLI_USAGE",
@@ -945,7 +1080,10 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             None,
             None,
             None,
-            &format!("`wordc run` only supports target `linux-x64` (got '{}')", target),
+            &format!(
+                "`wordc run` only supports target `linux-x64`, or `macos-arm64` on a macOS arm64 host (got '{}')",
+                target
+            ),
             Some(&format!(
                 "use `wordc build --target=<t>` for cross targets ({})",
                 ws::ALL_TARGETS_LIST
@@ -953,6 +1091,26 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         );
         process::exit(2);
     }
+    if emit_obj {
+        if target != "linux-x64" && !ws::is_apple_object_target(&target) {
+            emit_error(
+                format_agent,
+                "E_CLI_USAGE",
+                None,
+                Some(&file),
+                None,
+                None,
+                None,
+                &format!("`--emit=obj` is not available for target '{}'", target),
+                Some("use `--emit=obj` with `--target=linux-x64`, `macos-arm64` or `ios-arm64`"),
+            );
+            process::exit(2);
+        }
+        if !out_explicit {
+            out_path = String::from("a.word.o");
+        }
+    }
+    let elf_object = emit_obj && target == "linux-x64";
 
     let t0 = Instant::now();
     let t_lex = Instant::now();
@@ -991,6 +1149,18 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let parse_us = t_lex.elapsed().as_micros();
 
     let t_ver = Instant::now();
+    let templates = pipeline::generic_templates(&program);
+    let program = match pipeline::monomorphize(&program, pipeline::diag_file(&program, &file), "") {
+        Ok(p) => p,
+        Err(d) => {
+            report_rejection(&[*d], format_agent, parse_us, t_ver.elapsed().as_micros());
+            process::exit(1);
+        }
+    };
+    let unverified: Vec<String> = templates
+        .difference(&pipeline::instantiated_templates(&program))
+        .cloned()
+        .collect();
     let mut cache = ProofCache::load(".wordcache");
     let mut verifier = Verifier::new_for_target(&program, &target).with_sourcemap(&source_map);
     let report = verifier.verify_program(&mut cache, use_cache);
@@ -1003,26 +1173,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             .diagnostics
             .iter()
             .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
-        if format_agent {
-            let diags: Vec<String> = report.diagnostics.iter().map(diag_to_json).collect();
-            println!(
-                "{{\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"errors\": [{}], \"diagnostics\": [{}]}}",
-                parse_us,
-                verify_us,
-                diags.join(", "),
-                diags.join(", "),
-            );
-        } else {
-            eprintln!(
-                "WORD VERIFICATION FAILED ({} error(s), parse={}µs, verify={}µs):",
-                report.diagnostics.len(),
-                parse_us,
-                verify_us
-            );
-            for d in &report.diagnostics {
-                emit_human_diag(d);
-            }
-        }
+        report_rejection(&report.diagnostics, format_agent, parse_us, verify_us);
         process::exit(if has_cap { 3 } else { 1 });
     }
 
@@ -1030,7 +1181,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         let total_us = t0.elapsed().as_micros();
         if format_agent {
             println!(
-                "{{\"ok\": true, \"status\": \"proven\", \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}}}",
+                "{{\"ok\": true, \"status\": \"proven\", \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"warnings\": {}}}",
                 json_str(&target),
                 report.total_functions,
                 report.cached_hits,
@@ -1039,9 +1190,11 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 report.eliminated_div_checks,
                 parse_us,
                 verify_us,
-                total_us
+                total_us,
+                pipeline::warnings_json(&unverified)
             );
         } else {
+            pipeline::print_unverified_warning(&unverified);
             println!(
                 "PROVEN OK (0 tests needed) | fns={} (cached={}) | obligations={} | bounds_eliminated={} | div_eliminated={} | parse={}µs verify={}µs total={}µs",
                 report.total_functions,
@@ -1097,7 +1250,11 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     }
 
     let t_cg = Instant::now();
-    let compiled_bytes = ws::compile_target_bytes(&program, &target);
+    let compiled_bytes = if elf_object {
+        word_codegen::x64::CodegenX64::compile_to_elf_object_bytes(&program)
+    } else {
+        ws::compile_target_bytes(&program, &target)
+    };
     let compiled_bytes = match compiled_bytes {
         Ok(b) => b,
         Err(e) => {
@@ -1110,7 +1267,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 None,
                 None,
                 &e,
-                Some("ensure all functions and builtins are supported on the selected target"),
+                Some(codegen_hint(&program)),
             );
             process::exit(4);
         }
@@ -1124,7 +1281,8 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 process::exit(4);
             }
         };
-        let bin = dir.path.join("prog.elf").to_string_lossy().to_string();
+        let file_name = if link_native { "prog.o" } else { "prog.elf" };
+        let bin = dir.path.join(file_name).to_string_lossy().to_string();
         if let Err(e) = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1146,6 +1304,27 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             );
             process::exit(4);
         }
+        let bin = if link_native {
+            let exe = dir.path.join("prog").to_string_lossy().to_string();
+            if let Err(e) = link_object(&bin, &exe) {
+                drop(dir);
+                emit_error(
+                    format_agent,
+                    "E_LINK",
+                    None,
+                    Some(&file),
+                    None,
+                    None,
+                    None,
+                    &e,
+                    Some("install the Xcode command line tools and declare only extern symbols that libSystem provides"),
+                );
+                process::exit(4);
+            }
+            exe
+        } else {
+            bin
+        };
         (Some(dir), bin)
     } else {
         if let Some(parent) = Path::new(&out_path).parent() {
@@ -1180,7 +1359,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             );
             process::exit(4);
         }
-        if ws::is_apple_object_target(&target) {
+        if ws::is_apple_object_target(&target) || elf_object {
             let stem = Path::new(&out_path)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1190,7 +1369,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 process::exit(4);
             }
         }
-        if ws::is_elf_exec_target(&target) {
+        if ws::is_elf_exec_target(&target) && !elf_object {
             if let Ok(meta) = fs::metadata(&out_path) {
                 let mut perms = meta.permissions();
                 perms.set_mode(0o755);
@@ -1221,7 +1400,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     if cmd == "build" {
         if format_agent {
             println!(
-                "{{\"ok\": true, \"status\": \"built\", \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}}}",
+                "{{\"ok\": true, \"status\": \"built\", \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}}}",
                 json_str(&target),
                 json_str(&target_bin),
                 out_bytes,
@@ -1233,9 +1412,11 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 parse_us,
                 verify_us,
                 codegen_us,
-                total_us
+                total_us,
+                pipeline::warnings_json(&unverified)
             );
         } else {
+            pipeline::print_unverified_warning(&unverified);
             println!(
                 "BUILT [{}] {} ({} bytes, sha256={}) | PROVEN (0 tests) | bounds_eliminated={} | parse={}µs verify={}µs codegen={}µs total={}µs",
                 target,
@@ -1259,8 +1440,12 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             let code = st.code().unwrap_or(1);
             if !format_agent {
                 eprintln!(
-                    "[wordc] verified+compiled [{}] in {}µs ({}B W^X ELF64, 0 bounds checks) | exit={}",
-                    target, total_us, out_bytes, code
+                    "[wordc] verified+compiled [{}] in {}µs ({}B {}, 0 bounds checks) | exit={}",
+                    target,
+                    total_us,
+                    out_bytes,
+                    if link_native { "Mach-O object + cc" } else { "W^X ELF64" },
+                    code
                 );
             }
             process::exit(code);

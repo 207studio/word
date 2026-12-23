@@ -205,7 +205,7 @@ fn collect_expr_calls(
     out: &mut BTreeSet<String>,
 ) {
     match &expr.kind {
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             for a in args {
                 collect_expr_calls(caller_crate, a, fn_sigs, out);
             }
@@ -218,6 +218,7 @@ fn collect_expr_calls(
             collect_expr_calls(caller_crate, r, fn_sigs, out);
         }
         ExprKind::UnOp(_, e)
+        | ExprKind::Cast(e, _)
         | ExprKind::FieldAccess(e, _)
         | ExprKind::ArrayRepeat(e, _)
         | ExprKind::ArrayRepeatConst(e, _) => {

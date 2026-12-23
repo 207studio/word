@@ -1,0 +1,833 @@
+use std::cell::Cell;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use word_ast::ast::Program;
+use word_ast::lexer::tokenize;
+use word_ast::parser::Parser;
+
+use crate::ir::{
+    compile_to_ir, interpret_entry_with_hosts, interpret_fn_with_hosts, HostRegistry, InterpVal,
+    IrModule, LowerOptions,
+};
+use crate::macho64::{compile_to_macho_arm64_bytes, ApplePlatform};
+use crate::wasm::CodegenWasm;
+use crate::x64::CodegenX64;
+
+struct Group {
+    name: &'static str,
+    src: &'static str,
+    probes: &'static [(&'static str, i64)],
+}
+
+const TRACE_DECLS: &str = r#"
+    extern "C" fn trace_rec(x: i64) eff { ffi };
+    extern "C" fn trace_take() -> i64 eff { ffi };
+"#;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const TRACE_C: &str = r#"
+static long long acc;
+void trace_rec(long long x) { acc = acc * 100 + x; }
+long long trace_take(void) { long long r = acc; acc = 0; return r; }
+"#;
+
+const GROUPS: &[Group] = &[
+    Group {
+        name: "int_widths",
+        src: r#"
+            fn id_i8(x: i8) -> i8 { ret x; }
+            fn id_i16(x: i16) -> i16 { ret x; }
+            fn id_i32(x: i32) -> i32 { ret x; }
+            fn id_u16(x: u16) -> u16 { ret x; }
+            fn id_u32(x: u32) -> u32 { ret x; }
+            fn id_u8(x: u8) -> u8 { ret x; }
+            pub fn signed_min() -> i64 {
+                let a: i8 = id_i8(-128);
+                let b: i16 = id_i16(-32768);
+                let c: i32 = id_i32(-2147483648);
+                ret (a as i64) + (b as i64) * 1000 + (c as i64) * 100000000;
+            }
+            pub fn unsigned_max() -> i64 {
+                let a: u8 = id_u8(255);
+                let b: u16 = id_u16(65535);
+                let c: u32 = id_u32(4294967295);
+                ret (a as i64) + (b as i64) * 1000 + (c as i64) * 100000000;
+            }
+            pub fn narrow_arith() -> i64 {
+                let a: i16 = id_i16(-300);
+                let b: i16 = id_i16(7);
+                let q: i16 = a / b;
+                let r: i16 = a % b;
+                let s: i16 = a >> 2;
+                let c: u32 = id_u32(3000000000);
+                let h: u32 = c >> 4;
+                ret (q as i64) * 1000000000000 + (r as i64) * 1000000000 + (s as i64) * 1000000 + (h as i64);
+            }
+            pub fn widen_mixed() -> i64 {
+                let a: i32 = id_i32(-5);
+                let b: i64 = 100;
+                let c: u32 = id_u32(4000000000);
+                let d: i64 = a + b;
+                let e: i64 = c + b;
+                ret d * 10000000000 + e;
+            }
+        "#,
+        probes: &[
+            ("signed_min", -128 - 32768 * 1000 - 2147483648 * 100000000),
+            ("unsigned_max", 255 + 65535 * 1000 + 4294967295 * 100000000),
+            ("narrow_arith", -42 * 1000000000000 - 6 * 1000000000 - 75 * 1000000 + 187500000),
+            ("widen_mixed", 95 * 10000000000 + 4000000100),
+        ],
+    },
+    Group {
+        name: "unsigned_near_2_63",
+        src: r#"
+            fn big(x: u64) -> u64 { ret x; }
+            fn us(x: usize) -> usize { ret x; }
+            pub fn udiv() -> i64 {
+                let a: u64 = big(9223372036854775807);
+                let b: u64 = a + big(11);
+                let q: u64 = b / big(10);
+                let r: u64 = b % big(10);
+                ret (q as i64) * 5 + (r as i64);
+            }
+            pub fn ucmp() -> i64 {
+                let a: u64 = big(9223372036854775807);
+                let b: u64 = a + big(1);
+                let n: i64 = 0;
+                if b > a { n = n + 1; }
+                if a < b { n = n + 10; }
+                if b >= big(1) { n = n + 100; }
+                if big(1) <= b { n = n + 1000; }
+                if b == a { n = n + 10000; }
+                if b != a { n = n + 100000; }
+                ret n;
+            }
+            pub fn ushift() -> i64 {
+                let a: u64 = big(9223372036854775807) + big(9223372036854775807);
+                let s: u64 = a >> 60;
+                let z: usize = us(9223372036854775807) + us(5);
+                let h: usize = z / us(1000000000000);
+                ret (s as i64) * 100000000 + (h as i64);
+            }
+        "#,
+        probes: &[
+            ("udiv", 922337203685477581 * 5 + 8),
+            ("ucmp", 101111),
+            ("ushift", 15 * 100000000 + 9223372),
+        ],
+    },
+    Group {
+        name: "casts_saturation_nan",
+        src: r#"
+            fn f(x: f64) -> f64 { ret x; }
+            fn g(x: f32) -> f32 { ret x; }
+            pub fn nan_to_int() -> i64 {
+                let n: f64 = f(0.0) / f(0.0);
+                ret (n as i64) + ((n as i32) as i64) + ((n as u64) as i64) + ((n as u8) as i64) + 7;
+            }
+            pub fn sat_signed() -> i64 {
+                let hi: i8 = f(1000.0) as i8;
+                let lo: i8 = f(-1000.0) as i8;
+                let h32: i32 = f(1.0e20) as i32;
+                let l16: i16 = g(-1.0e20) as i16;
+                ret (hi as i64) * 1000000000000000 + (lo as i64) * 1000000000000 + (h32 as i64) * 100000 + (l16 as i64);
+            }
+            pub fn sat_unsigned() -> i64 {
+                let neg: u32 = f(-5.5) as u32;
+                let hi: u16 = f(1.0e9) as u16;
+                let top: u64 = f(1.0e30) as u64;
+                ret (neg as i64) * 1000000 + (hi as i64) * 100 + ((top >> 60) as i64);
+            }
+            pub fn sat_i64() -> i64 {
+                let a: i64 = f(1.0e30) as i64;
+                let b: i64 = f(-1.0e30) as i64;
+                ret a + b;
+            }
+            pub fn trunc_toward_zero() -> i64 {
+                ret (f(-3.9) as i64) * 100 + (f(3.9) as i64);
+            }
+            pub fn int_to_float_rounds() -> i64 {
+                let big: i64 = 9007199254740993;
+                let d: f64 = big as f64;
+                let small: i64 = 16777217;
+                let s: f32 = small as f32;
+                let u: u64 = 9223372036854775807;
+                let v: u64 = u + u;
+                let w: f64 = v as f64;
+                ret ((d as i64) - 9007199254740992) * 1000000000 + (s as i64) * 10 + ((w / f(1.0e18)) as i64);
+            }
+            pub fn bool_and_demote() -> i64 {
+                let t: bool = f(1.0) > f(0.0);
+                let x: f32 = f(0.1) as f32;
+                let y: f64 = x as f64;
+                ret (t as i64) * 1000000000000 + ((y * f(1.0e10)) as i64);
+            }
+        "#,
+        probes: &[
+            ("nan_to_int", 7),
+            ("sat_signed", 127 * 1000000000000000 - 128 * 1000000000000 + 2147483647 * 100000 - 32768),
+            ("sat_unsigned", 65535 * 100 + 15),
+            ("sat_i64", -1),
+            ("trunc_toward_zero", -297),
+            ("int_to_float_rounds", 16777216 * 10 + 18),
+            ("bool_and_demote", 1000000000000 + 1000000014),
+        ],
+    },
+    Group {
+        name: "float_math",
+        src: r#"
+            fn d(x: f64) -> f64 { ret x; }
+            fn s(x: f32) -> f32 { ret x; }
+            pub fn arith64() -> i64 {
+                let a: f64 = d(10.5);
+                let b: f64 = d(4.0);
+                let r: f64 = (a + b) * (a - b) / b - -a;
+                ret (r * 1000.0) as i64;
+            }
+            pub fn arith32() -> i64 {
+                let a: f32 = s(1.0);
+                let b: f32 = s(3.0);
+                let q: f32 = a / b;
+                let w: f64 = q as f64;
+                ret (w * 1000000000.0) as i64;
+            }
+            pub fn compare_nan() -> i64 {
+                let n: f64 = d(0.0) / d(0.0);
+                let m: f32 = s(0.0) / s(0.0);
+                let c: i64 = 0;
+                if n == n { c = c + 1; }
+                if n != n { c = c + 10; }
+                if n < d(1.0) { c = c + 100; }
+                if n >= d(1.0) { c = c + 1000; }
+                if m != m { c = c + 10000; }
+                if m <= s(1.0) { c = c + 100000; }
+                ret c;
+            }
+            pub fn div_zero() -> i64 {
+                let p: f64 = d(1.0) / d(0.0);
+                let n: f64 = d(-1.0) / d(0.0);
+                let c: i64 = 0;
+                if p > d(1.0e300) { c = c + 1; }
+                if n < d(-1.0e300) { c = c + 2; }
+                ret c;
+            }
+            pub fn accumulate() -> i64 {
+                let acc: f64 = 0.0;
+                for i in 0..10 {
+                    acc = acc + (i as f64) * 0.5;
+                }
+                ret (acc * 100.0) as i64;
+            }
+        "#,
+        probes: &[
+            ("arith64", 34062),
+            ("arith32", 333333343),
+            ("compare_nan", 10010),
+            ("div_zero", 3),
+            ("accumulate", 2250),
+        ],
+    },
+    Group {
+        name: "inout",
+        src: r#"
+            struct P { x: i64, y: i64 }
+            struct Q { p: P, f: f64, n: u8 }
+            fn inc(inout v: i64) { v = v + 1; }
+            fn swap(inout a: i64, inout b: i64) { let t = a; a = b; b = t; }
+            fn shift(inout p: P, d: i64) { p.x = p.x + d; p.y = p.y - d; }
+            fn replace(inout p: P) { p = P { x: p.y, y: p.x }; }
+            fn narrow(inout n: u8, inout f: f64) { n = 200; f = f * 2.0; }
+            fn chain(inout v: i64) { inc(v); inc(v); }
+            pub fn scalar() -> i64 {
+                let n: i64 = 5;
+                inc(n);
+                chain(n);
+                let a: i64 = 3;
+                let b: i64 = 9;
+                swap(a, b);
+                ret n * 10000 + a * 100 + b;
+            }
+            pub fn structs() -> i64 {
+                let q = Q { p: P { x: 1, y: 2 }, f: 1.25, n: 1 };
+                shift(q.p, 10);
+                replace(q.p);
+                inc(q.p.x);
+                narrow(q.n, q.f);
+                ret q.p.x * 1000000 + q.p.y * 10000 + (q.n as i64) * 10 + ((q.f * 2.0) as i64);
+            }
+            pub fn elements() -> i64 {
+                let a: [i64; 4] = [1, 2, 3, 4];
+                let i: i64 = 2;
+                inc(a[i]);
+                inc(a[0]);
+                chain(a[3]);
+                ret a[0] * 1000 + a[1] * 100 + a[2] * 10 + a[3];
+            }
+        "#,
+        probes: &[
+            ("scalar", 8 * 10000 + 9 * 100 + 3),
+            ("structs", -7 * 1000000 + 11 * 10000 + 2000 + 5),
+            ("elements", 2246),
+        ],
+    },
+    Group {
+        name: "generics",
+        src: r#"
+            struct Pair<A, B> { a: A, b: B }
+            struct Wrap<T> { v: T }
+            enum Opt<T> { Some(T), None }
+            struct Tag { id: i64 }
+            drop Tag(self) { let x = self.id; }
+            fn id<T>(x: T) -> T { ret x; }
+            fn first<A, B>(view p: Pair<A, B>) -> A { ret p.a; }
+            fn unwrap_or<T>(o: Opt<T>, d: T) -> T {
+                let r = match o {
+                    Opt::Some(v) => v,
+                    Opt::None => d,
+                };
+                ret r;
+            }
+            pub fn pairs() -> i64 {
+                let p: Pair<i64, u8> = Pair { a: 40, b: 2 };
+                let q = Pair::<f64, i32> { a: 2.5, b: -3 };
+                ret first(p) * 1000 + (p.b as i64) * 100 + ((first(q) * 2.0) as i64) + (q.b as i64);
+            }
+            pub fn nested() -> i64 {
+                let w: Wrap<Wrap<Pair<i32, u16>>> = Wrap { v: Wrap { v: Pair { a: -7, b: 9 } } };
+                ret (w.v.v.a as i64) * 100 + (id(w.v.v.b) as i64);
+            }
+            pub fn enums() -> i64 {
+                let a: Opt<i64> = Opt::Some(id::<i64>(11));
+                let b: Opt<i64> = Opt::None;
+                let c: Opt<f32> = Opt::Some(1.5);
+                let x: f32 = unwrap_or(c, 0.0);
+                ret unwrap_or(a, 1) * 10000 + unwrap_or(b, 22) * 100 + (x * 4.0) as i64;
+            }
+            pub fn droppable_generic() -> i64 {
+                let w: Wrap<Tag> = Wrap { v: Tag { id: 77 } };
+                let o: Opt<Tag> = Opt::Some(Tag { id: 5 });
+                let n: i64 = w.v.id;
+                let m = match o {
+                    Opt::Some(t) => t.id,
+                    Opt::None => 0,
+                };
+                ret n * 100 + m;
+            }
+        "#,
+        probes: &[
+            ("pairs", 40 * 1000 + 200 + 5 - 3),
+            ("nested", -691),
+            ("enums", 11 * 10000 + 22 * 100 + 6),
+            ("droppable_generic", 7705),
+        ],
+    },
+    Group {
+        name: "drop_order",
+        src: r#"
+            struct Tag { id: i64 }
+            drop Tag(self) eff { ffi } { trace_rec(self.id); }
+            struct Two { a: Tag, b: Tag, n: i64 }
+            drop Two(self) eff { ffi } { trace_rec(self.n); }
+            enum Slot { Full(Tag), Empty }
+            fn scope() eff { ffi } {
+                let a = Tag { id: 1 };
+                let b = Tag { id: 2 };
+                trace_rec(9);
+            }
+            fn early(c: bool) -> i64 eff { ffi } {
+                let a = Tag { id: 3 };
+                if c {
+                    let b = Tag { id: 4 };
+                    ret 0;
+                }
+                trace_rec(8);
+                ret 0;
+            }
+            fn looped() eff { ffi } {
+                for i in 0..5 {
+                    let a = Tag { id: i + 10 };
+                    if i == 3 { break; }
+                }
+            }
+            fn eat(t: Tag) eff { ffi } { trace_rec(50); }
+            fn cond(c: bool) eff { ffi } {
+                let a = Tag { id: 6 };
+                let z = Tag { id: 7 };
+                if c { eat(a); }
+                trace_rec(51);
+            }
+            fn overwrite() eff { ffi } {
+                let a = Tag { id: 21 };
+                a = Tag { id: 22 };
+                trace_rec(52);
+            }
+            fn fields() eff { ffi } {
+                let t = Two { a: Tag { id: 31 }, b: Tag { id: 32 }, n: 33 };
+                t.a = Tag { id: 34 };
+                trace_rec(53);
+            }
+            fn owned(x: Tag, y: Tag) eff { ffi } { trace_rec(54); }
+            fn payload(full: bool) eff { ffi } {
+                let s: Slot = Slot::Empty;
+                if full { s = Slot::Full(Tag { id: 41 }); }
+                trace_rec(55);
+            }
+            fn matched() eff { ffi } {
+                let s: Slot = Slot::Full(Tag { id: 42 });
+                match s {
+                    Slot::Full(t) => { trace_rec(56); }
+                    Slot::Empty => { trace_rec(57); }
+                }
+                trace_rec(58);
+            }
+            fn make(id: i64) -> Tag { ret Tag { id: id }; }
+            fn returned() -> i64 eff { ffi } {
+                let t = make(61);
+                let u = Tag { id: 62 };
+                ret t.id;
+            }
+            pub fn d_scope() -> i64 eff { ffi } { scope(); ret trace_take(); }
+            pub fn d_early_taken() -> i64 eff { ffi } { let r = early(true); ret trace_take(); }
+            pub fn d_early_fall() -> i64 eff { ffi } { let r = early(false); ret trace_take(); }
+            pub fn d_loop() -> i64 eff { ffi } { looped(); ret trace_take(); }
+            pub fn d_moved() -> i64 eff { ffi } { cond(true); ret trace_take(); }
+            pub fn d_kept() -> i64 eff { ffi } { cond(false); ret trace_take(); }
+            pub fn d_overwrite() -> i64 eff { ffi } { overwrite(); ret trace_take(); }
+            pub fn d_fields() -> i64 eff { ffi } { fields(); ret trace_take(); }
+            pub fn d_params() -> i64 eff { ffi } { owned(Tag { id: 71 }, Tag { id: 72 }); ret trace_take(); }
+            pub fn d_payload_full() -> i64 eff { ffi } { payload(true); ret trace_take(); }
+            pub fn d_payload_empty() -> i64 eff { ffi } { payload(false); ret trace_take(); }
+            pub fn d_match() -> i64 eff { ffi } { matched(); ret trace_take(); }
+            pub fn d_return() -> i64 eff { ffi } { let v = returned(); ret trace_take() * 1000 + v; }
+        "#,
+        probes: &[
+            ("d_scope", 90201),
+            ("d_early_taken", 403),
+            ("d_early_fall", 803),
+            ("d_loop", 10111213),
+            ("d_moved", 50065107),
+            ("d_kept", 510706),
+            ("d_overwrite", 215222),
+            ("d_fields", 3153333432),
+            ("d_params", 547271),
+            ("d_payload_full", 5541),
+            ("d_payload_empty", 55),
+            ("d_match", 564258),
+            ("d_return", 6261 * 1000 + 61),
+        ],
+    },
+];
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "word_conf_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("temp dir");
+        TempDir(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn parse(src: &str) -> Program {
+    Parser::new(tokenize(src).expect("tokenize"))
+        .parse_program()
+        .unwrap_or_else(|e| panic!("parse: {}\n{}", e, src))
+}
+
+fn uses_ffi(g: &Group) -> bool {
+    g.src.contains("trace_")
+}
+
+fn library_source(g: &Group) -> String {
+    if uses_ffi(g) {
+        format!("{}{}", TRACE_DECLS, g.src)
+    } else {
+        g.src.to_string()
+    }
+}
+
+fn program_source(g: &Group) -> String {
+    let mut src = library_source(g);
+    let eff = if uses_ffi(g) { "eff { ffi }" } else { "" };
+    src.push_str(&format!("\nfn main() -> i64 {} {{\n", eff));
+    for (i, (name, _)) in g.probes.iter().enumerate() {
+        src.push_str(&format!("let r{}: i64 = {}();\n", i, name));
+    }
+    src.push_str("ret 0;\n}\n");
+    src
+}
+
+fn hosts() -> HostRegistry {
+    let acc = Rc::new(Cell::new(0i64));
+    let sink = acc.clone();
+    let mut hosts = HostRegistry::new();
+    hosts.register("trace_rec", move |_, a| {
+        sink.set(sink.get().wrapping_mul(100).wrapping_add(a[0]));
+        Ok(0)
+    });
+    hosts.register("trace_take", move |_, _| Ok(acc.replace(0)));
+    hosts
+}
+
+fn expected(g: &Group) -> Vec<String> {
+    g.probes
+        .iter()
+        .map(|(n, v)| format!("{}={}", n, v))
+        .collect()
+}
+
+fn lower(src: &str) -> IrModule {
+    compile_to_ir(
+        &parse(src),
+        LowerOptions {
+            keep_pub_exports: true,
+        },
+    )
+    .unwrap_or_else(|e| panic!("compile_to_ir: {}\n{}", e, src))
+}
+
+fn run_interp(g: &Group) -> Vec<String> {
+    let module = lower(&library_source(g));
+    let hosts = hosts();
+    g.probes
+        .iter()
+        .map(|(name, _)| {
+            let out = interpret_fn_with_hosts(&module, name, &[], &hosts)
+                .unwrap_or_else(|e| panic!("interpret {}::{}: {}", g.name, name, e));
+            match out.ret {
+                InterpVal::Scalar(v) => format!("{}={}", name, v),
+                other => panic!("{}::{} returned {:?}", g.name, name, other),
+            }
+        })
+        .collect()
+}
+
+fn check_output(g: &Group, backend: &str, out: std::process::Output) -> Vec<String> {
+    assert!(
+        out.status.success(),
+        "{} {}: {:?}\n{}",
+        g.name,
+        backend,
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn link(dir: &TempDir, obj: &[u8], c_src: &str) -> PathBuf {
+    let (o, c, exe) = (dir.0.join("w.o"), dir.0.join("d.c"), dir.0.join("d"));
+    fs::write(&o, obj).expect("write object");
+    fs::write(&c, c_src).expect("write driver");
+    let cc = Command::new("cc")
+        .arg(&c)
+        .arg(&o)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("cc");
+    assert!(
+        cc.status.success(),
+        "link: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    exe
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn run_native(g: &Group) -> Vec<String> {
+    let obj = compile_to_macho_arm64_bytes(&parse(&library_source(g)), ApplePlatform::MacOS)
+        .unwrap_or_else(|e| panic!("{} macho: {}", g.name, e));
+    let mut c = String::from("#include <stdio.h>\n");
+    if uses_ffi(g) {
+        c.push_str(TRACE_C);
+    }
+    for (name, _) in g.probes {
+        c.push_str(&format!("long long {}(void);\n", name));
+    }
+    c.push_str("int main(void) {\n");
+    for (name, _) in g.probes {
+        c.push_str(&format!("printf(\"{0}=%lld\\n\", {0}());\n", name));
+    }
+    c.push_str("return 0;\n}\n");
+    let dir = TempDir::new();
+    let exe = link(&dir, &obj, &c);
+    check_output(g, "macho", Command::new(exe).output().expect("run native"))
+}
+
+fn node(wasm: &[u8], script: &str) -> std::process::Output {
+    let dir = TempDir::new();
+    let path = dir.0.join("m.wasm");
+    fs::write(&path, wasm).expect("write wasm");
+    Command::new("node")
+        .args(["-e", script])
+        .arg(&path)
+        .output()
+        .expect("node is required for wasm conformance")
+}
+
+fn run_wasm(g: &Group) -> Vec<String> {
+    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(&library_source(g)))
+        .unwrap_or_else(|e| panic!("{} wasm: {}", g.name, e));
+    let names: Vec<&str> = g.probes.iter().map(|p| p.0).collect();
+    let script = format!(
+        "const fs=require('fs');let acc=0n;\
+         const env={{trace_rec:x=>{{acc=BigInt.asIntN(64,acc*100n+x);}},\
+         trace_take:()=>{{const r=acc;acc=0n;return r;}}}};\
+         WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{{env}}).then(r=>{{\
+         for(const n of '{}'.split(','))console.log(n+'='+r.instance.exports[n]());}});",
+        names.join(",")
+    );
+    check_output(g, "wasm", node(&wasm, &script))
+}
+
+#[test]
+fn interpreter_native_and_wasm_agree_on_every_probe() {
+    let mut failures = Vec::new();
+    for g in GROUPS {
+        let want = expected(g);
+        #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(unused_mut))]
+        let mut results = vec![("interpreter", run_interp(g)), ("wasm", run_wasm(g))];
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        results.push(("macho-arm64", run_native(g)));
+        for (backend, got) in results {
+            if got != want {
+                let diff: Vec<String> = want
+                    .iter()
+                    .zip(got.iter())
+                    .filter(|(w, g)| w != g)
+                    .map(|(w, g)| format!("want {} got {}", w, g))
+                    .collect();
+                failures.push(format!(
+                    "{} [{}] ({} of {} lines): {:?}",
+                    g.name,
+                    backend,
+                    got.len(),
+                    want.len(),
+                    diff
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn u16_at(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from(u32_at(b, at)) | (u64::from(u32_at(b, at + 4)) << 32)
+}
+
+const ET_REL: &[u16] = &[1];
+const ET_LOADABLE: &[u16] = &[2, 3];
+
+fn assert_elf(bytes: &[u8], kinds: &[u16], machine: u16, what: &str) {
+    assert_eq!(&bytes[..6], b"\x7fELF\x02\x01", "{}", what);
+    assert!(kinds.contains(&u16_at(bytes, 16)), "{}: e_type", what);
+    assert_eq!(u16_at(bytes, 18), machine, "{}", what);
+}
+
+fn assert_pe64(bytes: &[u8], what: &str) {
+    assert_eq!(&bytes[..2], b"MZ", "{}", what);
+    let pe = u32_at(bytes, 60) as usize;
+    assert_eq!(&bytes[pe..pe + 4], b"PE\0\0", "{}", what);
+    assert_eq!(u16_at(bytes, pe + 4), 0x8664, "{}", what);
+    assert_eq!(u16_at(bytes, pe + 24), 0x20B, "{}", what);
+}
+
+#[test]
+fn every_group_compiles_on_static_and_object_targets() {
+    for g in GROUPS {
+        let src = program_source(g);
+        let prog = parse(&src);
+        let module = lower(&src);
+        let out = interpret_entry_with_hosts(&module, &hosts())
+            .unwrap_or_else(|e| panic!("{} main: {}", g.name, e));
+        assert_eq!(out.ret, InterpVal::Scalar(0), "{}", g.name);
+
+        let pe = crate::pe64::compile_to_pe64_bytes(&prog)
+            .unwrap_or_else(|e| panic!("{} pe64: {}", g.name, e));
+        assert_pe64(&pe, g.name);
+        let object = CodegenX64::compile_to_elf_object_bytes(&prog)
+            .unwrap_or_else(|e| panic!("{} x64 object: {}", g.name, e));
+        assert_elf(&object, ET_REL, 62, g.name);
+        let mac = compile_to_macho_arm64_bytes(&prog, ApplePlatform::MacOS)
+            .unwrap_or_else(|e| panic!("{} macho: {}", g.name, e));
+        assert_eq!(u32_at(&mac, 0), 0xFEED_FACF, "{}", g.name);
+
+        let x64 = CodegenX64::compile_to_elf_bytes(&prog);
+        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog);
+        if uses_ffi(g) {
+            for (what, result) in [("x64", x64), ("elf-arm64", arm)] {
+                let err = result.expect_err(what);
+                assert!(
+                    err.contains("unresolved extern") && err.contains("trace_rec"),
+                    "{} {}: {}",
+                    g.name,
+                    what,
+                    err
+                );
+            }
+        } else {
+            assert_elf(&x64.unwrap_or_else(|e| panic!("{} x64: {}", g.name, e)), ET_LOADABLE, 62, g.name);
+            assert_elf(
+                &arm.unwrap_or_else(|e| panic!("{} elf-arm64: {}", g.name, e)),
+                ET_LOADABLE,
+                183,
+                g.name,
+            );
+        }
+    }
+}
+
+const FFI_SRC: &str = r#"
+    extern "C" {
+        fn labs(x: i64) -> i64;
+        fn abs(x: i32) -> i32;
+        fn sqrt(x: f64) -> f64;
+    }
+    fn main() -> i64 eff { ffi } {
+        let a: i64 = labs(-30);
+        let b: i32 = abs(-4);
+        let c: f64 = sqrt(64.0);
+        ret a + (b as i64) + (c as i64);
+    }
+"#;
+
+fn ffi_hosts_result() -> InterpVal {
+    interpret_entry_with_hosts(&lower(FFI_SRC), &HostRegistry::new())
+        .expect("interpret ffi")
+        .ret
+}
+
+#[test]
+fn ffi_interpreter_and_wasm_imports() {
+    assert_eq!(ffi_hosts_result(), InterpVal::Scalar(42));
+    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(FFI_SRC)).expect("wasm ffi");
+    let out = node(
+        &wasm,
+        "const fs=require('fs');\
+         const env={labs:x=>x<0n?-x:x,abs:x=>Math.abs(x),sqrt:Math.sqrt};\
+         WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{env})\
+         .then(r=>console.log(String(r.instance.exports.main())));",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn ffi_macho_links_and_runs_against_libsystem() {
+    let obj = compile_to_macho_arm64_bytes(&parse(FFI_SRC), ApplePlatform::MacOS).expect("macho");
+    let dir = TempDir::new();
+    let exe = link(&dir, &obj, "");
+    let out = Command::new(exe).output().expect("run");
+    assert_eq!(out.status.code(), Some(42));
+}
+
+fn pe_has_import(pe: &[u8], symbol: &str) -> bool {
+    let mut needle = symbol.as_bytes().to_vec();
+    needle.push(0);
+    pe.windows(needle.len()).any(|w| w == needle.as_slice())
+}
+
+#[test]
+fn ffi_pe64_lists_the_imports() {
+    let pe = crate::pe64::compile_to_pe64_bytes(&parse(FFI_SRC)).expect("pe64 ffi");
+    assert_pe64(&pe, "ffi");
+    for symbol in ["labs", "abs", "sqrt"] {
+        assert!(pe_has_import(&pe, symbol), "missing import {}", symbol);
+    }
+    assert!(!pe_has_import(&pe, "cos"));
+}
+
+fn elf_relocs(obj: &[u8]) -> Vec<(String, u32)> {
+    let shoff = u64_at(obj, 40) as usize;
+    let header = |i: usize| shoff + i * 64;
+    let offset = |h: usize| u64_at(obj, h + 24) as usize;
+    let size = |h: usize| u64_at(obj, h + 32) as usize;
+    let mut out = Vec::new();
+    for i in 0..u16_at(obj, 60) as usize {
+        let rela = header(i);
+        if u32_at(obj, rela + 4) != 4 {
+            continue;
+        }
+        let symtab = header(u32_at(obj, rela + 40) as usize);
+        let strtab = header(u32_at(obj, symtab + 40) as usize);
+        for r in (offset(rela)..offset(rela) + size(rela)).step_by(24) {
+            let info = u64_at(obj, r + 8);
+            let sym = offset(symtab) + (info >> 32) as usize * 24;
+            let name = offset(strtab) + u32_at(obj, sym) as usize;
+            let len = obj[name..].iter().position(|&c| c == 0).expect("nul");
+            out.push((
+                String::from_utf8_lossy(&obj[name..name + len]).into_owned(),
+                info as u32,
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn ffi_x64_object_uses_plt32_relocations() {
+    let obj = CodegenX64::compile_to_elf_object_bytes(&parse(FFI_SRC)).expect("x64 object");
+    assert_elf(&obj, ET_REL, 62, "ffi");
+    let relocs = elf_relocs(&obj);
+    for symbol in ["labs", "abs", "sqrt"] {
+        assert!(
+            relocs.iter().any(|(n, t)| n == symbol && *t == 4),
+            "no R_X86_64_PLT32 for {}: {:?}",
+            symbol,
+            relocs
+        );
+    }
+}
+
+#[test]
+fn ffi_static_targets_fail_closed() {
+    let prog = parse(FFI_SRC);
+    let results = [
+        ("x64", CodegenX64::compile_to_elf_bytes(&prog)),
+        ("baremetal", CodegenX64::compile_to_baremetal_bytes(&prog, 0x10_0000)),
+        ("elf-arm64", crate::aarch64::compile_to_elf_arm64_bytes(&prog)),
+    ];
+    for (what, result) in results {
+        let err = result.expect_err(what);
+        assert!(
+            err.contains("unresolved extern") && err.contains("labs"),
+            "{}: {}",
+            what,
+            err
+        );
+    }
+}

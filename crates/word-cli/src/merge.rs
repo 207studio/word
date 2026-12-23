@@ -13,6 +13,7 @@ use crate::json::{
     diag_to_json, emit_error, emit_human_diag, emit_pkg_error, extract_line_col, json_str,
     json_str_array,
 };
+use crate::pipeline;
 use crate::ws::{default_jobs, verify_workspace_crates, ALL_TARGETS, ALL_TARGETS_LIST};
 use crate::{load_program_with_imports, LoadError};
 
@@ -157,20 +158,108 @@ fn scan_statement_end(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
+fn scan_item_end(src: &str, start: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut j = start;
+    let mut depth = 0i32;
+    let mut paren = 0i32;
+    let mut seen_body = false;
+    while j < bytes.len() {
+        let sk = skip_non_code(bytes, j);
+        if sk != j {
+            j = sk;
+            continue;
+        }
+        match bytes[j] {
+            b'(' | b'[' => paren += 1,
+            b')' | b']' => paren -= 1,
+            b';' if depth == 0 && paren <= 0 => return j + 1,
+            b'{' => {
+                depth += 1;
+                seen_body = true;
+            }
+            b'}' => {
+                depth -= 1;
+                if seen_body && depth == 0 {
+                    let after = &src[skip_ws_and_comments(bytes, j + 1)..];
+                    if after.starts_with('{')
+                        || starts_with_word_kw(after, "req")
+                        || starts_with_word_kw(after, "ens")
+                        || starts_with_word_kw(after, "eff")
+                        || after.starts_with(',')
+                        || after.starts_with(')')
+                        || after.starts_with("->")
+                        || after.starts_with(':')
+                        || after.starts_with(';')
+                    {
+                        seen_body = false;
+                    } else {
+                        return j + 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+/// Keys an `extern "C"` item: a definition shares the `fn:` namespace, a single
+/// declaration is `extern:<name>`, and a block is one unit keyed by its ordinal.
+fn extern_decl_unit(src: &str, start: usize, item: &str, blocks: &mut usize) -> (String, usize) {
+    let bytes = src.as_bytes();
+    let item_start = start + src[start..].find(item).unwrap_or(0);
+    let abi_start = skip_ws_and_comments(bytes, item_start + "extern".len());
+    let after_abi = skip_ws_and_comments(bytes, skip_non_code(bytes, abi_start));
+    let rest = &src[after_abi..];
+    if rest.starts_with('{') {
+        let mut j = after_abi;
+        let mut depth = 0i32;
+        while j < bytes.len() {
+            let sk = skip_non_code(bytes, j);
+            if sk != j {
+                j = sk;
+                continue;
+            }
+            if bytes[j] == b'{' {
+                depth += 1;
+            } else if bytes[j] == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    j += 1;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        let key = format!("extern:block#{}", *blocks);
+        *blocks += 1;
+        return (key, j);
+    }
+    let name = parse_ident(rest.strip_prefix("fn").unwrap_or(rest).trim_start());
+    let end = scan_item_end(src, start);
+    let is_definition = src[..end].ends_with('}');
+    let kind = if is_definition { "fn" } else { "extern" };
+    (format!("{}:{}", kind, name), end)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDecls {
     /// Deterministic map of declaration key -> exact source block.
-    /// Keys: `fn:<name>`, `struct:<name>`, `enum:<name>`, `resource:<name>`, `const:<name>`, `type:<name>`
+    /// Keys: `fn:<name>`, `struct:<name>`, `enum:<name>`, `resource:<name>`, `const:<name>`,
+    /// `type:<name>`, `drop:<type>`, `extern:<name>`, `extern:block#<n>`
     pub decls: BTreeMap<String, String>,
     /// Ordered unique `use` / `import` header lines.
     pub headers: BTreeSet<String>,
 }
 
-/// Extracts all top-level WORD v2 declarations (including `pub` items) deterministically.
+/// Extracts all top-level WORD declarations (including `pub` items) deterministically.
 pub fn extract_all_decls(src: &str) -> ExtractedDecls {
     let mut out = ExtractedDecls::default();
     let bytes = src.as_bytes();
     let mut i = 0usize;
+    let mut extern_blocks = 0usize;
 
     while i < bytes.len() {
         let sk = skip_non_code(bytes, i);
@@ -222,45 +311,28 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
             slice
         };
 
+        if starts_with_word_kw(after_pub, "extern") {
+            let (key, end) = extern_decl_unit(src, k, after_pub, &mut extern_blocks);
+            out.decls.insert(key, src[line_start..end].to_string());
+            i = end;
+            continue;
+        }
+
+        if let Some(rest) = after_pub.strip_prefix("drop ") {
+            let name = parse_ident(rest.trim_start());
+            if !name.is_empty() {
+                let end = scan_item_end(src, k);
+                out.decls
+                    .insert(format!("drop:{}", name), src[line_start..end].to_string());
+                i = end;
+                continue;
+            }
+        }
+
         if let Some(rest) = after_pub.strip_prefix("fn ") {
             let name = parse_ident(rest.trim_start());
             if !name.is_empty() {
-                let mut j = k;
-                let mut depth = 0i32;
-                let mut seen_body = false;
-                let mut end = bytes.len();
-                while j < bytes.len() {
-                    let sk3 = skip_non_code(bytes, j);
-                    if sk3 != j {
-                        j = sk3;
-                        continue;
-                    }
-                    if bytes[j] == b'{' {
-                        depth += 1;
-                        seen_body = true;
-                    } else if bytes[j] == b'}' {
-                        depth -= 1;
-                        if seen_body && depth == 0 {
-                            let next_idx = skip_ws_and_comments(bytes, j + 1);
-                            let after = &src[next_idx..];
-                            if after.starts_with('{')
-                                || starts_with_word_kw(after, "req")
-                                || starts_with_word_kw(after, "ens")
-                                || starts_with_word_kw(after, "eff")
-                                || after.starts_with(',')
-                                || after.starts_with(')')
-                                || after.starts_with("->")
-                                || after.starts_with(':')
-                            {
-                                seen_body = false;
-                            } else {
-                                end = j + 1;
-                                break;
-                            }
-                        }
-                    }
-                    j += 1;
-                }
+                let end = scan_item_end(src, k);
                 out.decls
                     .insert(format!("fn:{}", name), src[line_start..end].to_string());
                 i = end;
@@ -611,6 +683,20 @@ pub fn run_parallel_op(
     let src_a = fs::read_to_string(a_p).unwrap_or_default();
     let src_b = fs::read_to_string(b_p).unwrap_or_default();
     let src_merge = three_way_merge_word_source(&src_base, &src_a, &src_b);
+    let decls_base = extract_all_decls(&src_base).decls;
+    for (agent, src, changed) in [("agent_a", &src_a, &mut a_changed), ("agent_b", &src_b, &mut b_changed)] {
+        let decls = extract_all_decls(src).decls;
+        let keys: BTreeSet<&String> = decls_base.keys().chain(decls.keys()).collect();
+        for key in keys {
+            let is_item = key.starts_with("drop:") || key.starts_with("extern:");
+            if is_item && decls_base.get(key) != decls.get(key) && !changed.contains(key) {
+                changed.push(key.clone());
+                if key.starts_with("extern:") {
+                    contract_changes.push(format!("{}:{}", agent, key));
+                }
+            }
+        }
+    }
 
     for c in &src_merge.conflicts {
         if !conflicts.contains(c) {
@@ -674,6 +760,20 @@ pub fn run_parallel_op(
         // Immediately re-verify the merged file with WORD's SMT verifier!
         match load_program_with_imports(out_file) {
             Ok((mp, sm)) => {
+                let mp = match pipeline::monomorphize(&mp, pipeline::diag_file(&mp, out_file), "") {
+                    Ok(p) => p,
+                    Err(d) => {
+                        if agent_fmt {
+                            println!(
+                                "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"diagnostics\": [{}]}}",
+                                diag_to_json(&d)
+                            );
+                        } else {
+                            emit_human_diag(&d);
+                        }
+                        process::exit(1);
+                    }
+                };
                 let mut cache = ProofCache::load(".wordcache");
                 let mut v = Verifier::new(&mp).with_sourcemap(&sm);
                 let rep = v.verify_program(&mut cache, false);

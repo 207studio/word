@@ -1,0 +1,1008 @@
+use word_ast::ast::*;
+
+use crate::ir::{IrBinOp, IrRetTy, IrType, IrUnOp, Inst, MemWidth, Terminator, ValueId};
+use crate::layout::{flatten_field_access, ir_type_of, is_numeric_literal, mem_width_of};
+use crate::lower::{Binding, FnLowerCtx, Place};
+
+fn is_legacy_class(ty: IrType) -> bool {
+    matches!(
+        ty,
+        IrType::I64 | IrType::U8 | IrType::Bool | IrType::Ptr | IrType::Unit
+    )
+}
+
+fn ast_int_type(ty: IrType) -> Option<Type> {
+    Some(match ty {
+        IrType::I8 => Type::I8,
+        IrType::I16 => Type::I16,
+        IrType::I32 => Type::I32,
+        IrType::I64 | IrType::Ptr => Type::I64,
+        IrType::U8 => Type::U8,
+        IrType::U16 => Type::U16,
+        IrType::U32 => Type::U32,
+        IrType::U64 => Type::U64,
+        IrType::Usize => Type::Usize,
+        _ => return None,
+    })
+}
+
+fn is_narrow(ty: IrType) -> bool {
+    !is_legacy_class(ty) && !ty.is_float() && ty.bits() < 64
+}
+
+fn common_operand_type(a: IrType, b: IrType) -> Result<IrType, String> {
+    if is_legacy_class(a) && is_legacy_class(b) {
+        return Ok(IrType::I64);
+    }
+    if a == b {
+        return Ok(a);
+    }
+    if let (Some(x), Some(y)) = (ast_int_type(a), ast_int_type(b)) {
+        if x.can_widen_to(&y) {
+            return Ok(if is_legacy_class(b) { IrType::I64 } else { b });
+        }
+        if y.can_widen_to(&x) {
+            return Ok(if is_legacy_class(a) { IrType::I64 } else { a });
+        }
+    }
+    Err(format!(
+        "lower: E_TYPE_MISMATCH: no common operand type for {:?} and {:?} (use `as`)",
+        a, b
+    ))
+}
+
+fn float_op(op: BinOp) -> Result<IrBinOp, String> {
+    Ok(match op {
+        BinOp::Add => IrBinOp::FAdd,
+        BinOp::Sub => IrBinOp::FSub,
+        BinOp::Mul => IrBinOp::FMul,
+        BinOp::Div => IrBinOp::FDiv,
+        BinOp::Eq => IrBinOp::FEq,
+        BinOp::Ne => IrBinOp::FNe,
+        BinOp::Lt => IrBinOp::FLt,
+        BinOp::Le => IrBinOp::FLe,
+        BinOp::Gt => IrBinOp::FGt,
+        BinOp::Ge => IrBinOp::FGe,
+        _ => {
+            return Err(format!(
+                "lower: operator '{}' is not defined on floats",
+                op.sym()
+            ))
+        }
+    })
+}
+
+fn int_op(op: BinOp) -> Result<IrBinOp, String> {
+    Ok(match op {
+        BinOp::Add => IrBinOp::Add,
+        BinOp::Sub => IrBinOp::Sub,
+        BinOp::Mul => IrBinOp::Mul,
+        BinOp::Div => IrBinOp::Div,
+        BinOp::Mod => IrBinOp::Mod,
+        BinOp::BitAnd => IrBinOp::BitAnd,
+        BinOp::BitOr => IrBinOp::BitOr,
+        BinOp::BitXor => IrBinOp::BitXor,
+        BinOp::Shl => IrBinOp::Shl,
+        BinOp::Shr => IrBinOp::Shr,
+        BinOp::Eq => IrBinOp::Eq,
+        BinOp::Ne => IrBinOp::Ne,
+        BinOp::Lt => IrBinOp::Lt,
+        BinOp::Le => IrBinOp::Le,
+        BinOp::Gt => IrBinOp::Gt,
+        BinOp::Ge => IrBinOp::Ge,
+        BinOp::And | BinOp::Or => {
+            return Err("lower: internal: short-circuit operator".to_string())
+        }
+    })
+}
+
+/// The parser peels the last iteration of an inclusive `for` into statements after
+/// its loop, recognisable by repeating the body's spans. They form their own scope.
+fn peeled_iteration_len(stmt: &Stmt, tail: &[Stmt]) -> usize {
+    let StmtKind::While { body, .. } = &stmt.kind else {
+        return 0;
+    };
+    let len = body.len().saturating_sub(1);
+    let repeats = len <= tail.len() && body.iter().zip(&tail[..len]).all(|(a, b)| a.span == b.span);
+    if repeats {
+        len
+    } else {
+        0
+    }
+}
+
+impl<'a> FnLowerCtx<'a> {
+    pub(crate) fn emit_cast(&mut self, val: ValueId, to: IrType) -> ValueId {
+        let from = self.val_type(val);
+        let dst = self.alloc_val(to);
+        self.emit(Inst::Cast { dst, val, from, to });
+        dst
+    }
+
+    pub(crate) fn emit_const_float(&mut self, bits: u64, ty: IrType) -> ValueId {
+        let dst = self.alloc_val(ty);
+        self.emit(Inst::ConstFloat { dst, bits, ty });
+        dst
+    }
+
+    pub(crate) fn emit_zero(&mut self, ty: IrType) -> ValueId {
+        if ty.is_float() {
+            self.emit_const_float(0, ty)
+        } else {
+            self.emit_const_int(0, ty)
+        }
+    }
+
+    pub(crate) fn coerce(&mut self, val: ValueId, to: IrType) -> Result<ValueId, String> {
+        let from = self.val_type(val);
+        if from == to || matches!(to, IrType::Ptr | IrType::Unit) {
+            return Ok(val);
+        }
+        if from.is_float() != to.is_float() {
+            return Err(format!(
+                "lower: E_TYPE_MISMATCH: implicit conversion from {:?} to {:?}",
+                from, to
+            ));
+        }
+        Ok(match to {
+            IrType::Bool => self.ensure_bool(val),
+            IrType::U8 => self.emit_mask_u8(val),
+            IrType::I64 if is_legacy_class(from) => val,
+            _ => self.emit_cast(val, to),
+        })
+    }
+
+    pub(crate) fn to_i64(&mut self, val: ValueId) -> Result<ValueId, String> {
+        let from = self.val_type(val);
+        if from.is_float() {
+            return Err("lower: E_TYPE_MISMATCH: expected an integer, found a float".to_string());
+        }
+        if is_legacy_class(from) {
+            Ok(val)
+        } else {
+            Ok(self.emit_cast(val, IrType::I64))
+        }
+    }
+
+    pub(crate) fn lower_i64(&mut self, expr: &Expr) -> Result<ValueId, String> {
+        let v = self.lower_scalar_expr(expr)?;
+        self.to_i64(v)
+    }
+
+    pub(crate) fn lower_printable(&mut self, expr: &Expr) -> Result<ValueId, String> {
+        let v = self.lower_scalar_expr(expr)?;
+        let ty = self.val_type(v);
+        if ty.is_float() || ty.is_unsigned64() {
+            return Err(format!(
+                "lower: printing a {:?} value is not supported; cast it to i64",
+                ty
+            ));
+        }
+        self.to_i64(v)
+    }
+
+    pub(crate) fn lower_coerced(&mut self, expr: &Expr, ty: &Type) -> Result<ValueId, String> {
+        let want = ir_type_of(ty);
+        let v = self.lower_typed(expr, Some(want))?;
+        self.coerce(v, want)
+    }
+
+    pub(crate) fn lower_scalar_expr(&mut self, expr: &Expr) -> Result<ValueId, String> {
+        self.lower_typed(expr, None)
+    }
+
+    fn lower_int_literal(&mut self, n: i64, hint: Option<IrType>) -> Result<ValueId, String> {
+        match hint {
+            Some(t) if t.is_float() => {
+                let bits = if t == IrType::F32 {
+                    (n as f32).to_bits() as u64
+                } else {
+                    (n as f64).to_bits()
+                };
+                Ok(self.emit_const_float(bits, t))
+            }
+            Some(t) if !is_legacy_class(t) => {
+                let in_range = ast_int_type(t)
+                    .and_then(|a| a.int_bounds())
+                    .is_some_and(|(lo, hi)| (lo..=hi).contains(&(n as i128)));
+                if !in_range {
+                    return Err(format!("lower: literal {} does not fit {:?}", n, t));
+                }
+                Ok(self.emit_const_int(n, t))
+            }
+            _ => Ok(self.emit_const_int(n, IrType::I64)),
+        }
+    }
+
+    pub(crate) fn lower_typed(
+        &mut self,
+        expr: &Expr,
+        hint: Option<IrType>,
+    ) -> Result<ValueId, String> {
+        match &expr.kind {
+            ExprKind::Int(n) => self.lower_int_literal(*n, hint),
+            ExprKind::Float(bits) => Ok(if hint == Some(IrType::F32) {
+                let narrow = (f64::from_bits(*bits) as f32).to_bits() as u64;
+                self.emit_const_float(narrow, IrType::F32)
+            } else {
+                self.emit_const_float(*bits, IrType::F64)
+            }),
+            ExprKind::Cast(inner, ty) => self.lower_cast(inner, ty),
+            ExprKind::Bool(b) => Ok(self.emit_const_int(if *b { 1 } else { 0 }, IrType::Bool)),
+            ExprKind::Unit => Ok(self.emit_const_int(0, IrType::Unit)),
+            ExprKind::NewResource { .. } => Ok(self.emit_const_int(0, IrType::I64)),
+            ExprKind::Str(s) => Ok(self.emit_str_ptr(s)),
+            ExprKind::Var(name) => self.lower_var(name),
+            ExprKind::EnumVariant {
+                enum_name, variant, ..
+            } => {
+                if self.mod_ctx.layouts.is_payload_enum(enum_name) {
+                    self.lower_agg_addr(expr)
+                } else {
+                    let disc = self
+                        .mod_ctx
+                        .enums
+                        .get(enum_name)
+                        .and_then(|m| m.get(variant))
+                        .copied()
+                        .ok_or_else(|| {
+                            format!("lower: unknown enum variant {}::{}", enum_name, variant)
+                        })?;
+                    Ok(self.emit_const_int(disc, IrType::I64))
+                }
+            }
+            ExprKind::UnOp(UnOp::Neg, inner) => {
+                if let (ExprKind::Int(n), Some(t)) = (&inner.kind, hint) {
+                    if !is_legacy_class(t) && !t.is_float() {
+                        return self.lower_int_literal(n.wrapping_neg(), hint);
+                    }
+                }
+                let v = self.lower_typed(inner, hint)?;
+                let ty = self.val_type(v);
+                if ty.is_float() {
+                    Ok(self.emit_unop(IrUnOp::FNeg, v, ty))
+                } else {
+                    let res = if is_legacy_class(ty) { IrType::I64 } else { ty };
+                    Ok(self.emit_unop(IrUnOp::Neg, v, res))
+                }
+            }
+            ExprKind::UnOp(UnOp::Not, inner) => {
+                let v = self.lower_scalar_expr(inner)?;
+                let bv = self.ensure_bool(v);
+                Ok(self.emit_unop(IrUnOp::Not, bv, IrType::Bool))
+            }
+            ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), lhs, rhs) => {
+                self.lower_short_circuit(*op == BinOp::Or, lhs, rhs)
+            }
+            ExprKind::BinOp(op, lhs, rhs) => self.lower_binop(*op, lhs, rhs, hint),
+            ExprKind::FieldAccess(_, _) => self.lower_field_read(expr),
+            ExprKind::Index(arr, idx) => self.lower_index_read(arr, idx),
+            ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _) => {
+                self.lower_agg_addr(expr)
+            }
+            ExprKind::ArrayRepeatConst(_, name) => Err(format!(
+                "lower: unresolved ArrayRepeatConst length constant '{}'",
+                name
+            )),
+            ExprKind::Call { callee, args, .. } => self.lower_call_expr(expr, callee, args, hint),
+        }
+    }
+
+    fn lower_var(&mut self, name: &str) -> Result<ValueId, String> {
+        if let Some(binding) = self.vars.get(name).cloned() {
+            let addr = self.place_addr(binding.place);
+            let ty = binding.ty;
+            return Ok(if matches!(ty, Type::Slice(_)) {
+                self.emit_load(addr, 0, MemWidth::I64, IrType::Ptr)
+            } else if self.mod_ctx.layouts.is_aggregate_type(&ty) {
+                addr
+            } else {
+                self.emit_load(addr, 0, mem_width_of(&ty), ir_type_of(&ty))
+            });
+        }
+        if let Some(&b) = self.mod_ctx.consts.bools.get(name) {
+            return Ok(self.emit_const_int(if b { 1 } else { 0 }, IrType::Bool));
+        }
+        let declared = self.mod_ctx.consts.types.get(name).cloned();
+        if let Some(&bits) = self.mod_ctx.consts.floats.get(name) {
+            let ty = declared.as_ref().map_or(IrType::F64, ir_type_of);
+            return Ok(self.emit_const_float(bits, ty));
+        }
+        if let Some(&v) = self.mod_ctx.consts.ints.get(name) {
+            let ty = match declared.as_ref().map(ir_type_of) {
+                Some(t) if !is_legacy_class(t) => t,
+                _ => IrType::I64,
+            };
+            return Ok(self.emit_const_int(v, ty));
+        }
+        if let Some(s) = self.mod_ctx.consts.get_str(name).map(|s| s.to_string()) {
+            return Ok(self.emit_str_ptr(&s));
+        }
+        Err(format!("lower: unknown variable '{}'", name))
+    }
+
+    fn lower_cast(&mut self, inner: &Expr, ty: &Type) -> Result<ValueId, String> {
+        if !(ty.is_numeric() || *ty == Type::Bool) {
+            return Err(format!("lower: unsupported cast to {}", ty.display()));
+        }
+        let v = self.lower_scalar_expr(inner)?;
+        let from = self.val_type(v);
+        let to = ir_type_of(ty);
+        if from == to {
+            return Ok(v);
+        }
+        if to == IrType::Bool || matches!(from, IrType::Ptr | IrType::Unit) && to.is_float() {
+            return Err(format!("lower: unsupported cast from {:?} to {:?}", from, to));
+        }
+        Ok(self.emit_cast(v, to))
+    }
+
+    fn lower_short_circuit(
+        &mut self,
+        is_or: bool,
+        lhs: &Expr,
+        rhs: &Expr,
+    ) -> Result<ValueId, String> {
+        let lv = self.lower_scalar_expr(lhs)?;
+        let lb = self.ensure_bool(lv);
+        let rhs_bb = self.new_block();
+        let (merge_bb, params) = self.new_block_with_params(&[IrType::Bool]);
+        let short_v = self.emit_const_int(if is_or { 1 } else { 0 }, IrType::Bool);
+        let (then_bb, then_args, else_bb, else_args) = if is_or {
+            (merge_bb, vec![short_v], rhs_bb, Vec::new())
+        } else {
+            (rhs_bb, Vec::new(), merge_bb, vec![short_v])
+        };
+        self.terminate(Terminator::Branch {
+            cond: lb,
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+        });
+
+        self.switch_to(rhs_bb);
+        let rv = self.lower_scalar_expr(rhs)?;
+        let rb = self.ensure_bool(rv);
+        self.terminate(Terminator::Jump {
+            target: merge_bb,
+            args: vec![rb],
+        });
+
+        self.switch_to(merge_bb);
+        Ok(params[0])
+    }
+
+    fn lower_operands(
+        &mut self,
+        lhs: &Expr,
+        rhs: &Expr,
+        hint: Option<IrType>,
+        shift: bool,
+    ) -> Result<(ValueId, ValueId), String> {
+        let (ll, rl) = (is_numeric_literal(lhs), is_numeric_literal(rhs));
+        let hint = hint.filter(|t| !is_legacy_class(*t));
+        if shift {
+            let lv = self.lower_typed(lhs, if ll { hint } else { None })?;
+            let rv = self.lower_scalar_expr(rhs)?;
+            return Ok((lv, rv));
+        }
+        if ll && rl {
+            let lv = self.lower_typed(lhs, hint)?;
+            let rv = self.lower_typed(rhs, hint)?;
+            Ok((lv, rv))
+        } else if ll {
+            let rv = self.lower_scalar_expr(rhs)?;
+            let ty = self.val_type(rv);
+            let lv = self.lower_typed(lhs, Some(ty))?;
+            Ok((lv, rv))
+        } else {
+            let lv = self.lower_scalar_expr(lhs)?;
+            let ty = self.val_type(lv);
+            let rv = self.lower_typed(rhs, rl.then_some(ty))?;
+            Ok((lv, rv))
+        }
+    }
+
+    fn lower_binop(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        hint: Option<IrType>,
+    ) -> Result<ValueId, String> {
+        let compare = matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        );
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        let hint = if compare { None } else { hint };
+        let (mut lv, mut rv) = self.lower_operands(lhs, rhs, hint, shift)?;
+        let (a, b) = (self.val_type(lv), self.val_type(rv));
+        let operand = if shift {
+            if a.is_float() || b.is_float() {
+                return Err("lower: shifts are not defined on floats".to_string());
+            }
+            if is_legacy_class(a) {
+                IrType::I64
+            } else {
+                a
+            }
+        } else {
+            common_operand_type(a, b)?
+        };
+        if !shift && !(is_legacy_class(a) && is_legacy_class(b)) {
+            lv = self.coerce(lv, operand)?;
+            rv = self.coerce(rv, operand)?;
+        }
+        let ir_op = if operand.is_float() {
+            float_op(op)?
+        } else {
+            int_op(op)?
+        };
+        let res_ty = if compare { IrType::Bool } else { operand };
+        let out = self.emit_binop(ir_op, lv, rv, res_ty);
+        let renormalise = is_narrow(operand)
+            && (op == BinOp::Shl || op == BinOp::Shr && operand.is_signed());
+        Ok(if renormalise {
+            self.emit_cast(out, operand)
+        } else {
+            out
+        })
+    }
+
+    pub(crate) fn lower_math_builtin(
+        &mut self,
+        callee: &str,
+        args: &[Expr],
+        hint: Option<IrType>,
+    ) -> Result<ValueId, String> {
+        let (lv, rv) = self.lower_operands(&args[0], &args[1], hint, false)?;
+        let (a, b) = (self.val_type(lv), self.val_type(rv));
+        let ty = common_operand_type(a, b)?;
+        if ty.is_float() {
+            return Err(format!("lower: '{}' is not defined on floats", callee));
+        }
+        let (lv, rv) = if ty == IrType::I64 && is_legacy_class(a) && is_legacy_class(b) {
+            (lv, rv)
+        } else {
+            (self.coerce(lv, ty)?, self.coerce(rv, ty)?)
+        };
+        let op = match callee {
+            "min" => IrBinOp::Min,
+            "max" => IrBinOp::Max,
+            "sat_sub" => IrBinOp::SatSub,
+            "wrapping_add" => IrBinOp::WrappingAdd,
+            "wrapping_sub" => IrBinOp::WrappingSub,
+            _ => IrBinOp::WrappingMul,
+        };
+        if op == IrBinOp::SatSub && ty.is_unsigned64() {
+            let hi = self.emit_binop(IrBinOp::Max, lv, rv, ty);
+            return Ok(self.emit_binop(IrBinOp::Sub, hi, rv, ty));
+        }
+        let out = self.emit_binop(op, lv, rv, ty);
+        let wraps = !matches!(op, IrBinOp::Min | IrBinOp::Max | IrBinOp::SatSub);
+        Ok(if wraps && is_narrow(ty) {
+            self.emit_cast(out, ty)
+        } else {
+            out
+        })
+    }
+
+    pub(crate) fn reject_droppable_temp(&self, base: &Expr, ty: &Type) -> Result<(), String> {
+        let is_place = matches!(
+            base.kind,
+            ExprKind::Var(_) | ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _)
+        );
+        if !is_place && self.mod_ctx.drops.needs_drop(ty) {
+            return Err(format!(
+                "lower: E_DROP_TEMP: bind the temporary '{}' before borrowing from it",
+                ty.display()
+            ));
+        }
+        Ok(())
+    }
+
+    fn lower_field_read(&mut self, expr: &Expr) -> Result<ValueId, String> {
+        let (root, fields) = flatten_field_access(expr);
+        let root_ty = self
+            .infer_expr_type(root)
+            .ok_or_else(|| "lower: cannot infer base type of field access".to_string())?;
+        let (total_off, final_ty) = self
+            .mod_ctx
+            .layouts
+            .resolve_field_chain(&root_ty, &fields)?;
+        if matches!(root_ty, Type::Slice(_)) {
+            let (ptr, len) = self.lower_slice_expr(root)?;
+            return Ok(if total_off == 8 { len } else { ptr });
+        }
+        self.reject_droppable_temp(root, &root_ty)?;
+        let root_addr = self.lower_agg_addr(root)?;
+        Ok(if matches!(final_ty, Type::Slice(_)) {
+            self.emit_load(root_addr, total_off, MemWidth::I64, IrType::Ptr)
+        } else if self.mod_ctx.layouts.is_aggregate_type(&final_ty) {
+            self.add_const_offset(root_addr, total_off)
+        } else {
+            self.emit_load(
+                root_addr,
+                total_off,
+                mem_width_of(&final_ty),
+                ir_type_of(&final_ty),
+            )
+        })
+    }
+
+    fn lower_index_read(&mut self, arr: &Expr, idx: &Expr) -> Result<ValueId, String> {
+        let arr_ty = self
+            .infer_expr_type(arr)
+            .unwrap_or_else(|| Type::Array(Box::new(Type::I64), 0));
+        let elem_ty = match &arr_ty {
+            Type::Array(e, _) | Type::Slice(e) => (**e).clone(),
+            _ => Type::I64,
+        };
+        self.reject_droppable_temp(arr, &arr_ty)?;
+        let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
+        let base_ptr = self.lower_indexable_base(arr, &arr_ty)?;
+        let idx_val = self.lower_i64(idx)?;
+        let elem_addr = self.offset_ptr_scaled(base_ptr, idx_val, esize);
+        Ok(self.load_element(elem_addr, &elem_ty))
+    }
+
+    pub(crate) fn load_element(&mut self, addr: ValueId, elem: &Type) -> ValueId {
+        if matches!(elem, Type::Slice(_)) {
+            self.emit_load(addr, 0, MemWidth::I64, IrType::Ptr)
+        } else if self.mod_ctx.layouts.is_aggregate_type(elem) {
+            addr
+        } else {
+            self.emit_load(addr, 0, mem_width_of(elem), ir_type_of(elem))
+        }
+    }
+
+    pub(crate) fn lower_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+        let mut rest = stmts;
+        while let Some((stmt, tail)) = rest.split_first() {
+            if self.cur_terminated {
+                break;
+            }
+            self.lower_stmt(stmt)?;
+            rest = tail;
+            let peeled = peeled_iteration_len(stmt, tail);
+            if peeled > 0 && !self.cur_terminated {
+                let saved_vars = self.vars.clone();
+                self.lower_block(&tail[..peeled])?;
+                self.vars = saved_vars;
+                rest = &tail[peeled..];
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lower_block(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+        self.push_scope();
+        self.lower_stmts(stmts)?;
+        self.pop_scope()
+    }
+
+    fn lower_let(
+        &mut self,
+        name: &str,
+        ownership: Ownership,
+        ty: &Type,
+        value: &Expr,
+    ) -> Result<(), String> {
+        let inferred = if *ty == Type::Infer {
+            self.infer_expr_type(value)
+        } else {
+            Some(ty.clone())
+        };
+        let needs_value = *ty == Type::Infer
+            && inferred
+                .as_ref()
+                .is_none_or(|t| t.is_numeric() || *t == Type::Infer);
+        if needs_value {
+            let v = self.lower_scalar_expr(value)?;
+            let eff_ty = match self.val_type(v) {
+                IrType::U8 | IrType::Ptr => Type::I64,
+                IrType::Bool => Type::Bool,
+                IrType::Unit => Type::Unit,
+                IrType::F32 => Type::F32,
+                IrType::F64 => Type::F64,
+                other => ast_int_type(other).unwrap_or(Type::I64),
+            };
+            let slot = self.alloc_slot(8, 8);
+            let addr = self.emit_slot_addr(slot);
+            self.emit_store(addr, 0, v, mem_width_of(&eff_ty));
+            self.vars.insert(
+                name.to_string(),
+                Binding::new(Place::Slot(slot), eff_ty, false),
+            );
+            return Ok(());
+        }
+        let eff_ty = inferred.ok_or_else(|| format!("lower: cannot infer type of '{}'", name))?;
+        let droppable = self.mod_ctx.drops.needs_drop(&eff_ty);
+        if droppable && ownership == Ownership::View {
+            if let Some((addr, _)) = self.lower_place(value)? {
+                self.vars.insert(
+                    name.to_string(),
+                    Binding::new(Place::Ptr(addr), eff_ty, true),
+                );
+                return Ok(());
+            }
+        }
+        let slot = self.alloc_slot_for_type(&eff_ty)?;
+        let addr = self.emit_slot_addr(slot);
+        self.lower_init_at_addr(addr, &eff_ty, value)?;
+        let mut binding = Binding::new(Place::Slot(slot), eff_ty.clone(), false);
+        if droppable {
+            binding.drop = Some(self.register_droppable(Place::Slot(slot), eff_ty));
+        }
+        self.vars.insert(name.to_string(), binding);
+        Ok(())
+    }
+
+    fn binding(&self, name: &str, what: &str) -> Result<Binding, String> {
+        self.vars
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("lower: unknown {} target '{}'", what, name))
+    }
+
+    fn lower_assign(&mut self, name: &str, value: &Expr) -> Result<(), String> {
+        let binding = self.binding(name, "assign")?;
+        let var_ty = binding.ty.clone();
+        if matches!(var_ty, Type::Slice(_)) {
+            let (ptr, len) = self.lower_slice_expr(value)?;
+            let addr = self.place_addr(binding.place);
+            self.emit_store(addr, 0, ptr, MemWidth::I64);
+            self.emit_store(addr, 8, len, MemWidth::I64);
+        } else if self.mod_ctx.drops.needs_drop(&var_ty) {
+            let size = self.mod_ctx.layouts.type_size(&var_ty)?;
+            let tmp = self.alloc_slot(size, 8);
+            let tmp_addr = self.emit_slot_addr(tmp);
+            self.lower_init_at_addr(tmp_addr, &var_ty, value)?;
+            self.drop_old_value(&binding)?;
+            let dst = self.place_addr(binding.place);
+            self.emit(Inst::MemCopy {
+                dst,
+                src: tmp_addr,
+                size,
+            });
+            self.set_drop_flag(&binding, true);
+        } else if self.mod_ctx.layouts.is_aggregate_type(&var_ty) {
+            let sz = self.mod_ctx.layouts.type_size(&var_ty)?;
+            let tmp_slot = self.alloc_slot_for_type(&var_ty)?;
+            let tmp_addr = self.emit_slot_addr(tmp_slot);
+            self.lower_init_at_addr(tmp_addr, &var_ty, value)?;
+            let dst_addr = self.place_addr(binding.place);
+            if sz > 0 {
+                self.emit(Inst::MemCopy {
+                    dst: dst_addr,
+                    src: tmp_addr,
+                    size: sz,
+                });
+            }
+        } else {
+            let val = self.lower_coerced(value, &var_ty)?;
+            let addr = self.place_addr(binding.place);
+            self.emit_store(addr, 0, val, mem_width_of(&var_ty));
+        }
+        Ok(())
+    }
+
+    fn lower_field_assign(
+        &mut self,
+        target: &str,
+        fields: &[String],
+        value: &Expr,
+    ) -> Result<(), String> {
+        let binding = self.binding(target, "field-assign")?;
+        let (total_off, final_ty) = self
+            .mod_ctx
+            .layouts
+            .resolve_field_chain(&binding.ty, fields)?;
+        let base_addr = self.place_addr(binding.place);
+        let field_addr = self.add_const_offset(base_addr, total_off);
+        let droppable = self.mod_ctx.drops.needs_drop(&final_ty);
+        if droppable || self.mod_ctx.layouts.is_aggregate_type(&final_ty) {
+            let sz = self.mod_ctx.layouts.type_size(&final_ty)?;
+            let tmp_slot = self.alloc_slot(sz, 8);
+            let tmp_addr = self.emit_slot_addr(tmp_slot);
+            self.lower_init_at_addr(tmp_addr, &final_ty, value)?;
+            if droppable {
+                self.emit_drop(field_addr, &final_ty)?;
+            }
+            if sz > 0 {
+                self.emit(Inst::MemCopy {
+                    dst: field_addr,
+                    src: tmp_addr,
+                    size: sz,
+                });
+            }
+            Ok(())
+        } else {
+            self.lower_init_at_addr(field_addr, &final_ty, value)
+        }
+    }
+
+    fn lower_index_assign(
+        &mut self,
+        array: &str,
+        index: &Expr,
+        value: &Expr,
+    ) -> Result<(), String> {
+        let binding = self.binding(array, "index-assign")?;
+        let elem_ty = match &binding.ty {
+            Type::Array(e, _) | Type::Slice(e) => (**e).clone(),
+            _ => Type::I64,
+        };
+        self.check_supported(&binding.ty)?;
+        let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
+        let idx_val = self.lower_i64(index)?;
+        let mut base_ptr = self.place_addr(binding.place);
+        if matches!(binding.ty, Type::Slice(_)) {
+            base_ptr = self.emit_load(base_ptr, 0, MemWidth::I64, IrType::Ptr);
+        }
+        let elem_addr = self.offset_ptr_scaled(base_ptr, idx_val, esize);
+        if self.mod_ctx.layouts.is_aggregate_type(&elem_ty) {
+            let tmp_slot = self.alloc_slot_for_type(&elem_ty)?;
+            let tmp_addr = self.emit_slot_addr(tmp_slot);
+            self.lower_init_at_addr(tmp_addr, &elem_ty, value)?;
+            if esize > 0 {
+                self.emit(Inst::MemCopy {
+                    dst: elem_addr,
+                    src: tmp_addr,
+                    size: esize,
+                });
+            }
+            Ok(())
+        } else {
+            self.lower_init_at_addr(elem_addr, &elem_ty, value)
+        }
+    }
+
+    fn lower_if(
+        &mut self,
+        cond: &Expr,
+        then_body: &[Stmt],
+        else_body: &[Stmt],
+    ) -> Result<(), String> {
+        let cond_raw = self.lower_scalar_expr(cond)?;
+        let cond_bool = self.ensure_bool(cond_raw);
+        let saved_vars = self.vars.clone();
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: cond_bool,
+            then_bb,
+            then_args: Vec::new(),
+            else_bb,
+            else_args: Vec::new(),
+        });
+
+        if else_body.is_empty() {
+            self.switch_to(then_bb);
+            self.lower_block(then_body)?;
+            self.terminate(Terminator::Jump {
+                target: else_bb,
+                args: Vec::new(),
+            });
+            self.vars = saved_vars;
+            self.switch_to(else_bb);
+            return Ok(());
+        }
+
+        self.switch_to(then_bb);
+        self.lower_block(then_body)?;
+        let then_end = (!self.cur_terminated).then_some(self.cur_bb);
+
+        self.vars = saved_vars.clone();
+        self.switch_to(else_bb);
+        self.lower_block(else_body)?;
+        let else_end = (!self.cur_terminated).then_some(self.cur_bb);
+
+        self.vars = saved_vars;
+        self.join(then_end.into_iter().chain(else_end).collect());
+        Ok(())
+    }
+
+    fn lower_while(&mut self, cond: &Expr, body: &[Stmt]) -> Result<(), String> {
+        let header_bb = self.new_block();
+        let body_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.terminate(Terminator::Jump {
+            target: header_bb,
+            args: Vec::new(),
+        });
+
+        self.switch_to(header_bb);
+        let cond_raw = self.lower_scalar_expr(cond)?;
+        let cond_bool = self.ensure_bool(cond_raw);
+        self.terminate(Terminator::Branch {
+            cond: cond_bool,
+            then_bb: body_bb,
+            then_args: Vec::new(),
+            else_bb: exit_bb,
+            else_args: Vec::new(),
+        });
+
+        let saved_vars = self.vars.clone();
+        self.break_stack.push((exit_bb, self.scopes.len()));
+        self.switch_to(body_bb);
+        self.lower_block(body)?;
+        self.terminate(Terminator::Jump {
+            target: header_bb,
+            args: Vec::new(),
+        });
+        self.break_stack.pop();
+        self.vars = saved_vars;
+        self.switch_to(exit_bb);
+        Ok(())
+    }
+
+    fn lower_return(&mut self, expr: &Expr) -> Result<(), String> {
+        if let Some(epilogue) = self.epilogue {
+            if !matches!(expr.kind, ExprKind::Unit) {
+                self.lower_expr_discard(expr)?;
+            }
+            self.emit_scope_drops(0)?;
+            self.terminate(Terminator::Jump {
+                target: epilogue,
+                args: Vec::new(),
+            });
+            return Ok(());
+        }
+        let ret_ast_ty = self.ret_ast_ty.clone();
+        let (val, len) = match self.ret_ty {
+            IrRetTy::Unit => {
+                if !matches!(expr.kind, ExprKind::Unit) {
+                    self.lower_expr_discard(expr)?;
+                }
+                (None, None)
+            }
+            IrRetTy::Scalar(_) => {
+                let val = self.lower_coerced(expr, &ret_ast_ty)?;
+                if self.mod_ctx.drops.needs_drop(&ret_ast_ty) {
+                    self.consume(expr)?;
+                }
+                (Some(val), None)
+            }
+            IrRetTy::Slice => {
+                let (ptr, len) = self.lower_slice_expr(expr)?;
+                (Some(ptr), Some(len))
+            }
+            IrRetTy::SRet(_) => {
+                let sret_addr = self.emit_sret_addr();
+                self.lower_init_at_addr(sret_addr, &ret_ast_ty, expr)?;
+                (None, None)
+            }
+        };
+        self.emit_scope_drops(0)?;
+        self.emit_return(val, len);
+        Ok(())
+    }
+
+    pub(crate) fn emit_return(&mut self, val: Option<ValueId>, len: Option<ValueId>) {
+        for (ext_ptr, slot) in self.writebacks.clone() {
+            let addr = self.emit_slot_addr(slot);
+            let v = self.emit_load(addr, 0, MemWidth::I64, IrType::Bool);
+            self.emit_store(ext_ptr, 0, v, MemWidth::U8);
+        }
+        self.terminate(Terminator::Return { val, len });
+    }
+
+    fn lower_expr_discard(&mut self, expr: &Expr) -> Result<(), String> {
+        if let ExprKind::Call { callee, args, .. } = &expr.kind {
+            if self.is_os_result_call(callee) {
+                let slot = self.alloc_slot(16, 8);
+                let addr = self.emit_slot_addr(slot);
+                return self.lower_os_result_call_into(addr, callee, args);
+            }
+        }
+        let ty = self.infer_expr_type(expr);
+        if let Some(ty) = ty.as_ref() {
+            if self.mod_ctx.drops.needs_drop(ty) {
+                if matches!(
+                    expr.kind,
+                    ExprKind::Var(_) | ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _)
+                ) {
+                    return Ok(());
+                }
+                let size = self.mod_ctx.layouts.type_size(ty)?;
+                let slot = self.alloc_slot(size, 8);
+                let addr = self.emit_slot_addr(slot);
+                self.lower_init_at_addr(addr, ty, expr)?;
+                return self.emit_drop(addr, ty);
+            }
+        }
+        if let ExprKind::Call { callee, args, .. } = &expr.kind {
+            if let Some(ret) = self.mod_ctx.fn_sigs.get(callee).map(|f| f.ret_ty.clone()) {
+                if !self.mod_ctx.externs.contains_key(callee) {
+                    if self.mod_ctx.layouts.is_aggregate_type(&ret) {
+                        let slot = self.alloc_slot_for_type(&ret)?;
+                        let addr = self.emit_slot_addr(slot);
+                        self.lower_user_call(callee, args, Some(addr))?;
+                        return Ok(());
+                    } else if matches!(ret, Type::Slice(_) | Type::Unit) {
+                        self.lower_user_call(callee, args, None)?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        match ty {
+            Some(Type::Slice(_)) => {
+                self.lower_slice_expr(expr)?;
+            }
+            Some(ty) if self.mod_ctx.layouts.is_aggregate_type(&ty) => {
+                self.lower_agg_addr(expr)?;
+            }
+            _ => {
+                self.lower_scalar_expr(expr)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+        match &stmt.kind {
+            StmtKind::Let {
+                name,
+                ownership,
+                ty,
+                value,
+                ..
+            } => self.lower_let(name, *ownership, ty, value),
+            StmtKind::LetMatch {
+                name,
+                ty,
+                scrutinee,
+                arms,
+                ..
+            } => {
+                let eff_ty = self.infer_let_match_type(ty, arms);
+                let target_slot = self.alloc_slot_for_type(&eff_ty)?;
+                self.lower_match(scrutinee, arms, Some((target_slot, &eff_ty)))?;
+                let mut binding = Binding::new(Place::Slot(target_slot), eff_ty.clone(), false);
+                if !self.cur_terminated && self.mod_ctx.drops.needs_drop(&eff_ty) {
+                    binding.drop =
+                        Some(self.register_droppable(Place::Slot(target_slot), eff_ty));
+                }
+                self.vars.insert(name.clone(), binding);
+                Ok(())
+            }
+            StmtKind::Assign { name, value } => self.lower_assign(name, value),
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => self.lower_field_assign(target, fields, value),
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => self.lower_index_assign(array, index, value),
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => self.lower_if(cond, then_body, else_body),
+            StmtKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, None),
+            StmtKind::While { cond, body, .. } => self.lower_while(cond, body),
+            StmtKind::Break => {
+                let (exit_bb, depth) = *self
+                    .break_stack
+                    .last()
+                    .ok_or_else(|| "lower: break outside while loop".to_string())?;
+                self.emit_scope_drops(depth)?;
+                self.terminate(Terminator::Jump {
+                    target: exit_bb,
+                    args: Vec::new(),
+                });
+                Ok(())
+            }
+            StmtKind::Return(expr) => self.lower_return(expr),
+            StmtKind::Expr(expr) => self.lower_expr_discard(expr),
+            StmtKind::Transition { .. } | StmtKind::Consume { .. } => Ok(()),
+        }
+    }
+}

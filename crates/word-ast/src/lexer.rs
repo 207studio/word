@@ -39,6 +39,7 @@ pub enum TokenKind {
     // Identifiers & Literals
     Ident(String),
     Int(i64),
+    Float(u64),
     /// Exact unsigned magnitude `9223372036854775808` (`0x8000000000000000`),
     /// valid only when immediately preceded by unary `-` to form `i64::MIN`.
     IntMinMag,
@@ -89,6 +90,13 @@ pub enum TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+}
+
+fn skip_digits(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+        i += 1;
+    }
+    i
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
@@ -333,9 +341,43 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
                 continue;
             }
             let start = i;
-            while i < bytes.len() && ((bytes[i] as char).is_ascii_digit() || bytes[i] as char == '_') {
-                i += 1;
-                col += 1;
+            i = skip_digits(bytes, i);
+            let mut is_float = false;
+            if !matches!(tokens.last(), Some(Token { kind: TokenKind::Dot, .. })) {
+                if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    i = skip_digits(bytes, i + 1);
+                    is_float = true;
+                }
+                if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                    let sign = usize::from(matches!(bytes.get(i + 1), Some(b'+' | b'-')));
+                    if bytes.get(i + 1 + sign).is_some_and(u8::is_ascii_digit) {
+                        i = skip_digits(bytes, i + 1 + sign);
+                        is_float = true;
+                    }
+                }
+            }
+            col += i - start;
+            if is_float {
+                let text: String = src[start..i].chars().filter(|&c| c != '_').collect();
+                let mantissa_nonzero = text
+                    .bytes()
+                    .take_while(|b| !matches!(b, b'e' | b'E'))
+                    .any(|b| matches!(b, b'1'..=b'9'));
+                let value = text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (*v != 0.0 || !mantissa_nonzero))
+                    .ok_or_else(|| {
+                        format!(
+                            "line {}:{}: float literal '{}' is out of f64 range",
+                            span.line, span.col, text
+                        )
+                    })?;
+                tokens.push(Token {
+                    kind: TokenKind::Float(value.to_bits()),
+                    span,
+                });
+                continue;
             }
             let text: String = src[start..i].chars().filter(|&c| c != '_').collect();
             let raw: u64 = text.parse().map_err(|_| {

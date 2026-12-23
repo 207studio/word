@@ -16,7 +16,17 @@ pub fn format_module(module: &IrModule) -> String {
         if !out.is_empty() {
             out.push('\n');
         }
-        for (i, s) in module.strings.iter().enumerate() {
+        for e in &module.externs {
+        let tys: Vec<&str> = e.arg_tys.iter().map(|&t| fmt_ty(t)).collect();
+        let _ = writeln!(
+            out,
+            "extern \"C\" @{}({}) -> {}",
+            e.name,
+            tys.join(", "),
+            fmt_ty(e.ret_ty)
+        );
+    }
+    for (i, s) in module.strings.iter().enumerate() {
             let _ = write!(out, "str @s{} = \"", i);
             write_escaped(&mut out, s);
             out.push_str("\"\n");
@@ -36,6 +46,9 @@ pub fn format_module(module: &IrModule) -> String {
 fn fmt_func(out: &mut String, module: &IrModule, func: &IrFunc) {
     if func.is_pub {
         out.push_str("pub ");
+    }
+    if func.is_extern_c {
+        out.push_str("extern \"C\" ");
     }
     let _ = write!(out, "fn @{}(", func.name);
     for (i, param) in func.params.iter().enumerate() {
@@ -133,6 +146,43 @@ fn fmt_inst(out: &mut String, module: &IrModule, func: &IrFunc, inst: &Inst) {
         }
         Inst::SRetAddr { dst } => {
             let _ = write!(out, "v{}: {} = sret_addr", dst.0, val_ty(func, *dst));
+        }
+        Inst::ConstFloat { dst, bits, ty } => {
+            let _ = write!(
+                out,
+                "v{}: {} = const.{} ",
+                dst.0,
+                val_ty(func, *dst),
+                fmt_ty(*ty)
+            );
+            let _ = match ty {
+                IrType::F32 => write!(out, "{:?} (0x{:08x})", f32::from_bits(*bits as u32), bits),
+                _ => write!(out, "{:?} (0x{:016x})", f64::from_bits(*bits), bits),
+            };
+        }
+        Inst::Cast { dst, val, from, to } => {
+            let _ = write!(
+                out,
+                "v{}: {} = cast.{}.{} v{}",
+                dst.0,
+                val_ty(func, *dst),
+                fmt_ty(*from),
+                fmt_ty(*to),
+                val.0
+            );
+        }
+        Inst::ExternCall {
+            dst,
+            name,
+            args,
+            arg_tys,
+            ret_ty,
+        } => {
+            fmt_call_lhs(out, func, *dst, None);
+            let _ = write!(out, "extern_call @{}(", name);
+            fmt_val_list(out, args);
+            let tys: Vec<&str> = arg_tys.iter().map(|&t| fmt_ty(t)).collect();
+            let _ = write!(out, ") : ({}) -> {}", tys.join(", "), fmt_ty(*ret_ty));
         }
         Inst::Load {
             dst,
@@ -293,8 +343,17 @@ fn fn_label(module: &IrModule, fid: FuncId) -> String {
 
 fn fmt_ty(ty: IrType) -> &'static str {
     match ty {
+        IrType::I8 => "i8",
+        IrType::I16 => "i16",
+        IrType::I32 => "i32",
         IrType::I64 => "i64",
         IrType::U8 => "u8",
+        IrType::U16 => "u16",
+        IrType::U32 => "u32",
+        IrType::U64 => "u64",
+        IrType::Usize => "usize",
+        IrType::F32 => "f32",
+        IrType::F64 => "f64",
         IrType::Bool => "bool",
         IrType::Ptr => "ptr",
         IrType::Unit => "unit",
@@ -312,8 +371,16 @@ fn fmt_ret_ty(ty: IrRetTy) -> String {
 
 fn fmt_width(w: MemWidth) -> &'static str {
     match w {
+        MemWidth::I8 => "i8",
         MemWidth::U8 => "u8",
+        MemWidth::I16 => "i16",
+        MemWidth::U16 => "u16",
+        MemWidth::I32 => "i32",
+        MemWidth::U32 => "u32",
         MemWidth::I64 => "i64",
+        MemWidth::U64 => "u64",
+        MemWidth::F32 => "f32",
+        MemWidth::F64 => "f64",
     }
 }
 
@@ -341,6 +408,16 @@ fn fmt_binop(op: IrBinOp) -> &'static str {
         IrBinOp::WrappingAdd => "wrapping_add",
         IrBinOp::WrappingSub => "wrapping_sub",
         IrBinOp::WrappingMul => "wrapping_mul",
+        IrBinOp::FAdd => "fadd",
+        IrBinOp::FSub => "fsub",
+        IrBinOp::FMul => "fmul",
+        IrBinOp::FDiv => "fdiv",
+        IrBinOp::FEq => "feq",
+        IrBinOp::FNe => "fne",
+        IrBinOp::FLt => "flt",
+        IrBinOp::FLe => "fle",
+        IrBinOp::FGt => "fgt",
+        IrBinOp::FGe => "fge",
     }
 }
 
@@ -348,6 +425,7 @@ fn fmt_unop(op: IrUnOp) -> &'static str {
     match op {
         IrUnOp::Neg => "neg",
         IrUnOp::Not => "not",
+        IrUnOp::FNeg => "fneg",
     }
 }
 
@@ -469,6 +547,8 @@ mod tests {
                     IrType::I64,
                 ],
                 leaf_const_ret: None,
+                is_extern_c: false,
+                export_name: None,
             }],
             fn_index: BTreeMap::from([("main".to_string(), FuncId(0))]),
             entry: Some(FuncId(0)),
@@ -476,6 +556,7 @@ mod tests {
             layouts: TypeLayouts::default(),
             consts: ConstEnv::default(),
             used_intrinsics: BTreeSet::from([IntrinsicKind::IoPrintI64]),
+            externs: Vec::new(),
         };
 
         let expected = "\
@@ -573,6 +654,8 @@ pub fn @main(x: v0: i64) -> i64 {
                 ],
                 value_types: vec![IrType::Ptr, IrType::I64, IrType::Ptr, IrType::Ptr, IrType::U8],
                 leaf_const_ret: None,
+                is_extern_c: false,
+                export_name: None,
             }],
             fn_index: BTreeMap::new(),
             entry: None,
@@ -580,6 +663,7 @@ pub fn @main(x: v0: i64) -> i64 {
             layouts: TypeLayouts::default(),
             consts: ConstEnv::default(),
             used_intrinsics: BTreeSet::new(),
+            externs: Vec::new(),
         };
 
         let out = format_module(&m);

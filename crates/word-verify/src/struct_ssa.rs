@@ -8,15 +8,15 @@ use crate::Verifier;
 
 impl<'a> Verifier<'a> {
 
-    pub(crate) fn resolve_callee_sig(&self, f: &FnDecl, callee: &str) -> Option<&'a FnDecl> {
+    pub(crate) fn resolve_callee_sig(&self, f: &FnDecl, callee: &str) -> Option<std::rc::Rc<FnDecl>> {
         if !callee.contains("::") && !f.crate_name.is_empty() {
             let same_crate = format!("{}::{}", f.crate_name, callee);
             self.fn_sigs
                 .get(&same_crate)
-                .copied()
-                .or_else(|| self.fn_sigs.get(callee).copied())
+                .cloned()
+                .or_else(|| self.fn_sigs.get(callee).cloned())
         } else {
-            self.fn_sigs.get(callee).copied()
+            self.fn_sigs.get(callee).cloned()
         }
     }
 
@@ -54,6 +54,17 @@ impl<'a> Verifier<'a> {
         match ty {
             Type::I64 => st.assume_i64_range(ssa),
             Type::U8 => st.assume_u8_range(ssa),
+            t if t.is_integer() => {
+                if let Some((lo, hi)) = t.int_bounds() {
+                    st.path_conds
+                        .push(Formula::ge(LinExpr::var(ssa), LinExpr::constant(lo)));
+                    st.path_conds
+                        .push(Formula::le(LinExpr::var(ssa), LinExpr::constant(hi)));
+                }
+            }
+            Type::F32 | Type::F64 => {
+                st.float_ssas.insert(ssa.to_string());
+            }
             Type::Enum(ename) => self.assume_enum_range(st, ssa, ename),
             Type::Bool => {
                 st.path_conds
@@ -92,14 +103,6 @@ impl<'a> Verifier<'a> {
         st.buf_caps.remove(bname);
         st.freed_bufs.remove(bname);
         match pty {
-            Type::I64 => st.assume_i64_range(&ssa),
-            Type::U8 => st.assume_u8_range(&ssa),
-            Type::Bool => {
-                st.path_conds
-                    .push(Formula::ge(LinExpr::var(&ssa), LinExpr::constant(0)));
-                st.path_conds
-                    .push(Formula::le(LinExpr::var(&ssa), LinExpr::constant(1)));
-            }
             Type::Enum(ename) => {
                 self.assume_enum_range(st, &ssa, ename);
                 if is_builtin_os_result_enum(ename) {
@@ -183,7 +186,7 @@ impl<'a> Verifier<'a> {
                     (name.clone(), Ownership::Own, ResourceStatus::Live(state.clone())),
                 );
             }
-            _ => {}
+            _ => self.assume_range_for_type(st, pty, &ssa),
         }
     }
 
@@ -195,21 +198,24 @@ impl<'a> Verifier<'a> {
         if let Some(fields) = self.structs.get(sname).cloned() {
             for (fname, fty, _) in fields {
                 let key = format!("{}.{}", prefix, fname);
-                st.ssa_map.insert(key.clone(), key.clone());
+                let ssa = if st.ssa_map.contains_key(&key) { st.fresh(&key) } else { key.clone() };
+                st.ssa_map.insert(key.clone(), ssa.clone());
                 match &fty {
-                    Type::I64 => st.assume_i64_range(&key),
-                    Type::U8 => st.assume_u8_range(&key),
-                    Type::Enum(ename) => self.assume_enum_range(st, &key, ename),
                     Type::Slice(_) => {
                         let len_key = format!("{}.len", key);
-                        st.ssa_map.insert(len_key.clone(), len_key.clone());
-                        st.slice_len_keys.insert(len_key.clone());
-                        st.assume_slice_len_range(&len_key);
+                        let len_ssa = if st.ssa_map.contains_key(&len_key) {
+                            st.fresh(&len_key)
+                        } else {
+                            len_key.clone()
+                        };
+                        st.ssa_map.insert(len_key.clone(), len_ssa.clone());
+                        st.slice_len_keys.insert(len_key);
+                        st.assume_slice_len_range(&len_ssa);
                     }
                     Type::Struct(sub) => {
                         self.register_struct_fields_ssa(st, &key, sub, depth + 1);
                     }
-                    _ => {}
+                    _ => self.assume_range_for_type(st, &fty, &ssa),
                 }
             }
         }
@@ -342,8 +348,7 @@ impl<'a> Verifier<'a> {
                         if let Some(Expr {
                             kind: ExprKind::StructLit {
                                 name: lit_name,
-                                fields: lit_fields,
-                            },
+                                fields: lit_fields, .. },
                             ..
                         }) = init_expr
                         {
@@ -358,7 +363,7 @@ impl<'a> Verifier<'a> {
                             }) = init_expr
                             {
                                 if let Some(sig) = self.resolve_callee_sig(f, callee) {
-                                    let ckey = fn_canonical_key(sig);
+                                    let ckey = fn_canonical_key(&sig);
                                     if let Some(ro_flds) = self.fn_returns_ro_struct_fields.get(&ckey) {
                                         for rel in ro_flds {
                                             st.view_fields.insert(format!("{}.{}", key, rel));
@@ -430,8 +435,7 @@ impl<'a> Verifier<'a> {
             // Snapshot src metadata before clearing dst_prefix (only clears dst_prefix.*).
             if let ExprKind::StructLit {
                 name: lit_name,
-                fields: lit_fields,
-            } = &value.kind
+                fields: lit_fields, .. } = &value.kind
             {
                 st.clear_struct_prefix_meta(dst_prefix);
                 self.bind_struct_lit_ssa(f, st, dst_prefix, lit_name, lit_fields, 0);
@@ -495,8 +499,7 @@ impl<'a> Verifier<'a> {
                         if let Some(Expr {
                             kind: ExprKind::StructLit {
                                 name: lit_name,
-                                fields: lit_fields,
-                            },
+                                fields: lit_fields, .. },
                             ..
                         }) = init_expr
                         {
@@ -791,7 +794,7 @@ impl<'a> Verifier<'a> {
                 }
                 None
             }
-            ExprKind::Call { callee, args } => match callee.as_str() {
+            ExprKind::Call { callee, args, .. } => match callee.as_str() {
                 "slice.from_str" if args.len() == 1 => {
                     if let ExprKind::Str(lit) = &args[0].kind {
                         Some(LinExpr::constant(lit.len() as i128))
@@ -820,7 +823,7 @@ impl<'a> Verifier<'a> {
             ExprKind::FieldAccess(_, _) => field_path(e)
                 .and_then(|p| st.slice_buf_origin.get(&p).cloned())
                 .unwrap_or_default(),
-            ExprKind::Call { callee, args } => match callee.as_str() {
+            ExprKind::Call { callee, args, .. } => match callee.as_str() {
                 "slice.from_buf" => {
                     let mut out = BTreeSet::new();
                     if let Some(Expr {
@@ -860,7 +863,7 @@ impl<'a> Verifier<'a> {
                     .map(|o| *o == Ownership::View)
                     .unwrap_or(false)
             }
-            ExprKind::Call { callee, args } => match callee.as_str() {
+            ExprKind::Call { callee, args, .. } => match callee.as_str() {
                 "slice.from_str" => true,
                 "slice.sub" | "slice.subslice" | "slice.from_array" => args
                     .first()
@@ -868,7 +871,7 @@ impl<'a> Verifier<'a> {
                     .unwrap_or(false),
                 _ => {
                     if let Some(sig) = self.resolve_callee_sig(f, callee) {
-                        let ckey = fn_canonical_key(sig);
+                        let ckey = fn_canonical_key(&sig);
                         if self.fn_returns_ro_slice.get(&ckey) == Some(&true)
                             || self.fn_returns_ro_enum.get(&ckey) == Some(&true)
                         {

@@ -1,0 +1,482 @@
+use word_ast::ast::{ExprKind, FnDecl, Program, StmtKind, Type};
+use word_ast::lexer::tokenize;
+use word_ast::parser::Parser;
+
+use crate::monomorphize_program;
+
+fn parse(src: &str) -> Program {
+    Parser::new(tokenize(src).expect("lex"))
+        .parse_program()
+        .expect("parse")
+}
+
+fn check(p: &Program) -> Program {
+    let out = monomorphize_program(p).expect("mono");
+    assert!(!out.has_generics(), "{:#?}", out);
+    let again = monomorphize_program(&out).expect("idempotent");
+    assert_eq!(format!("{:?}", again), format!("{:?}", out));
+    out
+}
+
+fn mono(src: &str) -> Program {
+    check(&parse(src))
+}
+
+fn fail(src: &str, code: &str) {
+    let e = monomorphize_program(&parse(src)).expect_err("must fail");
+    assert!(e.contains(code), "{}", e);
+    assert!(e.starts_with("line "), "{}", e);
+}
+
+fn fn_names(p: &Program) -> Vec<&str> {
+    p.functions.iter().map(|f| f.name.as_str()).collect()
+}
+
+fn struct_names(p: &Program) -> Vec<&str> {
+    p.structs.iter().map(|f| f.name.as_str()).collect()
+}
+
+fn enum_names(p: &Program) -> Vec<&str> {
+    p.enums.iter().map(|f| f.name.as_str()).collect()
+}
+
+fn func<'a>(p: &'a Program, name: &str) -> &'a FnDecl {
+    p.functions.iter().find(|f| f.name == name).expect(name)
+}
+
+fn dump(p: &Program) -> String {
+    format!("{:?}", p)
+}
+
+const ID: &str = "fn id<T>(x: T) -> T { ret x; }\n";
+const PAIR: &str = "struct Pair<A, B> { a: A, b: B }\n";
+const OPT: &str = "enum Option<T> { None, Some(T) }\n";
+
+#[test]
+fn non_generic_is_returned_unchanged() {
+    let p = parse("struct P { x: i64 } fn main() -> i64 { let p = P { x: 1 }; ret p.x; }");
+    let out = monomorphize_program(&p).unwrap();
+    assert_eq!(dump(&out), dump(&p));
+}
+
+#[test]
+fn literal_defaults_and_template_dropped() {
+    let out = mono(&format!("{ID}fn main() -> i64 {{ ret id(42); }}"));
+    assert_eq!(fn_names(&out), ["id__i64", "main"]);
+    let f = func(&out, "id__i64");
+    assert_eq!(f.ret_ty, Type::I64);
+    assert_eq!(f.mono_origin.as_deref(), Some("id"));
+    assert!(dump(&out).contains("callee: \"id__i64\""));
+}
+
+#[test]
+fn explicit_args_expected_type_and_widening() {
+    let out = mono(&format!(
+        "{ID}fn a(v: u8) -> i64 {{ ret id::<i32>(1) as i64 + id(v); }}
+         fn b() -> u16 {{ ret id(7); }}
+         fn c() {{ let x: f32 = id(1.5); }}"
+    ));
+    assert_eq!(
+        fn_names(&out),
+        ["id__f32", "id__i32", "id__u16", "id__u8", "a", "b", "c"]
+    );
+}
+
+#[test]
+fn nested_calls_and_generic_in_generic() {
+    let out = mono(&format!(
+        "{ID}fn twice<U>(x: U) -> U {{ ret id(id(x)); }}
+         fn main() {{ let a = twice(true); let b = id(id(id(3))); }}"
+    ));
+    assert_eq!(
+        fn_names(&out),
+        ["id__bool", "id__i64", "twice__bool", "main"]
+    );
+}
+
+#[test]
+fn expected_type_reaches_through_literal_only_calls() {
+    let out = mono(&format!(
+        "{ID}fn f(y: u16) {{
+             let a: u8 = id(id(5));
+             let b = id(id(6)) + y;
+         }}"
+    ));
+    assert_eq!(fn_names(&out), ["id__u16", "id__u8", "f"]);
+    let deep = format!("{}1{}", "id(".repeat(40), ")".repeat(40));
+    let out = mono(&format!("{ID}fn f() {{ let a = {deep}; }}"));
+    assert_eq!(fn_names(&out), ["id__i64", "f"]);
+}
+
+#[test]
+fn equivalent_argument_spellings_share_an_instance() {
+    let mut p = parse(&format!(
+        "{ID}enum E {{ A, B }} fn f(a: i64, b: E) {{ id(a); id(b); }}"
+    ));
+    p.functions[1].crate_name = "dep".into();
+    p.enums[0].crate_name = "dep".into();
+    p.functions[1].params[0].ty = Type::Struct("dep::E".into());
+    let out = check(&p);
+    assert_eq!(fn_names(&out), ["id__E", "f"]);
+}
+
+#[test]
+fn numeric_generic_bodies_specialise() {
+    let out = mono(
+        "fn max_of<T>(a: T, b: T) -> T { if a > b { ret a; } ret b; }
+         fn f(x: u8, y: i32, z: f64) {
+             let p = max_of(x, 3);
+             let q = max_of(3, x);
+             let r = max_of(y, x);
+             let s = max_of(z, 2.0);
+             let t = max_of(1, 2);
+         }",
+    );
+    assert_eq!(
+        fn_names(&out),
+        [
+            "max_of__f64",
+            "max_of__i32",
+            "max_of__i64",
+            "max_of__u8",
+            "f"
+        ]
+    );
+}
+
+#[test]
+fn conflicting_arguments_are_rejected() {
+    let max = "fn max_of<T>(a: T, b: T) -> T { ret a; }\n";
+    fail(
+        &format!("{max}fn f(a: u64, b: i64) {{ max_of(a, b); }}"),
+        "E_MONO_INFER",
+    );
+    fail(
+        &format!("{max}fn f() {{ max_of(1, 2.0); }}"),
+        "E_MONO_INFER",
+    );
+    fail(
+        &format!("{max}fn f(a: bool) {{ max_of(a, 1.5); max_of(true, a); }}"),
+        "E_MONO_INFER",
+    );
+}
+
+#[test]
+fn struct_literals_infer_and_nest() {
+    let out = mono(&format!(
+        "{PAIR}fn f(x: u8) {{
+             let p = Pair {{ a: 1, b: x }};
+             let q = Pair {{ a: p, b: p.b }};
+             let r: Pair<u8, f64> = Pair {{ a: 1, b: 2.0 }};
+         }}"
+    ));
+    assert_eq!(
+        struct_names(&out),
+        ["Pair__Pair__i64__u8__u8", "Pair__i64__u8", "Pair__u8__f64"]
+    );
+    let outer = &out.structs[0];
+    assert_eq!(outer.fields[0].1, Type::Struct("Pair__i64__u8".into()));
+    assert_eq!(outer.mono_origin.as_deref(), Some("Pair"));
+    assert!(dump(&out).contains("ty: Struct(\"Pair__u8__f64\")"));
+}
+
+#[test]
+fn unit_variant_uses_expected_type() {
+    let out = mono(&format!(
+        "{OPT}struct H {{ o: Option<u8> }}
+         fn take(o: Option<bool>) {{}}
+         fn f() -> Option<i64> {{
+             let a: Option<i32> = Option::None;
+             let h = H {{ o: Option::None }};
+             take(Option::None);
+             ret Option::None;
+         }}"
+    ));
+    assert_eq!(
+        enum_names(&out),
+        ["Option__bool", "Option__i32", "Option__i64", "Option__u8"]
+    );
+}
+
+#[test]
+fn unit_variant_without_context_fails() {
+    fail(
+        &format!("{OPT}fn f() {{ let x = Option::None; }}"),
+        "E_MONO_INFER",
+    );
+}
+
+#[test]
+fn comparison_with_unit_variant_on_left() {
+    let out = mono(&format!(
+        "{OPT}fn f(o: Option<u8>) -> bool {{ ret Option::None == o; }}"
+    ));
+    assert_eq!(enum_names(&out), ["Option__u8"]);
+}
+
+#[test]
+fn partially_bound_variants_use_other_context() {
+    let out = mono(
+        "enum Res<T, E> { Ok(T), Err(E) }
+         fn f() -> Res<i64, bool> { ret Res::Ok(1); }
+         fn g() -> Res<u8, i64> { ret Res::Err(2); }",
+    );
+    assert_eq!(enum_names(&out), ["Res__i64__bool", "Res__u8__i64"]);
+    fail(
+        "enum Res<T, E> { Ok(T), Err(E) } fn f() { let x = Res::Ok(1); }",
+        "E_MONO_INFER",
+    );
+}
+
+#[test]
+fn match_patterns_and_bindings() {
+    let out = mono(&format!(
+        "{OPT}{ID}fn f(v: u8) -> u8 {{
+             let o = Option::Some(v);
+             match o {{
+                 Option::Some(x) => {{ ret id(x); }}
+                 Option::None => {{ ret 0; }}
+             }}
+             ret 0;
+         }}"
+    ));
+    assert_eq!(fn_names(&out), ["id__u8", "f"]);
+    assert_eq!(enum_names(&out), ["Option__u8"]);
+    assert!(!dump(&out).contains("enum_name: \"Option\""));
+}
+
+#[test]
+fn let_match_arms_share_a_type() {
+    let out = mono(&format!(
+        "{OPT}{ID}fn f(o: Option<i32>) {{
+             let r = match o {{
+                 Option::None => Option::None,
+                 Option::Some(x) => Option::Some(x),
+             }};
+             let s = match r {{
+                 Option::Some(y) => y,
+                 Option::None => 0,
+             }};
+             id(s);
+         }}"
+    ));
+    assert_eq!(enum_names(&out), ["Option__i32"]);
+    assert_eq!(fn_names(&out), ["id__i32", "f"]);
+}
+
+#[test]
+fn inferred_u8_let_becomes_i64() {
+    let out = mono(&format!(
+        "{ID}fn f(s: Slice<u8>) {{ let b = s[0]; id(b); }}
+         fn g(s: Slice<u8>) {{ id(s[0]); }}"
+    ));
+    assert_eq!(fn_names(&out), ["id__i64", "id__u8", "f", "g"]);
+}
+
+#[test]
+fn argument_forms_are_typed() {
+    let out = mono(&format!(
+        "{ID}struct S {{ v: u16 }}
+         fn f(s: S, a: [u32; 4], x: i64) {{
+             id(s.v);
+             id(a[1]);
+             id(x as i8);
+             id(slice.from_str(\"q\"));
+             for i in 0..4 {{ id(i == 0); }}
+             id(a);
+         }}"
+    ));
+    assert_eq!(
+        fn_names(&out),
+        [
+            "id__arr_u32_4",
+            "id__bool",
+            "id__i8",
+            "id__slice_u8",
+            "id__u16",
+            "id__u32",
+            "f"
+        ]
+    );
+}
+
+#[test]
+fn contracts_defaults_consts_and_aliases_are_substituted() {
+    let out = mono(
+        "struct W<T> { v: T, n: i64 = 3 }
+         fn lim<T>(x: T) -> T req x > 0 ens ret == x { let y: T = x as T; ret y; }
+         const K: i64 = 4;
+         fn f() { let w = W { v: K }; lim(w.v); }",
+    );
+    assert_eq!(struct_names(&out), ["W__i64"]);
+    assert_eq!(fn_names(&out), ["lim__i64", "f"]);
+    assert!(dump(&out).contains("Cast("));
+}
+
+#[test]
+fn generic_drop_is_instantiated_per_type() {
+    let out = mono(&format!(
+        "struct Boxed<T> {{ v: T }}
+         {ID}drop Boxed<T>(self) eff {{ io }} {{ id(self.v); }}
+         fn f() {{ let a = Boxed {{ v: true }}; let b = Boxed {{ v: 2 }}; }}"
+    ));
+    let names: Vec<_> = out.drops.iter().map(|d| d.type_name.as_str()).collect();
+    assert_eq!(names, ["Boxed__bool", "Boxed__i64"]);
+    assert_eq!(out.drops[0].mono_origin.as_deref(), Some("Boxed"));
+    assert_eq!(fn_names(&out), ["id__bool", "id__i64", "f"]);
+}
+
+#[test]
+fn extern_signatures_are_concretized() {
+    let out = mono(&format!(
+        "{PAIR}extern \"C\" fn put(view p: Pair<i64, u8>) eff {{ ffi }};"
+    ));
+    assert_eq!(out.extern_fns[0].name, "put");
+    assert_eq!(
+        out.extern_fns[0].params[0].ty,
+        Type::Struct("Pair__i64__u8".into())
+    );
+}
+
+#[test]
+fn recursive_types_and_functions_terminate() {
+    let out = mono(
+        "struct Node<T> { v: T, kids: Slice<Node<T>> }
+         fn walk<T>(x: T, n: i64) -> T { if n > 0 { ret walk(x, n - 1); } ret x; }
+         fn f(n: Node<i64>) { walk(1, 3); }",
+    );
+    assert_eq!(struct_names(&out), ["Node__i64"]);
+    assert_eq!(fn_names(&out), ["walk__i64", "f"]);
+}
+
+#[test]
+fn divergent_instantiation_is_bounded() {
+    let decl = "struct B<T> { v: i64 }\n";
+    fail(
+        &format!("{decl}fn g<T>(x: B<T>) {{ let y: B<B<T>> = B {{ v: 0 }}; g(y); }} fn f(x: B<i64>) {{ g(x); }}"),
+        "E_MONO_RECURSION",
+    );
+    fail(
+        "struct L<T> { n: Slice<L<L<T>>> } fn f(x: L<i64>) {}",
+        "E_MONO_RECURSION",
+    );
+}
+
+#[test]
+fn arity_and_unknown_errors() {
+    fail(
+        &format!("{ID}fn f() {{ id::<i64, u8>(1); }}"),
+        "E_MONO_ARITY",
+    );
+    fail(&format!("{ID}fn f() {{ id(1, 2); }}"), "E_MONO_ARITY");
+    fail(&format!("{PAIR}fn f(p: Pair<i64>) {{}}"), "E_MONO_ARITY");
+    fail(&format!("{PAIR}fn f(p: Pair) {{}}"), "E_MONO_ARITY");
+    fail(
+        &format!("{ID}fn g() {{}} fn f() {{ g::<i64>(); }}"),
+        "E_MONO_ARITY",
+    );
+    let mut p = parse(&format!("{ID}fn f(p: i64) {{}}"));
+    p.functions[1].params[0].ty = Type::Generic {
+        name: "Nope".into(),
+        args: vec![Type::I64],
+    };
+    let e = monomorphize_program(&p).expect_err("unknown");
+    assert!(e.contains("E_MONO_UNKNOWN"), "{}", e);
+    fail(
+        &format!("{ID}fn f() {{ nope::<i64>(); }}"),
+        "E_MONO_UNKNOWN",
+    );
+    fail(
+        "fn z<T>() -> i64 { ret 0; } fn f() { z(); }",
+        "E_MONO_INFER",
+    );
+}
+
+#[test]
+fn mangled_name_collisions_are_errors() {
+    fail(
+        &format!("{ID}fn id__i64() {{}} fn f() {{ id(1); }}"),
+        "E_MONO_COLLISION",
+    );
+    fail(
+        &format!(
+            "{PAIR}struct A {{}} struct A__B {{}} struct B__A {{}}
+             fn f(x: Pair<A__B, A>, y: Pair<A, B__A>) {{}}"
+        ),
+        "E_MONO_COLLISION",
+    );
+}
+
+#[test]
+fn bare_imported_template_on_let_is_resolved() {
+    let mut p = parse(&format!(
+        "{PAIR}fn f() {{ let p = Pair {{ a: 1, b: true }}; }}"
+    ));
+    let StmtKind::Let { ty, .. } = &mut p.functions[0].body[0].kind else {
+        panic!("let");
+    };
+    *ty = Type::Struct("Pair".into());
+    let out = check(&p);
+    let StmtKind::Let { ty, value, .. } = &out.functions[0].body[0].kind else {
+        panic!("let");
+    };
+    assert_eq!(*ty, Type::Struct("Pair__i64__bool".into()));
+    assert!(matches!(&value.kind, ExprKind::StructLit { name, .. } if name == "Pair__i64__bool"));
+}
+
+#[test]
+fn canonical_crate_names_stay_distinct() {
+    let mut p = parse(
+        "struct Cell<T> { v: T }
+         struct Cell<T> { w: T }
+         fn a() { let x = Cell { v: 1 }; }
+         fn b() { let x = Cell { w: 1 }; }",
+    );
+    p.structs[0].crate_name = "one".into();
+    p.structs[1].crate_name = "two".into();
+    p.functions[0].crate_name = "one".into();
+    p.functions[1].crate_name = "two".into();
+    let out = check(&p);
+    assert_eq!(struct_names(&out), ["one::Cell__i64", "two::Cell__i64"]);
+
+    p.functions[0].crate_name = "three".into();
+    p.functions[0].params = parse("fn z(c: i64) {}").functions[0].params.clone();
+    p.functions[0].params[0].ty = Type::Generic {
+        name: "Cell".into(),
+        args: vec![Type::I64],
+    };
+    let e = monomorphize_program(&p).expect_err("ambiguous");
+    assert!(e.contains("E_MONO_UNKNOWN"), "{}", e);
+}
+
+#[test]
+fn qualified_use_keeps_prefix_in_argument_mangling() {
+    let mut p = parse(&format!(
+        "{ID}struct Foo {{ v: i64 }} struct Foo {{ w: u8 }}
+         fn f(a: i64, b: i64) {{ id(a); id(b); }}"
+    ));
+    p.functions[1].params[0].ty = Type::Struct("dep::Foo".into());
+    p.functions[1].params[1].ty = Type::Struct("top::Foo".into());
+    p.structs[0].crate_name = "dep".into();
+    p.structs[1].crate_name = "top".into();
+    let out = check(&p);
+    assert_eq!(fn_names(&out), ["id__dep__Foo", "id__top__Foo", "f"]);
+}
+
+#[test]
+fn builtin_result_payload_binds() {
+    let out = mono(&format!(
+        "{ID}fn f() eff {{ fs }} {{
+             match fs.open(\"a\") {{
+                 FileResult::Ok(h) => {{}}
+                 FileResult::Err(code) => {{ id(code); }}
+             }}
+         }}"
+    ));
+    assert_eq!(fn_names(&out), ["id__i64", "f"]);
+}
+
+#[test]
+fn generic_entry_point_is_rejected() {
+    fail("fn main<T>() {}", "E_MONO_UNKNOWN");
+}

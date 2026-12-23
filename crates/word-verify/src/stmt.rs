@@ -3,6 +3,7 @@ use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 use crate::cap::fn_canonical_key;
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
+use crate::own::drop_node_name;
 use crate::summary::{field_path, stmts_contain_break};
 use crate::Verifier;
 
@@ -20,6 +21,11 @@ impl<'a> Verifier<'a> {
         let fn_ret_ty = self.resolve_type(&f.ret_ty, &f.name, &f.crate_name, &f.span);
 
         let mut st = VerifyState::new();
+        if self.report_generic(f) {
+            return (0, 0, 0);
+        }
+        self.report_ownership(f);
+        self.seed_drop_fields(f, &mut st);
 
         for p in &f.params {
             let p_ty = self.resolve_type(&p.ty, &f.name, &f.crate_name, &p.span);
@@ -27,17 +33,20 @@ impl<'a> Verifier<'a> {
             st.var_ownership.insert(p.name.clone(), p.ownership);
             st.ssa_map.insert(p.name.clone(), p.name.clone());
             match &p_ty {
-                Type::I64 => {
-                    st.assume_i64_range(&p.name);
-                }
-                Type::U8 => {
-                    st.assume_u8_range(&p.name);
+                t if t.is_numeric() || *t == Type::Bool => {
+                    self.assume_range_for_type(&mut st, t, &p.name);
                 }
                 Type::Slice(_) => {
                     let len_key = format!("{}.len", p.name);
                     st.ssa_map.insert(len_key.clone(), len_key.clone());
                     st.slice_len_keys.insert(len_key.clone());
-                    st.assume_slice_len_range(&len_key);
+                    if f.is_extern_c {
+                        st.path_conds.push(Formula::ge(LinExpr::var(&len_key), LinExpr::constant(0)));
+                        st.path_conds
+                            .push(Formula::le(LinExpr::var(&len_key), LinExpr::constant(i64::MAX as i128)));
+                    } else {
+                        st.assume_slice_len_range(&len_key);
+                    }
                 }
                 Type::Enum(ename) => {
                     self.assume_enum_range(&mut st, &p.name, ename);
@@ -85,6 +94,7 @@ impl<'a> Verifier<'a> {
             if let Some(ref_expr) = &p.refinement {
                 let mut subst = HashMap::new();
                 subst.insert("v".to_string(), LinExpr::var(&p.name));
+                subst.insert(p.name.clone(), LinExpr::var(&p.name));
                 match self.expr_to_formula(ref_expr, &st, &subst) {
                     Some(form) => st.path_conds.push(form),
                     None => self.push_undecidable(f, ref_expr),
@@ -154,6 +164,10 @@ impl<'a> Verifier<'a> {
                 );
             } else {
                 self.check_no_leaks(f, &st, None, &f.span);
+                if !f.ensures.is_empty() || f.ret_refinement.is_some() {
+                    let unit = Expr { kind: ExprKind::Unit, span: f.span };
+                    self.check_postconditions(f, &mut st, &fn_ret_ty, &ExprInfo::with_ty(Type::Unit), &unit, &f.span);
+                }
             }
         }
 
@@ -193,52 +207,14 @@ impl<'a> Verifier<'a> {
         expr: &Expr,
         span: &Span,
     ) {
-        if val_info.ty == Some(Type::U8) {
-            st.proven_obligations += 1;
-            return;
-        }
-        if let Some(ref lin) = val_info.lin {
-            if let Some(c) = lin.as_const() {
-                if (0..=255).contains(&c) {
-                    st.proven_obligations += 1;
-                    return;
-                }
-            }
-            let goal = Formula::And(vec![
-                Formula::ge(lin.clone(), LinExpr::constant(0)),
-                Formula::le(lin.clone(), LinExpr::constant(255)),
-            ]);
-            self.check_obligation(
-                f,
-                st,
-                &goal,
-                "E_INT_OVERFLOW",
-                &format!("narrowing `{}` to `u8` requires proof of `0 <= val && val <= 255`", expr.to_source()),
-                Some(format!("0 <= {} && {} <= 255", expr.to_source(), expr.to_source())),
-                span,
-                &format!("guard `0 <= {0} && {0} <= 255` via `req`/`if` or mask with `({0} & 255)`", expr.to_source()),
-            );
-        } else {
-            self.emit_fn_diag(
-                f,
-                "E_INT_OVERFLOW",
-                span,
-                format!("cannot prove non-linear expression `{}` fits in `u8` [0, 255]", expr.to_source()),
-                Some(format!("0 <= {} && {} <= 255", expr.to_source(), expr.to_source())),
-                None,
-                format!("mask with `({} & 255)` or bind a proven `u8` value", expr.to_source()),
-            );
-        }
+        self.check_flow(f, st, &Type::U8, val_info, expr, span);
     }
 
     pub(crate) fn types_compatible(expected: &Type, actual: &Type) -> bool {
         if expected == actual {
             return true;
         }
-        matches!(
-            (expected, actual),
-            (Type::I64, Type::U8) | (Type::U8, Type::I64)
-        )
+        (expected.is_integer() && actual.is_integer()) || (expected.is_float() && actual.is_float())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -252,9 +228,8 @@ impl<'a> Verifier<'a> {
         value: &Expr,
         span: &Span,
         st: &mut VerifyState,
-        check_explicit_type: bool,
     ) -> Type {
-        let mut val_info = self.verify_expr_info(f, value, st);
+        let mut val_info = self.verify_value(f, value, resolved_ty, st);
 
         // String literal passed where Slice<u8> is expected
         if let (Type::Slice(elem), ExprKind::Str(lit)) = (resolved_ty, &value.kind) {
@@ -272,42 +247,18 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        // Infer actual type when `let` omits explicit type annotation (parser defaults to Type::I64)
-        let eff_ty = if *resolved_ty == Type::I64 {
-            match &val_info.ty {
-                Some(inferred) if !matches!(inferred, Type::I64 | Type::U8) => inferred.clone(),
-                _ => resolved_ty.clone(),
-            }
-        } else {
-            resolved_ty.clone()
+        let eff_ty = match (resolved_ty, &val_info.ty) {
+            (Type::Infer, Some(Type::U8)) => Type::I64,
+            (Type::Infer, Some(inferred)) => inferred.clone(),
+            (Type::Infer, None) => Type::I64,
+            (Type::I64, Some(inferred)) if !inferred.is_numeric() => inferred.clone(),
+            _ => resolved_ty.clone(),
         };
 
-        if check_explicit_type && *resolved_ty != Type::I64 && !eff_ty.is_linear() {
-            if let Some(ref vty) = val_info.ty {
-                if !Self::types_compatible(&eff_ty, vty) {
-                    self.emit_fn_diag(
-                        f,
-                        "E_TYPE_MISMATCH",
-                        span,
-                        format!(
-                            "value `{}` of type `{}` does not match declared type `{}` for `{}`",
-                            value.to_source(),
-                            vty.display(),
-                            eff_ty.display(),
-                            name
-                        ),
-                        None,
-                        None,
-                        format!("produce a value of type `{}` for `{}`", eff_ty.display(), name),
-                    );
-                }
-            }
-        }
-
         // Narrowing check for `u8` locals & `[u8; N]` array initializers
-        if eff_ty == Type::U8 {
-            self.check_u8_narrowing(f, st, &val_info, value, span);
-        } else if let Type::Array(ref elem_ty, exp_n) = eff_ty {
+        if !matches!(eff_ty, Type::Array(..)) {
+            self.check_flow(f, st, &eff_ty, &val_info, value, span);
+        } else if let Type::Array(_, exp_n) = eff_ty {
             match &value.kind {
                 ExprKind::ArrayRepeat(val_e, n) => {
                     if *n != exp_n {
@@ -324,14 +275,10 @@ impl<'a> Verifier<'a> {
                             format!("use `[{}; {}]` to match declared length", val_e.to_source(), exp_n),
                         );
                     }
-                    if **elem_ty == Type::U8 {
-                        let el_info = self.verify_expr_info_readonly(val_e, st);
-                        self.check_u8_narrowing(f, st, &el_info, val_e, &val_e.span);
-                    }
                 }
-                ExprKind::ArrayRepeatConst(val_e, cname) => {
+                ExprKind::ArrayRepeatConst(_, cname) => {
                     if let Some(ConstVal::Int(n)) = self.const_env.get(cname) {
-                        if *n >= 0 && (*n as usize) != exp_n {
+                        if *n >= 0 && *n != exp_n as i128 {
                             self.emit_fn_diag(
                                 f,
                                 "E_TYPE_MISMATCH",
@@ -344,18 +291,6 @@ impl<'a> Verifier<'a> {
                                 None,
                                 format!("match array repeat length with declared length {}", exp_n),
                             );
-                        }
-                    }
-                    if **elem_ty == Type::U8 {
-                        let el_info = self.verify_expr_info_readonly(val_e, st);
-                        self.check_u8_narrowing(f, st, &el_info, val_e, &val_e.span);
-                    }
-                }
-                ExprKind::ArrayLit(elems) => {
-                    if **elem_ty == Type::U8 {
-                        for el in elems {
-                            let el_info = self.verify_expr_info_readonly(el, st);
-                            self.check_u8_narrowing(f, st, &el_info, el, &el.span);
                         }
                     }
                 }
@@ -438,7 +373,7 @@ impl<'a> Verifier<'a> {
         // Track capacity / freed status of buffers allocated via `mem.alloc(cap)`
         st.buf_caps.remove(name);
         st.freed_bufs.remove(name);
-        if let ExprKind::Call { callee, args } = &value.kind {
+        if let ExprKind::Call { callee, args, .. } = &value.kind {
             if callee == "mem.alloc" && args.len() == 1 {
                 if let Some(cap_lin) = self.expr_to_lin(&args[0], st, &HashMap::new()) {
                     st.buf_caps.insert(name.to_string(), cap_lin);
@@ -658,7 +593,6 @@ impl<'a> Verifier<'a> {
                     value,
                     &stmt.span,
                     st,
-                    false,
                 );
                 false
             }
@@ -714,8 +648,8 @@ impl<'a> Verifier<'a> {
                             _ => None,
                         },
                         ExprKind::EnumVariant { enum_name, .. } => Some(enum_name.clone()),
-                        ExprKind::Call { callee, .. } => match self.resolve_callee_sig(f, callee).map(|s| &s.ret_ty) {
-                            Some(Type::Enum(en)) => Some(en.clone()),
+                        ExprKind::Call { callee, .. } => match self.resolve_callee_sig(f, callee).map(|s| s.ret_ty.clone()) {
+                            Some(Type::Enum(en)) => Some(en),
                             _ => None,
                         },
                         _ => None,
@@ -858,12 +792,14 @@ impl<'a> Verifier<'a> {
                                 f,
                                 name,
                                 *ownership,
-                                &resolved_ty,
+                                match (&resolved_ty, &inferred_ty) {
+                                    (Type::Infer, Some(first)) => first,
+                                    _ => &resolved_ty,
+                                },
                                 refinement.as_ref(),
                                 val_expr,
                                 &last.span,
                                 &mut arm_st,
-                                true,
                             );
                             if inferred_ty.is_none() {
                                 inferred_ty = Some(arm_ty);
@@ -1077,8 +1013,8 @@ impl<'a> Verifier<'a> {
                 false
             }
             StmtKind::Assign { name, value } => {
-                let mut val_info = self.verify_expr_info(f, value, st);
                 let var_ty = st.var_types.get(name).cloned();
+                let mut val_info = self.verify_value(f, value, var_ty.as_ref().unwrap_or(&Type::Infer), st);
 
                 // Linear resource leak / move check on assignment
                 let is_self_assign = matches!(&value.kind, ExprKind::Var(src) if src == name);
@@ -1159,8 +1095,8 @@ impl<'a> Verifier<'a> {
                     }
                 }
 
-                if var_ty == Some(Type::U8) {
-                    self.check_u8_narrowing(f, st, &val_info, value, &stmt.span);
+                if let Some(ref target) = var_ty {
+                    self.check_flow(f, st, target, &val_info, value, &stmt.span);
                 }
 
                 if matches!(var_ty, Some(Type::Slice(_))) && val_info.is_view {
@@ -1173,7 +1109,7 @@ impl<'a> Verifier<'a> {
                 // SOUNDNESS FIX (Mythos v1.0.1): Reassigning a buffer var MUST invalidate its old tracked capacity!
                 st.buf_caps.remove(name);
                 st.freed_bufs.remove(name);
-                if let ExprKind::Call { callee, args } = &value.kind {
+                if let ExprKind::Call { callee, args, .. } = &value.kind {
                     if callee == "mem.alloc" && args.len() == 1 {
                         if let Some(cap_lin) = self.expr_to_lin(&args[0], st, &HashMap::new()) {
                             st.buf_caps.insert(name.clone(), cap_lin);
@@ -1323,7 +1259,8 @@ impl<'a> Verifier<'a> {
                     None
                 };
 
-                let mut val_info = self.verify_expr_info(f, value, st);
+                let expected = resolved_field_ty.clone().unwrap_or(Type::Infer);
+                let mut val_info = self.verify_value(f, value, &expected, st);
 
                 if let (Some(Type::Slice(ref elem)), ExprKind::Str(lit)) = (&resolved_field_ty, &value.kind) {
                     if **elem == Type::U8 {
@@ -1334,8 +1271,8 @@ impl<'a> Verifier<'a> {
                 }
 
                 if let Some(ref fty) = resolved_field_ty {
-                    if *fty == Type::U8 {
-                        self.check_u8_narrowing(f, st, &val_info, value, &stmt.span);
+                    if fty.is_numeric() || val_info.ty.as_ref().is_some_and(Type::is_float) {
+                        self.check_flow(f, st, fty, &val_info, value, &stmt.span);
                     } else if let Some(ref vty) = val_info.ty {
                         if !Self::types_compatible(fty, vty) {
                             self.emit_fn_diag(
@@ -1482,9 +1419,7 @@ impl<'a> Verifier<'a> {
                                 "mask or guard index with a decidable linear bound".to_string(),
                             );
                         }
-                        if *elem_ty == Type::U8 {
-                            self.check_u8_narrowing(f, st, &val_info, value, &stmt.span);
-                        }
+                        self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
                     }
                     Some(Type::Slice(elem_ty)) => {
                         if st.is_slice_freed(array) {
@@ -1531,9 +1466,7 @@ impl<'a> Verifier<'a> {
                                 format!("guard index with `0 <= idx && idx < {}.len`", array),
                             );
                         }
-                        if *elem_ty == Type::U8 {
-                            self.check_u8_narrowing(f, st, &val_info, value, &stmt.span);
-                        }
+                        self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
                     }
                     _ => {}
                 }
@@ -1760,8 +1693,8 @@ impl<'a> Verifier<'a> {
                             _ => None,
                         },
                         ExprKind::EnumVariant { enum_name, .. } => Some(enum_name.clone()),
-                        ExprKind::Call { callee, .. } => match self.resolve_callee_sig(f, callee).map(|s| &s.ret_ty) {
-                            Some(Type::Enum(en)) => Some(en.clone()),
+                        ExprKind::Call { callee, .. } => match self.resolve_callee_sig(f, callee).map(|s| s.ret_ty.clone()) {
+                            Some(Type::Enum(en)) => Some(en),
                             _ => None,
                         },
                         _ => None,
@@ -2472,7 +2405,7 @@ impl<'a> Verifier<'a> {
                 false
             }
             StmtKind::Return(expr) => {
-                let mut ret_info = self.verify_expr_info(f, expr, st);
+                let mut ret_info = self.verify_value(f, expr, fn_ret_ty, st);
 
                 if let (Type::Slice(ref elem), ExprKind::Str(lit)) = (fn_ret_ty, &expr.kind) {
                     if **elem == Type::U8 {
@@ -2482,9 +2415,7 @@ impl<'a> Verifier<'a> {
                     }
                 }
 
-                if *fn_ret_ty == Type::U8 {
-                    self.check_u8_narrowing(f, st, &ret_info, expr, &stmt.span);
-                }
+                self.check_flow(f, st, fn_ret_ty, &ret_info, expr, &stmt.span);
 
                 // Stack escape soundness: reject returning any Slice, Struct, or Enum carrying a
                 // slice derived from a local stack array (`slice.from_array`).
@@ -2583,78 +2514,7 @@ impl<'a> Verifier<'a> {
 
                 self.check_no_leaks(f, st, returned_var, &stmt.span);
 
-                let mut subst = HashMap::new();
-                if let Some(ref ret_e) = ret_info.lin {
-                    subst.insert("ret".to_string(), ret_e.clone());
-                    subst.insert("v".to_string(), ret_e.clone());
-                }
-                if let Some(ref rlen) = ret_info.slice_len {
-                    subst.insert("ret.len".to_string(), rlen.clone());
-                    subst.insert("v.len".to_string(), rlen.clone());
-                }
-                if let Some(path) = field_path(expr) {
-                    if let Some(Type::Struct(sname)) = self.resolve_ssa_key_type(st, &path) {
-                        self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst, 0);
-                        self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst, 0);
-                    }
-                } else if let ExprKind::StructLit { name: sname, fields } = &expr.kind {
-                    self.bind_struct_lit_subst(st, "ret", sname, fields, &mut subst, 0);
-                    self.bind_struct_lit_subst(st, "v", sname, fields, &mut subst, 0);
-                } else if !ret_info.struct_field_ssas.is_empty() {
-                    for (rel_key, fssa) in &ret_info.struct_field_ssas {
-                        subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
-                        subst.insert(format!("v.{}", rel_key), LinExpr::var(fssa));
-                    }
-                }
-
-                let has_verifiable_ret = !subst.is_empty();
-                if has_verifiable_ret {
-                    if let Some(ref_expr) = &f.ret_refinement {
-                        match self.expr_to_formula(ref_expr, st, &subst) {
-                            Some(goal) => {
-                                self.check_obligation(
-                                    f,
-                                    st,
-                                    &goal,
-                                    "E_POSTCOND_FAIL",
-                                    &format!("return refinement `{}` violated", ref_expr.to_source()),
-                                    Some(ref_expr.to_source()),
-                                    &stmt.span,
-                                    "ensure returned expression satisfies return type refinement or strengthen `req`",
-                                );
-                            }
-                            None => self.push_undecidable(f, ref_expr),
-                        }
-                    }
-
-                    for ens in &f.ensures {
-                        match self.expr_to_formula(ens, st, &subst) {
-                            Some(goal) => {
-                                self.check_obligation(
-                                    f,
-                                    st,
-                                    &goal,
-                                    "E_POSTCOND_FAIL",
-                                    &format!("postcondition `ens {}` violated", ens.to_source()),
-                                    Some(format!("ens {}", ens.to_source())),
-                                    &stmt.span,
-                                    "fix implementation logic or add missing precondition `req`",
-                                );
-                            }
-                            None => self.push_undecidable(f, ens),
-                        }
-                    }
-                } else if !f.ensures.is_empty() || f.ret_refinement.is_some() {
-                    self.emit_fn_diag(
-                        f,
-                        "E_POSTCOND_UNPROVEN",
-                        &stmt.span,
-                        "return value is non-linear/opaque and cannot prove declared postconditions".to_string(),
-                        f.ensures.first().map(|e| e.to_source()),
-                        None,
-                        "return a verifiable expression or bind intermediate variable with contract".to_string(),
-                    );
-                }
+                self.check_postconditions(f, st, fn_ret_ty, &ret_info, expr, &stmt.span);
                 true
             }
             StmtKind::Expr(e) => {
@@ -2764,51 +2624,198 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Proves that a linear arithmetic expression stays strictly within signed 64-bit integer range
-    /// [i64::MIN, i64::MAX], closing the Z vs wrapping-i64 soundness gap!
-    pub(crate) fn check_i64_no_overflow(
+    fn report_generic(&mut self, f: &FnDecl) -> bool {
+        let generic = Program {
+            functions: vec![f.clone()],
+            ..Program::default()
+        }
+        .has_generics();
+        if generic {
+            self.emit_fn_diag(
+                f,
+                "E_TYPE_MISMATCH",
+                &f.span,
+                format!("`{}` still has generic types; monomorphise before verification", f.name),
+                None,
+                None,
+                "run `monomorphize_program` and verify the instantiated program".to_string(),
+            );
+        }
+        generic
+    }
+
+    fn report_ownership(&mut self, f: &FnDecl) {
+        let key = fn_canonical_key(f);
+        let Some(report) = self.items.own.get(&key) else { return };
+        let diags: Vec<_> = report
+            .diags
+            .iter()
+            .map(|d| (d.code, d.span, d.message.clone(), d.hint))
+            .collect();
+        let drops = report.drops.clone();
+        for (code, span, message, hint) in diags {
+            self.emit_fn_diag(f, code, &span, message, None, None, hint.to_string());
+        }
+        let mut seen = BTreeSet::new();
+        for (type_key, span) in drops {
+            if !seen.insert(type_key.clone()) {
+                continue;
+            }
+            let node = drop_node_name(&type_key);
+            let effects = self
+                .fn_name_to_key
+                .get(&node)
+                .cloned()
+                .into_iter()
+                .chain(self.items.units.iter().filter(|u| u.key == type_key).map(|u| fn_canonical_key(&u.function)))
+                .find_map(|k| self.fn_trans_effects.get(&k).cloned())
+                .unwrap_or_default();
+            let label = format!("drop of `{}`", type_key);
+            for effect in effects {
+                self.require_effect(f, &effect, &label, &span);
+                self.check_crate_cap_budget(f, &effect, Some(&label), &span);
+            }
+        }
+        let through_drop = !f.effects.iter().any(|e| e == "diverge")
+            && self.items.units.iter().any(|u| {
+                let node = fn_canonical_key(&u.function);
+                node != key
+                    && self.call_graph.in_same_recursive_scc(&key, &node)
+                    && !u.function.effects.iter().any(|e| e == "diverge")
+            });
+        if through_drop {
+            self.emit_fn_diag(
+                f,
+                "E_RECURSION_NON_TOTAL",
+                &f.span,
+                format!("`{}` recurses through an implicit drop, which has no termination measure", f.name),
+                None,
+                None,
+                "move the value out of the cycle or declare `eff { diverge }`".to_string(),
+            );
+        }
+    }
+
+    fn seed_drop_fields(&mut self, f: &FnDecl, st: &mut VerifyState) {
+        let key = fn_canonical_key(f);
+        let Some(unit) = self.items.units.iter().find(|u| fn_canonical_key(&u.function) == key) else {
+            return;
+        };
+        let Some(self_name) = unit.function.params.first().map(|p| p.name.clone()) else {
+            return;
+        };
+        for (field, ty) in unit.linear_fields.clone() {
+            let name = format!("{}.{}", self_name, field);
+            st.var_types.insert(name.clone(), ty.clone());
+            st.var_ownership.insert(name.clone(), Ownership::Own);
+            st.ssa_map.insert(name.clone(), name.clone());
+            let entry = match &ty {
+                Type::Resource { name: r, state } => (r.clone(), ResourceStatus::Live(state.clone())),
+                Type::Enum(e) => {
+                    self.assume_enum_range(st, &name, e);
+                    (e.clone(), ResourceStatus::Live("Pending".to_string()))
+                }
+                _ => continue,
+            };
+            st.linear_state.insert(name, (entry.0, Ownership::Own, entry.1));
+        }
+    }
+
+    pub(crate) fn check_postconditions(
         &mut self,
         f: &FnDecl,
         st: &mut VerifyState,
-        res: Option<LinExpr>,
+        fn_ret_ty: &Type,
+        ret_info: &ExprInfo,
         expr: &Expr,
-    ) -> Option<LinExpr> {
-        let e = match res {
-            Some(e) => e,
-            None => {
-                self.emit_fn_diag(
-                    f,
-                    "E_INT_OVERFLOW",
-                    &expr.span,
-                    format!("64-bit signed integer overflow in `{}` (exceeds i128 linear range)", expr.to_source()),
-                    Some(format!("INT64_MIN <= {} <= INT64_MAX", expr.to_source())),
-                    None,
-                    "add range preconditions or use `wrapping_add`/`wrapping_sub`/`wrapping_mul`".to_string(),
-                );
-                return None;
-            }
-        };
-        if let Some(c) = e.as_const() {
-            if c >= i64::MIN as i128 && c <= i64::MAX as i128 {
-                st.proven_obligations += 1;
-                return Some(e);
-            }
-        }
-        let goal = Formula::And(vec![
-            Formula::ge(e.clone(), LinExpr::constant(i64::MIN as i128)),
-            Formula::le(e.clone(), LinExpr::constant(i64::MAX as i128)),
-        ]);
-        self.check_obligation(
-            f,
-            st,
-            &goal,
-            "E_INT_OVERFLOW",
-            &format!("64-bit signed integer overflow possible in `{}`", expr.to_source()),
-            Some(format!("INT64_MIN <= {} <= INT64_MAX", expr.to_source())),
-            &expr.span,
-            "constrain operands via `req`/`inv` or use explicit `wrapping_add`/`wrapping_sub`/`wrapping_mul`",
-        );
-        Some(e)
-    }
+        span: &Span,
+    ) {
+                let mut subst = HashMap::new();
+                if fn_ret_ty.is_float() {
+                    if let Some(key) = self.float_term(expr, st, &HashMap::new()) {
+                        st.float_ssas.insert(key.clone());
+                        subst.insert("ret".to_string(), LinExpr::var(&key));
+                        subst.insert("v".to_string(), LinExpr::var(key));
+                    }
+                } else if let Some(ref ret_e) = ret_info.lin {
+                    subst.insert("ret".to_string(), ret_e.clone());
+                    subst.insert("v".to_string(), ret_e.clone());
+                }
+                if let Some(ref rlen) = ret_info.slice_len {
+                    subst.insert("ret.len".to_string(), rlen.clone());
+                    subst.insert("v.len".to_string(), rlen.clone());
+                }
+                if let Some(path) = field_path(expr) {
+                    if let Some(Type::Struct(sname)) = self.resolve_ssa_key_type(st, &path) {
+                        self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst, 0);
+                        self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst, 0);
+                    }
+                } else if let ExprKind::StructLit { name: sname, fields, .. } = &expr.kind {
+                    self.bind_struct_lit_subst(st, "ret", sname, fields, &mut subst, 0);
+                    self.bind_struct_lit_subst(st, "v", sname, fields, &mut subst, 0);
+                } else if !ret_info.struct_field_ssas.is_empty() {
+                    for (rel_key, fssa) in &ret_info.struct_field_ssas {
+                        subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
+                        subst.insert(format!("v.{}", rel_key), LinExpr::var(fssa));
+                    }
+                }
 
+                let has_verifiable_ret = !subst.is_empty() || *fn_ret_ty == Type::Unit;
+                for p in &f.params {
+                    if p.ownership != Ownership::Inout && !matches!(p.ty, Type::Struct(_)) {
+                        let len_key = format!("{}.len", p.name);
+                        subst.entry(p.name.clone()).or_insert_with(|| LinExpr::var(&p.name));
+                        if matches!(p.ty, Type::Slice(_)) {
+                            subst.entry(len_key.clone()).or_insert_with(|| LinExpr::var(len_key));
+                        }
+                    }
+                }
+                if has_verifiable_ret {
+                    if let Some(ref_expr) = &f.ret_refinement {
+                        match self.expr_to_formula(ref_expr, st, &subst) {
+                            Some(goal) => {
+                                self.check_obligation(
+                                    f,
+                                    st,
+                                    &goal,
+                                    "E_POSTCOND_FAIL",
+                                    &format!("return refinement `{}` violated", ref_expr.to_source()),
+                                    Some(ref_expr.to_source()),
+                                    span,
+                                    "ensure returned expression satisfies return type refinement or strengthen `req`",
+                                );
+                            }
+                            None => self.push_undecidable(f, ref_expr),
+                        }
+                    }
+
+                    for ens in &f.ensures {
+                        match self.expr_to_formula(ens, st, &subst) {
+                            Some(goal) => {
+                                self.check_obligation(
+                                    f,
+                                    st,
+                                    &goal,
+                                    "E_POSTCOND_FAIL",
+                                    &format!("postcondition `ens {}` violated", ens.to_source()),
+                                    Some(format!("ens {}", ens.to_source())),
+                                    span,
+                                    "fix implementation logic or add missing precondition `req`",
+                                );
+                            }
+                            None => self.push_undecidable(f, ens),
+                        }
+                    }
+                } else if !f.ensures.is_empty() || f.ret_refinement.is_some() {
+                    self.emit_fn_diag(
+                        f,
+                        "E_POSTCOND_UNPROVEN",
+                        span,
+                        "return value is non-linear/opaque and cannot prove declared postconditions".to_string(),
+                        f.ensures.first().map(|e| e.to_source()),
+                        None,
+                        "return a verifiable expression or bind intermediate variable with contract".to_string(),
+                    );
+                }
+    }
 }

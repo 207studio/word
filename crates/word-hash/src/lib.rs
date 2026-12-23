@@ -10,7 +10,7 @@ use word_ast::ast::*;
 
 /// Schema / verifier version baked into every v2 Merkle digest so soundness upgrades
 /// cleanly invalidate stale proof certificates.
-pub const SCHEMA_VERSION: &str = "word-v2.0";
+pub const SCHEMA_VERSION: &str = "word-v3.0";
 /// Domain separation tag for public ABI / contract digests.
 pub const DOMAIN_ABI_V2: &str = "WORD_ABI_V2";
 /// Domain separation tag for full proof-unit digests.
@@ -79,12 +79,7 @@ pub fn is_builtin_callee(callee: &str) -> bool {
         || callee.starts_with("net.")
         || matches!(
             callee,
-            "min"
-                | "max"
-                | "sat_sub"
-                | "wrapping_add"
-                | "wrapping_sub"
-                | "wrapping_mul"
+            "min" | "max" | "sat_sub" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
         )
 }
 
@@ -93,6 +88,7 @@ fn hash_ownership(h: &mut DomainHasher, ownership: Ownership) {
         Ownership::Copy => 0u64,
         Ownership::Own => 1u64,
         Ownership::View => 2u64,
+        Ownership::Inout => 3u64,
     };
     h.write_u64(code);
 }
@@ -130,6 +126,54 @@ fn hash_type(h: &mut DomainHasher, ty: &Type) {
             h.write_str(name);
             h.write_str(state);
         }
+        Type::I8 => h.write_tag("ty:i8"),
+        Type::I16 => h.write_tag("ty:i16"),
+        Type::I32 => h.write_tag("ty:i32"),
+        Type::U16 => h.write_tag("ty:u16"),
+        Type::U32 => h.write_tag("ty:u32"),
+        Type::U64 => h.write_tag("ty:u64"),
+        Type::Usize => h.write_tag("ty:usize"),
+        Type::F32 => h.write_tag("ty:f32"),
+        Type::F64 => h.write_tag("ty:f64"),
+        Type::Generic { name, args } => {
+            h.write_tag("ty:generic");
+            h.write_str(name);
+            hash_types(h, args);
+        }
+        Type::TypeParam(name) => {
+            h.write_tag("ty:type_param");
+            h.write_str(name);
+        }
+        Type::Infer => h.write_tag("ty:infer"),
+    }
+}
+
+fn hash_types(h: &mut DomainHasher, types: &[Type]) {
+    h.write_u64(types.len() as u64);
+    for ty in types {
+        hash_type(h, ty);
+    }
+}
+
+fn hash_strs(h: &mut DomainHasher, items: &[String]) {
+    h.write_u64(items.len() as u64);
+    for item in items {
+        h.write_str(item);
+    }
+}
+
+fn hash_opt_str(h: &mut DomainHasher, value: Option<&str>) {
+    h.write_bool(value.is_some());
+    if let Some(v) = value {
+        h.write_str(v);
+    }
+}
+
+fn hash_effects(h: &mut DomainHasher, effects: &[String]) {
+    let effs: BTreeSet<&str> = effects.iter().map(String::as_str).collect();
+    h.write_u64(effs.len() as u64);
+    for e in effs {
+        h.write_str(e);
     }
 }
 
@@ -152,23 +196,11 @@ pub fn contract_hash(f: &FnDecl) -> String {
     h.write_str(&f.crate_name);
     h.write_bool(f.is_pub);
     h.write_str(&f.name);
+    hash_strs(&mut h, &f.type_params);
+    hash_opt_str(&mut h, f.mono_origin.as_deref());
+    h.write_bool(f.is_extern_c);
 
-    let mut env = HashMap::new();
-    h.write_u64(f.params.len() as u64);
-    for (idx, p) in f.params.iter().enumerate() {
-        let sym = format!("$p{}", idx);
-        env.insert(p.name.clone(), sym.clone());
-        hash_ownership(&mut h, p.ownership);
-        hash_type(&mut h, &p.ty);
-        if let Some(r) = &p.refinement {
-            h.write_bool(true);
-            let mut renv = env.clone();
-            renv.insert("v".to_string(), sym);
-            hash_expr(&mut h, r, &renv);
-        } else {
-            h.write_bool(false);
-        }
-    }
+    let env = hash_params(&mut h, &f.params);
 
     hash_type(&mut h, &f.ret_ty);
     if let Some(r) = &f.ret_refinement {
@@ -181,11 +213,7 @@ pub fn contract_hash(f: &FnDecl) -> String {
         h.write_bool(false);
     }
 
-    let effs: BTreeSet<&str> = f.effects.iter().map(String::as_str).collect();
-    h.write_u64(effs.len() as u64);
-    for e in effs {
-        h.write_str(e);
-    }
+    hash_effects(&mut h, &f.effects);
 
     h.write_u64(f.requires.len() as u64);
     for req in &f.requires {
@@ -207,6 +235,77 @@ pub fn contract_hash(f: &FnDecl) -> String {
     }
 
     h.finish_hex()
+}
+
+fn hash_params(h: &mut DomainHasher, params: &[Param]) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    h.write_u64(params.len() as u64);
+    for (idx, p) in params.iter().enumerate() {
+        let sym = format!("$p{}", idx);
+        env.insert(p.name.clone(), sym.clone());
+        hash_ownership(h, p.ownership);
+        hash_type(h, &p.ty);
+        if let Some(r) = &p.refinement {
+            h.write_bool(true);
+            let mut renv = env.clone();
+            renv.insert("v".to_string(), sym);
+            hash_expr(h, r, &renv);
+        } else {
+            h.write_bool(false);
+        }
+    }
+    env
+}
+
+pub fn extern_contract_hash(f: &ExternFnDecl) -> String {
+    let mut h = DomainHasher::new(DOMAIN_ABI_V2);
+    h.write_tag("EXTERN_CONTRACT");
+    h.write_str(&f.crate_name);
+    h.write_bool(f.is_pub);
+    h.write_str(&f.name);
+    hash_params(&mut h, &f.params);
+    hash_type(&mut h, &f.ret_ty);
+    hash_effects(&mut h, &f.effects);
+    h.finish_hex()
+}
+
+fn fn_body_hash(f: &FnDecl, refs: &mut SymbolRefs) -> String {
+    let mut h = DomainHasher::new(DOMAIN_ABI_V2);
+    h.write_tag("TEMPLATE_BODY");
+    let mut env = HashMap::new();
+    for (idx, p) in f.params.iter().enumerate() {
+        env.insert(p.name.clone(), format!("$p{}", idx));
+    }
+    let mut next_local = 0usize;
+    h.write_u64(f.body.len() as u64);
+    for stmt in &f.body {
+        hash_stmt(&mut h, stmt, &mut env, &mut next_local, refs);
+    }
+    h.finish_hex()
+}
+
+fn drop_decl_hash(d: &DropDecl, with_body: bool, refs: &mut SymbolRefs) -> String {
+    let mut h = DomainHasher::new(DOMAIN_ABI_V2);
+    h.write_tag("DROP");
+    h.write_str(&d.crate_name);
+    h.write_str(&d.type_name);
+    hash_strs(&mut h, &d.type_params);
+    hash_opt_str(&mut h, d.mono_origin.as_deref());
+    hash_effects(&mut h, &d.effects);
+    h.write_bool(with_body);
+    if with_body {
+        let mut env = HashMap::from([(d.self_name.clone(), "$self".to_string())]);
+        let mut next_local = 0usize;
+        h.write_u64(d.body.len() as u64);
+        for stmt in &d.body {
+            hash_stmt(&mut h, stmt, &mut env, &mut next_local, refs);
+        }
+    }
+    h.finish_hex()
+}
+
+fn last_segment(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
 }
 
 /// Computes the domain-separated SHA-256 hash of a capability / effect allowlist policy.
@@ -238,6 +337,8 @@ fn hash_struct_decl(h: &mut DomainHasher, s: &StructDecl) {
     h.write_bool(s.is_pub);
     h.write_str(&s.crate_name);
     h.write_str(&s.name);
+    hash_strs(h, &s.type_params);
+    hash_opt_str(h, s.mono_origin.as_deref());
     h.write_u64(s.fields.len() as u64);
     for (fname, fty) in &s.fields {
         h.write_str(fname);
@@ -260,6 +361,8 @@ fn hash_enum_decl(h: &mut DomainHasher, e: &EnumDecl) {
     h.write_bool(e.is_pub);
     h.write_str(&e.crate_name);
     h.write_str(&e.name);
+    hash_strs(h, &e.type_params);
+    hash_opt_str(h, e.mono_origin.as_deref());
     h.write_u64(e.variants.len() as u64);
     for v in &e.variants {
         h.write_str(&v.name);
@@ -317,12 +420,14 @@ fn hash_type_alias(h: &mut DomainHasher, ta: &TypeAlias) {
 /// - `crate_name`
 /// - `cap_policy_hash(allowed_effects)`
 /// - `dep_abi_hashes` in deterministic `BTreeMap` order
-/// - `pub` functions' contracts (NEVER their bodies!)
+/// - `pub` functions' contracts (bodies only for generic templates, which downstream crates
+///   instantiate), and `pub extern` signatures
+/// - `DropDecl` effects of exposed types (bodies only when the drop is generic)
 /// - `pub` structs (with field types & defaults), `pub` enums (with explicit discriminants),
 ///   `pub` resources, `pub` consts, and `pub` type aliases in deterministic `BTreeMap` order.
 ///
-/// Editing a private function (or any function body without changing its contract) MUST NOT
-/// change `crate_abi_hash`.
+/// Editing a non-generic function body without changing its contract does not change
+/// `crate_abi_hash`, unless the body belongs to a generic drop of an exposed type.
 pub fn crate_abi_hash(
     crate_name: &str,
     prog: &Program,
@@ -363,7 +468,24 @@ pub fn crate_abi_hash(
         h.write_u64(fns.len() as u64);
         for f in fns {
             h.write_str(&contract_hash(f));
+            if !f.type_params.is_empty() {
+                h.write_str(&fn_body_hash(f, &mut abi_refs));
+            }
         }
+    }
+
+    let mut pub_externs: BTreeSet<(&str, String)> = BTreeSet::new();
+    for f in &prog.extern_fns {
+        if f.is_pub && belongs_to_crate(&f.crate_name, crate_name) {
+            pub_externs.insert((f.name.as_str(), extern_contract_hash(f)));
+            collect_extern_sig_refs(f, &mut abi_refs);
+        }
+    }
+    h.write_tag("PUB_EXTERNS");
+    h.write_u64(pub_externs.len() as u64);
+    for (name, digest) in pub_externs {
+        h.write_str(name);
+        h.write_str(&digest);
     }
 
     // pub structs
@@ -371,6 +493,7 @@ pub fn crate_abi_hash(
     for s in &prog.structs {
         if s.is_pub && belongs_to_crate(&s.crate_name, crate_name) {
             pub_structs.entry(s.name.as_str()).or_default().push(s);
+            abi_refs.types.insert(s.name.clone());
             for (_, fty) in &s.fields {
                 collect_type_refs(fty, &mut abi_refs);
             }
@@ -396,6 +519,7 @@ pub fn crate_abi_hash(
     for e in &prog.enums {
         if e.is_pub && belongs_to_crate(&e.crate_name, crate_name) {
             pub_enums.entry(e.name.as_str()).or_default().push(e);
+            abi_refs.types.insert(e.name.clone());
             for v in &e.variants {
                 if let Some(pty) = &v.payload {
                     collect_type_refs(pty, &mut abi_refs);
@@ -473,7 +597,7 @@ pub fn crate_abi_hash(
     }
 
     h.write_tag("ABI_TRANSITIVE_REFS");
-    expand_and_hash_symbol_refs(prog, &mut h, &mut abi_refs);
+    expand_and_hash_symbol_refs(prog, &mut h, &mut abi_refs, Closure::Abi);
 
     h.finish_hex()
 }
@@ -482,8 +606,7 @@ pub fn crate_abi_hash(
 #[derive(Default)]
 struct SymbolRefs {
     callees: BTreeSet<String>,
-    structs: BTreeSet<String>,
-    enums: BTreeSet<String>,
+    types: BTreeSet<String>,
     resources: BTreeSet<String>,
     explicit_consts: BTreeSet<String>,
     free_vars: BTreeSet<String>,
@@ -491,17 +614,34 @@ struct SymbolRefs {
 
 fn collect_type_refs(ty: &Type, refs: &mut SymbolRefs) {
     match ty {
-        Type::I64 | Type::U8 | Type::Bool | Type::Unit => {}
+        Type::I64
+        | Type::U8
+        | Type::I8
+        | Type::I16
+        | Type::I32
+        | Type::U16
+        | Type::U32
+        | Type::U64
+        | Type::Usize
+        | Type::F32
+        | Type::F64
+        | Type::Bool
+        | Type::Unit
+        | Type::TypeParam(_)
+        | Type::Infer => {}
         Type::Array(elem, _) | Type::Slice(elem) => collect_type_refs(elem, refs),
         Type::NamedArray(elem, const_name) => {
             refs.explicit_consts.insert(const_name.clone());
             collect_type_refs(elem, refs);
         }
-        Type::Struct(name) => {
-            refs.structs.insert(name.clone());
+        Type::Struct(name) | Type::Enum(name) => {
+            refs.types.insert(name.clone());
         }
-        Type::Enum(name) => {
-            refs.enums.insert(name.clone());
+        Type::Generic { name, args } => {
+            refs.types.insert(name.clone());
+            for arg in args {
+                collect_type_refs(arg, refs);
+            }
         }
         Type::Resource { name, .. } => {
             refs.resources.insert(name.clone());
@@ -511,7 +651,15 @@ fn collect_type_refs(ty: &Type, refs: &mut SymbolRefs) {
 
 fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &mut SymbolRefs) {
     match &e.kind {
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Unit => {}
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Unit => {}
+        ExprKind::Cast(x, ty) => {
+            collect_type_refs(ty, refs);
+            collect_expr_refs(x, env, refs);
+        }
         ExprKind::Var(v) => {
             if !env.contains_key(v) {
                 refs.free_vars.insert(v.clone());
@@ -522,8 +670,15 @@ fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &mut SymbolR
             collect_expr_refs(r, env, refs);
         }
         ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) => collect_expr_refs(x, env, refs),
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call {
+            callee,
+            args,
+            type_args,
+        } => {
             refs.callees.insert(callee.clone());
+            for ty in type_args {
+                collect_type_refs(ty, refs);
+            }
             for a in args {
                 collect_expr_refs(a, env, refs);
             }
@@ -544,8 +699,15 @@ fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &mut SymbolR
             collect_expr_refs(a, env, refs);
             collect_expr_refs(i, env, refs);
         }
-        ExprKind::StructLit { name, fields } => {
-            refs.structs.insert(name.clone());
+        ExprKind::StructLit {
+            name,
+            fields,
+            type_args,
+        } => {
+            refs.types.insert(name.clone());
+            for ty in type_args {
+                collect_type_refs(ty, refs);
+            }
             for (_, v) in fields {
                 collect_expr_refs(v, env, refs);
             }
@@ -553,9 +715,13 @@ fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &mut SymbolR
         ExprKind::EnumVariant {
             enum_name,
             payload,
+            type_args,
             ..
         } => {
-            refs.enums.insert(enum_name.clone());
+            refs.types.insert(enum_name.clone());
+            for ty in type_args {
+                collect_type_refs(ty, refs);
+            }
             if let Some(p) = payload {
                 collect_expr_refs(p, env, refs);
             }
@@ -596,6 +762,27 @@ fn collect_fn_sig_refs(f: &FnDecl, refs: &mut SymbolRefs) {
     for ens in &f.ensures {
         collect_expr_refs(ens, &ens_env, refs);
     }
+}
+
+fn collect_extern_sig_refs(f: &ExternFnDecl, refs: &mut SymbolRefs) {
+    let mut env = HashMap::new();
+    for (idx, p) in f.params.iter().enumerate() {
+        let sym = format!("$p{}", idx);
+        env.insert(p.name.clone(), sym.clone());
+        collect_type_refs(&p.ty, refs);
+        if let Some(r) = &p.refinement {
+            let mut renv = env.clone();
+            renv.insert("v".to_string(), sym);
+            collect_expr_refs(r, &renv, refs);
+        }
+    }
+    collect_type_refs(&f.ret_ty, refs);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closure {
+    Proof,
+    Abi,
 }
 
 mod sealed {
@@ -644,10 +831,15 @@ impl ProofUnitContext for BTreeMap<String, String> {}
 
 fn hash_program_context(prog: &Program, h: &mut DomainHasher, refs: &mut SymbolRefs) {
     h.write_tag("context:program");
-    expand_and_hash_symbol_refs(prog, h, refs);
+    expand_and_hash_symbol_refs(prog, h, refs, Closure::Proof);
 }
 
-fn expand_and_hash_symbol_refs(prog: &Program, h: &mut DomainHasher, refs: &mut SymbolRefs) {
+fn expand_and_hash_symbol_refs(
+    prog: &Program,
+    h: &mut DomainHasher,
+    refs: &mut SymbolRefs,
+    closure: Closure,
+) {
     // Index functions and definitions by unqualified name AND qualified `crate::name`
     // in deterministic BTreeMaps.
     let mut fn_by_name: BTreeMap<String, Vec<&FnDecl>> = BTreeMap::new();
@@ -657,6 +849,24 @@ fn expand_and_hash_symbol_refs(prog: &Program, h: &mut DomainHasher, refs: &mut 
             let qual = format!("{}::{}", func.crate_name, func.name);
             fn_by_name.entry(qual).or_default().push(func);
         }
+    }
+    let mut extern_by_name: BTreeMap<String, Vec<&ExternFnDecl>> = BTreeMap::new();
+    for ext in &prog.extern_fns {
+        extern_by_name
+            .entry(ext.name.clone())
+            .or_default()
+            .push(ext);
+        if !ext.crate_name.is_empty() {
+            let qual = format!("{}::{}", ext.crate_name, ext.name);
+            extern_by_name.entry(qual).or_default().push(ext);
+        }
+    }
+    let mut drop_map: BTreeMap<&str, Vec<&DropDecl>> = BTreeMap::new();
+    for d in &prog.drops {
+        drop_map
+            .entry(last_segment(&d.type_name))
+            .or_default()
+            .push(d);
     }
     let mut struct_map: BTreeMap<String, Vec<&StructDecl>> = BTreeMap::new();
     for s in &prog.structs {
@@ -713,8 +923,9 @@ fn expand_and_hash_symbol_refs(prog: &Program, h: &mut DomainHasher, refs: &mut 
     // structs (fields AND defaults — so callees inside struct defaults are collected BEFORE
     // hashing `CALLEES`!), enums (variant payloads), consts, and type aliases.
     let mut visited_callees: BTreeSet<String> = BTreeSet::new();
-    let mut visited_structs: BTreeSet<String> = BTreeSet::new();
-    let mut visited_enums: BTreeSet<String> = BTreeSet::new();
+    let mut visited_types: BTreeSet<String> = BTreeSet::new();
+    let mut drop_digests: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut template_digests: BTreeSet<(String, String)> = BTreeSet::new();
     let mut visited_consts: BTreeSet<String> = BTreeSet::new();
     let mut visited_aliases: BTreeSet<String> = BTreeSet::new();
     let mut ref_aliases: BTreeSet<String> = BTreeSet::new();
@@ -742,56 +953,55 @@ fn expand_and_hash_symbol_refs(prog: &Program, h: &mut DomainHasher, refs: &mut 
             if let Some(matches) = fn_by_name.get(&callee) {
                 for cf in matches {
                     collect_fn_sig_refs(cf, refs);
+                    if closure == Closure::Abi && !cf.type_params.is_empty() {
+                        let digest = fn_body_hash(cf, refs);
+                        template_digests.insert((callee.clone(), digest));
+                    }
+                }
+            }
+            if let Some(matches) = extern_by_name.get(&callee) {
+                for ext in matches {
+                    collect_extern_sig_refs(ext, refs);
                 }
             }
         }
 
-        let pending_structs: Vec<String> = refs
-            .structs
+        let pending_types: Vec<String> = refs
+            .types
             .iter()
-            .filter(|name| !visited_structs.contains(*name))
+            .filter(|name| !visited_types.contains(*name))
             .cloned()
             .collect();
-        for sname in pending_structs {
-            visited_structs.insert(sname.clone());
+        for tname in pending_types {
+            visited_types.insert(tname.clone());
             progressed = true;
-            if let Some(decls) = struct_map.get(sname.as_str()) {
+            if let Some(decls) = struct_map.get(tname.as_str()) {
                 for s in decls {
                     for (_, fty) in &s.fields {
                         collect_type_refs(fty, refs);
                     }
-                    for def in &s.defaults {
-                        if let Some(expr) = def {
-                            collect_expr_refs(expr, &empty_env, refs);
-                        }
+                    for expr in s.defaults.iter().flatten() {
+                        collect_expr_refs(expr, &empty_env, refs);
                     }
                 }
             }
-            if alias_map.contains_key(sname.as_str()) {
-                ref_aliases.insert(sname);
-            }
-        }
-
-        let pending_enums: Vec<String> = refs
-            .enums
-            .iter()
-            .filter(|name| !visited_enums.contains(*name))
-            .cloned()
-            .collect();
-        for ename in pending_enums {
-            visited_enums.insert(ename.clone());
-            progressed = true;
-            if let Some(decls) = enum_map.get(ename.as_str()) {
+            if let Some(decls) = enum_map.get(tname.as_str()) {
                 for e in decls {
-                    for v in &e.variants {
-                        if let Some(pty) = &v.payload {
-                            collect_type_refs(pty, refs);
-                        }
+                    for pty in e.variants.iter().filter_map(|v| v.payload.as_ref()) {
+                        collect_type_refs(pty, refs);
                     }
                 }
             }
-            if alias_map.contains_key(ename.as_str()) {
-                ref_aliases.insert(ename);
+            if let Some(drops) = drop_map.get(last_segment(&tname)) {
+                for d in drops {
+                    let with_body = closure == Closure::Proof || !d.type_params.is_empty();
+                    refs.types.insert(d.type_name.clone());
+                    let digest = drop_decl_hash(d, with_body, refs);
+                    drop_digests.insert((d.type_name.clone(), digest));
+                }
+            }
+            if alias_map.contains_key(tname.as_str()) {
+                ref_aliases.insert(tname);
             }
         }
 
@@ -853,6 +1063,16 @@ fn expand_and_hash_symbol_refs(prog: &Program, h: &mut DomainHasher, refs: &mut 
     h.write_tag("CALLEES");
     h.write_u64(refs.callees.len() as u64);
     for callee in &refs.callees {
+        if let Some(externs) = extern_by_name.get(callee) {
+            h.write_tag("callee_extern");
+            h.write_str(callee);
+            let digests: BTreeSet<String> =
+                externs.iter().map(|e| extern_contract_hash(e)).collect();
+            h.write_u64(digests.len() as u64);
+            for digest in digests {
+                h.write_str(&digest);
+            }
+        }
         if let Some(matches) = fn_by_name.get(callee) {
             h.write_tag("callee_contract");
             h.write_str(callee);
@@ -866,6 +1086,8 @@ fn expand_and_hash_symbol_refs(prog: &Program, h: &mut DomainHasher, refs: &mut 
             for cf in sorted {
                 h.write_str(&contract_hash(cf));
             }
+        } else if extern_by_name.contains_key(callee) {
+            continue;
         } else if is_builtin_callee(callee) {
             h.write_tag("callee_builtin");
             h.write_str(callee);
@@ -876,44 +1098,40 @@ fn expand_and_hash_symbol_refs(prog: &Program, h: &mut DomainHasher, refs: &mut 
         }
     }
 
-    // Hash referenced structs in deterministic BTreeMap/BTreeSet order.
-    h.write_tag("REF_STRUCTS");
-    h.write_u64(refs.structs.len() as u64);
-    for sname in &refs.structs {
-        h.write_str(sname);
-        if let Some(decls) = struct_map.get(sname.as_str()) {
-            let mut sorted = decls.clone();
-            sorted.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
-            h.write_bool(true);
-            h.write_u64(sorted.len() as u64);
-            for s in sorted {
-                hash_struct_decl(h, s);
+    h.write_tag("REF_TYPES");
+    h.write_u64(refs.types.len() as u64);
+    for tname in &refs.types {
+        h.write_str(tname);
+        let mut structs = struct_map.get(tname.as_str()).cloned().unwrap_or_default();
+        structs.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+        let mut enums = enum_map.get(tname.as_str()).cloned().unwrap_or_default();
+        enums.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+        h.write_u64(structs.len() as u64);
+        for s in &structs {
+            hash_struct_decl(h, s);
+        }
+        h.write_u64(enums.len() as u64);
+        for e in &enums {
+            hash_enum_decl(h, e);
+        }
+        if structs.is_empty() && enums.is_empty() {
+            if alias_map.contains_key(tname.as_str()) {
+                h.write_str("ALIAS");
+            } else {
+                h.write_str(&format!("UNRESOLVED_TYPE:{}", tname));
             }
-        } else if alias_map.contains_key(sname.as_str()) {
-            h.write_bool(false);
-            h.write_str("ALIAS");
-        } else {
-            h.write_bool(false);
-            h.write_str(&format!("UNRESOLVED_STRUCT:{}", sname));
         }
     }
 
-    // Hash referenced enums (with explicit i64 discriminants).
-    h.write_tag("REF_ENUMS");
-    h.write_u64(refs.enums.len() as u64);
-    for ename in &refs.enums {
-        h.write_str(ename);
-        if let Some(decls) = enum_map.get(ename.as_str()) {
-            let mut sorted = decls.clone();
-            sorted.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
-            h.write_bool(true);
-            h.write_u64(sorted.len() as u64);
-            for e in sorted {
-                hash_enum_decl(h, e);
-            }
-        } else {
-            h.write_bool(false);
-            h.write_str(&format!("UNRESOLVED_ENUM:{}", ename));
+    for (tag, digests) in [
+        ("REF_DROPS", &drop_digests),
+        ("TEMPLATE_BODIES", &template_digests),
+    ] {
+        h.write_tag(tag);
+        h.write_u64(digests.len() as u64);
+        for (name, digest) in digests {
+            h.write_str(name);
+            h.write_str(digest);
         }
     }
 
@@ -1287,6 +1505,15 @@ fn hash_expr(h: &mut DomainHasher, e: &Expr, env: &HashMap<String, String>) {
             h.write_str(s);
         }
         ExprKind::Unit => h.write_tag("expr:unit"),
+        ExprKind::Float(bits) => {
+            h.write_tag("expr:float");
+            h.write_u64(*bits);
+        }
+        ExprKind::Cast(x, ty) => {
+            h.write_tag("expr:cast");
+            hash_type(h, ty);
+            hash_expr(h, x, env);
+        }
         ExprKind::Var(v) => {
             h.write_tag("expr:var");
             hash_var_ref(h, v, env);
@@ -1305,9 +1532,14 @@ fn hash_expr(h: &mut DomainHasher, e: &Expr, env: &HashMap<String, String>) {
             });
             hash_expr(h, x, env);
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call {
+            callee,
+            args,
+            type_args,
+        } => {
             h.write_tag("expr:call");
             h.write_str(callee);
+            hash_types(h, type_args);
             h.write_u64(args.len() as u64);
             for a in args {
                 hash_expr(h, a, env);
@@ -1335,9 +1567,14 @@ fn hash_expr(h: &mut DomainHasher, e: &Expr, env: &HashMap<String, String>) {
             hash_expr(h, a, env);
             hash_expr(h, i, env);
         }
-        ExprKind::StructLit { name, fields } => {
+        ExprKind::StructLit {
+            name,
+            fields,
+            type_args,
+        } => {
             h.write_tag("expr:struct_lit");
             h.write_str(name);
+            hash_types(h, type_args);
             h.write_u64(fields.len() as u64);
             for (k, v) in fields {
                 h.write_str(k);
@@ -1353,9 +1590,11 @@ fn hash_expr(h: &mut DomainHasher, e: &Expr, env: &HashMap<String, String>) {
             enum_name,
             variant,
             payload,
+            type_args,
         } => {
             h.write_tag("expr:enum_variant");
             h.write_str(enum_name);
+            hash_types(h, type_args);
             h.write_str(variant);
             if let Some(p) = payload {
                 h.write_bool(true);
@@ -1465,7 +1704,7 @@ fn collect_stmt_callees(s: &Stmt, out: &mut BTreeSet<String>) {
 
 fn collect_callees(e: &Expr, out: &mut BTreeSet<String>) {
     match &e.kind {
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             out.insert(callee.clone());
             for a in args {
                 collect_callees(a, out);
@@ -1478,7 +1717,8 @@ fn collect_callees(e: &Expr, out: &mut BTreeSet<String>) {
         ExprKind::UnOp(_, x)
         | ExprKind::FieldAccess(x, _)
         | ExprKind::ArrayRepeat(x, _)
-        | ExprKind::ArrayRepeatConst(x, _) => collect_callees(x, out),
+        | ExprKind::ArrayRepeatConst(x, _)
+        | ExprKind::Cast(x, _) => collect_callees(x, out),
         ExprKind::ArrayLit(xs) => {
             for x in xs {
                 collect_callees(x, out);
@@ -1499,6 +1739,7 @@ fn collect_callees(e: &Expr, out: &mut BTreeSet<String>) {
             }
         }
         ExprKind::Int(_)
+        | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Unit
@@ -1792,6 +2033,8 @@ mod tests {
             enums: Vec::new(),
             type_aliases: Vec::new(),
             functions: Vec::new(),
+            drops: Vec::new(),
+            extern_fns: Vec::new(),
         }
     }
 
@@ -1814,6 +2057,9 @@ mod tests {
             ensures: vec![binop_expr(BinOp::Ge, var_expr("ret"), int_expr(0))],
             decreases: None,
             body,
+            type_params: Vec::new(),
+            mono_origin: None,
+            is_extern_c: false,
             span: sp(),
         }
     }
@@ -1908,6 +2154,8 @@ mod tests {
             ],
             defaults: vec![Some(int_expr(0)), None],
             span: sp(),
+            type_params: Vec::new(),
+            mono_origin: None,
         });
         prog.enums.push(EnumDecl {
             is_pub: true,
@@ -1926,6 +2174,8 @@ mod tests {
                 },
             ],
             span: sp(),
+            type_params: Vec::new(),
+            mono_origin: None,
         });
         prog.resources.push(ResourceDecl {
             is_pub: true,
@@ -1994,20 +2244,31 @@ mod tests {
 
         // 3. Editing pub fn contract MUST invalidate crate_abi_hash!
         let mut p_pub_contract = prog.clone();
-        p_pub_contract.functions[0]
-            .requires
-            .push(binop_expr(BinOp::Lt, var_expr("x"), int_expr(100)));
-        assert_ne!(base, crate_abi_hash("net", &p_pub_contract, &deps, Some(&effs)));
+        p_pub_contract.functions[0].requires.push(binop_expr(
+            BinOp::Lt,
+            var_expr("x"),
+            int_expr(100),
+        ));
+        assert_ne!(
+            base,
+            crate_abi_hash("net", &p_pub_contract, &deps, Some(&effs))
+        );
 
         // 4. Editing pub struct default MUST invalidate crate_abi_hash!
         let mut p_struct_def = prog.clone();
         p_struct_def.structs[0].defaults[0] = Some(int_expr(64));
-        assert_ne!(base, crate_abi_hash("net", &p_struct_def, &deps, Some(&effs)));
+        assert_ne!(
+            base,
+            crate_abi_hash("net", &p_struct_def, &deps, Some(&effs))
+        );
 
         // 5. Editing pub enum discriminant MUST invalidate crate_abi_hash!
         let mut p_enum_disc = prog.clone();
         p_enum_disc.enums[0].variants[1].discriminant = 18;
-        assert_ne!(base, crate_abi_hash("net", &p_enum_disc, &deps, Some(&effs)));
+        assert_ne!(
+            base,
+            crate_abi_hash("net", &p_enum_disc, &deps, Some(&effs))
+        );
 
         // 6. Editing pub const MUST invalidate crate_abi_hash!
         let mut p_const = prog.clone();
@@ -2056,17 +2317,24 @@ mod tests {
                 },
             ],
             span: sp(),
+            type_params: Vec::new(),
+            mono_origin: None,
         });
         prog.structs.push(StructDecl {
             is_pub: false,
             crate_name: "app".to_string(),
             name: "Frame".to_string(),
             fields: vec![
-                ("buf".to_string(), Type::NamedArray(Box::new(Type::U8), "BUF_N".to_string())),
+                (
+                    "buf".to_string(),
+                    Type::NamedArray(Box::new(Type::U8), "BUF_N".to_string()),
+                ),
                 ("status".to_string(), Type::Enum("Status".to_string())),
             ],
             defaults: vec![None, None],
             span: sp(),
+            type_params: Vec::new(),
+            mono_origin: None,
         });
 
         let helper = sample_fn(
@@ -2112,7 +2380,10 @@ mod tests {
                         ty: Type::NamedArray(Box::new(Type::U8), "BUF_N".to_string()),
                         refinement: None,
                         value: Expr {
-                            kind: ExprKind::ArrayRepeatConst(Box::new(int_expr(0)), "BUF_N".to_string()),
+                            kind: ExprKind::ArrayRepeatConst(
+                                Box::new(int_expr(0)),
+                                "BUF_N".to_string(),
+                            ),
                             span: sp(),
                         },
                     },
@@ -2127,6 +2398,7 @@ mod tests {
                                 enum_name: "Status".to_string(),
                                 variant: "Ok".to_string(),
                                 payload: None,
+                                type_args: Vec::new(),
                             },
                             span: sp(),
                         },
@@ -2141,15 +2413,20 @@ mod tests {
                                 kind: ExprKind::Call {
                                     callee: "min".to_string(),
                                     args: vec![int_expr(1), int_expr(2)],
+                                    type_args: Vec::new(),
                                 },
                                 span: sp(),
                             }],
+                            type_args: Vec::new(),
                         },
                         span: sp(),
                     }),
                     span: sp(),
                 },
             ],
+            type_params: Vec::new(),
+            mono_origin: None,
+            is_extern_c: false,
             span: sp(),
         };
         prog.functions.push(helper);
@@ -2184,6 +2461,7 @@ mod tests {
                     kind: ExprKind::Call {
                         callee: "missing_a".to_string(),
                         args: vec![],
+                        type_args: Vec::new(),
                     },
                     span: sp(),
                 }),
@@ -2195,6 +2473,7 @@ mod tests {
             kind: ExprKind::Call {
                 callee: "missing_b".to_string(),
                 args: vec![],
+                type_args: Vec::new(),
             },
             span: sp(),
         });
@@ -2207,6 +2486,7 @@ mod tests {
             kind: ExprKind::Call {
                 callee: "min".to_string(),
                 args: vec![int_expr(1), int_expr(2)],
+                type_args: Vec::new(),
             },
             span: sp(),
         });
@@ -2330,6 +2610,8 @@ mod tests {
             fields: vec![("b".to_string(), Type::Struct("NodeB".to_string()))],
             defaults: vec![None],
             span: sp(),
+            type_params: Vec::new(),
+            mono_origin: None,
         });
         prog.structs.push(StructDecl {
             is_pub: false,
@@ -2338,6 +2620,8 @@ mod tests {
             fields: vec![("a".to_string(), Type::Struct("NodeA".to_string()))],
             defaults: vec![None],
             span: sp(),
+            type_params: Vec::new(),
+            mono_origin: None,
         });
 
         let mut f1 = sample_fn(
@@ -2377,7 +2661,10 @@ mod tests {
         let h1 = proof_unit_hash(&f1, &prog);
         let h2 = proof_unit_hash(&f2, &prog);
         assert_eq!(h1.len(), 64);
-        assert_ne!(h1, h2, "nested field path ['a','b'] must differ from ['ab']");
+        assert_ne!(
+            h1, h2,
+            "nested field path ['a','b'] must differ from ['ab']"
+        );
     }
 
     #[test]
@@ -2446,6 +2733,7 @@ mod tests {
                                             kind: ExprKind::Call {
                                                 callee: arm_callee.to_string(),
                                                 args: vec![int_expr(1)],
+                                                type_args: Vec::new(),
                                             },
                                             span: sp(),
                                         }),
@@ -2460,6 +2748,7 @@ mod tests {
                                             kind: ExprKind::Call {
                                                 callee: "helper_b".to_string(),
                                                 args: vec![var_expr("x")],
+                                                type_args: Vec::new(),
                                             },
                                             span: sp(),
                                         }),
@@ -2494,10 +2783,15 @@ mod tests {
 
         // Editing the contract of a callee invoked inside a LetMatch arm MUST invalidate hash!
         let mut prog_edited = prog.clone();
-        prog_edited.functions[0]
-            .ensures
-            .push(binop_expr(BinOp::Lt, var_expr("ret"), int_expr(100)));
-        assert_ne!(proof_unit_hash(&f1, &prog), proof_unit_hash(&f1, &prog_edited));
+        prog_edited.functions[0].ensures.push(binop_expr(
+            BinOp::Lt,
+            var_expr("ret"),
+            int_expr(100),
+        ));
+        assert_ne!(
+            proof_unit_hash(&f1, &prog),
+            proof_unit_hash(&f1, &prog_edited)
+        );
     }
 
     #[test]
@@ -2522,10 +2816,13 @@ mod tests {
                 kind: ExprKind::Call {
                     callee: "default_port".to_string(),
                     args: vec![int_expr(0)],
+                    type_args: Vec::new(),
                 },
                 span: sp(),
             })],
             span: sp(),
+            type_params: Vec::new(),
+            mono_origin: None,
         });
 
         let mut user = sample_fn(
@@ -2554,9 +2851,11 @@ mod tests {
         // Editing `default_port`'s contract (`ens`) MUST invalidate `user`'s proof hash because
         // `default_port` is called inside `Config`'s default expression!
         let mut prog_contract_edit = prog.clone();
-        prog_contract_edit.functions[0]
-            .ensures
-            .push(binop_expr(BinOp::Le, var_expr("ret"), int_expr(65535)));
+        prog_contract_edit.functions[0].ensures.push(binop_expr(
+            BinOp::Le,
+            var_expr("ret"),
+            int_expr(65535),
+        ));
         assert_ne!(
             base_proof,
             proof_unit_hash(&user, &prog_contract_edit),
@@ -2592,6 +2891,8 @@ mod tests {
                 },
             ],
             span: sp(),
+            type_params: Vec::new(),
+            mono_origin: None,
         });
         let helper = sample_fn(
             "lib",
@@ -2612,10 +2913,13 @@ mod tests {
                 kind: ExprKind::Call {
                     callee: "def_val".to_string(),
                     args: vec![int_expr(0)],
+                    type_args: Vec::new(),
                 },
                 span: sp(),
             })],
             span: sp(),
+            type_params: Vec::new(),
+            mono_origin: None,
         });
         let mut pub_fn = sample_fn(
             "lib",
@@ -2637,6 +2941,7 @@ mod tests {
                     enum_name: "Mode".to_string(),
                     variant: "Fast".to_string(),
                     payload: None,
+                    type_args: Vec::new(),
                 },
                 span: sp(),
             },
@@ -2666,9 +2971,11 @@ mod tests {
 
         // Editing contract of function called by pub struct default MUST invalidate crate_abi_hash.
         let mut p_helper_contract = prog.clone();
-        p_helper_contract.functions[0]
-            .ensures
-            .push(binop_expr(BinOp::Lt, var_expr("ret"), int_expr(50)));
+        p_helper_contract.functions[0].ensures.push(binop_expr(
+            BinOp::Lt,
+            var_expr("ret"),
+            int_expr(50),
+        ));
         assert_ne!(base, crate_abi_hash("lib", &p_helper_contract, &deps, None));
     }
 
@@ -2682,6 +2989,8 @@ mod tests {
             fields: vec![("dx".to_string(), Type::I64)],
             defaults: vec![Some(int_expr(0))],
             span: sp(),
+            type_params: Vec::new(),
+            mono_origin: None,
         });
         prog.enums.push(EnumDecl {
             is_pub: true,
@@ -2700,6 +3009,8 @@ mod tests {
                 },
             ],
             span: sp(),
+            type_params: Vec::new(),
+            mono_origin: None,
         });
 
         let deps = BTreeMap::new();
@@ -2750,13 +3061,16 @@ mod tests {
                                                     kind: ExprKind::Call {
                                                         callee: callee_in_payload.to_string(),
                                                         args: vec![var_expr("x")],
+                                                        type_args: Vec::new(),
                                                     },
                                                     span: sp(),
                                                 },
                                             )],
+                                            type_args: Vec::new(),
                                         },
                                         span: sp(),
                                     })),
+                                    type_args: Vec::new(),
                                 },
                                 span: sp(),
                             },
@@ -2773,6 +3087,7 @@ mod tests {
                                             enum_name: "Event".to_string(),
                                             variant: "Move".to_string(),
                                             payload: None,
+                                            type_args: Vec::new(),
                                         },
                                         span: sp(),
                                     }),
@@ -2893,6 +3208,7 @@ mod tests {
                         kind: ExprKind::Call {
                             callee: callee.to_string(),
                             args: vec![int_expr(1)],
+                            type_args: Vec::new(),
                         },
                         span: sp(),
                     }),
@@ -2903,7 +3219,10 @@ mod tests {
         let f_fs = make_call("fs.open");
         let f_net = make_call("net.connect");
         let empty = empty_program();
-        assert_ne!(proof_unit_hash(&f_fs, &empty), proof_unit_hash(&f_net, &empty));
+        assert_ne!(
+            proof_unit_hash(&f_fs, &empty),
+            proof_unit_hash(&f_net, &empty)
+        );
     }
 
     #[test]
@@ -2925,7 +3244,10 @@ mod tests {
             .expect_err("clear() with '..' must fail with InvalidInput");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(dir.exists(), "parent dir must not be deleted");
-        assert!(sentinel.is_file(), "sentinel file in parent dir must remain intact");
+        assert!(
+            sentinel.is_file(),
+            "sentinel file in parent dir must remain intact"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3022,11 +3344,18 @@ mod tests {
 
         let f_none = make_fn("x", None);
         let f_dec_x = make_fn("x", Some(var_expr("x")));
-        let f_dec_x_plus_1 = make_fn("x", Some(binop_expr(BinOp::Add, var_expr("x"), int_expr(1))));
+        let f_dec_x_plus_1 = make_fn(
+            "x",
+            Some(binop_expr(BinOp::Add, var_expr("x"), int_expr(1))),
+        );
         let f_dec_renamed = make_fn("n", Some(var_expr("n")));
         let f_dec_const = make_fn(
             "x",
-            Some(binop_expr(BinOp::Add, var_expr("x"), var_expr("DEC_OFFSET"))),
+            Some(binop_expr(
+                BinOp::Add,
+                var_expr("x"),
+                var_expr("DEC_OFFSET"),
+            )),
         );
 
         let cap = cap_policy_hash(None);
@@ -3070,6 +3399,236 @@ mod tests {
         assert_ne!(
             crate_abi_hash("term", &prog_base, &deps, None),
             crate_abi_hash("term", &prog_const_changed, &deps, None)
+        );
+    }
+}
+
+#[cfg(test)]
+mod phase2_tests {
+    use super::*;
+    use word_ast::parser::Parser;
+
+    fn parse(src: &str) -> Program {
+        word_ast::lexer::tokenize(src)
+            .and_then(|tokens| Parser::new(tokens).parse_program())
+            .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"))
+    }
+
+    fn unit(src: &str) -> String {
+        let prog = parse(src);
+        let f = prog
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .expect("main");
+        proof_unit_hash(f, &prog)
+    }
+
+    fn abi(src: &str) -> String {
+        crate_abi_hash("", &parse(src), &BTreeMap::new(), None)
+    }
+
+    fn contract(src: &str) -> String {
+        contract_hash(&parse(src).functions[0])
+    }
+
+    fn assert_all_distinct(hashes: &[String]) {
+        let set: BTreeSet<&String> = hashes.iter().collect();
+        assert_eq!(set.len(), hashes.len(), "{hashes:?}");
+    }
+
+    #[test]
+    fn ownership_and_numeric_types_are_distinct() {
+        let mut hashes = vec![
+            contract("fn f(x: i64) { }"),
+            contract("fn f(own x: i64) { }"),
+            contract("fn f(view x: i64) { }"),
+            contract("fn f(inout x: i64) { }"),
+        ];
+        for ty in [
+            "u8", "i8", "i16", "i32", "u16", "u32", "u64", "usize", "f32", "f64",
+        ] {
+            hashes.push(contract(&format!("fn f(x: {ty}) {{ }}")));
+        }
+        assert_all_distinct(&hashes);
+    }
+
+    #[test]
+    fn generic_signature_parts_are_distinct() {
+        assert_all_distinct(&[
+            contract("fn f<T>(x: T) -> T { ret x; }"),
+            contract("fn f<U>(x: U) -> U { ret x; }"),
+            contract("fn f<T, U>(x: T) -> T { ret x; }"),
+            contract("struct T { a: i64 } fn f(x: T) -> T { ret x; }"),
+            contract("struct Pair<A, B> { a: A, b: B } fn f(x: Pair<i64, u8>) { }"),
+            contract("struct Pair<A, B> { a: A, b: B } fn f(x: Pair<u8, i64>) { }"),
+        ]);
+        let base = parse("fn f() { }").functions.remove(0);
+        let mut mono = base.clone();
+        mono.mono_origin = Some("g".to_string());
+        let mut exported = base.clone();
+        exported.is_extern_c = true;
+        assert_all_distinct(&[
+            contract_hash(&base),
+            contract_hash(&mono),
+            contract_hash(&exported),
+        ]);
+    }
+
+    #[test]
+    fn float_bits_casts_and_type_args_change_unit_hash() {
+        let body = |e: &str| {
+            unit(&format!(
+                "struct P<T> {{ a: T }} enum E<T> {{ V(T) }} fn g<T>(x: T) -> T {{ ret x; }} \
+                 fn main() {{ let a = {e}; }}"
+            ))
+        };
+        assert_all_distinct(&[
+            body("1.0"),
+            body("1.5"),
+            body("1"),
+            body("1 as i32"),
+            body("1 as u32"),
+            body("g(1)"),
+            body("g::<i64>(1)"),
+            body("g::<u8>(1)"),
+            body("P { a: 1 }"),
+            body("P::<i64> { a: 1 }"),
+            body("E::V(1)"),
+            body("E::<i64>::V(1)"),
+        ]);
+    }
+
+    #[test]
+    fn extern_signature_and_effects_change_caller_hash() {
+        let src = |sig: &str| {
+            format!("extern \"C\" fn c{sig}; fn main() eff {{ ffi }} {{ let a = 1; c(a); }}")
+        };
+        assert_all_distinct(&[
+            unit(&src("(x: i64)")),
+            unit(&src("(x: i32)")),
+            unit(&src("(x: i64) -> i32")),
+            unit(&src("(x: i64) eff { io }")),
+            unit("fn main() eff { ffi } { let a = 1; c(a); }"),
+        ]);
+        assert_eq!(unit(&src("(x: i64)")), unit(&src("(renamed: i64)")));
+    }
+
+    #[test]
+    fn extern_param_type_fields_change_caller_hash() {
+        let src = |field: &str| {
+            format!(
+                "struct S {{ a: {field} }} extern \"C\" fn c(view s: S); \
+                 fn main() eff {{ ffi }} {{ c(x); }}"
+            )
+        };
+        assert_ne!(unit(&src("i64")), unit(&src("i32")));
+    }
+
+    #[test]
+    fn drop_decl_and_transitive_fields_change_unit_hash() {
+        let src = |inner: &str, drop: &str| {
+            format!(
+                "struct Inner {{ a: {inner} }} struct Outer {{ i: Inner }} {drop} \
+                 fn make() -> Outer {{ ret make(); }} fn main() {{ let o = make(); }}"
+            )
+        };
+        let drop = "drop Inner(s) { let k = s.a; }";
+        assert_all_distinct(&[
+            unit(&src("i64", "")),
+            unit(&src("i64", drop)),
+            unit(&src("u8", drop)),
+            unit(&src("i64", "drop Inner(s) eff { io } { let k = s.a; }")),
+            unit(&src("i64", "drop Inner(s) { let k = s.a; let j = k; }")),
+        ]);
+        assert_eq!(
+            unit(&src("i64", drop)),
+            unit(&src("i64", "drop Inner(me) { let z = me.a; }"))
+        );
+        assert_eq!(
+            unit(&src("i64", drop)),
+            unit(&src(
+                "i64",
+                &format!("{drop} struct Z {{ q: i64 }} drop Z(z) {{ }}")
+            ))
+        );
+    }
+
+    #[test]
+    fn drop_body_dependencies_change_unit_hash() {
+        let src = |sig: &str, field: &str| {
+            format!(
+                "struct Log {{ n: {field} }} struct R {{ a: i64 }} \
+                 extern \"C\" fn release{sig}; \
+                 drop R(s) eff {{ ffi }} {{ let l = Log {{ n: 1 }}; release(s.a); }} \
+                 fn main() {{ let r = R {{ a: 1 }}; }}"
+            )
+        };
+        assert_all_distinct(&[
+            unit(&src("(x: i64)", "i64")),
+            unit(&src("(x: i32)", "i64")),
+            unit(&src("(x: i64)", "u8")),
+        ]);
+    }
+
+    #[test]
+    fn enum_payload_of_mentioned_type_changes_unit_hash() {
+        let src = |payload: &str| {
+            format!("enum E {{ V({payload}) }} struct W {{ e: E }} fn main(view w: W) {{ }}")
+        };
+        assert_ne!(unit(&src("i64")), unit(&src("u64")));
+    }
+
+    #[test]
+    fn abi_covers_pub_externs_and_generic_bodies() {
+        assert_all_distinct(&[
+            abi("pub extern \"C\" fn c(x: i64);"),
+            abi("pub extern \"C\" fn c(x: i32);"),
+            abi("pub extern \"C\" fn c(x: i64) eff { io };"),
+            abi(""),
+        ]);
+        let generic = |body: &str, helper: &str| {
+            abi(&format!(
+                "fn h<T>(x: T) -> T {{ {helper} }} pub fn g<T>(x: T) -> T {{ {body} }}"
+            ))
+        };
+        let base = generic("ret h(x);", "ret x;");
+        assert_ne!(base, generic("let y = x; ret h(y);", "ret x;"));
+        assert_ne!(base, generic("ret h(x);", "let y = x; ret y;"));
+        assert_eq!(
+            abi("pub fn f(x: i64) -> i64 { ret x; }"),
+            abi("pub fn f(x: i64) -> i64 { let y = x; ret y; }")
+        );
+    }
+
+    #[test]
+    fn abi_covers_drops_of_pub_types() {
+        let concrete = |eff: &str, body: &str| {
+            abi(&format!(
+                "pub struct S {{ a: i64 }} drop S(s) {eff} {{ {body} }}"
+            ))
+        };
+        assert_ne!(concrete("", ""), abi("pub struct S { a: i64 }"));
+        assert_ne!(concrete("", ""), concrete("eff { io }", ""));
+        assert_eq!(concrete("", ""), concrete("", "let k = s.a;"));
+
+        let generic = |body: &str| {
+            abi(&format!(
+                "pub struct S<T> {{ a: T }} drop S<T>(s) {{ {body} }}"
+            ))
+        };
+        assert_ne!(generic(""), generic("let k = s.a;"));
+        assert_eq!(generic("let k = s.a;"), {
+            abi("pub struct S<T> { a: T } drop S<T>(me) { let z = me.a; }")
+        });
+    }
+
+    #[test]
+    fn collect_fn_callees_sees_through_casts() {
+        let prog = parse("fn main() { let a = g(1) as i32; }");
+        assert_eq!(
+            collect_fn_callees(&prog.functions[0]),
+            vec!["g".to_string()]
         );
     }
 }

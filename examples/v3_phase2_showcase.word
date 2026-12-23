@@ -1,0 +1,153 @@
+// WORD v3 Phase 2 showcase: deterministic Drop, inout/view borrows, sized numerics and
+// floats, monomorphised generics, and the C ABI in both directions.
+//
+//   wordc verify examples/v3_phase2_showcase.word
+//   wordc run    examples/v3_phase2_showcase.word     (macOS arm64)
+//
+// Under `wordc run` the program prints "CBDA" (the drop order) and exits with code 42.
+
+extern "C" {
+    fn abs(x: i32) -> i32 eff {ffi};
+    fn sqrt(x: f64) -> f64 eff {ffi};
+    fn putchar(c: i32) -> i32 eff {ffi};
+}
+
+struct Tracer {
+    tag: i32
+}
+
+drop Tracer(self) eff {ffi} {
+    putchar(self.tag);
+}
+
+fn absorb(own t: Tracer) eff {ffi} {
+}
+
+// Drops run LIFO at the end of each scope; a moved value drops in its new owner.
+fn drop_order() eff {ffi} {
+    let a = Tracer { tag: 65 };
+    let b = Tracer { tag: 66 };
+    if true {
+        let c = Tracer { tag: 67 };
+    }
+    absorb(b);
+    let d = Tracer { tag: 68 };
+}
+
+struct Counter {
+    hits: i32,
+    limit: u16
+}
+
+fn add_two(inout total: i64)
+    req total >= 0 && total <= 100
+    ens total >= 2 && total <= 102
+{
+    total = total + 2;
+}
+
+fn record(inout c: Counter)
+    req c.hits >= 0 && c.hits < 100
+    ens c.hits >= 1 && c.hits <= 100
+{
+    c.hits = c.hits + 1;
+}
+
+fn remaining(view c: Counter) -> i64
+    ens ret >= -2147483648 - 65535 && ret <= 2147483648 + 65535
+{
+    ret (c.limit as i64) - (c.hits as i64);
+}
+
+struct Pair<A, B> {
+    left: A,
+    right: B
+}
+
+enum Maybe<T> {
+    Just(T),
+    Nothing
+}
+
+fn pick<T>(first: bool, a: T, b: T) -> T {
+    if first {
+        ret a;
+    }
+    ret b;
+}
+
+fn or_zero(m: Maybe<u8>) -> i64
+    ens ret >= 0 && ret <= 255
+{
+    match m {
+        Maybe::Just(v) => {
+            ret v as i64;
+        }
+        Maybe::Nothing => {
+            ret 0;
+        }
+    }
+}
+
+fn hypotenuse(a: f64, b: f64) -> f64 eff {ffi} {
+    ret sqrt(a * a + b * b);
+}
+
+fn narrow_widths() -> i64
+    ens ret >= -100000 && ret <= 100000
+{
+    let a: i8 = -3;
+    let b: i16 = 300;
+    let c: u16 = 40000;
+    let d: u32 = 4000000000;
+    let e: u64 = 10;
+    let f: usize = 5;
+    let mixed: i64 = (a as i64) + (b as i64) + (c as i64);
+    if d > 3999999999 && e + 1 == 11 && f * 2 == 10 {
+        ret mixed - 40295;
+    }
+    ret 0;
+}
+
+pub extern "C" fn showcase_add(a: i32, b: i32) -> i64
+    ens ret >= -4294967296 && ret <= 4294967296
+{
+    ret (a as i64) + (b as i64);
+}
+
+fn main() -> i64 eff {ffi} {
+    drop_order();
+    putchar(10);
+
+    // inout scalar and struct, then a shared view.
+    let total: i64 = 0;
+    add_two(total);
+    let counter = Counter { hits: 0, limit: 10 };
+    record(counter);
+    let left: i64 = remaining(counter);
+
+    // Generics with explicit and inferred arguments.
+    let pair = Pair { left: 7 as u8, right: true };
+    let typed: Pair<i32, f32> = Pair { left: 3, right: 1.5 };
+    let inferred: u8 = pick(true, pair.left, 9);
+    let explicit: i32 = pick::<i32>(false, 100, 1);
+    let wrapped: Maybe<u8> = Maybe::Just(inferred);
+
+    // f64, f32 and casts. float -> int truncates and saturates.
+    let h: f64 = hypotenuse(3.0, 4.0);
+    let scaled: f32 = typed.right * 2.0;
+    let magnitude: i32 = abs(-5);
+
+    // 2 + 9 + 7 + 1 + 5 + 3 + 3 + 2 + 5 + 5 = 42
+    let score: i64 = total
+        + left
+        + or_zero(wrapped)
+        + (explicit as i64)
+        + (h as i32 as i64)
+        + (scaled as i32 as i64)
+        + (typed.left as i64)
+        + narrow_widths()
+        + (magnitude as i64)
+        + showcase_add(2, 3);
+    ret score;
+}

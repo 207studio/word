@@ -1,4 +1,5 @@
 pub mod dce;
+mod ffi;
 pub mod graph;
 pub mod manifest;
 pub mod resolve;
