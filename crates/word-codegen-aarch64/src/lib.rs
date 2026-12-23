@@ -1,10 +1,15 @@
 mod abi;
+mod darwin;
+mod linux_rt;
 pub mod macho64;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod native_tests;
 mod num;
+mod rt;
+#[cfg(test)]
+mod runtime_tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -43,6 +48,8 @@ const SYS_CLONE: u64 = 220;
 const SYS_EXECVE: u64 = 221;
 const SYS_MMAP: u64 = 222;
 const SYS_WAIT4: u64 = 260;
+const MSG_NOSIGNAL: u16 = 0x4000;
+const APPLE_LIMIT: &str = "E_TARGET_UNSUPPORTED";
 
 const X0: u32 = 0;
 const X1: u32 = 1;
@@ -448,6 +455,9 @@ struct RuntimeNeeds {
     net_listen: bool,
     net_connect: bool,
     os_exec_sh: bool,
+    env: bool,
+    thread_spawn: bool,
+    thread_join: bool,
 }
 
 impl RuntimeNeeds {
@@ -476,6 +486,12 @@ impl RuntimeNeeds {
                             IntrinsicKind::NetTcpListen => needs.net_listen = true,
                             IntrinsicKind::NetTcpConnect => needs.net_connect = true,
                             IntrinsicKind::OsExecSh => needs.os_exec_sh = true,
+                            IntrinsicKind::OsEnv | IntrinsicKind::OsEnvLen => {
+                                needs.os_rsp = true;
+                                needs.env = true;
+                            }
+                            IntrinsicKind::ThreadSpawn => needs.thread_spawn = true,
+                            IntrinsicKind::ThreadJoin => needs.thread_join = true,
                             _ => {}
                         }
                     }
@@ -625,6 +641,10 @@ struct CodegenAArch64 {
     call_fixups: Vec<(usize, String)>,
     extern_relocs: Vec<Arm64ExternReloc>,
     apple_abi: bool,
+    addr_fixups: Vec<(usize, u32, String)>,
+    runtime_needed: BTreeSet<&'static str>,
+    libsystem: BTreeSet<&'static str>,
+    frame_limit: Option<u32>,
 }
 
 pub fn compile_to_object_artifact(prog: &Program) -> Result<Arm64Artifact, String> {
@@ -639,6 +659,13 @@ pub fn compile_to_object_artifact(prog: &Program) -> Result<Arm64Artifact, Strin
 }
 
 fn object_artifact_from_module(module: &IrModule) -> Result<Arm64Artifact, String> {
+    apple_artifact(module, macho64::ApplePlatform::MacOS)
+}
+
+fn apple_artifact(
+    module: &IrModule,
+    platform: macho64::ApplePlatform,
+) -> Result<Arm64Artifact, String> {
     let has_export = module
         .functions
         .iter()
@@ -649,21 +676,30 @@ fn object_artifact_from_module(module: &IrModule) -> Result<Arm64Artifact, Strin
         );
     }
 
-    if let Some(&kind) = module.used_intrinsics.iter().next() {
-        return Err(format!(
-            "codegen (macho-arm64): syscall/hardware intrinsic '{:?}' is forbidden in Apple Mach-O objects",
-            kind
-        ));
+    for kind in intrinsics_of(module) {
+        let forbidden = matches!(
+            kind,
+            IntrinsicKind::HwOut | IntrinsicKind::HwIn | IntrinsicKind::OsSyscall6
+        ) || (platform == macho64::ApplePlatform::IOS && kind == IntrinsicKind::OsExecSh);
+        if forbidden {
+            return Err(format!(
+                "{}: codegen (macho-arm64): intrinsic '{:?}' is not available on {:?}",
+                APPLE_LIMIT, kind, platform
+            ));
+        }
     }
 
     check_main_return(module, "macho-arm64")?;
 
     let mut cg = CodegenAArch64::new();
     cg.apple_abi = true;
+    cg.limit_thread_frames(module);
     for func in &module.functions {
         cg.compile_fn(func, module, true)?;
     }
+    cg.emit_darwin_runtime()?;
     cg.patch_calls()?;
+    cg.patch_func_addrs()?;
 
     let mut exports = BTreeMap::new();
     for func in &module.functions {
@@ -685,6 +721,12 @@ fn object_artifact_from_module(module: &IrModule) -> Result<Arm64Artifact, Strin
             }
         }
     }
+    if let Some(symbol) = cg.libsystem.iter().find(|s| exports.contains_key(**s)) {
+        return Err(format!(
+            "codegen (macho-arm64): exported symbol '{}' collides with a libSystem symbol the object imports",
+            symbol
+        ));
+    }
     let entry_offset = exports.get("main").copied().unwrap_or(0);
 
     Ok(Arm64Artifact {
@@ -705,6 +747,23 @@ pub fn compile_to_elf_arm64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
         },
     )?;
 
+    elf_from_module(&module)
+}
+
+fn intrinsics_of(module: &IrModule) -> BTreeSet<IntrinsicKind> {
+    module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match i {
+            Inst::Intrinsic { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect()
+}
+
+fn elf_from_module(module: &IrModule) -> Result<Vec<u8>, String> {
     if !module.externs.is_empty() {
         let names: Vec<&str> = module.externs.iter().map(|e| e.name.as_str()).collect();
         return Err(format!(
@@ -712,14 +771,14 @@ pub fn compile_to_elf_arm64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
             names.join(", ")
         ));
     }
-    check_main_return(&module, "elf-arm64")?;
+    check_main_return(module, "elf-arm64")?;
 
     let entry_id = module
         .entry
         .ok_or_else(|| "codegen (elf-arm64): missing entry function 'main'".to_string())?;
     let entry_name = module.functions[entry_id.0 as usize].name.clone();
 
-    for &kind in &module.used_intrinsics {
+    for kind in intrinsics_of(module) {
         if matches!(kind, IntrinsicKind::HwOut | IntrinsicKind::HwIn) {
             return Err(format!(
                 "codegen (elf-arm64): bare-metal hardware intrinsic '{:?}' is forbidden in Linux ELF executables",
@@ -728,8 +787,9 @@ pub fn compile_to_elf_arm64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
         }
     }
 
-    let needs = RuntimeNeeds::scan(&module);
+    let needs = RuntimeNeeds::scan(module);
     let mut cg = CodegenAArch64::new();
+    cg.limit_thread_frames(module);
 
     if needs.os_rsp {
         cg.emit_load_bss_addr(X9);
@@ -761,12 +821,22 @@ pub fn compile_to_elf_arm64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
     if needs.os_exec_sh {
         cg.emit_runtime_os_exec_sh();
     }
+    if needs.env {
+        cg.emit_linux_runtime_env();
+    }
+    if needs.thread_spawn {
+        cg.emit_linux_runtime_thread_spawn();
+    }
+    if needs.thread_join {
+        cg.emit_linux_runtime_thread_join();
+    }
 
     for func in &module.functions {
-        cg.compile_fn(func, &module, false)?;
+        cg.compile_fn(func, module, false)?;
     }
 
     cg.patch_calls()?;
+    cg.patch_func_addrs()?;
 
     let phdr_count: u64 = if needs.os_rsp { 3 } else { 2 };
     let header_size = EHDR_SIZE + PHDR_SIZE * phdr_count;
@@ -831,6 +901,10 @@ impl CodegenAArch64 {
             call_fixups: Vec::new(),
             extern_relocs: Vec::new(),
             apple_abi: false,
+            addr_fixups: Vec::new(),
+            runtime_needed: BTreeSet::new(),
+            libsystem: BTreeSet::new(),
+            frame_limit: None,
         }
     }
 
@@ -1302,6 +1376,12 @@ impl CodegenAArch64 {
         self.code.truncate(start);
 
         let layout = FnLayout::build(func, self.apple_abi)?;
+        if self.frame_limit.is_some_and(|max| layout.frame_size > max) {
+            return Err(format!(
+                "codegen (aarch64): frame of '{}' ({} bytes) can skip the thread stack guard",
+                func.name, layout.frame_size
+            ));
+        }
 
         self.emit_u32(enc_stp_pre(FP, LR, SP, -2));
         self.emit_u32(enc_mov_sp(FP, SP));
@@ -1592,6 +1672,15 @@ impl CodegenAArch64 {
                     self.emit_store_val(*d, X0, layout)?;
                 }
             }
+            Inst::FuncAddr { dst, func: target } => {
+                let name = &module
+                    .functions
+                    .get(target.0 as usize)
+                    .ok_or_else(|| format!("codegen (aarch64): invalid FuncId({})", target.0))?
+                    .name;
+                self.emit_func_addr(X9, name);
+                self.emit_store_val(*dst, X9, layout)?;
+            }
             Inst::MaskU8 { dst, val } => {
                 self.emit_load_val(X9, *val, layout)?;
                 self.emit_u32(enc_and_u8(X9, X9));
@@ -1701,13 +1790,22 @@ impl CodegenAArch64 {
                 kind,
                 args,
             } => {
-                if is_object {
+                let (min, max) = rt::intrinsic_arity(*kind);
+                if args.len() < min || args.len() > max {
                     return Err(format!(
-                        "codegen (macho-arm64): syscall/hardware intrinsic '{:?}' is forbidden in Apple Mach-O objects",
-                        kind
+                        "codegen (aarch64): intrinsic '{:?}' expects {}..={} args, got {}",
+                        kind,
+                        min,
+                        max,
+                        args.len()
                     ));
                 }
-                self.compile_intrinsic(*dst, *dst_len, *kind, args, layout)?;
+                if self.compile_shared_intrinsic(*dst, *kind, args, layout)? {
+                } else if is_object {
+                    self.compile_darwin_intrinsic(*dst, *dst_len, *kind, args, layout)?;
+                } else {
+                    self.compile_intrinsic(*dst, *dst_len, *kind, args, layout)?;
+                }
             }
         }
         Ok(())
@@ -1883,10 +1981,8 @@ impl CodegenAArch64 {
                 self.emit_u32(enc_movz(X8, SYS_MMAP as u16, 0));
                 self.emit_u32(enc_svc0());
                 self.emit_u32(enc_adds_imm(XZR, X0, 4095, false));
-                self.emit_u32(enc_b_cond(COND_CC, 4));
-                self.emit_u32(enc_movz(X0, 137, 0));
-                self.emit_u32(enc_movz(X8, SYS_EXIT_GROUP as u16, 0));
-                self.emit_u32(enc_svc0());
+                self.emit_u32(enc_b_cond(COND_CC, 2));
+                self.emit_u32(enc_brk(1));
             }
             IntrinsicKind::MemFree => {
                 self.emit_load_val(X0, args[0], layout)?;
@@ -1954,7 +2050,7 @@ impl CodegenAArch64 {
                 self.emit_load_val(X0, args[0], layout)?;
                 self.emit_load_val(X1, args[1], layout)?;
                 self.emit_load_val(X2, args[2], layout)?;
-                self.emit_u32(enc_movz(X3, 0, 0));
+                self.emit_u32(enc_movz(X3, MSG_NOSIGNAL, 0));
                 self.emit_u32(enc_movz(X4, 0, 0));
                 self.emit_u32(enc_movz(X5, 0, 0));
                 self.emit_u32(enc_movz(X8, SYS_SENDTO as u16, 0));
@@ -1969,6 +2065,46 @@ impl CodegenAArch64 {
                 self.emit_u32(enc_movz(X5, 0, 0));
                 self.emit_u32(enc_movz(X8, SYS_RECVFROM as u16, 0));
                 self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::MemMove => {
+                self.emit_load_val(X9, args[0], layout)?;
+                self.emit_load_val(X10, args[1], layout)?;
+                self.emit_load_val(X11, args[2], layout)?;
+                self.emit_memmove_loop();
+            }
+            IntrinsicKind::OsExit => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_EXIT_GROUP as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::OsEnvLen | IntrinsicKind::OsEnv => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_bl_placeholder("$rt_env");
+                if kind == IntrinsicKind::OsEnvLen {
+                    self.emit_u32(enc_mov_reg(X0, X1));
+                } else {
+                    self.emit_u32(enc_cmp_imm(X1, 0));
+                    self.emit_u32(enc_csel(X1, XZR, X1, COND_LT));
+                }
+            }
+            IntrinsicKind::OsSyscall6 => {
+                for (reg, &arg) in [X8, X0, X1, X2, X3, X4, X5].iter().zip(args) {
+                    self.emit_load_val(*reg, arg, layout)?;
+                }
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::Trap
+            | IntrinsicKind::AtomicLoad
+            | IntrinsicKind::AtomicStore
+            | IntrinsicKind::AtomicCas
+            | IntrinsicKind::AtomicFetchAdd
+            | IntrinsicKind::ThreadSpawn
+            | IntrinsicKind::ThreadJoin => {
+                return Err(format!(
+                    "codegen (elf-arm64): intrinsic '{:?}' reached the syscall path",
+                    kind
+                ));
             }
             IntrinsicKind::HwOut | IntrinsicKind::HwIn => {
                 return Err(format!(
@@ -1987,10 +2123,57 @@ impl CodegenAArch64 {
         Ok(())
     }
 
+    fn limit_thread_frames(&mut self, module: &IrModule) {
+        if intrinsics_of(module).contains(&IntrinsicKind::ThreadSpawn) {
+            self.frame_limit = Some(rt::MAX_THREAD_FRAME);
+        }
+    }
+
+    fn emit_memmove_loop(&mut self) {
+        self.emit_u32(enc_cmp_imm(X11, 0));
+        let empty = self.emit_b_cond_placeholder(COND_LE);
+        self.emit_u32(enc_cmp_reg(X9, X10));
+        let backward = self.emit_b_cond_placeholder(COND_HI);
+        self.emit_u32(enc_movz(X13, 0, 0));
+        let fwd = self.code.len();
+        self.emit_u32(enc_ldrb_reg(X14, X10, X13));
+        self.emit_u32(enc_strb_reg(X14, X9, X13));
+        self.emit_u32(enc_add_imm(X13, X13, 1, false));
+        self.emit_u32(enc_cmp_reg(X13, X11));
+        let back = self.here_branch_back(fwd);
+        self.emit_u32(enc_b_cond(COND_CC, back));
+        let done_fwd = self.emit_b_placeholder();
+
+        let bwd_off = self.code.len();
+        let _ = self.patch_b_cond(backward, COND_HI, bwd_off);
+        let bwd = self.code.len();
+        self.emit_u32(enc_sub_imm(X11, X11, 1, false));
+        self.emit_u32(enc_ldrb_reg(X14, X10, X11));
+        self.emit_u32(enc_strb_reg(X14, X9, X11));
+        let back = self.here_branch_back(bwd);
+        self.emit_u32(enc_cbnz(X11, back));
+
+        let done = self.code.len();
+        let _ = self.patch_b_cond(empty, COND_LE, done);
+        let _ = self.patch_b(done_fwd, done);
+    }
+
     fn emit_runtime_print_i64(&mut self) {
         self.fn_offsets
             .insert("__word_print_i64".to_string(), self.code.len());
         self.emit_u32(enc_sub_imm(SP, SP, 32, false));
+        self.emit_print_i64_digits();
+        self.emit_u32(enc_movz(X0, 1, 0));
+        self.emit_u32(enc_mov_reg(X1, X10));
+        self.emit_u32(enc_sub_reg(X2, X9, X10));
+        self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+        self.emit_u32(enc_svc0());
+
+        self.emit_u32(enc_add_imm(SP, SP, 32, false));
+        self.emit_u32(enc_ret());
+    }
+
+    fn emit_print_i64_digits(&mut self) {
         self.emit_u32(enc_add_imm(X9, SP, 32, false));
         self.emit_u32(enc_mov_reg(X10, X9));
 
@@ -2026,15 +2209,6 @@ impl CodegenAArch64 {
         self.emit_u32(enc_strb_uimm(X11, X10, 0));
         let after_minus = self.code.len();
         let _ = self.patch_cbz(skip_minus, X12, after_minus);
-
-        self.emit_u32(enc_movz(X0, 1, 0));
-        self.emit_u32(enc_mov_reg(X1, X10));
-        self.emit_u32(enc_sub_reg(X2, X9, X10));
-        self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
-        self.emit_u32(enc_svc0());
-
-        self.emit_u32(enc_add_imm(SP, SP, 32, false));
-        self.emit_u32(enc_ret());
     }
 
     fn emit_runtime_println_str(&mut self) {
@@ -2493,6 +2667,7 @@ mod tests {
 
     fn func(is_pub: bool, name: &str, params: Vec<Param>, ret_ty: Type, body: Vec<Stmt>) -> FnDecl {
         FnDecl {
+            ret_ownership: Ownership::Copy,
             type_params: Vec::new(),
             mono_origin: None,
             is_extern_c: false,
@@ -2838,6 +3013,8 @@ mod tests {
             resources: vec![],
             structs: vec![
                 StructDecl {
+                    is_opaque: false,
+                    invariants: Vec::new(),
                     type_params: Vec::new(),
                     mono_origin: None,
                     is_pub: true,
@@ -2851,6 +3028,8 @@ mod tests {
                     span: sp(),
                 },
                 StructDecl {
+                    is_opaque: false,
+                    invariants: Vec::new(),
                     type_params: Vec::new(),
                     mono_origin: None,
                     is_pub: true,
@@ -3149,34 +3328,39 @@ mod tests {
     }
 
     #[test]
-    fn test_apple_macho_rejects_linux_syscalls_and_hw_fail_closed() {
-        for forbidden_call in [
-            call("io.println", vec![int(1)]),
-            call("io.write_str", vec![str_lit("hi")]),
-            call("clock.now_ns", vec![]),
-            call("mem.alloc", vec![int(64)]),
-            call("mem.free", vec![int(0), int(64)]),
-            call("os.argc", vec![]),
-            call("hw.rdtsc", vec![]),
-            call("hw.in", vec![int(0x3f8)]),
-        ] {
-            let prog = empty_prog(vec![func(
+    fn test_apple_macho_lowers_os_calls_and_rejects_hw_fail_closed() {
+        let returning = |e| {
+            empty_prog(vec![func(
                 true,
-                "bad",
+                "probe",
                 vec![],
                 Type::I64,
-                vec![st(StmtKind::Return(forbidden_call))],
-            )]);
-            let mac_err = compile_to_macho_arm64_bytes(&prog, ApplePlatform::MacOS);
-            assert!(
-                mac_err.is_err(),
-                "macOS Mach-O must reject raw syscall/hw intrinsic fail-closed"
-            );
-            let ios_err = compile_to_macho_arm64_bytes(&prog, ApplePlatform::IOS);
-            assert!(
-                ios_err.is_err(),
-                "iOS Mach-O must reject raw syscall/hw intrinsic fail-closed"
-            );
+                vec![st(StmtKind::Return(e))],
+            )])
+        };
+        for platform in [ApplePlatform::MacOS, ApplePlatform::IOS] {
+            for (lowered, symbol) in [
+                (call("io.println", vec![int(1)]), "_write\0"),
+                (call("io.write_str", vec![str_lit("hi")]), "_write\0"),
+                (call("clock.now_ns", vec![]), "_clock_gettime_nsec_np\0"),
+                (call("mem.alloc", vec![int(64)]), "_malloc\0"),
+                (call("os.argc", vec![]), "__NSGetArgc\0"),
+            ] {
+                let obj = compile_to_macho_arm64_bytes(&returning(lowered), platform)
+                    .expect("libSystem lowering");
+                assert!(
+                    obj.windows(symbol.len()).any(|w| w == symbol.as_bytes()),
+                    "missing undefined symbol {symbol}"
+                );
+            }
+            for forbidden_call in [
+                call("hw.out", vec![int(0x3f8), int(1)]),
+                call("hw.in", vec![int(0x3f8)]),
+            ] {
+                let err = compile_to_macho_arm64_bytes(&returning(forbidden_call), platform)
+                    .expect_err("hardware intrinsic must fail closed");
+                assert!(err.contains("E_TARGET_UNSUPPORTED"), "{err}");
+            }
         }
     }
 

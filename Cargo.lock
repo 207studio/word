@@ -23,6 +23,7 @@ dependencies = [
  "word-codegen",
  "word-hash",
  "word-ir",
+ "word-ir-interp",
  "word-ir-lower",
  "word-ir-opt",
  "word-mono",
@@ -154,5 +155,7 @@ version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-hash",
+ "word-ir",
+ "word-mono",
  "word-smt",
 ]

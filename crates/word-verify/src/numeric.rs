@@ -33,6 +33,17 @@ fn bounds_of(ty: &Type) -> (i128, i128) {
     ty.int_bounds().unwrap_or((i64::MIN as i128, i64::MAX as i128))
 }
 
+/// Replaces a term the path conditions fix to one value, so `let k = 8; n * k` stays linear.
+fn pinned(st: &VerifyState, value: LinExpr) -> LinExpr {
+    if value.as_const().is_some() {
+        return value;
+    }
+    match extract_lin_bounds(&st.path_conds, &value) {
+        Some((lo, hi)) if lo == hi => LinExpr::constant(lo),
+        _ => value,
+    }
+}
+
 fn isqrt(n: i128) -> i128 {
     let (mut lo, mut hi) = (0i128, 1i128 << 63);
     while lo < hi {
@@ -199,7 +210,7 @@ impl<'a> Verifier<'a> {
         expected: &Type,
         st: &mut VerifyState,
     ) -> ExprInfo {
-        let Type::Array(elem, _) = expected else {
+        let Type::Array(elem, declared) = expected else {
             return self.verify_expr_info(f, expr, st);
         };
         let (values, len): (Vec<&Expr>, usize) = match &expr.kind {
@@ -211,6 +222,13 @@ impl<'a> Verifier<'a> {
             },
             _ => return self.verify_expr_info(f, expr, st),
         };
+        if len != *declared {
+            self.type_mismatch(
+                f,
+                &expr.span,
+                format!("array has {} element(s), the type needs {}", len, declared),
+            );
+        }
         for v in values {
             let info = self.verify_value(f, v, elem, st);
             self.check_flow(f, st, elem, &info, v, &v.span);
@@ -411,7 +429,7 @@ impl<'a> Verifier<'a> {
                 (Some(a), Some(b)) => self.check_int_overflow(f, st, &ty, a.checked_sub(&b), expr),
                 _ => None,
             },
-            BinOp::Mul => match (le, re) {
+            BinOp::Mul => match (le.map(|x| pinned(st, x)), re.map(|x| pinned(st, x))) {
                 (Some(a), Some(b)) => {
                     if let Some(c) = a.as_const() {
                         self.check_int_overflow(f, st, &ty, b.checked_scale(c), expr)
@@ -423,7 +441,10 @@ impl<'a> Verifier<'a> {
                 }
                 _ => None,
             },
-            BinOp::Div | BinOp::Mod => Some(self.div_mod(f, st, &ty, op, le, re, expr, l, r)),
+            BinOp::Div | BinOp::Mod => {
+                let re = re.map(|x| pinned(st, x));
+                Some(self.div_mod(f, st, &ty, op, le, re, expr, l, r))
+            }
             BinOp::BitAnd => {
                 let tmp = st.fresh("band");
                 self.assume_range_for_type(st, &ty, &tmp);

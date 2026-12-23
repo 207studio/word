@@ -1,5 +1,6 @@
 mod abi;
 mod object;
+mod runtime;
 mod scalar;
 
 use std::collections::BTreeMap;
@@ -15,6 +16,14 @@ use word_ir_lower::{compile_to_ir, LowerOptions};
 
 const EHDR_SIZE: u64 = 64;
 const PHDR_SIZE: u64 = 56;
+const PAGE_SIZE: u32 = 4096;
+const CLOCK_FORBIDDEN: &str = "E_TARGET_UNSUPPORTED: codegen (baremetal-x64): Linux-only intrinsic 'clock.now_ns' is forbidden on bare-metal target";
+const INITIAL_STACK_INTRINSICS: [IntrinsicKind; 4] = [
+    IntrinsicKind::OsArgc,
+    IntrinsicKind::OsArgv,
+    IntrinsicKind::OsEnvLen,
+    IntrinsicKind::OsEnv,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Reg {
@@ -75,6 +84,12 @@ fn is_baremetal_forbidden_intrinsic(kind: IntrinsicKind) -> bool {
             | IntrinsicKind::OsArgc
             | IntrinsicKind::OsArgv
             | IntrinsicKind::OsExecSh
+            | IntrinsicKind::ThreadSpawn
+            | IntrinsicKind::ThreadJoin
+            | IntrinsicKind::OsExit
+            | IntrinsicKind::OsEnvLen
+            | IntrinsicKind::OsEnv
+            | IntrinsicKind::OsSyscall6
             | IntrinsicKind::FsOpen
             | IntrinsicKind::FsRead
             | IntrinsicKind::FsWrite
@@ -291,27 +306,15 @@ impl CodegenX64 {
         }
     }
 
-    fn validate_target_intrinsics(
-        program: &Program,
-        module: &IrModule,
-        is_baremetal: bool,
-    ) -> Result<(), String> {
+    fn validate_target_intrinsics(module: &IrModule, is_baremetal: bool) -> Result<(), String> {
         if is_baremetal {
             for &kind in &module.used_intrinsics {
                 if is_baremetal_forbidden_intrinsic(kind) {
                     return Err(format!(
-                        "codegen (baremetal-x64): Linux-only intrinsic '{:?}' is forbidden on bare-metal target",
+                        "E_TARGET_UNSUPPORTED: codegen (baremetal-x64): Linux-only intrinsic '{:?}' is forbidden on bare-metal target",
                         kind
                     ));
                 }
-            }
-            if module.uses_intrinsic(IntrinsicKind::ClockNowNs)
-                && program_calls_clock_now_ns(program, module)
-            {
-                return Err(
-                    "codegen (baremetal-x64): Linux-only intrinsic 'clock.now_ns' is forbidden on bare-metal target"
-                        .to_string(),
-                );
             }
         } else {
             for &kind in &module.used_intrinsics {
@@ -333,8 +336,12 @@ impl CodegenX64 {
                 keep_pub_exports: false,
             },
         )?;
-        Self::validate_target_intrinsics(program, &module, false)?;
-        reject_externs(&module, "linux-x64")?;
+        Self::compile_ir_to_elf_bytes(&module)
+    }
+
+    pub fn compile_ir_to_elf_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
+        Self::validate_target_intrinsics(module, false)?;
+        reject_externs(module, "linux-x64")?;
 
         let entry_id = module
             .entry
@@ -346,16 +353,15 @@ impl CodegenX64 {
             && module.used_intrinsics.is_empty()
         {
             if let Some(c) = entry_fn.leaf_const_ret {
-                let mut cg = Self::new(&module, false);
+                let mut cg = Self::new(module, false);
                 cg.emit_mov_reg_imm64(RDI, c);
-                cg.emit(&[0xb8, 60, 0, 0, 0, 0x0f, 0x05]);
+                cg.emit(&[0xb8, 231, 0, 0, 0, 0x0f, 0x05]);
                 return Ok(wrap_elf64_pie_wx(&cg.code, false, 0));
             }
         }
 
-        let mut cg = Self::new(&module, false);
-        let uses_os_rsp =
-            module.uses_any_intrinsic(&[IntrinsicKind::OsArgc, IntrinsicKind::OsArgv]);
+        let mut cg = Self::new(module, false);
+        let uses_os_rsp = module.uses_any_intrinsic(&INITIAL_STACK_INTRINSICS);
         if uses_os_rsp {
             cg.emit(&[0x4c, 0x8d, 0x1d]);
             let bss_pos = cg.code.len();
@@ -365,12 +371,12 @@ impl CodegenX64 {
         }
         cg.emit(&[0x48, 0x83, 0xe4, 0xf0]);
         cg.emit_call_placeholder(&entry_fn.name);
-        cg.emit(&[0x48, 0x89, 0xc7, 0xb8, 60, 0, 0, 0, 0x0f, 0x05]);
+        cg.emit(&[0x48, 0x89, 0xc7, 0xb8, 231, 0, 0, 0, 0x0f, 0x05]);
 
-        cg.emit_runtime_helpers(&module);
+        cg.emit_runtime_helpers(module);
 
         for func in &module.functions {
-            cg.compile_ir_fn(&module, func)?;
+            cg.compile_ir_fn(module, func)?;
         }
 
         cg.patch_calls()?;
@@ -411,24 +417,40 @@ impl CodegenX64 {
                 keep_pub_exports: false,
             },
         )?;
-        Self::validate_target_intrinsics(program, &module, true)?;
-        reject_externs(&module, "baremetal-x64")?;
+        if module.uses_intrinsic(IntrinsicKind::ClockNowNs)
+            && program_calls_clock_now_ns(program, &module)
+        {
+            return Err(CLOCK_FORBIDDEN.to_string());
+        }
+        Self::emit_baremetal(&module)
+    }
+
+    pub fn compile_ir_to_baremetal_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
+        if module.uses_intrinsic(IntrinsicKind::ClockNowNs) {
+            return Err(CLOCK_FORBIDDEN.to_string());
+        }
+        Self::emit_baremetal(module)
+    }
+
+    fn emit_baremetal(module: &IrModule) -> Result<Vec<u8>, String> {
+        Self::validate_target_intrinsics(module, true)?;
+        reject_externs(module, "baremetal-x64")?;
 
         let entry_id = module
             .entry
             .ok_or_else(|| "codegen (baremetal-x64): module has no entry function".to_string())?;
         let entry_fn = &module.functions[entry_id.0 as usize];
 
-        let mut cg = Self::new(&module, true);
+        let mut cg = Self::new(module, true);
         cg.emit(&[0x48, 0x83, 0xe4, 0xf0]);
-        if uses_floats(&module) {
+        if uses_floats(module) {
             cg.emit_enable_sse();
         }
         cg.emit_call_placeholder(&entry_fn.name);
         cg.emit(&[0xf4, 0xeb, 0xfd]);
 
         for func in &module.functions {
-            cg.compile_ir_fn(&module, func)?;
+            cg.compile_ir_fn(module, func)?;
         }
 
         cg.patch_calls()?;
@@ -458,20 +480,30 @@ impl CodegenX64 {
                 keep_pub_exports: true,
             },
         )?;
-        Self::validate_target_intrinsics(program, &module, false)?;
-        if module.uses_any_intrinsic(&[IntrinsicKind::OsArgc, IntrinsicKind::OsArgv]) {
+        Self::compile_ir_to_elf_object_bytes(&module)
+    }
+
+    pub fn compile_ir_to_elf_object_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
+        Self::validate_target_intrinsics(module, false)?;
+        if module.uses_any_intrinsic(&INITIAL_STACK_INTRINSICS) {
             return Err(
-                "codegen (x64 object): os.argc/os.argv need the static executable entry point"
+                "E_TARGET_UNSUPPORTED: codegen (x64 object): os.argc/os.argv/os.env need the static executable entry point"
+                    .to_string(),
+            );
+        }
+        if module.uses_intrinsic(IntrinsicKind::ThreadSpawn) && !module.externs.is_empty() {
+            return Err(
+                "E_TARGET_UNSUPPORTED: codegen (x64 object): thread.spawn threads have no C thread-local storage and cannot be combined with extern C calls"
                     .to_string(),
             );
         }
 
-        let mut cg = Self::new(&module, false);
-        cg.emit_runtime_helpers(&module);
+        let mut cg = Self::new(module, false);
+        cg.emit_runtime_helpers(module);
         let mut ranges = Vec::with_capacity(module.functions.len());
         for func in &module.functions {
             let start = cg.code.len();
-            cg.compile_ir_fn(&module, func)?;
+            cg.compile_ir_fn(module, func)?;
             ranges.push((start, cg.code.len()));
         }
         cg.patch_calls()?;
@@ -530,6 +562,15 @@ impl CodegenX64 {
         if module.uses_intrinsic(IntrinsicKind::OsExecSh) {
             self.emit_runtime_os_exec_sh();
         }
+        if module.uses_intrinsic(IntrinsicKind::ThreadSpawn) {
+            self.emit_runtime_thread_spawn();
+        }
+        if module.uses_intrinsic(IntrinsicKind::ThreadJoin) {
+            self.emit_runtime_thread_join();
+        }
+        if module.uses_any_intrinsic(&[IntrinsicKind::OsEnvLen, IntrinsicKind::OsEnv]) {
+            self.emit_runtime_env();
+        }
     }
 
     fn emit_enable_sse(&mut self) {
@@ -553,14 +594,7 @@ impl CodegenX64 {
         let frame = FrameLayout::build(func)?;
 
         self.emit(&[0x55, 0x48, 0x89, 0xe5]);
-        if frame.frame_size > 0 {
-            if frame.frame_size <= 127 {
-                self.emit(&[0x48, 0x83, 0xec, frame.frame_size as u8]);
-            } else {
-                self.emit(&[0x48, 0x81, 0xec]);
-                self.emit_u32(frame.frame_size);
-            }
-        }
+        self.emit_frame_alloc(frame.frame_size);
 
         self.emit_param_spills(func, &frame)?;
 
@@ -728,6 +762,16 @@ impl CodegenX64 {
             Inst::Cast { dst, val, from, to } => {
                 self.emit_load_rbp(RAX, frame.val_disp(*val)?, 8);
                 self.emit_cast(*from, *to);
+                self.emit_store_rbp(frame.val_disp(*dst)?, RAX, 8);
+            }
+            Inst::FuncAddr { dst, func } => {
+                let target = module.functions.get(func.0 as usize).ok_or_else(|| {
+                    format!("codegen (x64): invalid FuncId({}) in FuncAddr", func.0)
+                })?;
+                self.emit(&[0x48, 0x8d, 0x05]);
+                let pos = self.code.len();
+                self.emit_i32(0);
+                self.call_fixups.push((pos, target.name.clone()));
                 self.emit_store_rbp(frame.val_disp(*dst)?, RAX, 8);
             }
             Inst::SlotAddr { dst, slot } => {
@@ -938,6 +982,7 @@ impl CodegenX64 {
                     ));
                 }
                 self.emit_load_rbp(RSI, frame.val_disp(args[0])?, 8);
+                self.emit_nonzero_rsi();
                 self.emit(&[0x31, 0xff]);
                 self.emit(&[0x48, 0xc7, 0xc2, 0x03, 0x00, 0x00, 0x00]);
                 self.emit(&[0x49, 0xc7, 0xc2, 0x22, 0x00, 0x00, 0x00]);
@@ -945,10 +990,7 @@ impl CodegenX64 {
                 self.emit(&[
                     0x4d, 0x31, 0xc9, 0x48, 0xc7, 0xc0, 0x09, 0x00, 0x00, 0x00, 0x0f, 0x05,
                 ]);
-                self.emit(&[0x48, 0x3d, 0x00, 0xf0, 0xff, 0xff, 0x72, 0x0c]);
-                self.emit(&[
-                    0xbf, 0x89, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05,
-                ]);
+                self.emit_trap_on_errno();
             }
             IntrinsicKind::MemFree => {
                 if args.len() != 2 {
@@ -959,6 +1001,7 @@ impl CodegenX64 {
                 }
                 self.emit_load_rbp(RDI, frame.val_disp(args[0])?, 8);
                 self.emit_load_rbp(RSI, frame.val_disp(args[1])?, 8);
+                self.emit_nonzero_rsi();
                 self.emit(&[0xb8, 0x0b, 0x00, 0x00, 0x00, 0x0f, 0x05]);
             }
             IntrinsicKind::OsArgc => {
@@ -1107,7 +1150,7 @@ impl CodegenX64 {
                 self.emit_load_rbp(RSI, frame.val_disp(args[1])?, 8);
                 self.emit_load_rbp(RDX, frame.val_disp(args[2])?, 8);
                 self.emit(&[
-                    0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 44, 0, 0, 0, 0x0f,
+                    0x41, 0xba, 0x00, 0x40, 0x00, 0x00, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 44, 0, 0, 0, 0x0f,
                     0x05,
                 ]);
             }
@@ -1146,6 +1189,56 @@ impl CodegenX64 {
                 }
                 self.emit_load_rbp(RDX, frame.val_disp(args[0])?, 8);
                 self.emit(&[0x31, 0xc0, 0xec]);
+            }
+            IntrinsicKind::MemMove => {
+                self.load_args(frame, kind, args, &[RDI, RSI, RCX])?;
+                self.emit_memmove();
+            }
+            IntrinsicKind::Trap => {
+                self.load_args(frame, kind, args, &[])?;
+                self.emit(&[0x0f, 0x0b]);
+            }
+            IntrinsicKind::AtomicLoad => {
+                self.load_args(frame, kind, args, &[RCX])?;
+                self.emit(&[0x48, 0x8b, 0x01]);
+            }
+            IntrinsicKind::AtomicStore => {
+                self.load_args(frame, kind, args, &[RCX, RAX])?;
+                self.emit(&[0x48, 0x87, 0x01]);
+            }
+            IntrinsicKind::AtomicCas => {
+                self.load_args(frame, kind, args, &[RCX, RAX, RDX])?;
+                self.emit(&[0xf0, 0x48, 0x0f, 0xb1, 0x11]);
+            }
+            IntrinsicKind::AtomicFetchAdd => {
+                self.load_args(frame, kind, args, &[RCX, RAX])?;
+                self.emit(&[0xf0, 0x48, 0x0f, 0xc1, 0x01]);
+            }
+            IntrinsicKind::ThreadSpawn => {
+                self.load_args(frame, kind, args, &[RDI, RSI])?;
+                self.emit_call_placeholder("__word_thread_spawn");
+            }
+            IntrinsicKind::ThreadJoin => {
+                self.load_args(frame, kind, args, &[RDI])?;
+                self.emit_call_placeholder("__word_thread_join");
+            }
+            IntrinsicKind::OsExit => {
+                self.load_args(frame, kind, args, &[RDI])?;
+                self.emit(&[0xb8, 231, 0, 0, 0, 0x0f, 0x05]);
+            }
+            IntrinsicKind::OsEnvLen => {
+                self.load_args(frame, kind, args, &[RDI, RSI])?;
+                self.emit_call_placeholder("__word_env");
+                self.emit_mov_reg_reg(RAX, RDX);
+            }
+            IntrinsicKind::OsEnv => {
+                self.load_args(frame, kind, args, &[RDI, RSI])?;
+                self.emit_call_placeholder("__word_env");
+                self.emit(&[0x48, 0x85, 0xd2, 0x79, 0x02, 0x31, 0xd2]);
+            }
+            IntrinsicKind::OsSyscall6 => {
+                self.load_args(frame, kind, args, &[RAX, RDI, RSI, RDX, R10, R8, R9])?;
+                self.emit(&[0x0f, 0x05]);
             }
         }
 
@@ -1924,6 +2017,7 @@ mod tests {
                 name: "main".to_string(),
                 params: Vec::new(),
                 ret_ty: Type::I64,
+                ret_ownership: word_ast::ast::Ownership::Copy,
                 ret_refinement: None,
                 effects: vec!["hw".to_string()],
                 requires: Vec::new(),

@@ -13,12 +13,12 @@ use crate::{normalize_crate_ident, PkgErrorCode};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct TempDir {
+pub(crate) struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
-    fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         let id = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = std::env::temp_dir().join(format!("word_pkg_test_{}_{}_{}", label, pid, id));
@@ -27,11 +27,11 @@ impl TempDir {
         Self { path }
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn write(&self, rel: &str, content: &str) {
+    pub(crate) fn write(&self, rel: &str, content: &str) {
         let full = self.path.join(rel);
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).expect("create parent dirs");

@@ -113,7 +113,7 @@ fn emit_header(prog: &Program, guard_name: &str) -> String {
         }
     }
     for f in &prog.functions {
-        if f.is_pub || f.is_extern_c || f.name == "main" {
+        if has_c_prototype(f) {
             collect_type_deps(&f.ret_ty, &mut needed_structs, &mut needed_enums);
             for p in &f.params {
                 collect_type_deps(&p.ty, &mut needed_structs, &mut needed_enums);
@@ -246,7 +246,7 @@ fn emit_header(prog: &Program, guard_name: &str) -> String {
 
     // Emit `extern "C"` prototypes for every `pub fn` (and `main` if present).
     for f in &prog.functions {
-        if !f.is_pub && !f.is_extern_c && f.name != "main" {
+        if !has_c_prototype(f) {
             continue;
         }
         let symbol = if f.is_extern_c {
@@ -302,6 +302,12 @@ fn emit_header(prog: &Program, guard_name: &str) -> String {
     out.push_str("#endif\n\n");
     out.push_str(&format!("#endif /* {} */\n", guard));
     out
+}
+
+/// Exported functions callable from C. Projections (`-> view T` / `-> inout T`)
+/// return a borrowed address that no C prototype here can express.
+fn has_c_prototype(f: &FnDecl) -> bool {
+    (f.is_pub || f.is_extern_c || f.name == "main") && f.ret_ownership == Ownership::Copy
 }
 
 fn sanitize_guard(raw: &str) -> String {
@@ -839,5 +845,97 @@ mod tests {
         );
         assert!(!hdr.contains("register_("), "{}", hdr);
         assert_ne!(cc_syntax_check("err", &hdr), Some(true), "{}", hdr);
+    }
+
+    #[test]
+    fn test_projections_are_omitted_without_error() {
+        let hdr = header_for(
+            r#"
+            struct Inner { a: i64 }
+            struct Outer { inner: Inner }
+
+            pub fn peek(view o: Outer) -> view Inner {
+                ret o.inner;
+            }
+
+            pub fn poke(inout o: Outer) -> inout Inner {
+                ret mem.place::<Inner>(0);
+            }
+
+            pub fn plain(x: i64) -> i64 {
+                ret x;
+            }
+        "#,
+        );
+        assert!(hdr.contains("int64_t plain(int64_t x);"), "{}", hdr);
+        for absent in ["peek", "poke", "Inner", "Outer", "#error"] {
+            assert!(!hdr.contains(absent), "{}: {}", absent, hdr);
+        }
+        assert_ne!(cc_syntax_check("proj", &hdr), Some(false), "{}", hdr);
+    }
+
+    #[test]
+    fn test_opaque_struct_keeps_layout_and_ignores_invariants() {
+        let hdr = header_for(
+            r#"
+            pub opaque struct Span { start: i64, len: i64, open: bool }
+                inv start >= 0 && len >= 0 && len <= 4096
+
+            pub fn span_len(view s: Span) -> i64 {
+                ret s.len;
+            }
+        "#,
+        );
+        assert!(
+            hdr.contains("typedef struct Span {\n    int64_t start;\n    int64_t len;\n    int64_t open"),
+            "{}",
+            hdr
+        );
+        assert!(hdr.contains("int64_t span_len(const Span* s);"), "{}", hdr);
+        assert!(!hdr.contains("4096"), "{}", hdr);
+        assert!(!hdr.contains("#error"), "{}", hdr);
+        assert_ne!(cc_syntax_check("opaque", &hdr), Some(false), "{}", hdr);
+    }
+
+    #[test]
+    fn test_types_used_only_as_mem_type_args_are_not_emitted() {
+        let hdr = header_for(
+            r#"
+            struct Hidden { a: i64 }
+            pub opaque struct Raw<T> { ptr: i64 }
+
+            pub fn stride() -> i64 {
+                ret mem.size_of::<Hidden>();
+            }
+
+            pub fn keep(own r: Raw<Hidden>) -> i64 {
+                ret r.ptr;
+            }
+        "#,
+        );
+        assert!(hdr.contains("int64_t stride(void);"), "{}", hdr);
+        assert!(hdr.contains("int64_t ptr;"), "{}", hdr);
+        assert!(!hdr.contains("typedef struct Hidden"), "{}", hdr);
+        assert!(!hdr.contains("#error"), "{}", hdr);
+        assert_ne!(cc_syntax_check("memargs", &hdr), Some(false), "{}", hdr);
+    }
+
+    #[test]
+    fn test_thread_handles_are_int64_like_other_linear_handles() {
+        let hdr = header_for(
+            r#"
+            pub fn pass_thread(own t: Thread@Running) -> Thread@Running {
+                ret t;
+            }
+
+            pub fn pass_file(own f: File@Open) -> File@Open {
+                ret f;
+            }
+        "#,
+        );
+        assert!(hdr.contains("int64_t pass_thread(int64_t t);"), "{}", hdr);
+        assert!(hdr.contains("int64_t pass_file(int64_t f);"), "{}", hdr);
+        assert!(!hdr.contains("#error"), "{}", hdr);
+        assert_ne!(cc_syntax_check("thread", &hdr), Some(false), "{}", hdr);
     }
 }

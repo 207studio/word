@@ -1,0 +1,233 @@
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use word_ast::ast;
+use word_pkg::dce::{eliminate_dead_code, DceStats};
+use word_pkg::resolve::ResolvedWorkspace;
+use word_pkg::PkgError;
+use word_verify::Diagnostic;
+
+use crate::json::emit_error;
+use crate::pipeline;
+use crate::ws::{is_elf_exec_target, is_valid_target, ALL_TARGETS_LIST};
+
+pub const OBJ_WORKFLOW_HINT: &str =
+    "use `--emit=obj` (or `--linker=none`) and link the object with your own toolchain";
+pub const LINK_HINT: &str =
+    "install the Xcode command line tools and declare only extern symbols that libSystem provides";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Linker {
+    System,
+    None,
+}
+
+pub fn host_target() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("macos-arm64")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("linux-x64")
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some("linux-arm64")
+    } else {
+        None
+    }
+}
+
+pub fn can_link_apple(target: &str) -> bool {
+    target == "macos-arm64" && host_target() == Some("macos-arm64")
+}
+
+pub fn check_system_linker(target: &str, has_externs: bool) -> Result<(), String> {
+    if can_link_apple(target) || (is_elf_exec_target(target) && !has_externs) {
+        Ok(())
+    } else if is_elf_exec_target(target) {
+        Err(format!(
+            "`--linker=system` cannot link extern symbols for target '{}'",
+            target
+        ))
+    } else {
+        Err(format!(
+            "`--linker=system` is not available for target '{}' on this host",
+            target
+        ))
+    }
+}
+
+pub struct TempDir {
+    pub path: PathBuf,
+}
+
+impl TempDir {
+    pub fn create() -> Result<Self, String> {
+        let base = env::temp_dir();
+        let pid = process::id();
+        for attempt in 0..64u32 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+                .wrapping_add(attempt as u128);
+            let dir = base.join(format!("word_run_{}_{}", pid, nanos));
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create private temp directory '{}': {}",
+                        dir.display(),
+                        e
+                    ));
+                }
+            }
+        }
+        Err("failed to create unique private temp directory after 64 attempts".to_string())
+    }
+
+    pub fn write_executable(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        let path = self.path.join(name);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&path)
+            .and_then(|mut f| f.write_all(bytes))
+            .map_err(|e| format!("failed to write '{}': {}", path.display(), e))?;
+        Ok(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+pub fn link_object(object: &Path, exe: &Path) -> Result<(), String> {
+    let out = Command::new("cc")
+        .arg(object)
+        .arg("-o")
+        .arg(exe)
+        .output()
+        .map_err(|e| format!("failed to invoke the system linker `cc`: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "`cc` failed to link: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+pub fn link_executable(object: &[u8], exe: &Path) -> Result<Vec<u8>, String> {
+    let dir = TempDir::create()?;
+    let obj = dir.write_executable("prog.o", object)?;
+    let parent = exe.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create output directory: {}", e))?;
+    }
+    link_object(&obj, exe)?;
+    fs::read(exe).map_err(|e| format!("failed to read '{}': {}", exe.display(), e))
+}
+
+pub enum LinkError {
+    Pkg(PkgError),
+    Mono(Box<Diagnostic>),
+}
+
+pub fn linked_target_program(
+    ws: &ResolvedWorkspace,
+    bin_crate: &str,
+    target: &str,
+    export_pub: bool,
+) -> Result<(ast::Program, DceStats), LinkError> {
+    let mut linked = ws.linked_program(bin_crate, target).map_err(LinkError::Pkg)?;
+    let has_main = linked.functions.iter().any(|f| f.name == "main");
+    let stats = if export_pub || !has_main {
+        let mut roots: Vec<String> = vec!["main".to_string()];
+        roots.extend(linked.functions.iter().filter(|f| f.is_pub).map(|f| f.name.clone()));
+        roots.extend(linked.consts.iter().filter(|c| c.is_pub).map(|c| c.name.clone()));
+        roots.extend(linked.structs.iter().filter(|s| s.is_pub).map(|s| s.name.clone()));
+        roots.extend(linked.enums.iter().filter(|e| e.is_pub).map(|e| e.name.clone()));
+        let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+        eliminate_dead_code(&mut linked, &refs)
+    } else {
+        eliminate_dead_code(&mut linked, &["main"])
+    };
+    let mono = pipeline::monomorphize(&linked, "", bin_crate).map_err(LinkError::Mono)?;
+    Ok((mono, stats))
+}
+
+fn usage_exit(agent_fmt: bool, message: &str, hint: &str) -> ! {
+    emit_error(agent_fmt, "E_CLI_USAGE", None, None, None, None, None, message, Some(hint));
+    process::exit(2);
+}
+
+fn take_flag(args: &[String], name: &str, agent_fmt: bool) -> (Vec<String>, Option<String>) {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut value = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            rest.push(arg.clone());
+            rest.extend(iter.cloned());
+            break;
+        }
+        match arg.strip_prefix(name) {
+            Some("") => match iter.next() {
+                Some(v) => value = Some(v.clone()),
+                None => usage_exit(
+                    agent_fmt,
+                    &format!("missing value for `{}`", name),
+                    "run `wordc --help` for usage",
+                ),
+            },
+            Some(tail) if tail.starts_with('=') => value = Some(tail[1..].to_string()),
+            _ => rest.push(arg.clone()),
+        }
+    }
+    (rest, value)
+}
+
+pub fn take_std_flag(args: &[String]) -> (Vec<String>, Option<PathBuf>) {
+    let agent_fmt = crate::json::wants_agent_format(args, false);
+    let (rest, value) = take_flag(args, "--std", agent_fmt);
+    (rest, value.map(PathBuf::from))
+}
+
+pub fn take_linker_flag(args: &[String]) -> (Vec<String>, Option<Linker>) {
+    let agent_fmt = crate::json::wants_agent_format(args, false);
+    let (rest, value) = take_flag(args, "--linker", agent_fmt);
+    let linker = value.map(|v| match v.as_str() {
+        "system" => Linker::System,
+        "none" => Linker::None,
+        other => usage_exit(
+            agent_fmt,
+            &format!("unknown --linker value '{}'", other),
+            "use `--linker=system` or `--linker=none`",
+        ),
+    });
+    (rest, linker)
+}
+
+pub fn take_target_flag(args: &[String], agent_fmt: bool) -> (Vec<String>, String) {
+    let (rest, value) = take_flag(args, "--target", agent_fmt);
+    let target = value.unwrap_or_else(|| "linux-x64".to_string());
+    if !is_valid_target(&target) {
+        usage_exit(
+            agent_fmt,
+            &format!("unknown target '{}' (supported targets: {})", target, ALL_TARGETS_LIST),
+            "pass a supported `--target=<t>`",
+        );
+    }
+    (rest, target)
+}

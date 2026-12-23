@@ -13,6 +13,9 @@ use word_ir::layout::{
 };
 use crate::lower_call::{c_symbol, is_c_scalar, scalar_by_ref};
 use crate::lower_drop::{check_supported_type, drop_fn_name, lower_drop_fn};
+use crate::lower_ext::{
+    check_projection_positions, fn_ret_ty, lower_trampoline, thread_fn_name,
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LowerOptions {
@@ -81,6 +84,8 @@ pub fn lower_program(program: &Program, opts: LowerOptions) -> Result<IrModule, 
     }
 
     let mut mod_ctx = ModuleLowerCtx {
+        trampolines: Vec::new(),
+        trampoline_base: 0,
         layouts,
         consts,
         enums,
@@ -106,6 +111,7 @@ pub fn lower_program(program: &Program, opts: LowerOptions) -> Result<IrModule, 
         }
     }
 
+    mod_ctx.trampoline_base = (reachable.len() + drop_types.len()) as u32;
     let mut functions = Vec::with_capacity(reachable.len() + drop_types.len());
     for (idx, f) in reachable.iter().enumerate() {
         let ir_fn = lower_function(FuncId(idx as u32), f, &mut mod_ctx)?;
@@ -114,6 +120,12 @@ pub fn lower_program(program: &Program, opts: LowerOptions) -> Result<IrModule, 
     for (i, (ty, crate_name)) in drop_types.iter().enumerate() {
         let id = FuncId((reachable.len() + i) as u32);
         functions.push(lower_drop_fn(id, ty, crate_name, &mut mod_ctx)?);
+    }
+
+    for (i, target) in mod_ctx.trampolines.clone().iter().enumerate() {
+        let id = FuncId(mod_ctx.trampoline_base + i as u32);
+        mod_ctx.fn_index.insert(thread_fn_name(target), id);
+        functions.push(lower_trampoline(id, target, &mut mod_ctx)?);
     }
 
     let own_names: BTreeSet<&str> = own.iter().map(|f| f.name.as_str()).collect();
@@ -142,6 +154,7 @@ fn extern_signature(e: &ExternFnDecl) -> FnDecl {
         name: e.name.clone(),
         params: e.params.clone(),
         ret_ty: e.ret_ty.clone(),
+        ret_ownership: Ownership::Copy,
         ret_refinement: None,
         effects: e.effects.clone(),
         requires: Vec::new(),
@@ -198,7 +211,7 @@ fn prune_functions(
             continue;
         }
         for inst in functions[i].blocks.iter().flat_map(|b| &b.insts) {
-            if let Inst::Call { callee, .. } = inst {
+            if let Inst::Call { callee, .. } | Inst::FuncAddr { func: callee, .. } = inst {
                 queue.push(callee.0 as usize);
             }
         }
@@ -222,7 +235,7 @@ fn prune_functions(
     for f in functions.iter_mut() {
         f.id = remap[f.id.0 as usize];
         for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-            if let Inst::Call { callee, .. } = inst {
+            if let Inst::Call { callee, .. } | Inst::FuncAddr { func: callee, .. } = inst {
                 *callee = remap[callee.0 as usize];
             }
         }
@@ -384,6 +397,11 @@ fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>, layouts: &TypeL
         }
         ExprKind::Call { callee, args, .. } => {
             out.insert(callee.clone());
+            if callee == "thread.spawn" {
+                if let Some(ExprKind::Var(target)) = args.first().map(|a| &a.kind) {
+                    out.insert(target.clone());
+                }
+            }
             for a in args {
                 collect_expr_callees(a, out, layouts);
             }
@@ -412,9 +430,22 @@ pub(crate) struct ModuleLowerCtx {
     pub(crate) drop_fns: BTreeMap<String, FuncId>,
     pub(crate) externs: BTreeMap<String, ExternFnDecl>,
     pub(crate) ir_externs: BTreeMap<String, IrExtern>,
+    trampolines: Vec<String>,
+    trampoline_base: u32,
 }
 
 impl ModuleLowerCtx {
+    pub(crate) fn trampoline_id(&mut self, target: &str) -> FuncId {
+        let i = match self.trampolines.iter().position(|t| t == target) {
+            Some(i) => i,
+            None => {
+                self.trampolines.push(target.to_string());
+                self.trampolines.len() - 1
+            }
+        };
+        FuncId(self.trampoline_base + i as u32)
+    }
+
     fn intern_string(&mut self, s: &str) -> StrId {
         if let Some(&id) = self.string_map.get(s) {
             return id;
@@ -480,6 +511,8 @@ pub(crate) struct FnLowerCtx<'a> {
     pub(crate) epilogue: Option<BlockId>,
     /// `inout bool` exports: (C `bool*`, local 8-byte slot) copied back on return.
     pub(crate) writebacks: Vec<(ValueId, SlotId)>,
+    pub(crate) ret_ownership: Ownership,
+    pub(crate) borrow_roots: BTreeSet<ValueId>,
 }
 
 pub(crate) fn ir_ret_ty(layouts: &TypeLayouts, ty: &Type) -> Result<IrRetTy, String> {
@@ -528,7 +561,15 @@ fn type_size_align(layouts: &TypeLayouts, ty: &Type) -> Result<(i32, i32), Strin
 }
 
 fn lower_function(id: FuncId, f: &FnDecl, mod_ctx: &mut ModuleLowerCtx) -> Result<IrFunc, String> {
-    let ret_ty = ir_ret_ty(&mod_ctx.layouts, &f.ret_ty)?;
+    let ret_ty = fn_ret_ty(&mod_ctx.layouts, f)?;
+    let projection = f.ret_ownership != Ownership::Copy;
+    if projection && f.is_extern_c {
+        return Err(format!(
+            "lower: E_FFI_TYPE: exported function '{}' cannot return a borrow",
+            f.name
+        ));
+    }
+    check_projection_positions(mod_ctx, &f.body, projection)?;
     check_supported_type(mod_ctx, &f.ret_ty)?;
     if f.is_extern_c
         && !(f.ret_ty == Type::Unit
@@ -540,6 +581,7 @@ fn lower_function(id: FuncId, f: &FnDecl, mod_ctx: &mut ModuleLowerCtx) -> Resul
         ));
     }
     let mut ctx = FnLowerCtx::new(mod_ctx, f.ret_ty.clone(), ret_ty);
+    ctx.ret_ownership = f.ret_ownership;
     ctx.push_scope();
     for p in &f.params {
         ctx.lower_param(f, p)?;
@@ -547,26 +589,15 @@ fn lower_function(id: FuncId, f: &FnDecl, mod_ctx: &mut ModuleLowerCtx) -> Resul
     ctx.lower_block(&f.body)?;
 
     if !ctx.cur_terminated {
-        ctx.emit_scope_drops(0)?;
-        match ctx.ret_ty {
-            IrRetTy::Unit => ctx.emit_return(None, None),
-            IrRetTy::Scalar(ir_ty) => {
-                let zero = ctx.emit_zero(ir_ty);
-                ctx.emit_return(Some(zero), None);
-            }
-            IrRetTy::Slice => {
-                let ptr = ctx.emit_const_int(0, IrType::Ptr);
-                let len = ctx.emit_const_int(0, IrType::I64);
-                ctx.emit_return(Some(ptr), Some(len));
-            }
-            IrRetTy::SRet(size) => {
-                let sret = ctx.emit_sret_addr();
-                if size > 0 {
-                    ctx.emit(Inst::MemZero { dst: sret, size });
-                }
-                ctx.emit_return(None, None);
-            }
+        if f.ret_ty != Type::Unit {
+            return Err(format!(
+                "lower: E_MISSING_RETURN: function '{}' can exit without returning {}",
+                f.name,
+                f.ret_ty.display()
+            ));
         }
+        ctx.emit_scope_drops(0)?;
+        ctx.emit_return(None, None);
     }
 
     Ok(ctx.finish(
@@ -602,6 +633,8 @@ impl<'a> FnLowerCtx<'a> {
             scopes: Vec::new(),
             epilogue: None,
             writebacks: Vec::new(),
+            ret_ownership: Ownership::Copy,
+            borrow_roots: BTreeSet::new(),
         }
     }
 
@@ -678,7 +711,7 @@ impl<'a> FnLowerCtx<'a> {
                 let slot = self.alloc_slot(8, 8);
                 let addr = self.emit_slot_addr(slot);
                 let byte = self.emit_load(ptr, 0, MemWidth::U8, IrType::U8);
-                let v = self.ensure_bool(byte);
+                let v = self.ensure_bool(byte)?;
                 self.emit_store(addr, 0, v, MemWidth::I64);
                 if p.ownership == Ownership::Inout {
                     self.writebacks.push((ptr, slot));
@@ -707,6 +740,9 @@ impl<'a> FnLowerCtx<'a> {
             self.emit_store(addr, 0, stored, mem_width_of(&p.ty));
             Binding::new(Place::Slot(slot), p.ty.clone(), borrowed)
         };
+        if let (true, Place::Ptr(ptr)) = (borrowed, binding.place) {
+            self.borrow_roots.insert(ptr);
+        }
         let mut binding = binding;
         if droppable {
             binding.drop = Some(self.register_droppable(binding.place, p.ty.clone()));
@@ -868,7 +904,7 @@ impl<'a> FnLowerCtx<'a> {
         });
     }
 
-    fn emit_intrinsic(
+    pub(crate) fn emit_intrinsic(
         &mut self,
         kind: IntrinsicKind,
         args: Vec<ValueId>,
@@ -911,13 +947,21 @@ impl<'a> FnLowerCtx<'a> {
         self.emit_binop(IrBinOp::Add, base, byte_off, IrType::Ptr)
     }
 
-    pub(crate) fn ensure_bool(&mut self, val: ValueId) -> ValueId {
-        if self.val_type(val) == IrType::Bool {
+    pub(crate) fn reject_unit(&self, val: ValueId) -> Result<(), String> {
+        if self.val_type(val) == IrType::Unit && !self.cur_terminated {
+            return Err("lower: E_TYPE_MISMATCH: a `()` expression has no value".to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_bool(&mut self, val: ValueId) -> Result<ValueId, String> {
+        self.reject_unit(val)?;
+        Ok(if self.val_type(val) == IrType::Bool {
             val
         } else {
             let zero = self.emit_const_int(0, IrType::I64);
             self.emit_binop(IrBinOp::Ne, val, zero, IrType::Bool)
-        }
+        })
     }
 
     fn var_types_map(&self) -> BTreeMap<String, Type> {
@@ -925,6 +969,34 @@ impl<'a> FnLowerCtx<'a> {
             .iter()
             .map(|(k, v)| (k.clone(), v.ty.clone()))
             .collect()
+    }
+
+    fn expect_slice_type(&self, ty: &Type, expr: &Expr) -> Result<(), String> {
+        if matches!(ty, Type::Slice(_)) {
+            return Ok(());
+        }
+        Err(format!(
+            "lower: E_TYPE_MISMATCH: '{}' is `{}`, not a Slice",
+            expr.to_source(),
+            ty.display()
+        ))
+    }
+
+    pub(crate) fn element_type(&self, ty: &Type) -> Result<Type, String> {
+        match ty {
+            Type::Array(e, _) | Type::Slice(e) => Ok((**e).clone()),
+            _ => Err(format!(
+                "lower: cannot index non-indexable type '{}'",
+                ty.display()
+            )),
+        }
+    }
+
+    fn slice_elem_of(&self, expr: &Expr, callee: &str) -> Result<Type, String> {
+        match self.infer_expr_type(expr) {
+            Some(Type::Slice(e)) => Ok(*e),
+            _ => Err(format!("lower: {} expects a Slice", callee)),
+        }
     }
 
     fn resolve_str_literal(&self, expr: &Expr) -> Option<String> {
@@ -949,6 +1021,38 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     pub(crate) fn infer_expr_type(&self, expr: &Expr) -> Option<Type> {
+        if let Some(ty) = self.intrinsic_result_type(expr) {
+            return Some(ty);
+        }
+        match &expr.kind {
+            ExprKind::FieldAccess(_, _) => {
+                let (root, fields) = flatten_field_access(expr);
+                let root_ty = self.infer_expr_type(root)?;
+                return self
+                    .mod_ctx
+                    .layouts
+                    .resolve_field_chain(&root_ty, &fields)
+                    .ok()
+                    .map(|(_, ty)| ty);
+            }
+            ExprKind::Index(arr, _) => {
+                return match self.infer_expr_type(arr)? {
+                    Type::Array(elem, _) | Type::Slice(elem) => Some(*elem),
+                    _ => None,
+                };
+            }
+            ExprKind::ArrayLit(elems) => {
+                if let Some(elem) = elems.first().and_then(|e| self.intrinsic_result_type(e)) {
+                    return Some(Type::Array(Box::new(elem), elems.len()));
+                }
+            }
+            ExprKind::ArrayRepeat(value, n) => {
+                if let Some(elem) = self.intrinsic_result_type(value) {
+                    return Some(Type::Array(Box::new(elem), *n));
+                }
+            }
+            _ => {}
+        }
         if let ExprKind::Call { callee, args, .. } = &expr.kind {
             match callee.as_str() {
                 "slice.subslice" => {
@@ -979,6 +1083,17 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     pub(crate) fn infer_let_match_type(&self, declared_ty: &Type, arms: &[MatchArm]) -> Type {
+        if *declared_ty == Type::Infer {
+            let intrinsic = arms.iter().find_map(|arm| match &arm.body.last()?.kind {
+                StmtKind::Expr(e) => self
+                    .intrinsic_result_type(e)
+                    .filter(|t| *t != Type::Unit),
+                _ => None,
+            });
+            if let Some(ty) = intrinsic {
+                return ty;
+            }
+        }
         let var_tys = self.var_types_map();
         infer_effective_let_match_type(
             declared_ty,
@@ -1333,10 +1448,9 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     fn is_user_sret_callee(&self, callee: &str) -> bool {
-        self.mod_ctx
-            .fn_sigs
-            .get(callee)
-            .is_some_and(|f| self.mod_ctx.layouts.is_aggregate_type(&f.ret_ty))
+        self.mod_ctx.fn_sigs.get(callee).is_some_and(|f| {
+            f.ret_ownership == Ownership::Copy && self.mod_ctx.layouts.is_aggregate_type(&f.ret_ty)
+        })
     }
 
     pub(crate) fn is_os_result_call(&self, callee: &str) -> bool {
@@ -1513,6 +1627,9 @@ impl<'a> FnLowerCtx<'a> {
                 self.lower_os_result_call_into(addr, callee, args)?;
                 Ok(addr)
             }
+            ExprKind::Call { callee, .. } if self.is_ext_call(callee) => {
+                self.lower_scalar_expr(expr)
+            }
             ExprKind::Call { callee, args, .. } if callee == "slice.get" && args.len() == 2 => {
                 let elem_ty = match self.infer_expr_type(&args[0]) {
                     Some(Type::Slice(e)) => *e,
@@ -1553,6 +1670,9 @@ impl<'a> FnLowerCtx<'a> {
                 Ok((ptr, len))
             }
             ExprKind::Var(name) => {
+                if let Some(b) = self.vars.get(name) {
+                    self.expect_slice_type(&b.ty, expr)?;
+                }
                 let addr = self.var_addr(name)?;
                 let ptr = self.emit_load(addr, 0, MemWidth::I64, IrType::Ptr);
                 let len = self.emit_load(addr, 8, MemWidth::I64, IrType::I64);
@@ -1584,6 +1704,8 @@ impl<'a> FnLowerCtx<'a> {
                 let arr_ty = self
                     .infer_expr_type(arr)
                     .ok_or_else(|| "lower: cannot infer array type for slice index".to_string())?;
+                let elem_ty = self.element_type(&arr_ty)?;
+                self.expect_slice_type(&elem_ty, expr)?;
                 let base_ptr = self.lower_indexable_base(arr, &arr_ty)?;
                 let idx_val = self.lower_i64(idx)?;
                 let elem_addr = self.offset_ptr_scaled(base_ptr, idx_val, 16);
@@ -1591,7 +1713,21 @@ impl<'a> FnLowerCtx<'a> {
                 let len = self.emit_load(elem_addr, 8, MemWidth::I64, IrType::I64);
                 Ok((ptr, len))
             }
-            ExprKind::Call { callee, args, .. } => match callee.as_str() {
+            ExprKind::Call { .. } if self.is_projection_expr(expr) => {
+                let (addr, _) = self.lower_projection_call(expr)?;
+                let ptr = self.emit_load(addr, 0, MemWidth::I64, IrType::Ptr);
+                let len = self.emit_load(addr, 8, MemWidth::I64, IrType::I64);
+                Ok((ptr, len))
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => match callee.as_str() {
+                "mem.slice" if args.len() == 3 => {
+                    self.lower_mem_slice(type_args, &args[0], &args[1], &args[2])
+                }
+                "os.env" if args.len() == 1 => self.lower_os_env(&args[0]),
                 "slice.from_str" if args.len() == 1 => {
                     if let Some(s) = self.resolve_str_literal(&args[0]) {
                         let ptr = self.emit_str_ptr(&s);
@@ -1630,10 +1766,8 @@ impl<'a> FnLowerCtx<'a> {
                     Ok((ptr, len))
                 }
                 "slice.sub" | "slice.subslice" if args.len() == 3 => {
-                    let esize = match self.infer_expr_type(&args[0]) {
-                        Some(Type::Slice(elem)) => self.mod_ctx.layouts.type_size(&elem)?,
-                        _ => 1,
-                    };
+                    let elem = self.slice_elem_of(&args[0], callee)?;
+                    let esize = self.mod_ctx.layouts.type_size(&elem)?;
                     let (s_ptr, _s_len) = self.lower_slice_expr(&args[0])?;
                     let lo = self.lower_i64(&args[1])?;
                     let hi = self.lower_i64(&args[2])?;
@@ -1642,6 +1776,8 @@ impl<'a> FnLowerCtx<'a> {
                     Ok((new_ptr, new_len))
                 }
                 "slice.get" if args.len() == 2 => {
+                    let elem = self.slice_elem_of(&args[0], callee)?;
+                    self.expect_slice_type(&elem, expr)?;
                     let (s_ptr, _) = self.lower_slice_expr(&args[0])?;
                     let idx_val = self.lower_i64(&args[1])?;
                     let elem_addr = self.offset_ptr_scaled(s_ptr, idx_val, 16);
@@ -1684,6 +1820,9 @@ impl<'a> FnLowerCtx<'a> {
         if self.mod_ctx.externs.contains_key(callee) {
             return self.lower_extern_call(callee, args);
         }
+        if let Some(value) = self.lower_ext_call(full_expr, callee, args)? {
+            return Ok(value);
+        }
         match callee {
             "min" | "max" | "sat_sub" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
                 if args.len() == 2 =>
@@ -1714,10 +1853,7 @@ impl<'a> FnLowerCtx<'a> {
                 return Ok(self.emit_load(addr, 0, MemWidth::I64, IrType::I64));
             }
             "slice.get" if args.len() == 2 => {
-                let elem_ty = match self.infer_expr_type(&args[0]) {
-                    Some(Type::Slice(e)) => *e,
-                    _ => Type::I64,
-                };
+                let elem_ty = self.slice_elem_of(&args[0], callee)?;
                 let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
                 let (ptr, _) = self.lower_slice_expr(&args[0])?;
                 let idx = self.lower_i64(&args[1])?;
@@ -1731,7 +1867,7 @@ impl<'a> FnLowerCtx<'a> {
                 let masked = self.emit_mask_u8(val);
                 let addr = self.offset_ptr_scaled(ptr, idx, 1);
                 self.emit_store(addr, 0, masked, MemWidth::U8);
-                return Ok(self.emit_const_int(0, IrType::Unit));
+                return Ok(self.emit_const_int(0, IrType::I64));
             }
             "slice.store_i64" if args.len() == 3 => {
                 let (ptr, _) = self.lower_slice_expr(&args[0])?;
@@ -1739,13 +1875,10 @@ impl<'a> FnLowerCtx<'a> {
                 let val = self.lower_i64(&args[2])?;
                 let addr = self.offset_ptr_scaled(ptr, idx, 8);
                 self.emit_store(addr, 0, val, MemWidth::I64);
-                return Ok(self.emit_const_int(0, IrType::Unit));
+                return Ok(self.emit_const_int(0, IrType::I64));
             }
             "slice.set" if args.len() == 3 => {
-                let elem_ty = match self.infer_expr_type(&args[0]) {
-                    Some(Type::Slice(e)) => *e,
-                    _ => Type::I64,
-                };
+                let elem_ty = self.slice_elem_of(&args[0], callee)?;
                 let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
                 let (ptr, _) = self.lower_slice_expr(&args[0])?;
                 let idx = self.lower_i64(&args[1])?;
@@ -1754,7 +1887,7 @@ impl<'a> FnLowerCtx<'a> {
                     self.check_supported(&Type::Slice(Box::new(elem_ty.clone())))?;
                 }
                 self.lower_init_at_addr(addr, &elem_ty, &args[2])?;
-                return Ok(self.emit_const_int(0, IrType::Unit));
+                return Ok(self.emit_const_int(0, IrType::I64));
             }
             "slice.from_str" | "slice.from_buf" | "slice.from_array" | "slice.sub"
             | "slice.subslice" => {
@@ -1797,7 +1930,7 @@ impl<'a> FnLowerCtx<'a> {
                 let ptr = self.lower_i64(&args[0])?;
                 let size = self.lower_i64(&args[1])?;
                 self.emit_intrinsic(IntrinsicKind::MemFree, vec![ptr, size], None, None);
-                return Ok(self.emit_const_int(0, IrType::Unit));
+                return Ok(self.emit_const_int(0, IrType::I64));
             }
             "mem.load_u8" if args.len() == 2 => {
                 let base = self.lower_i64(&args[0])?;
@@ -1818,7 +1951,7 @@ impl<'a> FnLowerCtx<'a> {
                 let masked = self.emit_mask_u8(val);
                 let addr = self.emit_binop(IrBinOp::Add, base, off, IrType::Ptr);
                 self.emit_store(addr, 0, masked, MemWidth::U8);
-                return Ok(self.emit_const_int(0, IrType::Unit));
+                return Ok(self.emit_const_int(0, IrType::I64));
             }
             "mem.store_i64" | "mem.store_u64" if args.len() == 3 => {
                 let base = self.lower_i64(&args[0])?;
@@ -1826,7 +1959,7 @@ impl<'a> FnLowerCtx<'a> {
                 let val = self.lower_i64(&args[2])?;
                 let addr = self.emit_binop(IrBinOp::Add, base, off, IrType::Ptr);
                 self.emit_store(addr, 0, val, MemWidth::I64);
-                return Ok(self.emit_const_int(0, IrType::Unit));
+                return Ok(self.emit_const_int(0, IrType::I64));
             }
             "io.write_str" if args.len() == 1 => {
                 let (ptr, len) = self.lower_slice_expr(&args[0])?;
@@ -2091,7 +2224,7 @@ impl<'a> FnLowerCtx<'a> {
                 let port = self.lower_i64(&args[0])?;
                 let val = self.lower_i64(&args[1])?;
                 self.emit_intrinsic(IntrinsicKind::HwOut, vec![port, val], None, None);
-                return Ok(self.emit_const_int(0, IrType::Unit));
+                return Ok(self.emit_const_int(0, IrType::I64));
             }
             "hw.in" if args.len() == 1 => {
                 let port = self.lower_i64(&args[0])?;
@@ -2107,7 +2240,7 @@ impl<'a> FnLowerCtx<'a> {
                 let addr = self.lower_i64(&args[0])?;
                 let val = self.lower_i64(&args[1])?;
                 self.emit_store(addr, 0, val, MemWidth::I64);
-                return Ok(self.emit_const_int(0, IrType::Unit));
+                return Ok(self.emit_const_int(0, IrType::I64));
             }
             "hw.rdtsc" if args.is_empty() => {
                 let (dst, _) = self.emit_intrinsic(

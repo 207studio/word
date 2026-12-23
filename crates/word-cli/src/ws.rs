@@ -16,19 +16,24 @@ use word_codegen::{
     wasm::CodegenWasm,
     x64::CodegenX64,
 };
-use word_hash::{cap_policy_hash, contract_hash, proof_unit_hash_v2, sha256_hex, CrateProofCache};
-use word_pkg::dce::eliminate_dead_code;
+use word_hash::{contract_hash, sha256_hex, CrateProofCache};
 use word_pkg::manifest::CrateKind;
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::{PkgError, PkgErrorCode};
-use word_verify::{audit_program_effects, CrateCapPolicy, Diagnostic, Verifier};
+use word_verify::{audit_program_effects_sealed, CrateCapPolicy, Diagnostic, Verifier};
 
 use crate::json::{
     diag_to_json, emit_error, emit_human_diag, emit_pkg_error, json_opt_str, json_str,
     generic_suffix, json_str_array, ownership_prefix, wants_agent_format,
 };
+use crate::link::{
+    check_system_linker, link_executable, linked_target_program, take_linker_flag, take_std_flag,
+    take_target_flag, LinkError, Linker, LINK_HINT, OBJ_WORKFLOW_HINT,
+};
+use crate::load::{self, sealed_sets, LoadedWorkspace};
 use crate::merge;
 use crate::pipeline;
+use crate::run;
 
 pub const ALL_TARGETS: &[&str] = &[
     "linux-x64",
@@ -179,7 +184,7 @@ pub fn dispatch_ws(args: &[String]) {
             None,
             None,
             None,
-            "missing workspace subcommand (expected: verify, build, inspect, audit, parallel-merge)",
+            "missing workspace subcommand (expected: verify, build, run, inspect, audit, parallel-merge)",
             Some("run `wordc ws verify`, `wordc ws build`, `wordc ws inspect`, `wordc ws audit`, or `wordc ws parallel-merge`"),
         );
         process::exit(2);
@@ -189,6 +194,7 @@ pub fn dispatch_ws(args: &[String]) {
     let rest = &args[1..];
     match sub {
         "verify" => cmd_ws_verify(rest),
+        "run" => run::cmd_ws_run(rest),
         "build" => cmd_ws_build(rest),
         "inspect" => cmd_ws_inspect(rest),
         "audit" => cmd_ws_audit(rest),
@@ -207,7 +213,7 @@ pub fn dispatch_ws(args: &[String]) {
                 None,
                 None,
                 &format!("unknown workspace subcommand '{}'", other),
-                Some("supported workspace subcommands: verify, build, inspect, audit, parallel-merge"),
+                Some("supported workspace subcommands: verify, build, run, inspect, audit, parallel-merge"),
             );
             process::exit(2);
         }
@@ -216,10 +222,11 @@ pub fn dispatch_ws(args: &[String]) {
 
 pub fn ws_usage() {
     eprintln!("WORD v2.0 Workspace Commands:");
-    eprintln!("  wordc ws verify         [dir] [--crate=<name>] [--target=<t>] [--jobs=N] [--format=agent|human] [--no-cache]");
-    eprintln!("  wordc ws build          [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--jobs=N] [--format=agent|human] [--no-cache]");
-    eprintln!("  wordc ws inspect        [dir] [--compact] [--format=agent|human]");
-    eprintln!("  wordc ws audit          [dir] [--format=agent|human]");
+    eprintln!("  wordc ws verify         [dir] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc ws build          [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--linker=system|none] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc ws run            [dir] --crate=<bin> [--std=DIR] [--jobs=N] [--no-cache] [-- args]");
+    eprintln!("  wordc ws inspect        [dir] [--compact] [--target=<t>] [--std=DIR] [--format=agent|human]");
+    eprintln!("  wordc ws audit          [dir] [--target=<t>] [--std=DIR] [--format=agent|human]");
     eprintln!("  wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--format=agent|human]");
     eprintln!("  Targets: {}", ALL_TARGETS_LIST);
 }
@@ -241,6 +248,28 @@ fn parse_jobs(raw: &str, agent_fmt: bool) -> usize {
             );
             process::exit(2);
         }
+    }
+}
+
+fn load_or_exit(dir: &Path, target: &str, std_dir: Option<&Path>, agent_fmt: bool) -> LoadedWorkspace {
+    match load::workspace(dir, target, std_dir) {
+        Ok(w) => w,
+        Err(e) => {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        }
+    }
+}
+
+pub fn std_root_field(std_used: Option<&str>) -> String {
+    std_used
+        .map(|p| format!("\"std_root\": {}, ", json_str(p)))
+        .unwrap_or_default()
+}
+
+pub fn print_std_root(std_used: Option<&str>) {
+    if let Some(p) = std_used {
+        println!("std_root: {}", p);
     }
 }
 
@@ -349,6 +378,7 @@ fn verify_single_crate(
         }
     };
     policy.crate_budgets = all_budgets.clone();
+    policy.sealed = sealed_sets(ws);
 
     let templates = pipeline::generic_templates(&rc.own_program);
     let program = match pipeline::monomorphize(&rc.verify_program, "", &rc.name) {
@@ -370,32 +400,14 @@ fn verify_single_crate(
         }
     };
 
-    let cap_hash = cap_policy_hash(policy.budget_for_crate(&rc.name));
-    let own_cache_hits = if use_cache {
-        program
-            .functions
-            .iter()
-            .filter(|f| f.crate_name == rc.name || f.mono_origin.is_some())
-            .filter(|f| {
-                let ph = proof_unit_hash_v2(
-                    f,
-                    &program,
-                    target,
-                    &cap_hash,
-                    &rc.dep_abi_hashes,
-                );
-                cache.is_verified(&ph)
-            })
-            .count()
-    } else {
-        0
-    };
+    let mut proof_context = rc.dep_abi_hashes.clone();
+    proof_context.extend(target_source_hashes(ws, cname, target));
 
     let mut verifier = Verifier::new_for_target(&program, target)
         .with_sourcemap(&ws.source_map)
         .with_cap_policy(policy)
         .with_crate_budgets(all_budgets.clone())
-        .with_dep_abi_hashes(rc.dep_abi_hashes.clone());
+        .with_dep_abi_hashes(proof_context);
 
     let report = verifier.verify_program_with_crate_cache(&cache, use_cache);
 
@@ -417,17 +429,11 @@ fn verify_single_crate(
                     .any(|x| x.mono_origin.is_some() && d.function.ends_with(&x.type_name))
         })
         .collect();
-    let functions_verified = if rc.own_program.has_generics() {
-        report.total_functions
-    } else {
-        rc.own_program.functions.len()
-    };
-
     CrateVerifyResult {
         crate_name: rc.name.clone(),
         abi_hash: rc.crate_abi_hash.clone(),
-        functions_verified,
-        cache_hits: own_cache_hits,
+        functions_verified: report.total_functions,
+        cache_hits: report.cached_hits,
         proven_obligations: report.proven_obligations,
         eliminated_bounds_checks: report.eliminated_bounds_checks,
         eliminated_div_checks: report.eliminated_div_checks,
@@ -436,6 +442,20 @@ fn verify_single_crate(
         templates,
         instantiated: pipeline::instantiated_templates(&program),
     }
+}
+
+fn target_source_hashes(ws: &ResolvedWorkspace, cname: &str, target: &str) -> BTreeMap<String, String> {
+    ws.graph
+        .transitive_closure(cname)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|dep| {
+            let spec = ws.graph.crates.get(dep)?;
+            let path = spec.root_dir.join(spec.target_entries.get(target)?);
+            let digest = fs::read(path).map(|b| sha256_hex(&b)).unwrap_or_default();
+            Some((format!("target-source:{}", dep), digest))
+        })
+        .collect()
 }
 
 pub fn verify_workspace_crates(
@@ -561,6 +581,9 @@ fn cmd_ws_verify(args: &[String]) {
     let mut jobs = default_jobs();
     let mut agent_fmt = false;
     let mut use_cache = true;
+
+    let (args, std_dir) = take_std_flag(args);
+    let args = args.as_slice();
 
     let mut i = 0;
     while i < args.len() {
@@ -702,13 +725,9 @@ fn cmd_ws_verify(args: &[String]) {
     let ws_dir = dir.as_deref().unwrap_or(".");
     let t0 = Instant::now();
     let t_parse = Instant::now();
-    let ws = match ResolvedWorkspace::load(Path::new(ws_dir)) {
-        Ok(w) => w,
-        Err(e) => {
-            emit_pkg_error(&e, agent_fmt);
-            process::exit(2);
-        }
-    };
+    let loaded = load_or_exit(Path::new(ws_dir), &target, std_dir.as_deref(), agent_fmt);
+    let ws = loaded.ws;
+    let std_used = loaded.std_used;
     let parse_us = t_parse.elapsed().as_micros();
 
     let selected = match select_crates_for_verify(&ws, crate_filter.as_deref(), &target) {
@@ -736,7 +755,8 @@ fn cmd_ws_verify(args: &[String]) {
             .map(diag_to_json)
             .collect();
         println!(
-            "{{\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}}}",
+            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}}}",
+            std_root_field(std_used.as_deref()),
             ok,
             json_str(if ok { "proven" } else { "rejected" }),
             json_str(&target),
@@ -753,6 +773,7 @@ fn cmd_ws_verify(args: &[String]) {
             pipeline::warnings_json(&summary.unverified_generics()),
         );
     } else if ok {
+        print_std_root(std_used.as_deref());
         pipeline::print_unverified_warning(&summary.unverified_generics());
         println!(
             "WS PROVEN OK [{}] | crates={} fns={} (cached={}) | bounds_eliminated={} | parse={}µs verify={}µs total={}µs",
@@ -856,6 +877,10 @@ fn cmd_ws_build(args: &[String]) {
     let mut jobs = default_jobs();
     let mut agent_fmt = false;
     let mut use_cache = true;
+
+    let (args, std_dir) = take_std_flag(args);
+    let (args, linker) = take_linker_flag(&args);
+    let args = args.as_slice();
 
     let mut i = 0;
     while i < args.len() {
@@ -1044,18 +1069,18 @@ fn cmd_ws_build(args: &[String]) {
     let ws_dir = dir.as_deref().unwrap_or(".");
     let t0 = Instant::now();
     let t_parse = Instant::now();
-    let ws = match ResolvedWorkspace::load(Path::new(ws_dir)) {
-        Ok(w) => w,
-        Err(e) => {
-            emit_pkg_error(&e, agent_fmt);
-            process::exit(2);
-        }
-    };
+    let mut loads: BTreeMap<String, LoadedWorkspace> = BTreeMap::new();
+    for target in &targets {
+        let loaded = load_or_exit(Path::new(ws_dir), target, std_dir.as_deref(), agent_fmt);
+        loads.insert(target.clone(), loaded);
+    }
     let parse_us = t_parse.elapsed().as_micros();
+    let std_used = loads.values().find_map(|l| l.std_used.clone());
 
     // Build `(bin_crate, target)` plan.
     let mut plan: Vec<(String, String)> = Vec::new();
     if let Some(ref requested) = crate_filter {
+        let ws = &loads[&targets[0]].ws;
         let canon = match ws.graph.resolve_crate_name(requested) {
             Some(c) => c.to_string(),
             None => {
@@ -1093,7 +1118,7 @@ fn cmd_ws_build(args: &[String]) {
             process::exit(2);
         }
         for target in &targets {
-            if let Err(e) = select_crates_for_verify(&ws, Some(&canon), target) {
+            if let Err(e) = select_crates_for_verify(&loads[target].ws, Some(&canon), target) {
                 emit_pkg_error(&e, agent_fmt);
                 process::exit(2);
             }
@@ -1101,12 +1126,13 @@ fn cmd_ws_build(args: &[String]) {
         }
     } else {
         for target in &targets {
+            let ws = &loads[target].ws;
             let mut matched_any = false;
             for cname in &ws.graph.topo_order {
                 let spec = &ws.graph.crates[cname];
                 if spec.kind == CrateKind::Bin && spec.supports_target(target) {
                     // Validate dependency closure supports `target` (fail-closed if broken).
-                    if let Err(e) = select_crates_for_verify(&ws, Some(cname), target) {
+                    if let Err(e) = select_crates_for_verify(ws, Some(cname), target) {
                         emit_pkg_error(&e, agent_fmt);
                         process::exit(2);
                     }
@@ -1118,7 +1144,7 @@ fn cmd_ws_build(args: &[String]) {
                 for cname in &ws.graph.topo_order {
                     let spec = &ws.graph.crates[cname];
                     if spec.kind == CrateKind::Lib && spec.supports_target(target) {
-                        if let Err(e) = select_crates_for_verify(&ws, Some(cname), target) {
+                        if let Err(e) = select_crates_for_verify(ws, Some(cname), target) {
                             emit_pkg_error(&e, agent_fmt);
                             process::exit(2);
                         }
@@ -1149,6 +1175,7 @@ fn cmd_ws_build(args: &[String]) {
     // Verify all crates required for each target first (reusing CrateProofCache).
     let mut target_summaries: BTreeMap<String, WorkspaceVerifySummary> = BTreeMap::new();
     for target in &targets {
+        let ws = &loads[target].ws;
         let mut needed_set: BTreeSet<String> = BTreeSet::new();
         for (bin_crate, t) in &plan {
             if t == target {
@@ -1168,7 +1195,7 @@ fn cmd_ws_build(args: &[String]) {
             .filter(|c| needed_set.contains(*c))
             .cloned()
             .collect();
-        let summary = verify_workspace_crates(&ws, &ordered_needed, target, jobs, use_cache);
+        let summary = verify_workspace_crates(ws, &ordered_needed, target, jobs, use_cache);
         if !summary.is_ok() {
             if agent_fmt {
                 let crates_json: Vec<String> = summary
@@ -1218,44 +1245,14 @@ fn cmd_ws_build(args: &[String]) {
 
     for (bin_crate, target) in &plan {
         let t_cg = Instant::now();
-        let mut linked = match ws.linked_program(bin_crate, target) {
-            Ok(p) => p,
-            Err(e) => {
+        let ws = &loads[target].ws;
+        let (linked, dce_stats) = match linked_target_program(ws, bin_crate, target, is_apple_object_target(target)) {
+            Ok(v) => v,
+            Err(LinkError::Pkg(e)) => {
                 emit_pkg_error(&e, agent_fmt);
                 process::exit(2);
             }
-        };
-        let dce_stats = if is_apple_object_target(target) {
-            let mut roots: Vec<String> = Vec::new();
-            for f in &linked.functions {
-                if f.is_pub || f.name == "main" {
-                    roots.push(f.name.clone());
-                }
-            }
-            for c in &linked.consts {
-                if c.is_pub {
-                    roots.push(c.name.clone());
-                }
-            }
-            for s in &linked.structs {
-                if s.is_pub {
-                    roots.push(s.name.clone());
-                }
-            }
-            for e in &linked.enums {
-                if e.is_pub {
-                    roots.push(e.name.clone());
-                }
-            }
-            let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-            eliminate_dead_code(&mut linked, &root_refs)
-        } else {
-            eliminate_dead_code(&mut linked, &["main"])
-        };
-
-        let linked = match pipeline::monomorphize(&linked, "", bin_crate) {
-            Ok(p) => p,
-            Err(d) => {
+            Err(LinkError::Mono(d)) => {
                 if agent_fmt {
                     println!(
                         "{{\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}]}}",
@@ -1267,6 +1264,16 @@ fn cmd_ws_build(args: &[String]) {
                 process::exit(1);
             }
         };
+
+        if linker == Some(Linker::System) {
+            if let Err(msg) = check_system_linker(target, !linked.extern_fns.is_empty()) {
+                emit_error(agent_fmt, "E_LINKER", Some(bin_crate), None, None, None, None, &msg, Some(OBJ_WORKFLOW_HINT));
+                process::exit(2);
+            }
+        }
+        let link_exe = linker == Some(Linker::System)
+            && is_apple_object_target(target)
+            && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
 
         let bytes = compile_target_bytes(&linked, target);
         let bytes = match bytes {
@@ -1287,7 +1294,7 @@ fn cmd_ws_build(args: &[String]) {
             }
         };
 
-        let out_path = resolve_artifact_output_path(
+        let mut out_path = resolve_artifact_output_path(
             &ws.graph.root_dir,
             out_opt.as_deref(),
             release,
@@ -1313,22 +1320,33 @@ fn cmd_ws_build(args: &[String]) {
                 }
             }
         }
-        if let Err(e) = fs::write(&out_path, &bytes) {
-            emit_error(
-                agent_fmt,
-                "E_IO",
-                Some(bin_crate),
-                Some(&out_path.display().to_string()),
-                None,
-                None,
-                None,
-                &format!("failed to write artifact: {}", e),
-                Some("check filesystem permissions and disk space"),
-            );
-            process::exit(4);
-        }
+        let mut header_base = out_path.clone();
+        let written = if link_exe {
+            if out_opt.as_deref().map(Path::new) != Some(out_path.as_path()) {
+                out_path.set_extension("");
+            }
+            header_base = PathBuf::from(format!("{}.o", out_path.display()));
+            link_executable(&bytes, &out_path).map_err(|e| ("E_LINK", e, LINK_HINT))
+        } else {
+            fs::write(&out_path, &bytes)
+                .map(|()| bytes)
+                .map_err(|e| {
+                    (
+                        "E_IO",
+                        format!("failed to write artifact: {}", e),
+                        "check filesystem permissions and disk space",
+                    )
+                })
+        };
+        let bytes = match written {
+            Ok(b) => b,
+            Err((code, msg, hint)) => {
+                emit_error(agent_fmt, code, Some(bin_crate), Some(&out_path.display().to_string()), None, None, None, &msg, Some(hint));
+                process::exit(4);
+            }
+        };
         if is_apple_object_target(target) {
-            if let Err(e) = write_sibling_c_header(&out_path, &linked, bin_crate) {
+            if let Err(e) = write_sibling_c_header(&header_base, &linked, bin_crate) {
                 emit_error(
                     agent_fmt,
                     "E_IO",
@@ -1428,7 +1446,8 @@ fn cmd_ws_build(args: &[String]) {
             })
             .collect();
         println!(
-            "{{\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], \"warnings\": {}}}",
+            "{{{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], \"warnings\": {}}}",
+            std_root_field(std_used.as_deref()),
             release,
             parse_us,
             total_us,
@@ -1436,6 +1455,7 @@ fn cmd_ws_build(args: &[String]) {
             pipeline::warnings_json(&unverified),
         );
     } else {
+        print_std_root(std_used.as_deref());
         pipeline::print_unverified_warning(&unverified);
         println!(
             "WS BUILT {} artifact(s) in {}µs (PROVEN, 0 tests needed):",
@@ -1607,6 +1627,10 @@ fn cmd_ws_inspect(args: &[String]) {
     let mut compact = false;
     let mut human_fmt = false;
 
+    let (args, std_dir) = take_std_flag(args);
+    let (args, target) = take_target_flag(&args, agent_fmt_early);
+    let args = args.as_slice();
+
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -1684,13 +1708,7 @@ fn cmd_ws_inspect(args: &[String]) {
 
     let ws_dir = dir.as_deref().unwrap_or(".");
     let t0 = Instant::now();
-    let ws = match ResolvedWorkspace::load(Path::new(ws_dir)) {
-        Ok(w) => w,
-        Err(e) => {
-            emit_pkg_error(&e, !human_fmt);
-            process::exit(2);
-        }
-    };
+    let ws = load_or_exit(Path::new(ws_dir), &target, std_dir.as_deref(), !human_fmt).ws;
     let parse_us = t0.elapsed().as_micros();
 
     if human_fmt {
@@ -2094,6 +2112,10 @@ fn cmd_ws_audit(args: &[String]) {
     let mut dir: Option<String> = None;
     let mut agent_fmt = false;
 
+    let (args, std_dir) = take_std_flag(args);
+    let (args, target) = take_target_flag(&args, agent_fmt_early);
+    let args = args.as_slice();
+
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -2169,13 +2191,9 @@ fn cmd_ws_audit(args: &[String]) {
 
     let ws_dir = dir.as_deref().unwrap_or(".");
     let t0 = Instant::now();
-    let ws = match ResolvedWorkspace::load(Path::new(ws_dir)) {
-        Ok(w) => w,
-        Err(e) => {
-            emit_pkg_error(&e, agent_fmt);
-            process::exit(2);
-        }
-    };
+    let loaded = load_or_exit(Path::new(ws_dir), &target, std_dir.as_deref(), agent_fmt);
+    let ws = loaded.ws;
+    let std_used = loaded.std_used;
 
     // Assemble full workspace program preserving per-crate `crate_name` for transitive effect auditing.
     let mut combined = ast::Program::default();
@@ -2196,7 +2214,8 @@ fn cmd_ws_audit(args: &[String]) {
             .extend(rc.own_program.extern_fns.clone());
     }
 
-    let report = audit_program_effects(&combined, &budgets);
+    let report = audit_program_effects_sealed(&combined, &budgets, &sealed_sets(&ws));
+    let raw_mem_crates: Vec<&str> = report.raw_mem_crates.iter().map(String::as_str).collect();
     let elapsed_us = t0.elapsed().as_micros();
     let ok = report.is_clean();
 
@@ -2253,13 +2272,14 @@ fn cmd_ws_audit(args: &[String]) {
                 .unwrap_or_default();
 
             crates_json.push(format!(
-                "{{\"crate\": {}, \"kind\": {}, \"pure\": {}, \"allowed_effects\": {}, \"direct_effects\": {}, \"transitive_effects\": {}, \"touches\": {}, \"violations\": [{}]}}",
+                "{{\"crate\": {}, \"kind\": {}, \"pure\": {}, \"allowed_effects\": {}, \"direct_effects\": {}, \"transitive_effects\": {}, \"sealed\": {}, \"touches\": {}, \"violations\": [{}]}}",
                 json_str(cname),
                 json_str(kind_str),
                 pure,
                 allowed_j,
                 json_str_array(direct.iter().map(String::as_str)),
                 json_str_array(transitive.iter().map(String::as_str)),
+                json_str_array(ws.graph.crates[cname].sealed_effects.iter().map(String::as_str)),
                 json_str_array(touches.iter().map(String::as_str)),
                 crate_viols.join(", "),
             ));
@@ -2295,9 +2315,12 @@ fn cmd_ws_audit(args: &[String]) {
             .collect();
 
         println!(
-            "{{\"ok\": {}, \"status\": {}, \"code\": {}, \"elapsed_us\": {}, \"crates\": [{}], \"violations\": [{}]}}",
+            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"raw_mem_crates\": {}, \"code\": {}, \"elapsed_us\": {}, \"crates\": [{}], \"violations\": [{}]}}",
+            std_root_field(std_used.as_deref()),
             ok,
             json_str(if ok { "audit_ok" } else { "audit_failed" }),
+            json_str(&target),
+            json_str_array(raw_mem_crates.iter().copied()),
             if ok { "null".to_string() } else { json_str("E_CAP_BUDGET_EXCEEDED") },
             elapsed_us,
             crates_json.join(", "),
@@ -2310,8 +2333,19 @@ fn cmd_ws_audit(args: &[String]) {
             elapsed_us,
             if ok { "CLEAN" } else { "VIOLATION" }
         );
+        print_std_root(std_used.as_deref());
+        println!(
+            "raw_mem crates: {}",
+            if raw_mem_crates.is_empty() { "none".to_string() } else { raw_mem_crates.join(", ") }
+        );
         for cname in &ws.graph.topo_order {
             let rc = &ws.crates[cname];
+            let sealed_str = ws.graph.crates[cname]
+                .sealed_effects
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
             let direct: Vec<String> = report
                 .crates
                 .get(cname)
@@ -2338,7 +2372,7 @@ fn cmd_ws_audit(args: &[String]) {
                 .map(|c| c.violations.len())
                 .unwrap_or(0);
             println!(
-                "  {:<20} touches=[{:<24}] direct=[{}] budget=[{}]{}",
+                "  {:<20} touches=[{:<24}] direct=[{}] budget=[{}] sealed=[{}]{}",
                 cname,
                 touches,
                 if direct.is_empty() {
@@ -2347,6 +2381,7 @@ fn cmd_ws_audit(args: &[String]) {
                     direct.join(", ")
                 },
                 budget_str,
+                sealed_str,
                 if viol_count > 0 {
                     format!("  !! {} VIOLATION(S)", viol_count)
                 } else {
@@ -2390,6 +2425,9 @@ fn cmd_ws_parallel_merge(args: &[String]) {
     let mut positional: Vec<String> = Vec::new();
     let mut out_dir: Option<String> = None;
     let mut agent_fmt = false;
+
+    let (args, std_dir) = take_std_flag(args);
+    let args = args.as_slice();
 
     let mut i = 0;
     while i < args.len() {
@@ -2509,5 +2547,6 @@ fn cmd_ws_parallel_merge(args: &[String]) {
         Path::new(&positional[2]),
         Path::new(&out_dir),
         agent_fmt,
+        std_dir.as_deref(),
     );
 }

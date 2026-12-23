@@ -253,6 +253,11 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                         for (_, fty) in &s.fields {
                             state.visit_type(fty);
                         }
+                        let fields: BTreeSet<String> =
+                            s.fields.iter().map(|(n, _)| n.clone()).collect();
+                        for inv in &s.invariants {
+                            state.visit_expr(inv, &fields);
+                        }
                         for def in &s.defaults {
                             if let Some(expr) = def {
                                 state.visit_expr(expr, &empty);
@@ -555,6 +560,11 @@ impl<'a> DceState<'a> {
                 }
                 if !is_builtin_callee(callee) {
                     self.mark_fn(callee);
+                }
+                if callee == "thread.spawn" {
+                    if let Some(ExprKind::Var(spawned)) = args.first().map(|a| &a.kind) {
+                        self.mark_fn(spawned);
+                    }
                 }
                 for a in args {
                     self.visit_expr(a, locals);

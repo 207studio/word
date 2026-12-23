@@ -1,4 +1,6 @@
-use word_ast::ast::{DropDecl, Expr, ExprKind, FnDecl, MatchArm, Param, Stmt, StmtKind, Type};
+use word_ast::ast::{
+    DropDecl, Expr, ExprKind, FnDecl, MatchArm, Param, Stmt, StmtKind, StructDecl, Type,
+};
 
 #[derive(Default)]
 pub(crate) struct Refs {
@@ -37,8 +39,13 @@ impl Refs {
                 self.expr(x);
             }
             ExprKind::ArrayLit(elems) => elems.iter().for_each(|x| self.expr(x)),
-            ExprKind::Call { callee, args, .. } => {
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
                 self.fns.push(callee.clone());
+                type_args.iter().for_each(|t| self.ty(t));
                 args.iter().for_each(|x| self.expr(x));
             }
             ExprKind::StructLit { name, fields, .. } => {
@@ -54,6 +61,12 @@ impl Refs {
                 }
             }
         }
+    }
+
+    pub(crate) fn struct_decl(&mut self, s: &StructDecl) {
+        s.fields.iter().for_each(|(_, t)| self.ty(t));
+        s.defaults.iter().flatten().for_each(|d| self.expr(d));
+        s.invariants.iter().for_each(|i| self.expr(i));
     }
 
     pub(crate) fn params(&mut self, params: &[Param]) {

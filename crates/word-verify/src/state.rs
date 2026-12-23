@@ -103,6 +103,7 @@ impl ExprInfo {
 
 #[derive(Debug, Clone)]
 pub(crate) struct VerifyState {
+    pub(crate) crate_name: String,
     pub(crate) float_ssas: BTreeSet<String>,
     pub(crate) ssa_map: HashMap<String, String>,
     pub(crate) var_types: HashMap<String, Type>,
@@ -153,6 +154,7 @@ pub(crate) struct BreakExitState {
 impl VerifyState {
     pub(crate) fn new() -> Self {
         Self {
+            crate_name: String::new(),
             float_ssas: BTreeSet::new(),
             ssa_map: HashMap::new(),
             var_types: HashMap::new(),

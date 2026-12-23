@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """
-WORD v2.1 Phase 2A:
-  1. Differential Fuzzer: linux-x64 (Static PIE ELF64) == wasm32 (WebAssembly 1.0 via Node.js)
-  2. Adversarial Mutation Soundness Harness: 100% rejection by `wordc verify`
+WORD multi-oracle differential fuzzer and adversarial soundness harness.
 
-Pure Python 3 stdlib, deterministic --seed, parallel execution via ThreadPoolExecutor.
+Oracles: `wordc run --interp`, macOS arm64 native, Linux arm64 / x64 (direct on a
+matching host, otherwise docker) and wasm32 (node). Every oracle is probed at
+start; an unavailable oracle is reported and never counted.
+
+Pure Python 3 stdlib, deterministic --seed, one RNG per case.
 """
 
 import argparse
 import concurrent.futures
+import json
+import math
 import os
+import platform
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -18,451 +24,648 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
-WORDC = "/home/antigravity/word/target/release/wordc"
-REPRO_PATH = "/tmp/fuzz_repro.word"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+I64_MAX = 9223372036854775807
+I64_MIN = -9223372036854775808
 
 
 # ============================================================================
-# Part 1: Randomized Valid WORD v2.1 Program Generator
+# Part 1: Randomized Valid WORD Program Generator
 # ============================================================================
 
-def gen_arith_bitwise_fn(rng: random.Random, fid: int) -> Tuple[str, str]:
-    """Checked arithmetic, bitwise with proven [0, 64), min/max/sat_sub/wrapping_*."""
-    fname = f"fn_arith_{fid}"
-    a0 = rng.randint(-5000, 5000)
-    b0 = rng.randint(-5000, 5000)
-    c0 = rng.randint(1, 500)
-    d0 = rng.randint(1, 200)
-    sh1 = rng.randint(0, 15)
-    sh2 = rng.randint(0, 31)
-    sh3 = rng.randint(0, 63)
-    w1 = rng.choice([
-        rng.randint(-100000, 100000),
-        9223372036854775800,
-        -9223372036854775800,
-        2147483647,
-        -2147483648,
-    ])
-    w2 = rng.choice([
-        rng.randint(-100000, 100000),
-        1000000000000,
-        -1000000000000,
-        rng.randint(1, 9999),
-    ])
-    mask = rng.randint(1, 65535)
-    k_mul = rng.randint(-100, 100)
-
-    # Choose random checked arithmetic sequence
-    op1 = rng.choice(["+", "-", "*"])
-    op2 = rng.choice(["+", "-"])
-    div_op = rng.choice(["/", "%"])
-    bit_op1 = rng.choice(["&", "|", "^"])
-    bit_op2 = rng.choice(["&", "|", "^"])
-
-    code = f"""
-fn {fname}(x: i64, y: i64) -> i64
-    req x >= -10000 && x <= 10000
-    req y >= -10000 && y <= 10000
-{{
-    let a: i64 = x {op1} {k_mul};
-    let b: i64 = y {op2} {b0};
-    let neg_a: i64 = -a;
-    let d: i64 = {c0};
-    let q: i64 = (a + b) {div_op} d;
-    let r: i64 = (neg_a - b) % {d0};
-
-    // Bitwise with proven [0, 64) shift amounts
-    let sh_dyn: i64 = min(max(x, 0), 63);
-    let b1: i64 = ((a {bit_op1} {mask}) << {sh1}) ^ ((b {bit_op2} {mask}) >> {sh2});
-    let b2: i64 = (q << (sh_dyn & 7)) ^ (r >> {sh3});
-
-    // Intrinsics: min, max, sat_sub, wrapping_add/sub/mul
-    let m1: i64 = min(a, b);
-    let m2: i64 = max(q, r);
-    let ss: i64 = sat_sub(max(a, 0), max(b, 0));
-    let wa: i64 = wrapping_add({w1}, {w2});
-    let ws: i64 = wrapping_sub(wa, wrapping_mul(b1, {rng.randint(-999, 999)}));
-    let wm: i64 = wrapping_mul(ws, wrapping_add(b2, m1));
-    ret wrapping_add(wrapping_add(wm, m2), ss);
-}}
-"""
-    call = f"{fname}({a0}, {b0})"
-    return code, call
-
-
-def gen_control_flow_fn(rng: random.Random, fid: int) -> Tuple[str, str]:
-    """Short-circuit &&/||, nested if/else, while loops, for lo..hi and lo..=hi."""
-    fname = f"fn_ctrl_{fid}"
-    n_while = rng.randint(3, 18)
-    lo1 = rng.randint(-5, 5)
-    hi1 = lo1 + rng.randint(1, 14)
-    lo2 = rng.randint(0, 6)
-    hi2 = lo2 + rng.randint(0, 10)
-    seed_val = rng.randint(-50, 50)
-    thresh = rng.randint(1, 12)
-    div_init = rng.choice([0, rng.randint(1, 9)])
-
-    code = f"""
-fn {fname}(seed: i64, divv: i64) -> i64
-    req seed >= -100 && seed <= 100
-    req divv >= 0 && divv <= 20
-{{
-    let acc = seed;
-    // Short-circuit && guarding division by zero
-    if divv != 0 && (1000 / divv) > {thresh} {{
-        acc = wrapping_add(acc, 1000 / divv);
-    }} else {{
-        acc = wrapping_sub(acc, 17);
-    }}
-    // Short-circuit || guarding division by zero
-    if divv == 0 || (500 % divv) < 3 {{
-        acc = wrapping_add(acc, 31);
-    }} else {{
-        if acc > 0 {{
-            acc = wrapping_mul(acc, 3);
-        }} else {{
-            acc = wrapping_add(acc, -11);
-        }}
-    }}
-
-    // While loop with break
-    let i: i64 = 0;
-    while i < {n_while}
-        inv i >= 0 && i <= {n_while}
-        dec {n_while} - i
-    {{
-        i = i + 1;
-        if (i % 3) == 0 {{
-            acc = wrapping_add(acc, i * 7);
-        }} else {{
-            if i == {max(2, n_while - 2)} {{
-                acc = wrapping_sub(acc, i);
-                break;
-            }}
-            acc = wrapping_add(acc, i);
-        }}
-    }}
-
-    // Exclusive for loop lo..hi
-    for j in {lo1}..{hi1} {{
-        if j >= 0 && (j & 1) == 0 {{
-            acc = wrapping_add(acc, j * 5);
-        }} else {{
-            acc = wrapping_sub(acc, j);
-        }}
-    }}
-
-    // Inclusive for loop lo..=hi
-    for k in {lo2}..={hi2} {{
-        acc = wrapping_add(acc, wrapping_mul(k, {rng.randint(2, 13)}));
-    }}
-    ret acc;
-}}
-"""
-    call = f"{fname}({seed_val}, {div_init})"
-    return code, call
-
-
-def gen_const_array_slice_fn(rng: random.Random, fid: int) -> Tuple[str, str]:
-    """const declarations, [u8; N], [val; N] repeats, Slice<u8> & Slice<i64> ops."""
-    cname_n = f"CN_{fid}"
-    cname_b = f"CB_{fid}"
-    fname = f"fn_slice_{fid}"
-    n_u8 = rng.randint(6, 16)
-    n_i64 = rng.randint(4, 10)
-    rep_u8 = rng.randint(0, 255)
-    rep_i64 = rng.randint(-500, 500)
-    sub_lo = rng.randint(1, n_u8 // 2)
-    sub_hi = rng.randint(sub_lo + 1, n_u8)
-    isub_lo = rng.randint(0, n_i64 // 2)
-    isub_hi = rng.randint(isub_lo + 1, n_i64)
-    lit_vals = ", ".join(str(rng.randint(-200, 200)) for _ in range(n_i64))
-    sample_str = "".join(rng.choice("ABCDEFGH01234567wordXYZ") for _ in range(rng.randint(3, 10)))
-
-    decls = f"""
-const {cname_n}: i64 = {n_u8};
-const {cname_b}: u8 = {rep_u8};
-
-fn {fname}_sum_ro(view s: Slice<u8>) -> i64
-    req s.len >= 0 && s.len <= 1024
-{{
-    let acc: i64 = 0;
-    let i: i64 = 0;
-    while i < s.len
-        inv i >= 0 && i <= s.len
-        dec s.len - i
-    {{
-        let b: i64 = slice.load_u8(s, i);
-        acc = wrapping_add(wrapping_mul(acc, 31), b);
-        i = i + 1;
-    }}
-    ret acc;
-}}
-
-fn {fname}() -> i64
-    eff {{ mem }}
-{{
-    let uarr: [u8; {n_u8}] = [{cname_b}; {n_u8}];
-    let us: Slice<u8> = slice.from_array(uarr, 0, {cname_n});
-    for i in 0..{n_u8} {{
-        let v: i64 = (i * 13 + {rng.randint(1, 50)}) & 255;
-        slice.store_u8(us, i, v);
-    }}
-    let usub: Slice<u8> = slice.sub(us, {sub_lo}, {sub_hi});
-    let uacc: i64 = 0;
-    for i in 0..{sub_hi - sub_lo} {{
-        uacc = wrapping_add(uacc, slice.load_u8(usub, i));
-    }}
-
-    let iarr: [i64; {n_i64}] = [{lit_vals}];
-    let irep: [i64; {n_i64}] = [{rep_i64}; {n_i64}];
-    let is1: Slice<i64> = slice.from_array(iarr, 0, {n_i64});
-    let is2: Slice<i64> = slice.from_array(irep, 0, {n_i64});
-    for i in 0..{n_i64} {{
-        let cur: i64 = slice.load_i64(is1, i);
-        let rval: i64 = slice.load_i64(is2, i);
-        slice.store_i64(is2, i, wrapping_add(cur, rval));
-    }}
-    let isub: Slice<i64> = slice.sub(is2, {isub_lo}, {isub_hi});
-    let iacc: i64 = 0;
-    for i in 0..{isub_hi - isub_lo} {{
-        iacc = wrapping_add(iacc, slice.load_i64(isub, i));
-    }}
-
-    let ro: Slice<u8> = slice.from_str("{sample_str}");
-    let ro_sum = {fname}_sum_ro(ro);
-    ret wrapping_add(wrapping_add(uacc, iacc), ro_sum);
-}}
-"""
-    call = f"{fname}()"
-    return decls, call
-
-
-def gen_struct_nested_swap_fn(rng: random.Random, fid: int) -> Tuple[str, str]:
-    """Nested structs with defaults, a.b.c = v, p = swap(p) self-assignment."""
-    s_in = f"Inner_{fid}"
-    s_mid = f"Mid_{fid}"
-    s_out = f"Outer_{fid}"
-    s_pair = f"Pair_{fid}"
-    fname = f"fn_struct_{fid}"
-    d1 = rng.randint(-100, 100)
-    d2 = rng.randint(-100, 100)
-    d3 = rng.randint(-100, 100)
-    v1 = rng.randint(-500, 500)
-    v2 = rng.randint(-500, 500)
-    v3 = rng.randint(-500, 500)
-    new_x = rng.randint(-300, 300)
-    swaps = rng.randint(1, 5)
-
-    code = f"""
-struct {s_in} {{
-    x: i64 = {d1},
-    y: i64 = {d2}
-}}
-
-struct {s_mid} {{
-    inner: {s_in},
-    tag: i64 = {d3}
-}}
-
-struct {s_out} {{
-    mid: {s_mid},
-    acc: i64 = 7
-}}
-
-struct {s_pair} {{
-    lo: i64,
-    hi: i64
-}}
-
-fn {fname}_swap(p: {s_pair}) -> {s_pair} {{
-    ret {s_pair} {{ lo: p.hi, hi: wrapping_add(p.lo, 3) }};
-}}
-
-fn {fname}() -> i64 {{
-    let inn = {s_in} {{ x: {v1} }};
-    let o = {s_out} {{ mid: {s_mid} {{ inner: inn }} }};
-    // Deep nested field mutation a.b.c = v
-    o.mid.inner.x = wrapping_add(o.mid.inner.x, {new_x});
-    o.mid.inner.y = wrapping_sub(o.mid.inner.y, o.mid.tag);
-    o.acc = wrapping_add(o.acc, o.mid.inner.x);
-
-    // Self-assignment p = swap(p)
-    let p = {s_pair} {{ lo: {v2}, hi: {v3} }};
-    for i in 0..{swaps} {{
-        p = {fname}_swap(p);
-    }}
-    ret wrapping_add(wrapping_add(o.acc, o.mid.inner.y), wrapping_sub(p.lo, p.hi));
-}}
-"""
-    call = f"{fname}()"
-    return code, call
-
-
-def gen_enum_payload_match_fn(rng: random.Random, fid: int) -> Tuple[str, str]:
-    """Explicit discriminant enums + Payload Tagged Unions + match + LetMatch + shadowing `let e = match e`."""
-    e_unit = f"Op_{fid}"
-    e_pay = f"Msg_{fid}"
-    fname = f"fn_enum_{fid}"
-    d_a = rng.randint(1, 50)
-    d_b = d_a + rng.randint(1, 50)
-    d_c = d_b + rng.randint(1, 50)
-    p_a = rng.randint(10, 99)
-    p_b = p_a + rng.randint(10, 99)
-    p_c = p_b + rng.randint(10, 99)
-    k1 = rng.randint(0, 2)
-    k2 = rng.randint(0, 2)
-    s_lit = "".join(rng.choice("abcdefXYZ0123") for _ in range(rng.randint(2, 9)))
-
-    code = f"""
-enum {e_unit} {{
-    Add = {d_a},
-    Sub = {d_b},
-    Xor = {d_c}
-}}
-
-enum {e_pay} {{
-    Num(i64) = {p_a},
-    Bytes(Slice<u8>) = {p_b},
-    Empty = {p_c}
-}}
-
-fn {fname}_apply_op(op: {e_unit}, a: i64, b: i64) -> i64 {{
-    let res: i64 = match op {{
-        {e_unit}::Add => wrapping_add(a, b),
-        {e_unit}::Sub => wrapping_sub(a, b),
-        {e_unit}::Xor => a ^ b
-    }};
-    ret res;
-}}
-
-fn {fname}_make_msg(k: i64) -> {e_pay} {{
-    if k == 0 {{
-        ret {e_pay}::Num({rng.randint(-500, 500)});
-    }}
-    if k == 1 {{
-        ret {e_pay}::Bytes(slice.from_str("{s_lit}"));
-    }}
-    ret {e_pay}::Empty;
-}}
-
-fn {fname}_eval_msg(view m: {e_pay}) -> i64 {{
-    let score: i64 = match m {{
-        {e_pay}::Num(v) => wrapping_mul(v, 3),
-        {e_pay}::Bytes(s) => s.len * 17,
-        {e_pay}::Empty => 13
-    }};
-    ret score;
-}}
-
-fn {fname}() -> i64 {{
-    let e = {fname}_make_msg({k1});
-    // Shadowing `let e = match e`
-    let e: i64 = match e {{
-        {e_pay}::Num(v) => wrapping_add(v, 11),
-        {e_pay}::Bytes(s) => s.len + 7,
-        {e_pay}::Empty => 29
-    }};
-    let m2 = {fname}_make_msg({k2});
-    let s2 = {fname}_eval_msg(m2);
-    let r1 = {fname}_apply_op({e_unit}::Add, e, s2);
-    let r2 = {fname}_apply_op({e_unit}::Sub, r1, {d_b});
-    let r3 = {fname}_apply_op({e_unit}::Xor, r2, {d_c});
-    ret r3;
-}}
-"""
-    call = f"{fname}()"
-    return code, call
-
-
-def gen_recursion_infer_fn(rng: random.Random, fid: int) -> Tuple[str, str]:
-    """Multi-function recursion & untyped let inference."""
-    f_rec = f"fn_rec_{fid}"
-    f_help = f"fn_help_{fid}"
-    n_val = rng.randint(2, 11)
-    k_step = rng.randint(2, 7)
-    base_val = rng.randint(1, 25)
-
-    code = f"""
-fn {f_help}(a: i64, b: i64) -> i64 {{
-    let t1 = wrapping_add(a, b);
-    let t2 = wrapping_mul(t1, {k_step});
-    ret t2 ^ (a & 255);
-}}
-
-fn {f_rec}(n: i64) -> i64
-    req n >= 0 && n <= 12
-{{
-    if n == 0 {{
-        ret {base_val};
-    }}
-    if n == 1 {{
-        ret {base_val + 3};
-    }}
-    let p1 = {f_rec}(n - 1);
-    let p2 = {f_rec}(n - 2);
-    let combined = {f_help}(p1, p2);
-    ret combined;
-}}
-"""
-    call = f"{f_rec}({n_val})"
-    return code, call
-
-
-FEATURE_GENERATORS = [
-    ("arith_bitwise", gen_arith_bitwise_fn),
-    ("control_flow", gen_control_flow_fn),
-    ("const_array_slice", gen_const_array_slice_fn),
-    ("struct_nested_swap", gen_struct_nested_swap_fn),
-    ("enum_payload_match", gen_enum_payload_match_fn),
-    ("recursion_infer", gen_recursion_infer_fn),
+INT_BITS = {
+    "i8": 8, "i16": 16, "i32": 32, "i64": 64,
+    "u8": 8, "u16": 16, "u32": 32, "u64": 64, "usize": 64,
+}
+INT_TYPES = list(INT_BITS)
+FLOAT_TYPES = ["f32", "f64"]
+INTERESTING = [
+    0, 1, -1, 2, 7, 127, 128, -128, -129, 255, 256, 32767, 32768, -32768,
+    65535, 65536, 16777217, 2147483647, 2147483648, -2147483648, 4294967295,
+    4294967296, 9007199254740993, I64_MAX, I64_MIN, I64_MAX - 1, I64_MIN + 1,
+]
+FLOAT_LITS = [
+    "0.0", "-0.0", "1.0", "-1.5", "0.1", "3.0", "0.5", "2.5", "100.25",
+    "16777217.0", "4294967296.0", "9223372036854775807.0", "1.0e10",
+    "1.0e38", "-1.0e300", "1.0e-40",
 ]
 
 
-def generate_valid_program(case_id: int, seed: int) -> str:
-    """Generate a diverse, non-trivial valid WORD v2.1 program for differential fuzzing."""
+def is_signed(t: str) -> bool:
+    return t[0] == "i"
+
+
+def bounds(t: str) -> Tuple[int, int]:
+    b = INT_BITS[t]
+    if is_signed(t):
+        return -(1 << (b - 1)), (1 << (b - 1)) - 1
+    return 0, (1 << b) - 1
+
+
+def cast_expr(rng: random.Random, e: str, src: str, dst: str) -> str:
+    slo, shi = bounds(src)
+    dlo, dhi = bounds(dst)
+    if dlo <= slo and shi <= dhi:
+        return f"({e} as {dst})"
+    if not is_signed(dst) and dhi <= shi and dhi <= I64_MAX and rng.random() < 0.5:
+        return f"(({e} & {dhi}) as {dst})"
+    inner = e
+    if slo < dlo:
+        inner = f"max({inner}, {dlo})"
+    if shi > dhi:
+        inner = f"min({inner}, {min(dhi, I64_MAX)})"
+    return f"({inner} as {dst})"
+
+
+class Body:
+    def __init__(self, rng: random.Random):
+        self.rng = rng
+        self.lines: List[str] = []
+        self.n = 0
+
+    def name(self, prefix: str = "v") -> str:
+        self.n += 1
+        return f"{prefix}{self.n}"
+
+    def add(self, line: str) -> None:
+        self.lines.append("    " + line)
+
+    def mix(self, expr: str) -> None:
+        self.add(f"h = wrapping_add(wrapping_mul(h, 1000003), {expr});")
+
+    def mix_int(self, e: str, t: str) -> None:
+        if t in ("u64", "usize"):
+            self.mix(f"(min({e} >> 32, 4294967295) as i64)")
+            self.mix(f"(min({e} & 4294967295, 4294967295) as i64)")
+        elif t == "i64":
+            self.mix(e)
+        else:
+            self.mix(f"({e} as i64)")
+
+    def mix_float(self, e: str, t: str) -> None:
+        self.mix(f"({e} as i64)")
+        self.mix(f"(({e} * 1048576.0) as i64)")
+        self.mix(f"((1.0 / {e}) as i64)")
+        self.mix_bool(f"{e} != {e}")
+
+    def mix_bool(self, cond: str) -> None:
+        a, b = self.rng.randint(1, 99), self.rng.randint(100, 199)
+        self.add(f"if {cond} {{ h = wrapping_add(wrapping_mul(h, 31), {a}); }} "
+                 f"else {{ h = wrapping_add(wrapping_mul(h, 31), {b}); }}")
+
+    def render(self, sig: str) -> str:
+        return (f"{sig}\n{{\n    let h: i64 = 17;\n" + "\n".join(self.lines)
+                + "\n    ret h;\n}")
+
+
+def int_lit(rng: random.Random, t: str) -> str:
+    lo, hi = bounds(t)
+    hi = min(hi, I64_MAX)
+    pool = [v for v in INTERESTING if lo <= v <= hi]
+    if rng.random() < 0.6:
+        return str(rng.choice(pool))
+    return str(rng.randint(max(lo, -100000), min(hi, 100000)))
+
+
+def seed_var(b: Body, t: str, source: str) -> str:
+    v = b.name()
+    b.add(f"let {v}: {t} = {cast_expr(b.rng, source, 'i64', t)};")
+    return v
+
+
+def int_op(b: Body, t: str, pool: Dict[str, List[str]]) -> None:
+    rng = b.rng
+    lo, hi = bounds(t)
+    a = rng.choice(pool[t])
+    c = rng.choice(pool[t])
+    bits = INT_BITS[t]
+    v = b.name()
+    kind = rng.choice([
+        "wrap", "wrap", "checked", "checked", "div", "bit", "shift", "shift",
+        "minmax", "neg", "cast", "cast", "cmp", "branch",
+    ])
+
+    def narrow(e: str) -> str:
+        return f"((({e}) & 255) as u8)" if t == "u8" else e
+
+    if kind == "wrap":
+        op = rng.choice(["add", "sub", "mul"])
+        rhs = c if rng.random() < 0.7 else int_lit(rng, t)
+        e = narrow(f"wrapping_{op}({a}, {rhs})")
+    elif kind == "checked":
+        op = rng.choice(["+", "-", "*"])
+        k = math.isqrt(hi) if op == "*" else min(hi // 2, I64_MAX)
+        if is_signed(t):
+            e = f"min(max({a}, -{k}), {k}) {op} min(max({c}, -{k}), {k})"
+        elif op == "-":
+            e = f"sat_sub({a}, {c})"
+        else:
+            e = f"min({a}, {k}) {op} min({c}, {k})"
+    elif kind == "div":
+        op = rng.choice(["/", "%"])
+        k = min(hi, rng.choice([3, 10, 127, I64_MAX]))
+        shape = rng.choice(["pos", "neg", "minus_one"]) if is_signed(t) else "pos"
+        if shape == "pos":
+            e = f"{a} {op} min(max({c}, 1), {k})"
+        elif shape == "neg":
+            e = f"{a} {op} max(min({c}, -2), {lo})"
+        else:
+            e = f"max({a}, {lo + 1}) {op} -1"
+    elif kind == "bit":
+        op = rng.choice(["&", "|", "^"])
+        rhs = c if rng.random() < 0.7 else int_lit(rng, t)
+        e = narrow(f"{a} {op} {rhs}")
+    elif kind == "shift":
+        op = rng.choice(["<<", ">>"])
+        amount = str(rng.randrange(bits)) if rng.random() < 0.5 else f"({c} & {bits - 1})"
+        e = narrow(f"{a} {op} {amount}")
+    elif kind == "minmax":
+        which = rng.choice(["min", "max", "sat_sub"])
+        rhs = f"max({c}, 0)" if which == "sat_sub" and is_signed(t) else c
+        e = f"{which}({a}, {rhs})"
+    elif kind == "neg":
+        e = f"-max({a}, {lo + 1})" if is_signed(t) else narrow(f"wrapping_sub(0, {a})")
+    elif kind == "cast":
+        src = rng.choice(list(pool))
+        e = cast_expr(rng, rng.choice(pool[src]), src, t)
+    elif kind == "cmp":
+        op1 = rng.choice(["<", "<=", ">", ">=", "==", "!="])
+        op2 = rng.choice(["<", "<=", ">", ">=", "==", "!="])
+        join = rng.choice(["&&", "||"])
+        flag = b.name("b")
+        b.add(f"let {flag}: bool = {a} {op1} {c} {join} !({c} {op2} {int_lit(rng, t)});")
+        b.mix_bool(flag)
+        return
+    else:
+        e = None
+    if e is None:
+        op = rng.choice(["<", ">", "=="])
+        b.add(f"let {v}: {t} = {a};")
+        b.add(f"if {a} {op} {c} {{ {v} = {c}; }} else if {c} > {int_lit(rng, t)} "
+              f"{{ {v} = {narrow(f'wrapping_add({a}, {c})')}; }}")
+    else:
+        b.add(f"let {v}: {t} = {e};")
+    pool[t].append(v)
+    b.mix_int(v, t)
+
+
+def feat_ints(rng: random.Random, p: str) -> str:
+    b = Body(rng)
+    types = rng.sample(INT_TYPES, 3)
+    pool: Dict[str, List[str]] = {}
+    for t in types:
+        pool[t] = [seed_var(b, t, "s"), seed_var(b, t, "t")]
+        lit = b.name()
+        b.add(f"let {lit}: {t} = {int_lit(rng, t)};")
+        pool[t].append(lit)
+    for _ in range(rng.randint(8, 13)):
+        int_op(b, rng.choice(types), pool)
+    return b.render(f"fn {p}(s: i64, t: i64, log: i64) -> i64")
+
+
+def feat_floats(rng: random.Random, p: str) -> str:
+    b = Body(rng)
+    t = rng.choice(FLOAT_TYPES)
+    other = "f64" if t == "f32" else "f32"
+    pool: List[str] = []
+    ints: Dict[str, str] = {}
+    for src in ("s", "t"):
+        it = rng.choice(INT_TYPES)
+        iv = seed_var(b, it, src)
+        ints[iv] = it
+        v = b.name("f")
+        b.add(f"let {v}: {t} = {iv} as {t};")
+        pool.append(v)
+    for _ in range(2):
+        v = b.name("f")
+        b.add(f"let {v}: {t} = {rng.choice(FLOAT_LITS)};")
+        pool.append(v)
+    for _ in range(rng.randint(6, 10)):
+        a, c = rng.choice(pool), rng.choice(pool)
+        kind = rng.choice(["arith", "arith", "arith", "neg", "cmp", "toint", "round"])
+        v = b.name("f")
+        if kind == "arith":
+            b.add(f"let {v}: {t} = {a} {rng.choice(['+', '-', '*', '/'])} {c};")
+        elif kind == "neg":
+            b.add(f"let {v}: {t} = -{a};")
+        elif kind == "cmp":
+            b.mix_bool(f"{a} {rng.choice(['<', '<=', '>', '>=', '==', '!='])} {c}")
+            continue
+        elif kind == "toint":
+            it = rng.choice(INT_TYPES)
+            iv = b.name()
+            b.add(f"let {iv}: {it} = {a} as {it};")
+            b.mix_int(iv, it)
+            b.add(f"let {v}: {t} = {iv} as {t};")
+        else:
+            w = b.name("w")
+            b.add(f"let {w}: {other} = {a} as {other};")
+            b.add(f"let {v}: {t} = {w} as {t};")
+        pool.append(v)
+        b.mix_float(v, t)
+    return b.render(f"fn {p}(s: i64, t: i64, log: i64) -> i64")
+
+
+def wrap_add_expr(t: str, a: str, c: str) -> str:
+    e = f"wrapping_add({a}, {c})"
+    return f"((({e}) & 255) as u8)" if t == "u8" else e
+
+
+def feat_struct_generic(rng: random.Random, p: str) -> str:
+    t = rng.choice(INT_TYPES)
+    u = rng.choice(INT_TYPES)
+    P = p.upper()
+    decls = f"""
+struct {P}Pair<A, B> {{
+    a: A,
+    b: B
+}}
+
+struct {P}Acc {{
+    n: i64,
+    w: {t}
+}}
+
+fn {p}_pick<T>(first: bool, x: T, y: T) -> T {{
+    if first {{
+        ret x;
+    }}
+    ret y;
+}}
+
+fn {p}_first<A, B>(view pr: {P}Pair<A, B>) -> view A {{
+    ret pr.a;
+}}
+
+fn {p}_upd(inout acc: {P}Acc, d: {t}) {{
+    acc.w = {wrap_add_expr(t, 'acc.w', 'd')};
+    acc.n = wrapping_add(wrapping_mul(acc.n, {rng.randint(3, 999)}), acc.w as i64);
+}}
+
+fn {p}_read(view acc: {P}Acc) -> i64 {{
+    ret acc.n ^ {rng.randint(1, 100000)};
+}}
+"""
+    if t in ("u64", "usize"):
+        decls = decls.replace("acc.w as i64", "min(acc.w >> 32, 4294967295) as i64")
+    b = Body(rng)
+    x = seed_var(b, t, "s")
+    y = seed_var(b, t, "t")
+    z = seed_var(b, u, "s")
+    b.add(f"let acc = {P}Acc {{ n: t, w: {x} }};")
+    b.add(f"{p}_upd(acc, {y});")
+    b.add(f"let pr: {P}Pair<{P}Acc, {u}> = {P}Pair {{ a: acc, b: {z} }};")
+    b.add(f"{p}_upd(pr.a, {x});")
+    b.mix(f"{p}_read({p}_first(pr))")
+    b.mix(f"{p}_first(pr).n")
+    b.add(f"let c: {t} = {p}_pick(s < t, {x}, {y});")
+    b.mix_int("c", t)
+    b.add(f"let d: {u} = {p}_pick::<{u}>(s > {rng.randint(-50, 50)}, pr.b, {int_lit(rng, u)});")
+    b.mix_int("d", u)
+    b.add(f"let q: {P}Pair<{t}, f64> = {P}Pair {{ a: c, b: t as f64 }};")
+    b.add(f"let e: {t} = q.a;")
+    b.mix_int("e", t)
+    b.mix("(q.b as i64)")
+    return decls.strip() + "\n\n" + b.render(f"fn {p}(s: i64, t: i64, log: i64) -> i64")
+
+
+def feat_enum_match(rng: random.Random, p: str) -> str:
+    t = rng.choice(["i8", "i16", "i32", "u8", "u16", "u32"])
+    P = p.upper()
+    k = rng.randint(1, 1000)
+    decls = f"""
+struct {P}Pt {{
+    x: i64,
+    y: {t}
+}}
+
+enum {P}Ev {{
+    Num(i64) = 1,
+    Small({t}) = 2,
+    Fl(f64) = 3,
+    Rec({P}Pt) = 4,
+    Nil = 5
+}}
+
+enum {P}Opt<T> {{
+    Some(T),
+    None
+}}
+
+fn {p}_make(sel: i64, v: i64) -> {P}Ev {{
+    let which: i64 = sel & 7;
+    if which == 0 {{
+        ret {P}Ev::Num(v);
+    }}
+    if which == 1 {{
+        ret {P}Ev::Small({cast_expr(rng, 'v', 'i64', t)});
+    }}
+    if which == 2 {{
+        ret {P}Ev::Fl(v as f64);
+    }}
+    if which < 6 {{
+        ret {P}Ev::Rec({P}Pt {{ x: v, y: {cast_expr(rng, 'v', 'i64', t)} }});
+    }}
+    ret {P}Ev::Nil;
+}}
+
+fn {p}_eval(e: {P}Ev) -> i64 {{
+    match e {{
+        {P}Ev::Num(n) => {{ ret wrapping_add(n, {k}); }}
+        {P}Ev::Small(m) => {{ ret (m as i64) ^ {k}; }}
+        {P}Ev::Fl(f) => {{ ret (f * 0.5) as i64; }}
+        {P}Ev::Rec(r) => {{ ret wrapping_mul(r.x, {k}) ^ (r.y as i64); }}
+        {P}Ev::Nil => {{ ret -{k}; }}
+    }}
+}}
+
+fn {p}_or<T>(o: {P}Opt<T>, d: T) -> T {{
+    match o {{
+        {P}Opt::Some(v) => {{ ret v; }}
+        {P}Opt::None => {{ ret d; }}
+    }}
+}}
+"""
+    b = Body(rng)
+    for i in range(rng.randint(3, 6)):
+        sel = rng.choice([f"wrapping_add(s, {i})", f"(t ^ {rng.randint(0, 7)})", str(i)])
+        arg = rng.choice(["s", "t", "h", str(rng.choice(INTERESTING))])
+        b.add(f"let e{i}: {P}Ev = {p}_make({sel}, {arg});")
+        b.mix(f"{p}_eval(e{i})")
+    b.add(f"let e: {P}Ev = {p}_make(t, s);")
+    b.add("let m: i64 = match e {")
+    b.add(f"    {P}Ev::Num(n) => n,")
+    b.add(f"    {P}Ev::Small(q) => q as i64,")
+    b.add(f"    {P}Ev::Fl(f) => f as i64,")
+    b.add(f"    {P}Ev::Rec(r) => r.x,")
+    b.add(f"    {P}Ev::Nil => {k}")
+    b.add("};")
+    b.mix("m")
+    x = seed_var(b, t, "s")
+    b.add(f"let o: {P}Opt<{t}> = {P}Opt::Some({x});")
+    b.add(f"let n: {P}Opt<{t}> = {P}Opt::None;")
+    b.add(f"let d: {t} = {int_lit(rng, t)};")
+    b.add(f"let r1: {t} = {p}_or(o, d);")
+    b.add(f"let r2: {t} = {p}_or(n, d);")
+    b.mix_int("r1", t)
+    b.mix_int("r2", t)
+    b.add(f"let lit: i64 = match t & 3 {{ 0 => {rng.randint(0, 99)}, 1 => {rng.randint(100, 199)}, _ => s }};")
+    b.mix("lit")
+    return decls.strip() + "\n\n" + b.render(f"fn {p}(s: i64, t: i64, log: i64) -> i64")
+
+
+def feat_slices(rng: random.Random, p: str) -> str:
+    t = rng.choice(INT_TYPES)
+    n = rng.choice([4, 8])
+    decls = f"""
+fn {p}_bump(inout x: {t}, d: {t}) {{
+    x = {wrap_add_expr(t, 'x', 'd')};
+}}
+
+fn {p}_fold(view xs: Slice<{t}>) -> i64 {{
+    let h: i64 = 5;
+    for i in 0..xs.len {{
+        let e: {t} = xs[i];
+MIX
+    }}
+    ret h;
+}}
+"""
+    inner = Body(rng)
+    inner.mix_int("e", t)
+    decls = decls.replace("MIX", "\n".join("    " + line for line in inner.lines))
+    b = Body(rng)
+    x = seed_var(b, t, "s")
+    y = seed_var(b, t, "t")
+    elems = [rng.choice([x, y, int_lit(rng, t)]) for _ in range(n)]
+    b.add(f"let arr: [{t}; {n}] = [{', '.join(elems)}];")
+    b.add(f"let i: usize = (s & {n - 1}) as usize;")
+    b.add(f"let j: usize = (t & {n - 1}) as usize;")
+    b.add(f"arr[i] = {wrap_add_expr(t, 'arr[j]', x)};")
+    b.add(f"{p}_bump(arr[j], {y});")
+    b.add(f"let tmp: {t} = arr[i];")
+    b.add("arr[i] = arr[j];")
+    b.add("arr[j] = tmp;")
+    off = rng.randrange(0, n - 1)
+    ln = rng.randint(2, n - off)
+    b.add(f"let s1: Slice<{t}> = slice.from_array(arr, {off}, {ln});")
+    lo = rng.randrange(0, ln)
+    hi = rng.randint(lo + 1, ln)
+    b.add(f"let s2: Slice<{t}> = slice.sub(s1, {lo}, {hi});")
+    b.add(f"let all: Slice<{t}> = slice.from_array(arr, 0, {n});")
+    b.mix(f"{p}_fold(all)")
+    b.mix(f"{p}_fold(s1)")
+    b.mix(f"{p}_fold(s2)")
+    b.add(f"let first: {t} = s2[0];")
+    b.mix_int("first", t)
+    b.mix("(s2.len as i64)")
+    return decls.strip() + "\n\n" + b.render(f"fn {p}(s: i64, t: i64, log: i64) -> i64")
+
+
+def feat_loops(rng: random.Random, p: str) -> str:
+    t = rng.choice(INT_TYPES)
+    n = rng.randint(2, 40)
+    depth = rng.randint(2, 10)
+    decls = f"""
+fn {p}_rec(n: i64, x: i64) -> i64
+    req n >= 0 && n <= {depth}
+    dec n
+{{
+    if n == 0 {{
+        ret x;
+    }}
+    let r = {p}_rec(n - 1, wrapping_add(wrapping_mul(x, {rng.randint(3, 99)}), n));
+    ret r ^ (x >> {rng.randint(1, 63)});
+}}
+"""
+    b = Body(rng)
+    x = seed_var(b, t, "s")
+    y = seed_var(b, t, "t")
+    b.add(f"let acc: {t} = {x};")
+    b.add("let i: i64 = 0;")
+    b.add(f"while i < {n}")
+    b.add(f"    inv i >= 0 && i <= {n}")
+    b.add(f"    dec {n} - i")
+    b.add("{")
+    op = rng.choice(["add", "sub", "mul"])
+    e = f"wrapping_{op}(acc, {y})"
+    b.add(f"    acc = {f'((({e}) & 255) as u8)' if t == 'u8' else e};")
+    b.add(f"    if (i & {rng.choice([1, 3, 7])}) == 0 {{ acc = {'((acc ^ ' + x + ') & 255) as u8' if t == 'u8' else 'acc ^ ' + x}; }}")
+    b.add("    i = i + 1;")
+    b.add("}")
+    b.mix_int("acc", t)
+    outer = rng.randint(1, 6)
+    dots = rng.choice(["..", "..="])
+    b.add(f"for a in 0{dots}{outer} {{")
+    b.add(f"    for c in a..{outer + rng.randint(0, 3)} {{")
+    b.add("        h = wrapping_add(wrapping_mul(h, 33), wrapping_add(a, wrapping_mul(c, t)));")
+    b.add("    }")
+    b.add("}")
+    b.mix(f"{p}_rec({depth}, s)")
+    return decls.strip() + "\n\n" + b.render(f"fn {p}(s: i64, t: i64, log: i64) -> i64")
+
+
+def feat_drop(rng: random.Random, p: str) -> str:
+    P = p.upper()
+
+    def make(tag) -> str:
+        return f"{P}Tr {{ log: wrapping_add(log, 0), tag: {tag} }}"
+
+    def tag() -> str:
+        return str(rng.randint(1, 1000))
+
+    decls = f"""
+struct {P}Tr {{
+    log: i64,
+    tag: i64
+}}
+
+drop {P}Tr(self) eff {{ raw_mem }} {{
+    mem.store_i64(self.log, 0, wrapping_add(wrapping_mul(mem.load_i64(self.log, 0), 131), self.tag));
+}}
+
+struct {P}Two {{
+    x: {P}Tr,
+    y: {P}Tr
+}}
+
+enum {P}Holder {{
+    Full({P}Tr),
+    Empty
+}}
+
+fn {p}_absorb(own v: {P}Tr) eff {{ raw_mem }} {{
+}}
+
+fn {p}_give(log: i64, k: i64) -> {P}Tr eff {{ raw_mem }} {{
+    let spare = {make(tag())};
+    ret {make('k')};
+}}
+
+fn {p}_early(log: i64, k: i64) -> i64 eff {{ raw_mem }} {{
+    let a = {make(tag())};
+    if (k & 1) == 0 {{
+        let b = {make(tag())};
+        ret 1;
+    }}
+    let c = {make(tag())};
+    ret 2;
+}}
+"""
+    b = Body(rng)
+    count = 0
+    for _ in range(rng.randint(3, 7)):
+        count += 1
+        kind = rng.choice(["plain", "block", "absorb", "give", "two", "enum", "loop", "early", "assign"])
+        v = f"d{count}"
+        if kind == "plain":
+            b.add(f"let {v} = {make(tag())};")
+        elif kind == "block":
+            b.add(f"if s > {rng.randint(-100, 100)} {{")
+            b.add(f"    let {v} = {make(tag())};")
+            b.add(f"    let {v}b = {make(tag())};")
+            b.add("}")
+        elif kind == "absorb":
+            b.add(f"let {v} = {make(tag())};")
+            b.add(f"let {v}b = {make(tag())};")
+            b.add(f"{p}_absorb({v});")
+        elif kind == "give":
+            b.add(f"let {v}: {P}Tr = {p}_give(log, {tag()});")
+        elif kind == "two":
+            b.add("if true {")
+            b.add(f"    let {v} = {P}Two {{ x: {make(tag())}, y: {make(tag())} }};")
+            b.add("}")
+        elif kind == "enum":
+            b.add("if true {")
+            b.add(f"    let {v}: {P}Holder = {P}Holder::Full({make(tag())});")
+            b.add("}")
+        elif kind == "loop":
+            b.add(f"for i{count} in 0..{rng.randint(1, 5)} {{")
+            b.add(f"    let {v} = {make(f'i{count}')};")
+            b.add("}")
+        elif kind == "early":
+            b.mix(f"{p}_early(log, wrapping_add(t, {count}))")
+        else:
+            b.add(f"let {v} = {make(tag())};")
+            b.add(f"{v} = {make(tag())};")
+        b.mix("mem.load_i64(log, 0)")
+    scope = b.render(f"fn {p}_scope(s: i64, t: i64, log: i64) -> i64\n    eff {{ raw_mem }}")
+    outer = f"""
+fn {p}(s: i64, t: i64, log: i64) -> i64
+    eff {{ raw_mem }}
+{{
+    let h: i64 = {p}_scope(s, t, log);
+    ret wrapping_add(wrapping_mul(h, 1000003), mem.load_i64(log, 0));
+}}
+"""
+    return decls.strip() + "\n\n" + scope + "\n\n" + outer.strip()
+
+
+FEATURE_GENERATORS = [
+    ("ints", feat_ints),
+    ("floats", feat_floats),
+    ("struct_generic", feat_struct_generic),
+    ("enum_match", feat_enum_match),
+    ("slices", feat_slices),
+    ("loops", feat_loops),
+    ("drop", feat_drop),
+]
+
+
+@dataclass
+class Program:
+    case_id: int
+    body: str
+
+    def io_source(self) -> str:
+        return (self.body + "\n\nfn main() -> i64\n    eff { io, mem, raw_mem }\n{\n"
+                "    let r: i64 = compute();\n    io.print_i64(r);\n    ret r & 255;\n}\n")
+
+    def wasm_source(self) -> str:
+        return (self.body + "\n\nfn main() -> i64\n    eff { mem, raw_mem }\n{\n"
+                "    ret compute();\n}\n")
+
+
+def generate_valid_program(case_id: int, seed: int) -> Program:
     rng = random.Random(seed * 1000003 + case_id)
-    # Pick 2 to 5 distinct feature modules per program; rotate guaranteed coverage
-    primary_idx = case_id % len(FEATURE_GENERATORS)
-    k = rng.randint(2, 5)
-    others = [i for i in range(len(FEATURE_GENERATORS)) if i != primary_idx]
-    chosen = [primary_idx] + rng.sample(others, k - 1)
+    primary = case_id % len(FEATURE_GENERATORS)
+    others = [i for i in range(len(FEATURE_GENERATORS)) if i != primary]
+    chosen = [primary] + rng.sample(others, rng.randint(1, 3))
+    chosen.append(rng.randrange(len(FEATURE_GENERATORS)))
     rng.shuffle(chosen)
 
     decls: List[str] = []
     calls: List[str] = []
-    for idx, feat_i in enumerate(chosen):
-        _, gen_fn = FEATURE_GENERATORS[feat_i]
-        code, call = gen_fn(rng, idx)
+    for slot, index in enumerate(chosen):
+        name, gen = FEATURE_GENERATORS[index]
+        code = gen(rng, f"g{slot}{name[0]}")
         decls.append(code.strip())
-        calls.append(call)
+        s = rng.choice(INTERESTING + [rng.randint(I64_MIN, I64_MAX)] * 6)
+        t = rng.choice(INTERESTING + [rng.randint(-1000, 1000)] * 6)
+        chain = "h" if rng.random() < 0.3 else str(s)
+        calls.append(f"g{slot}{name[0]}({chain}, {t}, log)")
 
-    # Combine results in main()
-    fold_lines = ["    let acc: i64 = 0;"]
-    for idx, call in enumerate(calls):
-        mix_op = rng.choice(["wrapping_add", "wrapping_sub", "wrapping_mul"])
-        fold_lines.append(f"    let r_{idx} = {call};")
-        if mix_op == "wrapping_mul":
-            fold_lines.append(f"    acc = wrapping_add(wrapping_mul(acc, 31), r_{idx});")
-        else:
-            fold_lines.append(f"    acc = {mix_op}(acc, r_{idx});")
-
-    # Half of cases fold all 64 bits into low 8 bits (maximizing bit-level sensitivity);
-    # Half return raw `acc` directly (testing negative / full-range i64 return truncation).
-    if case_id % 2 == 0:
-        fold_lines.append(
-            "    let h: i64 = acc ^ (acc >> 8) ^ (acc >> 16) ^ (acc >> 24) ^ "
-            "(acc >> 32) ^ (acc >> 40) ^ (acc >> 48) ^ (acc >> 56);"
-        )
-        fold_lines.append("    ret h & 255;")
-    else:
-        fold_lines.append("    ret acc;")
-
+    lines = [
+        "fn compute() -> i64",
+        "    eff { mem, raw_mem }",
+        "{",
+        "    let log = mem.alloc(8);",
+        "    mem.store_i64(log, 0, 1);",
+        "    let h: i64 = 17;",
+    ]
+    for i, call in enumerate(calls):
+        lines.append(f"    let r{i}: i64 = {call};")
+        lines.append(f"    h = wrapping_add(wrapping_mul(h, 1000003), r{i});")
+    lines += [
+        "    h = wrapping_add(wrapping_mul(h, 1000003), mem.load_i64(log, 0));",
+        "    mem.free(log, 8);",
+        "    ret h;",
+        "}",
+    ]
     header = f"// Differential fuzz case #{case_id} (seed={seed})\n"
-    main_fn = "fn main() -> i64\n    eff { mem }\n{\n" + "\n".join(fold_lines) + "\n}\n"
-    return header + "\n\n".join(decls) + "\n\n" + main_fn
+    return Program(case_id, header + "\n\n".join(decls) + "\n\n" + "\n".join(lines))
 
 
 # ============================================================================
@@ -973,16 +1176,313 @@ def generate_adversarial_program(mut_id: int, seed: int) -> Tuple[str, str]:
 
 
 # ============================================================================
-# Part 3: Parallel Execution Harness
+# Part 3: Oracles
 # ============================================================================
 
+DOCKER_PLATFORMS = {"linux-arm64": ("linux/arm64", ("aarch64", "arm64")),
+                    "linux-x64": ("linux/amd64", ("x86_64", "amd64"))}
+ORACLE_NAMES = ["interp", "macos-arm64", "linux-arm64", "linux-x64", "wasm32"]
+INT_LINE = re.compile(r"-?\d+")
+NODE_RUNNER = """
+const fs = require("fs");
+(async () => {
+  for (const file of process.argv.slice(1)) {
+    let out;
+    try {
+      const m = await WebAssembly.instantiate(fs.readFileSync(file));
+      out = "ok " + m.instance.exports.main().toString();
+    } catch (e) {
+      out = "err " + String(e).replace(/\\s+/g, " ");
+    }
+    process.stdout.write(file + "\\t" + out + "\\n");
+  }
+})();
+"""
+
+
 @dataclass
-class DiffResult:
-    case_id: int
+class Outcome:
     ok: bool
-    stage: str
-    detail: str
-    src: str
+    value: Optional[int] = None
+    error: str = ""
+
+
+def sh(cmd: List[str], cwd: Optional[str] = None, timeout: int = 60,
+       env: Optional[dict] = None) -> Tuple[Optional[int], str, str]:
+    try:
+        r = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, "", f"timeout after {timeout}s"
+    except OSError as e:
+        return None, "", str(e)
+    return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
+
+
+def brief(*texts: str) -> str:
+    return " ".join(" ".join(t.split()) for t in texts if t).strip()[:400]
+
+
+def io_outcome(rc: Optional[int], out: str, err: str) -> Outcome:
+    values = [line for line in out.splitlines() if INT_LINE.fullmatch(line)]
+    if rc is None or len(values) != 1:
+        return Outcome(False, error=f"rc={rc} {brief(out, err)}")
+    value = int(values[0])
+    if rc != value & 255:
+        return Outcome(False, value, f"exit code {rc} != value & 255 = {value & 255}")
+    return Outcome(True, value)
+
+
+def docker_env() -> dict:
+    env = dict(os.environ)
+    sock = Path.home() / ".colima" / "default" / "docker.sock"
+    if "DOCKER_HOST" not in env and sock.exists():
+        env["DOCKER_HOST"] = f"unix://{sock}"
+    return env
+
+
+class Runner:
+    def __init__(self, wordc: str, jobs: int):
+        self.wordc = wordc
+        self.jobs = jobs
+
+    def parallel(self, fn: Callable, items: list) -> list:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.jobs) as ex:
+            return list(ex.map(fn, items))
+
+    def verify(self, prog: Program, work: str) -> Tuple[bool, str]:
+        path = os.path.join(work, f"c{prog.case_id}.word")
+        Path(path).write_text(prog.io_source(), encoding="utf-8")
+        rc, out, err = sh([self.wordc, "verify", path, "--no-cache"], cwd=work, timeout=90)
+        return rc == 0, "" if rc == 0 else f"rc={rc} {brief(out, err)}"
+
+    def build(self, oracle: str, prog: Program, work: str) -> Tuple[Optional[str], str]:
+        stem = f"c{prog.case_id}_{oracle}"
+        src = os.path.join(work, stem + ".word")
+        text = prog.wasm_source() if oracle == "wasm32" else prog.io_source()
+        Path(src).write_text(text, encoding="utf-8")
+        if oracle == "interp":
+            return src, ""
+        out_path = os.path.join(work, stem + ".bin")
+        rc, out, err = sh([self.wordc, "build", src, f"--target={oracle}", "-o", out_path, "--no-cache"],
+                          cwd=work, timeout=90)
+        if rc != 0 or not os.path.isfile(out_path):
+            return None, f"build failed rc={rc} {brief(out, err)}"
+        if oracle == "macos-arm64" and is_macho_object(out_path):
+            obj = os.path.join(work, stem + ".o")
+            os.replace(out_path, obj)
+            rc, out, err = sh(["cc", obj, "-o", out_path], cwd=work, timeout=90)
+            if rc != 0:
+                return None, f"link failed rc={rc} {brief(out, err)}"
+        return out_path, ""
+
+    def run(self, oracle: str, mode: str, progs: List[Program], work: str) -> Dict[int, Outcome]:
+        built = self.parallel(lambda p: (p.case_id, self.build(oracle, p, work)), progs)
+        results: Dict[int, Outcome] = {}
+        ready: List[Tuple[int, str]] = []
+        for case_id, (path, error) in built:
+            if path is None:
+                results[case_id] = Outcome(False, error=error)
+            else:
+                ready.append((case_id, path))
+        if not ready:
+            return results
+        if oracle == "interp":
+            def one(item):
+                rc, out, err = sh([self.wordc, "run", "--interp", item[1], "--no-cache"], cwd=work, timeout=60)
+                return item[0], io_outcome(rc, out, err)
+            results.update(self.parallel(one, ready))
+        elif oracle == "wasm32":
+            results.update(self.run_wasm(ready))
+        elif mode == "docker":
+            results.update(self.run_docker(oracle, ready))
+        else:
+            def one(item):
+                return item[0], io_outcome(*sh([item[1]], cwd=work, timeout=30))
+            results.update(self.parallel(one, ready))
+        return results
+
+    def run_wasm(self, ready: List[Tuple[int, str]]) -> Dict[int, Outcome]:
+        results: Dict[int, Outcome] = {}
+        for start in range(0, len(ready), 50):
+            chunk = ready[start:start + 50]
+            rc, out, err = sh(["node", "-e", NODE_RUNNER, "--"] + [p for _, p in chunk], timeout=120)
+            lines = dict(line.split("\t", 1) for line in out.splitlines() if "\t" in line)
+            for case_id, path in chunk:
+                line = lines.get(path, "")
+                if line.startswith("ok "):
+                    results[case_id] = Outcome(True, int(line[3:]))
+                else:
+                    results[case_id] = Outcome(False, error=brief(line or f"node rc={rc}", err))
+        return results
+
+    def run_docker(self, oracle: str, ready: List[Tuple[int, str]]) -> Dict[int, Outcome]:
+        results: Dict[int, Outcome] = {}
+        with tempfile.TemporaryDirectory(prefix=".wordfuzz-", dir=str(Path.home())) as mount:
+            names = []
+            for case_id, path in ready:
+                name = f"c{case_id}"
+                shutil.copyfile(path, os.path.join(mount, name))
+                os.chmod(os.path.join(mount, name), 0o755)
+                names.append(name)
+            os.chmod(mount, 0o755)
+            script = "cd /w\nfor f in " + " ".join(names) + "; do\n" \
+                     "  out=$(timeout 20 ./$f 2>/dev/null); rc=$?\n" \
+                     '  echo "$f $rc "$out\ndone\n'
+            Path(mount, "run.sh").write_text(script, encoding="utf-8")
+            rc, out, err = sh(["docker", "run", "--rm", "--network=none", "--platform",
+                               DOCKER_PLATFORMS[oracle][0], "-v", f"{mount}:/w:ro", "busybox",
+                               "sh", "/w/run.sh"], timeout=120 + 2 * len(ready), env=docker_env())
+            lines = {}
+            for line in out.splitlines():
+                parts = line.split(" ", 2)
+                if len(parts) >= 2 and parts[1].isdigit():
+                    lines[parts[0]] = (int(parts[1]), parts[2] if len(parts) == 3 else "")
+            for case_id, _ in ready:
+                got = lines.get(f"c{case_id}")
+                if got is None:
+                    results[case_id] = Outcome(False, error=f"docker rc={rc} {brief(err)}")
+                else:
+                    results[case_id] = io_outcome(got[0], got[1], "")
+        return results
+
+    def probe(self, oracle: str, work: str) -> Tuple[Optional[str], str]:
+        machine = platform.machine().lower()
+        system = platform.system()
+        if oracle == "interp":
+            mode = "cli"
+        elif oracle == "wasm32":
+            if shutil.which("node") is None:
+                return None, "`node` not found in PATH"
+            mode = "node"
+        elif oracle == "macos-arm64":
+            if system != "Darwin" or machine != "arm64":
+                return None, "host is not macOS arm64"
+            mode = "direct"
+        elif system == "Linux" and machine in DOCKER_PLATFORMS[oracle][1]:
+            mode = "direct"
+        else:
+            if shutil.which("docker") is None:
+                return None, f"host cannot run {oracle} and `docker` not found"
+            mode = "docker"
+        magic = -1234567890123
+        prog = Program(0, f"fn compute() -> i64\n    eff {{ mem, raw_mem }}\n{{\n    ret {magic};\n}}")
+        probe_dir = os.path.join(work, f"probe-{oracle}")
+        os.makedirs(probe_dir, exist_ok=True)
+        got = self.run(oracle, mode, [prog], probe_dir)[0]
+        if got.ok and got.value == magic:
+            return mode, ""
+        return None, f"probe failed: {got.error or f'value {got.value} != {magic}'}"
+
+
+def is_macho_object(path: str) -> bool:
+    with open(path, "rb") as f:
+        head = f.read(16)
+    return head[:4] == b"\xcf\xfa\xed\xfe" and head[12:16] == b"\x01\x00\x00\x00"
+
+
+def disagreeing(outcomes: Dict[str, Outcome]) -> List[str]:
+    good = [o.value for o in outcomes.values() if o.ok]
+    if not good:
+        return list(outcomes)
+    if "interp" in outcomes and outcomes["interp"].ok:
+        reference = outcomes["interp"].value
+    else:
+        reference = max(good, key=good.count)
+    return [name for name, o in outcomes.items() if not o.ok or o.value != reference]
+
+
+# ============================================================================
+# Part 4: Minimiser
+# ============================================================================
+
+PINNED = ("mem.alloc", "mem.free", "mem.store_i64(log, 0, 1)")
+DECLARED = re.compile(r"^\s*let (?:own |view )?(\w+)")
+
+
+def removable_sets(lines: List[str]) -> List[Tuple[int, ...]]:
+    sets = []
+    opened: List[int] = []
+    for i, line in enumerate(lines):
+        balance = line.count("{") - line.count("}")
+        if balance > 0:
+            start = i
+            while start > 0 and lines[start - 1].strip().startswith(("fn ", "while ", "req ", "dec ", "inv ", "eff ")):
+                start -= 1
+            opened.append(start)
+        elif balance < 0 and opened:
+            sets.append(tuple(range(opened.pop(), i + 1)))
+        elif balance == 0 and line.rstrip().endswith(";") and not any(p in line for p in PINNED):
+            sets.append((i,))
+            declared = DECLARED.match(line)
+            if not declared:
+                continue
+            names = {declared.group(1)}
+            group = [i]
+            for j in range(i + 1, len(lines)):
+                later = lines[j]
+                if later.startswith("}"):
+                    break
+                if not names & set(re.findall(r"\w+", later)):
+                    continue
+                if later.count("{") != later.count("}") or not later.rstrip().endswith((";", "}")):
+                    break
+                group.append(j)
+                other = DECLARED.match(later)
+                if other:
+                    names.add(other.group(1))
+            if len(group) > 1:
+                sets.append(tuple(group))
+    return sorted(sets, key=lambda g: (-len(g), g[0]))
+
+
+def minimise(runner: Runner, modes: Dict[str, str], prog: Program, oracles: List[str],
+             crashed: bool, work: str, budget: int) -> Program:
+    current = prog
+    attempts = 0
+    changed = True
+    while changed and attempts < budget:
+        changed = False
+        index = 0
+        while attempts < budget:
+            lines = current.body.split("\n")
+            candidates = removable_sets(lines)
+            if index >= len(candidates):
+                break
+            gone = set(candidates[index])
+            body = "\n".join(line for i, line in enumerate(lines) if i not in gone)
+            candidate = Program(current.case_id, re.sub(r"\n{3,}", "\n\n", body))
+            step = os.path.join(work, f"min{attempts}")
+            os.makedirs(step, exist_ok=True)
+            attempts += 1
+            keep = False
+            if runner.verify(candidate, step)[0]:
+                outcomes = [runner.run(o, modes[o], [candidate], step)[candidate.case_id] for o in oracles]
+                failures = any(not o.ok for o in outcomes)
+                differs = len({o.value for o in outcomes if o.ok}) > 1
+                keep = failures if crashed else (differs and not failures)
+            shutil.rmtree(step, ignore_errors=True)
+            if keep:
+                current = candidate
+                changed = True
+            else:
+                index += 1
+    return current
+
+
+# ============================================================================
+# Part 5: Harness
+# ============================================================================
+
+def resolve_wordc(flag: Optional[str]) -> Optional[str]:
+    explicit = flag or os.environ.get("WORDC")
+    if explicit:
+        return str(Path(explicit).resolve()) if os.path.isfile(explicit) else None
+    for profile in ("release", "debug"):
+        candidate = REPO_ROOT / "target" / profile / "wordc"
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 @dataclass
@@ -995,218 +1495,170 @@ class MutResult:
     src: str
 
 
-def run_diff_case(case_id: int, seed: int, wordc: str) -> DiffResult:
-    src = generate_valid_program(case_id, seed)
-    with tempfile.TemporaryDirectory(prefix=f"wdf_{case_id}_") as td:
-        src_path = os.path.join(td, "prog.word")
-        x64_path = os.path.join(td, "prog_x64")
-        wasm_path = os.path.join(td, "prog.wasm")
-        with open(src_path, "w", encoding="utf-8") as f:
-            f.write(src)
-
-        # 1. Verify (--no-cache)
-        v = subprocess.run(
-            [wordc, "verify", src_path, "--no-cache"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=30,
-        )
-        if v.returncode != 0:
-            return DiffResult(
-                case_id, False, "verify",
-                f"verify failed (rc={v.returncode}): {v.stdout.strip()} {v.stderr.strip()}",
-                src,
-            )
-
-        # 2. Build linux-x64 (--release --no-cache)
-        bx = subprocess.run(
-            [wordc, "build", src_path, "-o", x64_path, "--target=linux-x64", "--release", "--no-cache"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=30,
-        )
-        if bx.returncode != 0:
-            return DiffResult(
-                case_id, False, "build_x64",
-                f"x64 build failed (rc={bx.returncode}): {bx.stdout.strip()} {bx.stderr.strip()}",
-                src,
-            )
-
-        # 3. Build wasm32 (--release --no-cache)
-        bw = subprocess.run(
-            [wordc, "build", src_path, "-o", wasm_path, "--target=wasm32", "--release", "--no-cache"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=30,
-        )
-        if bw.returncode != 0:
-            return DiffResult(
-                case_id, False, "build_wasm",
-                f"wasm32 build failed (rc={bw.returncode}): {bw.stdout.strip()} {bw.stderr.strip()}",
-                src,
-            )
-
-        # 4. Run linux-x64 binary
-        rx = subprocess.run(
-            [x64_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=10,
-        )
-        if rx.returncode < 0:
-            return DiffResult(
-                case_id, False, "run_x64",
-                f"x64 crashed with signal {-rx.returncode}",
-                src,
-            )
-        x64_exit = rx.returncode
-
-        # 5. Run wasm32 binary via node
-        node_script = (
-            "const fs = require('fs');"
-            f"const buf = fs.readFileSync({wasm_path!r});"
-            "WebAssembly.instantiate(buf).then(r => console.log(r.instance.exports.main().toString()));"
-        )
-        rw = subprocess.run(
-            ["node", "-e", node_script],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=15,
-        )
-        if rw.returncode != 0:
-            return DiffResult(
-                case_id, False, "run_wasm",
-                f"wasm32 execution failed (rc={rw.returncode}): {rw.stderr.strip()}",
-                src,
-            )
-        try:
-            wasm_ret = int(rw.stdout.strip())
-        except ValueError:
-            return DiffResult(
-                case_id, False, "parse_wasm",
-                f"unexpected wasm output: {rw.stdout!r}",
-                src,
-            )
-
-        wasm_exit = wasm_ret & 0xFF
-        if x64_exit != wasm_exit:
-            return DiffResult(
-                case_id, False, "parity_mismatch",
-                f"MISMATCH! x64_exit={x64_exit} != (wasm_ret={wasm_ret} & 0xff == {wasm_exit})",
-                src,
-            )
-        return DiffResult(case_id, True, "ok", f"exit={x64_exit}", src)
-
-
 def run_mutation_case(mut_id: int, seed: int, wordc: str) -> MutResult:
     kind, src = generate_adversarial_program(mut_id, seed)
     with tempfile.TemporaryDirectory(prefix=f"wmut_{mut_id}_") as td:
         src_path = os.path.join(td, "mut.word")
-        with open(src_path, "w", encoding="utf-8") as f:
-            f.write(src)
-        v = subprocess.run(
-            [wordc, "verify", src_path, "--no-cache"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=30,
-        )
-        combined = (v.stdout + "\n" + v.stderr).strip()
-        is_parse_err = ("parse error" in combined.lower()) or ("unexpected token" in combined.lower())
-        if v.returncode == 0:
-            return MutResult(mut_id, kind, False, False, "SOUNDNESS ESCAPE: verify returned 0!", src)
-        return MutResult(mut_id, kind, True, is_parse_err, combined.splitlines()[0] if combined else "rejected", src)
+        Path(src_path).write_text(src, encoding="utf-8")
+        rc, out, err = sh([wordc, "verify", src_path, "--no-cache"], cwd=td, timeout=30)
+    combined = (out + "\n" + err).strip()
+    lowered = combined.lower()
+    is_parse_err = "parse error" in lowered or "unexpected token" in lowered or "e_parse" in lowered
+    first = combined.splitlines()[0] if combined else "rejected"
+    if rc == 0:
+        return MutResult(mut_id, kind, False, False, "SOUNDNESS ESCAPE: verify returned 0!", src)
+    if rc is None or rc < 0 or rc == 101 or "panicked at" in combined:
+        return MutResult(mut_id, kind, False, False, f"verifier crashed or hung (rc={rc}): {first}", src)
+    return MutResult(mut_id, kind, True, is_parse_err, first, src)
+
+
+def save(directory: str, name: str, text: str) -> str:
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, name)
+    Path(path).write_text(text, encoding="utf-8")
+    return path
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="WORD v2.1 Differential Fuzzer & Soundness Harness")
-    parser.add_argument("--cases", type=int, default=300, help="Number of differential fuzz cases (default: 300)")
-    parser.add_argument("--mutations", type=int, default=120, help="Number of adversarial mutations (default: 120)")
-    parser.add_argument("--seed", type=int, default=2026, help="Deterministic RNG seed (default: 2026)")
-    parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 8), help="Parallel worker threads")
-    parser.add_argument("--wordc", type=str, default=WORDC, help="Path to wordc binary")
+    parser = argparse.ArgumentParser(description="WORD multi-oracle differential fuzzer and soundness harness")
+    parser.add_argument("--cases", type=int, default=300, help="differential fuzz cases (default: 300)")
+    parser.add_argument("--mutations", type=int, default=120, help="adversarial mutations (default: 120)")
+    parser.add_argument("--seed", type=int, default=2026, help="deterministic RNG seed (default: 2026)")
+    parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 8), help="parallel worker threads")
+    parser.add_argument("--wordc", help="path to wordc (else $WORDC, target/release, target/debug)")
+    parser.add_argument("--oracles", default=",".join(ORACLE_NAMES), help="comma-separated oracle subset")
+    parser.add_argument("--json", help="write a machine-readable summary to this path")
+    parser.add_argument("--repro-dir", default=tempfile.gettempdir(), help="where failing programs are saved")
+    parser.add_argument("--min-acceptance", type=float, default=0.9,
+                        help="fail when fewer generated programs pass `verify` (default: 0.9)")
+    parser.add_argument("--minimise-budget", type=int, default=600, help="max minimisation candidates")
     args = parser.parse_args()
 
-    if not os.path.isfile(args.wordc):
-        print(f"ERROR: wordc binary not found at {args.wordc}", file=sys.stderr)
+    wordc = resolve_wordc(args.wordc)
+    if wordc is None:
+        print("ERROR: wordc binary not found (use --wordc, $WORDC or `cargo build --release`)", file=sys.stderr)
         return 2
-    if shutil.which("node") is None:
-        print("ERROR: `node` not found in PATH", file=sys.stderr)
+    wanted = [o for o in args.oracles.split(",") if o]
+    unknown = [o for o in wanted if o not in ORACLE_NAMES]
+    if unknown:
+        print(f"ERROR: unknown oracle(s): {', '.join(unknown)}", file=sys.stderr)
         return 2
 
     t0 = time.monotonic()
-    print(f"[diff_fuzz] Starting: cases={args.cases}, mutations={args.mutations}, seed={args.seed}, jobs={args.jobs}")
+    runner = Runner(wordc, max(1, args.jobs))
+    summary = {
+        "seed": args.seed, "wordc": wordc, "generated": 0, "accepted": 0, "skipped": 0,
+        "acceptance_rate": None, "skipped_cases": [], "oracles": {}, "mismatches": [],
+        "mutations": {"total": 0, "rejected": 0, "escaped": 0, "parse_errors": 0},
+        "status": "error",
+    }
 
-    # Phase 1: Differential Fuzzing
-    diff_passed = 0
-    diff_failed: List[DiffResult] = []
-    t_diff_start = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        futs = [ex.submit(run_diff_case, i, args.seed, args.wordc) for i in range(args.cases)]
-        for fut in concurrent.futures.as_completed(futs):
-            res = fut.result()
-            if res.ok:
-                diff_passed += 1
-            else:
-                diff_failed.append(res)
-    diff_failed.sort(key=lambda r: r.case_id)
-    t_diff = time.monotonic() - t_diff_start
-    print(f"[diff_fuzz] Differential (linux-x64 == wasm32): {diff_passed}/{args.cases} passed in {t_diff:.2f}s")
+    def finish(code: int) -> int:
+        summary["status"] = {0: "pass", 1: "fail"}.get(code, "error")
+        summary["elapsed_seconds"] = round(time.monotonic() - t0, 2)
+        if args.json:
+            Path(args.json).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(f"[diff_fuzz] {summary['status'].upper()} in {summary['elapsed_seconds']}s")
+        return code
 
-    # Phase 2: Adversarial Soundness Mutations
-    mut_rejected = 0
-    mut_escaped: List[MutResult] = []
-    mut_parse_errs: List[MutResult] = []
-    t_mut_start = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        futs = [ex.submit(run_mutation_case, i, args.seed, args.wordc) for i in range(args.mutations)]
-        for fut in concurrent.futures.as_completed(futs):
-            res = fut.result()
-            if res.rejected:
-                mut_rejected += 1
-                if res.parse_error:
-                    mut_parse_errs.append(res)
-            else:
-                mut_escaped.append(res)
-    mut_escaped.sort(key=lambda r: r.mut_id)
-    mut_parse_errs.sort(key=lambda r: r.mut_id)
-    t_mut = time.monotonic() - t_mut_start
-    print(
-        f"[diff_fuzz] Adversarial Soundness: {mut_rejected}/{args.mutations} rejected "
-        f"(parse_errors={len(mut_parse_errs)}) in {t_mut:.2f}s"
-    )
+    print(f"[diff_fuzz] wordc={wordc} seed={args.seed} cases={args.cases} mutations={args.mutations}")
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="wfuzz_") as work:
+        modes: Dict[str, str] = {}
+        if args.cases > 0:
+            for name in ORACLE_NAMES:
+                if name not in wanted:
+                    continue
+                mode, reason = runner.probe(name, work)
+                summary["oracles"][name] = {"available": mode is not None, "mode": mode,
+                                            "reason": reason, "executed": 0, "mismatches": 0}
+                if mode is not None:
+                    modes[name] = mode
+                print(f"[diff_fuzz] oracle {name}: " + (f"available ({mode})" if mode else f"UNAVAILABLE: {reason}"))
+            if len(modes) < 2:
+                print("ERROR: differential testing needs at least two available oracles", file=sys.stderr)
+                return finish(2)
 
-    total_elapsed = time.monotonic() - t0
-    print(f"[diff_fuzz] Total elapsed: {total_elapsed:.2f}s")
+            progs = [generate_valid_program(i, args.seed) for i in range(args.cases)]
+            checked = runner.parallel(lambda p: (p, runner.verify(p, work)), progs)
+            accepted = [p for p, (ok, _) in checked if ok]
+            for p, (ok, why) in checked:
+                if not ok:
+                    summary["skipped_cases"].append({"case": p.case_id, "reason": why})
+                    save(args.repro_dir, f"wordc_fuzz_skipped_{args.seed}_{p.case_id}.word", p.io_source())
+            rate = len(accepted) / len(progs)
+            summary.update(generated=len(progs), accepted=len(accepted),
+                           skipped=len(progs) - len(accepted), acceptance_rate=round(rate, 4))
+            print(f"[diff_fuzz] generated={len(progs)} accepted={len(accepted)} "
+                  f"skipped={len(progs) - len(accepted)} acceptance={rate:.1%}")
+            for item in summary["skipped_cases"][:5]:
+                print(f"  - skipped case #{item['case']}: {item['reason'][:240]}")
+            if not accepted:
+                print("ERROR: no generated program was accepted", file=sys.stderr)
+                return finish(2)
+            if rate < args.min_acceptance:
+                print(f"[FAIL] acceptance rate {rate:.1%} is below {args.min_acceptance:.1%}")
+                failed = True
 
-    if diff_failed:
-        first = diff_failed[0]
-        Path(REPRO_PATH).write_text(first.src, encoding="utf-8")
-        print(f"\n[FAIL] {len(diff_failed)} differential failures! First failure saved to {REPRO_PATH}:")
-        for r in diff_failed[:10]:
-            print(f"  - case #{r.case_id} [{r.stage}]: {r.detail}")
-        return 1
+            results: Dict[str, Dict[int, Outcome]] = {}
+            for name, mode in modes.items():
+                results[name] = runner.run(name, mode, accepted, work)
+                summary["oracles"][name]["executed"] = len(results[name])
 
-    if mut_escaped:
-        first = mut_escaped[0]
-        Path(REPRO_PATH).write_text(first.src, encoding="utf-8")
-        print(f"\n[FAIL] {len(mut_escaped)} adversarial soundness escapes! First escape saved to {REPRO_PATH}:")
-        for r in mut_escaped[:10]:
-            print(f"  - mut #{r.mut_id} [{r.kind}]: {r.detail}")
-        return 1
+            bad: List[Tuple[Program, List[str], Dict[str, Outcome]]] = []
+            for p in accepted:
+                outcomes = {name: results[name][p.case_id] for name in modes}
+                wrong = disagreeing(outcomes)
+                if wrong:
+                    bad.append((p, wrong, outcomes))
+                    for name in wrong:
+                        summary["oracles"][name]["mismatches"] += 1
+            for name in modes:
+                info = summary["oracles"][name]
+                print(f"[diff_fuzz] oracle {name}: executed={info['executed']} mismatches={info['mismatches']}")
 
-    if mut_parse_errs:
-        print(f"\n[WARN] {len(mut_parse_errs)} mutations failed with parse errors instead of verifier errors:")
-        for r in mut_parse_errs[:10]:
-            print(f"  - mut #{r.mut_id} [{r.kind}]: {r.detail}")
-        return 1
+            for index, (p, wrong, outcomes) in enumerate(bad):
+                detail = {n: (o.value if o.ok else o.error) for n, o in outcomes.items()}
+                record = {"case": p.case_id, "oracles": wrong, "observed": detail}
+                record["repro"] = save(args.repro_dir, f"wordc_fuzz_repro_{args.seed}_{p.case_id}.word",
+                                       p.io_source())
+                print(f"\n[FAIL] case #{p.case_id}: disagreeing {wrong}: {detail}")
+                if index < 3:
+                    involved = list(wrong)
+                    involved += [n for n in modes if n not in wrong][:1]
+                    if len(involved) < 2:
+                        involved = list(modes)
+                    step = os.path.join(work, f"minimise{index}")
+                    os.makedirs(step, exist_ok=True)
+                    crashed = any(not outcomes[n].ok for n in involved)
+                    small = minimise(runner, modes, p, involved, crashed, step, args.minimise_budget)
+                    record["minimised"] = save(
+                        args.repro_dir, f"wordc_fuzz_repro_{args.seed}_{p.case_id}_min.word", small.io_source())
+                    if "wasm32" in wrong:
+                        record["minimised_wasm"] = save(
+                            args.repro_dir, f"wordc_fuzz_repro_{args.seed}_{p.case_id}_min_wasm.word",
+                            small.wasm_source())
+                    print(f"  minimised repro: {record['minimised']}")
+                print(f"  full repro: {record['repro']}")
+                summary["mismatches"].append(record)
+                failed = True
 
-    print("[diff_fuzz] ALL CHECKS PASSED (100% x64==wasm32 parity & 100% adversarial rejection)!")
-    return 0
+    muts = runner.parallel(lambda i: run_mutation_case(i, args.seed, wordc), list(range(args.mutations)))
+    escaped = [m for m in muts if not m.rejected]
+    parse_errs = [m for m in muts if m.rejected and m.parse_error]
+    summary["mutations"] = {
+        "total": len(muts), "rejected": len(muts) - len(escaped), "escaped": len(escaped),
+        "parse_errors": len(parse_errs),
+        "failures": [{"mutation": m.mut_id, "kind": m.kind, "detail": m.detail} for m in escaped + parse_errs],
+    }
+    print(f"[diff_fuzz] adversarial soundness: {len(muts) - len(escaped)}/{len(muts)} rejected "
+          f"(parse_errors={len(parse_errs)})")
+    for m in (escaped + parse_errs)[:10]:
+        path = save(args.repro_dir, f"wordc_fuzz_mutation_{args.seed}_{m.mut_id}.word", m.src)
+        print(f"[FAIL] mutation #{m.mut_id} [{m.kind}]: {m.detail}\n  repro: {path}")
+        failed = True
+
+    return finish(1 if failed else 0)
 
 
 if __name__ == "__main__":

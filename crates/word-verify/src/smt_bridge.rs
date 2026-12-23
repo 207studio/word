@@ -160,6 +160,8 @@ impl<'a> Verifier<'a> {
                     if let ExprKind::Str(s) = &args[0].kind {
                         return Some(LinExpr::constant(s.len() as i128));
                     }
+                } else if let Some(definition) = self.definition_of(&st.crate_name, callee, args, 0) {
+                    return self.expr_to_lin(&definition, st, subst);
                 }
                 None
             }
@@ -362,7 +364,8 @@ impl<'a> Verifier<'a> {
                 for a in args {
                     self.collect_expr_mutated_structs(f, a, out);
                 }
-                if let Some(sig) = self.resolve_callee_sig(f, callee) {
+                let sig = self.resolve_callee_sig(f, callee);
+                if let Some(sig) = sig.filter(|s| s.ret_ownership == Ownership::Copy) {
                     for (param, arg) in sig.params.iter().zip(args.iter()) {
                         if param.ownership == Ownership::Inout {
                             if let Some(arg_path) = field_path(arg) {

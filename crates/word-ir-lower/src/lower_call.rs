@@ -2,7 +2,8 @@ use word_ast::ast::*;
 
 use word_ir::ir::{Inst, IrExtern, IrRetTy, IrType, ValueId};
 use word_ir::layout::ir_type_of;
-use crate::lower::{ir_ret_ty, FnLowerCtx};
+use crate::lower::FnLowerCtx;
+use crate::lower_ext::fn_ret_ty;
 
 pub(crate) fn c_symbol(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
@@ -23,6 +24,9 @@ impl<'a> FnLowerCtx<'a> {
     /// Address and type of an existing storage location, or `None` for rvalues.
     pub(crate) fn lower_place(&mut self, expr: &Expr) -> Result<Option<(ValueId, Type)>, String> {
         match &expr.kind {
+            ExprKind::Call { .. } if self.is_projection_expr(expr) => {
+                Ok(Some(self.lower_projection_call(expr)?))
+            }
             ExprKind::Var(name) => match self.vars.get(name).cloned() {
                 Some(b) => Ok(Some((self.place_addr(b.place), b.ty))),
                 None => Ok(None),
@@ -165,10 +169,12 @@ impl<'a> FnLowerCtx<'a> {
                 if droppable {
                     if !borrowed {
                         self.consume(arg)?;
-                    } else if !matches!(
-                        arg.kind,
-                        ExprKind::Var(_) | ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _)
-                    ) {
+                    } else if !self.is_projection_expr(arg)
+                        && !matches!(
+                            arg.kind,
+                            ExprKind::Var(_) | ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _)
+                        )
+                    {
                         return Err(format!(
                             "lower: E_DROP_TEMP: bind '{}' before borrowing it",
                             arg.to_source()
@@ -200,7 +206,7 @@ impl<'a> FnLowerCtx<'a> {
             .ok_or_else(|| format!("lower: missing signature for function '{}'", callee))?;
         let ir_args = self.lower_args(callee, &decl.params, args, decl.is_extern_c)?;
 
-        let (dst, dst_len) = match ir_ret_ty(&self.mod_ctx.layouts, &decl.ret_ty)? {
+        let (dst, dst_len) = match fn_ret_ty(&self.mod_ctx.layouts, &decl)? {
             IrRetTy::Unit | IrRetTy::SRet(_) => (None, None),
             IrRetTy::Scalar(ir_ty) => (Some(self.alloc_val(ir_ty)), None),
             IrRetTy::Slice => (

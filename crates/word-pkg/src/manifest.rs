@@ -15,7 +15,21 @@ pub enum CrateKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceManifest {
     pub members: Vec<String>,
+    pub trusted_seals: BTreeSet<String>,
 }
+
+pub const TARGET_NAMES: [&str; 8] = [
+    "linux-x64",
+    "linux-arm64",
+    "android-arm64",
+    "macos-arm64",
+    "ios-arm64",
+    "windows-x64",
+    "wasm32",
+    "baremetal-x64",
+];
+
+const SEALABLE_EFFECTS: [&str; 4] = ["raw_mem", "ffi", "diverge", "sync"];
 
 /// Dependency specification declared via `deps = [...]` or `[dependencies]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +53,8 @@ pub struct PackageManifest {
     pub allowed_effects: Option<BTreeSet<String>>,
     /// Direct dependencies keyed deterministically by declared name.
     pub deps: BTreeMap<String, DepSpec>,
+    pub sealed_effects: BTreeSet<String>,
+    pub target_entries: BTreeMap<String, PathBuf>,
 }
 
 /// Parsed contents of a `Word.toml` file (may contain `[workspace]`, `[package]`/`[crate]`, or both).
@@ -125,7 +141,16 @@ pub fn parse_manifest(
                 ));
             }
         };
-        workspace = Some(WorkspaceManifest { members });
+        let trusted_seals = match ws_tbl.get("trusted_seals") {
+            Some((val, line)) => {
+                expect_string_set(val, "trusted_seals", file_str.as_deref(), *line)?
+            }
+            None => BTreeSet::new(),
+        };
+        workspace = Some(WorkspaceManifest {
+            members,
+            trusted_seals,
+        });
     }
 
     // Collect package keys from `[package]`, `[crate]`, or top-level (compact 3-line style).
@@ -164,13 +189,27 @@ pub fn parse_manifest(
 
     let dep_tbl = doc.sections.get("dependencies");
 
-    let package = if let Some(pkg_tbl) = pkg_tbl_opt {
-        Some(build_package_manifest(
-            pkg_tbl,
-            dep_tbl,
-            crate_dir,
+    let mut target_entries = BTreeMap::new();
+    for (sec, table) in &doc.sections {
+        let Some(target) = sec.strip_prefix("target.") else {
+            continue;
+        };
+        let (name, entry) = parse_target_section(target, table, file_str.as_deref())?;
+        target_entries.insert(name, entry);
+    }
+    if !target_entries.is_empty() && pkg_tbl_opt.is_none() {
+        return Err(make_parse_err(
             file_str.as_deref(),
-        )?)
+            None,
+            "`[target.*]` specified without a `[package]` or `[crate]` definition",
+            "add `[package]` with `name = \"...\"`",
+        ));
+    }
+
+    let package = if let Some(pkg_tbl) = pkg_tbl_opt {
+        let mut pkg = build_package_manifest(pkg_tbl, dep_tbl, crate_dir, file_str.as_deref())?;
+        pkg.target_entries = target_entries;
+        Some(pkg)
     } else if dep_tbl.is_some() {
         return Err(make_parse_err(
             file_str.as_deref(),
@@ -184,7 +223,9 @@ pub fn parse_manifest(
 
     // Reject unknown sections (fail-closed)
     for sec in doc.sections.keys() {
-        if !matches!(sec.as_str(), "workspace" | "package" | "crate" | "dependencies") {
+        if !matches!(sec.as_str(), "workspace" | "package" | "crate" | "dependencies")
+            && !sec.starts_with("target.")
+        {
             return Err(make_parse_err(
                 file_str.as_deref(),
                 None,
@@ -204,6 +245,52 @@ pub fn parse_manifest(
     }
 
     Ok(ManifestFile { workspace, package })
+}
+
+fn parse_target_section(
+    target: &str,
+    table: &BTreeMap<String, (TomlValue, usize)>,
+    file_str: Option<&str>,
+) -> Result<(String, PathBuf), PkgError> {
+    if !TARGET_NAMES.contains(&target) {
+        return Err(make_parse_err(
+            file_str,
+            None,
+            &format!("unknown target in section `[target.{}]`", target),
+            &format!("supported targets are {}", TARGET_NAMES.join(", ")),
+        ));
+    }
+    if let Some((key, (_, line))) = table.iter().find(|(k, _)| k.as_str() != "entry") {
+        return Err(make_parse_err(
+            file_str,
+            Some(*line),
+            &format!("unknown key `{}` in `[target.{}]`", key, target),
+            "only `entry` is allowed in a target section",
+        ));
+    }
+    match table.get("entry") {
+        Some((TomlValue::Str(s), line)) => {
+            let path = PathBuf::from(s);
+            if s.trim().is_empty() || !is_safe_relative_subpath(&path) {
+                return Err(make_parse_err(
+                    file_str,
+                    Some(*line),
+                    &format!(
+                        "`entry` path '{}' must be a relative path within the crate directory without '..'",
+                        s
+                    ),
+                    "use a crate-relative path such as `entry = \"src/linux.word\"`",
+                ));
+            }
+            Ok((target.to_string(), path))
+        }
+        _ => Err(make_parse_err(
+            file_str,
+            None,
+            &format!("`[target.{}]` requires a string `entry`", target),
+            "use `entry = \"src/linux.word\"`",
+        )),
+    }
 }
 
 /// Returns `true` iff `p` is a relative path containing no `..`, root dir, or platform prefix.
@@ -479,13 +566,21 @@ fn build_package_manifest(
     for (key, (_, line)) in pkg_tbl {
         if !matches!(
             key.as_str(),
-            "name" | "kind" | "entry" | "targets" | "allowed_effects" | "deps" | "version" | "edition"
+            "name"
+                | "kind"
+                | "entry"
+                | "targets"
+                | "allowed_effects"
+                | "sealed_effects"
+                | "deps"
+                | "version"
+                | "edition"
         ) {
             return Err(make_parse_err(
                 file_str,
                 Some(*line),
                 &format!("unknown key `{}` in package manifest", key),
-                "allowed keys are `name`, `kind`, `entry`, `targets`, `allowed_effects`, `deps`",
+                "allowed keys are `name`, `kind`, `entry`, `targets`, `allowed_effects`, `sealed_effects`, `deps`",
             ));
         }
     }
@@ -676,6 +771,34 @@ fn build_package_manifest(
         }
     }
 
+    let sealed_effects = match pkg_tbl.get("sealed_effects") {
+        Some((val, line)) => {
+            let set = expect_string_set(val, "sealed_effects", file_str, *line)?;
+            for effect in &set {
+                if !SEALABLE_EFFECTS.contains(&effect.as_str()) {
+                    return Err(make_parse_err(
+                        file_str,
+                        Some(*line),
+                        &format!("effect '{}' cannot be sealed", effect),
+                        "`sealed_effects` accepts raw_mem, ffi, diverge and sync",
+                    ));
+                }
+                let budgeted = effect == "diverge"
+                    || allowed_effects.as_ref().is_some_and(|a| a.contains(effect));
+                if !budgeted {
+                    return Err(make_parse_err(
+                        file_str,
+                        Some(*line),
+                        &format!("sealed effect '{}' is not in `allowed_effects`", effect),
+                        "`sealed_effects` must be a subset of a declared `allowed_effects`",
+                    ));
+                }
+            }
+            set
+        }
+        None => BTreeSet::new(),
+    };
+
     Ok(PackageManifest {
         name,
         kind,
@@ -683,6 +806,8 @@ fn build_package_manifest(
         targets,
         allowed_effects,
         deps,
+        sealed_effects,
+        target_entries: BTreeMap::new(),
     })
 }
 
@@ -1077,8 +1202,15 @@ impl<'a> TomlParser<'a> {
                 let sec_line = self.line;
                 self.advance();
                 self.skip_inline_ws();
-                let sec = self.parse_key()?;
+                let mut sec = self.parse_key()?;
                 self.skip_inline_ws();
+                while self.peek() == Some(b'.') {
+                    self.advance();
+                    self.skip_inline_ws();
+                    sec.push('.');
+                    sec.push_str(&self.parse_key()?);
+                    self.skip_inline_ws();
+                }
                 if self.advance() != Some(b']') {
                     return Err(self.err_at_line(
                         sec_line,

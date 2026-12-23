@@ -9,8 +9,9 @@ use word_ast::sourcemap::SourceMap;
 
 use crate::dce::{eliminate_dead_code, reachable, retain_live, DceStats};
 use crate::ffi::{extern_signature, unify_foreign_symbols};
-use crate::graph::{CrateSpec, WorkspaceGraph};
-use crate::manifest::{is_safe_relative_subpath, CrateKind};
+use crate::graph::{check_target_name, std_crate_dirs, Assembly, CrateSpec, WorkspaceGraph};
+use crate::manifest::{is_safe_relative_subpath, CrateKind, DepSpec};
+use crate::opaque;
 use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
 
 /// Fully resolved crate artifact ready for modular verification (`verify_program`)
@@ -54,6 +55,26 @@ impl ResolvedWorkspace {
         Self::from_graph(graph)
     }
 
+    /// Like [`Self::load`] for one of the supported targets, resolving unknown dependency names
+    /// against `std_root`.
+    pub fn load_for_target(
+        root: &Path,
+        target: &str,
+        std_root: Option<&Path>,
+    ) -> Result<Self, PkgError> {
+        Self::from_graph(WorkspaceGraph::load_for_target(root, target, std_root)?)
+    }
+
+    /// Builds a virtual workspace holding one crate named `root` made of `entry`, depending on
+    /// the std crates named by its `use` items.
+    pub fn from_single_file(
+        entry: &Path,
+        target: &str,
+        std_root: &Path,
+    ) -> Result<Self, PkgError> {
+        Self::from_graph(single_file_graph(entry, target, std_root)?)
+    }
+
     /// Resolves all crates in an already-loaded [`WorkspaceGraph`].
     pub fn from_graph(graph: WorkspaceGraph) -> Result<Self, PkgError> {
         let mut source_map = SourceMap::new();
@@ -63,10 +84,11 @@ impl ResolvedWorkspace {
         // cross-crate references parse cleanly into AST nodes and receive exact diagnostic codes.
         let mut tokenized_crates: BTreeMap<String, Vec<TokenizedFile>> = BTreeMap::new();
         let mut raw_catalogs: BTreeMap<String, RawCatalog> = BTreeMap::new();
+        let mut any_opaque = false;
 
         for cname in &graph.topo_order {
             let spec = &graph.crates[cname];
-            let paths = discover_crate_source_files(spec)?;
+            let paths = discover_crate_source_files(spec, &graph.target)?;
             let mut files = Vec::with_capacity(paths.len());
             let mut catalog = RawCatalog::default();
 
@@ -85,6 +107,7 @@ impl ResolvedWorkspace {
                     syntax_error(&e, true, &spec.name, &path_str)
                 })?;
 
+                any_opaque |= declares_opaque_struct(&tokens);
                 let raw_uses = scan_top_level_symbols(&tokens, &mut catalog);
                 files.push(TokenizedFile {
                     file_id,
@@ -651,6 +674,26 @@ impl ResolvedWorkspace {
                         )?;
                     }
                 }
+                let field_locals: BTreeSet<String> =
+                    s.fields.iter().map(|(n, _)| n.clone()).collect();
+                for inv in &mut s.invariants {
+                    ctx.resolve_expr(inv, &field_locals)?;
+                    if s.is_pub {
+                        check_expr_visibility_for_pub(
+                            inv,
+                            &field_locals,
+                            &orig_name,
+                            "struct",
+                            inv.span,
+                            spec,
+                            &local_symbols,
+                            &global_type_vis,
+                            &global_const_vis,
+                            &global_fn_vis,
+                            &source_map,
+                        )?;
+                    }
+                }
                 let empty_locals = BTreeSet::new();
                 for def in &mut s.defaults {
                     if let Some(expr) = def {
@@ -1035,6 +1078,15 @@ impl ResolvedWorkspace {
                 extern_fns: resolved_externs,
             };
 
+            opaque::check_crate(
+                cname,
+                &own_program,
+                &graph,
+                &resolved_crates,
+                &source_map,
+                any_opaque,
+            )?;
+
             // 2k. Compute direct dep ABI hashes and this crate's Merkle ABI hash.
             let mut dep_abi_hashes = BTreeMap::new();
             for dep in &spec.deps {
@@ -1127,6 +1179,22 @@ impl ResolvedWorkspace {
                     target,
                     spec.manifest_path.display()
                 )));
+            }
+        }
+
+        if target != self.graph.target {
+            if let Some(cname) = closure
+                .iter()
+                .find(|c| !self.graph.crates[*c].target_entries.is_empty())
+            {
+                return Err(PkgError::new(
+                    PkgErrorCode::TargetUnsupported,
+                    format!(
+                        "workspace was loaded for '{}' but crate '{}' has per-target sources; reload it for '{}'",
+                        self.graph.target, cname, target
+                    ),
+                )
+                .with_crate(cname));
             }
         }
 
@@ -1343,7 +1411,75 @@ fn check_raw_symbol(
     Ok(())
 }
 
-fn discover_crate_source_files(spec: &CrateSpec) -> Result<Vec<PathBuf>, PkgError> {
+fn checked_entry(
+    spec: &CrateSpec,
+    canon_root: &Path,
+    entry_rel: &Path,
+) -> Result<PathBuf, PkgError> {
+    if !is_safe_relative_subpath(entry_rel) {
+        return Err(PkgError::new(
+            PkgErrorCode::InvalidEntry,
+            format!(
+                "entry path '{}' for crate '{}' must be a relative path within the crate directory without '..'",
+                entry_rel.display(),
+                spec.name
+            ),
+        )
+        .with_crate(&spec.name)
+        .with_file(spec.manifest_path.display().to_string())
+        .with_hint("use a crate-relative path such as `entry = \"src/lib.word\"`"));
+    }
+    let full = spec.root_dir.join(entry_rel);
+    if !full.is_file() {
+        return Err(PkgError::new(
+            PkgErrorCode::InvalidEntry,
+            format!(
+                "entry file '{}' for crate '{}' does not exist",
+                full.display(),
+                spec.name
+            ),
+        )
+        .with_crate(&spec.name)
+        .with_file(spec.manifest_path.display().to_string())
+        .with_hint(format!(
+            "create {} or remove `entry` to auto-scan `src/*.word`",
+            full.display()
+        )));
+    }
+    let canon_full = fs::canonicalize(&full).map_err(|e| {
+        PkgError::new(
+            PkgErrorCode::InvalidEntry,
+            format!(
+                "failed to canonicalize entry file '{}' for crate '{}': {}",
+                full.display(),
+                spec.name,
+                e
+            ),
+        )
+        .with_crate(&spec.name)
+        .with_file(spec.manifest_path.display().to_string())
+    })?;
+    if !canon_full.starts_with(canon_root) {
+        return Err(PkgError::new(
+            PkgErrorCode::InvalidEntry,
+            format!(
+                "entry file '{}' for crate '{}' resolves outside crate root {}",
+                entry_rel.display(),
+                spec.name,
+                canon_root.display()
+            ),
+        )
+        .with_crate(&spec.name)
+        .with_file(spec.manifest_path.display().to_string())
+        .with_hint("keep crate entry files inside the crate root directory"));
+    }
+    Ok(full)
+}
+
+fn discover_crate_source_files(
+    spec: &CrateSpec,
+    target: &str,
+) -> Result<Vec<PathBuf>, PkgError> {
     let canon_root = fs::canonicalize(&spec.root_dir).map_err(|e| {
         PkgError::new(
             PkgErrorCode::InvalidEntry,
@@ -1358,65 +1494,16 @@ fn discover_crate_source_files(spec: &CrateSpec) -> Result<Vec<PathBuf>, PkgErro
         .with_file(spec.manifest_path.display().to_string())
     })?;
 
+    let extra = match spec.target_entries.get(target) {
+        Some(rel) => Some(checked_entry(spec, &canon_root, rel)?),
+        None => None,
+    };
+
     if let Some(entry_rel) = &spec.entry {
-        if !is_safe_relative_subpath(entry_rel) {
-            return Err(PkgError::new(
-                PkgErrorCode::InvalidEntry,
-                format!(
-                    "entry path '{}' for crate '{}' must be a relative path within the crate directory without '..'",
-                    entry_rel.display(),
-                    spec.name
-                ),
-            )
-            .with_crate(&spec.name)
-            .with_file(spec.manifest_path.display().to_string())
-            .with_hint("use a crate-relative path such as `entry = \"src/lib.word\"`"));
-        }
-        let full = spec.root_dir.join(entry_rel);
-        if !full.is_file() {
-            return Err(PkgError::new(
-                PkgErrorCode::InvalidEntry,
-                format!(
-                    "entry file '{}' for crate '{}' does not exist",
-                    full.display(),
-                    spec.name
-                ),
-            )
-            .with_crate(&spec.name)
-            .with_file(spec.manifest_path.display().to_string())
-            .with_hint(format!(
-                "create {} or remove `entry` to auto-scan `src/*.word`",
-                full.display()
-            )));
-        }
-        let canon_full = fs::canonicalize(&full).map_err(|e| {
-            PkgError::new(
-                PkgErrorCode::InvalidEntry,
-                format!(
-                    "failed to canonicalize entry file '{}' for crate '{}': {}",
-                    full.display(),
-                    spec.name,
-                    e
-                ),
-            )
-            .with_crate(&spec.name)
-            .with_file(spec.manifest_path.display().to_string())
-        })?;
-        if !canon_full.starts_with(&canon_root) {
-            return Err(PkgError::new(
-                PkgErrorCode::InvalidEntry,
-                format!(
-                    "entry file '{}' for crate '{}' resolves outside crate root {}",
-                    entry_rel.display(),
-                    spec.name,
-                    canon_root.display()
-                ),
-            )
-            .with_crate(&spec.name)
-            .with_file(spec.manifest_path.display().to_string())
-            .with_hint("keep crate entry files inside the crate root directory"));
-        }
-        return Ok(vec![full]);
+        let full = checked_entry(spec, &canon_root, entry_rel)?;
+        let mut files = vec![full];
+        files.extend(extra.filter(|x| fs::canonicalize(x).ok() != fs::canonicalize(&files[0]).ok()));
+        return Ok(files);
     }
 
     let src_dir = spec.root_dir.join("src");
@@ -1467,6 +1554,16 @@ fn discover_crate_source_files(spec: &CrateSpec) -> Result<Vec<PathBuf>, PkgErro
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     collect_word_files_recursive(&src_dir, &src_dir, &canon_root, &spec.name, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let per_target: BTreeSet<PathBuf> = spec
+        .target_entries
+        .values()
+        .filter_map(|rel| fs::canonicalize(spec.root_dir.join(rel)).ok())
+        .collect();
+    files.retain(|(_, p)| !fs::canonicalize(p).is_ok_and(|c| per_target.contains(&c)));
+    if let Some(path) = &extra {
+        files.push((String::new(), path.clone()));
+    }
 
     if files.is_empty() {
         return Err(PkgError::new(
@@ -1679,6 +1776,12 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                 i += 2;
             }
             continue;
+        }
+
+        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "opaque")
+            && tokens.get(i + 1).map(|t| &t.kind) == Some(&TokenKind::Struct)
+        {
+            i += 1;
         }
 
         let decl_kind = match tokens[i].kind {
@@ -2230,6 +2333,19 @@ impl<'a> ResolveCtx<'a> {
                 Ok(())
             }
             Type::Resource { name, state } => {
+                if name == "Thread" && !self.local.has_type_name(name) {
+                    if state != "Running" && state != "Joined" {
+                        return Err(span_error(
+                            PkgErrorCode::UnresolvedSymbol,
+                            format!("unknown state '{}' for built-in resource 'Thread'", state),
+                            &self.spec.name,
+                            span,
+                            self.source_map,
+                            "`Thread` has the states `Running` and `Joined`",
+                        ));
+                    }
+                    return Ok(());
+                }
                 if is_builtin_os_resource(name.as_str()) {
                     if state != "Open" {
                         return Err(span_error(
@@ -2973,132 +3089,23 @@ impl<'a> ResolveCtx<'a> {
                 for t in type_args {
                     self.resolve_type(t, span)?;
                 }
-                for a in args {
+                let mut skip = 0;
+                if callee == "thread.spawn" {
+                    if let Some(first) = args.first_mut() {
+                        if let Some(mut name) = spawn_target_name(first) {
+                            self.resolve_callee(&mut name, first.span, allow_expanded_mangled)?;
+                            first.kind = ExprKind::Var(name);
+                            skip = 1;
+                        }
+                    }
+                }
+                for a in args.iter_mut().skip(skip) {
                     self.resolve_expr_inner(a, bound_locals, allow_expanded_mangled)?;
                 }
                 if is_intrinsic_callee(callee) {
                     return Ok(());
                 }
-                if let Some((crate_part, fn_name)) = callee.split_once("::") {
-                    if fn_name.contains("::") {
-                        return Err(span_error(
-                            PkgErrorCode::UnresolvedSymbol,
-                            format!("invalid qualified function path '{}'", callee),
-                            &self.spec.name,
-                            span,
-                            self.source_map,
-                            "use `crate_name::fn_name(...)`",
-                        ));
-                    }
-                    let target_crate = self.resolve_target_crate(crate_part, span)?;
-                    if target_crate == self.spec.name {
-                        if self.local.fns.contains_key(fn_name) {
-                            *callee = self.local.symbol_name(self.spec, fn_name);
-                            return Ok(());
-                        }
-                        return Err(span_error(
-                            PkgErrorCode::UnresolvedSymbol,
-                            format!("unknown function '{}' in crate '{}'", fn_name, self.spec.name),
-                            &self.spec.name,
-                            span,
-                            self.source_map,
-                            "check the function name spelling",
-                        ));
-                    }
-                    let target_cat = &self.raw_catalogs[&target_crate];
-                    if let Some(&is_pub) = target_cat.fns.get(fn_name) {
-                        if !is_pub {
-                            return Err(self.vis_denied(&target_crate, fn_name, span));
-                        }
-                        *callee = self.exports[&target_crate].pub_fns[fn_name].clone();
-                        return Ok(());
-                    }
-                    return Err(span_error(
-                        PkgErrorCode::UnresolvedSymbol,
-                        format!("function '{}' not found in crate '{}'", fn_name, target_crate),
-                        &self.spec.name,
-                        span,
-                        self.source_map,
-                        &format!("check public functions in crate '{}'", target_crate),
-                    ));
-                }
-
-                // Unqualified call
-                if self.local.fns.contains_key(callee.as_str()) {
-                    *callee = self.local.symbol_name(self.spec, callee);
-                    return Ok(());
-                }
-                if let Some((dep_crate, orig_sym, RawSymKind::Fn)) =
-                    self.scope.explicit.get(callee.as_str())
-                {
-                    *callee = if dep_crate == &self.spec.name {
-                        self.local.symbol_name(self.spec, orig_sym)
-                    } else {
-                        self.exports[dep_crate].pub_fns[orig_sym].clone()
-                    };
-                    return Ok(());
-                }
-                if let Some(cands) = self.scope.wildcard.get(callee.as_str()) {
-                    if cands.len() == 1 && cands[0].2 == RawSymKind::Fn {
-                        let (dep_crate, orig_sym, _) = &cands[0];
-                        *callee = self.exports[dep_crate].pub_fns[orig_sym].clone();
-                        return Ok(());
-                    }
-                    if cands.len() > 1 {
-                        return Err(span_error(
-                            PkgErrorCode::DuplicateSymbol,
-                            format!("ambiguous wildcard-imported function '{}'", callee),
-                            &self.spec.name,
-                            span,
-                            self.source_map,
-                            "qualify the call as `crate_name::fn_name(...)`",
-                        ));
-                    }
-                }
-                if let Some(dep_crate) = self.find_private_in_wildcards(callee, |cat| {
-                    cat.fns.get(callee.as_str()).copied()
-                }) {
-                    return Err(self.vis_denied(&dep_crate, callee, span));
-                }
-
-                if let Some((owner_crate, orig_name, is_pub)) =
-                    self.fn_vis.get(callee.as_str())
-                {
-                    if owner_crate != &self.spec.name {
-                        self.verify_mangled_crate_access(owner_crate, orig_name, *is_pub, span)?;
-                        if !allow_expanded_mangled {
-                            return Err(span_error(
-                                PkgErrorCode::VisibilityDenied,
-                                format!(
-                                    "cannot call internal mangled function '{}' directly",
-                                    callee
-                                ),
-                                &self.spec.name,
-                                span,
-                                self.source_map,
-                                &format!(
-                                    "use '{}::{}' or `use {}::{};` instead",
-                                    self.graph.crates[owner_crate].ident,
-                                    orig_name,
-                                    self.graph.crates[owner_crate].ident,
-                                    orig_name
-                                ),
-                            ));
-                        }
-                        return Ok(());
-                    } else if allow_expanded_mangled {
-                        return Ok(());
-                    }
-                }
-
-                Err(span_error(
-                    PkgErrorCode::UnresolvedSymbol,
-                    format!("unresolved function '{}'", callee),
-                    &self.spec.name,
-                    span,
-                    self.source_map,
-                    "define the function in this crate or import it with `use dep_crate::fn_name;`",
-                ))
+                self.resolve_callee(callee, span, allow_expanded_mangled)
             }
             ExprKind::ArrayLit(elems) => {
                 for e in elems {
@@ -3443,6 +3450,134 @@ impl<'a> ResolveCtx<'a> {
         }
     }
 
+    fn resolve_callee(
+        &self,
+        callee: &mut String,
+        span: Span,
+        allow_expanded_mangled: bool,
+    ) -> Result<(), PkgError> {
+        if let Some((crate_part, fn_name)) = callee.split_once("::") {
+                    if fn_name.contains("::") {
+                        return Err(span_error(
+                            PkgErrorCode::UnresolvedSymbol,
+                            format!("invalid qualified function path '{}'", callee),
+                            &self.spec.name,
+                            span,
+                            self.source_map,
+                            "use `crate_name::fn_name(...)`",
+                        ));
+                    }
+                    let target_crate = self.resolve_target_crate(crate_part, span)?;
+                    if target_crate == self.spec.name {
+                        if self.local.fns.contains_key(fn_name) {
+                            *callee = self.local.symbol_name(self.spec, fn_name);
+                            return Ok(());
+                        }
+                        return Err(span_error(
+                            PkgErrorCode::UnresolvedSymbol,
+                            format!("unknown function '{}' in crate '{}'", fn_name, self.spec.name),
+                            &self.spec.name,
+                            span,
+                            self.source_map,
+                            "check the function name spelling",
+                        ));
+                    }
+                    let target_cat = &self.raw_catalogs[&target_crate];
+                    if let Some(&is_pub) = target_cat.fns.get(fn_name) {
+                        if !is_pub {
+                            return Err(self.vis_denied(&target_crate, fn_name, span));
+                        }
+                        *callee = self.exports[&target_crate].pub_fns[fn_name].clone();
+                        return Ok(());
+                    }
+                    return Err(span_error(
+                        PkgErrorCode::UnresolvedSymbol,
+                        format!("function '{}' not found in crate '{}'", fn_name, target_crate),
+                        &self.spec.name,
+                        span,
+                        self.source_map,
+                        &format!("check public functions in crate '{}'", target_crate),
+                    ));
+                }
+
+                // Unqualified call
+                if self.local.fns.contains_key(callee.as_str()) {
+                    *callee = self.local.symbol_name(self.spec, callee);
+                    return Ok(());
+                }
+                if let Some((dep_crate, orig_sym, RawSymKind::Fn)) =
+                    self.scope.explicit.get(callee.as_str())
+                {
+                    *callee = if dep_crate == &self.spec.name {
+                        self.local.symbol_name(self.spec, orig_sym)
+                    } else {
+                        self.exports[dep_crate].pub_fns[orig_sym].clone()
+                    };
+                    return Ok(());
+                }
+                if let Some(cands) = self.scope.wildcard.get(callee.as_str()) {
+                    if cands.len() == 1 && cands[0].2 == RawSymKind::Fn {
+                        let (dep_crate, orig_sym, _) = &cands[0];
+                        *callee = self.exports[dep_crate].pub_fns[orig_sym].clone();
+                        return Ok(());
+                    }
+                    if cands.len() > 1 {
+                        return Err(span_error(
+                            PkgErrorCode::DuplicateSymbol,
+                            format!("ambiguous wildcard-imported function '{}'", callee),
+                            &self.spec.name,
+                            span,
+                            self.source_map,
+                            "qualify the call as `crate_name::fn_name(...)`",
+                        ));
+                    }
+                }
+                if let Some(dep_crate) = self.find_private_in_wildcards(callee, |cat| {
+                    cat.fns.get(callee.as_str()).copied()
+                }) {
+                    return Err(self.vis_denied(&dep_crate, callee, span));
+                }
+
+                if let Some((owner_crate, orig_name, is_pub)) =
+                    self.fn_vis.get(callee.as_str())
+                {
+                    if owner_crate != &self.spec.name {
+                        self.verify_mangled_crate_access(owner_crate, orig_name, *is_pub, span)?;
+                        if !allow_expanded_mangled {
+                            return Err(span_error(
+                                PkgErrorCode::VisibilityDenied,
+                                format!(
+                                    "cannot call internal mangled function '{}' directly",
+                                    callee
+                                ),
+                                &self.spec.name,
+                                span,
+                                self.source_map,
+                                &format!(
+                                    "use '{}::{}' or `use {}::{};` instead",
+                                    self.graph.crates[owner_crate].ident,
+                                    orig_name,
+                                    self.graph.crates[owner_crate].ident,
+                                    orig_name
+                                ),
+                            ));
+                        }
+                        return Ok(());
+                    } else if allow_expanded_mangled {
+                        return Ok(());
+                    }
+                }
+
+                Err(span_error(
+                    PkgErrorCode::UnresolvedSymbol,
+                    format!("unresolved function '{}'", callee),
+                    &self.spec.name,
+                    span,
+                    self.source_map,
+                    "define the function in this crate or import it with `use dep_crate::fn_name;`",
+                ))
+    }
+
     fn resolve_target_crate(&self, raw_ident: &str, span: Span) -> Result<String, PkgError> {
         let norm = normalize_crate_ident(raw_ident);
         if norm == self.spec.ident {
@@ -3478,6 +3613,123 @@ impl<'a> ResolveCtx<'a> {
             &format!("mark '{}' as `pub` in crate '{}'", sym, target_crate),
         )
     }
+}
+
+fn spawn_target_name(arg: &Expr) -> Option<String> {
+    match &arg.kind {
+        ExprKind::Var(name) => Some(name.clone()),
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            payload: None,
+            ..
+        } => Some(format!("{}::{}", enum_name, variant)),
+        _ => None,
+    }
+}
+
+fn declares_opaque_struct(tokens: &[Token]) -> bool {
+    tokens.windows(2).any(|w| {
+        matches!(&w[0].kind, TokenKind::Ident(s) if s == "opaque") && w[1].kind == TokenKind::Struct
+    })
+}
+
+fn single_file_graph(
+    entry: &Path,
+    target: &str,
+    std_root: &Path,
+) -> Result<WorkspaceGraph, PkgError> {
+    check_target_name(target)?;
+    let fail = |message: String| {
+        PkgError::new(PkgErrorCode::InvalidEntry, message).with_file(entry.display().to_string())
+    };
+    let io = |e: std::io::Error| fail(format!("failed to read source file: {}", e));
+    let mut path = entry.to_path_buf();
+    if fs::symlink_metadata(&path).map_err(io)?.file_type().is_symlink() {
+        path = fs::canonicalize(&path).map_err(io)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(PathBuf::from)
+        .ok_or_else(|| fail("entry is not a file".to_string()))?;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+
+    let src = fs::read_to_string(&path).map_err(io)?;
+    let path_str = path.display().to_string();
+    let tokens = tokenize_with_file(&src, 0)
+        .map_err(|e| syntax_error(&e, true, "root", &path_str))?;
+    if let Some(tok) = tokens.iter().find(|t| t.kind == TokenKind::Import) {
+        let mut err = fail(
+            "`import \"...\"` is not supported in a single file that uses std crates".to_string(),
+        )
+        .with_crate("root")
+        .with_hint("create a workspace with Word.toml and `use` the imported crate");
+        err.line = Some(tok.span.line as usize);
+        err.col = Some(tok.span.col as usize);
+        return Err(err);
+    }
+
+    let mut catalog = RawCatalog::default();
+    let uses = scan_top_level_symbols(&tokens, &mut catalog);
+    let std_crates = std_crate_dirs(std_root)?;
+    let mut dep_specs = BTreeMap::new();
+    for u in &uses {
+        let ident = normalize_crate_ident(&u.crate_name);
+        if ident == "root" {
+            continue;
+        }
+        let Some(name) = std_crates.get(&ident) else {
+            return Err(PkgError::new(
+                PkgErrorCode::DepMissing,
+                format!("`use {}::...` does not name a std crate", u.crate_name),
+            )
+            .with_crate("root")
+            .with_file(&path_str)
+            .with_hint(format!("std crates are found under {}", std_root.display())));
+        };
+        dep_specs.insert(
+            name.clone(),
+            DepSpec {
+                name: name.clone(),
+                path: None,
+            },
+        );
+    }
+
+    let kind = if catalog.fns.contains_key("main") {
+        CrateKind::Bin
+    } else {
+        CrateKind::Lib
+    };
+    let canon_dir = fs::canonicalize(&dir).map_err(io)?;
+    let spec = CrateSpec {
+        name: "root".to_string(),
+        ident: "root".to_string(),
+        root_dir: dir.clone(),
+        manifest_path: path.clone(),
+        kind,
+        entry: Some(file_name),
+        targets: None,
+        allowed_effects: None,
+        deps: BTreeSet::new(),
+        dep_specs,
+        sealed_effects: BTreeSet::new(),
+        target_entries: BTreeMap::new(),
+    };
+    WorkspaceGraph::assemble(Assembly {
+        root_dir: dir,
+        manifest_path: path,
+        canon_root: canon_dir.clone(),
+        crates: BTreeMap::from([("root".to_string(), spec)]),
+        ident_to_name: BTreeMap::from([("root".to_string(), "root".to_string())]),
+        canon_dir_to_name: BTreeMap::new(),
+        trusted_seals: BTreeSet::new(),
+        std_root: Some(std_root.to_path_buf()),
+        target: target.to_string(),
+    })
 }
 
 fn resolve_declared_dep_crate(
@@ -4418,6 +4670,13 @@ fn rename_callee_in_expr(expr: &mut Expr, old_name: &str, new_name: &str) {
         ExprKind::Call { callee, args, .. } => {
             if callee == old_name {
                 *callee = new_name.to_string();
+            }
+            if callee == "thread.spawn" {
+                if let Some(ExprKind::Var(spawned)) = args.first_mut().map(|a| &mut a.kind) {
+                    if spawned == old_name {
+                        *spawned = new_name.to_string();
+                    }
+                }
             }
             for a in args {
                 rename_callee_in_expr(a, old_name, new_name);

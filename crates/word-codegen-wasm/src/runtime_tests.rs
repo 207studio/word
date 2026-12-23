@@ -1,0 +1,329 @@
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use word_ast::ast::Program;
+use word_ir::IntrinsicKind;
+use word_ir_interp::{interpret_entry, InterpVal};
+use word_ir_lower::{compile_to_ir, LowerOptions};
+
+use super::*;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn parse(src: &str) -> Program {
+    let tokens = word_ast::lexer::tokenize(src).expect("tokenize");
+    word_ast::parser::Parser::new(tokens)
+        .parse_program()
+        .expect("parse")
+}
+
+fn ir(src: &str) -> IrModule {
+    compile_to_ir(
+        &parse(src),
+        LowerOptions {
+            keep_pub_exports: true,
+        },
+    )
+    .expect("compile_to_ir")
+}
+
+fn node(wasm: &[u8], body: &str) -> String {
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "word_wasm_rt_{}_{}.wasm",
+        std::process::id(),
+        id
+    ));
+    fs::write(&path, wasm).expect("write wasm");
+    let script = format!(
+        "const fs = require('fs'); WebAssembly.instantiate(fs.readFileSync(process.argv[1])).then(r => {{ \
+         const e = r.instance.exports; {} }});",
+        body
+    );
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .arg(&path)
+        .output()
+        .expect("node must be available");
+    let _ = fs::remove_file(&path);
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn run_main(src: &str) -> (i64, u64) {
+    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(src)).expect("wasm");
+    let out = node(
+        &wasm,
+        "console.log(String(e.main()) + ' ' + e.memory.buffer.byteLength);",
+    );
+    let (ret, bytes) = out.split_once(' ').expect("two fields");
+    (ret.parse().expect("ret"), bytes.parse().expect("bytes"))
+}
+
+fn matches_interp(src: &str) -> (i64, u64) {
+    let expected = match interpret_entry(&ir(src)).expect("interp").ret {
+        InterpVal::Scalar(v) => v,
+        other => panic!("unexpected {:?}", other),
+    };
+    let got = run_main(src);
+    assert_eq!(got.0, expected);
+    got
+}
+
+fn traps(src: &str) {
+    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(src)).expect("wasm");
+    let out = node(
+        &wasm,
+        "try { e.main(); console.log('returned'); } \
+         catch (x) { console.log(x instanceof WebAssembly.RuntimeError ? x.message : 'other ' + x); }",
+    );
+    assert_eq!(out, "unreachable", "expected a trap for: {}", src);
+}
+
+#[test]
+fn alloc_reuses_freed_blocks_and_aligns() {
+    let (v, _) = run_main(
+        "fn main() -> i64 {
+            let a = mem.alloc(40);
+            let b = mem.alloc(40);
+            mem.free(a, 40);
+            let c = mem.alloc(33);
+            let d = mem.alloc(1);
+            let score = 0;
+            if c == a { score = score + 1; }
+            if b != a { score = score + 10; }
+            if d != a && d != b { score = score + 100; }
+            if a % 8 == 0 && b % 8 == 0 && d % 8 == 0 { score = score + 1000; }
+            if a >= 65536 { score = score + 10000; }
+            mem.free(b, 40);
+            mem.free(c, 33);
+            mem.free(d, 1);
+            ret score;
+        }",
+    );
+    assert_eq!(v, 11111);
+}
+
+#[test]
+fn growth_past_initial_memory_keeps_data() {
+    let (v, bytes) = matches_interp(
+        "fn main() -> i64 {
+            let small = mem.alloc(16);
+            mem.store_u8(small, 0, 7);
+            let a = mem.alloc(1000000);
+            let b = mem.alloc(3000000);
+            mem.store_u8(a, 999999, 11);
+            mem.store_u8(b, 2999999, 13);
+            let r = mem.load_u8(small, 0) * 10000 + mem.load_u8(a, 999999) * 100 + mem.load_u8(b, 2999999);
+            mem.free(a, 1000000);
+            mem.free(b, 3000000);
+            mem.free(small, 16);
+            ret r;
+        }",
+    );
+    assert_eq!(v, 71113);
+    assert!(bytes >= (1 << 20) + (1 << 22), "memory is {} bytes", bytes);
+}
+
+#[test]
+fn hundred_thousand_cycles_do_not_grow_memory() {
+    let src = |cycles: u32| {
+        format!(
+            "fn main() -> i64 {{
+                let i = 0;
+                let sum = 0;
+                while i < {cycles} {{
+                    let n = 1 + (i % 7) * 1000;
+                    let p = mem.alloc(n);
+                    mem.store_u8(p, n - 1, i % 251);
+                    sum = sum + mem.load_u8(p, n - 1);
+                    mem.free(p, n);
+                    i = i + 1;
+                }}
+                ret sum;
+            }}"
+        )
+    };
+    let (_, few) = run_main(&src(100));
+    let (v, many) = run_main(&src(100_000));
+    assert_eq!(v, (0..100_000i64).map(|i| i % 251).sum::<i64>());
+    assert_eq!(many, few);
+    assert_eq!(many, 2 * 65536);
+}
+
+#[test]
+fn reused_blocks_are_zeroed() {
+    let (v, _) = run_main(
+        "fn main() -> i64 {
+            let p = mem.alloc(64);
+            let i = 0;
+            while i < 64 { mem.store_u8(p, i, 255); i = i + 1; }
+            mem.free(p, 64);
+            let q = mem.alloc(57);
+            let dirty = 0;
+            let j = 0;
+            while j < 57 { dirty = dirty + mem.load_u8(q, j); j = j + 1; }
+            let same = 0;
+            if p == q { same = 1; }
+            mem.free(q, 57);
+            ret same * 1000000 + dirty;
+        }",
+    );
+    assert_eq!(v, 1_000_000);
+}
+
+#[test]
+fn allocator_does_not_touch_rodata_or_stack() {
+    matches_interp(
+        "struct P { a: i64, b: i64 }
+        fn main() -> i64 {
+            let s = slice.from_str(\"hello\");
+            let v = P { a: 5, b: 6 };
+            let p = mem.alloc(8);
+            mem.store_u8(p, 0, 200);
+            let r = s[0] * 1000000 + s[4] * 1000 + v.a * 10 + v.b + mem.load_u8(p, 0);
+            mem.free(p, 8);
+            ret r;
+        }",
+    );
+}
+
+#[test]
+fn allocator_failures_trap() {
+    for body in [
+        "let p = mem.alloc(0); ret p;",
+        "let p = mem.alloc(0 - 8); ret p;",
+        "let p = mem.alloc(1073741825); ret p;",
+        "let p = mem.alloc(8); mem.free(p, 8); mem.free(p, 8); ret 0;",
+        "let p = mem.alloc(8); mem.free(p, 4); ret 0;",
+        "let p = mem.alloc(8); mem.free(p, 4096); ret 0;",
+        "let p = mem.alloc(64); mem.free(p + 16, 8); ret 0;",
+        "mem.free(64, 8); ret 0;",
+        "let p = mem.alloc(8); mem.free(p + 4294967296, 8); ret 0;",
+        "let i = 0; while i < 8 { let p = mem.alloc(1073741824); i = i + 1; } ret i;",
+        "rt.trap(); ret 0;",
+    ] {
+        traps(&format!("fn main() -> i64 {{ {} }}", body));
+    }
+}
+
+#[test]
+fn move_bytes_handles_overlap_in_both_directions() {
+    let (v, _) = matches_interp(
+        "fn digits(p: i64) -> i64 {
+            let i = 0;
+            let r = 0;
+            while i < 8 { r = r * 10 + mem.load_u8(p, i); i = i + 1; }
+            ret r;
+        }
+        fn main() -> i64 {
+            let p = mem.alloc(8);
+            let i = 0;
+            while i < 8 { mem.store_u8(p, i, i + 1); i = i + 1; }
+            mem.move_bytes(p, 2, p, 0, 6);
+            let up = digits(p);
+            i = 0;
+            while i < 8 { mem.store_u8(p, i, i + 1); i = i + 1; }
+            mem.move_bytes(p, 0, p, 2, 6);
+            let down = digits(p);
+            mem.move_bytes(p, 0, p, 1, 0);
+            mem.free(p, 8);
+            ret up * 100000000 + down;
+        }",
+    );
+    assert_eq!(v, 1212345634567878);
+}
+
+#[test]
+fn move_bytes_out_of_range_traps() {
+    for body in [
+        "mem.move_bytes(p, 0, p, 0, 100000000); ret 0;",
+        "mem.move_bytes(p, 0, p, 0, 0 - 1); ret 0;",
+        "mem.move_bytes(p + 4294967296, 0, p, 0, 1); ret 0;",
+    ] {
+        traps(&format!(
+            "fn main() -> i64 {{ let p = mem.alloc(8); {} }}",
+            body
+        ));
+    }
+}
+
+#[test]
+fn struct_put_take_and_slice_roundtrip() {
+    let (v, _) = matches_interp(
+        "struct Pt { x: i64, y: i64, tag: u8 }
+        fn main() -> i64 {
+            let n = mem.size_of::<Pt>();
+            let p = mem.alloc(n * 3);
+            mem.put::<Pt>(p, n, Pt { x: 3, y: 4, tag: 5 });
+            mem.put::<i64>(p, 0, 99);
+            let q: Pt = mem.take::<Pt>(p, n);
+            let head: i64 = mem.copy::<i64>(p, 0);
+            let s = mem.slice::<i64>(p, n, 2);
+            let r = q.x * 100000 + q.y * 10000 + q.tag * 1000 + head + s[0] + s[1];
+            mem.free(p, n * 3);
+            ret r;
+        }",
+    );
+    assert_eq!(v, 345106);
+}
+
+#[test]
+fn atomics_behave_like_plain_memory_single_threaded() {
+    let (v, _) = matches_interp(
+        "fn main() -> i64 {
+            let p = mem.alloc(8);
+            atomic.store(p, 0, 5);
+            let a: i64 = atomic.fetch_add(p, 0, 3);
+            let b: i64 = atomic.cas(p, 0, 8, 20);
+            let c: i64 = atomic.cas(p, 0, 8, 30);
+            let d: i64 = atomic.load(p, 0);
+            mem.free(p, 8);
+            ret a * 1000000 + b * 10000 + c * 100 + d;
+        }",
+    );
+    assert_eq!(v, 5082020);
+}
+
+#[test]
+fn runtime_is_emitted_only_when_used() {
+    let plain = "fn main() -> i64 { let s = slice.from_str(\"a\"); ret s[0]; }";
+    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(plain)).expect("wasm");
+    let module = ir(plain);
+    assert!(runtime::used_helpers(&module).is_empty());
+    let section = |wasm: &[u8]| {
+        node(
+            wasm,
+            "const m = new WebAssembly.Module(fs.readFileSync(process.argv[1])); \
+             console.log(WebAssembly.Module.imports(m).length + ' ' + Object.keys(e).sort().join());",
+        )
+    };
+    assert_eq!(section(&wasm), "0 main,memory");
+
+    let alloc = "fn main() -> i64 { let p = mem.alloc(8); mem.free(p, 8); ret 0; }";
+    let with = CodegenWasm::compile_to_wasm_bytes(&parse(alloc)).expect("wasm");
+    assert_eq!(section(&with), "0 main,memory");
+    let used: Vec<_> = runtime::used_helpers(&ir(alloc)).into_keys().collect();
+    assert_eq!(used, [IntrinsicKind::MemAlloc, IntrinsicKind::MemFree]);
+}
+
+#[test]
+fn unsupported_intrinsics_fail_closed() {
+    for src in [
+        "fn w(own x: i64) -> i64 { ret x; } fn main() -> i64 { let t = thread.spawn(w, 1); ret thread.join(t); }",
+        "fn main() -> i64 { os.exit(1); ret 0; }",
+        "fn main() -> i64 { ret os.env_len(\"HOME\"); }",
+        "fn main() -> i64 { let e = os.env(\"HOME\"); ret e.len; }",
+        "fn main() -> i64 { ret os.syscall6(1, 0, 0, 0, 0, 0, 0); }",
+        "fn main() -> i64 { ret clock.now_ns(); }",
+        "fn main() -> i64 { let fd = fs.open(\"/x\", 0, 0); ret fd; }",
+    ] {
+        let err = CodegenWasm::compile_to_wasm_bytes(&parse(src)).expect_err(src);
+        assert!(err.contains("E_TARGET_UNSUPPORTED"), "{}: {}", src, err);
+    }
+}

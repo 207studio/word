@@ -10,7 +10,7 @@ use word_ast::ast::*;
 
 /// Schema / verifier version baked into every v2 Merkle digest so soundness upgrades
 /// cleanly invalidate stale proof certificates.
-pub const SCHEMA_VERSION: &str = "word-v3.0";
+pub const SCHEMA_VERSION: &str = "word-v3.1";
 /// Domain separation tag for public ABI / contract digests.
 pub const DOMAIN_ABI_V2: &str = "WORD_ABI_V2";
 /// Domain separation tag for full proof-unit digests.
@@ -81,6 +81,33 @@ pub fn is_builtin_callee(callee: &str) -> bool {
             callee,
             "min" | "max" | "sat_sub" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
         )
+        || matches!(
+            callee,
+            "old"
+                | "rt.trap"
+                | "atomic.load"
+                | "atomic.store"
+                | "atomic.cas"
+                | "atomic.fetch_add"
+                | "thread.spawn"
+                | "thread.join"
+        )
+}
+
+fn spawn_target(callee: &str, args: &[Expr]) -> Option<String> {
+    if callee != "thread.spawn" {
+        return None;
+    }
+    match &args.first()?.kind {
+        ExprKind::Var(name) => Some(name.clone()),
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            payload: None,
+            ..
+        } => Some(format!("{}::{}", enum_name, variant)),
+        _ => None,
+    }
 }
 
 fn hash_ownership(h: &mut DomainHasher, ownership: Ownership) {
@@ -203,6 +230,7 @@ pub fn contract_hash(f: &FnDecl) -> String {
     let env = hash_params(&mut h, &f.params);
 
     hash_type(&mut h, &f.ret_ty);
+    hash_ownership(&mut h, f.ret_ownership);
     if let Some(r) = &f.ret_refinement {
         h.write_bool(true);
         let mut renv = env.clone();
@@ -354,6 +382,19 @@ fn hash_struct_decl(h: &mut DomainHasher, s: &StructDecl) {
             h.write_bool(false);
         }
     }
+    h.write_bool(s.is_opaque);
+    let inv_env = field_env(s);
+    h.write_u64(s.invariants.len() as u64);
+    for inv in &s.invariants {
+        hash_expr(h, inv, &inv_env);
+    }
+}
+
+fn field_env(s: &StructDecl) -> HashMap<String, String> {
+    s.fields
+        .iter()
+        .map(|(name, _)| (name.clone(), name.clone()))
+        .collect()
 }
 
 fn hash_enum_decl(h: &mut DomainHasher, e: &EnumDecl) {
@@ -676,6 +717,7 @@ fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &mut SymbolR
             type_args,
         } => {
             refs.callees.insert(callee.clone());
+            refs.callees.extend(spawn_target(callee, args));
             for ty in type_args {
                 collect_type_refs(ty, refs);
             }
@@ -982,6 +1024,10 @@ fn expand_and_hash_symbol_refs(
                     }
                     for expr in s.defaults.iter().flatten() {
                         collect_expr_refs(expr, &empty_env, refs);
+                    }
+                    let inv_env = field_env(s);
+                    for inv in &s.invariants {
+                        collect_expr_refs(inv, &inv_env, refs);
                     }
                 }
             }
@@ -1706,6 +1752,7 @@ fn collect_callees(e: &Expr, out: &mut BTreeSet<String>) {
     match &e.kind {
         ExprKind::Call { callee, args, .. } => {
             out.insert(callee.clone());
+            out.extend(spawn_target(callee, args));
             for a in args {
                 collect_callees(a, out);
             }
@@ -2040,6 +2087,7 @@ mod tests {
 
     fn sample_fn(crate_name: &str, is_pub: bool, name: &str, body: Vec<Stmt>) -> FnDecl {
         FnDecl {
+            ret_ownership: Ownership::Copy,
             is_pub,
             crate_name: crate_name.to_string(),
             name: name.to_string(),
@@ -2145,6 +2193,8 @@ mod tests {
             span: sp(),
         });
         prog.structs.push(StructDecl {
+            is_opaque: false,
+            invariants: Vec::new(),
             is_pub: true,
             crate_name: "net".to_string(),
             name: "Packet".to_string(),
@@ -2321,6 +2371,8 @@ mod tests {
             mono_origin: None,
         });
         prog.structs.push(StructDecl {
+            is_opaque: false,
+            invariants: Vec::new(),
             is_pub: false,
             crate_name: "app".to_string(),
             name: "Frame".to_string(),
@@ -2347,6 +2399,7 @@ mod tests {
             }],
         );
         let main_fn = FnDecl {
+            ret_ownership: Ownership::Copy,
             is_pub: true,
             crate_name: "app".to_string(),
             name: "process".to_string(),
@@ -2604,6 +2657,8 @@ mod tests {
         let mut prog = empty_program();
         // Cyclic structs and consts must terminate cleanly without infinite recursion.
         prog.structs.push(StructDecl {
+            is_opaque: false,
+            invariants: Vec::new(),
             is_pub: false,
             crate_name: "cyc".to_string(),
             name: "NodeA".to_string(),
@@ -2614,6 +2669,8 @@ mod tests {
             mono_origin: None,
         });
         prog.structs.push(StructDecl {
+            is_opaque: false,
+            invariants: Vec::new(),
             is_pub: false,
             crate_name: "cyc".to_string(),
             name: "NodeB".to_string(),
@@ -2808,6 +2865,8 @@ mod tests {
         );
         prog.functions.push(default_fn);
         prog.structs.push(StructDecl {
+            is_opaque: false,
+            invariants: Vec::new(),
             is_pub: true,
             crate_name: "cfg".to_string(),
             name: "Config".to_string(),
@@ -2905,6 +2964,8 @@ mod tests {
         );
         prog.functions.push(helper);
         prog.structs.push(StructDecl {
+            is_opaque: false,
+            invariants: Vec::new(),
             is_pub: true,
             crate_name: "lib".to_string(),
             name: "Opts".to_string(),
@@ -2983,6 +3044,8 @@ mod tests {
     fn payload_enum_abi_hash_and_transitive_proof_unit_hash() {
         let mut prog = empty_program();
         prog.structs.push(StructDecl {
+            is_opaque: false,
+            invariants: Vec::new(),
             is_pub: true,
             crate_name: "ev".to_string(),
             name: "Delta".to_string(),
@@ -3630,5 +3693,166 @@ mod phase2_tests {
             collect_fn_callees(&prog.functions[0]),
             vec!["g".to_string()]
         );
+    }
+
+    fn with_ret(src: &str, ownership: Ownership) -> Program {
+        let mut prog = parse(src);
+        prog.functions[0].ret_ownership = ownership;
+        prog
+    }
+
+    fn main_unit(prog: &Program) -> String {
+        let f = prog
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .expect("main");
+        proof_unit_hash(f, prog)
+    }
+
+    #[test]
+    fn opacity_and_invariants_change_unit_and_abi_hashes() {
+        let decls = [
+            "pub struct S { a: i64, b: i64 }",
+            "pub opaque struct S { a: i64, b: i64 }",
+            "pub opaque struct S { a: i64, b: i64 } inv a >= 0",
+            "pub opaque struct S { a: i64, b: i64 } inv a >= 1",
+            "pub opaque struct S { a: i64, b: i64 } inv b >= 0",
+            "pub opaque struct S { a: i64, b: i64 } inv a >= 0 inv a <= b",
+        ];
+        let user = "fn main(view s: S) { let x = s.a; }";
+        let units: Vec<String> = decls
+            .iter()
+            .map(|d| unit(&format!("{d} {user}")))
+            .collect();
+        assert_all_distinct(&units);
+        let abis: Vec<String> = decls.iter().map(|d| abi(d)).collect();
+        assert_all_distinct(&abis);
+        assert_eq!(abi(decls[2]), abi(decls[2]));
+    }
+
+    #[test]
+    fn invariants_of_nested_private_structs_reach_dependents() {
+        let src = |inv: &str| {
+            format!(
+                "opaque struct Inner {{ n: i64 }} inv {inv} \
+                 pub struct Outer {{ i: Inner }} \
+                 pub fn get(view o: Outer) -> i64 {{ ret o.i.n; }} \
+                 fn main(view o: Outer) {{ let x = get(o); }}"
+            )
+        };
+        assert_ne!(unit(&src("n >= 0")), unit(&src("n >= 1")));
+        assert_ne!(abi(&src("n >= 0")), abi(&src("n >= 1")));
+    }
+
+    #[test]
+    fn ret_ownership_changes_contract_abi_and_caller_hashes() {
+        let src = "struct S { a: i64 } \
+                   pub fn at(view s: S) -> i64 { ret s.a; } \
+                   fn main(view s: S) { let x = at(s); }";
+        let progs = [Ownership::Copy, Ownership::View, Ownership::Inout].map(|o| with_ret(src, o));
+        assert_all_distinct(&progs.each_ref().map(|p| contract_hash(&p.functions[0])));
+        assert_all_distinct(&progs.each_ref().map(main_unit));
+        assert_all_distinct(
+            &progs
+                .each_ref()
+                .map(|p| crate_abi_hash("", p, &BTreeMap::new(), None)),
+        );
+    }
+
+    #[test]
+    fn mem_intrinsic_type_args_change_hashes() {
+        let sized = |ty: &str| unit(&format!("fn main() {{ let n = mem.size_of::<{ty}>(); }}"));
+        assert_all_distinct(&[sized("i64"), sized("i32"), sized("u8")]);
+
+        let templ = |ty: &str| {
+            abi(&format!(
+                "pub fn f<T>(v: i64) -> i64 {{ ret mem.size_of::<{ty}>(); }}"
+            ))
+        };
+        assert_ne!(templ("i64"), templ("i32"));
+
+        let nested = |inv: &str| {
+            unit(&format!(
+                "opaque struct S {{ a: i64 }} inv {inv} \
+                 fn main() {{ let n = mem.size_of::<S>(); }}"
+            ))
+        };
+        assert_ne!(nested("a >= 0"), nested("a >= 1"));
+    }
+
+    #[test]
+    fn thread_spawn_depends_on_the_spawned_function_contract() {
+        let src = |req: &str, body: &str, call: &str| {
+            format!(
+                "fn work(a: i64) -> i64 req {req} {{ ret {body}; }} \
+                 fn main() eff {{ thread, mem }} {{ let t = {call}; }}"
+            )
+        };
+        let spawn = "thread.spawn(work, 1)";
+        let prog = parse(&src("a >= 0", "a", spawn));
+        let main = prog.functions.iter().find(|f| f.name == "main").unwrap();
+        assert_eq!(
+            collect_fn_callees(main),
+            vec!["thread.spawn".to_string(), "work".to_string()]
+        );
+        assert_ne!(
+            unit(&src("a >= 0", "a", spawn)),
+            unit(&src("a >= 1", "a", spawn))
+        );
+        assert_eq!(
+            unit(&src("a >= 0", "a", spawn)),
+            unit(&src("a >= 0", "0", spawn))
+        );
+
+        let plain = "other(work)";
+        assert_eq!(
+            unit(&src("a >= 0", "a", plain)),
+            unit(&src("a >= 1", "a", plain))
+        );
+    }
+
+    #[test]
+    fn thread_spawn_records_a_qualified_target() {
+        let prog = parse("fn main() eff { thread, mem } { let t = thread.spawn(m::work, 1); }");
+        assert_eq!(
+            collect_fn_callees(&prog.functions[0]),
+            vec!["m::work".to_string(), "thread.spawn".to_string()]
+        );
+    }
+
+    #[test]
+    fn phase3_builtins_are_recognised_exactly() {
+        for name in [
+            "mem.size_of",
+            "mem.take",
+            "mem.copy",
+            "mem.put",
+            "mem.place",
+            "mem.slice",
+            "mem.move_bytes",
+            "rt.trap",
+            "atomic.load",
+            "atomic.store",
+            "atomic.cas",
+            "atomic.fetch_add",
+            "thread.spawn",
+            "thread.join",
+            "os.exit",
+            "os.env",
+            "os.env_len",
+            "old",
+        ] {
+            assert!(is_builtin_callee(name), "{name}");
+        }
+        for name in [
+            "rt.halt",
+            "atomic.swap",
+            "thread.kill",
+            "olden",
+            "thread::spawn",
+        ] {
+            assert!(!is_builtin_callee(name), "{name}");
+        }
     }
 }

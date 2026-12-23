@@ -8,7 +8,10 @@ use word_ir::ir::{
 const GUARD_END: i64 = 16;
 const MAX_STACK_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HEAP_BYTES: usize = 256 * 1024 * 1024;
-const MAX_STEPS: usize = 10_000_000;
+const DEFAULT_STEP_LIMIT: u64 = 2_000_000_000;
+const HEAP_GAP: i64 = 16;
+const FUNC_TAG: i64 = 0x4657_0000_0000_0000;
+const MAX_ENV_KEY_LEN: i64 = 255;
 const MAX_CALL_DEPTH: usize = 512;
 
 /// Memory and stdout as seen by a registered host function.
@@ -40,6 +43,8 @@ pub type HostFn = Box<dyn Fn(&mut HostCtx<'_>, &[i64]) -> Result<i64, String>>;
 #[derive(Default)]
 pub struct HostRegistry {
     fns: BTreeMap<String, HostFn>,
+    env: BTreeMap<Vec<u8>, Vec<u8>>,
+    step_limit: Option<u64>,
 }
 
 impl HostRegistry {
@@ -52,6 +57,17 @@ impl HostRegistry {
         F: Fn(&mut HostCtx<'_>, &[i64]) -> Result<i64, String> + 'static,
     {
         self.fns.insert(name.to_string(), Box::new(f));
+    }
+
+    /// Makes `key` visible to `os.env`/`os.env_len`. Keys not set are missing;
+    /// the process environment is never read.
+    pub fn set_env(&mut self, key: &[u8], value: &[u8]) {
+        self.env.insert(key.to_vec(), value.to_vec());
+    }
+
+    /// Instructions plus terminators after which execution fails (default 2e9).
+    pub fn set_step_limit(&mut self, limit: u64) {
+        self.step_limit = Some(limit);
     }
 }
 
@@ -105,12 +121,13 @@ pub enum InterpVal {
 pub struct InterpResult {
     pub ret: InterpVal,
     pub stdout: Vec<u8>,
+    /// Heap blocks still allocated when the program ended.
+    pub live_heap_blocks: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
 struct HeapAlloc {
     size: usize,
-    freed: bool,
+    data: Option<Vec<u8>>,
 }
 
 struct LinearMem {
@@ -120,8 +137,11 @@ struct LinearMem {
     argv0_len: i64,
     stack_base: i64,
     stack: Vec<u8>,
+    env_addrs: BTreeMap<Vec<u8>, (i64, i64)>,
     heap_base: i64,
-    heap: Vec<u8>,
+    heap_next: i64,
+    live_bytes: usize,
+    live_blocks: usize,
     heap_allocs: BTreeMap<i64, HeapAlloc>,
 }
 
@@ -139,7 +159,7 @@ fn align_up_usize(val: usize, align: usize) -> Result<usize, String> {
 }
 
 impl LinearMem {
-    fn new(strings: &[String]) -> Result<Self, String> {
+    fn new(strings: &[String], env: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<Self, String> {
         let mut rodata = vec![0u8; GUARD_END as usize];
         let mut str_addrs = Vec::with_capacity(strings.len());
         for s in strings {
@@ -156,6 +176,15 @@ impl LinearMem {
         rodata.extend_from_slice(argv0);
         rodata.push(0);
 
+        let mut env_addrs = BTreeMap::new();
+        for (key, value) in env {
+            let addr = i64::try_from(rodata.len())
+                .map_err(|_| "interpreter: .rodata address overflow".to_string())?;
+            env_addrs.insert(key.clone(), (addr, value.len() as i64));
+            rodata.extend_from_slice(value);
+            rodata.push(0);
+        }
+
         let rodata_aligned = align_up_usize(rodata.len(), 16)?;
         let stack_base_usize = rodata_aligned.max(0x10_0000);
         let stack_base = i64::try_from(stack_base_usize)
@@ -171,8 +200,11 @@ impl LinearMem {
             argv0_len,
             stack_base,
             stack: Vec::new(),
+            env_addrs,
             heap_base,
-            heap: Vec::new(),
+            heap_next: heap_base,
+            live_bytes: 0,
+            live_blocks: 0,
             heap_allocs: BTreeMap::new(),
         })
     }
@@ -208,23 +240,26 @@ impl LinearMem {
         }
         let size_usize = usize::try_from(size)
             .map_err(|_| "interpreter: MemAlloc size overflow".to_string())?;
-        let off = align_up_usize(self.heap.len(), 8)?;
-        let new_len = off
+        let live_bytes = self
+            .live_bytes
             .checked_add(size_usize)
-            .ok_or_else(|| "interpreter: heap size overflow".to_string())?;
-        if new_len > MAX_HEAP_BYTES {
-            return Err("interpreter: heap limit exceeded".to_string());
-        }
-        self.heap.resize(new_len, 0);
-        let ptr = self
-            .heap_base
-            .checked_add(off as i64)
+            .filter(|&n| n <= MAX_HEAP_BYTES)
+            .ok_or_else(|| "interpreter: heap limit exceeded".to_string())?;
+        let ptr = self.heap_next;
+        let span = i64::try_from(align_up_usize(size_usize, 16)?)
+            .map_err(|_| "interpreter: heap address overflow".to_string())?;
+        self.heap_next = ptr
+            .checked_add(span)
+            .and_then(|end| end.checked_add(HEAP_GAP))
+            .filter(|&next| next < FUNC_TAG)
             .ok_or_else(|| "interpreter: heap address overflow".to_string())?;
+        self.live_bytes = live_bytes;
+        self.live_blocks += 1;
         self.heap_allocs.insert(
             ptr,
             HeapAlloc {
                 size: size_usize,
-                freed: false,
+                data: Some(vec![0; size_usize]),
             },
         );
         Ok(ptr)
@@ -241,7 +276,7 @@ impl LinearMem {
             .heap_allocs
             .get_mut(&ptr)
             .ok_or_else(|| format!("interpreter: MemFree on unallocated pointer {}", ptr))?;
-        if alloc.freed {
+        if alloc.data.is_none() {
             return Err(format!("interpreter: double MemFree on pointer {}", ptr));
         }
         if size as usize != alloc.size {
@@ -250,7 +285,9 @@ impl LinearMem {
                 ptr, alloc.size, size
             ));
         }
-        alloc.freed = true;
+        alloc.data = None;
+        self.live_bytes -= alloc.size;
+        self.live_blocks -= 1;
         Ok(())
     }
 
@@ -297,9 +334,10 @@ impl LinearMem {
                 .range(..=addr)
                 .next_back()
                 .ok_or_else(|| format!("interpreter: unallocated heap read at {}", addr))?;
-            if alloc.freed {
-                return Err(format!("interpreter: heap use-after-free read at {}", addr));
-            }
+            let data = alloc
+                .data
+                .as_ref()
+                .ok_or_else(|| format!("interpreter: heap use-after-free read at {}", addr))?;
             let alloc_end = base + alloc.size as i64;
             if end > alloc_end {
                 return Err(format!(
@@ -307,8 +345,8 @@ impl LinearMem {
                     addr, end, base, alloc_end
                 ));
             }
-            let off = (addr - self.heap_base) as usize;
-            return Ok(&self.heap[off..off + len]);
+            let off = (addr - base) as usize;
+            return Ok(&data[off..off + len]);
         }
         Err(format!("interpreter: unmapped memory read at {}", addr))
     }
@@ -343,15 +381,12 @@ impl LinearMem {
         if addr >= self.heap_base {
             let (&base, alloc) = self
                 .heap_allocs
-                .range(..=addr)
+                .range_mut(..=addr)
                 .next_back()
                 .ok_or_else(|| format!("interpreter: unallocated heap write at {}", addr))?;
-            if alloc.freed {
-                return Err(format!(
-                    "interpreter: heap use-after-free write at {}",
-                    addr
-                ));
-            }
+            let data = alloc.data.as_mut().ok_or_else(|| {
+                format!("interpreter: heap use-after-free write at {}", addr)
+            })?;
             let alloc_end = base + alloc.size as i64;
             if end > alloc_end {
                 return Err(format!(
@@ -359,8 +394,8 @@ impl LinearMem {
                     addr, end, base, alloc_end
                 ));
             }
-            let off = (addr - self.heap_base) as usize;
-            return Ok(&mut self.heap[off..off + len]);
+            let off = (addr - base) as usize;
+            return Ok(&mut data[off..off + len]);
         }
         Err(format!("interpreter: unmapped memory write at {}", addr))
     }
@@ -383,6 +418,7 @@ impl LinearMem {
 }
 
 enum CallReturn {
+    Exit(i64),
     Unit,
     Scalar(i64),
     Slice(i64, i64),
@@ -398,6 +434,7 @@ struct Frame<'a> {
     frame_prev_stack: usize,
     ret_dst: Option<ValueId>,
     ret_dst_len: Option<ValueId>,
+    thread: Option<i64>,
 }
 
 struct Interpreter<'a> {
@@ -405,26 +442,37 @@ struct Interpreter<'a> {
     hosts: Option<&'a HostRegistry>,
     mem: LinearMem,
     stdout: Vec<u8>,
-    steps: usize,
+    steps: u64,
+    step_limit: u64,
     clock_ns: i64,
+    threads: BTreeMap<i64, i64>,
+    next_thread: i64,
+    exit_code: Option<i64>,
 }
 
 impl<'a> Interpreter<'a> {
-    fn new(module: &'a IrModule) -> Result<Self, String> {
+    fn new(module: &'a IrModule, hosts: &'a HostRegistry) -> Result<Self, String> {
         Ok(Self {
             module,
-            hosts: None,
-            mem: LinearMem::new(&module.strings)?,
+            hosts: Some(hosts),
+            mem: LinearMem::new(&module.strings, &hosts.env)?,
             stdout: Vec::new(),
             steps: 0,
+            step_limit: hosts.step_limit.unwrap_or(DEFAULT_STEP_LIMIT),
+            threads: BTreeMap::new(),
+            next_thread: 1,
+            exit_code: None,
             clock_ns: 1000,
         })
     }
 
     fn tick(&mut self) -> Result<(), String> {
         self.steps += 1;
-        if self.steps > MAX_STEPS {
-            return Err(format!("interpreter: step budget ({}) exceeded", MAX_STEPS));
+        if self.steps > self.step_limit {
+            return Err(format!(
+                "interpreter: step budget ({}) exceeded",
+                self.step_limit
+            ));
         }
         Ok(())
     }
@@ -469,11 +517,16 @@ impl<'a> Interpreter<'a> {
 
         let call_ret = self.exec_iterative(func, args, sret_addr)?;
 
+        if let CallReturn::Exit(code) = call_ret {
+            return Ok(self.finish(InterpVal::Scalar(code)));
+        }
+
         let ret = match func.ret_ty {
             IrRetTy::Unit => InterpVal::Unit,
             IrRetTy::Scalar(_) => match call_ret {
                 CallReturn::Scalar(v) => InterpVal::Scalar(v),
                 CallReturn::Unit => InterpVal::Scalar(0),
+                CallReturn::Exit(code) => InterpVal::Scalar(code),
                 CallReturn::Slice(_, _) => {
                     return Err(format!(
                         "interpreter: scalar function '{}' returned slice",
@@ -504,10 +557,15 @@ impl<'a> Interpreter<'a> {
 
         self.mem.pop_stack(prev_stack);
 
-        Ok(InterpResult {
+        Ok(self.finish(ret))
+    }
+
+    fn finish(&mut self, ret: InterpVal) -> InterpResult {
+        InterpResult {
             ret,
             stdout: std::mem::take(&mut self.stdout),
-        })
+            live_heap_blocks: self.mem.live_blocks,
+        }
     }
 
     fn build_frame(
@@ -601,6 +659,7 @@ impl<'a> Interpreter<'a> {
             frame_prev_stack,
             ret_dst,
             ret_dst_len,
+            thread: None,
         })
     }
 
@@ -627,6 +686,9 @@ impl<'a> Interpreter<'a> {
                 frames.last_mut().expect("non-empty frame stack").inst_idx = inst_idx + 1;
                 if let Some(new_frame) = self.exec_inst(inst, frames.last_mut().expect("non-empty frame stack"), depth)? {
                     frames.push(new_frame);
+                }
+                if let Some(code) = self.exit_code {
+                    return Ok(CallReturn::Exit(code));
                 }
                 continue;
             }
@@ -698,8 +760,17 @@ impl<'a> Interpreter<'a> {
                     };
                     self.mem.pop_stack(popped.frame_prev_stack);
 
+                    let call_ret = match (popped.thread, call_ret) {
+                        (Some(handle), CallReturn::Scalar(v)) => {
+                            self.threads.insert(handle, v);
+                            CallReturn::Scalar(handle)
+                        }
+                        (_, other) => other,
+                    };
+
                     if let Some(caller) = frames.last_mut() {
                         match call_ret {
+                            CallReturn::Exit(_) => {}
                             CallReturn::Unit => {
                                 if let Some(d) = popped.ret_dst {
                                     set_val(&mut caller.vals, d, 0);
@@ -769,6 +840,10 @@ impl<'a> Interpreter<'a> {
         let func_name = &frame.func.name;
         let vals = &mut frame.vals;
         match inst {
+            Inst::FuncAddr { dst, func } => {
+                self.resolve_func(*func)?;
+                set_val(vals, *dst, FUNC_TAG | i64::from(func.0));
+            }
             Inst::ConstInt { dst, val, .. } => {
                 set_val(vals, *dst, *val);
             }
@@ -967,10 +1042,51 @@ impl<'a> Interpreter<'a> {
                 for &a in args {
                     arg_vals.push(get_val(vals, a, func_name)?);
                 }
+                if *kind == IntrinsicKind::ThreadSpawn {
+                    return self.spawn_thread(&arg_vals, *dst, depth).map(Some);
+                }
                 self.exec_intrinsic(*kind, &arg_vals, *dst, *dst_len, vals)?;
             }
         }
         Ok(None)
+    }
+
+    fn spawn_thread(
+        &mut self,
+        args: &[i64],
+        dst: Option<ValueId>,
+        depth: usize,
+    ) -> Result<Frame<'a>, String> {
+        let [fn_ptr, cell] = expect_args::<2>("ThreadSpawn", args)?;
+        let id = u32::try_from(fn_ptr ^ FUNC_TAG)
+            .map_err(|_| format!("interpreter: ThreadSpawn of non-function value {}", fn_ptr))?;
+        let target = self.resolve_func(FuncId(id))?;
+        if target.params.len() != 1
+            || !matches!(target.params[0], IrParam::Scalar { .. })
+            || target.ret_ty != IrRetTy::Scalar(IrType::I64)
+        {
+            return Err(format!(
+                "interpreter: ThreadSpawn target '{}' must have signature (Ptr) -> I64",
+                target.name
+            ));
+        }
+        let handle = self.next_thread;
+        self.next_thread += 1;
+        let mut frame = self.build_frame(target, &[cell], None, dst, None, depth)?;
+        frame.thread = Some(handle);
+        Ok(frame)
+    }
+
+    fn atomic_read(&self, addr: i64) -> Result<i64, String> {
+        check_atomic_align(addr)?;
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(self.mem.read_slice(addr, 8)?);
+        Ok(i64::from_le_bytes(raw))
+    }
+
+    fn atomic_write(&mut self, addr: i64, val: i64) -> Result<(), String> {
+        check_atomic_align(addr)?;
+        self.mem.write_bytes(addr, &val.to_le_bytes())
     }
 
     fn exec_intrinsic(
@@ -1172,7 +1288,94 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(())
             }
-            IntrinsicKind::OsExecSh
+            IntrinsicKind::MemMove => {
+                let [to, from, len] = expect_args::<3>("MemMove", args)?;
+                let len = checked_io_len(len, "MemMove")?;
+                let tmp = self.mem.read_bytes(from, len)?;
+                self.mem.write_bytes(to, &tmp)
+            }
+            IntrinsicKind::Trap => Err("interpreter: trap: rt.trap() executed".to_string()),
+            IntrinsicKind::AtomicLoad => {
+                let [ptr] = expect_args::<1>("AtomicLoad", args)?;
+                let v = self.atomic_read(ptr)?;
+                if let Some(d) = dst {
+                    set_val(vals, d, v);
+                }
+                Ok(())
+            }
+            IntrinsicKind::AtomicStore => {
+                let [ptr, v] = expect_args::<2>("AtomicStore", args)?;
+                self.atomic_write(ptr, v)
+            }
+            IntrinsicKind::AtomicCas => {
+                let [ptr, expected, new] = expect_args::<3>("AtomicCas", args)?;
+                let old = self.atomic_read(ptr)?;
+                self.atomic_write(ptr, if old == expected { new } else { old })?;
+                if let Some(d) = dst {
+                    set_val(vals, d, old);
+                }
+                Ok(())
+            }
+            IntrinsicKind::AtomicFetchAdd => {
+                let [ptr, delta] = expect_args::<2>("AtomicFetchAdd", args)?;
+                let old = self.atomic_read(ptr)?;
+                self.atomic_write(ptr, old.wrapping_add(delta))?;
+                if let Some(d) = dst {
+                    set_val(vals, d, old);
+                }
+                Ok(())
+            }
+            IntrinsicKind::ThreadSpawn => {
+                Err("interpreter: ThreadSpawn outside an instruction frame".to_string())
+            }
+            IntrinsicKind::ThreadJoin => {
+                let [handle] = expect_args::<1>("ThreadJoin", args)?;
+                let v = self.threads.remove(&handle).ok_or_else(|| {
+                    format!(
+                        "interpreter: ThreadJoin of unknown or already joined handle {}",
+                        handle
+                    )
+                })?;
+                if let Some(d) = dst {
+                    set_val(vals, d, v);
+                }
+                Ok(())
+            }
+            IntrinsicKind::OsExit => {
+                let [code] = expect_args::<1>("OsExit", args)?;
+                self.exit_code = Some(code);
+                Ok(())
+            }
+            IntrinsicKind::OsEnvLen | IntrinsicKind::OsEnv => {
+                let [ptr, len] = expect_args::<2>("OsEnv", args)?;
+                if !(1..=MAX_ENV_KEY_LEN).contains(&len) {
+                    return Err(format!(
+                        "interpreter: env key length {} outside 1..=255",
+                        len
+                    ));
+                }
+                let found = self
+                    .mem
+                    .env_addrs
+                    .get(self.mem.read_slice(ptr, len as usize)?)
+                    .copied();
+                if kind == IntrinsicKind::OsEnvLen {
+                    if let Some(d) = dst {
+                        set_val(vals, d, found.map_or(-1, |(_, n)| n));
+                    }
+                } else {
+                    let (at, n) = found.unwrap_or((GUARD_END, 0));
+                    if let Some(d) = dst {
+                        set_val(vals, d, at);
+                    }
+                    if let Some(dl) = dst_len {
+                        set_val(vals, dl, n);
+                    }
+                }
+                Ok(())
+            }
+            IntrinsicKind::OsSyscall6
+            | IntrinsicKind::OsExecSh
             | IntrinsicKind::FsOpen
             | IntrinsicKind::FsRead
             | IntrinsicKind::FsWrite
@@ -1190,6 +1393,24 @@ impl<'a> Interpreter<'a> {
             )),
         }
     }
+}
+
+fn expect_args<const N: usize>(name: &str, args: &[i64]) -> Result<[i64; N], String> {
+    args.try_into().map_err(|_| {
+        format!(
+            "interpreter: {} expects {} args, got {}",
+            name,
+            N,
+            args.len()
+        )
+    })
+}
+
+fn check_atomic_align(addr: i64) -> Result<(), String> {
+    if addr % 8 != 0 {
+        return Err(format!("interpreter: unaligned atomic access at {}", addr));
+    }
+    Ok(())
 }
 
 fn checked_io_len(len: i64, name: &str) -> Result<usize, String> {
@@ -1352,8 +1573,7 @@ pub fn interpret_entry_with_hosts(
     let entry_id = module
         .entry
         .ok_or_else(|| "interpreter: module has no entry function".to_string())?;
-    let mut interp = Interpreter::new(module)?;
-    interp.hosts = Some(hosts);
+    let mut interp = Interpreter::new(module, hosts)?;
     let func = interp.resolve_func(entry_id)?;
     interp.run_root(func, &[])
 }
@@ -1372,8 +1592,7 @@ pub fn interpret_fn_with_hosts(
     args: &[i64],
     hosts: &HostRegistry,
 ) -> Result<InterpResult, String> {
-    let mut interp = Interpreter::new(module)?;
-    interp.hosts = Some(hosts);
+    let mut interp = Interpreter::new(module, hosts)?;
     let func = if let Some(&id) = module.fn_index.get(fn_name) {
         interp.resolve_func(id)?
     } else {
@@ -1840,7 +2059,9 @@ mod tests {
             }],
         );
         let m = make_module(vec![inf], Some(FuncId(0)), Vec::new());
-        let err = interpret_entry(&m).unwrap_err();
+        let mut hosts = HostRegistry::new();
+        hosts.set_step_limit(10_000);
+        let err = interpret_entry_with_hosts(&m, &hosts).unwrap_err();
         assert!(err.contains("step budget"), "unexpected err: {}", err);
 
         let os = base_fn(
@@ -2251,5 +2472,350 @@ mod tests {
         let res = interpret_entry(&m).unwrap();
         assert_eq!(res.ret, InterpVal::Scalar(100));
         assert_eq!(res.stdout, b"word");
+    }
+
+    fn konst(dst: u32, val: i64) -> Inst {
+        Inst::ConstInt {
+            dst: ValueId(dst),
+            ty: IrType::I64,
+            val,
+        }
+    }
+
+    fn intr(dst: Option<u32>, kind: IntrinsicKind, args: &[u32]) -> Inst {
+        Inst::Intrinsic {
+            dst: dst.map(ValueId),
+            dst_len: None,
+            kind,
+            args: args.iter().map(|&a| ValueId(a)).collect(),
+        }
+    }
+
+    fn main_fn(insts: Vec<Inst>, ret: u32) -> IrFunc {
+        base_fn(
+            0,
+            "main",
+            Vec::new(),
+            IrRetTy::Scalar(IrType::I64),
+            vec![BasicBlock {
+                id: BlockId(0),
+                params: Vec::new(),
+                insts,
+                term: Terminator::Return {
+                    val: Some(ValueId(ret)),
+                    len: None,
+                },
+            }],
+        )
+    }
+
+    fn run(insts: Vec<Inst>, ret: u32) -> Result<InterpResult, String> {
+        interpret_entry(&make_module(vec![main_fn(insts, ret)], Some(FuncId(0)), Vec::new()))
+    }
+
+    fn fails(insts: Vec<Inst>, needle: &str) {
+        let err = run(insts, 0).unwrap_err();
+        assert!(err.contains(needle), "expected '{}' in: {}", needle, err);
+    }
+
+    fn alloc16() -> Vec<Inst> {
+        vec![konst(0, 16), intr(Some(1), IntrinsicKind::MemAlloc, &[0])]
+    }
+
+    fn with(mut head: Vec<Inst>, tail: Vec<Inst>) -> Vec<Inst> {
+        head.extend(tail);
+        head
+    }
+
+    fn store(addr: u32, val: u32) -> Inst {
+        Inst::Store {
+            addr: ValueId(addr),
+            offset: 0,
+            val: ValueId(val),
+            width: MemWidth::I64,
+        }
+    }
+
+    fn load(dst: u32, addr: u32, offset: i32) -> Inst {
+        Inst::Load {
+            dst: ValueId(dst),
+            addr: ValueId(addr),
+            offset,
+            width: MemWidth::I64,
+        }
+    }
+
+    #[test]
+    fn test_heap_leak_count_and_free_errors() {
+        let free = intr(None, IntrinsicKind::MemFree, &[1, 0]);
+        assert_eq!(run(alloc16(), 0).unwrap().live_heap_blocks, 1);
+        let ok = run(with(alloc16(), vec![free.clone()]), 0).unwrap();
+        assert_eq!(ok.live_heap_blocks, 0);
+        fails(
+            with(alloc16(), vec![free.clone(), free.clone()]),
+            "double MemFree",
+        );
+        fails(
+            with(alloc16(), vec![free.clone(), load(2, 1, 0)]),
+            "use-after-free read",
+        );
+        fails(
+            with(alloc16(), vec![free.clone(), store(1, 0)]),
+            "use-after-free write",
+        );
+        fails(
+            with(
+                alloc16(),
+                vec![konst(2, 8), intr(None, IntrinsicKind::MemFree, &[1, 2])],
+            ),
+            "size mismatch",
+        );
+        fails(with(alloc16(), vec![load(2, 1, 16)]), "out of bounds");
+    }
+
+    #[test]
+    fn test_memmove_overlap_and_bounds() {
+        let insts = with(
+            alloc16(),
+            vec![
+                konst(2, 0x0807_0605_0403_0201),
+                store(1, 2),
+                konst(3, 2),
+                Inst::BinOp {
+                    dst: ValueId(4),
+                    op: IrBinOp::Add,
+                    lhs: ValueId(1),
+                    rhs: ValueId(3),
+                },
+                konst(5, 6),
+                intr(None, IntrinsicKind::MemMove, &[4, 1, 5]),
+                load(6, 1, 0),
+            ],
+        );
+        assert_eq!(
+            run(insts, 6).unwrap().ret,
+            InterpVal::Scalar(0x0605_0403_0201_0201)
+        );
+        fails(
+            with(
+                alloc16(),
+                vec![konst(2, 17), intr(None, IntrinsicKind::MemMove, &[1, 1, 2])],
+            ),
+            "out of bounds",
+        );
+        fails(
+            with(
+                alloc16(),
+                vec![konst(2, -1), intr(None, IntrinsicKind::MemMove, &[1, 1, 2])],
+            ),
+            "negative length",
+        );
+    }
+
+    #[test]
+    fn test_atomics() {
+        let insts = with(
+            alloc16(),
+            vec![
+                konst(2, 5),
+                intr(None, IntrinsicKind::AtomicStore, &[1, 2]),
+                konst(3, 3),
+                intr(Some(4), IntrinsicKind::AtomicFetchAdd, &[1, 3]),
+                konst(5, 8),
+                konst(6, 20),
+                intr(Some(7), IntrinsicKind::AtomicCas, &[1, 5, 6]),
+                intr(Some(8), IntrinsicKind::AtomicCas, &[1, 5, 2]),
+                intr(Some(9), IntrinsicKind::AtomicLoad, &[1]),
+                konst(10, 1000),
+                Inst::BinOp {
+                    dst: ValueId(11),
+                    op: IrBinOp::Mul,
+                    lhs: ValueId(4),
+                    rhs: ValueId(10),
+                },
+                Inst::BinOp {
+                    dst: ValueId(12),
+                    op: IrBinOp::Add,
+                    lhs: ValueId(11),
+                    rhs: ValueId(7),
+                },
+                Inst::BinOp {
+                    dst: ValueId(13),
+                    op: IrBinOp::Mul,
+                    lhs: ValueId(12),
+                    rhs: ValueId(10),
+                },
+                Inst::BinOp {
+                    dst: ValueId(14),
+                    op: IrBinOp::Add,
+                    lhs: ValueId(13),
+                    rhs: ValueId(9),
+                },
+            ],
+        );
+        assert_eq!(run(insts, 14).unwrap().ret, InterpVal::Scalar(5_008_020));
+        fails(
+            with(
+                alloc16(),
+                vec![konst(2, 1), intr(Some(3), IntrinsicKind::AtomicLoad, &[2])],
+            ),
+            "unaligned atomic",
+        );
+    }
+
+    fn thread_module(main: Vec<Inst>, ret: u32) -> IrModule {
+        let mut worker = main_fn(
+            vec![
+                konst(1, 1),
+                Inst::BinOp {
+                    dst: ValueId(2),
+                    op: IrBinOp::Add,
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                },
+            ],
+            2,
+        );
+        worker.id = FuncId(1);
+        worker.name = "thread$w".to_string();
+        worker.params = vec![IrParam::Scalar {
+            name: "cell".to_string(),
+            val: ValueId(0),
+            ty: IrType::Ptr,
+        }];
+        make_module(vec![main_fn(main, ret), worker], Some(FuncId(0)), Vec::new())
+    }
+
+    fn spawn() -> Vec<Inst> {
+        vec![
+            Inst::FuncAddr {
+                dst: ValueId(0),
+                func: FuncId(1),
+            },
+            konst(1, 41),
+            intr(Some(2), IntrinsicKind::ThreadSpawn, &[0, 1]),
+        ]
+    }
+
+    #[test]
+    fn test_thread_spawn_join_once() {
+        let join = intr(Some(3), IntrinsicKind::ThreadJoin, &[2]);
+        let ok = thread_module(with(spawn(), vec![join.clone()]), 3);
+        assert_eq!(interpret_entry(&ok).unwrap().ret, InterpVal::Scalar(42));
+
+        let twice = thread_module(with(spawn(), vec![join.clone(), join]), 3);
+        let err = interpret_entry(&twice).unwrap_err();
+        assert!(err.contains("already joined"), "{}", err);
+
+        fails(
+            vec![konst(0, 7), intr(Some(1), IntrinsicKind::ThreadJoin, &[0])],
+            "unknown or already joined",
+        );
+        fails(
+            vec![
+                konst(0, 7),
+                intr(Some(1), IntrinsicKind::ThreadSpawn, &[0, 0]),
+            ],
+            "non-function",
+        );
+    }
+
+    #[test]
+    fn test_trap_and_syscall_fail() {
+        fails(vec![intr(None, IntrinsicKind::Trap, &[])], "rt.trap");
+        fails(
+            vec![intr(None, IntrinsicKind::OsSyscall6, &[])],
+            "unsupported in pure interpreter",
+        );
+    }
+
+    #[test]
+    fn test_os_exit_from_nested_call() {
+        let main = main_fn(
+            vec![
+                konst(0, 1),
+                Inst::Call {
+                    dst: None,
+                    dst_len: None,
+                    callee: FuncId(1),
+                    args: Vec::new(),
+                    sret: None,
+                },
+                intr(None, IntrinsicKind::Trap, &[]),
+            ],
+            0,
+        );
+        let mut quit = main_fn(
+            with(
+                alloc16(),
+                vec![konst(2, 7), intr(None, IntrinsicKind::OsExit, &[2])],
+            ),
+            0,
+        );
+        quit.id = FuncId(1);
+        quit.name = "quit".to_string();
+        let m = make_module(vec![main, quit], Some(FuncId(0)), Vec::new());
+        let res = interpret_entry(&m).unwrap();
+        assert_eq!(res.ret, InterpVal::Scalar(7));
+        assert_eq!(res.live_heap_blocks, 1);
+    }
+
+    #[test]
+    fn test_env_default_missing_and_host_map() {
+        let insts = |kind| {
+            vec![
+                Inst::StrPtr {
+                    dst: ValueId(0),
+                    str_id: StrId(0),
+                },
+                konst(1, 4),
+                Inst::Intrinsic {
+                    dst: Some(ValueId(2)),
+                    dst_len: (kind == IntrinsicKind::OsEnv).then_some(ValueId(3)),
+                    kind,
+                    args: vec![ValueId(0), ValueId(1)],
+                },
+            ]
+        };
+        let module = |insts, ret| {
+            make_module(
+                vec![main_fn(insts, ret)],
+                Some(FuncId(0)),
+                vec!["HOME".to_string()],
+            )
+        };
+        let len = module(insts(IntrinsicKind::OsEnvLen), 2);
+        assert_eq!(interpret_entry(&len).unwrap().ret, InterpVal::Scalar(-1));
+        let env_len = module(insts(IntrinsicKind::OsEnv), 3);
+        assert_eq!(interpret_entry(&env_len).unwrap().ret, InterpVal::Scalar(0));
+
+        let mut hosts = HostRegistry::new();
+        hosts.set_env(b"HOME", b"/h");
+        let run = |m: &IrModule| interpret_entry_with_hosts(m, &hosts).unwrap().ret;
+        assert_eq!(run(&len), InterpVal::Scalar(2));
+        let printed = module(
+            with(
+                insts(IntrinsicKind::OsEnv),
+                vec![intr(None, IntrinsicKind::IoWriteStr, &[2, 3])],
+            ),
+            3,
+        );
+        let res = interpret_entry_with_hosts(&printed, &hosts).unwrap();
+        assert_eq!(res.stdout, b"/h");
+
+        let clobber = module(
+            with(insts(IntrinsicKind::OsEnv), vec![store(2, 1)]),
+            3,
+        );
+        let err = interpret_entry_with_hosts(&clobber, &hosts).unwrap_err();
+        assert!(err.contains("read-only"), "{}", err);
+
+        fails(
+            vec![
+                konst(0, 0),
+                intr(Some(1), IntrinsicKind::OsEnvLen, &[0, 0]),
+            ],
+            "outside 1..=255",
+        );
     }
 }

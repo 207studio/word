@@ -186,7 +186,7 @@ impl<'a> Mono<'a> {
         format!("line {}:{}: {}: {}", span.line, span.col, code, msg)
     }
 
-    fn fail<T>(&self, code: &str, msg: &str) -> Result<T, String> {
+    pub(crate) fn fail<T>(&self, code: &str, msg: &str) -> Result<T, String> {
         Err(Self::error(self.span, code, msg))
     }
 
@@ -422,6 +422,18 @@ impl<'a> Mono<'a> {
         Ok(out)
     }
 
+    fn invariants(&mut self, s: &mut StructDecl) -> Result<(), String> {
+        self.scopes.push(HashMap::new());
+        for (name, ty) in &s.fields {
+            self.declare(name, Some(ty.clone()));
+        }
+        for inv in &mut s.invariants {
+            *inv = self.contract(inv)?;
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
     fn drop_decl(&mut self, d: &DropDecl, self_ty: Type) -> Result<DropDecl, String> {
         let mut out = d.clone();
         self.declare(&d.self_name, Some(self_ty));
@@ -457,12 +469,12 @@ impl<'a> Mono<'a> {
                         *d = self.rewrite(d, Some(ty))?;
                     }
                 }
+                self.invariants(&mut out)?;
                 out.name = name.to_string();
                 out.type_params = Vec::new();
                 out.mono_origin = Some(origin.clone());
                 let mut refs = Refs::default();
-                out.fields.iter().for_each(|(_, t)| refs.ty(t));
-                out.defaults.iter().flatten().for_each(|d| refs.expr(d));
+                refs.struct_decl(&out);
                 self.commit(refs);
                 self.out_structs
                     .entry(i)
@@ -601,6 +613,7 @@ impl<'a> Mono<'a> {
                     *d = self.rewrite(d, Some(ty))?;
                 }
             }
+            self.invariants(&mut s2)?;
             structs.insert(i, s2);
         }
         let mut enums = HashMap::new();
@@ -671,8 +684,7 @@ impl<'a> Mono<'a> {
         }
         for (i, _) in program.structs.iter().enumerate() {
             if let Some(s) = structs.get(&i) {
-                s.fields.iter().for_each(|(_, t)| refs.ty(t));
-                s.defaults.iter().flatten().for_each(|d| refs.expr(d));
+                refs.struct_decl(s);
             }
         }
         for (i, _) in program.enums.iter().enumerate() {

@@ -116,7 +116,7 @@ impl<'a> Verifier<'a> {
                             format!("create slice from `{}` before calling `mem.free({}, ...)`", bname, bname),
                         );
                     }
-                    st.buf_caps.get(bname).cloned()
+                    st.buf_caps.get(bname).cloned().filter(|_| !self.untracked.contains(span))
                 } else {
                     None
                 };

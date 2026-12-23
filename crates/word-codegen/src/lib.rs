@@ -102,6 +102,7 @@ mod tests {
             name: name.to_string(),
             params,
             ret_ty,
+            ret_ownership: Ownership::Copy,
             ret_refinement: None,
             effects: Vec::new(),
             requires: Vec::new(),
@@ -870,6 +871,8 @@ mod tests {
 
         prog.structs.push(StructDecl {
             type_params: Vec::new(),
+            is_opaque: false,
+            invariants: Vec::new(),
             mono_origin: None,
             is_pub: true,
             crate_name: "main".to_string(),
@@ -881,6 +884,8 @@ mod tests {
 
         prog.structs.push(StructDecl {
             type_params: Vec::new(),
+            is_opaque: false,
+            invariants: Vec::new(),
             mono_origin: None,
             is_pub: true,
             crate_name: "main".to_string(),
@@ -1559,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn test_posix_syscalls_fail_closed_on_non_linux_targets() {
+    fn test_posix_syscalls_fail_closed_on_unsupported_targets() {
         let cases: &[(&str, Vec<Expr>)] = &[
             ("fs.open", vec![str_lit("/tmp/a"), int(0), int(0)]),
             ("fs.read", vec![int(0), str_lit("ab")]),
@@ -1584,6 +1589,7 @@ mod tests {
                     st(StmtKind::Return(int(0))),
                 ],
             )]);
+            let exec = *callee == "os.exec_sh";
             assert!(
                 CodegenX64::compile_to_baremetal_bytes(&prog, 0x100000).is_err(),
                 "baremetal-x64 must reject '{}'",
@@ -1594,9 +1600,10 @@ mod tests {
                 "wasm32 must reject '{}'",
                 callee
             );
-            assert!(
+            assert_eq!(
                 crate::pe64::compile_to_pe64_bytes(&prog).is_err(),
-                "pe64 must reject '{}'",
+                exec,
+                "pe64 '{}'",
                 callee
             );
             assert!(
@@ -1604,17 +1611,18 @@ mod tests {
                     &prog,
                     crate::macho64::ApplePlatform::MacOS
                 )
-                .is_err(),
-                "macho64-macos must reject '{}'",
+                .is_ok(),
+                "macho64-macos must accept '{}'",
                 callee
             );
-            assert!(
+            assert_eq!(
                 crate::macho64::compile_to_macho_arm64_bytes(
                     &prog,
                     crate::macho64::ApplePlatform::IOS
                 )
                 .is_err(),
-                "macho64-ios must reject '{}'",
+                exec,
+                "macho64-ios '{}'",
                 callee
             );
         }

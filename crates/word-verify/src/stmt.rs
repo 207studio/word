@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
+use crate::borrow;
+use crate::old::{bind_old, rewrite_old};
 use crate::cap::fn_canonical_key;
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::own::drop_node_name;
@@ -21,10 +23,14 @@ impl<'a> Verifier<'a> {
         let fn_ret_ty = self.resolve_type(&f.ret_ty, &f.name, &f.crate_name, &f.span);
 
         let mut st = VerifyState::new();
+        st.crate_name = f.crate_name.clone();
         if self.report_generic(f) {
             return (0, 0, 0);
         }
+        self.report_seal_purity(f);
         self.report_ownership(f);
+        self.report_borrows(f);
+        self.report_projections(f);
         self.seed_drop_fields(f, &mut st);
 
         for p in &f.params {
@@ -110,6 +116,9 @@ impl<'a> Verifier<'a> {
             }
         }
 
+        self.entry_ssa = st.ssa_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.check_old_uses(f, &st);
+
         // Recursion termination setup (direct & mutual recursion via SCC):
         let fn_key = fn_canonical_key(f);
         let allows_diverge = f.effects.iter().any(|e| e == "diverge");
@@ -149,7 +158,8 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        let returned = self.verify_block(f, &f.body, &mut st, &fn_ret_ty);
+        let body = crate::shadow::rename_shadowed(f);
+        let returned = self.verify_block(f, &body, &mut st, &fn_ret_ty);
 
         if !returned {
             if fn_ret_ty != Type::Unit {
@@ -787,7 +797,10 @@ impl<'a> Verifier<'a> {
                         let prefix_div = self.verify_block(f, prefix, &mut arm_st, fn_ret_ty);
                         if prefix_div {
                             true
-                        } else if let StmtKind::Expr(val_expr) = &last.kind {
+                        } else if let Some(val_expr) = match &last.kind {
+                            StmtKind::Expr(e) if !borrow::diverges(e) => Some(e),
+                            _ => None,
+                        } {
                             let arm_ty = self.bind_let_value(
                                 f,
                                 name,
@@ -975,7 +988,7 @@ impl<'a> Verifier<'a> {
                     for var in to_merge {
                         let merged = st.fresh(&var);
                         st.ssa_map.insert(var.clone(), merged.clone());
-                        st.buf_caps.remove(&var);
+                        merge_buf_cap(st, &surviving_arms.iter().collect::<Vec<_>>(), &var);
                         self.assume_range_for_ssa_key(st, &var, &merged);
                         merged_pairs.push((var, merged));
                     }
@@ -997,6 +1010,9 @@ impl<'a> Verifier<'a> {
                         if !disj.is_empty() {
                             st.path_conds.push(Formula::Or(disj));
                         }
+                    }
+                    for (var, _) in &merged_pairs {
+                        self.assume_invariants_along(st, var);
                     }
 
                     for k in &scoped_exempt {
@@ -1372,6 +1388,8 @@ impl<'a> Verifier<'a> {
                     Some(fty) => self.assume_range_for_type(st, fty, &ssa),
                     None => st.assume_i64_range(&ssa),
                 }
+                let what = format!("assigning `{}`", full_path);
+                self.prove_invariants_above(f, st, &full_path, &what, &stmt.span);
                 false
             }
             StmtKind::IndexAssign { array, index, value } => {
@@ -1603,12 +1621,12 @@ impl<'a> Verifier<'a> {
                     let or_count = st.path_conds.iter().filter(|f| matches!(f, Formula::Or(_))).count();
 
                     let mut merged_pairs: Vec<(String, String, String)> = Vec::with_capacity(modified.len());
-                    for var in modified {
+                    for var in modified.clone() {
                         let t_ssa = then_st.current_ssa(&var);
                         let e_ssa = else_st.current_ssa(&var);
                         let merged = st.fresh(&var);
                         st.ssa_map.insert(var.clone(), merged.clone());
-                        st.buf_caps.remove(&var);
+                        merge_buf_cap(st, &[&then_st, &else_st], &var);
                         self.assume_range_for_ssa_key(st, &var, &merged);
                         merged_pairs.push((merged, t_ssa, e_ssa));
                     }
@@ -1641,6 +1659,9 @@ impl<'a> Verifier<'a> {
                             Formula::And(then_branch),
                             Formula::And(else_branch),
                         ]));
+                    }
+                    for var in &modified {
+                        self.assume_invariants_along(st, var);
                     }
                     for (k, val) in then_st.linear_state {
                         if st.linear_state.contains_key(&k) {
@@ -1925,7 +1946,7 @@ impl<'a> Verifier<'a> {
                     for var in modified {
                         let merged = st.fresh(&var);
                         st.ssa_map.insert(var.clone(), merged.clone());
-                        st.buf_caps.remove(&var);
+                        merge_buf_cap(st, &surviving_arms.iter().collect::<Vec<_>>(), &var);
                         self.assume_range_for_ssa_key(st, &var, &merged);
                         merged_pairs.push((var, merged));
                     }
@@ -1946,6 +1967,9 @@ impl<'a> Verifier<'a> {
                         if !disj.is_empty() {
                             st.path_conds.push(Formula::Or(disj));
                         }
+                    }
+                    for (var, _) in &merged_pairs {
+                        self.assume_invariants_along(st, var);
                     }
 
                     for k in &outer_linear_keys {
@@ -2352,7 +2376,7 @@ impl<'a> Verifier<'a> {
             }
             StmtKind::Consume { var } => {
                 if let Some((rname, own, status)) = st.linear_state.get(var).cloned() {
-                    if is_builtin_os_resource(&rname) || is_builtin_os_result_enum(&rname) {
+                    if is_builtin_os_resource(&rname) || is_builtin_os_result_enum(&rname) || rname == crate::thread::THREAD {
                         self.emit_fn_diag(
                             f,
                             "E_HANDLE_RAW_CONSUME",
@@ -2517,6 +2541,10 @@ impl<'a> Verifier<'a> {
                 self.check_postconditions(f, st, fn_ret_ty, &ret_info, expr, &stmt.span);
                 true
             }
+            StmtKind::Expr(e) if borrow::diverges(e) => {
+                self.verify_expr_info(f, e, st);
+                true
+            }
             StmtKind::Expr(e) => {
                 let info = self.verify_expr_info(f, e, st);
                 if let Some(ref ty) = info.ty {
@@ -2563,6 +2591,9 @@ impl<'a> Verifier<'a> {
                     _ => {}
                 }
             }
+        }
+        for v in assigned {
+            self.assume_invariants_along(st, v);
         }
     }
 
@@ -2662,7 +2693,14 @@ impl<'a> Verifier<'a> {
                 continue;
             }
             let node = drop_node_name(&type_key);
-            let effects = self
+            let owner = self
+                .items
+                .units
+                .iter()
+                .find(|u| u.key == type_key)
+                .map(|u| u.function.crate_name.clone())
+                .unwrap_or_default();
+            let mut effects = self
                 .fn_name_to_key
                 .get(&node)
                 .cloned()
@@ -2670,6 +2708,7 @@ impl<'a> Verifier<'a> {
                 .chain(self.items.units.iter().filter(|u| u.key == type_key).map(|u| fn_canonical_key(&u.function)))
                 .find_map(|k| self.fn_trans_effects.get(&k).cloned())
                 .unwrap_or_default();
+            effects.retain(|e| !self.cap_policy.hides(&f.crate_name, &owner, e));
             let label = format!("drop of `{}`", type_key);
             for effect in effects {
                 self.require_effect(f, &effect, &label, &span);
@@ -2692,6 +2731,47 @@ impl<'a> Verifier<'a> {
                 None,
                 None,
                 "move the value out of the cycle or declare `eff { diverge }`".to_string(),
+            );
+        }
+    }
+
+    fn report_seal_purity(&mut self, f: &FnDecl) {
+        if !f.is_pub {
+            return;
+        }
+        let Some(sealed) = self.cap_policy.sealed.get(self.owning_crate_for(f)) else { return };
+        let hidden = f
+            .effects
+            .iter()
+            .chain(self.fn_trans_effects.get(&fn_canonical_key(f)).into_iter().flatten())
+            .find(|e| sealed.contains(*e))
+            .cloned();
+        let Some(hidden) = hidden else { return };
+        if f.effects.iter().all(|e| sealed.contains(e)) {
+            self.emit_fn_diag(
+                f,
+                "E_SEAL_PURE",
+                &f.span,
+                format!("`{}` has the sealed effect `{}` but declares no visible effect, so callers would see it as pure", f.name, hidden),
+                Some("a sealed public function declares a non-sealed effect".to_string()),
+                None,
+                format!("declare a non-sealed effect such as `mem` on `{}`, or make it private", f.name),
+            );
+        }
+    }
+
+    fn report_borrows(&mut self, f: &FnDecl) {
+        let report = borrow::analyze(&self.types, &self.fn_frees_params, f);
+        self.untracked = report.untracked;
+        for (span, message) in report.diags {
+            self.emit_fn_diag(
+                f,
+                "E_USE_AFTER_FREE",
+                &span,
+                message,
+                Some("backing buffer live".to_string()),
+                None,
+                "keep the buffer alive for as long as any slice of it is used".to_string(),
             );
         }
     }
@@ -2750,7 +2830,13 @@ impl<'a> Verifier<'a> {
                         self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst, 0);
                         self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst, 0);
                     }
-                } else if let ExprKind::StructLit { name: sname, fields, .. } = &expr.kind {
+                } else if let Some(sname) = match &expr.kind {
+                    ExprKind::StructLit { name, fields, .. } if ret_info.struct_field_ssas.is_empty() => {
+                        Some((name, fields))
+                    }
+                    _ => None,
+                } {
+                    let (sname, fields) = sname;
                     self.bind_struct_lit_subst(st, "ret", sname, fields, &mut subst, 0);
                     self.bind_struct_lit_subst(st, "v", sname, fields, &mut subst, 0);
                 } else if !ret_info.struct_field_ssas.is_empty() {
@@ -2790,7 +2876,14 @@ impl<'a> Verifier<'a> {
                     }
 
                     for ens in &f.ensures {
-                        match self.expr_to_formula(ens, st, &subst) {
+                        let mut old_paths = Vec::new();
+                        let rewritten = rewrite_old(ens, &mut old_paths);
+                        let mut ens_subst = subst.clone();
+                        for path in &old_paths {
+                            let entry = self.entry_ssa.get(path).unwrap_or(path);
+                            bind_old(&mut ens_subst, path, LinExpr::var(entry));
+                        }
+                        match self.expr_to_formula(&rewritten, st, &ens_subst) {
                             Some(goal) => {
                                 self.check_obligation(
                                     f,
@@ -2817,5 +2910,18 @@ impl<'a> Verifier<'a> {
                         "return a verifiable expression or bind intermediate variable with contract".to_string(),
                     );
                 }
+    }
+}
+
+/// A variable reassigned or bound in every surviving branch keeps a capacity they all agree on.
+fn merge_buf_cap(st: &mut VerifyState, branches: &[&VerifyState], var: &str) {
+    let mut caps = branches.iter().map(|b| b.buf_caps.get(var));
+    match caps.next().flatten() {
+        Some(first) if caps.all(|c| c == Some(first)) => {
+            st.buf_caps.insert(var.to_string(), first.clone());
+        }
+        _ => {
+            st.buf_caps.remove(var);
+        }
     }
 }

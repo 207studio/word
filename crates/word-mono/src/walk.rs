@@ -523,9 +523,14 @@ impl Mono<'_> {
         };
         let found = self.fns.find(callee, &self.crate_name);
         if found.is_none() && callee.contains('.') {
-            self.reject_type_args(callee, true, type_args)?;
-            let (values, ty) = self.intrinsic(callee, args)?;
-            return Ok(strong(build(callee.to_string(), values), ty));
+            let type_args = self.intrinsic_type_args(callee, type_args)?;
+            let (values, ty) = self.intrinsic(callee, args, type_args.first())?;
+            let kind = ExprKind::Call {
+                callee: callee.to_string(),
+                args: values,
+                type_args,
+            };
+            return Ok(strong(kind, ty));
         }
         let Some(i) = found else {
             self.reject_type_args(callee, false, type_args)?;
@@ -592,17 +597,78 @@ impl Mono<'_> {
         })
     }
 
+    fn intrinsic_type_args(
+        &mut self,
+        callee: &str,
+        type_args: &[Type],
+    ) -> Result<Vec<Type>, String> {
+        let generic = matches!(
+            callee,
+            "mem.size_of" | "mem.take" | "mem.copy" | "mem.put" | "mem.place" | "mem.slice"
+        );
+        if !generic {
+            self.reject_type_args(callee, true, type_args)?;
+            return Ok(Vec::new());
+        }
+        if type_args.len() != 1 {
+            return self.fail(
+                "E_MONO_ARITY",
+                &format!(
+                    "'{}' expects 1 type argument(s), got {}",
+                    callee,
+                    type_args.len()
+                ),
+            );
+        }
+        type_args.iter().map(|t| self.concrete_here(t)).collect()
+    }
+
+    fn spawn_argument(&mut self, target: &Expr) -> Result<Option<Type>, String> {
+        let ExprKind::Var(name) = &target.kind else {
+            return Ok(None);
+        };
+        let Some(i) = self.fns.find(name, &self.crate_name) else {
+            return Ok(None);
+        };
+        let FnRef::Fn(f) = self.fns.items[i].decl else {
+            return Ok(None);
+        };
+        if !f.type_params.is_empty() {
+            return Err(Self::error(
+                target.span,
+                "E_MONO_INFER",
+                &format!(
+                    "cannot spawn generic function '{}': its type arguments cannot be inferred",
+                    name
+                ),
+            ));
+        }
+        match f.params.first() {
+            Some(p) => self
+                .concretize(&p.ty, &Subst::new(), &f.crate_name)
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn intrinsic(
         &mut self,
         callee: &str,
         args: &[Expr],
+        type_arg: Option<&Type>,
     ) -> Result<(Vec<Expr>, Option<Type>), String> {
+        let spawned = match args.first() {
+            Some(target) if callee == "thread.spawn" => self.spawn_argument(target)?,
+            _ => None,
+        };
         let mut values = Vec::with_capacity(args.len());
         let mut first = None;
         for (j, a) in args.iter().enumerate() {
             let want = match (callee, j) {
                 ("slice.store_u8" | "mem.store_u8", 2) => Some(Type::U8),
                 ("slice.set", 2) => element(first.as_ref()),
+                ("mem.put", 2) => type_arg.cloned(),
+                ("thread.spawn", 1) => spawned.clone(),
                 _ => None,
             };
             let t = self.expr(a, want.as_ref())?;
@@ -617,11 +683,19 @@ impl Mono<'_> {
             "slice.sub" | "slice.subslice" => first,
             "slice.get" => element(first.as_ref()),
             "slice.load_u8" | "mem.load_u8" => Some(Type::U8),
+            "mem.take" | "mem.copy" | "mem.place" => type_arg.cloned(),
+            "mem.slice" => type_arg.map(|t| Type::Slice(Box::new(t.clone()))),
+            "os.env" => Some(bytes()),
+            "thread.spawn" => Some(Type::Resource {
+                name: "Thread".to_string(),
+                state: "Running".to_string(),
+            }),
             "fs.open" => Some(Type::Enum("FileResult".to_string())),
             "net.tcp_listen" => Some(Type::Enum("TcpListenerResult".to_string())),
             "net.tcp_accept" | "net.tcp_connect" => Some(Type::Enum("TcpStreamResult".to_string())),
             "slice.store_u8" | "slice.store_i64" | "slice.set" | "mem.store_u8"
-            | "mem.store_i64" | "mem.store_u64" | "mem.free" | "hw.out" | "hw.mmio_write64" => {
+            | "mem.store_i64" | "mem.store_u64" | "mem.free" | "mem.put" | "mem.move_bytes"
+            | "rt.trap" | "atomic.store" | "os.exit" | "hw.out" | "hw.mmio_write64" => {
                 Some(Type::Unit)
             }
             _ => Some(Type::I64),

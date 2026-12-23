@@ -1,4 +1,4 @@
-use word_ast::ast::{ExprKind, FnDecl, Program, StmtKind, Type};
+use word_ast::ast::{ExprKind, FnDecl, Ownership, Program, StmtKind, Type};
 use word_ast::lexer::tokenize;
 use word_ast::parser::Parser;
 
@@ -479,4 +479,180 @@ fn builtin_result_payload_binds() {
 #[test]
 fn generic_entry_point_is_rejected() {
     fail("fn main<T>() {}", "E_MONO_UNKNOWN");
+}
+
+#[test]
+fn mem_intrinsics_keep_substituted_type_args() {
+    let out = mono(&format!(
+        "{PAIR}fn size<T>() -> i64 {{ ret mem.size_of::<T>(); }}
+         fn pair_size<T>() -> i64 {{ ret mem.size_of::<Pair<T, u8>>(); }}
+         fn f() {{ size::<u16>(); pair_size::<bool>(); }}"
+    ));
+    assert_eq!(struct_names(&out), ["Pair__bool__u8"]);
+    let text = dump(&out);
+    assert!(text.contains("type_args: [U16]"), "{}", text);
+    assert!(
+        text.contains("type_args: [Struct(\"Pair__bool__u8\")]"),
+        "{}",
+        text
+    );
+    assert!(!text.contains("TypeParam"), "{}", text);
+}
+
+#[test]
+fn mem_intrinsic_results_drive_inference() {
+    let out = mono(&format!(
+        "{ID}{OPT}fn use_all<T>(p: i64, own v: T) -> T {{
+             mem.put::<T>(p, 0, v);
+             mem.put::<u16>(p, 8, id(7));
+             mem.put::<Option<u8>>(p, 16, Option::None);
+             let a = id(mem.take::<T>(p, 0));
+             let b = id(mem.copy::<i32>(p, 0));
+             let c = id(mem.place::<u32>(p, 0));
+             let d = id(mem.slice::<u64>(p, 0, 1));
+             let e = id(mem.size_of::<T>());
+             ret a;
+         }}
+         fn f() {{ use_all(0, true); }}"
+    ));
+    let names = fn_names(&out);
+    for want in [
+        "id__bool",
+        "id__u16",
+        "id__i32",
+        "id__u32",
+        "id__i64",
+        "use_all__bool",
+    ] {
+        assert!(names.contains(&want), "{} {:?}", want, names);
+    }
+    assert!(
+        names.iter().any(|n| n.starts_with("id__slice")),
+        "{:?}",
+        names
+    );
+    assert_eq!(enum_names(&out), ["Option__u8"]);
+}
+
+#[test]
+fn other_intrinsic_results_drive_inference() {
+    let out = mono(&format!(
+        "{ID}fn work(own n: u16) -> i64 {{ ret 0; }}
+         fn main(key: Slice<u8>) {{
+             let t = thread.spawn(work, id(3));
+             let j = id(thread.join(t));
+             let e = id(os.env(key));
+             let a = id(atomic.load(0, 0));
+         }}"
+    ));
+    let names = fn_names(&out);
+    assert!(names.contains(&"id__u16"), "{:?}", names);
+    assert!(names.contains(&"id__i64"), "{:?}", names);
+    assert!(names.contains(&"work"), "{:?}", names);
+    assert!(
+        names.iter().any(|n| n.starts_with("id__slice")),
+        "{:?}",
+        names
+    );
+}
+
+#[test]
+fn mem_intrinsic_type_args_are_never_inferred() {
+    fail(
+        &format!("{ID}fn f() {{ id(1); mem.size_of(); }}"),
+        "E_MONO_ARITY",
+    );
+    fail(
+        &format!("{ID}fn f() {{ let x: i64 = mem.take(0, 0); id(x); }}"),
+        "E_MONO_ARITY",
+    );
+    fail(
+        &format!("{ID}fn f() {{ id(1); mem.size_of::<i64, u8>(); }}"),
+        "E_MONO_ARITY",
+    );
+    fail(
+        &format!("{ID}fn f() {{ id(1); mem.alloc::<i64>(8); }}"),
+        "E_MONO_ARITY",
+    );
+    fail(
+        &format!("{PAIR}fn f() {{ mem.size_of::<Pair>(); }}"),
+        "E_MONO_ARITY",
+    );
+}
+
+#[test]
+fn spawning_a_generic_function_fails_closed() {
+    fail(
+        &format!("{ID}fn f() {{ let t = thread.spawn(id, 1); }}"),
+        "E_MONO_INFER",
+    );
+}
+
+#[test]
+fn opaque_instances_keep_invariants_and_borrow_returns() {
+    let out = mono(
+        "fn at_most<T>(a: T, b: T) -> bool { ret a <= b; }
+         opaque struct Buf<T> { len: i64, cap: i64 }
+             inv len >= 0
+             inv at_most(len, cap) && cap <= 100 / mem.size_of::<T>()
+         opaque struct Plain { n: u8 } inv at_most(n, 9)
+         fn peek<T>(view b: Buf<T>) -> view i64 { ret b.len; }
+         fn poke(inout b: Buf<u8>, p: i64) -> inout i64 { ret mem.place::<i64>(p, 0); }
+         fn f(b: Buf<u16>, p: Plain) { peek(b); }",
+    );
+    assert_eq!(struct_names(&out), ["Buf__u16", "Buf__u8", "Plain"]);
+    for s in &out.structs {
+        assert!(s.is_opaque, "{}", s.name);
+    }
+    let buf = format!("{:?}", out.structs[0].invariants);
+    assert_eq!(out.structs[0].invariants.len(), 2);
+    assert!(buf.contains("at_most__i64"), "{}", buf);
+    assert!(buf.contains("type_args: [U16]"), "{}", buf);
+    assert!(format!("{:?}", out.structs[2].invariants).contains("at_most__u8"));
+    assert!(fn_names(&out).contains(&"at_most__u8"));
+    assert_eq!(func(&out, "peek__u16").ret_ownership, Ownership::View);
+    assert_eq!(func(&out, "poke").ret_ownership, Ownership::Inout);
+    assert_eq!(func(&out, "f").ret_ownership, Ownership::Copy);
+}
+
+#[test]
+fn recursive_containers_through_opaque_pointers_terminate() {
+    let src = format!(
+        "{OPT}opaque struct Box<T> {{ ptr: i64 }}
+         opaque struct Vec<T> {{ ptr: i64, n: i64 }}
+         struct String {{ bytes: Vec<u8> }}
+         struct Node {{ next: Option<Box<Node>>, v: i64 }}
+         struct Tree<T> {{ kids: Vec<Tree<T>>, next: Option<Box<Tree<T>>>, v: T }}
+         drop Vec<T>(self) eff {{ mem, raw_mem }} {{ let v = mem.take::<T>(self.ptr, 0); }}
+         fn size<T>(view b: Box<T>) -> i64 {{ ret mem.size_of::<T>(); }}
+         drop Box<T>(self) eff {{ mem, raw_mem }} {{ let v = mem.take::<T>(self.ptr, 0); }}
+         fn f(n: Node, t: Tree<u8>, v: Vec<Vec<String>>, b: Box<Node>) {{ size(b); }}"
+    );
+    let known = ["Node".to_string()].into_iter().collect();
+    let tokens = tokenize(&src).expect("lex");
+    let parsed = Parser::with_known_types(tokens, Default::default(), known, Default::default())
+        .parse_program()
+        .expect("parse");
+    let out = check(&parsed);
+    let names = struct_names(&out);
+    for want in [
+        "Box__Node",
+        "Box__Tree__u8",
+        "Vec__u8",
+        "Vec__String",
+        "Vec__Vec__String",
+        "Vec__Tree__u8",
+        "Tree__u8",
+        "Node",
+    ] {
+        assert!(names.contains(&want), "{} {:?}", want, names);
+    }
+    assert!(fn_names(&out).contains(&"size__Node"));
+    let dropped: Vec<_> = out.drops.iter().map(|d| d.type_name.as_str()).collect();
+    for name in names
+        .iter()
+        .filter(|n| n.starts_with("Vec__") || n.starts_with("Box__"))
+    {
+        assert!(dropped.contains(name), "{} {:?}", name, dropped);
+    }
 }

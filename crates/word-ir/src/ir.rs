@@ -267,6 +267,18 @@ pub enum IntrinsicKind {
     NetClose,     // (fd) -> i64
     HwOut,        // (port, val) -> unit
     HwIn,         // (port) -> i64
+    MemMove,      // (dst_ptr, src_ptr, len) -> unit
+    Trap,         // () -> unit
+    AtomicLoad,   // (ptr) -> i64
+    AtomicStore,  // (ptr, val) -> unit
+    AtomicCas,    // (ptr, expected, new) -> old_i64
+    AtomicFetchAdd, // (ptr, delta) -> old_i64
+    ThreadSpawn,  // (fn_ptr, cell_ptr) -> handle_i64
+    ThreadJoin,   // (handle) -> i64
+    OsExit,       // (code) -> unit
+    OsEnvLen,     // (ptr, len) -> i64
+    OsEnv,        // (ptr, len) -> (ptr, len)
+    OsSyscall6,   // (n, a, b, c, d, e, f) -> i64
 }
 
 impl IntrinsicKind {
@@ -384,6 +396,11 @@ pub enum Inst {
         dst: ValueId,
         size: i32,
     },
+    /// Address of `func`, whose signature is `(Ptr) -> I64`. `dst` is `Ptr`.
+    FuncAddr {
+        dst: ValueId,
+        func: FuncId,
+    },
     Call {
         dst: Option<ValueId>,
         dst_len: Option<ValueId>,
@@ -410,6 +427,7 @@ impl Inst {
             | Inst::SlotAddr { dst, .. }
             | Inst::SRetAddr { dst }
             | Inst::Load { dst, .. }
+            | Inst::FuncAddr { dst, .. }
             | Inst::ConstFloat { dst, .. }
             | Inst::Cast { dst, .. } => vec![*dst],
             Inst::ExternCall { dst, .. } => dst.iter().copied().collect(),
@@ -433,7 +451,8 @@ impl Inst {
             | Inst::StrPtr { .. }
             | Inst::SlotAddr { .. }
             | Inst::SRetAddr { .. }
-            | Inst::ConstFloat { .. } => Vec::new(),
+            | Inst::ConstFloat { .. }
+            | Inst::FuncAddr { .. } => Vec::new(),
             Inst::Cast { val, .. } => vec![*val],
             Inst::ExternCall { args, .. } => args.clone(),
             Inst::BinOp { lhs, rhs, .. } => vec![*lhs, *rhs],
@@ -465,6 +484,7 @@ impl Inst {
                 | Inst::Cast { .. }
                 | Inst::SlotAddr { .. }
                 | Inst::SRetAddr { .. }
+                | Inst::FuncAddr { .. }
         )
     }
 }

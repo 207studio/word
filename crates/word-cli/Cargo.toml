@@ -11,6 +11,7 @@ path = "src/main.rs"
 word-ast = { path = "../word-ast" }
 word-hash = { path = "../word-hash" }
 word-ir = { path = "../word-ir" }
+word-ir-interp = { path = "../word-ir-interp" }
 word-ir-lower = { path = "../word-ir-lower" }
 word-ir-opt = { path = "../word-ir-opt" }
 word-mono = { path = "../word-mono" }

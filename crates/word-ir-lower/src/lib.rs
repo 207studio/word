@@ -1,6 +1,7 @@
 pub mod lower;
 mod lower_call;
 mod lower_drop;
+mod lower_ext;
 mod lower_stmt;
 
 pub use lower::{lower_program, LowerOptions};

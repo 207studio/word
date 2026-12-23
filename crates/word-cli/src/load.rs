@@ -1,0 +1,120 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use word_ast::lexer::{self, TokenKind};
+use word_pkg::resolve::ResolvedWorkspace;
+use word_pkg::{find_std_root, normalize_crate_ident, PkgError, PkgErrorCode};
+
+fn std_root_error(dir: &Path, origin: &str) -> PkgError {
+    PkgError::new(
+        PkgErrorCode::ManifestIo,
+        format!("{} '{}' has no Word.toml", origin, dir.display()),
+    )
+    .with_hint("point `--std=DIR` (or WORD_STD) at the std workspace, e.g. std/word-std")
+}
+
+pub fn std_root(start: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>, PkgError> {
+    let env_dir = env::var_os("WORD_STD").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let chosen = explicit
+        .map(|d| (d.to_path_buf(), "--std directory"))
+        .or_else(|| env_dir.map(|d| (d, "WORD_STD directory")));
+    if let Some((dir, origin)) = chosen {
+        if !dir.join("Word.toml").is_file() {
+            return Err(std_root_error(&dir, origin));
+        }
+    }
+    let start = if start.as_os_str().is_empty() { Path::new(".") } else { start };
+    Ok(find_std_root(start, explicit).map(|d| fs::canonicalize(&d).unwrap_or(d)))
+}
+
+pub struct LoadedWorkspace {
+    pub ws: ResolvedWorkspace,
+    pub std_used: Option<String>,
+}
+
+fn std_used(ws: &ResolvedWorkspace, root: Option<&Path>) -> Option<String> {
+    let root = root?;
+    ws.graph
+        .crates
+        .values()
+        .any(|spec| {
+            fs::canonicalize(&spec.root_dir).is_ok_and(|dir| dir.starts_with(root))
+        })
+        .then(|| root.display().to_string())
+}
+
+pub fn workspace(dir: &Path, target: &str, explicit: Option<&Path>) -> Result<LoadedWorkspace, PkgError> {
+    let root = std_root(dir, explicit)?;
+    let ws = ResolvedWorkspace::load_for_target(dir, target, root.as_deref())?;
+    let std_used = std_used(&ws, root.as_deref());
+    Ok(LoadedWorkspace { ws, std_used })
+}
+
+fn entry_uses(entry: &Path) -> Option<(Vec<String>, bool)> {
+    let src = fs::read_to_string(entry).ok()?;
+    let tokens = lexer::tokenize_with_file(&src, 0).ok()?;
+    let uses = tokens
+        .windows(2)
+        .filter(|w| w[0].kind == TokenKind::Use)
+        .filter_map(|w| match &w[1].kind {
+            TokenKind::Ident(name) => Some(normalize_crate_ident(name)),
+            _ => None,
+        })
+        .collect();
+    Some((uses, tokens.iter().any(|t| t.kind == TokenKind::Import)))
+}
+
+fn std_crate_idents(root: &Path) -> BTreeSet<String> {
+    fs::read_dir(root.join("crates"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().join("Word.toml").is_file())
+        .filter_map(|e| e.file_name().to_str().map(normalize_crate_ident))
+        .collect()
+}
+
+pub fn single_file(
+    file: &str,
+    target: &str,
+    explicit: Option<&Path>,
+) -> Result<Option<LoadedWorkspace>, PkgError> {
+    let entry = Path::new(file);
+    let Some((uses, has_import)) = entry_uses(entry) else {
+        return Ok(None);
+    };
+    if uses.is_empty() {
+        return Ok(None);
+    }
+    let parent = entry.parent().unwrap_or(Path::new("."));
+    let Some(root) = std_root(parent, explicit)? else {
+        if !has_import && uses.iter().any(|u| u.starts_with("std_")) {
+            return Err(PkgError::new(
+                PkgErrorCode::DepMissing,
+                "source file uses a std crate but no std root was found",
+            )
+            .with_file(file)
+            .with_hint("pass `--std=DIR` or set WORD_STD to the std workspace"));
+        }
+        return Ok(None);
+    };
+    let std_names = std_crate_idents(&root);
+    if !uses.iter().any(|u| std_names.contains(u)) {
+        return Ok(None);
+    }
+    let mut ws = ResolvedWorkspace::from_single_file(entry, target, &root)?;
+    let std_used = std_used(&ws, Some(&root));
+    ws.graph.root_dir = PathBuf::from(".");
+    Ok(Some(LoadedWorkspace { ws, std_used }))
+}
+
+pub fn sealed_sets(ws: &ResolvedWorkspace) -> BTreeMap<String, BTreeSet<String>> {
+    ws.graph
+        .crates
+        .values()
+        .filter(|s| !s.sealed_effects.is_empty())
+        .map(|s| (s.name.clone(), s.sealed_effects.clone()))
+        .collect()
+}

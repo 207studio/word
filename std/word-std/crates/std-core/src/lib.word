@@ -1,0 +1,1470 @@
+pub enum Option<T> {
+    Some(T),
+    None
+}
+
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E)
+}
+
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater
+}
+
+pub fn option_is_some<T>(view o: Option<T>) -> bool
+    ens (ret == true && o != Option::None) || (ret == false && o == Option::None)
+{
+    match o {
+        Option::Some(v) => {
+            ret true;
+        }
+        Option::None => {
+            ret false;
+        }
+    }
+}
+
+pub fn option_is_none<T>(view o: Option<T>) -> bool
+    ens (ret == false && o != Option::None) || (ret == true && o == Option::None)
+{
+    match o {
+        Option::Some(v) => {
+            ret false;
+        }
+        Option::None => {
+            ret true;
+        }
+    }
+}
+
+pub fn option_unwrap_or<T>(own o: Option<T>, own d: T) -> T
+{
+    match o {
+        Option::Some(v) => {
+            ret v;
+        }
+        Option::None => {
+            ret d;
+        }
+    }
+}
+
+pub fn result_is_ok<T, E>(view r: Result<T, E>) -> bool
+{
+    match r {
+        Result::Ok(v) => {
+            ret true;
+        }
+        Result::Err(e) => {
+            ret false;
+        }
+    }
+}
+
+pub fn result_unwrap_or<T, E>(own r: Result<T, E>, own d: T) -> T
+{
+    match r {
+        Result::Ok(v) => {
+            ret v;
+        }
+        Result::Err(e) => {
+            ret d;
+        }
+    }
+}
+
+pub fn min_i8(a: i8, b: i8) -> i8
+    ens ret <= a && ret <= b && (ret == a || ret == b)
+{
+    if b < a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn max_i8(a: i8, b: i8) -> i8
+    ens ret >= a && ret >= b && (ret == a || ret == b)
+{
+    if b > a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn clamp_i8(x: i8, lo: i8, hi: i8) -> i8
+    req lo <= hi
+    ens ret >= lo && ret <= hi
+    ens (x < lo && ret == lo) || (x > hi && ret == hi) || (x >= lo && x <= hi && ret == x)
+{
+    if x < lo {
+        ret lo;
+    }
+    if x > hi {
+        ret hi;
+    }
+    ret x;
+}
+
+pub fn checked_add_i8(a: i8, b: i8) -> Option<i8>
+    ens (a + b >= -128 && a + b <= 127 && ret != Option::None) || ((a + b < -128 || a + b > 127) && ret == Option::None)
+{
+    if b > 0 && a > 127 - b {
+        ret Option::None;
+    }
+    if b < 0 && a < -128 - b {
+        ret Option::None;
+    }
+    ret Option::Some(a + b);
+}
+
+pub fn checked_sub_i8(a: i8, b: i8) -> Option<i8>
+    ens (a - b >= -128 && a - b <= 127 && ret != Option::None) || ((a - b < -128 || a - b > 127) && ret == Option::None)
+{
+    if b < 0 && a > 127 + b {
+        ret Option::None;
+    }
+    if b > 0 && a < -128 + b {
+        ret Option::None;
+    }
+    ret Option::Some(a - b);
+}
+
+pub fn checked_mul_i8(a: i8, b: i8) -> Option<i8>
+    ens (a != 0 && b != 0) || ret != Option::None
+{
+    if a == 0 || b == 0 {
+        ret Option::Some(0);
+    }
+    let p: i64 = (a as i64) * (b as i64);
+    if p < -128 || p > 127 {
+        ret Option::None;
+    }
+    ret Option::Some(p as i8);
+}
+
+pub fn saturating_add_i8(a: i8, b: i8) -> i8
+    ens (a + b >= -128 && a + b <= 127 && ret == a + b) || (a + b > 127 && ret == 127) || (a + b < -128 && ret == -128)
+{
+    if b > 0 && a > 127 - b {
+        ret 127;
+    }
+    if b < 0 && a < -128 - b {
+        ret -128;
+    }
+    ret a + b;
+}
+
+pub fn saturating_sub_i8(a: i8, b: i8) -> i8
+    ens (a - b >= -128 && a - b <= 127 && ret == a - b) || (a - b > 127 && ret == 127) || (a - b < -128 && ret == -128)
+{
+    if b < 0 && a > 127 + b {
+        ret 127;
+    }
+    if b > 0 && a < -128 + b {
+        ret -128;
+    }
+    ret a - b;
+}
+
+pub fn wrapping_add_i8(a: i8, b: i8) -> i8
+    ens (a + b >= -128 && a + b <= 127 && ret == a + b) || (a + b > 127 && ret == a + b - (127 - -128) - 1) || (a + b < -128 && ret == a + b + (127 - -128) + 1)
+{
+    if b > 0 && a > 127 - b {
+        ret (a - 127 - 1) + (b - 127 - 1);
+    }
+    if b < 0 && a < -128 - b {
+        ret (a - -128) + (b - -128);
+    }
+    ret a + b;
+}
+
+pub fn wrapping_sub_i8(a: i8, b: i8) -> i8
+    ens (a - b >= -128 && a - b <= 127 && ret == a - b) || (a - b > 127 && ret == a - b - (127 - -128) - 1) || (a - b < -128 && ret == a - b + (127 - -128) + 1)
+{
+    if b < 0 && a > 127 + b {
+        ret (a - 127 - 1) - (b - -128);
+    }
+    if b > 0 && a < -128 + b {
+        ret (a - -128) - (b - 127 - 1);
+    }
+    ret a - b;
+}
+
+pub fn wrapping_mul_i8(a: i8, b: i8) -> i8
+    ens (a != 0 && b != 0) || ret == 0
+{
+    if a == 0 || b == 0 {
+        ret 0;
+    }
+    ret wrapping_mul(a, b);
+}
+
+pub fn min_i16(a: i16, b: i16) -> i16
+    ens ret <= a && ret <= b && (ret == a || ret == b)
+{
+    if b < a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn max_i16(a: i16, b: i16) -> i16
+    ens ret >= a && ret >= b && (ret == a || ret == b)
+{
+    if b > a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn clamp_i16(x: i16, lo: i16, hi: i16) -> i16
+    req lo <= hi
+    ens ret >= lo && ret <= hi
+    ens (x < lo && ret == lo) || (x > hi && ret == hi) || (x >= lo && x <= hi && ret == x)
+{
+    if x < lo {
+        ret lo;
+    }
+    if x > hi {
+        ret hi;
+    }
+    ret x;
+}
+
+pub fn checked_add_i16(a: i16, b: i16) -> Option<i16>
+    ens (a + b >= -32768 && a + b <= 32767 && ret != Option::None) || ((a + b < -32768 || a + b > 32767) && ret == Option::None)
+{
+    if b > 0 && a > 32767 - b {
+        ret Option::None;
+    }
+    if b < 0 && a < -32768 - b {
+        ret Option::None;
+    }
+    ret Option::Some(a + b);
+}
+
+pub fn checked_sub_i16(a: i16, b: i16) -> Option<i16>
+    ens (a - b >= -32768 && a - b <= 32767 && ret != Option::None) || ((a - b < -32768 || a - b > 32767) && ret == Option::None)
+{
+    if b < 0 && a > 32767 + b {
+        ret Option::None;
+    }
+    if b > 0 && a < -32768 + b {
+        ret Option::None;
+    }
+    ret Option::Some(a - b);
+}
+
+pub fn checked_mul_i16(a: i16, b: i16) -> Option<i16>
+    ens (a != 0 && b != 0) || ret != Option::None
+{
+    if a == 0 || b == 0 {
+        ret Option::Some(0);
+    }
+    let p: i64 = (a as i64) * (b as i64);
+    if p < -32768 || p > 32767 {
+        ret Option::None;
+    }
+    ret Option::Some(p as i16);
+}
+
+pub fn saturating_add_i16(a: i16, b: i16) -> i16
+    ens (a + b >= -32768 && a + b <= 32767 && ret == a + b) || (a + b > 32767 && ret == 32767) || (a + b < -32768 && ret == -32768)
+{
+    if b > 0 && a > 32767 - b {
+        ret 32767;
+    }
+    if b < 0 && a < -32768 - b {
+        ret -32768;
+    }
+    ret a + b;
+}
+
+pub fn saturating_sub_i16(a: i16, b: i16) -> i16
+    ens (a - b >= -32768 && a - b <= 32767 && ret == a - b) || (a - b > 32767 && ret == 32767) || (a - b < -32768 && ret == -32768)
+{
+    if b < 0 && a > 32767 + b {
+        ret 32767;
+    }
+    if b > 0 && a < -32768 + b {
+        ret -32768;
+    }
+    ret a - b;
+}
+
+pub fn wrapping_add_i16(a: i16, b: i16) -> i16
+    ens (a + b >= -32768 && a + b <= 32767 && ret == a + b) || (a + b > 32767 && ret == a + b - (32767 - -32768) - 1) || (a + b < -32768 && ret == a + b + (32767 - -32768) + 1)
+{
+    if b > 0 && a > 32767 - b {
+        ret (a - 32767 - 1) + (b - 32767 - 1);
+    }
+    if b < 0 && a < -32768 - b {
+        ret (a - -32768) + (b - -32768);
+    }
+    ret a + b;
+}
+
+pub fn wrapping_sub_i16(a: i16, b: i16) -> i16
+    ens (a - b >= -32768 && a - b <= 32767 && ret == a - b) || (a - b > 32767 && ret == a - b - (32767 - -32768) - 1) || (a - b < -32768 && ret == a - b + (32767 - -32768) + 1)
+{
+    if b < 0 && a > 32767 + b {
+        ret (a - 32767 - 1) - (b - -32768);
+    }
+    if b > 0 && a < -32768 + b {
+        ret (a - -32768) - (b - 32767 - 1);
+    }
+    ret a - b;
+}
+
+pub fn wrapping_mul_i16(a: i16, b: i16) -> i16
+    ens (a != 0 && b != 0) || ret == 0
+{
+    if a == 0 || b == 0 {
+        ret 0;
+    }
+    ret wrapping_mul(a, b);
+}
+
+pub fn min_i32(a: i32, b: i32) -> i32
+    ens ret <= a && ret <= b && (ret == a || ret == b)
+{
+    if b < a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn max_i32(a: i32, b: i32) -> i32
+    ens ret >= a && ret >= b && (ret == a || ret == b)
+{
+    if b > a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32
+    req lo <= hi
+    ens ret >= lo && ret <= hi
+    ens (x < lo && ret == lo) || (x > hi && ret == hi) || (x >= lo && x <= hi && ret == x)
+{
+    if x < lo {
+        ret lo;
+    }
+    if x > hi {
+        ret hi;
+    }
+    ret x;
+}
+
+pub fn checked_add_i32(a: i32, b: i32) -> Option<i32>
+    ens (a + b >= -2147483648 && a + b <= 2147483647 && ret != Option::None) || ((a + b < -2147483648 || a + b > 2147483647) && ret == Option::None)
+{
+    if b > 0 && a > 2147483647 - b {
+        ret Option::None;
+    }
+    if b < 0 && a < -2147483648 - b {
+        ret Option::None;
+    }
+    ret Option::Some(a + b);
+}
+
+pub fn checked_sub_i32(a: i32, b: i32) -> Option<i32>
+    ens (a - b >= -2147483648 && a - b <= 2147483647 && ret != Option::None) || ((a - b < -2147483648 || a - b > 2147483647) && ret == Option::None)
+{
+    if b < 0 && a > 2147483647 + b {
+        ret Option::None;
+    }
+    if b > 0 && a < -2147483648 + b {
+        ret Option::None;
+    }
+    ret Option::Some(a - b);
+}
+
+pub fn checked_mul_i32(a: i32, b: i32) -> Option<i32>
+    ens (a != 0 && b != 0) || ret != Option::None
+{
+    if a == 0 || b == 0 {
+        ret Option::Some(0);
+    }
+    let p: i64 = (a as i64) * (b as i64);
+    if p < -2147483648 || p > 2147483647 {
+        ret Option::None;
+    }
+    ret Option::Some(p as i32);
+}
+
+pub fn saturating_add_i32(a: i32, b: i32) -> i32
+    ens (a + b >= -2147483648 && a + b <= 2147483647 && ret == a + b) || (a + b > 2147483647 && ret == 2147483647) || (a + b < -2147483648 && ret == -2147483648)
+{
+    if b > 0 && a > 2147483647 - b {
+        ret 2147483647;
+    }
+    if b < 0 && a < -2147483648 - b {
+        ret -2147483648;
+    }
+    ret a + b;
+}
+
+pub fn saturating_sub_i32(a: i32, b: i32) -> i32
+    ens (a - b >= -2147483648 && a - b <= 2147483647 && ret == a - b) || (a - b > 2147483647 && ret == 2147483647) || (a - b < -2147483648 && ret == -2147483648)
+{
+    if b < 0 && a > 2147483647 + b {
+        ret 2147483647;
+    }
+    if b > 0 && a < -2147483648 + b {
+        ret -2147483648;
+    }
+    ret a - b;
+}
+
+pub fn wrapping_add_i32(a: i32, b: i32) -> i32
+    ens (a + b >= -2147483648 && a + b <= 2147483647 && ret == a + b) || (a + b > 2147483647 && ret == a + b - (2147483647 - -2147483648) - 1) || (a + b < -2147483648 && ret == a + b + (2147483647 - -2147483648) + 1)
+{
+    if b > 0 && a > 2147483647 - b {
+        ret (a - 2147483647 - 1) + (b - 2147483647 - 1);
+    }
+    if b < 0 && a < -2147483648 - b {
+        ret (a - -2147483648) + (b - -2147483648);
+    }
+    ret a + b;
+}
+
+pub fn wrapping_sub_i32(a: i32, b: i32) -> i32
+    ens (a - b >= -2147483648 && a - b <= 2147483647 && ret == a - b) || (a - b > 2147483647 && ret == a - b - (2147483647 - -2147483648) - 1) || (a - b < -2147483648 && ret == a - b + (2147483647 - -2147483648) + 1)
+{
+    if b < 0 && a > 2147483647 + b {
+        ret (a - 2147483647 - 1) - (b - -2147483648);
+    }
+    if b > 0 && a < -2147483648 + b {
+        ret (a - -2147483648) - (b - 2147483647 - 1);
+    }
+    ret a - b;
+}
+
+pub fn wrapping_mul_i32(a: i32, b: i32) -> i32
+    ens (a != 0 && b != 0) || ret == 0
+{
+    if a == 0 || b == 0 {
+        ret 0;
+    }
+    ret wrapping_mul(a, b);
+}
+
+pub fn min_i64(a: i64, b: i64) -> i64
+    ens ret <= a && ret <= b && (ret == a || ret == b)
+{
+    if b < a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn max_i64(a: i64, b: i64) -> i64
+    ens ret >= a && ret >= b && (ret == a || ret == b)
+{
+    if b > a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64
+    req lo <= hi
+    ens ret >= lo && ret <= hi
+    ens (x < lo && ret == lo) || (x > hi && ret == hi) || (x >= lo && x <= hi && ret == x)
+{
+    if x < lo {
+        ret lo;
+    }
+    if x > hi {
+        ret hi;
+    }
+    ret x;
+}
+
+pub fn checked_add_i64(a: i64, b: i64) -> Option<i64>
+    ens (a + b >= -9223372036854775808 && a + b <= 9223372036854775807 && ret != Option::None) || ((a + b < -9223372036854775808 || a + b > 9223372036854775807) && ret == Option::None)
+{
+    if b > 0 && a > 9223372036854775807 - b {
+        ret Option::None;
+    }
+    if b < 0 && a < -9223372036854775808 - b {
+        ret Option::None;
+    }
+    ret Option::Some(a + b);
+}
+
+pub fn checked_sub_i64(a: i64, b: i64) -> Option<i64>
+    ens (a - b >= -9223372036854775808 && a - b <= 9223372036854775807 && ret != Option::None) || ((a - b < -9223372036854775808 || a - b > 9223372036854775807) && ret == Option::None)
+{
+    if b < 0 && a > 9223372036854775807 + b {
+        ret Option::None;
+    }
+    if b > 0 && a < -9223372036854775808 + b {
+        ret Option::None;
+    }
+    ret Option::Some(a - b);
+}
+
+pub fn checked_mul_i64(a: i64, b: i64) -> Option<i64>
+    ens (a != 0 && b != 0) || ret != Option::None
+{
+    if a == 0 || b == 0 {
+        ret Option::Some(0);
+    }
+    if a == -1 {
+        if b == -9223372036854775808 {
+            ret Option::None;
+        }
+        ret Option::Some(-b);
+    }
+    let p: i64 = wrapping_mul(a, b);
+    if p / a != b {
+        ret Option::None;
+    }
+    ret Option::Some(p);
+}
+
+pub fn saturating_add_i64(a: i64, b: i64) -> i64
+    ens (a + b >= -9223372036854775808 && a + b <= 9223372036854775807 && ret == a + b) || (a + b > 9223372036854775807 && ret == 9223372036854775807) || (a + b < -9223372036854775808 && ret == -9223372036854775808)
+{
+    if b > 0 && a > 9223372036854775807 - b {
+        ret 9223372036854775807;
+    }
+    if b < 0 && a < -9223372036854775808 - b {
+        ret -9223372036854775808;
+    }
+    ret a + b;
+}
+
+pub fn saturating_sub_i64(a: i64, b: i64) -> i64
+    ens (a - b >= -9223372036854775808 && a - b <= 9223372036854775807 && ret == a - b) || (a - b > 9223372036854775807 && ret == 9223372036854775807) || (a - b < -9223372036854775808 && ret == -9223372036854775808)
+{
+    if b < 0 && a > 9223372036854775807 + b {
+        ret 9223372036854775807;
+    }
+    if b > 0 && a < -9223372036854775808 + b {
+        ret -9223372036854775808;
+    }
+    ret a - b;
+}
+
+pub fn wrapping_add_i64(a: i64, b: i64) -> i64
+    ens (a + b >= -9223372036854775808 && a + b <= 9223372036854775807 && ret == a + b) || (a + b > 9223372036854775807 && ret == a + b - (9223372036854775807 - -9223372036854775808) - 1) || (a + b < -9223372036854775808 && ret == a + b + (9223372036854775807 - -9223372036854775808) + 1)
+{
+    if b > 0 && a > 9223372036854775807 - b {
+        ret (a - 9223372036854775807 - 1) + (b - 9223372036854775807 - 1);
+    }
+    if b < 0 && a < -9223372036854775808 - b {
+        ret (a - -9223372036854775808) + (b - -9223372036854775808);
+    }
+    ret a + b;
+}
+
+pub fn wrapping_sub_i64(a: i64, b: i64) -> i64
+    ens (a - b >= -9223372036854775808 && a - b <= 9223372036854775807 && ret == a - b) || (a - b > 9223372036854775807 && ret == a - b - (9223372036854775807 - -9223372036854775808) - 1) || (a - b < -9223372036854775808 && ret == a - b + (9223372036854775807 - -9223372036854775808) + 1)
+{
+    if b < 0 && a > 9223372036854775807 + b {
+        ret (a - 9223372036854775807 - 1) - (b - -9223372036854775808);
+    }
+    if b > 0 && a < -9223372036854775808 + b {
+        ret (a - -9223372036854775808) - (b - 9223372036854775807 - 1);
+    }
+    ret a - b;
+}
+
+pub fn wrapping_mul_i64(a: i64, b: i64) -> i64
+    ens (a != 0 && b != 0) || ret == 0
+{
+    if a == 0 || b == 0 {
+        ret 0;
+    }
+    ret wrapping_mul(a, b);
+}
+
+pub fn min_u8(a: u8, b: u8) -> u8
+    ens ret <= a && ret <= b && (ret == a || ret == b)
+{
+    if b < a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn max_u8(a: u8, b: u8) -> u8
+    ens ret >= a && ret >= b && (ret == a || ret == b)
+{
+    if b > a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn clamp_u8(x: u8, lo: u8, hi: u8) -> u8
+    req lo <= hi
+    ens ret >= lo && ret <= hi
+    ens (x < lo && ret == lo) || (x > hi && ret == hi) || (x >= lo && x <= hi && ret == x)
+{
+    if x < lo {
+        ret lo;
+    }
+    if x > hi {
+        ret hi;
+    }
+    ret x;
+}
+
+pub fn checked_add_u8(a: u8, b: u8) -> Option<u8>
+    ens (a + b <= 255 && ret != Option::None) || (a + b > 255 && ret == Option::None)
+{
+    if a > 255 - b {
+        ret Option::None;
+    }
+    ret Option::Some((a + b) as u8);
+}
+
+pub fn checked_sub_u8(a: u8, b: u8) -> Option<u8>
+    ens (a >= b && ret != Option::None) || (a < b && ret == Option::None)
+{
+    if a < b {
+        ret Option::None;
+    }
+    ret Option::Some((a - b) as u8);
+}
+
+pub fn checked_mul_u8(a: u8, b: u8) -> Option<u8>
+    ens (a != 0 && b != 0) || ret != Option::None
+{
+    if a == 0 || b == 0 {
+        ret Option::Some(0);
+    }
+    let p: i64 = (a as i64) * (b as i64);
+    if p < 0 || p > 255 {
+        ret Option::None;
+    }
+    ret Option::Some(p as u8);
+}
+
+pub fn saturating_add_u8(a: u8, b: u8) -> u8
+    ens (a + b >= 0 && a + b <= 255 && ret == a + b) || (a + b > 255 && ret == 255) || (a + b < 0 && ret == 0)
+{
+    if a > 255 - b {
+        ret 255;
+    }
+    ret (a + b) as u8;
+}
+
+pub fn saturating_sub_u8(a: u8, b: u8) -> u8
+    ens (a - b >= 0 && a - b <= 255 && ret == a - b) || (a - b > 255 && ret == 255) || (a - b < 0 && ret == 0)
+{
+    if a < b {
+        ret 0;
+    }
+    ret (a - b) as u8;
+}
+
+pub fn wrapping_add_u8(a: u8, b: u8) -> u8
+    ens (a + b >= 0 && a + b <= 255 && ret == a + b) || (a + b > 255 && ret == a + b - (255) - 1) || (a + b < 0 && ret == a + b + (255) + 1)
+{
+    if a > 255 - b {
+        ret (a - (255 - b) - 1) as u8;
+    }
+    ret (a + b) as u8;
+}
+
+pub fn wrapping_sub_u8(a: u8, b: u8) -> u8
+    ens (a - b >= 0 && a - b <= 255 && ret == a - b) || (a - b > 255 && ret == a - b - (255) - 1) || (a - b < 0 && ret == a - b + (255) + 1)
+{
+    if a < b {
+        ret (255 - (b - a - 1)) as u8;
+    }
+    ret (a - b) as u8;
+}
+
+pub fn wrapping_mul_u8(a: u8, b: u8) -> u8
+    ens (a != 0 && b != 0) || ret == 0
+{
+    if a == 0 || b == 0 {
+        ret 0;
+    }
+    let p: i64 = (a as i64) * (b as i64);
+    ret (p & 255) as u8;
+}
+
+pub fn min_u16(a: u16, b: u16) -> u16
+    ens ret <= a && ret <= b && (ret == a || ret == b)
+{
+    if b < a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn max_u16(a: u16, b: u16) -> u16
+    ens ret >= a && ret >= b && (ret == a || ret == b)
+{
+    if b > a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn clamp_u16(x: u16, lo: u16, hi: u16) -> u16
+    req lo <= hi
+    ens ret >= lo && ret <= hi
+    ens (x < lo && ret == lo) || (x > hi && ret == hi) || (x >= lo && x <= hi && ret == x)
+{
+    if x < lo {
+        ret lo;
+    }
+    if x > hi {
+        ret hi;
+    }
+    ret x;
+}
+
+pub fn checked_add_u16(a: u16, b: u16) -> Option<u16>
+    ens (a + b <= 65535 && ret != Option::None) || (a + b > 65535 && ret == Option::None)
+{
+    if a > 65535 - b {
+        ret Option::None;
+    }
+    ret Option::Some(a + b);
+}
+
+pub fn checked_sub_u16(a: u16, b: u16) -> Option<u16>
+    ens (a >= b && ret != Option::None) || (a < b && ret == Option::None)
+{
+    if a < b {
+        ret Option::None;
+    }
+    ret Option::Some(a - b);
+}
+
+pub fn checked_mul_u16(a: u16, b: u16) -> Option<u16>
+    ens (a != 0 && b != 0) || ret != Option::None
+{
+    if a == 0 || b == 0 {
+        ret Option::Some(0);
+    }
+    let p: u64 = (a as u64) * (b as u64);
+    if p > 65535 {
+        ret Option::None;
+    }
+    ret Option::Some(p as u16);
+}
+
+pub fn saturating_add_u16(a: u16, b: u16) -> u16
+    ens (a + b >= 0 && a + b <= 65535 && ret == a + b) || (a + b > 65535 && ret == 65535) || (a + b < 0 && ret == 0)
+{
+    if a > 65535 - b {
+        ret 65535;
+    }
+    ret a + b;
+}
+
+pub fn saturating_sub_u16(a: u16, b: u16) -> u16
+    ens (a - b >= 0 && a - b <= 65535 && ret == a - b) || (a - b > 65535 && ret == 65535) || (a - b < 0 && ret == 0)
+{
+    if a < b {
+        ret 0;
+    }
+    ret a - b;
+}
+
+pub fn wrapping_add_u16(a: u16, b: u16) -> u16
+    ens (a + b >= 0 && a + b <= 65535 && ret == a + b) || (a + b > 65535 && ret == a + b - (65535) - 1) || (a + b < 0 && ret == a + b + (65535) + 1)
+{
+    if a > 65535 - b {
+        ret a - (65535 - b) - 1;
+    }
+    ret a + b;
+}
+
+pub fn wrapping_sub_u16(a: u16, b: u16) -> u16
+    ens (a - b >= 0 && a - b <= 65535 && ret == a - b) || (a - b > 65535 && ret == a - b - (65535) - 1) || (a - b < 0 && ret == a - b + (65535) + 1)
+{
+    if a < b {
+        ret 65535 - (b - a - 1);
+    }
+    ret a - b;
+}
+
+pub fn wrapping_mul_u16(a: u16, b: u16) -> u16
+    ens (a != 0 && b != 0) || ret == 0
+{
+    if a == 0 || b == 0 {
+        ret 0;
+    }
+    ret wrapping_mul(a, b);
+}
+
+pub fn min_u32(a: u32, b: u32) -> u32
+    ens ret <= a && ret <= b && (ret == a || ret == b)
+{
+    if b < a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn max_u32(a: u32, b: u32) -> u32
+    ens ret >= a && ret >= b && (ret == a || ret == b)
+{
+    if b > a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32
+    req lo <= hi
+    ens ret >= lo && ret <= hi
+    ens (x < lo && ret == lo) || (x > hi && ret == hi) || (x >= lo && x <= hi && ret == x)
+{
+    if x < lo {
+        ret lo;
+    }
+    if x > hi {
+        ret hi;
+    }
+    ret x;
+}
+
+pub fn checked_add_u32(a: u32, b: u32) -> Option<u32>
+    ens (a + b <= 4294967295 && ret != Option::None) || (a + b > 4294967295 && ret == Option::None)
+{
+    if a > 4294967295 - b {
+        ret Option::None;
+    }
+    ret Option::Some(a + b);
+}
+
+pub fn checked_sub_u32(a: u32, b: u32) -> Option<u32>
+    ens (a >= b && ret != Option::None) || (a < b && ret == Option::None)
+{
+    if a < b {
+        ret Option::None;
+    }
+    ret Option::Some(a - b);
+}
+
+pub fn checked_mul_u32(a: u32, b: u32) -> Option<u32>
+    ens (a != 0 && b != 0) || ret != Option::None
+{
+    if a == 0 || b == 0 {
+        ret Option::Some(0);
+    }
+    let p: u64 = (a as u64) * (b as u64);
+    if p > 4294967295 {
+        ret Option::None;
+    }
+    ret Option::Some(p as u32);
+}
+
+pub fn saturating_add_u32(a: u32, b: u32) -> u32
+    ens (a + b >= 0 && a + b <= 4294967295 && ret == a + b) || (a + b > 4294967295 && ret == 4294967295) || (a + b < 0 && ret == 0)
+{
+    if a > 4294967295 - b {
+        ret 4294967295;
+    }
+    ret a + b;
+}
+
+pub fn saturating_sub_u32(a: u32, b: u32) -> u32
+    ens (a - b >= 0 && a - b <= 4294967295 && ret == a - b) || (a - b > 4294967295 && ret == 4294967295) || (a - b < 0 && ret == 0)
+{
+    if a < b {
+        ret 0;
+    }
+    ret a - b;
+}
+
+pub fn wrapping_add_u32(a: u32, b: u32) -> u32
+    ens (a + b >= 0 && a + b <= 4294967295 && ret == a + b) || (a + b > 4294967295 && ret == a + b - (4294967295) - 1) || (a + b < 0 && ret == a + b + (4294967295) + 1)
+{
+    if a > 4294967295 - b {
+        ret a - (4294967295 - b) - 1;
+    }
+    ret a + b;
+}
+
+pub fn wrapping_sub_u32(a: u32, b: u32) -> u32
+    ens (a - b >= 0 && a - b <= 4294967295 && ret == a - b) || (a - b > 4294967295 && ret == a - b - (4294967295) - 1) || (a - b < 0 && ret == a - b + (4294967295) + 1)
+{
+    if a < b {
+        ret 4294967295 - (b - a - 1);
+    }
+    ret a - b;
+}
+
+pub fn wrapping_mul_u32(a: u32, b: u32) -> u32
+    ens (a != 0 && b != 0) || ret == 0
+{
+    if a == 0 || b == 0 {
+        ret 0;
+    }
+    ret wrapping_mul(a, b);
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64
+    ens ret <= a && ret <= b && (ret == a || ret == b)
+{
+    if b < a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn max_u64(a: u64, b: u64) -> u64
+    ens ret >= a && ret >= b && (ret == a || ret == b)
+{
+    if b > a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64
+    req lo <= hi
+    ens ret >= lo && ret <= hi
+    ens (x < lo && ret == lo) || (x > hi && ret == hi) || (x >= lo && x <= hi && ret == x)
+{
+    if x < lo {
+        ret lo;
+    }
+    if x > hi {
+        ret hi;
+    }
+    ret x;
+}
+
+pub fn checked_add_u64(a: u64, b: u64) -> Option<u64>
+    ens (a + b <= 9223372036854775807 + 9223372036854775807 + 1 && ret != Option::None) || (a + b > 9223372036854775807 + 9223372036854775807 + 1 && ret == Option::None)
+{
+    let half: u64 = 9223372036854775807;
+    let max: u64 = half + half + 1;
+    if a > max - b {
+        ret Option::None;
+    }
+    ret Option::Some(a + b);
+}
+
+pub fn checked_sub_u64(a: u64, b: u64) -> Option<u64>
+    ens (a >= b && ret != Option::None) || (a < b && ret == Option::None)
+{
+    if a < b {
+        ret Option::None;
+    }
+    ret Option::Some(a - b);
+}
+
+pub fn checked_mul_u64(a: u64, b: u64) -> Option<u64>
+    ens (a != 0 && b != 0) || ret != Option::None
+{
+    if a == 0 || b == 0 {
+        ret Option::Some(0);
+    }
+    let p: u64 = wrapping_mul(a, b);
+    if p / a != b {
+        ret Option::None;
+    }
+    ret Option::Some(p);
+}
+
+pub fn saturating_add_u64(a: u64, b: u64) -> u64
+    ens (a + b >= 0 && a + b <= 9223372036854775807 + 9223372036854775807 + 1 && ret == a + b) || (a + b > 9223372036854775807 + 9223372036854775807 + 1 && ret == 9223372036854775807 + 9223372036854775807 + 1) || (a + b < 0 && ret == 0)
+{
+    let half: u64 = 9223372036854775807;
+    let max: u64 = half + half + 1;
+    if a > max - b {
+        ret max;
+    }
+    ret a + b;
+}
+
+pub fn saturating_sub_u64(a: u64, b: u64) -> u64
+    ens (a - b >= 0 && a - b <= 9223372036854775807 + 9223372036854775807 + 1 && ret == a - b) || (a - b > 9223372036854775807 + 9223372036854775807 + 1 && ret == 9223372036854775807 + 9223372036854775807 + 1) || (a - b < 0 && ret == 0)
+{
+    if a < b {
+        ret 0;
+    }
+    ret a - b;
+}
+
+pub fn wrapping_add_u64(a: u64, b: u64) -> u64
+    ens (a + b >= 0 && a + b <= 9223372036854775807 + 9223372036854775807 + 1 && ret == a + b) || (a + b > 9223372036854775807 + 9223372036854775807 + 1 && ret == a + b - (9223372036854775807 + 9223372036854775807 + 1) - 1) || (a + b < 0 && ret == a + b + (9223372036854775807 + 9223372036854775807 + 1) + 1)
+{
+    let half: u64 = 9223372036854775807;
+    let max: u64 = half + half + 1;
+    if a > max - b {
+        ret a - (max - b) - 1;
+    }
+    ret a + b;
+}
+
+pub fn wrapping_sub_u64(a: u64, b: u64) -> u64
+    ens (a - b >= 0 && a - b <= 9223372036854775807 + 9223372036854775807 + 1 && ret == a - b) || (a - b > 9223372036854775807 + 9223372036854775807 + 1 && ret == a - b - (9223372036854775807 + 9223372036854775807 + 1) - 1) || (a - b < 0 && ret == a - b + (9223372036854775807 + 9223372036854775807 + 1) + 1)
+{
+    let half: u64 = 9223372036854775807;
+    let max: u64 = half + half + 1;
+    if a < b {
+        ret max - (b - a - 1);
+    }
+    ret a - b;
+}
+
+pub fn wrapping_mul_u64(a: u64, b: u64) -> u64
+    ens (a != 0 && b != 0) || ret == 0
+{
+    if a == 0 || b == 0 {
+        ret 0;
+    }
+    ret wrapping_mul(a, b);
+}
+
+pub fn min_usize(a: usize, b: usize) -> usize
+    ens ret <= a && ret <= b && (ret == a || ret == b)
+{
+    if b < a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn max_usize(a: usize, b: usize) -> usize
+    ens ret >= a && ret >= b && (ret == a || ret == b)
+{
+    if b > a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn clamp_usize(x: usize, lo: usize, hi: usize) -> usize
+    req lo <= hi
+    ens ret >= lo && ret <= hi
+    ens (x < lo && ret == lo) || (x > hi && ret == hi) || (x >= lo && x <= hi && ret == x)
+{
+    if x < lo {
+        ret lo;
+    }
+    if x > hi {
+        ret hi;
+    }
+    ret x;
+}
+
+pub fn checked_add_usize(a: usize, b: usize) -> Option<usize>
+    ens (a + b <= 9223372036854775807 + 9223372036854775807 + 1 && ret != Option::None) || (a + b > 9223372036854775807 + 9223372036854775807 + 1 && ret == Option::None)
+{
+    let half: usize = 9223372036854775807;
+    let max: usize = half + half + 1;
+    if a > max - b {
+        ret Option::None;
+    }
+    ret Option::Some(a + b);
+}
+
+pub fn checked_sub_usize(a: usize, b: usize) -> Option<usize>
+    ens (a >= b && ret != Option::None) || (a < b && ret == Option::None)
+{
+    if a < b {
+        ret Option::None;
+    }
+    ret Option::Some(a - b);
+}
+
+pub fn checked_mul_usize(a: usize, b: usize) -> Option<usize>
+    ens (a != 0 && b != 0) || ret != Option::None
+{
+    if a == 0 || b == 0 {
+        ret Option::Some(0);
+    }
+    let p: usize = wrapping_mul(a, b);
+    if p / a != b {
+        ret Option::None;
+    }
+    ret Option::Some(p);
+}
+
+pub fn saturating_add_usize(a: usize, b: usize) -> usize
+    ens (a + b >= 0 && a + b <= 9223372036854775807 + 9223372036854775807 + 1 && ret == a + b) || (a + b > 9223372036854775807 + 9223372036854775807 + 1 && ret == 9223372036854775807 + 9223372036854775807 + 1) || (a + b < 0 && ret == 0)
+{
+    let half: usize = 9223372036854775807;
+    let max: usize = half + half + 1;
+    if a > max - b {
+        ret max;
+    }
+    ret a + b;
+}
+
+pub fn saturating_sub_usize(a: usize, b: usize) -> usize
+    ens (a - b >= 0 && a - b <= 9223372036854775807 + 9223372036854775807 + 1 && ret == a - b) || (a - b > 9223372036854775807 + 9223372036854775807 + 1 && ret == 9223372036854775807 + 9223372036854775807 + 1) || (a - b < 0 && ret == 0)
+{
+    if a < b {
+        ret 0;
+    }
+    ret a - b;
+}
+
+pub fn wrapping_add_usize(a: usize, b: usize) -> usize
+    ens (a + b >= 0 && a + b <= 9223372036854775807 + 9223372036854775807 + 1 && ret == a + b) || (a + b > 9223372036854775807 + 9223372036854775807 + 1 && ret == a + b - (9223372036854775807 + 9223372036854775807 + 1) - 1) || (a + b < 0 && ret == a + b + (9223372036854775807 + 9223372036854775807 + 1) + 1)
+{
+    let half: usize = 9223372036854775807;
+    let max: usize = half + half + 1;
+    if a > max - b {
+        ret a - (max - b) - 1;
+    }
+    ret a + b;
+}
+
+pub fn wrapping_sub_usize(a: usize, b: usize) -> usize
+    ens (a - b >= 0 && a - b <= 9223372036854775807 + 9223372036854775807 + 1 && ret == a - b) || (a - b > 9223372036854775807 + 9223372036854775807 + 1 && ret == a - b - (9223372036854775807 + 9223372036854775807 + 1) - 1) || (a - b < 0 && ret == a - b + (9223372036854775807 + 9223372036854775807 + 1) + 1)
+{
+    let half: usize = 9223372036854775807;
+    let max: usize = half + half + 1;
+    if a < b {
+        ret max - (b - a - 1);
+    }
+    ret a - b;
+}
+
+pub fn wrapping_mul_usize(a: usize, b: usize) -> usize
+    ens (a != 0 && b != 0) || ret == 0
+{
+    if a == 0 || b == 0 {
+        ret 0;
+    }
+    ret wrapping_mul(a, b);
+}
+
+pub fn min_f32(a: f32, b: f32) -> f32
+{
+    if b < a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn max_f32(a: f32, b: f32) -> f32
+{
+    if b > a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32
+{
+    if x < lo {
+        ret lo;
+    }
+    if x > hi {
+        ret hi;
+    }
+    ret x;
+}
+
+pub fn min_f64(a: f64, b: f64) -> f64
+{
+    if b < a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn max_f64(a: f64, b: f64) -> f64
+{
+    if b > a {
+        ret b;
+    }
+    ret a;
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64
+{
+    if x < lo {
+        ret lo;
+    }
+    if x > hi {
+        ret hi;
+    }
+    ret x;
+}
+
+pub fn cmp_i64(a: i64, b: i64) -> Ordering
+    ens (a < b && ret == Ordering::Less) || (a == b && ret == Ordering::Equal) || (a > b && ret == Ordering::Greater)
+{
+    if a < b {
+        ret Ordering::Less;
+    }
+    if a > b {
+        ret Ordering::Greater;
+    }
+    ret Ordering::Equal;
+}
+
+pub fn cmp_u64(a: u64, b: u64) -> Ordering
+    ens (a < b && ret == Ordering::Less) || (a == b && ret == Ordering::Equal) || (a > b && ret == Ordering::Greater)
+{
+    if a < b {
+        ret Ordering::Less;
+    }
+    if a > b {
+        ret Ordering::Greater;
+    }
+    ret Ordering::Equal;
+}
+
+pub fn cmp_bytes(view a: Slice<u8>, view b: Slice<u8>) -> Ordering
+    ens slice.len(a) == slice.len(b) || ret != Ordering::Equal
+    ens slice.len(a) != 0 || slice.len(b) != 0 || ret == Ordering::Equal
+    ens slice.len(a) != 0 || slice.len(b) == 0 || ret == Ordering::Less
+    ens slice.len(a) == 0 || slice.len(b) != 0 || ret == Ordering::Greater
+{
+    let na: i64 = slice.len(a);
+    let nb: i64 = slice.len(b);
+    let n: i64 = min(na, nb);
+    let i: i64 = 0;
+    while i < n
+        inv i >= 0 && i <= n && n <= na && n <= nb
+        dec n - i
+    {
+        let x: u8 = slice.load_u8(a, i);
+        let y: u8 = slice.load_u8(b, i);
+        if x < y {
+            ret Ordering::Less;
+        }
+        if x > y {
+            ret Ordering::Greater;
+        }
+        i = i + 1;
+    }
+    if na < nb {
+        ret Ordering::Less;
+    }
+    if na > nb {
+        ret Ordering::Greater;
+    }
+    ret Ordering::Equal;
+}
+
+pub fn is_ascii_digit(c: u8) -> bool
+    ens ret == false || (c >= 48 && c <= 57)
+    ens ret == true || ((c < 48 || c > 57))
+{
+    if c >= 48 && c <= 57 {
+        ret true;
+    }
+    ret false;
+}
+
+pub fn is_ascii_alpha(c: u8) -> bool
+    ens ret == false || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    ens ret == true || ((c < 65 || c > 90) && (c < 97 || c > 122))
+{
+    if c >= 65 && c <= 90 {
+        ret true;
+    }
+    if c >= 97 && c <= 122 {
+        ret true;
+    }
+    ret false;
+}
+
+pub fn is_ascii_alnum(c: u8) -> bool
+    ens ret == false || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    ens ret == true || ((c < 48 || c > 57) && (c < 65 || c > 90) && (c < 97 || c > 122))
+{
+    if c >= 48 && c <= 57 {
+        ret true;
+    }
+    if c >= 65 && c <= 90 {
+        ret true;
+    }
+    if c >= 97 && c <= 122 {
+        ret true;
+    }
+    ret false;
+}
+
+pub fn is_ascii_space(c: u8) -> bool
+    ens ret == false || (c >= 9 && c <= 13) || c == 32
+    ens ret == true || ((c < 9 || c > 13) && c != 32)
+{
+    if c >= 9 && c <= 13 {
+        ret true;
+    }
+    if c == 32 {
+        ret true;
+    }
+    ret false;
+}
+
+pub fn is_ascii_upper(c: u8) -> bool
+    ens ret == false || (c >= 65 && c <= 90)
+    ens ret == true || ((c < 65 || c > 90))
+{
+    if c >= 65 && c <= 90 {
+        ret true;
+    }
+    ret false;
+}
+
+pub fn is_ascii_lower(c: u8) -> bool
+    ens ret == false || (c >= 97 && c <= 122)
+    ens ret == true || ((c < 97 || c > 122))
+{
+    if c >= 97 && c <= 122 {
+        ret true;
+    }
+    ret false;
+}
+
+pub fn to_ascii_upper(c: u8) -> u8
+    ens (c >= 97 && c <= 122 && ret == c - 32) || ((c < 97 || c > 122) && ret == c)
+{
+    if c >= 97 && c <= 122 {
+        ret (c - 32) as u8;
+    }
+    ret c;
+}
+
+pub fn to_ascii_lower(c: u8) -> u8
+    ens (c >= 65 && c <= 90 && ret == c + 32) || ((c < 65 || c > 90) && ret == c)
+{
+    if c >= 65 && c <= 90 {
+        ret (c + 32) as u8;
+    }
+    ret c;
+}
+
+pub fn bytes_eq(view a: Slice<u8>, view b: Slice<u8>) -> bool
+    ens ret == false || slice.len(a) == slice.len(b)
+    ens slice.len(a) != 0 || slice.len(b) != 0 || ret == true
+{
+    let n: i64 = slice.len(a);
+    if n != slice.len(b) {
+        ret false;
+    }
+    let i: i64 = 0;
+    while i < n
+        inv i >= 0 && i <= n && n == slice.len(a) && n == slice.len(b)
+        dec n - i
+    {
+        if slice.load_u8(a, i) != slice.load_u8(b, i) {
+            ret false;
+        }
+        i = i + 1;
+    }
+    ret true;
+}
+
+pub fn bytes_find(view hay: Slice<u8>, b: u8) -> i64
+    ens ret >= -1 && ret < slice.len(hay)
+    ens slice.len(hay) != 0 || ret == -1
+{
+    let n: i64 = slice.len(hay);
+    let i: i64 = 0;
+    while i < n
+        inv i >= 0 && i <= n && n == slice.len(hay)
+        dec n - i
+    {
+        if slice.load_u8(hay, i) == b {
+            ret i;
+        }
+        i = i + 1;
+    }
+    ret -1;
+}
+
+pub fn hash_bytes(view s: Slice<u8>) -> i64
+    ens slice.len(s) != 0 || ret == -3750763034362895579
+{
+    let h: i64 = -3750763034362895579;
+    let n: i64 = slice.len(s);
+    let i: i64 = 0;
+    while i < n
+        inv i >= 0 && i <= n && n == slice.len(s) && (i != 0 || h == -3750763034362895579)
+        dec n - i
+    {
+        h = wrapping_mul(h ^ (slice.load_u8(s, i) as i64), 1099511628211);
+        i = i + 1;
+    }
+    ret h;
+}
+
+pub fn hash_i64(x: i64) -> i64
+{
+    let h: i64 = -3750763034362895579;
+    let i: i64 = 0;
+    while i < 8
+        inv i >= 0 && i <= 8
+        dec 8 - i
+    {
+        h = wrapping_mul(h ^ ((x >> (i * 8)) & 255), 1099511628211);
+        i = i + 1;
+    }
+    ret h;
+}
+
+pub fn parse_i64(view s: Slice<u8>) -> Option<i64>
+    ens slice.len(s) != 0 || ret == Option::None
+{
+    let n: i64 = slice.len(s);
+    if n == 0 {
+        ret Option::None;
+    }
+    let negative: bool = false;
+    let i: i64 = 0;
+    if slice.load_u8(s, 0) == 45 {
+        negative = true;
+        i = 1;
+    }
+    if i >= n {
+        ret Option::None;
+    }
+    let acc: i64 = 0;
+    while i < n
+        inv i >= 0 && i <= n && n == slice.len(s) && acc <= 0
+        dec n - i
+    {
+        let c: u8 = slice.load_u8(s, i);
+        if c < 48 || c > 57 {
+            ret Option::None;
+        }
+        let digit: i64 = (c as i64) - 48;
+        if acc < -922337203685477580 {
+            ret Option::None;
+        }
+        let shifted: i64 = acc * 10;
+        if shifted < -9223372036854775808 + digit {
+            ret Option::None;
+        }
+        acc = shifted - digit;
+        i = i + 1;
+    }
+    if negative {
+        ret Option::Some(acc);
+    }
+    if acc == -9223372036854775808 {
+        ret Option::None;
+    }
+    ret Option::Some(-acc);
+}
+
+fn verify_generic_templates() -> i64
+{
+    let a: Option<i64> = Option::Some(1);
+    let some: bool = option_is_some(a);
+    let none: bool = option_is_none(a);
+    let b: i64 = option_unwrap_or(a, 0);
+    let c: Result<i64, i64> = Result::Ok(2);
+    let ok: bool = result_is_ok(c);
+    ret result_unwrap_or(c, b);
+}

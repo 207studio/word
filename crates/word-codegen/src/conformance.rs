@@ -422,6 +422,173 @@ const GROUPS: &[Group] = &[
             ("d_return", 6261 * 1000 + 61),
         ],
     },
+    Group {
+        name: "mem_raw",
+        src: r#"
+            struct Pair { a: i64, b: u8 }
+            pub fn widths() -> i64 eff { mem, raw_mem } {
+                let p = mem.alloc(128);
+                mem.put::<i8>(p, 0, -5);
+                mem.put::<u16>(p, 2, 65535);
+                mem.put::<u32>(p, 4, 4000000000);
+                mem.put::<i64>(p, 8, 1000000000000);
+                let a = mem.copy::<i8>(p, 0);
+                let b = mem.take::<u16>(p, 2);
+                let c = mem.copy::<u32>(p, 4);
+                let d = mem.copy::<i64>(p, 8);
+                mem.free(p, 128);
+                ret (a as i64) + (b as i64) + (c as i64) + d;
+            }
+            pub fn sizes() -> i64 {
+                ret mem.size_of::<i64>() + mem.size_of::<u8>() * 100 + mem.size_of::<i32>() * 10000;
+            }
+            pub fn aggregate() -> i64 eff { mem, raw_mem } {
+                let p = mem.alloc(128);
+                mem.put::<Pair>(p, 32, Pair { a: 7, b: 3 });
+                let q = mem.copy::<Pair>(p, 32);
+                let live = mem.place::<Pair>(p, 32).a;
+                mem.free(p, 128);
+                ret q.a * 100 + (q.b as i64) * 10 + live;
+            }
+            pub fn overlap() -> i64 eff { mem, raw_mem } {
+                let p = mem.alloc(16);
+                let i: i64 = 0;
+                while i < 5 {
+                    mem.put::<u8>(p, i, (i + 1) as u8);
+                    i = i + 1;
+                }
+                mem.move_bytes(p, 1, p, 0, 4);
+                let s = mem.slice::<u8>(p, 0, 5);
+                let n: i64 = 0;
+                let j: i64 = 0;
+                while j < 5 {
+                    n = n * 10 + (s[j] as i64);
+                    j = j + 1;
+                }
+                mem.free(p, 16);
+                ret n;
+            }
+            pub fn grow() -> i64 eff { mem, raw_mem } {
+                let i: i64 = 0;
+                let sum: i64 = 0;
+                while i < 20 {
+                    let p = mem.alloc(300000);
+                    mem.put::<i64>(p, 299992, i);
+                    sum = sum + mem.copy::<i64>(p, 299992);
+                    mem.free(p, 300000);
+                    i = i + 1;
+                }
+                ret sum;
+            }
+        "#,
+        probes: &[
+            ("widths", 1004000065530),
+            ("sizes", 40108),
+            ("aggregate", 737),
+            ("overlap", 11234),
+            ("grow", 190),
+        ],
+    },
+    Group {
+        name: "atomics",
+        src: r#"
+            pub fn sequence() -> i64 eff { mem, sync, raw_mem } {
+                let p = mem.alloc(16);
+                atomic.store(p, 8, 10);
+                let a = atomic.fetch_add(p, 8, 5);
+                let b = atomic.cas(p, 8, 15, 100);
+                let c = atomic.cas(p, 8, 15, 7);
+                let d = atomic.load(p, 8);
+                mem.free(p, 16);
+                ret a * 1000000000 + b * 1000000 + c * 1000 + d;
+            }
+            pub fn wraps() -> i64 eff { mem, sync, raw_mem } {
+                let p = mem.alloc(8);
+                atomic.store(p, 0, 9223372036854775807);
+                let old = atomic.fetch_add(p, 0, 1);
+                let now = atomic.load(p, 0);
+                mem.free(p, 8);
+                if now < 0 && old > 0 { ret 1; }
+                ret 0;
+            }
+        "#,
+        probes: &[("sequence", 10015100100), ("wraps", 1)],
+    },
+    Group {
+        name: "projections",
+        src: r#"
+            struct Slot { v: i64, w: i64 }
+            struct Two { a: Slot, b: Slot }
+            fn slot_at(p: i64, i: i64) -> inout Slot eff { mem, raw_mem } {
+                ret mem.place::<Slot>(p, i * mem.size_of::<Slot>());
+            }
+            fn second(view t: Two) -> view Slot { ret t.b; }
+            fn bump(inout c: Slot, d: i64) { c.v = c.v + d; }
+            fn read(view c: Slot) -> i64 { ret c.v * 10 + c.w; }
+            pub fn through_memory() -> i64 eff { mem, raw_mem } {
+                let p = mem.alloc(64);
+                mem.put::<Slot>(p, 0, Slot { v: 1, w: 2 });
+                mem.put::<Slot>(p, mem.size_of::<Slot>(), Slot { v: 3, w: 4 });
+                bump(slot_at(p, 1), 5);
+                let r = read(slot_at(p, 1)) * 10000 + slot_at(p, 1).v * 1000 + read(slot_at(p, 0));
+                mem.free(p, 64);
+                ret r;
+            }
+            pub fn of_param() -> i64 {
+                let t = Two { a: Slot { v: 1, w: 2 }, b: Slot { v: 8, w: 9 } };
+                ret read(second(t)) * 100 + second(t).w;
+            }
+        "#,
+        probes: &[("through_memory", 848012), ("of_param", 8909)],
+    },
+    Group {
+        name: "threads",
+        src: r#"
+            struct Job { a: i64, b: i64 }
+            fn square(x: i64) -> i64 { ret x * x; }
+            fn digits(own j: Job) -> i64 { ret j.a * 1000 + j.b; }
+            fn hammer(own p: i64) -> i64 eff { sync, raw_mem } {
+                let i: i64 = 0;
+                while i < 20000 {
+                    let old = atomic.fetch_add(p, 0, 1);
+                    i = i + 1;
+                }
+                ret 1;
+            }
+            pub fn results() -> i64 eff { thread, mem } {
+                let a = thread.spawn(square, 12);
+                let b = thread.spawn(digits, Job { a: 4, b: 2 });
+                let x = thread.join(a);
+                let y = thread.join(b);
+                ret x * 100000 + y;
+            }
+            pub fn contended() -> i64 eff { thread, mem, sync, raw_mem } {
+                let p = mem.alloc(8);
+                atomic.store(p, 0, 0);
+                let a = thread.spawn(hammer, p);
+                let b = thread.spawn(hammer, p);
+                let c = thread.spawn(hammer, p);
+                let d = thread.spawn(hammer, p);
+                let done = thread.join(a) + thread.join(b) + thread.join(c) + thread.join(d);
+                let n = atomic.load(p, 0);
+                mem.free(p, 8);
+                ret done * 1000000 + n;
+            }
+        "#,
+        probes: &[("results", 14404002), ("contended", 4080000)],
+    },
+    Group {
+        name: "clock",
+        src: r#"
+            pub fn monotonic() -> i64 eff { clock } {
+                let a = clock.now_ns();
+                let b = clock.now_ns();
+                if b >= a && a >= 0 { ret 1; }
+                ret 0;
+            }
+        "#,
+        probes: &[("monotonic", 1)],
+    },
 ];
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -454,6 +621,10 @@ fn parse(src: &str) -> Program {
 
 fn uses_ffi(g: &Group) -> bool {
     g.src.contains("trace_")
+}
+
+fn wasm_allowed(g: &Group) -> bool {
+    !g.src.contains("thread.") && !g.src.contains("clock.")
 }
 
 fn library_source(g: &Group) -> String {
@@ -608,7 +779,10 @@ fn interpreter_native_and_wasm_agree_on_every_probe() {
     for g in GROUPS {
         let want = expected(g);
         #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(unused_mut))]
-        let mut results = vec![("interpreter", run_interp(g)), ("wasm", run_wasm(g))];
+        let mut results = vec![("interpreter", run_interp(g))];
+        if wasm_allowed(g) {
+            results.push(("wasm", run_wasm(g)));
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         results.push(("macho-arm64", run_native(g)));
         for (backend, got) in results {
@@ -830,5 +1004,349 @@ fn ffi_static_targets_fail_closed() {
             what,
             err
         );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Target {
+    X64,
+    X64Object,
+    ElfArm64,
+    MacOs,
+    Ios,
+    Windows,
+    Wasm,
+    Baremetal,
+}
+
+const TARGETS: [Target; 8] = [
+    Target::X64,
+    Target::X64Object,
+    Target::ElfArm64,
+    Target::MacOs,
+    Target::Ios,
+    Target::Windows,
+    Target::Wasm,
+    Target::Baremetal,
+];
+
+fn compile_for(target: Target, prog: &Program) -> Result<Vec<u8>, String> {
+    match target {
+        Target::X64 => CodegenX64::compile_to_elf_bytes(prog),
+        Target::X64Object => CodegenX64::compile_to_elf_object_bytes(prog),
+        Target::ElfArm64 => crate::aarch64::compile_to_elf_arm64_bytes(prog),
+        Target::MacOs => compile_to_macho_arm64_bytes(prog, ApplePlatform::MacOS),
+        Target::Ios => compile_to_macho_arm64_bytes(prog, ApplePlatform::IOS),
+        Target::Windows => crate::pe64::compile_to_pe64_bytes(prog),
+        Target::Wasm => CodegenWasm::compile_to_wasm_bytes(prog),
+        Target::Baremetal => CodegenX64::compile_to_baremetal_bytes(prog, 0x10_0000),
+    }
+}
+
+#[test]
+fn every_intrinsic_is_accepted_or_rejected_per_target() {
+    use Target::*;
+    const NONE: &[Target] = &[];
+    const HOSTED: &[Target] = &[Wasm, Baremetal];
+    const INITIAL_STACK: &[Target] = &[X64Object, Windows, Wasm, Baremetal];
+    const ENV: &[Target] = &[X64Object, Wasm, Baremetal];
+    const EXEC: &[Target] = &[Ios, Windows, Wasm, Baremetal];
+    const SYSCALL: &[Target] = &[MacOs, Ios, Windows, Wasm, Baremetal];
+    let cases: &[(&str, &str, &[Target])] = &[
+        ("io.println", r#"io.println("x");"#, HOSTED),
+        ("io.print_i64", "io.print_i64(1);", HOSTED),
+        ("clock.now_ns", "let t = clock.now_ns();", HOSTED),
+        ("mem.alloc/free", "let p = mem.alloc(8); mem.free(p, 8);", &[Baremetal]),
+        ("mem.put/copy/take", "mem.put::<i64>(4096, 0, 1); let a = mem.copy::<i64>(4096, 0); let b = mem.take::<i64>(4096, 8);", NONE),
+        ("mem.place", "let a = mem.place::<Pair>(4096, 0).a;", NONE),
+        ("mem.slice", "let s = mem.slice::<u8>(4096, 0, 4); let a = s[0];", NONE),
+        ("mem.move_bytes", "mem.move_bytes(4096, 0, 4104, 0, 8);", NONE),
+        ("mem.size_of", "let n = mem.size_of::<Pair>();", NONE),
+        ("rt.trap", "rt.trap();", NONE),
+        ("atomic.load", "let a = atomic.load(4096, 0);", NONE),
+        ("atomic.store", "atomic.store(4096, 0, 1);", NONE),
+        ("atomic.cas", "let a = atomic.cas(4096, 0, 1, 2);", NONE),
+        ("atomic.fetch_add", "let a = atomic.fetch_add(4096, 0, 1);", NONE),
+        ("fs.open", r#"fs.open("/tmp/a", 0, 0);"#, HOSTED),
+        ("fs.read", r#"fs.read(0, "ab");"#, HOSTED),
+        ("fs.write", r#"fs.write(1, "ab");"#, HOSTED),
+        ("fs.close", "fs.close(3);", HOSTED),
+        ("net.tcp_listen", "net.tcp_listen(8080);", HOSTED),
+        ("net.tcp_accept", "net.tcp_accept(3);", HOSTED),
+        ("net.tcp_connect", "net.tcp_connect(2130706433, 8080);", HOSTED),
+        ("net.send", r#"net.send(3, "hi");"#, HOSTED),
+        ("net.recv", r#"net.recv(3, "hi");"#, HOSTED),
+        ("net.close", "net.close(3);", HOSTED),
+        ("thread.spawn/join", "let t = thread.spawn(work, 1); let r = thread.join(t);", HOSTED),
+        ("os.argc", "let n = os.argc();", INITIAL_STACK),
+        ("os.argv", "let a = os.argv(0);", INITIAL_STACK),
+        ("os.env", r#"let v = os.env("A");"#, ENV),
+        ("os.env_len", r#"let n = os.env_len("A");"#, ENV),
+        ("os.exit", "os.exit(1);", HOSTED),
+        ("os.exec_sh", r#"let n = os.exec_sh("true");"#, EXEC),
+        ("os.syscall6", "let n = os.syscall6(39, 0, 0, 0, 0, 0, 0);", SYSCALL),
+    ];
+    let mut failures = Vec::new();
+    for (name, body, rejected) in cases {
+        let prog = parse(&format!(
+            "struct Pair {{ a: i64, b: i64 }}\n\
+             fn work(x: i64) -> i64 {{ ret x; }}\n\
+             fn main() -> i64 {{ {} ret 0; }}",
+            body
+        ));
+        for target in TARGETS {
+            match compile_for(target, &prog) {
+                Ok(_) if rejected.contains(&target) => {
+                    failures.push(format!("{} {:?}: accepted", name, target))
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let about_target = e.contains("E_TARGET_UNSUPPORTED")
+                        || e.contains("not supported")
+                        || e.contains("forbidden");
+                    if !rejected.contains(&target) || !about_target {
+                        failures.push(format!("{} {:?}: {}", name, target, e));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+const IO_SRC: &str = r#"
+    fn main() -> i64 eff { io } {
+        io.println("alpha");
+        io.println(-42);
+        io.print_i64(9223372036854775807);
+        ret 3;
+    }
+"#;
+
+const OS_SRC: &str = r#"
+    fn main() -> i64 eff { os, io } {
+        if os.env_len("WORD_CONF_VAR") != 5 { ret 1; }
+        if os.env_len("WORD_CONF_MISSING") != -1 { ret 2; }
+        let v = os.env("WORD_CONF_VAR");
+        io.println(v);
+        if os.argc() != 1 { ret 3; }
+        os.exit(os.env_len("WORD_CONF_VAR") + 37);
+        ret 9;
+    }
+"#;
+
+const TRAP_SRC: &str = r#"
+    fn main() -> i64 eff { io } {
+        io.println("before");
+        rt.trap();
+        ret 0;
+    }
+"#;
+
+fn os_hosts() -> HostRegistry {
+    let mut hosts = HostRegistry::new();
+    hosts.set_env(b"WORD_CONF_VAR", b"hello");
+    hosts
+}
+
+#[test]
+fn os_env_and_exit_interpreter() {
+    let out = interpret_entry_with_hosts(&lower(OS_SRC), &os_hosts()).expect("interp os");
+    assert_eq!(out.ret, InterpVal::Scalar(42));
+    assert_eq!(out.stdout, b"hello\n");
+}
+
+#[test]
+fn trap_is_abnormal_in_interpreter_and_wasm() {
+    let err = interpret_entry_with_hosts(&lower(TRAP_SRC), &HostRegistry::new())
+        .expect_err("interp trap");
+    assert!(err.contains("trap"), "{}", err);
+    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(
+        "fn main() -> i64 { rt.trap(); ret 0; }",
+    ))
+    .expect("wasm trap");
+    let out = node(
+        &wasm,
+        "const fs=require('fs');\
+         WebAssembly.instantiate(fs.readFileSync(process.argv[1]))\
+         .then(r=>{try{r.instance.exports.main();process.exit(1)}\
+         catch(e){console.log(e instanceof WebAssembly.RuntimeError)}});",
+    );
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true");
+}
+
+#[test]
+fn interpreter_fails_closed_on_host_io() {
+    for body in [
+        r#"fs.open("/tmp/a", 0, 0);"#,
+        "net.tcp_listen(8080);",
+        r#"let n = os.exec_sh("true");"#,
+        "let n = os.syscall6(39, 0, 0, 0, 0, 0, 0);",
+    ] {
+        let src = format!("fn main() -> i64 {{ {} ret 0; }}", body);
+        let got = interpret_entry_with_hosts(&lower(&src), &HostRegistry::new());
+        assert!(got.is_err(), "{}: {:?}", body, got);
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod native {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn build(dir: &TempDir, src: &str) -> PathBuf {
+        let obj = compile_to_macho_arm64_bytes(&parse(src), ApplePlatform::MacOS)
+            .unwrap_or_else(|e| panic!("macho: {}\n{}", e, src));
+        link(dir, &obj, "")
+    }
+
+    fn run(src: &str) -> std::process::Output {
+        let dir = TempDir::new();
+        Command::new(build(&dir, src)).output().expect("run")
+    }
+
+    #[test]
+    fn io_output_matches_interpreter() {
+        let interp = interpret_entry_with_hosts(&lower(IO_SRC), &HostRegistry::new())
+            .expect("interp io");
+        let out = run(IO_SRC);
+        assert_eq!(interp.ret, InterpVal::Scalar(3));
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout, interp.stdout);
+    }
+
+    #[test]
+    fn os_env_exit_argv_and_exec() {
+        let dir = TempDir::new();
+        let out = Command::new(build(&dir, OS_SRC))
+            .env("WORD_CONF_VAR", "hello")
+            .env_remove("WORD_CONF_MISSING")
+            .output()
+            .expect("run os");
+        assert_eq!(out.status.code(), Some(42));
+        assert_eq!(out.stdout, b"hello\n");
+
+        let dir = TempDir::new();
+        let exe = build(
+            &dir,
+            r#"
+            fn main() -> i64 eff { os, io } {
+                let a: Slice<u8> = os.argv(2);
+                io.println(a);
+                ret os.argc();
+            }
+        "#,
+        );
+        let out = Command::new(exe).args(["x", "second"]).output().expect("run argv");
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout, b"second\n");
+
+        let out = run(r#"fn main() -> i64 eff { os } { ret os.exec_sh("exit 7"); }"#);
+        assert_eq!(out.status.code(), Some(7));
+    }
+
+    #[test]
+    fn trap_kills_the_process() {
+        let out = run(TRAP_SRC);
+        assert_eq!(out.status.code(), None, "{:?}", out.status);
+    }
+
+    #[test]
+    fn fs_round_trip_mode_and_negative_errno() {
+        let dir = TempDir::new();
+        let file = dir.0.join("out.txt");
+        let out = run(&format!(
+            r#"
+            fn main() -> i64 eff {{ fs }} {{
+                let missing: i64 = match fs.open("{dir}/absent", 0, 0) {{
+                    FileResult::Ok(f) => {{ let c = fs.close(f); 0 }},
+                    FileResult::Err(e) => e
+                }};
+                if missing != -2 {{ ret 1; }}
+                let wrote: i64 = match fs.open("{file}", 1537, 384) {{
+                    FileResult::Ok(f) => {{
+                        let n = fs.write(f, "HELLO_WORD");
+                        let c = fs.close(f);
+                        n + c
+                    }},
+                    FileResult::Err(e) => e
+                }};
+                if wrote != 10 {{ ret 2; }}
+                let buf: [u8; 32] = [0; 32];
+                let dest = slice.from_array(buf, 0, 32);
+                let got: i64 = match fs.open("{file}", 0, 0) {{
+                    FileResult::Ok(f) => {{
+                        let n = fs.read(f, dest);
+                        let c = fs.close(f);
+                        n + c
+                    }},
+                    FileResult::Err(e) => e
+                }};
+                if got != 10 || buf[0] != 72 || buf[9] != 68 {{ ret 3; }}
+                if fs.close(9999) != -9 {{ ret 4; }}
+                ret 42;
+            }}
+        "#,
+            dir = dir.0.display(),
+            file = file.display()
+        ));
+        assert_eq!(out.status.code(), Some(42), "{:?}", out.status);
+        assert_eq!(fs::read(&file).expect("written file"), b"HELLO_WORD");
+        let mode = fs::metadata(&file).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn net_loopback_and_refused_connection() {
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|l| l.local_addr())
+                .expect("ephemeral port")
+                .port()
+        };
+        let (port, closed) = (free_port(), free_port());
+        let out = run(&format!(
+            r#"
+            fn main() -> i64 eff {{ net, mem }} {{
+                let refused: i64 = match net.tcp_connect(2130706433, {closed}) {{
+                    TcpStreamResult::Ok(f) => {{ let c = net.close(f); 0 }},
+                    TcpStreamResult::Err(e) => e
+                }};
+                if refused != -61 {{ ret 6; }}
+                let buf: [u8; 16] = [0; 16];
+                let dest = slice.from_array(buf, 0, 16);
+                let rc: i64 = match net.tcp_listen({port}) {{
+                    TcpListenerResult::Ok(l) => {{
+                        let r1: i64 = match net.tcp_connect(2130706433, {port}) {{
+                            TcpStreamResult::Ok(c) => {{
+                                let r2: i64 = match net.tcp_accept(l) {{
+                                    TcpStreamResult::Ok(s) => {{
+                                        let sent = net.send(c, "PING");
+                                        let recvd = net.recv(s, dest);
+                                        let closed_s = net.close(s);
+                                        sent * 10 + recvd
+                                    }},
+                                    TcpStreamResult::Err(_) => 3
+                                }};
+                                let closed_c = net.close(c);
+                                r2
+                            }},
+                            TcpStreamResult::Err(_) => 2
+                        }};
+                        let closed_l = net.close(l);
+                        r1
+                    }},
+                    TcpListenerResult::Err(_) => 1
+                }};
+                if rc != 44 {{ ret 4; }}
+                if buf[0] != 80 || buf[3] != 71 {{ ret 5; }}
+                ret 55;
+            }}
+        "#,
+            port = port,
+            closed = closed
+        ));
+        assert_eq!(out.status.code(), Some(55), "{:?}", out.status);
     }
 }

@@ -410,6 +410,67 @@ impl Parser {
         }
     }
 
+    fn predeclare_types(&mut self) {
+        let mut aliases = Vec::new();
+        let mut declared = HashSet::new();
+        for (at, w) in self.tokens.windows(2).enumerate() {
+            let TokenKind::Ident(name) = &w[1].kind else {
+                continue;
+            };
+            if !matches!(w[0].kind, TokenKind::Struct | TokenKind::Enum | TokenKind::Type)
+                || !declared.insert(name.clone())
+                || self.aliases.contains_key(name)
+                || self.struct_names.contains(name)
+                || self.enum_names.contains(name)
+                || Type::from_contextual_numeric(name).is_some()
+                || is_builtin_os_result_enum(name)
+            {
+                continue;
+            }
+            match w[0].kind {
+                TokenKind::Struct => {
+                    self.struct_names.insert(name.clone());
+                }
+                TokenKind::Enum => {
+                    self.enum_names.insert(name.clone());
+                }
+                _ => aliases.push(at),
+            }
+        }
+        self.predeclare_aliases(aliases);
+    }
+
+    fn predeclare_aliases(&mut self, mut pending: Vec<usize>) {
+        if pending.is_empty() {
+            return;
+        }
+        let tokens = self.tokens.clone();
+        let (pos, counter, allow) = (self.pos, self.desugar_counter, self.allow_struct_lit);
+        loop {
+            let before = pending.len();
+            pending.retain(|&at| {
+                self.pos = at;
+                let parsed = self.parse_type_alias(false);
+                if self.tokens.len() != tokens.len() {
+                    self.tokens.clone_from(&tokens);
+                }
+                match parsed {
+                    Ok(a) if !has_named_array(&a.base) => {
+                        self.aliases.insert(a.name, (a.base, a.refinement));
+                        false
+                    }
+                    _ => true,
+                }
+            });
+            if pending.len() == before {
+                break;
+            }
+        }
+        self.pos = pos;
+        self.desugar_counter = counter;
+        self.allow_struct_lit = allow;
+    }
+
     pub fn parse_program(&mut self) -> Result<Program, String> {
         let mut imports = Vec::new();
         let mut uses = Vec::new();
@@ -421,6 +482,8 @@ impl Parser {
         let mut functions = Vec::new();
         let mut drops: Vec<DropDecl> = Vec::new();
         let mut extern_fns = Vec::new();
+
+        self.predeclare_types();
 
         while self.peek().kind != TokenKind::Eof {
             if self.peek().kind == TokenKind::Import {
@@ -468,6 +531,16 @@ impl Parser {
                 continue;
             }
 
+            if self.peek_contextual("opaque")
+                && self.peek_next().map(|t| &t.kind) == Some(&TokenKind::Struct)
+            {
+                self.advance();
+                let s = self.parse_struct(is_pub, true)?;
+                self.struct_names.insert(s.name.clone());
+                structs.push(s);
+                continue;
+            }
+
             match self.peek().kind {
                 TokenKind::Const => {
                     let c = self.parse_const(is_pub)?;
@@ -475,7 +548,7 @@ impl Parser {
                 }
                 TokenKind::Resource => resources.push(self.parse_resource(is_pub)?),
                 TokenKind::Struct => {
-                    let s = self.parse_struct(is_pub)?;
+                    let s = self.parse_struct(is_pub, false)?;
                     self.struct_names.insert(s.name.clone());
                     structs.push(s);
                 }
@@ -585,7 +658,7 @@ impl Parser {
         })
     }
 
-    fn parse_struct(&mut self, is_pub: bool) -> Result<StructDecl, String> {
+    fn parse_struct(&mut self, is_pub: bool, is_opaque: bool) -> Result<StructDecl, String> {
         let tok = self.expect(TokenKind::Struct)?;
         let (name, _) = self.expect_ident()?;
         let type_params = self.parse_type_params()?;
@@ -612,6 +685,17 @@ impl Parser {
             }
         }
         self.expect(TokenKind::RBrace)?;
+        let mut invariants = Vec::new();
+        while self.peek().kind == TokenKind::Inv {
+            let inv = self.advance();
+            if !is_opaque {
+                return Err(format!(
+                    "line {}:{}: `inv` requires an `opaque struct`, '{}' is not opaque",
+                    inv.span.line, inv.span.col, name
+                ));
+            }
+            invariants.push(self.parse_expr_no_struct()?);
+        }
         self.type_params.clear();
         Ok(StructDecl {
             is_pub,
@@ -619,6 +703,8 @@ impl Parser {
             name,
             fields,
             defaults,
+            is_opaque,
+            invariants,
             type_params,
             mono_origin: None,
             span: tok.span,
@@ -926,8 +1012,18 @@ impl Parser {
         let type_params = self.parse_type_params()?;
         self.type_params = type_params.clone();
         let params = self.parse_params()?;
-        let (ret_ty, ret_refinement) = self.parse_return_type()?;
-        self.parse_fn_tail(is_pub, fn_tok.span, name, type_params, params, ret_ty, ret_refinement)
+        let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type()?;
+        let mut f = self.parse_fn_tail(
+            is_pub,
+            fn_tok.span,
+            name,
+            type_params,
+            params,
+            ret_ty,
+            ret_refinement,
+        )?;
+        f.ret_ownership = ret_ownership;
+        Ok(f)
     }
 
     fn parse_params(&mut self) -> Result<Vec<Param>, String> {
@@ -981,9 +1077,28 @@ impl Parser {
         Ok(params)
     }
 
-    fn parse_return_type(&mut self) -> Result<(Type, Option<Expr>), String> {
+    fn parse_return_type(&mut self) -> Result<(Ownership, Type, Option<Expr>), String> {
+        let mut ownership = Ownership::Copy;
         let (ret_ty, ret_refinement) = if self.peek().kind == TokenKind::Arrow {
             self.advance();
+            if self.peek().kind == TokenKind::View {
+                self.advance();
+                ownership = Ownership::View;
+            } else if self.peek_contextual("inout")
+                && matches!(
+                    self.peek_next().map(|t| &t.kind),
+                    Some(
+                        TokenKind::Ident(_)
+                            | TokenKind::I64
+                            | TokenKind::Bool
+                            | TokenKind::LBracket
+                            | TokenKind::LParen
+                    )
+                )
+            {
+                self.advance();
+                ownership = Ownership::Inout;
+            }
             let (t, mut r) = self.parse_type_with_refinement()?;
             if self.peek().kind == TokenKind::LBrace && self.looks_like_refinement_brace() {
                 self.advance();
@@ -1001,7 +1116,7 @@ impl Parser {
         } else {
             (Type::Unit, None)
         };
-        Ok((ret_ty, ret_refinement))
+        Ok((ownership, ret_ty, ret_refinement))
     }
 
     fn parse_fn_tail(
@@ -1054,6 +1169,7 @@ impl Parser {
             name,
             params,
             ret_ty,
+            ret_ownership: Ownership::Copy,
             ret_refinement,
             effects,
             requires,
@@ -1138,7 +1254,13 @@ impl Parser {
             ));
         }
         let params = self.parse_params()?;
-        let (ret_ty, ret_refinement) = self.parse_return_type()?;
+        let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type()?;
+        if ret_ownership != Ownership::Copy {
+            return Err(format!(
+                "line {}:{}: extern \"C\" function '{}' cannot return a borrow",
+                span.line, span.col, name
+            ));
+        }
         let mut effects = Vec::new();
         let after_effects = self.pos;
         while self.peek().kind == TokenKind::Eff {
@@ -1277,6 +1399,11 @@ impl Parser {
                 "fs.open" => Type::Enum("FileResult".to_string()),
                 "net.tcp_listen" => Type::Enum("TcpListenerResult".to_string()),
                 "net.tcp_accept" | "net.tcp_connect" => Type::Enum("TcpStreamResult".to_string()),
+                "thread.spawn" => Type::Resource {
+                    name: "Thread".to_string(),
+                    state: "Running".to_string(),
+                },
+                "os.env" => Type::Slice(Box::new(Type::U8)),
                 _ => Type::Infer,
             },
             _ => Type::Infer,
@@ -2367,13 +2494,31 @@ impl Parser {
                     return self.parse_struct_lit(name, type_args, tok.span);
                 }
                 // Qualified intrinsic call `io.println(...)`, `os.syscall6(...)`, `mem.load_u8(...)`, etc.
-                if self.peek().kind == TokenKind::Dot && is_builtin_ns(&name) {
+                if self.peek().kind == TokenKind::Dot
+                    && (is_builtin_ns(&name) || self.intrinsic_call_ahead(&name))
+                {
                     let mut full = name;
                     while self.peek().kind == TokenKind::Dot {
                         self.advance();
                         let (sub, _) = self.expect_ident()?;
                         full.push('.');
                         full.push_str(&sub);
+                    }
+                    if self.peek().kind == TokenKind::ColonColon {
+                        let sep = self.advance();
+                        if !full.starts_with("mem.") || self.peek().kind != TokenKind::Lt {
+                            return Err(format!(
+                                "line {}:{}: unexpected `::` after '{}' (type arguments are only accepted on `mem.*` intrinsics)",
+                                sep.span.line, sep.span.col, full
+                            ));
+                        }
+                        type_args = self.parse_type_args()?;
+                        if self.peek().kind != TokenKind::LParen {
+                            return Err(format!(
+                                "line {}:{}: type arguments on '{}' must be followed by `(`",
+                                sep.span.line, sep.span.col, full
+                            ));
+                        }
                     }
                     if self.peek().kind == TokenKind::LParen {
                         let args = self.parse_call_args()?;
@@ -2417,6 +2562,12 @@ impl Parser {
                 tok.span.line, tok.span.col, other
             )),
         }
+    }
+
+    fn intrinsic_call_ahead(&self, name: &str) -> bool {
+        matches!(name, "thread" | "atomic" | "rt")
+            && matches!(self.kind_at(self.pos + 1), Some(TokenKind::Ident(_)))
+            && self.kind_at(self.pos + 2) == Some(&TokenKind::LParen)
     }
 
     fn finish_generic_path(
@@ -2779,6 +2930,15 @@ fn scan_generic_decls(tokens: &[Token]) -> (HashSet<String>, HashSet<String>) {
         }
     }
     (types, fns)
+}
+
+fn has_named_array(ty: &Type) -> bool {
+    match ty {
+        Type::NamedArray(..) => true,
+        Type::Array(e, _) | Type::Slice(e) => has_named_array(e),
+        Type::Generic { args, .. } => args.iter().any(has_named_array),
+        _ => false,
+    }
 }
 
 fn starts_with_ascii_upper(s: &str) -> bool {

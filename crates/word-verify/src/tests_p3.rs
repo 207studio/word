@@ -1,0 +1,348 @@
+use super::*;
+use word_ast::lexer::tokenize;
+use word_ast::parser::Parser;
+
+fn parse(src: &str) -> Program {
+    let tokens = tokenize(src).expect("tokenize");
+    Parser::new(tokens).parse_program().expect("parse")
+}
+
+fn diags_for(src: &str, target: &str) -> Vec<Diagnostic> {
+    let dir = std::env::temp_dir().join(format!("word_verify_p3_unused_{}", std::process::id()));
+    let mut cache = ProofCache::load(&dir.to_string_lossy());
+    let program = parse(src);
+    Verifier::new_for_target(&program, target).verify_program(&mut cache, false).diagnostics
+}
+
+fn summary(d: &[Diagnostic]) -> Vec<(&'static str, String)> {
+    d.iter().map(|x| (x.code, x.message.clone())).collect()
+}
+
+fn ok(src: &str) {
+    let d = diags_for(src, "linux-x64");
+    assert!(d.is_empty(), "expected a proof for:\n{}\ngot {:?}", src, summary(&d));
+}
+
+fn rejects(src: &str, code: &str) {
+    let d = diags_for(src, "linux-x64");
+    assert!(d.iter().any(|x| x.code == code), "expected {} for:\n{}\ngot {:?}", code, src, summary(&d));
+}
+
+const ALLOC: &str = "let p = mem.alloc(64); let s = slice.from_buf(p, 0, 64);";
+
+fn h1(decls: &str, ret: &str, body: &str) {
+    let src = format!("{decls} fn f(c: bool) {ret} eff {{ mem }} {{ {ALLOC} {body} }}");
+    rejects(&src, "E_USE_AFTER_FREE");
+}
+
+#[test]
+fn h1_freed_slices_cannot_escape_by_any_route() {
+    let holder = "struct H { d: Slice<u8> }";
+    let wrap = "enum O { S(Slice<u8>), N }";
+    let id = "fn id(x: Slice<u8>) -> Slice<u8> { ret x }";
+    let view = "fn use_it(view x: Slice<u8>) -> i64 { ret 0 }";
+    let ty = "-> Slice<u8>";
+    h1("", ty, "mem.free(p, 64); ret s");
+    h1(holder, "-> H", "mem.free(p, 64); ret H { d: s }");
+    h1(holder, ty, "let h = H { d: s }; mem.free(p, 64); ret h.d");
+    h1(wrap, "-> O", "mem.free(p, 64); ret O::S(s)");
+    h1(wrap, "-> i64", "let e = O::S(s); mem.free(p, 64); match e { O::S(x) => { ret slice.load_u8(x, 0) }, O::N => {} } ret 0");
+    h1(view, "-> i64", "mem.free(p, 64); ret use_it(s)");
+    h1(id, "-> u8", "let t = id(s); mem.free(p, 64); ret slice.load_u8(t, 0)");
+    h1(id, ty, "mem.free(p, 64); ret id(s)");
+    h1("", "-> u8", "if c { mem.free(p, 64) } ret slice.load_u8(s, 0)");
+    h1("", "", "while c inv 0 <= 0 dec 1 { let x = slice.load_u8(s, 0); mem.free(p, 64); break }  let y = slice.load_u8(s, 1)");
+    h1("", "-> u8", "mem.free(p, 64); p = mem.alloc(64); ret slice.load_u8(s, 0)");
+    h1("", "-> u8", "let t = slice.sub(s, 0, 8); mem.free(p, 64); ret slice.load_u8(t, 0)");
+    h1("", "-> u8", "let t = s; mem.free(p, 64); ret slice.load_u8(t, 0)");
+    h1("", ty, "let t = match c { true => s, false => s }; mem.free(p, 64); ret t");
+    h1(holder, "-> u8", "let h = H { d: slice.from_str(\"a\") }; h.d = s; mem.free(p, 64); ret slice.load_u8(h.d, 0)");
+}
+
+#[test]
+fn h1_borrows_stored_into_parameters_are_checked_on_return() {
+    rejects(
+        "struct H { d: Slice<u8> } fn f(h: H) eff { mem } { let p = mem.alloc(8); h.d = slice.from_buf(p, 0, 8); mem.free(p, 8) }",
+        "E_USE_AFTER_FREE",
+    );
+    rejects(
+        "struct H { d: Slice<u8> } fn put(h: H, x: Slice<u8>) { h.d = x } fn f(h: H) eff { mem } { let p = mem.alloc(8); put(h, slice.from_buf(p, 0, 8)); mem.free(p, 8) }",
+        "E_USE_AFTER_FREE",
+    );
+}
+
+#[test]
+fn h1_use_before_free_and_copied_scalars_stay_legal() {
+    ok("fn f() -> u8 eff { mem } { let p = mem.alloc(64); let s = slice.from_buf(p, 0, 64); let x = slice.load_u8(s, 0); mem.free(p, 64); ret x }");
+    ok("fn f() eff { mem } { let p = mem.alloc(8); let s = slice.from_buf(p, 0, 8); let x = slice.load_u8(s, 0); mem.free(p, 8); p = mem.alloc(8); let t = slice.from_buf(p, 0, 8); let y = slice.load_u8(t, 0); mem.free(p, 8) }");
+    ok("fn f(n: i64) req n >= 0 eff { mem } { let i = 0; while i < n inv i >= 0 && i <= n dec n - i { let p = mem.alloc(8); let s = slice.from_buf(p, 0, 8); let x = slice.load_u8(s, 0); mem.free(p, 8); i = i + 1 } }");
+}
+
+#[test]
+fn h2_only_an_owned_buffer_with_its_capacity_is_freed_without_raw_mem() {
+    let denied = [
+        "fn f() eff { mem } { let p = mem.alloc(64); let q = p; mem.free(q, 64) }",
+        "fn f() -> u8 eff { mem } { let p = mem.alloc(64); let s = slice.from_buf(p, 0, 64); let q = p; mem.free(q, 64); ret slice.load_u8(s, 0) }",
+        "fn f() eff { mem } { mem.free(4096, 64) }",
+        "fn f(p: i64) eff { mem } { mem.free(p, 64) }",
+        "struct H { p: i64 } fn f(h: H) eff { mem } { mem.free(h.p, 64) }",
+        "fn f() eff { mem } { let p = mem.alloc(64); mem.free(p, 32) }",
+        "fn f(n: i64) req n > 0 && n < 100 eff { mem } { let p = mem.alloc(n); mem.free(p, 64) }",
+        "fn f() eff { mem } { let p = mem.alloc(64); p = 4096; mem.free(p, 64) }",
+        "fn f(p: i64, c: bool) eff { mem } { if c { let p = mem.alloc(8) } mem.free(p, 8) }",
+        "fn f(c: bool) eff { mem } { let p = mem.alloc(8); let q = mem.alloc(8); if c { p = q } mem.free(p, 8) }",
+        "fn set(inout x: i64) { x = 4096 } fn f() eff { mem } { let p = mem.alloc(8); set(p); mem.free(p, 8) }",
+        "fn f(p: i64) eff { mem } { if true { let p = mem.alloc(8) } let s = slice.from_buf(p, 0, 8) }",
+    ];
+    for src in denied {
+        let d = diags_for(src, "linux-x64");
+        assert!(!d.is_empty(), "accepted: {src}");
+    }
+    for src in &denied[..8] {
+        rejects(src, "E_EFFECT_DENIED");
+    }
+    ok("fn f(n: i64) req n > 0 && n < 100 eff { mem } { let p = mem.alloc(n); mem.free(p, n) }");
+    ok("fn f(p: i64) eff { mem, raw_mem } { mem.free(p, 64) }");
+    rejects(
+        "fn f() -> u8 eff { mem, raw_mem } { let p = mem.alloc(64); let s = slice.from_buf(p, 0, 64); let q = p; mem.free(q, 64); ret slice.load_u8(s, 0) }",
+        "E_USE_AFTER_FREE",
+    );
+}
+
+#[test]
+fn h3_syscall6_needs_raw_mem() {
+    let body = "{ ret os.syscall6(39, 0, 0, 0, 0, 0, 0) }";
+    rejects(&format!("fn f() -> i64 eff {{ os }} {body}"), "E_EFFECT_DENIED");
+    ok(&format!("fn f() -> i64 eff {{ os, raw_mem }} {body}"));
+}
+
+#[test]
+fn raw_memory_intrinsics_are_typed_and_gated() {
+    let fx = "eff { mem, raw_mem }";
+    ok(&format!("struct P {{ a: i64, b: u8 }} fn f(p: i64) {fx} {{ mem.put::<P>(p, 0, P {{ a: 1, b: 2 }}); let x = mem.copy::<P>(p, 0); let y: u8 = x.b; let z = mem.take::<i64>(p, 16); mem.move_bytes(p, 0, p, 8, 8) }}"));
+    ok(&format!("fn f(p: i64) -> u8 req p > 0 {fx} {{ let s = mem.slice::<u8>(p, 0, 4); ret slice.load_u8(s, 3) }}"));
+    rejects(&format!("fn f(p: i64) -> u8 {fx} {{ let s = mem.slice::<u8>(p, 0, 4); ret slice.load_u8(s, 4) }}"), "E_SLICE_BOUNDS");
+    rejects("fn f(p: i64) eff { mem } { let x = mem.take::<i64>(p, 0) }", "E_EFFECT_DENIED");
+    rejects(&format!("fn f(p: i64, o: i64) {fx} {{ let x = mem.take::<i64>(p, o) }}"), "E_MEM_BOUNDS_UNPROVEN");
+    rejects(&format!("fn f(p: i64) {fx} {{ let s = mem.slice::<u8>(p, 0, 0 - 1) }}"), "E_MEM_BOUNDS_UNPROVEN");
+    rejects(&format!("fn f(p: i64) {fx} {{ let s = mem.slice::<u8>(p, 0, 268435457) }}"), "E_MEM_BOUNDS_UNPROVEN");
+    rejects(&format!("fn f(p: i64, x: Slice<u8>) {fx} {{ mem.put::<Slice<u8>>(p, 0, x) }}"), "E_STACK_ESCAPE");
+    rejects(&format!("struct H {{ s: Slice<u8> }} fn f(p: i64) {fx} {{ let h = mem.take::<H>(p, 0) }}"), "E_STACK_ESCAPE");
+    rejects(&format!("resource Fd [Open] struct G {{ h: Fd@Open }} fn f(p: i64) {fx} {{ let h = mem.take::<G>(p, 0) }}"), "E_RESOURCE_LEAK");
+    ok(&format!("resource Fd [Open] struct G {{ h: Fd@Open }} drop G(self) {{ let h: Fd@Open = self.h; consume h }} fn f(p: i64) {fx} {{ let g = mem.take::<G>(p, 0) }}"));
+    rejects(&format!("struct B {{ n: i64 }} drop B(self) {{}} fn f(p: i64) {fx} {{ let x = mem.copy::<B>(p, 0) }}"), "E_COPY_MOVE_ONLY");
+    ok(&format!("struct B {{ n: i64 }} drop B(self) {{}} fn f(p: i64) {fx} {{ let b = B {{ n: 1 }}; mem.put::<B>(p, 0, b) }}"));
+    rejects(&format!("struct B {{ n: i64 }} drop B(self) {{}} fn f(p: i64) {fx} {{ let b = B {{ n: 1 }}; mem.put::<B>(p, 0, b); let c = b }}"), "E_USE_AFTER_MOVE");
+    rejects(&format!("fn f(p: i64) {fx} {{ mem.put::<i64>(p, 0, 1.5) }}"), "E_TYPE_MISMATCH");
+    rejects(&format!("fn f(p: i64) {fx} {{ let x = mem.take(p, 0) }}"), "E_ARITY_MISMATCH");
+    rejects(&format!("fn f(p: i64) {fx} {{ let x = mem.place::<i64>(p, 0) }}"), "E_STACK_ESCAPE");
+    rejects(&format!("fn f() {fx} {{ mem.bogus() }}"), "E_UNKNOWN_FN");
+    ok("fn f() -> i64 ens ret == 8 { ret mem.size_of::<i64>() }");
+    ok("fn f() -> i64 ens ret == 1 { ret mem.size_of::<u8>() }");
+    ok("struct P { a: i64, b: i64 } fn f(n: i64) -> i64 req n >= 0 && n < 1000 ens ret == n * 16 { ret n * mem.size_of::<P>() }");
+    ok("fn f() -> i64 eff { mem } { let p = mem.alloc(8); let r: i64 = p; mem.free(p, 8); ret r }");
+    ok("fn f() ens 1 == 1 eff { mem } { let p = mem.alloc(8); if p <= 0 { let z = 1 / 0 } mem.free(p, 8) }");
+}
+
+#[test]
+fn atomics_need_sync_and_raw_mem() {
+    let body = "{ atomic.store(p, 0, 1); let a = atomic.load(p, 0); let b = atomic.cas(p, 0, 1, 2); let c = atomic.fetch_add(p, 8, 1) }";
+    ok(&format!("fn f(p: i64) eff {{ sync, raw_mem }} {body}"));
+    rejects(&format!("fn f(p: i64) eff {{ raw_mem }} {body}"), "E_EFFECT_DENIED");
+    rejects(&format!("fn f(p: i64) eff {{ sync }} {body}"), "E_EFFECT_DENIED");
+    rejects("fn f(p: i64, o: i64) eff { sync, raw_mem } { let a = atomic.load(p, o) }", "E_MEM_BOUNDS_UNPROVEN");
+}
+
+#[test]
+fn os_environment_and_exit() {
+    ok("fn f() -> i64 eff { os } { let v = os.env(\"HOME\"); ret slice.len(v) }");
+    ok("fn f() -> i64 ens ret >= -1 eff { os } { ret os.env_len(\"HOME\") }");
+    rejects("fn f() eff { os } { let v = os.env(\"\") }", "E_SLICE_BOUNDS");
+    rejects("fn f(k: Slice<u8>) eff { os } { let n = os.env_len(k) }", "E_SLICE_BOUNDS");
+    ok("fn f(k: Slice<u8>) req k.len > 0 && k.len < 256 eff { os } { let n = os.env_len(k) }");
+    rejects("fn f() eff { os, mem } { let v = os.env(\"A\"); slice.store_u8(v, 0, 1) }", "E_VIEW_MUTATE");
+    rejects("fn g() -> Slice<u8> eff { os } { ret os.env(\"A\") } fn f() eff { os, mem } { let v = g(); if v.len > 0 { slice.store_u8(v, 0, 1) } }", "E_VIEW_MUTATE");
+    rejects("fn f() { os.exit(1) }", "E_EFFECT_DENIED");
+}
+
+#[test]
+fn trap_and_exit_end_the_path() {
+    ok("fn f() -> i64 { rt.trap() }");
+    ok("fn f() -> i64 eff { os } { os.exit(3) }");
+    ok("fn f(x: i64) -> i64 ens ret > 0 { if x <= 0 { rt.trap() } ret x }");
+    ok("fn f(x: i64) -> i64 eff { os } ens ret == 1 { if x != 1 { os.exit(1) } ret x }");
+    ok("enum O { S(i64), N } fn f(o: O) -> i64 { let v = match o { O::S(x) => x, O::N => { rt.trap() } }; ret v }");
+    ok("enum O { S(i64), N } fn f(o: O) -> i64 ens ret == 1 { match o { O::S(x) => { rt.trap() }, O::N => {} } ret 1 }");
+    ok("struct B { n: i64 } drop B(self) {} fn take(own b: B) {} fn f(c: bool) { let b = B { n: 1 }; if c { rt.trap() } take(b) }");
+    ok("resource Fd [Open] fn close(own h: Fd@Open) { consume h } fn f(own h: Fd@Open, c: bool) { if c { rt.trap() } close(h) }");
+    ok("fn f(c: bool) eff { mem } { let p = mem.alloc(8); if c { mem.free(p, 8); rt.trap() } let s = slice.from_buf(p, 0, 8); mem.free(p, 8) }");
+    rejects("fn f(c: bool) -> i64 ens ret > 0 { if c { rt.trap() } ret 0 }", "E_POSTCOND_FAIL");
+    rejects("fn f(n: i64) req n >= 0 { let i = 0; while i < n inv i >= 0 dec n - i { rt.trap() } let z = 1 / (i - i) }", "E_DIV_BY_ZERO");
+    rejects("fn f(n: i64) { let i = 0; while i < n inv i >= 0 && i <= n dec n - i { if i > 5 { rt.trap() } i = i + 1 } let z = 1 / 0 }", "E_DIV_BY_ZERO");
+    rejects("fn g() -> i64 { rt.trap() } fn f() -> i64 { let a = g(); ret 1 / 0 }", "E_DIV_BY_ZERO");
+    rejects("fn f(c: bool) -> i64 { if c { rt.trap() } }", "E_MISSING_RETURN");
+}
+
+#[test]
+fn old_refers_to_the_entry_value() {
+    ok("fn inc(inout x: i64) req x < 100 ens x == old(x) + 1 { x = x + 1 } fn f() -> i64 ens ret == 6 { let a = 5; inc(a); ret a }");
+    ok("struct C { n: i64 } fn bump(inout c: C) req c.n >= 0 && c.n < 10 ens c.n == old(c.n) + 1 { c.n = c.n + 1 } fn f() -> i64 ens ret == 2 { let c = C { n: 0 }; bump(c); bump(c); ret c.n }");
+    ok("fn f(x: i64) -> i64 req x < 10 ens ret == old(x) + 1 { x = x + 1; ret x }");
+    rejects("fn inc(inout x: i64) req x < 100 ens x == old(x) + 2 { x = x + 1 }", "E_POSTCOND_FAIL");
+    rejects("fn inc(inout x: i64) req x < 100 ens x == old(x) + 1 { x = x + 1 } fn f() -> i64 ens ret == 5 { let a = 5; inc(a); ret a }", "E_POSTCOND_FAIL");
+    rejects("fn f(x: i64) req old(x) > 0 {}", "E_OLD_POSITION");
+    rejects("fn f(x: i64) { let y = old(x) }", "E_OLD_POSITION");
+    rejects("fn f(x: i64) ens old(x + 1) > 0 {}", "E_OLD_POSITION");
+    rejects("fn f(x: i64) ens old(old(x)) > 0 {}", "E_OLD_POSITION");
+    ok("fn old(x: i64) -> i64 { ret x } fn f() -> i64 { ret old(1) }");
+}
+
+#[test]
+fn target_table() {
+    let cases: [(&str, &str, &[&str]); 11] = [
+        ("io", "io.println(\"x\")", &["wasm32", "baremetal-x64"]),
+        ("clock", "let t = clock.now_ns()", &["wasm32", "baremetal-x64"]),
+        ("mem", "let p = mem.alloc(8); mem.free(p, 8)", &["baremetal-x64"]),
+        ("mem, raw_mem", "let x = mem.take::<i64>(64, 0)", &[]),
+        ("sync, raw_mem", "let x = atomic.load(64, 0)", &[]),
+        ("fs", "let r = fs.close(1)", &["wasm32", "baremetal-x64"]),
+        ("os", "let n = os.argc()", &["windows-x64", "wasm32", "baremetal-x64"]),
+        ("os", "let n = os.env_len(\"A\")", &["wasm32", "baremetal-x64"]),
+        ("os", "os.exit(0)", &["wasm32", "baremetal-x64"]),
+        ("os", "let n = os.exec_sh(\"a\")", &["ios-arm64", "windows-x64", "wasm32", "baremetal-x64"]),
+        ("os, raw_mem", "let n = os.syscall6(1, 0, 0, 0, 0, 0, 0)", &["macos-arm64", "ios-arm64", "windows-x64", "wasm32", "baremetal-x64"]),
+    ];
+    let targets = ["linux-x64", "linux-arm64", "android-arm64", "macos-arm64", "ios-arm64", "windows-x64", "wasm32", "baremetal-x64"];
+    for (eff, body, no) in cases {
+        let src = format!("fn f() eff {{ {eff} }} {{ {body} }}");
+        for target in targets {
+            let unsupported = diags_for(&src, target).iter().any(|d| d.code == "E_TARGET_UNSUPPORTED");
+            assert_eq!(unsupported, no.contains(&target), "{body} on {target}");
+        }
+    }
+    for target in targets {
+        for name in ["rt.trap", "mem.size_of", "mem.move_bytes"] {
+            assert!(intrinsics::target_supports(name, target));
+        }
+        for name in ["net.send", "fs.open"] {
+            assert_eq!(intrinsics::target_supports(name, target), !matches!(target, "wasm32" | "baremetal-x64"));
+        }
+    }
+}
+
+fn workspace(crates: &[(&str, &str)]) -> Program {
+    let mut all = Program::default();
+    for (name, src) in crates {
+        let mut p = parse(src);
+        for f in &mut p.functions {
+            f.crate_name = name.to_string();
+        }
+        for s in &mut p.structs {
+            s.crate_name = name.to_string();
+        }
+        for d in &mut p.drops {
+            d.crate_name = name.to_string();
+        }
+        all.functions.append(&mut p.functions);
+        all.structs.append(&mut p.structs);
+        all.drops.append(&mut p.drops);
+    }
+    all
+}
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+const LIB: &str = "
+pub struct Buf { p: i64 }
+drop Buf(self) eff { mem, raw_mem } { mem.free(self.p, 8) }
+pub fn make() -> Buf eff { mem, raw_mem, diverge } { ret Buf { p: mem.alloc(8) } }
+pub fn peek(view b: Buf) -> i64 eff { mem, raw_mem } { ret mem.copy::<i64>(b.p, 0) }
+";
+
+const APP: &str = "pub fn run() -> i64 eff { mem } { let b = make(); ret peek(b) }";
+
+fn run_workspace(lib: &str, app: &str, sealed: &[&str]) -> Vec<Diagnostic> {
+    let program = workspace(&[("lib", lib), ("app", app)]);
+    let budgets = BTreeMap::from([
+        ("lib".to_string(), set(&["mem", "raw_mem"])),
+        ("app".to_string(), set(&["mem"])),
+    ]);
+    let mut policy = CrateCapPolicy::from_budgets(budgets);
+    if !sealed.is_empty() {
+        policy.sealed.insert("lib".to_string(), set(sealed));
+    }
+    let dir = std::env::temp_dir().join(format!("word_verify_p3_ws_{}", std::process::id()));
+    let mut cache = ProofCache::load(&dir.to_string_lossy());
+    Verifier::new(&program).with_cap_policy(policy).verify_program(&mut cache, false).diagnostics
+}
+
+#[test]
+fn sealed_effects_stop_at_the_crate_boundary() {
+    let sealed = run_workspace(LIB, APP, &["raw_mem", "diverge"]);
+    assert!(sealed.is_empty(), "{:?}", summary(&sealed));
+    let open = run_workspace(LIB, APP, &[]);
+    assert!(open.iter().any(|d| d.code == "E_EFFECT_DENIED" && d.function == "run"), "{:?}", summary(&open));
+    assert!(open.iter().any(|d| d.code == "E_CAP_BUDGET_EXCEEDED"), "{:?}", summary(&open));
+    let inside = run_workspace(
+        "pub fn a() -> i64 eff { mem, raw_mem } { ret mem.copy::<i64>(8, 0) } fn b() -> i64 eff { mem } { ret a() }",
+        "pub fn run() {}",
+        &["raw_mem"],
+    );
+    assert!(inside.iter().any(|d| d.code == "E_EFFECT_DENIED" && d.function == "b"), "{:?}", summary(&inside));
+}
+
+#[test]
+fn sealing_never_makes_effectful_code_look_pure() {
+    let lib = "pub fn spin() eff { diverge } { while true {} }";
+    let d = run_workspace(lib, "pub fn run() {}", &["diverge"]);
+    assert!(d.iter().any(|x| x.code == "E_SEAL_PURE"), "{:?}", summary(&d));
+    let private = run_workspace("fn spin() eff { diverge } { while true {} }", "pub fn run() {}", &["diverge"]);
+    assert!(private.is_empty(), "{:?}", summary(&private));
+}
+
+#[test]
+fn audit_reports_seals_and_direct_raw_mem_crates() {
+    let program = workspace(&[("lib", LIB), ("app", APP)]);
+    let budgets = BTreeMap::from([("app".to_string(), set(&["mem"]))]);
+    let sealed = BTreeMap::from([("lib".to_string(), set(&["raw_mem", "diverge"]))]);
+    let report = audit_program_effects_sealed(&program, &budgets, &sealed);
+    assert!(report.is_clean(), "{:?}", report.violations);
+    assert_eq!(report.raw_mem_crates, set(&["lib"]));
+    assert_eq!(report.crates["lib"].sealed, set(&["raw_mem", "diverge"]));
+    assert!(!report.crates["app"].transitive_effects.contains("raw_mem"));
+    let open = audit_program_effects(&program, &budgets);
+    assert!(open.violations.iter().any(|v| v.effect == "raw_mem"));
+}
+
+#[test]
+fn h1_loops_breaks_and_element_stores() {
+    let denied = [
+        "fn f(n: i64) req n >= 0 && n < 9 eff { mem } { let t = slice.from_str(\"a\"); let i = 0; while i < n inv i >= 0 && i <= n dec n - i { let p = mem.alloc(8); if t.len > 0 { let x = slice.load_u8(t, 0) } t = slice.from_buf(p, 0, 8); mem.free(p, 8); i = i + 1 } }",
+        "fn f(c: bool) -> Slice<u8> eff { mem } { let p = mem.alloc(8); let t = slice.from_str(\"a\"); while c inv 0 <= 0 dec 0 { t = slice.from_buf(p, 0, 8); break } mem.free(p, 8); ret t }",
+        "fn f(out: Slice<Slice<u8>>) req out.len > 0 eff { mem } { let p = mem.alloc(8); out[0] = slice.from_buf(p, 0, 8); mem.free(p, 8) }",
+        "fn f(out: Slice<Slice<u8>>) req out.len > 0 eff { mem } { let p = mem.alloc(8); slice.set(out, 0, slice.from_buf(p, 0, 8)); mem.free(p, 8) }",
+        "fn put(out: Slice<Slice<u8>>, x: Slice<u8>) req out.len > 0 eff { mem } { out[0] = x } fn f(out: Slice<Slice<u8>>) req out.len > 0 eff { mem } { let p = mem.alloc(8); put(out, slice.from_buf(p, 0, 8)); mem.free(p, 8) }",
+        "struct In { d: Slice<u8> } struct H { i: In } fn f() -> u8 eff { mem } { let p = mem.alloc(8); let h = H { i: In { d: slice.from_str(\"a\") } }; h.i.d = slice.from_buf(p, 0, 8); mem.free(p, 8); ret slice.load_u8(h.i.d, 0) }",
+        "struct H { d: Slice<u8> } fn mk(x: Slice<u8>) -> H { ret H { d: x } } fn f() -> u8 eff { mem } { let p = mem.alloc(8); let h = mk(slice.from_buf(p, 0, 8)); let c = h; mem.free(p, 8); ret slice.load_u8(c.d, 0) }",
+        "enum O { S(Slice<u8>), N } fn mk(x: Slice<u8>) -> O { ret O::S(x) } fn f() -> u8 eff { mem } { let p = mem.alloc(8); let e = mk(slice.from_buf(p, 0, 8)); mem.free(p, 8); match e { O::S(x) => { ret slice.load_u8(x, 0) }, O::N => {} } ret 0 }",
+        "fn rel(p: i64) eff { mem, raw_mem } { mem.free(p, 8) } fn f() -> u8 eff { mem, raw_mem } { let p = mem.alloc(8); let s = slice.from_buf(p, 0, 8); rel(p); ret slice.load_u8(s, 0) }",
+    ];
+    for src in denied {
+        rejects(src, "E_USE_AFTER_FREE");
+    }
+}
+
+#[test]
+fn h2_match_allocations_stay_owned_and_aliased_arms_do_not() {
+    let head = "enum O { A, B } fn f(o: O) eff { mem } { let q = mem.alloc(8); let p: i64 = match o { O::A => { mem.alloc(8) }, O::B => { ";
+    ok(&format!("{head}mem.alloc(8) }} }}; mem.free(p, 8); mem.free(q, 8) }}"));
+    rejects(&format!("{head}q }} }}; mem.free(p, 8) }}"), "E_EFFECT_DENIED");
+}
+
+#[test]
+fn h2_capacity_survives_branches_that_agree() {
+    ok("fn f(c: bool) eff { mem } { let p = mem.alloc(8); if c { mem.free(p, 8); p = mem.alloc(16) } else { mem.free(p, 8); p = mem.alloc(16) } mem.free(p, 16) }");
+    rejects("fn f(c: bool) eff { mem } { let p = mem.alloc(8); if c { mem.free(p, 8); p = mem.alloc(16) } mem.free(p, 16) }", "E_EFFECT_DENIED");
+}

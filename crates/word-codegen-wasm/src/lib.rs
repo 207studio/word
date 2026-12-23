@@ -1,5 +1,6 @@
 mod abi;
 mod num;
+mod runtime;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -16,30 +17,13 @@ const WASM_RODATA_BASE: i32 = 65536;
 pub struct CodegenWasm;
 
 fn is_forbidden_wasm_intrinsic(kind: IntrinsicKind) -> bool {
-    matches!(
-        kind,
-        IntrinsicKind::IoWriteStr
-            | IntrinsicKind::IoWrite
-            | IntrinsicKind::IoPrintI64
-            | IntrinsicKind::IoPrintln
-            | IntrinsicKind::ClockNowNs
-            | IntrinsicKind::MemAlloc
-            | IntrinsicKind::MemFree
-            | IntrinsicKind::OsArgc
-            | IntrinsicKind::OsArgv
-            | IntrinsicKind::OsExecSh
-            | IntrinsicKind::FsOpen
-            | IntrinsicKind::FsRead
-            | IntrinsicKind::FsWrite
-            | IntrinsicKind::FsClose
-            | IntrinsicKind::NetTcpListen
-            | IntrinsicKind::NetTcpAccept
-            | IntrinsicKind::NetTcpConnect
-            | IntrinsicKind::NetSend
-            | IntrinsicKind::NetRecv
-            | IntrinsicKind::NetClose
-            | IntrinsicKind::HwOut
-            | IntrinsicKind::HwIn
+    kind != IntrinsicKind::Trap && runtime::param_count(kind).is_none()
+}
+
+fn unsupported(what: &str) -> String {
+    format!(
+        "wasm: E_TARGET_UNSUPPORTED: {} is not supported on wasm32 target",
+        what
     )
 }
 
@@ -49,6 +33,7 @@ struct ModuleEnv {
     ret1_global: Option<u32>,
     imports: BTreeMap<String, (u32, IrExtern)>,
     func_count: u32,
+    helpers: BTreeMap<IntrinsicKind, u32>,
 }
 
 impl ModuleEnv {
@@ -251,10 +236,10 @@ impl CodegenWasm {
 fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     for &kind in &module.used_intrinsics {
         if is_forbidden_wasm_intrinsic(kind) {
-            return Err(format!(
-                "wasm: POSIX/OS/hardware intrinsic '{:?}' is not supported on wasm32 target",
+            return Err(unsupported(&format!(
+                "POSIX/OS/thread/hardware intrinsic '{:?}'",
                 kind
-            ));
+            )));
         }
     }
 
@@ -306,7 +291,11 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
             .functions
             .iter()
             .any(|f| f.is_extern_c && abi::export_has_pointer(f));
-    let needs_memory = pointer_abi || !data_buf.is_empty() || module_uses_memory(module);
+    let used_helpers = runtime::used_helpers(module);
+    let needs_memory = pointer_abi
+        || !data_buf.is_empty()
+        || !used_helpers.is_empty()
+        || module_uses_memory(module);
     let needs_slice_ret = module.has_slice_return();
     let sp_global = if needs_memory { Some(0) } else { None };
     let ret1_global = if needs_slice_ret {
@@ -315,12 +304,32 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         None
     };
 
+    let heap = if used_helpers.contains_key(&IntrinsicKind::MemAlloc)
+        || used_helpers.contains_key(&IntrinsicKind::MemFree)
+    {
+        let data_end = i32::try_from(data_buf.len())
+            .ok()
+            .and_then(|len| WASM_RODATA_BASE.checked_add(len))
+            .ok_or_else(|| "wasm: .rodata address overflow".to_string())?;
+        let top_global = u32::from(sp_global.is_some()) + u32::from(ret1_global.is_some());
+        Some(runtime::Heap::place(data_end, top_global)?)
+    } else {
+        None
+    };
+    let helper_base = imports.len() + module.functions.len();
+    let helpers = used_helpers
+        .keys()
+        .enumerate()
+        .map(|(i, &kind)| (kind, (helper_base + i) as u32))
+        .collect();
+
     let env = ModuleEnv {
         str_addrs,
         sp_global,
         ret1_global,
         imports,
         func_count: module.functions.len() as u32,
+        helpers,
     };
 
     let mut compiled_bodies = Vec::with_capacity(module.functions.len());
@@ -339,6 +348,14 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
             params: vec![abi::VAL_I64; func.abi_param_count()],
             results: vec![abi::VAL_I64],
         }));
+    }
+
+    for (&kind, &params) in &used_helpers {
+        fn_type_indices.push(types.intern(abi::Sig {
+            params: vec![abi::VAL_I64; params],
+            results: vec![abi::VAL_I64],
+        }));
+        compiled_bodies.push(runtime::helper_body(kind, heap.as_ref())?);
     }
 
     let mut exports: Vec<(&str, u8, u32)> = Vec::new();
@@ -399,7 +416,10 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     emit_section(&mut wasm, 3, &func_sec);
 
     if needs_memory {
-        let total_bytes = (WASM_RODATA_BASE as usize).saturating_add(data_buf.len());
+        let total_bytes = match &heap {
+            Some(h) => h.start as usize,
+            None => (WASM_RODATA_BASE as usize).saturating_add(data_buf.len()),
+        };
         let min_pages = total_bytes.div_ceil(65536).max(2) as u32;
         let mut mem_sec = Vec::new();
         write_uleb(&mut mem_sec, 1);
@@ -408,7 +428,9 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         emit_section(&mut wasm, 5, &mem_sec);
     }
 
-    let global_count = u32::from(sp_global.is_some()) + u32::from(ret1_global.is_some());
+    let global_count = u32::from(sp_global.is_some())
+        + u32::from(ret1_global.is_some())
+        + u32::from(heap.is_some());
     if global_count > 0 {
         let mut glob_sec = Vec::new();
         write_uleb(&mut glob_sec, global_count);
@@ -424,6 +446,11 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
             glob_sec.push(0x01);
             glob_sec.push(0x42);
             write_sleb(&mut glob_sec, 0);
+            glob_sec.push(0x0b);
+        }
+        if let Some(h) = &heap {
+            glob_sec.extend_from_slice(&[0x7f, 0x01, 0x41]);
+            write_sleb(&mut glob_sec, i64::from(h.start));
             glob_sec.push(0x0b);
         }
         emit_section(&mut wasm, 6, &glob_sec);
@@ -1009,12 +1036,33 @@ fn emit_inst(
                 emit_local_set(out, layout.local(*dl)?);
             }
         }
-        Inst::Intrinsic { kind, .. } => {
-            return Err(format!(
-                "wasm: POSIX/OS/hardware intrinsic '{:?}' is not supported on wasm32 target",
-                kind
-            ));
+        Inst::Intrinsic {
+            kind: IntrinsicKind::Trap,
+            ..
+        } => out.push(0x00),
+        Inst::Intrinsic {
+            dst,
+            dst_len,
+            kind,
+            args,
+        } => {
+            let index = *env.helpers.get(kind).ok_or_else(|| {
+                unsupported(&format!("POSIX/OS/thread/hardware intrinsic '{:?}'", kind))
+            })?;
+            if runtime::param_count(*kind) != Some(args.len()) || dst_len.is_some() {
+                return Err(format!("wasm: malformed intrinsic '{:?}'", kind));
+            }
+            for &arg in args {
+                emit_local_get(out, layout.local(arg)?);
+            }
+            out.push(0x10);
+            write_uleb(out, index);
+            match dst {
+                Some(d) => emit_local_set(out, layout.local(*d)?),
+                None => out.push(0x1a),
+            }
         }
+        Inst::FuncAddr { .. } => return Err(unsupported("taking a function address")),
     }
     Ok(())
 }
@@ -1106,6 +1154,9 @@ fn write_sleb(out: &mut Vec<u8>, mut val: i64) {
 
 #[cfg(test)]
 mod matrix_tests;
+
+#[cfg(test)]
+mod runtime_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1379,7 +1430,6 @@ mod tests {
             "fn main() -> i64 { let r = os.exec_sh(\"true\"); ret r; }",
             "fn main() -> i64 { let fd = fs.open(\"/tmp/x\", 0, 0); ret fd; }",
             "fn main() -> i64 { let fd = net.tcp_listen(8080); ret fd; }",
-            "fn main() -> i64 { let p = mem.alloc(64); mem.free(p, 64); ret 0; }",
             "fn main() -> i64 { hw.out(1, 2); ret 0; }",
             "fn main() -> i64 { ret hw.rdtsc(); }",
         ] {

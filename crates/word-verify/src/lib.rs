@@ -1,10 +1,17 @@
 pub mod cap;
+mod borrow;
 mod consts;
 pub mod diag;
 mod expr;
 mod interval;
+mod intrinsics;
+mod invariant;
+mod projection;
+mod shadow;
+mod thread;
 mod items;
 mod numeric;
+mod old;
 mod own;
 mod slice;
 mod smt_bridge;
@@ -15,7 +22,7 @@ mod summary;
 mod termination;
 
 pub use cap::{
-    audit_program_effects, effect_permitted_by_budget, CrateCapPolicy, CrateEffectAudit,
+    audit_program_effects, audit_program_effects_sealed, effect_permitted_by_budget, CrateCapPolicy, CrateEffectAudit,
     EffectAuditReport, EffectBudgetViolation,
 };
 pub use diag::{Diagnostic, VerifyReport};
@@ -27,12 +34,17 @@ use word_ast::SourceMap;
 use word_hash::{cap_policy_hash, proof_unit_hash_v2, CrateProofCache, ProofCache};
 
 use crate::cap::{compute_transitive_effects, fn_canonical_key};
+use crate::own::TypeTable;
+use word_ir::layout::TypeLayouts;
 use crate::state::ConstVal;
 use crate::summary::{compute_fn_frees_params, compute_ro_return_summaries};
 use crate::termination::CallGraph;
 
 /// Maximum statically allowed slice/allocation length (256 MiB).
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
+
+/// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
+const RULES_VERSION: &str = "p3b";
 
 pub struct Verifier<'a> {
     program: &'a Program,
@@ -71,6 +83,29 @@ pub struct Verifier<'a> {
     const_types: BTreeMap<String, Type>,
     consts_evaluated: bool,
     diagnostics: Vec<Diagnostic>,
+    types: TypeTable<'a>,
+    layouts: Option<TypeLayouts>,
+    untracked: HashSet<Span>,
+    entry_ssa: HashMap<String, String>,
+    /// Type invariants and contract-position definitions that proofs may rely on indirectly.
+    contract_digest: String,
+}
+
+fn contract_digest(program: &Program) -> String {
+    let mut text = String::new();
+    for s in program.structs.iter().filter(|s| s.is_opaque) {
+        let invariants: Vec<String> = s.invariants.iter().map(Expr::to_source).collect();
+        text.push_str(&format!("{}::{}[{}];", s.crate_name, s.name, invariants.join("&&")));
+    }
+    for f in &program.functions {
+        if f.ret_ownership != Ownership::Copy {
+            text.push_str(&format!("{}::{} {:?};", f.crate_name, f.name, f.ret_ownership));
+        } else if f.effects.is_empty() && f.requires.is_empty() && !f.ensures.is_empty() {
+            let ensures: Vec<String> = f.ensures.iter().map(Expr::to_source).collect();
+            text.push_str(&format!("{}::{}={};", f.crate_name, f.name, ensures.join("&&")));
+        }
+    }
+    text
 }
 
 impl<'a> Verifier<'a> {
@@ -89,6 +124,10 @@ impl<'a> Verifier<'a> {
             }
         }
         let mut resource_states = HashMap::new();
+        resource_states.insert(
+            thread::THREAD.to_string(),
+            ["Running", "Joined"].iter().map(|s| s.to_string()).collect(),
+        );
         for r in builtin_os_resources() {
             let states: HashSet<String> = r.states.iter().cloned().collect();
             resource_states.insert(r.name.clone(), states);
@@ -147,7 +186,7 @@ impl<'a> Verifier<'a> {
                 enum_discs.insert(qual, discs);
             }
         }
-        let (_, fn_trans_effects, _) = compute_transitive_effects(&items.shadow);
+        let (_, fn_trans_effects, _) = compute_transitive_effects(&items.shadow, &BTreeMap::new(), "");
         let (
             fn_returns_ro_slice,
             fn_returns_ro_struct_fields,
@@ -189,6 +228,11 @@ impl<'a> Verifier<'a> {
             const_types: BTreeMap::new(),
             consts_evaluated: false,
             diagnostics: Vec::new(),
+            types: TypeTable::new(program),
+            layouts: TypeLayouts::build(program).ok(),
+            untracked: HashSet::new(),
+            entry_ssa: HashMap::new(),
+            contract_digest: contract_digest(program),
         }
     }
 
@@ -199,6 +243,12 @@ impl<'a> Verifier<'a> {
 
     pub fn with_cap_policy(mut self, policy: CrateCapPolicy) -> Self {
         self.cap_policy = policy;
+        let (_, transitive, _) = compute_transitive_effects(
+            &self.items.shadow,
+            &self.cap_policy.sealed,
+            &self.cap_policy.crate_name,
+        );
+        self.fn_trans_effects = transitive;
         self
     }
 
@@ -293,7 +343,8 @@ impl<'a> Verifier<'a> {
 
     fn cap_hash_for_fn(&self, f: &FnDecl) -> String {
         let cname = self.owning_crate_for(f);
-        cap_policy_hash(self.cap_policy.budget_for_crate(cname))
+        let budget = cap_policy_hash(self.cap_policy.budget_for_crate(cname));
+        format!("{}|{}|{:?}|{}", RULES_VERSION, budget, self.cap_policy.sealed, self.contract_digest)
     }
 
     fn proof_hash_for_fn(&self, f: &FnDecl) -> String {
@@ -309,7 +360,17 @@ impl<'a> Verifier<'a> {
 
 
     fn emit_item_diags(&mut self, only_crate: &str) {
-        let diags = std::mem::take(&mut self.item_diags);
+        let mut diags = std::mem::take(&mut self.item_diags);
+        diags.extend(self.invariant_item_errors().into_iter().map(|(item, crate_name, span, message)| {
+            items::ItemDiag {
+                code: "E_CONTRACT_UNDECIDABLE",
+                item,
+                crate_name,
+                span,
+                message,
+                hint: "express the invariant with linear arithmetic over fields",
+            }
+        }));
         for d in &diags {
             if only_crate.is_empty() || d.crate_name.is_empty() || d.crate_name == only_crate {
                 self.emit_diag(
@@ -464,7 +525,8 @@ impl<'a> Verifier<'a> {
     ) {
         let owning = self.owning_crate_for(f).to_string();
         if let Some(allowed) = self.cap_policy.budget_for_crate(&owning) {
-            if !effect_permitted_by_budget(allowed, eff) {
+            let sealed_diverge = eff == "diverge" && self.cap_policy.seals(&owning, eff);
+            if !effect_permitted_by_budget(allowed, eff) && !sealed_diverge {
                 let crate_display = if owning.is_empty() { "root" } else { &owning };
                 let (msg, hint) = match via_callee {
                     Some(callee) => (
@@ -514,3 +576,9 @@ mod tests;
 
 #[cfg(test)]
 mod tests_v3;
+
+#[cfg(test)]
+mod tests_p3;
+
+#[cfg(test)]
+mod tests_p3b;

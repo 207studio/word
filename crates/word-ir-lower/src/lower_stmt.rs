@@ -3,6 +3,7 @@ use word_ast::ast::*;
 use word_ir::ir::{IrBinOp, IrRetTy, IrType, IrUnOp, Inst, MemWidth, Terminator, ValueId};
 use word_ir::layout::{flatten_field_access, ir_type_of, is_numeric_literal, mem_width_of};
 use crate::lower::{Binding, FnLowerCtx, Place};
+use crate::lower_ext::is_diverging_call;
 
 fn is_legacy_class(ty: IrType) -> bool {
     matches!(
@@ -111,6 +112,13 @@ fn peeled_iteration_len(stmt: &Stmt, tail: &[Stmt]) -> usize {
     }
 }
 
+fn ends_in_value_if(body: &[Stmt]) -> bool {
+    matches!(
+        body.last().map(|s| &s.kind),
+        Some(StmtKind::If { else_body, .. }) if !else_body.is_empty()
+    )
+}
+
 impl<'a> FnLowerCtx<'a> {
     pub(crate) fn emit_cast(&mut self, val: ValueId, to: IrType) -> ValueId {
         let from = self.val_type(val);
@@ -125,17 +133,13 @@ impl<'a> FnLowerCtx<'a> {
         dst
     }
 
-    pub(crate) fn emit_zero(&mut self, ty: IrType) -> ValueId {
-        if ty.is_float() {
-            self.emit_const_float(0, ty)
-        } else {
-            self.emit_const_int(0, ty)
-        }
-    }
-
     pub(crate) fn coerce(&mut self, val: ValueId, to: IrType) -> Result<ValueId, String> {
         let from = self.val_type(val);
-        if from == to || matches!(to, IrType::Ptr | IrType::Unit) {
+        if from == to || to == IrType::Unit {
+            return Ok(val);
+        }
+        self.reject_unit(val)?;
+        if to == IrType::Ptr {
             return Ok(val);
         }
         if from.is_float() != to.is_float() {
@@ -145,7 +149,7 @@ impl<'a> FnLowerCtx<'a> {
             ));
         }
         Ok(match to {
-            IrType::Bool => self.ensure_bool(val),
+            IrType::Bool => self.ensure_bool(val)?,
             IrType::U8 => self.emit_mask_u8(val),
             IrType::I64 if is_legacy_class(from) => val,
             _ => self.emit_cast(val, to),
@@ -154,6 +158,7 @@ impl<'a> FnLowerCtx<'a> {
 
     pub(crate) fn to_i64(&mut self, val: ValueId) -> Result<ValueId, String> {
         let from = self.val_type(val);
+        self.reject_unit(val)?;
         if from.is_float() {
             return Err("lower: E_TYPE_MISMATCH: expected an integer, found a float".to_string());
         }
@@ -171,6 +176,7 @@ impl<'a> FnLowerCtx<'a> {
 
     pub(crate) fn lower_printable(&mut self, expr: &Expr) -> Result<ValueId, String> {
         let v = self.lower_scalar_expr(expr)?;
+        self.reject_unit(v)?;
         let ty = self.val_type(v);
         if ty.is_float() || ty.is_unsigned64() {
             return Err(format!(
@@ -258,6 +264,7 @@ impl<'a> FnLowerCtx<'a> {
                     }
                 }
                 let v = self.lower_typed(inner, hint)?;
+                self.reject_unit(v)?;
                 let ty = self.val_type(v);
                 if ty.is_float() {
                     Ok(self.emit_unop(IrUnOp::FNeg, v, ty))
@@ -268,7 +275,7 @@ impl<'a> FnLowerCtx<'a> {
             }
             ExprKind::UnOp(UnOp::Not, inner) => {
                 let v = self.lower_scalar_expr(inner)?;
-                let bv = self.ensure_bool(v);
+                let bv = self.ensure_bool(v)?;
                 Ok(self.emit_unop(IrUnOp::Not, bv, IrType::Bool))
             }
             ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), lhs, rhs) => {
@@ -326,6 +333,7 @@ impl<'a> FnLowerCtx<'a> {
             return Err(format!("lower: unsupported cast to {}", ty.display()));
         }
         let v = self.lower_scalar_expr(inner)?;
+        self.reject_unit(v)?;
         let from = self.val_type(v);
         let to = ir_type_of(ty);
         if from == to {
@@ -344,7 +352,7 @@ impl<'a> FnLowerCtx<'a> {
         rhs: &Expr,
     ) -> Result<ValueId, String> {
         let lv = self.lower_scalar_expr(lhs)?;
-        let lb = self.ensure_bool(lv);
+        let lb = self.ensure_bool(lv)?;
         let rhs_bb = self.new_block();
         let (merge_bb, params) = self.new_block_with_params(&[IrType::Bool]);
         let short_v = self.emit_const_int(if is_or { 1 } else { 0 }, IrType::Bool);
@@ -363,7 +371,7 @@ impl<'a> FnLowerCtx<'a> {
 
         self.switch_to(rhs_bb);
         let rv = self.lower_scalar_expr(rhs)?;
-        let rb = self.ensure_bool(rv);
+        let rb = self.ensure_bool(rv)?;
         self.terminate(Terminator::Jump {
             target: merge_bb,
             args: vec![rb],
@@ -418,6 +426,8 @@ impl<'a> FnLowerCtx<'a> {
         let shift = matches!(op, BinOp::Shl | BinOp::Shr);
         let hint = if compare { None } else { hint };
         let (mut lv, mut rv) = self.lower_operands(lhs, rhs, hint, shift)?;
+        self.reject_unit(lv)?;
+        self.reject_unit(rv)?;
         let (a, b) = (self.val_type(lv), self.val_type(rv));
         let operand = if shift {
             if a.is_float() || b.is_float() {
@@ -458,6 +468,8 @@ impl<'a> FnLowerCtx<'a> {
         hint: Option<IrType>,
     ) -> Result<ValueId, String> {
         let (lv, rv) = self.lower_operands(&args[0], &args[1], hint, false)?;
+        self.reject_unit(lv)?;
+        self.reject_unit(rv)?;
         let (a, b) = (self.val_type(lv), self.val_type(rv));
         let ty = common_operand_type(a, b)?;
         if ty.is_float() {
@@ -493,7 +505,7 @@ impl<'a> FnLowerCtx<'a> {
         let is_place = matches!(
             base.kind,
             ExprKind::Var(_) | ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _)
-        );
+        ) || self.is_projection_expr(base);
         if !is_place && self.mod_ctx.drops.needs_drop(ty) {
             return Err(format!(
                 "lower: E_DROP_TEMP: bind the temporary '{}' before borrowing from it",
@@ -533,13 +545,10 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     fn lower_index_read(&mut self, arr: &Expr, idx: &Expr) -> Result<ValueId, String> {
-        let arr_ty = self
-            .infer_expr_type(arr)
-            .unwrap_or_else(|| Type::Array(Box::new(Type::I64), 0));
-        let elem_ty = match &arr_ty {
-            Type::Array(e, _) | Type::Slice(e) => (**e).clone(),
-            _ => Type::I64,
-        };
+        let arr_ty = self.infer_expr_type(arr).ok_or_else(|| {
+            format!("lower: cannot infer the type of '{}'", arr.to_source())
+        })?;
+        let elem_ty = self.element_type(&arr_ty)?;
         self.reject_droppable_temp(arr, &arr_ty)?;
         let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
         let base_ptr = self.lower_indexable_base(arr, &arr_ty)?;
@@ -607,8 +616,16 @@ impl<'a> FnLowerCtx<'a> {
                 IrType::Unit => Type::Unit,
                 IrType::F32 => Type::F32,
                 IrType::F64 => Type::F64,
-                other => ast_int_type(other).unwrap_or(Type::I64),
+                other => ast_int_type(other).ok_or_else(|| {
+                    format!("lower: cannot infer the type of 'let {}'", name)
+                })?,
             };
+            if inferred.is_none() && self.val_type(v) == IrType::Ptr {
+                return Err(format!(
+                    "lower: cannot infer the type of 'let {}'; annotate it",
+                    name
+                ));
+            }
             let slot = self.alloc_slot(8, 8);
             let addr = self.emit_slot_addr(slot);
             self.emit_store(addr, 0, v, mem_width_of(&eff_ty));
@@ -731,10 +748,7 @@ impl<'a> FnLowerCtx<'a> {
         value: &Expr,
     ) -> Result<(), String> {
         let binding = self.binding(array, "index-assign")?;
-        let elem_ty = match &binding.ty {
-            Type::Array(e, _) | Type::Slice(e) => (**e).clone(),
-            _ => Type::I64,
-        };
+        let elem_ty = self.element_type(&binding.ty)?;
         self.check_supported(&binding.ty)?;
         let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
         let idx_val = self.lower_i64(index)?;
@@ -767,7 +781,7 @@ impl<'a> FnLowerCtx<'a> {
         else_body: &[Stmt],
     ) -> Result<(), String> {
         let cond_raw = self.lower_scalar_expr(cond)?;
-        let cond_bool = self.ensure_bool(cond_raw);
+        let cond_bool = self.ensure_bool(cond_raw)?;
         let saved_vars = self.vars.clone();
         let then_bb = self.new_block();
         let else_bb = self.new_block();
@@ -816,7 +830,7 @@ impl<'a> FnLowerCtx<'a> {
 
         self.switch_to(header_bb);
         let cond_raw = self.lower_scalar_expr(cond)?;
-        let cond_bool = self.ensure_bool(cond_raw);
+        let cond_bool = self.ensure_bool(cond_raw)?;
         self.terminate(Terminator::Branch {
             cond: cond_bool,
             then_bb: body_bb,
@@ -849,6 +863,15 @@ impl<'a> FnLowerCtx<'a> {
                 target: epilogue,
                 args: Vec::new(),
             });
+            return Ok(());
+        }
+        if is_diverging_call(expr) {
+            return self.lower_expr_discard(expr);
+        }
+        if self.ret_ownership != Ownership::Copy {
+            let ptr = self.lower_projection_return(expr)?;
+            self.emit_scope_drops(0)?;
+            self.emit_return(Some(ptr), None);
             return Ok(());
         }
         let ret_ast_ty = self.ret_ast_ty.clone();
@@ -959,6 +982,12 @@ impl<'a> FnLowerCtx<'a> {
                 arms,
                 ..
             } => {
+                if *ty == Type::Infer && arms.iter().any(|a| ends_in_value_if(&a.body)) {
+                    return Err(format!(
+                        "lower: E_TYPE_MISMATCH: annotate the type of 'let {}': a match arm ends in `if`",
+                        name
+                    ));
+                }
                 let eff_ty = self.infer_let_match_type(ty, arms);
                 let target_slot = self.alloc_slot_for_type(&eff_ty)?;
                 self.lower_match(scrutinee, arms, Some((target_slot, &eff_ty)))?;

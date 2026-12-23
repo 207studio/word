@@ -37,13 +37,13 @@ drop Guard(self) { let h: Fd@Open = self.h; consume h }
 
 const BUF: &str = "
 struct Buf { ptr: i64 }
-drop Buf(self) eff { mem } { mem.free(self.ptr, 8) }
+drop Buf(self) eff { mem, raw_mem } { mem.free(self.ptr, 8) }
 fn make() -> Buf { ret Buf { ptr: 0 } }
 fn peek(view b: Buf) -> i64 { ret 0 }
 ";
 
 fn buf(body: &str) -> String {
-    format!("{}{}", BUF, body)
+    format!("{}{}", BUF, body.replace("eff { mem }", "eff { mem, raw_mem }"))
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn borrows_cannot_be_returned_or_stored() {
     rejects(&buf("fn f(view b: Buf) -> Buf { ret b }"), "E_STACK_ESCAPE");
     rejects(&buf("fn f(inout b: Buf) eff { mem } { let c = b }"), "E_STACK_ESCAPE");
     rejects(
-        "struct S { d: Slice<u8> } drop S(self) {} fn f(view s: S) -> Slice<u8> { ret s.d }",
+        "struct S { d: Slice<u8> } drop S(self) {} fn f(own s: S) -> Slice<u8> { ret s.d }",
         "E_STACK_ESCAPE",
     );
     rejects(

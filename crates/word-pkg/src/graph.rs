@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::manifest::{expand_workspace_members, CrateKind, DepSpec, ManifestFile, PackageManifest};
-use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
+use crate::manifest::{
+    expand_workspace_members, CrateKind, DepSpec, ManifestFile, PackageManifest, TARGET_NAMES,
+};
+use crate::{is_valid_crate_name, normalize_crate_ident, PkgError, PkgErrorCode};
 
 /// Resolved metadata and direct dependency edges for a single crate in a workspace.
 #[derive(Debug, Clone)]
@@ -20,6 +22,8 @@ pub struct CrateSpec {
     pub deps: BTreeSet<String>,
     /// Original dependency specifications from `Word.toml`.
     pub dep_specs: BTreeMap<String, DepSpec>,
+    pub sealed_effects: BTreeSet<String>,
+    pub target_entries: BTreeMap<String, PathBuf>,
 }
 
 impl CrateSpec {
@@ -40,12 +44,25 @@ pub struct WorkspaceGraph {
     pub ident_to_name: BTreeMap<String, String>,
     /// Deterministic Kahn topological order (dependencies strictly before dependents).
     pub topo_order: Vec<String>,
+    /// Target whose per-target entries were selected.
+    pub target: String,
 }
 
 impl WorkspaceGraph {
     /// Loads a workspace (or standalone package) rooted at `root_dir`, validates all
     /// dependencies, rejects cycles, and computes a deterministic Kahn topological order.
     pub fn load(root_dir: &Path) -> Result<Self, PkgError> {
+        Self::load_for_target(root_dir, DEFAULT_TARGET, None)
+    }
+
+    /// Like [`Self::load`], selecting per-target entries for `target` and resolving unknown
+    /// dependency names against `std_root`.
+    pub fn load_for_target(
+        root_dir: &Path,
+        target: &str,
+        std_root: Option<&Path>,
+    ) -> Result<Self, PkgError> {
+        check_target_name(target)?;
         let root_manifest_path = root_dir.join("Word.toml");
         let root_manifest = ManifestFile::load(&root_manifest_path)?;
         let canon_ws_root = fs::canonicalize(root_dir).map_err(|e| {
@@ -165,7 +182,85 @@ impl WorkspaceGraph {
             }
         }
 
+        let trusted_seals = root_manifest
+            .workspace
+            .as_ref()
+            .map(|ws| ws.trusted_seals.clone())
+            .unwrap_or_default();
+        Self::assemble(Assembly {
+            root_dir: root_dir.to_path_buf(),
+            manifest_path: root_manifest_path,
+            canon_root: canon_ws_root,
+            crates,
+            ident_to_name,
+            canon_dir_to_name,
+            trusted_seals,
+            std_root: std_root.map(Path::to_path_buf),
+            target: target.to_string(),
+        })
+    }
+
+    pub(crate) fn assemble(parts: Assembly) -> Result<Self, PkgError> {
+        let Assembly {
+            root_dir,
+            manifest_path: root_manifest_path,
+            canon_root: canon_ws_root,
+            mut crates,
+            mut ident_to_name,
+            mut canon_dir_to_name,
+            trusted_seals,
+            std_root,
+            target,
+        } = parts;
+        let std_root = match std_root {
+            Some(dir) => Some(fs::canonicalize(&dir).map_err(|e| {
+                PkgError::new(
+                    PkgErrorCode::ManifestIo,
+                    format!("failed to open std root {}: {}", dir.display(), e),
+                )
+                .with_hint("pass `--std=DIR` pointing at a directory containing Word.toml")
+            })?),
+            None => None,
+        };
+        let external = match &std_root {
+            Some(std_root) => load_std_crates(
+                std_root,
+                &mut crates,
+                &mut ident_to_name,
+                &mut canon_dir_to_name,
+            )?,
+            None => BTreeSet::new(),
+        };
+        let under_std = |spec: &CrateSpec| {
+            std_root.as_ref().is_some_and(|std_root| {
+                fs::canonicalize(&spec.root_dir).is_ok_and(|dir| dir.starts_with(std_root))
+            })
+        };
+
         // Resolve and validate all dependency edges in deterministic crate order.
+        let trusted: BTreeSet<String> = trusted_seals
+            .iter()
+            .map(|n| normalize_crate_ident(n))
+            .collect();
+        for spec in crates.values() {
+            if !spec.sealed_effects.is_empty() && !trusted.contains(&spec.ident) && !under_std(spec)
+            {
+                return Err(PkgError::new(
+                    PkgErrorCode::SealUntrusted,
+                    format!(
+                        "crate '{}' declares `sealed_effects` but is not a trusted crate",
+                        spec.name
+                    ),
+                )
+                .with_crate(&spec.name)
+                .with_file(spec.manifest_path.display().to_string())
+                .with_hint(format!(
+                    "add \"{}\" to `trusted_seals` under `[workspace]` in the root manifest, or remove `sealed_effects`",
+                    spec.name
+                )));
+            }
+        }
+
         let crate_names: Vec<String> = crates.keys().cloned().collect();
         for cname in &crate_names {
             let (c_root, c_mpath, dep_specs) = {
@@ -179,6 +274,25 @@ impl WorkspaceGraph {
 
             let mut resolved_deps = BTreeSet::new();
             for (dep_key, dep_spec) in &dep_specs {
+                if external.contains(cname) {
+                    let resolved = ident_to_name
+                        .get(&normalize_crate_ident(dep_key))
+                        .filter(|name| dep_spec.path.is_none() && under_std(&crates[*name]));
+                    let Some(name) = resolved else {
+                        return Err(PkgError::new(
+                            PkgErrorCode::DepMissing,
+                            format!(
+                                "std crate '{}' must depend on std crate '{}' by name",
+                                cname, dep_key
+                            ),
+                        )
+                        .with_crate(cname)
+                        .with_file(c_mpath.display().to_string())
+                        .with_hint("rename any workspace crate that shadows a std crate"));
+                    };
+                    resolved_deps.insert(name.clone());
+                    continue;
+                }
                 let target_name = if let Some(rel_path) = &dep_spec.path {
                     let (dep_dir, canon) = resolve_dep_dir_in_workspace(
                         &c_root,
@@ -263,6 +377,7 @@ impl WorkspaceGraph {
             crates,
             ident_to_name,
             topo_order,
+            target,
         })
     }
 
@@ -362,6 +477,128 @@ impl WorkspaceGraph {
     }
 }
 
+pub(crate) const DEFAULT_TARGET: &str = "linux-x64";
+
+pub(crate) struct Assembly {
+    pub root_dir: PathBuf,
+    pub manifest_path: PathBuf,
+    pub canon_root: PathBuf,
+    pub crates: BTreeMap<String, CrateSpec>,
+    pub ident_to_name: BTreeMap<String, String>,
+    pub canon_dir_to_name: BTreeMap<PathBuf, String>,
+    pub trusted_seals: BTreeSet<String>,
+    pub std_root: Option<PathBuf>,
+    pub target: String,
+}
+
+pub(crate) fn check_target_name(target: &str) -> Result<(), PkgError> {
+    if TARGET_NAMES.contains(&target) {
+        return Ok(());
+    }
+    Err(PkgError::new(
+        PkgErrorCode::TargetUnsupported,
+        format!("unknown target '{}'", target),
+    )
+    .with_hint(format!("supported targets are {}", TARGET_NAMES.join(", "))))
+}
+
+/// Locates the std workspace: `explicit`, else `WORD_STD`, else the nearest ancestor of `start`
+/// containing `std/word-std/Word.toml`. An explicit or environment directory without a
+/// `Word.toml` yields `None` rather than falling through.
+pub fn find_std_root(start: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
+    let chosen = explicit.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("WORD_STD")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(dir) = chosen {
+        return dir.join("Word.toml").is_file().then_some(dir);
+    }
+    let start = fs::canonicalize(start).ok()?;
+    start
+        .ancestors()
+        .map(|dir| dir.join("std").join("word-std"))
+        .find(|dir| dir.join("Word.toml").is_file())
+}
+
+/// Maps normalized identifier to directory name for every crate under `<std_root>/crates`.
+pub(crate) fn std_crate_dirs(std_root: &Path) -> Result<BTreeMap<String, String>, PkgError> {
+    let crates_dir = std_root.join("crates");
+    let fail = |e: std::io::Error| {
+        PkgError::new(
+            PkgErrorCode::ManifestIo,
+            format!("failed to read std crates in {}: {}", crates_dir.display(), e),
+        )
+    };
+    let mut out = BTreeMap::new();
+    for entry in fs::read_dir(&crates_dir).map_err(fail)? {
+        let entry = entry.map_err(fail)?;
+        if let Some(name) = entry.file_name().to_str() {
+            if is_valid_crate_name(name) && entry.path().join("Word.toml").is_file() {
+                out.insert(normalize_crate_ident(name), name.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Loads, transitively, every dependency named without a path that no known crate provides and
+/// that exists in the std root. Returns the names of the crates loaded this way.
+fn load_std_crates(
+    std_root: &Path,
+    crates: &mut BTreeMap<String, CrateSpec>,
+    ident_to_name: &mut BTreeMap<String, String>,
+    canon_dir_to_name: &mut BTreeMap<PathBuf, String>,
+) -> Result<BTreeSet<String>, PkgError> {
+    let mut loaded = BTreeSet::new();
+    let mut available: Option<BTreeMap<String, String>> = None;
+    let mut queue: Vec<String> = crates.keys().cloned().collect();
+    let mut idx = 0;
+    while idx < queue.len() {
+        let wanted: Vec<String> = crates[&queue[idx]]
+            .dep_specs
+            .iter()
+            .filter(|(_, dep)| dep.path.is_none())
+            .map(|(key, _)| normalize_crate_ident(key))
+            .filter(|ident| !ident_to_name.contains_key(ident))
+            .collect();
+        idx += 1;
+        for ident in wanted {
+            if ident_to_name.contains_key(&ident) {
+                continue;
+            }
+            if available.is_none() {
+                available = Some(std_crate_dirs(std_root)?);
+            }
+            let Some(dir_name) = available.as_ref().and_then(|m| m.get(&ident)) else {
+                continue;
+            };
+            let dir = std_root.join("crates").join(dir_name);
+            let mpath = dir.join("Word.toml");
+            let inside = fs::canonicalize(&dir).is_ok_and(|d| d.starts_with(std_root));
+            let pkg = ManifestFile::load(&mpath)?.package.filter(|p| {
+                inside && normalize_crate_ident(&p.name) == ident
+            });
+            let Some(pkg) = pkg else {
+                return Err(PkgError::new(
+                    PkgErrorCode::DepMissing,
+                    format!(
+                        "std crate directory {} must stay inside the std root and declare package '{}'",
+                        dir.display(),
+                        dir_name
+                    ),
+                )
+                .with_file(mpath.display().to_string()));
+            };
+            let name = pkg.name.clone();
+            insert_crate_spec(crates, ident_to_name, canon_dir_to_name, dir, mpath, pkg)?;
+            loaded.insert(name.clone());
+            queue.push(name);
+        }
+    }
+    Ok(loaded)
+}
+
 fn insert_crate_spec(
     crates: &mut BTreeMap<String, CrateSpec>,
     ident_to_name: &mut BTreeMap<String, String>,
@@ -414,6 +651,8 @@ fn insert_crate_spec(
             allowed_effects: pkg.allowed_effects,
             deps: BTreeSet::new(),
             dep_specs: pkg.deps,
+            sealed_effects: pkg.sealed_effects,
+            target_entries: pkg.target_entries,
         },
     );
     Ok(())

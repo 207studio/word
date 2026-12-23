@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
 
-use crate::own::{analyze, drop_node_name, OwnReport, TypeTable};
+use crate::own::{analyze, children, drop_node_name, OwnReport, TypeTable};
 
 pub(crate) struct ItemDiag {
     pub(crate) code: &'static str,
@@ -41,6 +41,7 @@ fn synthetic(crate_name: &str, name: String, params: Vec<Param>, ret_ty: Type, e
         crate_name: crate_name.to_string(),
         name,
         params,
+        ret_ownership: Ownership::Copy,
         ret_ty,
         ret_refinement: None,
         effects,
@@ -148,6 +149,48 @@ fn rewrite_stmts(stmts: &mut [Stmt], self_name: &str, linear: &BTreeSet<String>,
             StmtKind::Return(e) | StmtKind::Expr(e) => fix(e),
             StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
         }
+    }
+}
+
+fn spawn_calls(stmts: &[Stmt], out: &mut Vec<Stmt>) {
+    fn expr(e: &Expr, out: &mut Vec<Stmt>) {
+        if let ExprKind::Call { callee, args, .. } = &e.kind {
+            if let ("thread.spawn", [Expr { kind: ExprKind::Var(target), .. }, arg]) = (callee.as_str(), args.as_slice()) {
+                out.push(call_stmt(target.clone(), vec![arg.clone()], e.span));
+            }
+        }
+        children(e).into_iter().for_each(|c| expr(c, out));
+    }
+    for s in stmts {
+        for_each_stmt_expr(s, &mut |e| expr(e, out));
+        for block in child_blocks(s) {
+            spawn_calls(block, out);
+        }
+    }
+}
+
+pub(crate) fn for_each_stmt_expr<'e>(s: &'e Stmt, visit: &mut dyn FnMut(&'e Expr)) {
+    match &s.kind {
+        StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+            visit(value)
+        }
+        StmtKind::LetMatch { scrutinee, .. } | StmtKind::Match { scrutinee, .. } => visit(scrutinee),
+        StmtKind::IndexAssign { index, value, .. } => {
+            visit(index);
+            visit(value);
+        }
+        StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => visit(cond),
+        StmtKind::Return(e) | StmtKind::Expr(e) => visit(e),
+        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+    }
+}
+
+pub(crate) fn child_blocks(s: &Stmt) -> Vec<&[Stmt]> {
+    match &s.kind {
+        StmtKind::LetMatch { arms, .. } | StmtKind::Match { arms, .. } => arms.iter().map(|a| &a.body[..]).collect(),
+        StmtKind::If { then_body, else_body, .. } => vec![then_body, else_body],
+        StmtKind::While { body, .. } => vec![body],
+        _ => Vec::new(),
     }
 }
 
@@ -339,6 +382,43 @@ fn check_ffi(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag>
     }
 }
 
+fn carries_invariant(table: &TypeTable<'_>, crate_name: &str, ty: &Type, depth: usize) -> bool {
+    if depth > 16 {
+        return true;
+    }
+    if let Type::Struct(n) = ty {
+        if table.struct_decl(crate_name, n).is_some_and(|s| s.is_opaque && !s.invariants.is_empty()) {
+            return true;
+        }
+    }
+    table
+        .members(crate_name, ty)
+        .iter()
+        .any(|m| carries_invariant(table, crate_name, m, depth + 1))
+}
+
+fn check_foreign_invariants(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag>) {
+    let imported = program.extern_fns.iter().map(|e| (&e.name, &e.crate_name, &e.params, &e.ret_ty, e.span));
+    let exported = program
+        .functions
+        .iter()
+        .filter(|f| f.is_extern_c)
+        .map(|f| (&f.name, &f.crate_name, &f.params, &f.ret_ty, f.span));
+    for (name, crate_name, params, ret_ty, span) in imported.chain(exported) {
+        let tys = params.iter().map(|p| &p.ty).chain(std::iter::once(ret_ty));
+        if tys.into_iter().any(|t| carries_invariant(table, crate_name, t, 0)) {
+            diags.push(ItemDiag {
+                code: "E_TYPE_INV",
+                item: name.clone(),
+                crate_name: crate_name.clone(),
+                span,
+                message: format!("`{}` passes a type with invariants across the C boundary", name),
+                hint: "foreign code cannot be trusted to keep type invariants; pass plain fields",
+            });
+        }
+    }
+}
+
 fn check_types(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag>) {
     let mut push = |code, item: String, crate_name: &str, span: Span, message: String, hint| {
         diags.push(ItemDiag {
@@ -388,6 +468,16 @@ fn check_types(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDia
             );
         }
     }
+    for r in program.resources.iter().filter(|r| r.name == crate::thread::THREAD) {
+        push(
+            "E_RESOURCE_DUPLICATE",
+            r.name.clone(),
+            &r.crate_name,
+            r.span,
+            "`Thread` is a builtin linear resource and cannot be declared".to_string(),
+            "rename the resource",
+        );
+    }
     for (i, d) in program.drops.iter().enumerate() {
         let known = table.struct_decl(&d.crate_name, &d.type_name).is_some()
             || table.enum_decl(&d.crate_name, &d.type_name).is_some();
@@ -416,6 +506,7 @@ pub(crate) fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
     let mut diags = Vec::new();
     check_types(program, &table, &mut diags);
     check_ffi(program, &table, &mut diags);
+    check_foreign_invariants(program, &table, &mut diags);
     let units = drop_units(program, &table, &mut diags);
 
     let externs: Vec<FnDecl> = program
@@ -464,6 +555,9 @@ pub(crate) fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
                 }
             }
         }
+        let mut spawned = Vec::new();
+        spawn_calls(&f.body, &mut spawned);
+        stub.body.extend(spawned);
         let mut frees = stub.clone();
         for v in &report.freed_vars {
             let args = vec![Expr { kind: ExprKind::Var(v.clone()), span: f.span }];

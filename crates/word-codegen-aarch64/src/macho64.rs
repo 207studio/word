@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use word_ast::ast::Program;
 
-use crate::{compile_to_object_artifact, Arm64Artifact};
+use crate::{apple_artifact, Arm64Artifact};
+use word_ir_lower::{compile_to_ir, LowerOptions};
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
@@ -71,13 +72,19 @@ impl ApplePlatform {
 
 /// Compiles a WORD v2.0 `Program` into a Mach-O 64-bit ARM64 relocatable object (`.o`) in memory.
 ///
-/// Fail-closed: statically rejects raw Linux syscalls and bare-metal hardware intrinsics
-/// (`os.*`, `io.*`, `clock.*`, `mem.alloc`, `mem.free`, `hw.*`).
+/// OS intrinsics are lowered to undefined libSystem symbols. Fail-closed: rejects
+/// `hw.*` and `os.syscall6`, and `os.exec_sh` on iOS.
 pub fn compile_to_macho_arm64_bytes(
     prog: &Program,
     platform: ApplePlatform,
 ) -> Result<Vec<u8>, String> {
-    let artifact = compile_to_object_artifact(prog)?;
+    let module = compile_to_ir(
+        prog,
+        LowerOptions {
+            keep_pub_exports: true,
+        },
+    )?;
+    let artifact = apple_artifact(&module, platform)?;
     wrap_macho64_arm64_object(&artifact, platform)
 }
 

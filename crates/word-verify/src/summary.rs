@@ -94,7 +94,7 @@ pub(crate) fn expr_contains_ro_slice_source(
 ) -> bool {
     match &e.kind {
         ExprKind::Call { callee, args, .. } => {
-            if callee == "slice.from_str" {
+            if callee == "slice.from_str" || callee == "os.env" {
                 return true;
             }
             if let Some(ckey) = resolve_summary_callee_key(caller_crate, callee, name_to_key) {
@@ -440,7 +440,7 @@ impl<'a> RoSummaryCtx<'a> {
                 false
             }
             ExprKind::Call { callee, args, .. } => match callee.as_str() {
-                "slice.from_str" => true,
+                "slice.from_str" | "os.env" => true,
                 "slice.sub" | "slice.subslice" | "slice.from_array" => args
                     .first()
                     .map(|a| self.expr_is_ro_slice(a, ro_vars, ro_struct_fields))

@@ -10,9 +10,20 @@ pub struct CrateCapPolicy {
     pub crate_name: String,
     pub allowed_effects: Option<BTreeSet<String>>,
     pub crate_budgets: BTreeMap<String, BTreeSet<String>>,
+    pub sealed: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl CrateCapPolicy {
+    /// True when `eff` is sealed by `callee_crate` and therefore invisible to `caller_crate`.
+    pub(crate) fn hides(&self, caller_crate: &str, callee_crate: &str, eff: &str) -> bool {
+        let named = |c: &str| if c.is_empty() { self.crate_name.clone() } else { c.to_string() };
+        sealed_across(&self.sealed, &named(caller_crate), &named(callee_crate), eff)
+    }
+
+    pub(crate) fn seals(&self, crate_name: &str, eff: &str) -> bool {
+        self.sealed.get(crate_name).is_some_and(|s| s.contains(eff))
+    }
+
     pub fn unrestricted() -> Self {
         Self::default()
     }
@@ -22,6 +33,7 @@ impl CrateCapPolicy {
             crate_name: crate_name.into(),
             allowed_effects: Some(allowed_effects),
             crate_budgets: BTreeMap::new(),
+            sealed: BTreeMap::new(),
         }
     }
 
@@ -30,6 +42,7 @@ impl CrateCapPolicy {
             crate_name: String::new(),
             allowed_effects: None,
             crate_budgets,
+            sealed: BTreeMap::new(),
         }
     }
 
@@ -54,6 +67,15 @@ impl CrateCapPolicy {
         }
         None
     }
+}
+
+fn sealed_across(
+    sealed: &BTreeMap<String, BTreeSet<String>>,
+    caller_crate: &str,
+    callee_crate: &str,
+    eff: &str,
+) -> bool {
+    caller_crate != callee_crate && sealed.get(callee_crate).is_some_and(|s| s.contains(eff))
 }
 
 /// Checks whether a required effect `eff` is permitted by an `allowed_effects` budget.
@@ -81,6 +103,7 @@ pub struct CrateEffectAudit {
     pub direct_effects: BTreeSet<String>,
     pub transitive_effects: BTreeSet<String>,
     pub allowed_effects: Option<BTreeSet<String>>,
+    pub sealed: BTreeSet<String>,
     pub violations: Vec<EffectBudgetViolation>,
 }
 
@@ -91,6 +114,8 @@ pub struct EffectAuditReport {
     pub fn_direct_effects: BTreeMap<String, BTreeSet<String>>,
     pub fn_transitive_effects: BTreeMap<String, BTreeSet<String>>,
     pub violations: Vec<EffectBudgetViolation>,
+    /// Crates whose own functions use `raw_mem`, sealed or not.
+    pub raw_mem_crates: BTreeSet<String>,
 }
 
 impl EffectAuditReport {
@@ -120,6 +145,12 @@ pub(crate) fn intrinsic_required_effects(callee: &str) -> &'static [&'static str
         | "slice.store_u8"
         | "slice.store_i64"
         | "slice.set" => &["mem"],
+        "mem.size_of" | "rt.trap" => &[],
+        "mem.take" | "mem.copy" | "mem.place" | "mem.put" | "mem.slice" | "mem.move_bytes" => &["mem", "raw_mem"],
+        "thread.spawn" => &["thread", "mem"],
+        "thread.join" => &["thread"],
+        c if c.starts_with("atomic.") => &["sync", "raw_mem"],
+        "os.syscall6" => &["os", "raw_mem"],
         "fs.read" => &["fs", "mem"],
         "net.recv" => &["net", "mem"],
         c if c.starts_with("fs.") => &["fs"],
@@ -203,6 +234,8 @@ impl<'a> CapCollectCtx<'a> {
                 if matches!(
                     callee.as_str(),
                     "slice.from_buf"
+                        | "mem.slice"
+                        | "os.env"
                         | "slice.from_array"
                         | "slice.from_str"
                         | "slice.sub"
@@ -417,10 +450,11 @@ fn collect_stmt_direct_calls_and_effects(
                 for s in &arm.body {
                     collect_stmt_direct_calls_and_effects(s, &mut arm_ctx, callees, intrinsic_effs);
                 }
-                let arm_diverges = matches!(
-                    arm.body.last().map(|s| &s.kind),
-                    Some(StmtKind::Return(_) | StmtKind::Break)
-                );
+                let arm_diverges = match arm.body.last().map(|s| &s.kind) {
+                    Some(StmtKind::Return(_) | StmtKind::Break) => true,
+                    Some(StmtKind::Expr(e)) => crate::borrow::diverges(e),
+                    _ => false,
+                };
                 if !arm_diverges {
                     if let Some(Stmt {
                         kind: StmtKind::Expr(val_e),
@@ -585,10 +619,11 @@ fn collect_stmt_direct_calls_and_effects(
                 for s in &arm.body {
                     collect_stmt_direct_calls_and_effects(s, &mut arm_ctx, callees, intrinsic_effs);
                 }
-                let arm_diverges = matches!(
-                    arm.body.last().map(|s| &s.kind),
-                    Some(StmtKind::Return(_) | StmtKind::Break)
-                );
+                let arm_diverges = match arm.body.last().map(|s| &s.kind) {
+                    Some(StmtKind::Return(_) | StmtKind::Break) => true,
+                    Some(StmtKind::Expr(e)) => crate::borrow::diverges(e),
+                    _ => false,
+                };
                 if !arm_diverges {
                     merged_allocs = Some(match merged_allocs {
                         Some(prev) => prev.intersection(&arm_ctx.alloc_vars).cloned().collect(),
@@ -647,12 +682,12 @@ fn collect_expr_direct_calls_and_effects(
             }
             if callee == "mem.free" {
                 intrinsic_effs.insert("mem".to_string());
-                if let Some(Expr {
-                    kind: ExprKind::Var(b),
-                    ..
-                }) = args.first()
-                {
-                    ctx.alloc_vars.remove(b);
+                let owned = match args.first().map(|a| &a.kind) {
+                    Some(ExprKind::Var(b)) => ctx.alloc_vars.remove(b),
+                    _ => false,
+                };
+                if !owned {
+                    intrinsic_effs.insert("raw_mem".to_string());
                 }
             } else if matches!(
                 callee.as_str(),
@@ -728,6 +763,8 @@ fn collect_expr_direct_calls_and_effects(
 /// else `name`) as well as its unqualified `name` when unambiguous.
 pub(crate) fn compute_transitive_effects(
     prog: &Program,
+    sealed: &BTreeMap<String, BTreeSet<String>>,
+    root_crate: &str,
 ) -> (
     BTreeMap<String, BTreeSet<String>>,
     BTreeMap<String, BTreeSet<String>>,
@@ -842,6 +879,15 @@ pub(crate) fn compute_transitive_effects(
         trans_provenance.insert(k.clone(), prov);
     }
 
+    let crate_of: BTreeMap<String, &str> = prog
+        .functions
+        .iter()
+        .map(|f| {
+            let name = if f.crate_name.is_empty() { root_crate } else { &f.crate_name };
+            (fn_canonical_key(f), name)
+        })
+        .collect();
+
     // Fixed-point propagation in deterministic BTreeMap order.
     loop {
         let mut changed = false;
@@ -855,7 +901,12 @@ pub(crate) fn compute_transitive_effects(
             for callee_key in callees {
                 if let Some(callee_prov) = trans_provenance.get(&callee_key) {
                     let my_prov = trans_provenance.get(&k);
+                    let caller = crate_of.get(&k).copied().unwrap_or(root_crate);
+                    let callee = crate_of.get(&callee_key).copied().unwrap_or(root_crate);
                     for eff in callee_prov.keys() {
+                        if sealed_across(sealed, caller, callee, eff) {
+                            continue;
+                        }
                         let already = my_prov.map(|m| m.contains_key(eff)).unwrap_or(false);
                         if !already {
                             additions.push((eff.clone(), callee_key.clone()));
@@ -893,9 +944,18 @@ pub fn audit_program_effects(
     prog: &Program,
     budgets: &BTreeMap<String, BTreeSet<String>>,
 ) -> EffectAuditReport {
+    audit_program_effects_sealed(prog, budgets, &BTreeMap::new())
+}
+
+/// [`audit_program_effects`] for a workspace in which some crates seal effects.
+pub fn audit_program_effects_sealed(
+    prog: &Program,
+    budgets: &BTreeMap<String, BTreeSet<String>>,
+    sealed: &BTreeMap<String, BTreeSet<String>>,
+) -> EffectAuditReport {
     let (items, _) = crate::items::build(prog);
     let (fn_direct_effects, fn_transitive_effects, provenance) =
-        compute_transitive_effects(&items.shadow);
+        compute_transitive_effects(&items.shadow, sealed, "");
     let mut crates: BTreeMap<String, CrateEffectAudit> = BTreeMap::new();
     let mut all_violations: Vec<EffectBudgetViolation> = Vec::new();
 
@@ -908,6 +968,7 @@ pub fn audit_program_effects(
                 direct_effects: BTreeSet::new(),
                 transitive_effects: BTreeSet::new(),
                 allowed_effects: Some(allowed.clone()),
+                sealed: sealed.get(cname).cloned().unwrap_or_default(),
                 violations: Vec::new(),
             },
         );
@@ -940,6 +1001,7 @@ pub fn audit_program_effects(
                 direct_effects: BTreeSet::new(),
                 transitive_effects: BTreeSet::new(),
                 allowed_effects: budget.cloned(),
+                sealed: sealed.get(&crate_label).cloned().unwrap_or_default(),
                 violations: Vec::new(),
             });
 
@@ -953,7 +1015,9 @@ pub fn audit_program_effects(
         if let Some(allowed) = budget {
             if let Some(prov) = provenance.get(&key) {
                 for (eff, via_callee) in prov {
-                    if !effect_permitted_by_budget(allowed, eff) {
+                    let sealed_diverge = eff == "diverge"
+                        && sealed.get(&crate_label).is_some_and(|s| s.contains(eff));
+                    if !effect_permitted_by_budget(allowed, eff) && !sealed_diverge {
                         let fix_hint = match via_callee {
                             Some(callee) => format!(
                                 "remove call to `{}` from `{}` or add \"{}\" to crate `{}` allowed_effects in word.toml",
@@ -980,7 +1044,14 @@ pub fn audit_program_effects(
         }
     }
 
+    let raw_mem_crates = crates
+        .values()
+        .filter(|c| c.direct_effects.contains("raw_mem"))
+        .map(|c| c.crate_name.clone())
+        .collect();
+
     EffectAuditReport {
+        raw_mem_crates,
         crates,
         fn_direct_effects,
         fn_transitive_effects,

@@ -1,0 +1,203 @@
+use std::path::Path;
+use std::process;
+use std::time::Instant;
+
+use word_ast::ast;
+use word_hash::ProofCache;
+use word_pkg::PkgError;
+use word_verify::{Diagnostic, Verifier};
+
+use crate::json::{emit_human_diag, emit_pkg_error};
+use crate::link::{linked_target_program, LinkError};
+use crate::load::{self, LoadedWorkspace};
+use crate::ws::{default_jobs, verify_workspace_crates};
+use crate::{load_program_with_imports, pipeline, LoadError};
+
+pub struct Request<'a> {
+    pub file: &'a str,
+    pub target: &'a str,
+    pub std_dir: Option<&'a Path>,
+    pub use_cache: bool,
+    pub link: bool,
+    pub export_pub: bool,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub total_functions: usize,
+    pub cached_hits: usize,
+    pub proven_obligations: usize,
+    pub eliminated_bounds_checks: usize,
+    pub eliminated_div_checks: usize,
+}
+
+pub struct Checked {
+    pub program: ast::Program,
+    pub report: Stats,
+    pub unverified: Vec<String>,
+    pub std_used: Option<String>,
+    pub parse_us: u128,
+    pub verify_us: u128,
+}
+
+pub enum Failure {
+    Parse(String),
+    Io(String),
+    Pkg(PkgError),
+    Rejected {
+        diagnostics: Vec<Diagnostic>,
+        parse_us: u128,
+        verify_us: u128,
+        std_used: Option<String>,
+    },
+}
+
+pub fn check(req: &Request) -> Result<Checked, Failure> {
+    let t_parse = Instant::now();
+    match load::single_file(req.file, req.target, req.std_dir).map_err(Failure::Pkg)? {
+        Some(loaded) => check_std(req, loaded, t_parse.elapsed().as_micros()),
+        None => check_plain(req, t_parse),
+    }
+}
+
+fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
+    let (program, source_map) = load_program_with_imports(req.file).map_err(|e| match e {
+        LoadError::Parse(m) => Failure::Parse(m),
+        LoadError::Io(m) => Failure::Io(m),
+    })?;
+    let parse_us = t_parse.elapsed().as_micros();
+
+    let t_ver = Instant::now();
+    let rejected = |diagnostics: Vec<Diagnostic>| Failure::Rejected {
+        diagnostics,
+        parse_us,
+        verify_us: t_ver.elapsed().as_micros(),
+        std_used: None,
+    };
+    let templates = pipeline::generic_templates(&program);
+    let program =
+        pipeline::monomorphize(&program, pipeline::diag_file(&program, req.file), "")
+            .map_err(|d| rejected(vec![*d]))?;
+    let unverified = templates
+        .difference(&pipeline::instantiated_templates(&program))
+        .cloned()
+        .collect();
+    let mut cache = ProofCache::load(".wordcache");
+    let report = Verifier::new_for_target(&program, req.target)
+        .with_sourcemap(&source_map)
+        .verify_program(&mut cache, req.use_cache);
+    if !report.diagnostics.is_empty() {
+        return Err(rejected(report.diagnostics));
+    }
+    let _ = cache.save();
+    Ok(Checked {
+        verify_us: t_ver.elapsed().as_micros(),
+        report: Stats {
+            total_functions: report.total_functions,
+            cached_hits: report.cached_hits,
+            proven_obligations: report.proven_obligations,
+            eliminated_bounds_checks: report.eliminated_bounds_checks,
+            eliminated_div_checks: report.eliminated_div_checks,
+        },
+        program,
+        unverified,
+        std_used: None,
+        parse_us,
+    })
+}
+
+fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<Checked, Failure> {
+    let LoadedWorkspace { ws, std_used } = loaded;
+    let t_ver = Instant::now();
+    let closure = ws.graph.transitive_closure("root").map_err(Failure::Pkg)?;
+    if let Some(dep) = closure
+        .iter()
+        .find(|c| !ws.graph.crate_supports_target(c, req.target))
+    {
+        return Err(Failure::Pkg(
+            PkgError::new(
+                word_pkg::PkgErrorCode::TargetUnsupported,
+                format!("std crate '{}' does not support target '{}'", dep, req.target),
+            )
+            .with_crate(dep),
+        ));
+    }
+    let summary = verify_workspace_crates(&ws, &closure, req.target, default_jobs(), req.use_cache);
+    let verify_us = t_ver.elapsed().as_micros();
+    if !summary.is_ok() {
+        return Err(Failure::Rejected {
+            diagnostics: summary.results.into_iter().flat_map(|r| r.diagnostics).collect(),
+            parse_us,
+            verify_us,
+            std_used,
+        });
+    }
+    let mut report = Stats::default();
+    for r in &summary.results {
+        report.total_functions += r.functions_verified;
+        report.cached_hits += r.cache_hits;
+        report.proven_obligations += r.proven_obligations;
+        report.eliminated_bounds_checks += r.eliminated_bounds_checks;
+        report.eliminated_div_checks += r.eliminated_div_checks;
+    }
+    let unverified = summary
+        .results
+        .iter()
+        .find(|r| r.crate_name == "root")
+        .map(|root| {
+            root.templates
+                .iter()
+                .filter(|t| summary.results.iter().all(|r| !r.instantiated.contains(*t)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let program = if req.link {
+        match linked_target_program(&ws, "root", req.target, req.export_pub) {
+            Ok((p, _)) => p,
+            Err(LinkError::Pkg(e)) => return Err(Failure::Pkg(e)),
+            Err(LinkError::Mono(d)) => {
+                return Err(Failure::Rejected {
+                    diagnostics: vec![*d],
+                    parse_us,
+                    verify_us,
+                    std_used,
+                })
+            }
+        }
+    } else {
+        ast::Program::default()
+    };
+    Ok(Checked {
+        program,
+        report,
+        unverified,
+        std_used,
+        parse_us,
+        verify_us,
+    })
+}
+
+pub fn std_program(
+    file: &str,
+    target: &str,
+    std_dir: Option<&Path>,
+    agent_fmt: bool,
+) -> Option<ast::Program> {
+    let exit_pkg = |e: PkgError| -> ! {
+        emit_pkg_error(&e, agent_fmt);
+        process::exit(2);
+    };
+    let loaded = match load::single_file(file, target, std_dir) {
+        Ok(l) => l?,
+        Err(e) => exit_pkg(e),
+    };
+    match linked_target_program(&loaded.ws, "root", target, false) {
+        Ok((p, _)) => Some(p),
+        Err(LinkError::Pkg(e)) => exit_pkg(e),
+        Err(LinkError::Mono(d)) => {
+            emit_human_diag(&d);
+            process::exit(1);
+        }
+    }
+}

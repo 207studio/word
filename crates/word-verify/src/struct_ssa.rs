@@ -218,6 +218,9 @@ impl<'a> Verifier<'a> {
                     _ => self.assume_range_for_type(st, &fty, &ssa),
                 }
             }
+            if depth == 0 {
+                self.assume_invariants_at(st, prefix, sname, 0);
+            }
         }
     }
 
@@ -438,7 +441,12 @@ impl<'a> Verifier<'a> {
                 fields: lit_fields, .. } = &value.kind
             {
                 st.clear_struct_prefix_meta(dst_prefix);
+                let facts = st.path_conds.len();
                 self.bind_struct_lit_ssa(f, st, dst_prefix, lit_name, lit_fields, 0);
+                // Field expressions may read the destination, so only values captured while the
+                // literal was evaluated may constrain it.
+                st.path_conds.truncate(facts);
+                self.bind_evaluated_fields(st, dst_prefix, sname, val_info);
             } else if !val_info.struct_field_ssas.is_empty() {
                 st.clear_struct_prefix_meta(dst_prefix);
                 // First register/havoc all struct fields so every field has a valid SSA entry,
@@ -473,6 +481,7 @@ impl<'a> Verifier<'a> {
         for rel in &val_info.stack_struct_fields {
             st.stack_slices.insert(format!("{}.{}", dst_prefix, rel));
         }
+        self.assume_invariants_at(st, dst_prefix, sname, 0);
     }
 
     /// Recursively binds `StructLit` field expressions into a contract substitution map under `prefix`
@@ -524,6 +533,71 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
+        }
+    }
+
+    fn bind_evaluated_fields(&self, st: &mut VerifyState, prefix: &str, sname: &str, value: &ExprInfo) {
+        self.havoc_struct_fields(st, prefix, sname, 0);
+        for (rel, source) in &value.struct_field_ssas {
+            let key = format!("{}.{}", prefix, rel);
+            let ssa = st.fresh(&key);
+            st.ssa_map.insert(key.clone(), ssa.clone());
+            self.assume_range_for_ssa_key(st, &key, &ssa);
+            st.path_conds.push(Formula::eq(LinExpr::var(&ssa), LinExpr::var(source)));
+        }
+    }
+
+    pub(crate) fn record_literal_field(
+        &mut self,
+        st: &mut VerifyState,
+        field: &str,
+        ty: &Type,
+        source: Option<&Expr>,
+        info: &ExprInfo,
+        out: &mut BTreeMap<String, String>,
+    ) {
+        let bind = |st: &mut VerifyState, key: String, value: LinExpr, out: &mut BTreeMap<String, String>| {
+            let ssa = st.fresh("lit");
+            st.path_conds.push(Formula::eq(LinExpr::var(&ssa), value));
+            out.insert(key, ssa);
+        };
+        match ty {
+            Type::Struct(sub) => {
+                let place = source.and_then(field_path);
+                let ssas = if !info.struct_field_ssas.is_empty() {
+                    info.struct_field_ssas.clone()
+                } else if let Some(path) = place {
+                    let mut unused = HashMap::new();
+                    let mut shape = BTreeMap::new();
+                    self.create_ret_struct_field_ssas(st, "lit", "", sub, &mut unused, &mut shape, 0);
+                    shape
+                        .into_keys()
+                        .map(|rel| {
+                            let current = st.current_ssa(&format!("{}.{}", path, rel));
+                            (rel, current)
+                        })
+                        .collect()
+                } else {
+                    self.fresh_struct_ssas(st, "lit", sub)
+                };
+                for (rel, ssa) in ssas {
+                    out.insert(format!("{}.{}", field, rel), ssa);
+                }
+            }
+            Type::Slice(_) => {
+                if let Some(len) = info.slice_len.clone() {
+                    bind(st, format!("{}.len", field), len, out);
+                }
+            }
+            Type::Array(..) | Type::NamedArray(..) => {}
+            _ => match info.lin.clone() {
+                Some(value) => bind(st, field.to_string(), value, out),
+                None => {
+                    let ssa = st.fresh("lit");
+                    self.assume_range_for_type(st, ty, &ssa);
+                    out.insert(field.to_string(), ssa);
+                }
+            },
         }
     }
 
@@ -864,7 +938,7 @@ impl<'a> Verifier<'a> {
                     .unwrap_or(false)
             }
             ExprKind::Call { callee, args, .. } => match callee.as_str() {
-                "slice.from_str" => true,
+                "slice.from_str" | "os.env" => true,
                 "slice.sub" | "slice.subslice" | "slice.from_array" => args
                     .first()
                     .map(|a| self.expr_is_view_static(f, a, st))

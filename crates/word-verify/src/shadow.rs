@@ -1,0 +1,135 @@
+use std::collections::HashMap;
+use word_ast::ast::*;
+
+/// Gives every binding that shadows one from an enclosing block its own name, so that
+/// facts about the inner value can never be merged into the outer one.
+struct Renamer {
+    scopes: Vec<HashMap<String, String>>,
+    fresh: usize,
+}
+
+impl Renamer {
+    fn resolve(&self, name: &mut String) {
+        if let Some(to) = self.scopes.iter().rev().find_map(|s| s.get(name.as_str())) {
+            name.clone_from(to);
+        }
+    }
+
+    fn declare(&mut self, name: &mut String) {
+        let enclosing = self.scopes.len().saturating_sub(1);
+        let shadows = self.scopes[..enclosing].iter().any(|s| s.contains_key(name.as_str()));
+        let to = if shadows {
+            self.fresh += 1;
+            format!("{}~{}", name, self.fresh)
+        } else {
+            name.clone()
+        };
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(std::mem::replace(name, to.clone()), to);
+        }
+    }
+
+    fn expr(&self, e: &mut Expr) {
+        match &mut e.kind {
+            ExprKind::Var(n) => self.resolve(n),
+            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+                self.expr(l);
+                self.expr(r);
+            }
+            ExprKind::UnOp(_, x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _) => self.expr(x),
+            ExprKind::Call { args, .. } => args.iter_mut().for_each(|a| self.expr(a)),
+            ExprKind::ArrayLit(es) => es.iter_mut().for_each(|a| self.expr(a)),
+            ExprKind::StructLit { fields, .. } => fields.iter_mut().for_each(|(_, a)| self.expr(a)),
+            ExprKind::EnumVariant { payload, .. } => {
+                if let Some(p) = payload {
+                    self.expr(p);
+                }
+            }
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit
+            | ExprKind::NewResource { .. } => {}
+        }
+    }
+
+    fn block(&mut self, stmts: &mut [Stmt]) {
+        self.scopes.push(HashMap::new());
+        stmts.iter_mut().for_each(|s| self.stmt(s));
+        self.scopes.pop();
+    }
+
+    fn arms(&mut self, arms: &mut [MatchArm]) {
+        for arm in arms {
+            self.scopes.push(HashMap::new());
+            if let Some(b) = arm.binding.as_mut() {
+                self.declare(b);
+            }
+            self.block(&mut arm.body);
+            self.scopes.pop();
+        }
+    }
+
+    fn stmt(&mut self, s: &mut Stmt) {
+        match &mut s.kind {
+            StmtKind::Let { name, value, refinement, .. } => {
+                self.expr(value);
+                self.declare(name);
+                if let Some(r) = refinement {
+                    self.expr(r);
+                }
+            }
+            StmtKind::LetMatch { name, scrutinee, arms, refinement, .. } => {
+                self.expr(scrutinee);
+                self.arms(arms);
+                self.declare(name);
+                if let Some(r) = refinement {
+                    self.expr(r);
+                }
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                self.expr(scrutinee);
+                self.arms(arms);
+            }
+            StmtKind::Assign { name, value } => {
+                self.expr(value);
+                self.resolve(name);
+            }
+            StmtKind::FieldAssign { target, value, .. } => {
+                self.expr(value);
+                self.resolve(target);
+            }
+            StmtKind::IndexAssign { array, index, value } => {
+                self.expr(index);
+                self.expr(value);
+                self.resolve(array);
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                self.expr(cond);
+                self.block(then_body);
+                self.block(else_body);
+            }
+            StmtKind::While { cond, invariants, decreases, body } => {
+                self.expr(cond);
+                invariants.iter_mut().chain(decreases.iter_mut()).for_each(|e| self.expr(e));
+                self.block(body);
+            }
+            StmtKind::Return(e) | StmtKind::Expr(e) => self.expr(e),
+            StmtKind::Transition { var, .. } | StmtKind::Consume { var } => self.resolve(var),
+            StmtKind::Break => {}
+        }
+    }
+}
+
+pub(crate) fn rename_shadowed(f: &FnDecl) -> Vec<Stmt> {
+    let params = f.params.iter().map(|p| (p.name.clone(), p.name.clone())).collect();
+    let mut renamer = Renamer { scopes: vec![params], fresh: 0 };
+    let mut body = f.body.clone();
+    renamer.block(&mut body);
+    body
+}

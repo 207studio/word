@@ -158,6 +158,17 @@ impl Type {
         }
     }
 
+    fn has_open_params(&self) -> bool {
+        match self {
+            Type::TypeParam(_) | Type::Infer => true,
+            Type::Generic { args, .. } => args.iter().any(Type::has_open_params),
+            Type::Array(elem, _) | Type::NamedArray(elem, _) | Type::Slice(elem) => {
+                elem.has_open_params()
+            }
+            _ => false,
+        }
+    }
+
     pub fn can_widen_to(&self, target: &Type) -> bool {
         if self == target || (*self == Type::F32 && *target == Type::F64) {
             return true;
@@ -290,6 +301,8 @@ pub struct StructDecl {
     pub name: String,
     pub fields: Vec<(String, Type)>,
     pub defaults: Vec<Option<Expr>>,
+    pub is_opaque: bool,
+    pub invariants: Vec<Expr>,
     pub type_params: Vec<String>,
     pub mono_origin: Option<String>,
     #[allow(dead_code)]
@@ -338,6 +351,7 @@ pub struct FnDecl {
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: Type,
+    pub ret_ownership: Ownership,
     pub ret_refinement: Option<Expr>,
     pub effects: Vec<String>,
     pub requires: Vec<Expr>,
@@ -408,6 +422,7 @@ impl Program {
                 !s.type_params.is_empty()
                     || s.fields.iter().any(|(_, t)| t.contains_generic())
                     || s.defaults.iter().any(opt)
+                    || exprs(&s.invariants)
             })
             || self.enums.iter().any(|e| {
                 !e.type_params.is_empty()
@@ -705,8 +720,17 @@ impl Expr {
             ExprKind::Cast(e, ty) => ty.contains_generic() || e.has_generics(),
             ExprKind::ArrayLit(elems) => elems.iter().any(Expr::has_generics),
             ExprKind::Call {
-                args, type_args, ..
-            } => !type_args.is_empty() || args.iter().any(Expr::has_generics),
+                callee,
+                args,
+                type_args,
+            } => {
+                let type_args_are_generic = if callee.starts_with("mem.") {
+                    type_args.iter().any(Type::has_open_params)
+                } else {
+                    !type_args.is_empty()
+                };
+                type_args_are_generic || args.iter().any(Expr::has_generics)
+            }
             ExprKind::StructLit {
                 fields, type_args, ..
             } => !type_args.is_empty() || fields.iter().any(|(_, v)| v.has_generics()),
@@ -770,6 +794,19 @@ impl Expr {
 }
 
 const DROP_WALK_DEPTH: usize = 64;
+const DROP_WALK_TYPE_NODES: usize = 256;
+
+fn fits_budget(ty: &Type, budget: &mut usize) -> bool {
+    let Some(left) = budget.checked_sub(1) else {
+        return false;
+    };
+    *budget = left;
+    match ty {
+        Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => fits_budget(e, budget),
+        Type::Generic { args, .. } => args.iter().all(|a| fits_budget(a, budget)),
+        _ => true,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct TypeShape {
@@ -872,7 +909,10 @@ impl DropInfo {
         seen: &mut HashSet<Type>,
         depth: usize,
     ) -> bool {
-        if found(ty) || depth > DROP_WALK_DEPTH {
+        if found(ty)
+            || depth > DROP_WALK_DEPTH
+            || !fits_budget(ty, &mut { DROP_WALK_TYPE_NODES })
+        {
             return true;
         }
         if !seen.insert(ty.clone()) {

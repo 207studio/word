@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
-use word_smt::{Formula, LinExpr};
+use word_smt::{prove_implication, Formula, LinExpr};
+use crate::old::{bind_old, rewrite_old};
 use crate::cap::fn_canonical_key;
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{
@@ -31,7 +32,7 @@ impl<'a> Verifier<'a> {
             ExprKind::Str(_) => ExprInfo::none(),
             ExprKind::Unit => ExprInfo::with_ty(Type::Unit),
             ExprKind::NewResource { name, state } => {
-                if is_builtin_os_resource(name) {
+                if is_builtin_os_resource(name) || name == crate::thread::THREAD {
                     self.emit_fn_diag(
                         f,
                         "E_HANDLE_FORGERY",
@@ -244,6 +245,7 @@ impl<'a> Verifier<'a> {
                     let mut stack_struct_fields = BTreeSet::new();
                     let mut buf_origins = BTreeSet::new();
                     let mut is_freed_slice = false;
+                    let mut field_ssas = BTreeMap::new();
                     for (dfname, dfty, default_opt) in &decl_fields {
                         let finfo_opt = if let Some(&fexpr) = provided_map.get(dfname.as_str()) {
                             let mut finfo = self.verify_value(f, fexpr, dfty, st);
@@ -281,6 +283,8 @@ impl<'a> Verifier<'a> {
                             None
                         };
                         if let Some(finfo) = finfo_opt {
+                            let source = provided_map.get(dfname.as_str()).copied().or(default_opt.as_ref());
+                            self.record_literal_field(st, dfname, dfty, source, &finfo, &mut field_ssas);
                             buf_origins.extend(finfo.buf_origins.iter().cloned());
                             if finfo.is_freed_slice {
                                 is_freed_slice = true;
@@ -319,7 +323,11 @@ impl<'a> Verifier<'a> {
                     if self.drop_info.needs_drop(&droppable) && self.drop_may_free(&droppable, 0) {
                         self.absorb_into_droppable(f, st, fields);
                     }
+                    let what = "this struct literal".to_string();
+                    let value = |_: &VerifyState, rel: &str| field_ssas.get(rel).map(LinExpr::var);
+                    self.prove_invariants(f, st, sname, &value, &what, &expr.span);
                     ExprInfo {
+                        struct_field_ssas: field_ssas,
                         ty: Some(Type::Struct(sname.clone())),
                         ro_struct_fields,
                         buf_origins,
@@ -866,8 +874,13 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
-            ExprKind::Call { callee, args, .. } => {
-                let expected: Vec<Type> = match self.resolve_callee_sig(f, callee) {
+            ExprKind::Call { callee, args, type_args } => {
+                match callee.as_str() {
+                    "thread.spawn" => return self.verify_spawn(f, expr, args, st),
+                    "thread.join" => return self.verify_join(f, expr, args, st),
+                    _ => {}
+                }
+                let mut expected: Vec<Type> = match self.resolve_callee_sig(f, callee) {
                     Some(sig) => sig
                         .params
                         .iter()
@@ -875,6 +888,10 @@ impl<'a> Verifier<'a> {
                         .collect(),
                     None => Vec::new(),
                 };
+                if callee == "mem.put" && type_args.len() == 1 {
+                    let ty = self.resolve_type(&type_args[0], &f.name, &f.crate_name, &expr.span);
+                    expected = vec![Type::I64, Type::I64, ty];
+                }
                 let mut arg_infos = Vec::with_capacity(args.len());
                 for (i, a) in args.iter().enumerate() {
                     arg_infos.push(match expected.get(i) {
@@ -884,7 +901,7 @@ impl<'a> Verifier<'a> {
                 }
                 let arg_lins: Vec<Option<LinExpr>> = arg_infos.iter().map(|i| i.lin.clone()).collect();
 
-                if callee.contains('.') && !callee.starts_with("slice.") {
+                if callee.contains('.') && !callee.starts_with("slice.") && callee != "mem.put" {
                     for (info, a) in arg_infos.iter().zip(args) {
                         if info.ty.as_ref().is_some_and(Type::is_float) {
                             self.type_mismatch(f, &a.span, format!("`{}` does not accept the float `{}`", callee, a.to_source()));
@@ -978,6 +995,15 @@ impl<'a> Verifier<'a> {
                     return self.verify_slice_intrinsic(f, callee, args, &arg_infos, &arg_lins, &expr.span, st);
                 }
 
+                if callee.contains('.') && self.resolve_callee_sig(f, callee).is_none() {
+                    self.check_target(f, callee, &expr.span);
+                    if let Some(info) =
+                        self.verify_sys_intrinsic(f, expr, callee, type_args, args, &arg_infos, &arg_lins, st)
+                    {
+                        return info;
+                    }
+                }
+
                 if callee == "io.println"
                     || callee == "io.print"
                     || callee == "io.write_str"
@@ -985,20 +1011,6 @@ impl<'a> Verifier<'a> {
                     || callee == "io.write"
                     || callee == "io.print_i64"
                 {
-                    if matches!(
-                        self.target.as_str(),
-                        "baremetal-x64" | "wasm32" | "macos-arm64" | "ios-arm64"
-                    ) {
-                        self.emit_fn_diag(
-                            f,
-                            "E_TARGET_UNSUPPORTED",
-                            &expr.span,
-                            format!("`{}` is not supported on target `{}`", callee, self.target),
-                            Some(format!("target {} excludes host io.*", self.target)),
-                            None,
-                            "use pure return values / verified Slice buffers or platform host bridge on baremetal/wasm/apple-object targets".to_string(),
-                        );
-                    }
                     self.require_effect(f, "io", callee, &expr.span);
                     if callee == "io.write_slice" {
                         if args.len() != 2 {
@@ -1046,20 +1058,6 @@ impl<'a> Verifier<'a> {
                     return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
                 }
                 if callee == "clock.now_ns" {
-                    if matches!(
-                        self.target.as_str(),
-                        "baremetal-x64" | "wasm32" | "macos-arm64" | "ios-arm64"
-                    ) {
-                        self.emit_fn_diag(
-                            f,
-                            "E_TARGET_UNSUPPORTED",
-                            &expr.span,
-                            format!("`{}` is unsupported on target `{}`", callee, self.target),
-                            Some(format!("target {} excludes host clock.*", self.target)),
-                            None,
-                            "use `hw.rdtsc()` on baremetal-x64 or inject timestamps as function arguments".to_string(),
-                        );
-                    }
                     self.require_effect(f, "clock", callee, &expr.span);
                     let r = st.fresh("ns");
                     st.assume_i64_range(&r);
@@ -1067,31 +1065,6 @@ impl<'a> Verifier<'a> {
                     return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
                 }
                 if callee.starts_with("mem.") {
-                    if self.target == "wasm32" {
-                        self.emit_fn_diag(
-                            f,
-                            "E_TARGET_UNSUPPORTED",
-                            &expr.span,
-                            format!("raw memory intrinsic `{}` is not supported on target `wasm32`", callee),
-                            Some("target wasm32 excludes mem.*".to_string()),
-                            None,
-                            "use verified fixed arrays `[i64; N]`, `Slice<u8>`, or structs on wasm32".to_string(),
-                        );
-                    } else if matches!(
-                        self.target.as_str(),
-                        "baremetal-x64" | "macos-arm64" | "ios-arm64"
-                    ) && (callee == "mem.alloc" || callee == "mem.free")
-                    {
-                        self.emit_fn_diag(
-                            f,
-                            "E_TARGET_UNSUPPORTED",
-                            &expr.span,
-                            format!("`{}` invokes OS allocation syscall and is forbidden on `{}`", callee, self.target),
-                            Some(format!("target {} excludes OS mmap/munmap syscalls", self.target)),
-                            None,
-                            "use stack arrays/structs, caller-owned `Slice<T>`, or `slice.from_array`".to_string(),
-                        );
-                    }
                     if callee == "mem.alloc" && args.len() == 1 {
                         self.require_effect(f, "mem", callee, &expr.span);
                         if let Some(ref cap) = arg_lins[0] {
@@ -1122,6 +1095,9 @@ impl<'a> Verifier<'a> {
                         }
                     } else if callee == "mem.free" {
                         self.require_effect(f, "mem", callee, &expr.span);
+                        if !self.frees_owned_buffer(args, &arg_lins, &expr.span, st) {
+                            self.require_effect(f, "raw_mem", "mem.free of an untracked pointer or size", &expr.span);
+                        }
                         if args.len() != 2 {
                             self.emit_fn_diag(
                                 f,
@@ -1207,7 +1183,7 @@ impl<'a> Verifier<'a> {
                                 }
                             }
                             let tracked_cap = if let ExprKind::Var(bname) = &args[0].kind {
-                                st.buf_caps.get(bname).cloned()
+                                st.buf_caps.get(bname).cloned().filter(|_| !self.untracked.contains(&expr.span))
                             } else {
                                 None
                             };
@@ -1276,6 +1252,9 @@ impl<'a> Verifier<'a> {
                     }
                     let r = st.fresh("mem");
                     st.assume_i64_range(&r);
+                    if callee == "mem.alloc" {
+                        st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(1)));
+                    }
                     if callee == "mem.load_u8" {
                         st.assume_u8_range(&r);
                         return ExprInfo::with_lin(LinExpr::var(r), Type::U8);
@@ -1286,20 +1265,6 @@ impl<'a> Verifier<'a> {
                 // WORD v2.1 Verified POSIX `fs.*` and `net.*` Intrinsics (ZERO raw_mem!)
                 // =========================================================================
                 if callee.starts_with("fs.") {
-                    if !matches!(
-                        self.target.as_str(),
-                        "linux-x64" | "linux-arm64" | "android-arm64"
-                    ) {
-                        self.emit_fn_diag(
-                            f,
-                            "E_TARGET_UNSUPPORTED",
-                            &expr.span,
-                            format!("POSIX filesystem intrinsic `{}` is forbidden on target `{}`", callee, self.target),
-                            Some(format!("target {} has no Linux POSIX fs.* ABI", self.target)),
-                            None,
-                            "restrict `fs.*` calls to linux-x64/linux-arm64/android-arm64 targets".to_string(),
-                        );
-                    }
                     self.require_effect(f, "fs", callee, &expr.span);
                     match callee.as_str() {
                         "fs.open" => {
@@ -1484,20 +1449,6 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 if callee.starts_with("net.") {
-                    if !matches!(
-                        self.target.as_str(),
-                        "linux-x64" | "linux-arm64" | "android-arm64"
-                    ) {
-                        self.emit_fn_diag(
-                            f,
-                            "E_TARGET_UNSUPPORTED",
-                            &expr.span,
-                            format!("POSIX network intrinsic `{}` is forbidden on target `{}`", callee, self.target),
-                            Some(format!("target {} has no Linux POSIX net.* ABI", self.target)),
-                            None,
-                            "restrict `net.*` calls to linux-x64/linux-arm64/android-arm64 targets".to_string(),
-                        );
-                    }
                     self.require_effect(f, "net", callee, &expr.span);
                     match callee.as_str() {
                         "net.tcp_listen" => {
@@ -1741,20 +1692,6 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 if callee.starts_with("os.") {
-                    if !matches!(
-                        self.target.as_str(),
-                        "linux-x64" | "linux-arm64" | "android-arm64"
-                    ) {
-                        self.emit_fn_diag(
-                            f,
-                            "E_TARGET_UNSUPPORTED",
-                            &expr.span,
-                            format!("POSIX/Linux OS syscall `{}` is forbidden on target `{}`", callee, self.target),
-                            Some(format!("target {} has no Linux os.* ABI", self.target)),
-                            None,
-                            "isolate OS calls behind linux-x64/linux-arm64/android-arm64 modules".to_string(),
-                        );
-                    }
                     self.require_effect(f, "os", callee, &expr.span);
                     if callee == "os.exec_sh" {
                         if args.len() != 1 {
@@ -1907,6 +1844,9 @@ impl<'a> Verifier<'a> {
 
                     // Direct effect check
                     for req_eff in &sig.effects {
+                        if self.cap_policy.hides(&f.crate_name, &sig.crate_name, req_eff) {
+                            continue;
+                        }
                         if !f.effects.iter().any(|e| e == req_eff || (req_eff == "io" && e == "io.out")) {
                             self.emit_fn_diag(
                                 f,
@@ -1926,6 +1866,7 @@ impl<'a> Verifier<'a> {
                     if let Some(trans) = self.fn_trans_effects.get(&callee_key) {
                         all_callee_effs.extend(trans.iter().cloned());
                     }
+                    all_callee_effs.retain(|e| !self.cap_policy.hides(&f.crate_name, &sig.crate_name, e));
                     for req_eff in all_callee_effs {
                         self.check_crate_cap_budget(f, &req_eff, Some(callee), &expr.span);
                     }
@@ -2153,6 +2094,17 @@ impl<'a> Verifier<'a> {
                             }
                         }
                         if let Type::Resource { name: exp_r, state: exp_s } = &p_ty {
+                            if param.ownership != Ownership::Own && !matches!(arg.kind, ExprKind::Var(_) | ExprKind::FieldAccess(..)) {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_RESOURCE_LEAK",
+                                    &arg.span,
+                                    format!("linear resource leak: temporary `{}` is only borrowed by `{}`", arg.to_source(), callee),
+                                    Some(format!("linear value `{}` consumed", p_ty.display())),
+                                    None,
+                                    "bind it with `let` and consume it".to_string(),
+                                );
+                            }
                             if let ExprKind::Var(vname) = &arg.kind {
                                 if let Some((rname, own, status)) = st.linear_state.get(vname).cloned() {
                                     if param.ownership == Ownership::Own && own == Ownership::View {
@@ -2304,9 +2256,18 @@ impl<'a> Verifier<'a> {
 
                     // Invalidate caller field SSA for every mutable struct argument passed by pointer,
                     // AND bind post-call `ens_subst` to the NEW post-call SSA!
+                    let pre_call = subst.clone();
                     let mut ens_subst = subst;
+                    let is_projection = sig.ret_ownership != Ownership::Copy;
+                    if is_projection {
+                        mutated_struct_args.clear();
+                        inout_args.clear();
+                    }
+                    let mut mutated_paths = Vec::new();
                     for (av, param_name, sname, param_idx) in mutated_struct_args {
                         self.havoc_struct_fields_with_subst(st, &av, &param_name, &sname, &mut ens_subst, 0);
+                        self.assume_invariants_at(st, &av, &sname, 0);
+                        mutated_paths.push(av.clone());
                         if let Some(ro_rels) = self
                             .fn_writes_ro_to_param_fields
                             .get(&callee_key)
@@ -2345,6 +2306,10 @@ impl<'a> Verifier<'a> {
                     for (i, p_ty) in inout_args {
                         let param = &sig.params[i];
                         self.havoc_inout(st, &args[i], &param.name, &p_ty, &mut ens_subst);
+                        match field_path(&args[i]) {
+                            Some(path) => mutated_paths.push(path),
+                            None => self.reject_opaque_element_mutation(f, &args[i]),
+                        }
                     }
 
                     let callee_ret_ty = self.resolve_type(&sig.ret_ty, &sig.name, &sig.crate_name, &sig.span);
@@ -2375,23 +2340,43 @@ impl<'a> Verifier<'a> {
                             &mut ret_struct_field_ssas,
                             0,
                         );
+                        self.assume_invariants_of(st, ret_sname, &ret_struct_field_ssas);
                     }
 
-                    if let Some(ref rref) = sig.ret_refinement {
+                    if let Some(ref rref) = sig.ret_refinement.as_ref().filter(|_| !is_projection) {
                         if let Some(fact) = self.expr_to_formula(rref, st, &ens_subst) {
                             st.path_conds.push(fact);
                         }
                     }
-                    for ens in &sig.ensures {
-                        if let Some(fact) = self.expr_to_formula(ens, st, &ens_subst) {
+                    for ens in sig.ensures.iter().filter(|_| !is_projection) {
+                        let mut old_paths = Vec::new();
+                        let rewritten = rewrite_old(ens, &mut old_paths);
+                        for path in &old_paths {
+                            let before = pre_call
+                                .get(path)
+                                .cloned()
+                                .unwrap_or_else(|| LinExpr::var(st.fresh("old")));
+                            bind_old(&mut ens_subst, path, before);
+                        }
+                        if let Some(fact) = self.expr_to_formula(&rewritten, st, &ens_subst) {
                             st.path_conds.push(fact);
                         }
+                    }
+                    mutated_paths.sort();
+                    mutated_paths.dedup();
+                    for path in &mutated_paths {
+                        let what = format!("`{}` mutated `{}`", callee, path);
+                        self.prove_invariants_above(f, st, path, &what, &expr.span);
                     }
 
                     // Mythos #1: Mark returned Slice as immutable `Ownership::View` if callee may return
                     // `.rodata` or a `view` slice (regardless of whether `eff { mem }` is declared!),
                     // OR if any argument was a `view` slice or struct containing `view` fields!
-                    let ret_is_view = (matches!(callee_ret_ty, Type::Slice(_))
+                    let ret_borrows_view = self.types.contains_slice(&sig.crate_name, &callee_ret_ty, 0)
+                        && sig.params.iter().any(|p| p.ownership == Ownership::View && self.drop_info.needs_drop(&p.ty));
+                    let ret_is_view = sig.ret_ownership == Ownership::View
+                        || ret_borrows_view
+                        || (matches!(callee_ret_ty, Type::Slice(_))
                         && (self.fn_returns_ro_slice.get(&callee_key) == Some(&true)
                             || any_view_slice_arg
                             || any_view_struct_arg
@@ -2401,11 +2386,16 @@ impl<'a> Verifier<'a> {
                                 || any_view_slice_arg
                                 || any_view_struct_arg
                                 || any_view_enum_arg));
-                    let ret_ro_struct_fields = if matches!(callee_ret_ty, Type::Struct(_)) {
-                        self.fn_returns_ro_struct_fields
+                    let ret_ro_struct_fields = if let Type::Struct(ref ret_sname) = callee_ret_ty {
+                        let mut fields = self
+                            .fn_returns_ro_struct_fields
                             .get(&callee_key)
                             .cloned()
-                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        if ret_borrows_view {
+                            collect_all_struct_slice_fields(ret_sname, "", &self.structs, &mut fields, 0);
+                        }
+                        fields
                     } else {
                         BTreeSet::new()
                     };
@@ -2535,6 +2525,21 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
+    }
+
+    fn frees_owned_buffer(
+        &self,
+        args: &[Expr],
+        lins: &[Option<LinExpr>],
+        span: &Span,
+        st: &VerifyState,
+    ) -> bool {
+        let (Some(Expr { kind: ExprKind::Var(name), .. }), Some(Some(size))) = (args.first(), lins.get(1)) else {
+            return false;
+        };
+        let Some(cap) = st.buf_caps.get(name) else { return false };
+        !self.untracked.contains(span)
+            && prove_implication(&st.path_conds, &Formula::eq(size.clone(), cap.clone())).is_ok()
     }
 
     fn bind_unbound_params(

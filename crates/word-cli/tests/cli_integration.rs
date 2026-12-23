@@ -1010,7 +1010,7 @@ fn test_ws_parallel_merge_verifies_all_8_targets_and_eff_comments() {
     let agent_b = dir.join("agent_b");
 
     // 1. Multi-target crate declaring BOTH linux-x64 and macos-arm64 where Agent A introduces
-    //    `io.println` (valid on linux-x64, FORBIDDEN on macos-arm64!) -> MUST fail verification!
+    //    `hw.rdtsc` (valid on linux-x64, FORBIDDEN on macos-arm64!) -> MUST fail verification!
     for d in [&base, &agent_a, &agent_b] {
         write_file(
             &d.join("Word.toml"),
@@ -1024,7 +1024,7 @@ members = ["crates/*"]
 name = "multi"
 kind = "lib"
 targets = ["linux-x64", "macos-arm64"]
-allowed_effects = ["io"]
+allowed_effects = ["io", "hw"]
 "#,
         );
         write_file(
@@ -1050,12 +1050,13 @@ pub fn f2(y: i64) -> i64
     write_file(
         &agent_a.join("crates/multi/src/lib.word"),
         r#"pub fn f1(x: i64) -> i64
-  eff { io } // line comment after eff
+  eff { io, hw } // line comment after eff
   // another comment before req
   req x >= 0 && x <= 100
   ens ret == x + 1
 {
   io.println(x)
+  let t = hw.rdtsc()
   ret x + 1
 }
 

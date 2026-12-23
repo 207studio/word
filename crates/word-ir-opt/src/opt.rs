@@ -83,6 +83,7 @@ fn rewrite_inst_uses(inst: &mut Inst, alias: &BTreeMap<ValueId, ValueId>) -> boo
         | Inst::StrPtr { .. }
         | Inst::SlotAddr { .. }
         | Inst::SRetAddr { .. }
+        | Inst::FuncAddr { .. }
         | Inst::ConstFloat { .. } => {}
         Inst::Cast { val, .. } => {
             rw(val);
@@ -2034,6 +2035,345 @@ mod tests {
                 val: Some(ValueId(0)),
                 len: None,
             }
+        );
+    }
+
+    const WORD: IrType = IrType::I64;
+
+    fn intrinsic(kind: IntrinsicKind, dst: Option<u32>, args: &[u32]) -> Inst {
+        Inst::Intrinsic {
+            dst: dst.map(ValueId),
+            dst_len: None,
+            kind,
+            args: args.iter().map(|&a| ValueId(a)).collect(),
+        }
+    }
+
+    fn constant(dst: u32, val: i64) -> Inst {
+        Inst::ConstInt {
+            dst: ValueId(dst),
+            val,
+            ty: WORD,
+        }
+    }
+
+    fn slot_addr(dst: u32) -> Inst {
+        Inst::SlotAddr {
+            dst: ValueId(dst),
+            slot: SlotId(0),
+        }
+    }
+
+    fn store(addr: u32, val: u32) -> Inst {
+        Inst::Store {
+            addr: ValueId(addr),
+            offset: 0,
+            val: ValueId(val),
+            width: MemWidth::I64,
+        }
+    }
+
+    fn load(dst: u32, addr: u32) -> Inst {
+        Inst::Load {
+            dst: ValueId(dst),
+            addr: ValueId(addr),
+            offset: 0,
+            width: MemWidth::I64,
+        }
+    }
+
+    fn block(id: u32, insts: Vec<Inst>, term: Terminator) -> BasicBlock {
+        BasicBlock {
+            id: BlockId(id),
+            params: vec![],
+            insts,
+            term,
+        }
+    }
+
+    fn ret(v: u32) -> Terminator {
+        Terminator::Return {
+            val: Some(ValueId(v)),
+            len: None,
+        }
+    }
+
+    fn word_slot() -> Vec<StackSlot> {
+        vec![StackSlot {
+            id: SlotId(0),
+            size: 8,
+            align: 8,
+        }]
+    }
+
+    fn one_block(insts: Vec<Inst>, result: u32, value_types: Vec<IrType>) -> IrModule {
+        empty_module(vec![make_func(
+            vec![],
+            IrRetTy::Scalar(WORD),
+            word_slot(),
+            vec![block(0, insts, ret(result))],
+            value_types,
+        )])
+    }
+
+    fn thread_target(id: u32) -> IrFunc {
+        let mut f = make_func(
+            vec![IrParam::Scalar {
+                name: "cell".to_string(),
+                val: ValueId(0),
+                ty: IrType::Ptr,
+            }],
+            IrRetTy::Scalar(WORD),
+            vec![],
+            vec![block(0, vec![constant(1, 7)], ret(1))],
+            vec![IrType::Ptr, WORD],
+        );
+        f.id = FuncId(id);
+        f.name = "thread$work".to_string();
+        f.is_pub = false;
+        f
+    }
+
+    fn func_addr(dst: u32, func: u32) -> Inst {
+        Inst::FuncAddr {
+            dst: ValueId(dst),
+            func: FuncId(func),
+        }
+    }
+
+    fn barriers() -> Vec<(IntrinsicKind, Vec<u32>, bool)> {
+        use IntrinsicKind as K;
+        vec![
+            (K::MemMove, vec![0, 0, 0], false),
+            (K::Trap, vec![], false),
+            (K::AtomicLoad, vec![0], true),
+            (K::AtomicStore, vec![0, 0], false),
+            (K::AtomicCas, vec![0, 0, 0], true),
+            (K::AtomicFetchAdd, vec![0, 0], true),
+            (K::ThreadSpawn, vec![0, 0], true),
+            (K::ThreadJoin, vec![0], true),
+            (K::OsExit, vec![0], false),
+            (K::OsSyscall6, vec![0; 7], true),
+        ]
+    }
+
+    #[test]
+    fn keeps_every_thread_and_memory_intrinsic_in_order() {
+        let mut insts = vec![constant(0, 0)];
+        let mut types = vec![WORD];
+        for (kind, args, has_dst) in barriers() {
+            for _ in 0..2 {
+                let dst = has_dst.then(|| {
+                    types.push(WORD);
+                    types.len() as u32 - 1
+                });
+                insts.push(intrinsic(kind, dst, &args));
+            }
+        }
+        let mut m = one_block(insts.clone(), 0, types);
+        optimize_and_verify(&mut m);
+        assert_eq!(m.functions[0].blocks[0].insts, insts);
+        assert_eq!(m.used_intrinsics.len(), barriers().len());
+        assert_eq!(m.functions[0].leaf_const_ret, None);
+    }
+
+    fn loads_after_private_store(between: Option<Inst>, extra: &[IrType]) -> usize {
+        let mut insts = vec![constant(0, 0), slot_addr(1), store(1, 0)];
+        insts.extend(between);
+        insts.push(load(2, 1));
+        let mut types = vec![WORD, IrType::Ptr, WORD];
+        types.extend_from_slice(extra);
+        let mut m = one_block(insts, 2, types);
+        optimize_and_verify(&mut m);
+        m.functions[0].blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::Load { .. }))
+            .count()
+    }
+
+    #[test]
+    fn barriers_invalidate_store_to_load_forwarding() {
+        assert_eq!(loads_after_private_store(None, &[]), 0);
+        for (kind, args, has_dst) in barriers() {
+            let extra: &[IrType] = if has_dst { &[WORD] } else { &[] };
+            let barrier = intrinsic(kind, has_dst.then_some(3), &args);
+            assert_eq!(
+                loads_after_private_store(Some(barrier), extra),
+                1,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_invalidates_store_to_load_forwarding() {
+        let caller = make_func(
+            vec![],
+            IrRetTy::Scalar(WORD),
+            word_slot(),
+            vec![block(
+                0,
+                vec![
+                    constant(0, 0),
+                    slot_addr(1),
+                    store(1, 0),
+                    Inst::Call {
+                        dst: Some(ValueId(3)),
+                        dst_len: None,
+                        callee: FuncId(1),
+                        args: vec![ValueId(1)],
+                        sret: None,
+                    },
+                    load(2, 1),
+                ],
+                ret(2),
+            )],
+            vec![WORD, IrType::Ptr, WORD, WORD],
+        );
+        let mut m = empty_module(vec![caller, thread_target(1)]);
+        optimize_and_verify(&mut m);
+        let insts = &m.functions[0].blocks[0].insts;
+        assert!(insts.iter().any(|i| matches!(i, Inst::Call { .. })));
+        assert!(insts.iter().any(|i| matches!(i, Inst::Load { .. })));
+    }
+
+    #[test]
+    fn never_forwards_a_slot_shared_with_a_thread() {
+        let caller = make_func(
+            vec![],
+            IrRetTy::Scalar(WORD),
+            word_slot(),
+            vec![
+                block(
+                    0,
+                    vec![
+                        slot_addr(0),
+                        func_addr(1, 1),
+                        intrinsic(IntrinsicKind::ThreadSpawn, Some(2), &[1, 0]),
+                    ],
+                    Terminator::Jump {
+                        target: BlockId(1),
+                        args: vec![],
+                    },
+                ),
+                block(
+                    1,
+                    vec![constant(3, 5), slot_addr(4), store(4, 3), load(5, 4)],
+                    ret(5),
+                ),
+            ],
+            vec![IrType::Ptr, IrType::Ptr, WORD, WORD, IrType::Ptr, WORD],
+        );
+        let mut m = empty_module(vec![caller, thread_target(1)]);
+        optimize_and_verify(&mut m);
+        let insts = &m.functions[0].blocks[0].insts;
+        assert!(insts.iter().any(|i| matches!(i, Inst::Load { .. })));
+        assert!(insts.iter().any(|i| matches!(i, Inst::Store { .. })));
+    }
+
+    #[test]
+    fn keeps_repeated_shared_memory_loads_around_atomic_load() {
+        let f = make_func(
+            vec![IrParam::Scalar {
+                name: "p".to_string(),
+                val: ValueId(0),
+                ty: IrType::Ptr,
+            }],
+            IrRetTy::Scalar(WORD),
+            vec![],
+            vec![block(
+                0,
+                vec![
+                    load(1, 0),
+                    intrinsic(IntrinsicKind::AtomicLoad, Some(2), &[0]),
+                    load(3, 0),
+                    Inst::BinOp {
+                        dst: ValueId(4),
+                        op: IrBinOp::Sub,
+                        lhs: ValueId(3),
+                        rhs: ValueId(1),
+                    },
+                ],
+                ret(4),
+            )],
+            vec![IrType::Ptr, WORD, WORD, WORD, WORD],
+        );
+        let before = f.blocks[0].insts.clone();
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert_eq!(m.functions[0].blocks[0].insts, before);
+    }
+
+    #[test]
+    fn func_addr_is_pure_and_its_target_survives() {
+        let caller = make_func(
+            vec![],
+            IrRetTy::Scalar(WORD),
+            vec![],
+            vec![block(
+                0,
+                vec![
+                    constant(0, 0),
+                    func_addr(1, 1),
+                    func_addr(2, 1),
+                    intrinsic(IntrinsicKind::ThreadSpawn, Some(3), &[2, 0]),
+                ],
+                ret(3),
+            )],
+            vec![WORD, IrType::Ptr, IrType::Ptr, WORD],
+        );
+        let mut m = empty_module(vec![caller, thread_target(1)]);
+        optimize_and_verify(&mut m);
+        assert_eq!(
+            m.functions[0].blocks[0].insts,
+            vec![
+                constant(0, 0),
+                func_addr(2, 1),
+                intrinsic(IntrinsicKind::ThreadSpawn, Some(3), &[2, 0]),
+            ]
+        );
+        assert_eq!(m.functions.len(), 2);
+        assert_eq!(m.functions[1].name, "thread$work");
+        assert_eq!(m.fn_index["thread$work"], FuncId(1));
+    }
+
+    #[test]
+    fn removes_code_after_unreachable_and_keeps_trap() {
+        let f = make_func(
+            vec![],
+            IrRetTy::Scalar(WORD),
+            vec![],
+            vec![
+                block(
+                    0,
+                    vec![intrinsic(IntrinsicKind::Trap, None, &[])],
+                    Terminator::Unreachable,
+                ),
+                block(
+                    1,
+                    vec![
+                        constant(0, 1),
+                        intrinsic(IntrinsicKind::IoPrintI64, Some(1), &[0]),
+                    ],
+                    ret(1),
+                ),
+            ],
+            vec![WORD, WORD],
+        );
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert_eq!(
+            m.functions[0].blocks,
+            vec![block(
+                0,
+                vec![intrinsic(IntrinsicKind::Trap, None, &[])],
+                Terminator::Unreachable
+            )]
+        );
+        assert_eq!(
+            m.used_intrinsics,
+            BTreeSet::from([IntrinsicKind::Trap])
         );
     }
 }

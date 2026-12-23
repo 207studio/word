@@ -230,6 +230,15 @@ fn fmt_inst(out: &mut String, module: &IrModule, func: &IrFunc, inst: &Inst) {
                 let _ = write!(out, " sret=v{}", s.0);
             }
         }
+        Inst::FuncAddr { dst, func: target } => {
+            let _ = write!(
+                out,
+                "v{}: {} = func_addr {}",
+                dst.0,
+                val_ty(func, *dst),
+                fn_label(module, *target)
+            );
+        }
         Inst::Intrinsic {
             dst,
             dst_len,
@@ -453,6 +462,18 @@ fn fmt_intrinsic(kind: IntrinsicKind) -> &'static str {
         IntrinsicKind::NetClose => "net_close",
         IntrinsicKind::HwOut => "hw_out",
         IntrinsicKind::HwIn => "hw_in",
+        IntrinsicKind::MemMove => "mem_move",
+        IntrinsicKind::Trap => "trap",
+        IntrinsicKind::AtomicLoad => "atomic_load",
+        IntrinsicKind::AtomicStore => "atomic_store",
+        IntrinsicKind::AtomicCas => "atomic_cas",
+        IntrinsicKind::AtomicFetchAdd => "atomic_fetch_add",
+        IntrinsicKind::ThreadSpawn => "thread_spawn",
+        IntrinsicKind::ThreadJoin => "thread_join",
+        IntrinsicKind::OsExit => "os_exit",
+        IntrinsicKind::OsEnvLen => "os_env_len",
+        IntrinsicKind::OsEnv => "os_env",
+        IntrinsicKind::OsSyscall6 => "os_syscall6",
     }
 }
 

@@ -4,7 +4,12 @@ use word_ir::ir::{
     FuncId, Inst, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, MemWidth, SlotId, Terminator, ValueId,
 };
 use word_ir::layout::{mem_width_of, resolve_match_arm_binding_type};
+use crate::lower_ext::{check_projection_positions, is_diverging_call};
 use crate::lower::{Binding, Droppable, FnLowerCtx, ModuleLowerCtx, Place};
+
+fn is_diverging_stmt(stmt: &Stmt) -> bool {
+    matches!(&stmt.kind, StmtKind::Expr(e) if is_diverging_call(e))
+}
 
 pub(crate) fn drop_fn_name(type_name: &str) -> String {
     format!("drop${}", type_name)
@@ -81,7 +86,7 @@ impl<'a> FnLowerCtx<'a> {
     fn emit_flagged_drop(&mut self, flag: SlotId, place: Place, ty: &Type) -> Result<(), String> {
         let flag_addr = self.emit_slot_addr(flag);
         let live = self.emit_load(flag_addr, 0, MemWidth::I64, IrType::I64);
-        let cond = self.ensure_bool(live);
+        let cond = self.ensure_bool(live)?;
         let drop_bb = self.new_block();
         let next_bb = self.new_block();
         self.terminate(Terminator::Branch {
@@ -171,6 +176,16 @@ impl<'a> FnLowerCtx<'a> {
         let_target: Option<(SlotId, &Type)>,
     ) -> Result<(), String> {
         let scrut_ty = self.infer_expr_type(scrutinee);
+        self.check_match_arms(scrut_ty.as_ref(), arms)?;
+        let exhaustive = self.is_exhaustive_match(scrut_ty.as_ref(), arms);
+        if let (Some((_, ty)), false) = (let_target, exhaustive) {
+            if *ty != Type::Unit {
+                return Err(
+                    "lower: E_NON_EXHAUSTIVE_MATCH: a value `match` needs a `_` arm or every variant"
+                        .to_string(),
+                );
+            }
+        }
         let is_payload = matches!(
             &scrut_ty,
             Some(Type::Enum(n)) if self.mod_ctx.layouts.is_payload_enum(n)
@@ -269,7 +284,9 @@ impl<'a> FnLowerCtx<'a> {
             }
         }
 
-        if !saw_wildcard && !self.cur_terminated {
+        if !saw_wildcard && exhaustive {
+            self.terminate(Terminator::Unreachable);
+        } else if !saw_wildcard && !self.cur_terminated {
             if let (true, Some(ty), Some(addr)) = (owned, &droppable, scrut_addr) {
                 self.emit_drop(addr, ty)?;
             }
@@ -279,6 +296,51 @@ impl<'a> FnLowerCtx<'a> {
         self.vars = saved_vars;
         self.join(end_jumps);
         Ok(())
+    }
+
+    fn check_match_arms(&self, scrut_ty: Option<&Type>, arms: &[MatchArm]) -> Result<(), String> {
+        for arm in arms {
+            if let Some(name) = &arm.binding {
+                if resolve_match_arm_binding_type(arm, &self.mod_ctx.layouts).is_none() {
+                    return Err(format!(
+                        "lower: E_TYPE_MISMATCH: match arm binds '{}' but its pattern has no payload",
+                        name
+                    ));
+                }
+            }
+            if let Some(ExprKind::EnumVariant { enum_name, .. }) =
+                arm.pattern.as_ref().map(|p| &p.kind)
+            {
+                if scrut_ty.is_none() && self.mod_ctx.layouts.is_payload_enum(enum_name) {
+                    return Err(format!(
+                        "lower: cannot infer the type of a `match` scrutinee over enum '{}'",
+                        enum_name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_exhaustive_match(&self, scrut_ty: Option<&Type>, arms: &[MatchArm]) -> bool {
+        if arms.iter().any(|a| a.pattern.is_none()) {
+            return true;
+        }
+        let Some(Type::Enum(name)) = scrut_ty else {
+            return false;
+        };
+        let Some(variants) = self.mod_ctx.enums.get(name) else {
+            return false;
+        };
+        !variants.is_empty()
+            && variants.keys().all(|v| {
+                arms.iter().any(|a| {
+                    matches!(
+                        a.pattern.as_ref().map(|p| &p.kind),
+                        Some(ExprKind::EnumVariant { variant, .. }) if variant == v
+                    )
+                })
+            })
     }
 
     pub(crate) fn join(&mut self, ends: Vec<word_ir::ir::BlockId>) {
@@ -314,13 +376,65 @@ impl<'a> FnLowerCtx<'a> {
             if self.cur_terminated {
                 return Ok(());
             }
-            if let StmtKind::Expr(val) = &last.kind {
-                let target_addr = self.emit_slot_addr(target_slot);
-                self.lower_init_at_addr(target_addr, target_ty, val)?;
-            } else {
-                self.lower_stmt(last)?;
+            match &last.kind {
+                StmtKind::Expr(val) if !is_diverging_stmt(last) => {
+                    let target_addr = self.emit_slot_addr(target_slot);
+                    return self.lower_init_at_addr(target_addr, target_ty, val);
+                }
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } if !else_body.is_empty() => {
+                    return self.lower_value_if(cond, then_body, else_body, target_slot, target_ty);
+                }
+                _ => self.lower_stmt(last)?,
             }
         }
+        if self.cur_terminated || *target_ty == Type::Unit {
+            return Ok(());
+        }
+        Err(format!(
+            "lower: E_TYPE_MISMATCH: match arm must end with a `{}` value or diverge (`ret`/`break`); \
+             `match`, `while`, `let` and `if` without `else` produce no value",
+            target_ty.display()
+        ))
+    }
+
+    /// `if`/`else` as the value of a match arm: each branch yields into the same slot.
+    fn lower_value_if(
+        &mut self,
+        cond: &Expr,
+        then_body: &[Stmt],
+        else_body: &[Stmt],
+        target_slot: SlotId,
+        target_ty: &Type,
+    ) -> Result<(), String> {
+        let cond_raw = self.lower_scalar_expr(cond)?;
+        let cond_bool = self.ensure_bool(cond_raw)?;
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: cond_bool,
+            then_bb,
+            then_args: Vec::new(),
+            else_bb,
+            else_args: Vec::new(),
+        });
+        let saved_vars = self.vars.clone();
+        let mut ends = Vec::new();
+        for (bb, body) in [(then_bb, then_body), (else_bb, else_body)] {
+            self.vars = saved_vars.clone();
+            self.switch_to(bb);
+            self.push_scope();
+            self.lower_match_arm_body(body, Some((target_slot, target_ty)))?;
+            self.pop_scope()?;
+            if !self.cur_terminated {
+                ends.push(self.cur_bb);
+            }
+        }
+        self.vars = saved_vars;
+        self.join(ends);
         Ok(())
     }
 
@@ -502,6 +616,9 @@ pub(crate) fn lower_drop_fn(
     let type_name = nominal_name(ty).unwrap_or_default().to_string();
     let size = mod_ctx.layouts.type_size(ty)?;
     let decl = mod_ctx.drops.decl(&type_name).cloned();
+    if let Some(decl) = &decl {
+        check_projection_positions(mod_ctx, &decl.body, false)?;
+    }
     let mut ctx = FnLowerCtx::new(mod_ctx, Type::Unit, IrRetTy::Unit);
     let ptr = ctx.alloc_val(IrType::Ptr);
     let self_name = decl

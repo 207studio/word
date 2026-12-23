@@ -1,16 +1,19 @@
 pub mod dce;
 mod ffi;
+mod opaque;
 pub mod graph;
 pub mod manifest;
 pub mod resolve;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_p3;
 
 use std::fmt;
 
 pub use dce::{eliminate_dead_code, DceStats};
-pub use graph::{CrateSpec, WorkspaceGraph};
+pub use graph::{find_std_root, CrateSpec, WorkspaceGraph};
 pub use manifest::{CrateKind, DepSpec, ManifestFile, PackageManifest, WorkspaceManifest};
 pub use resolve::{ResolvedCrate, ResolvedWorkspace};
 
@@ -31,6 +34,8 @@ pub enum PkgErrorCode {
     ParseError,
     UnknownCrate,
     InvalidEntry,
+    OpaqueViolation,
+    SealUntrusted,
 }
 
 impl PkgErrorCode {
@@ -50,6 +55,8 @@ impl PkgErrorCode {
             PkgErrorCode::ParseError => "E_PARSE_ERROR",
             PkgErrorCode::UnknownCrate => "E_UNKNOWN_CRATE",
             PkgErrorCode::InvalidEntry => "E_INVALID_ENTRY",
+            PkgErrorCode::OpaqueViolation => "E_OPAQUE",
+            PkgErrorCode::SealUntrusted => "E_SEAL_UNTRUSTED",
         }
     }
 }

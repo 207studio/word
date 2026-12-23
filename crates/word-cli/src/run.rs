@@ -1,0 +1,218 @@
+use std::io::Write;
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{self, Command};
+
+use word_ast::ast;
+use word_ir_interp::{interpret_entry_with_hosts, HostRegistry, InterpVal};
+
+use crate::json::{emit_error, emit_human_diag, emit_pkg_error, diag_to_json, wants_agent_format};
+use crate::link::{
+    host_target, link_object, linked_target_program, take_std_flag, LinkError, TempDir, LINK_HINT,
+};
+use crate::load;
+use crate::ws::{compile_target_bytes, default_jobs, verify_workspace_crates};
+
+pub const DEFAULT_STEP_LIMIT: u64 = 500_000_000;
+
+fn fail(agent_fmt: bool, code: &str, message: &str, hint: Option<&str>, exit: i32) -> ! {
+    emit_error(agent_fmt, code, None, None, None, None, None, message, hint);
+    process::exit(exit);
+}
+
+fn exit_code_of(status: process::ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| status.signal().map_or(1, |s| 128 + s))
+}
+
+pub fn interpret(program: &ast::Program, steps: u64, leak_check: bool, agent_fmt: bool) -> ! {
+    let module = match word_ir_lower::compile_to_ir(
+        program,
+        word_ir_lower::LowerOptions {
+            keep_pub_exports: false,
+        },
+    ) {
+        Ok(m) => m,
+        Err(e) => fail(agent_fmt, "E_CODEGEN", &e, None, 4),
+    };
+    let mut hosts = HostRegistry::new();
+    hosts.set_step_limit(steps);
+    for (key, value) in std::env::vars_os() {
+        hosts.set_env(key.as_encoded_bytes(), value.as_encoded_bytes());
+    }
+    let result = match interpret_entry_with_hosts(&module, &hosts) {
+        Ok(r) => r,
+        Err(e) => fail(agent_fmt, "E_INTERP", &e, None, 4),
+    };
+    let mut out = std::io::stdout();
+    if let Err(e) = out.write_all(&result.stdout).and_then(|()| out.flush()) {
+        fail(agent_fmt, "E_IO", &format!("failed to write stdout: {}", e), None, 4);
+    }
+    let code = match result.ret {
+        InterpVal::Scalar(v) => (v & 255) as i32,
+        InterpVal::Unit => 0,
+        other => fail(
+            agent_fmt,
+            "E_INTERP",
+            &format!("`main` returned a non-scalar value: {:?}", other),
+            None,
+            4,
+        ),
+    };
+    if leak_check {
+        eprintln!("live_heap_blocks={}", result.live_heap_blocks);
+        if result.live_heap_blocks > 0 {
+            process::exit(97);
+        }
+    }
+    process::exit(code);
+}
+
+pub fn cmd_ws_run(args: &[String]) {
+    let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let (own, rest) = args.split_at(split);
+    let program_args = rest.get(1..).unwrap_or_default();
+    let agent_fmt = wants_agent_format(own, false);
+    let (own, std_dir) = take_std_flag(own);
+
+    let mut dir: Option<&str> = None;
+    let mut crate_filter: Option<&str> = None;
+    let mut use_cache = true;
+    let mut jobs = default_jobs();
+    let mut iter = own.iter().map(String::as_str);
+    const USAGE: &str = "usage: wordc ws run [dir] --crate=<bin> [-- args]";
+    while let Some(arg) = iter.next() {
+        if let Some(c) = arg.strip_prefix("--crate=") {
+            crate_filter = Some(c);
+        } else if arg == "--crate" {
+            match iter.next() {
+                Some(c) => crate_filter = Some(c),
+                None => fail(agent_fmt, "E_CLI_USAGE", "missing value for `--crate`", Some(USAGE), 2),
+            }
+        } else if let Some(j) = arg.strip_prefix("--jobs=") {
+            match j.parse::<usize>() {
+                Ok(n) if n >= 1 => jobs = n,
+                _ => fail(agent_fmt, "E_CLI_USAGE", "invalid --jobs value", Some(USAGE), 2),
+            }
+        } else if arg == "--no-cache" {
+            use_cache = false;
+        } else if arg == "--format=agent" || arg == "--json" || arg == "--format=human" {
+        } else if arg.starts_with('-') || dir.is_some() {
+            fail(
+                agent_fmt,
+                "E_CLI_USAGE",
+                &format!("unexpected argument '{}' for `ws run`", arg),
+                Some(USAGE),
+                2,
+            );
+        } else {
+            dir = Some(arg);
+        }
+    }
+
+    let Some(target) = host_target() else {
+        fail(agent_fmt, "E_TARGET_UNSUPPORTED", "`ws run` is not supported on this host", None, 2);
+    };
+    let dir = Path::new(dir.unwrap_or("."));
+    let ws = match load::workspace(dir, target, std_dir.as_deref()) {
+        Ok(l) => l.ws,
+        Err(e) => {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        }
+    };
+
+    let bins: Vec<&str> = ws
+        .graph
+        .crates
+        .values()
+        .filter(|s| s.kind == word_pkg::manifest::CrateKind::Bin)
+        .map(|s| s.name.as_str())
+        .collect();
+    let bin = match crate_filter {
+        Some(name) => match ws.graph.resolve_crate_name(name) {
+            Some(c) if bins.contains(&c) => c.to_string(),
+            _ => fail(
+                agent_fmt,
+                "E_UNKNOWN_CRATE",
+                &format!("'{}' is not a `bin` crate of this workspace", name),
+                Some(USAGE),
+                2,
+            ),
+        },
+        None if bins.len() == 1 => bins[0].to_string(),
+        None => fail(agent_fmt, "E_CLI_USAGE", "`ws run` needs `--crate=<bin>`", Some(USAGE), 2),
+    };
+
+    let closure = match ws.graph.transitive_closure(&bin) {
+        Ok(c) => c,
+        Err(e) => {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        }
+    };
+    if let Some(dep) = closure.iter().find(|c| !ws.graph.crate_supports_target(c, target)) {
+        fail(
+            agent_fmt,
+            "E_TARGET_UNSUPPORTED",
+            &format!("crate '{}' does not support the host target '{}'", dep, target),
+            None,
+            2,
+        );
+    }
+    let summary = verify_workspace_crates(&ws, &closure, target, jobs, use_cache);
+    if !summary.is_ok() {
+        let diags = summary.results.iter().flat_map(|r| &r.diagnostics);
+        if agent_fmt {
+            let json: Vec<String> = diags.map(diag_to_json).collect();
+            println!(
+                "{{\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}]}}",
+                json.join(", ")
+            );
+        } else {
+            diags.for_each(emit_human_diag);
+        }
+        process::exit(summary.failure_exit_code());
+    }
+
+    let program = match linked_target_program(&ws, &bin, target, false) {
+        Ok((p, _)) => p,
+        Err(LinkError::Pkg(e)) => {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        }
+        Err(LinkError::Mono(d)) => {
+            emit_human_diag(&d);
+            process::exit(1);
+        }
+    };
+    let bytes = match compile_target_bytes(&program, target) {
+        Ok(b) => b,
+        Err(e) => fail(agent_fmt, "E_CODEGEN", &e, None, 4),
+    };
+    let temp = match TempDir::create() {
+        Ok(d) => d,
+        Err(e) => fail(agent_fmt, "E_IO", &e, None, 4),
+    };
+    let apple = target == "macos-arm64";
+    let written = temp.write_executable(if apple { "prog.o" } else { "prog" }, &bytes);
+    let mut exe = match written {
+        Ok(p) => p,
+        Err(e) => fail(agent_fmt, "E_IO", &e, None, 4),
+    };
+    if apple {
+        let linked = temp.path.join("prog");
+        if let Err(e) = link_object(&exe, &linked) {
+            drop(temp);
+            fail(agent_fmt, "E_LINK", &e, Some(LINK_HINT), 4);
+        }
+        exe = linked;
+    }
+    let status = Command::new(&exe).args(program_args).status();
+    drop(temp);
+    match status {
+        Ok(st) => process::exit(exit_code_of(st)),
+        Err(e) => fail(agent_fmt, "E_EXEC", &format!("failed to execute: {}", e), None, 4),
+    }
+}

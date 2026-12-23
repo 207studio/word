@@ -1829,7 +1829,9 @@ mod v3_tests {
         let mut p = parse(
             "resource R [Open] struct H { r: R@Open } struct W { h: Slice<H>, n: Option<H> } enum Option<T> { Some(T), None } struct D { a: i64 } struct O { d: Option<D> } struct L { next: Slice<L>, a: [i64; 2] } drop D(s) {}",
         );
-        assert!(p.is_err());
+        let early = DropInfo::new(&p.unwrap());
+        assert!(early.is_move_only(&Type::Struct("W".to_string())));
+        assert!(!early.is_move_only(&Type::Struct("L".to_string())));
         p = parse(
             "resource R [Open] struct H { r: R@Open } enum Option<T> { Some(T), None } struct D { a: i64 } struct O { d: Option<D> } struct G<T> { g: Slice<T>, n: T } drop D(s) {}",
         );
@@ -1915,5 +1917,273 @@ mod v3_tests {
             }
             assert!(pending.len() < before, "{}", errors.join("\n"));
         }
+    }
+}
+
+#[cfg(test)]
+mod phase3_tests {
+    use super::*;
+    use crate::lexer::tokenize;
+    use crate::parser::Parser;
+
+    fn parse(src: &str) -> Result<Program, String> {
+        Parser::new(tokenize(src)?).parse_program()
+    }
+
+    fn err(src: &str) -> String {
+        parse(src).unwrap_err()
+    }
+
+    #[test]
+    fn opaque_struct_with_invariants() {
+        let p = parse(
+            "pub opaque struct Buf<T> { ptr: i64, cap: i64, init: i64 } inv init >= 0 && init <= cap inv cap <= 16
+             opaque struct Wrap { b: Buf<i64> } inv b.cap >= 0
+             struct Plain { a: i64 }",
+        )
+        .unwrap();
+        let s = &p.structs[0];
+        assert!(s.is_pub && s.is_opaque);
+        let inv: Vec<String> = s.invariants.iter().map(Expr::to_source).collect();
+        assert_eq!(inv, ["((init >= 0) && (init <= cap))", "(cap <= 16)"]);
+        assert_eq!(p.structs[1].invariants[0].to_source(), "(b.cap >= 0)");
+        assert!(!p.structs[2].is_opaque && p.structs[2].invariants.is_empty());
+    }
+
+    #[test]
+    fn invariants_require_opaque() {
+        let e = err("struct S { a: i64 } inv a >= 0");
+        assert!(e.contains("requires an `opaque struct`"), "{e}");
+        assert!(parse("opaque fn f() {}").is_err());
+    }
+
+    #[test]
+    fn opaque_old_and_inout_stay_identifiers() {
+        let p = parse(
+            "struct opaque { old: i64 }
+             fn old(opaque: i64) -> i64 ens ret == old(opaque) { let inout: i64 = opaque; ret inout }",
+        )
+        .unwrap();
+        assert!(!p.structs[0].is_opaque);
+        assert_eq!(p.functions[0].ensures[0].to_source(), "(ret == old(opaque))");
+    }
+
+    #[test]
+    fn borrow_returns() {
+        let p = parse(
+            "struct inout { a: i64 }
+             fn a(view s: Slice<u8>) -> view Slice<u8> { ret s }
+             fn b<T>(inout x: T) -> inout T { ret mem.place::<T>(0) }
+             fn c() -> inout { ret inout { a: 1 } }
+             fn d() -> i64 { ret 1 }",
+        )
+        .unwrap();
+        let own: Vec<Ownership> = p.functions.iter().map(|f| f.ret_ownership).collect();
+        assert_eq!(
+            own,
+            [Ownership::View, Ownership::Inout, Ownership::Copy, Ownership::Copy]
+        );
+        assert_eq!(p.functions[2].ret_ty, Type::Struct("inout".to_string()));
+    }
+
+    #[test]
+    fn extern_c_cannot_return_a_borrow() {
+        for src in [
+            "extern \"C\" fn f(view s: Slice<u8>) -> view i64;",
+            "extern \"C\" fn f(view s: i64) -> view i64 { ret s }",
+            "extern \"C\" { fn f(inout s: i64) -> inout i64; }",
+        ] {
+            let e = err(src);
+            assert!(e.contains("cannot return a borrow"), "{e}");
+        }
+    }
+
+    #[test]
+    fn mem_intrinsic_type_args() {
+        let p = parse(
+            "struct P { a: i64 } fn f() -> i64 { mem.put::<P>(0, P { a: 1 }); ret mem.size_of::<Slice<u8>>() }",
+        )
+        .unwrap();
+        let body = &p.functions[0].body;
+        let StmtKind::Return(e) = &body[1].kind else {
+            panic!("expected ret");
+        };
+        assert!(matches!(&e.kind, ExprKind::Call { callee, type_args, .. }
+            if callee == "mem.size_of" && type_args == &[Type::Slice(Box::new(Type::U8))]));
+        assert_eq!(e.to_source(), "mem.size_of::<Slice<u8>>()");
+        assert!(!p.has_generics());
+        let open = parse("fn f<T>() -> i64 { ret mem.size_of::<T>() }").unwrap();
+        assert!(open.has_generics());
+        let mut stripped = open.clone();
+        stripped.functions[0].type_params.clear();
+        assert!(stripped.has_generics());
+    }
+
+    #[test]
+    fn misplaced_intrinsic_type_args_are_rejected() {
+        for src in [
+            "fn f() { io.println::<i64>(1) }",
+            "fn f() -> i64 { ret mem.size_of::<i64> }",
+            "fn f() -> i64 { ret mem.size_of::x() }",
+        ] {
+            assert!(parse(src).is_err(), "{src}");
+        }
+    }
+
+    #[test]
+    fn invariants_count_for_has_generics() {
+        let p = parse("opaque struct S { a: i64 } inv a >= size::<i64>()").unwrap();
+        assert!(p.has_generics());
+    }
+
+    #[test]
+    fn thread_and_env_result_types() {
+        let p = parse(
+            "fn f(x: i64) { let own t: Thread@Running = thread.spawn(w, x); let u = thread.spawn(w, x); let e = os.env(\"A\"); let n = atomic.load(x); rt.trap() }",
+        )
+        .unwrap();
+        let running = Type::Resource {
+            name: "Thread".to_string(),
+            state: "Running".to_string(),
+        };
+        let lets: Vec<(Ownership, Type)> = p.functions[0]
+            .body
+            .iter()
+            .filter_map(|s| match &s.kind {
+                StmtKind::Let { ownership, ty, .. } => Some((*ownership, ty.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lets[0], (Ownership::Own, running.clone()));
+        assert_eq!(lets[1], (Ownership::Own, running));
+        assert_eq!(lets[2], (Ownership::Copy, Type::Slice(Box::new(Type::U8))));
+        assert_eq!(lets[3], (Ownership::Copy, Type::Infer));
+    }
+
+    #[test]
+    fn thread_named_values_keep_field_access() {
+        let p = parse("struct S { rt: i64 } fn f(thread: S) -> i64 { ret thread.rt }").unwrap();
+        let StmtKind::Return(e) = &p.functions[0].body[0].kind else {
+            panic!("expected ret");
+        };
+        assert!(matches!(&e.kind, ExprKind::FieldAccess(_, f) if f == "rt"));
+    }
+}
+
+#[cfg(test)]
+mod forward_decl_tests {
+    use crate::ast::*;
+    use crate::lexer::tokenize;
+    use crate::parser::Parser;
+    use std::collections::{HashMap, HashSet};
+
+    fn parse(src: &str) -> Result<Program, String> {
+        Parser::new(tokenize(src).unwrap()).parse_program()
+    }
+
+    const PRELUDE: &str = "enum Option<T> { Some(T), None } opaque struct Box<T> { p: i64 }";
+
+    fn node_next(p: &Program) -> Type {
+        p.structs.iter().find(|s| s.name == "Node").unwrap().fields[0].1.clone()
+    }
+
+    fn option_box_node() -> Type {
+        Type::Generic {
+            name: "Option".into(),
+            args: vec![Type::Generic {
+                name: "Box".into(),
+                args: vec![Type::Struct("Node".into())],
+            }],
+        }
+    }
+
+    #[test]
+    fn self_referential_struct_parses_in_any_order() {
+        let node = "struct Node { next: Option<Box<Node>>, v: i64 }";
+        for src in [format!("{PRELUDE} {node}"), format!("{node} {PRELUDE}")] {
+            assert_eq!(node_next(&parse(&src).unwrap()), option_box_node(), "{src}");
+        }
+        let p = Parser::with_known_types(
+            tokenize(node).unwrap(),
+            HashMap::new(),
+            HashSet::from(["Box".to_string()]),
+            HashSet::from(["Option".to_string()]),
+        )
+        .parse_program()
+        .unwrap();
+        assert_eq!(node_next(&p), option_box_node());
+    }
+
+    #[test]
+    fn later_declared_types_are_usable() {
+        let p = parse("struct N { e: E } enum E { A(Slice<u8>), B }").unwrap();
+        assert_eq!(p.structs[0].fields[0].1, Type::Enum("E".into()));
+
+        let p = parse(
+            "fn f(s: S, e: E, o: O, g: G<i64>, a: A) -> i64 {
+                let x = S { v: 1 }
+                let y: E = E::B
+                ret x.v
+            }
+            struct S { v: i64 }
+            enum E { B }
+            opaque struct O { v: i64 }
+            struct G<T> { v: T }
+            type A = B
+            type B = Slice<Slice<G<S>>>",
+        )
+        .unwrap();
+        let tys: Vec<Type> = p.functions[0].params.iter().map(|x| x.ty.clone()).collect();
+        assert_eq!(tys[0], Type::Struct("S".into()));
+        assert_eq!(tys[1], Type::Enum("E".into()));
+        assert_eq!(tys[2], Type::Struct("O".into()));
+        assert!(matches!(&tys[3], Type::Generic { name, .. } if name == "G"));
+        assert_eq!(tys[4], p.type_aliases[1].base);
+        assert_eq!(p.type_aliases[0].base, p.type_aliases[1].base);
+        assert!(matches!(
+            &p.functions[0].body[0],
+            Stmt { kind: StmtKind::Let { value: Expr { kind: ExprKind::StructLit { .. }, .. }, .. }, .. }
+        ));
+    }
+
+    #[test]
+    fn unknown_and_unresolvable_types_still_fail_with_position() {
+        for (src, want) in [
+            ("struct S { a: Nope }", "line 1:15: unknown type 'Nope'"),
+            ("fn f(x: A) {}\ntype A = B\ntype B = A", "line 1:9: unknown type 'A'"),
+            ("fn f(x: R) {}\nresource R [Open]", "line 1:9: unknown type 'R'"),
+            (
+                "fn f(x: A) {}\nconst N: i64 = 2\ntype A = [i64; N]",
+                "line 1:9: unknown type 'A'",
+            ),
+        ] {
+            assert_eq!(parse(src).unwrap_err(), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn duplicate_names_are_left_to_later_passes() {
+        let p = parse("fn f(x: A) {} struct A { v: i64 } enum A { B }").unwrap();
+        assert_eq!(p.functions[0].params[0].ty, Type::Struct("A".into()));
+        assert_eq!((p.structs.len(), p.enums.len()), (1, 1));
+    }
+
+    #[test]
+    fn recursive_types_do_not_hang_drop_info() {
+        let p = parse(
+            "struct A { a: A, b: [A; 2] }
+             enum L { C(L), N }
+             struct X { y: Y } struct Y { x: X }
+             struct P<T, U> { t: T, u: U }
+             struct G<T> { g: G<P<T, T>> }
+             struct H { g: G<i64> }",
+        )
+        .unwrap();
+        let info = DropInfo::new(&p);
+        for name in ["A", "X", "Y"] {
+            assert!(!info.needs_drop(&Type::Struct(name.into())), "{name}");
+        }
+        assert!(!info.needs_drop(&Type::Enum("L".into())));
+        assert!(info.needs_drop(&Type::Struct("H".into())));
     }
 }

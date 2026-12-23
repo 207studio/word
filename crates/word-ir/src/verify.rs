@@ -1,6 +1,6 @@
 use crate::ir::{
-    BlockId, FuncId, Inst, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy, IrType, IrUnOp, MemWidth,
-    SlotId, Terminator, ValueId,
+    BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy, IrType,
+    IrUnOp, MemWidth, SlotId, Terminator, ValueId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -588,15 +588,115 @@ fn verify_inst(
                 ));
             }
         }
-        Inst::Intrinsic { args, .. } => {
+        Inst::FuncAddr { dst, func: target } => {
+            if type_of(func, *dst).is_some_and(|t| t != IrType::Ptr) {
+                errors.push(format!("{}: FuncAddr dst must be Ptr", ctx));
+            }
+            match module.functions.get(target.0 as usize) {
+                None => errors.push(format!(
+                    "{}: FuncAddr target FuncId({}) out of bounds (functions.len() = {})",
+                    ctx,
+                    target.0,
+                    module.functions.len()
+                )),
+                Some(f) => {
+                    let one_ptr = matches!(
+                        f.params.as_slice(),
+                        [IrParam::Scalar {
+                            ty: IrType::Ptr,
+                            ..
+                        }]
+                    );
+                    if !one_ptr || f.ret_ty != IrRetTy::Scalar(IrType::I64) {
+                        errors.push(format!(
+                            "{}: FuncAddr target '{}' must have signature (Ptr) -> I64",
+                            ctx, f.name
+                        ));
+                    }
+                }
+            }
+        }
+        Inst::Intrinsic {
+            dst,
+            dst_len,
+            kind,
+            args,
+        } => {
             if args
                 .iter()
                 .any(|&a| type_of(func, a).is_some_and(IrType::is_float))
             {
                 errors.push(format!("{}: float passed to an intrinsic", ctx));
             }
+            if let Some((arity, dst_ty, len_ty)) = intrinsic_shape(*kind) {
+                if args.len() != arity {
+                    errors.push(format!(
+                        "{}: {:?} passes {} args, expected {}",
+                        ctx,
+                        kind,
+                        args.len(),
+                        arity
+                    ));
+                }
+                for (i, &a) in args.iter().enumerate() {
+                    if let Some(got) = type_of(func, a) {
+                        if !is_word(got) {
+                            errors.push(format!(
+                                "{}: {:?} arg {} has type {:?}, expected a 64-bit word",
+                                ctx, kind, i, got
+                            ));
+                        }
+                    }
+                }
+                for (what, val, want) in [("dst", *dst, dst_ty), ("dst_len", *dst_len, len_ty)] {
+                    if val.is_some() != want.is_some() {
+                        errors.push(format!(
+                            "{}: {:?} has {}={}, expected {}",
+                            ctx,
+                            kind,
+                            what,
+                            val.is_some(),
+                            want.is_some()
+                        ));
+                    } else if let (Some(got), Some(want)) =
+                        (val.and_then(|v| type_of(func, v)), want)
+                    {
+                        if got != want {
+                            errors.push(format!(
+                                "{}: {:?} {} has type {:?}, expected {:?}",
+                                ctx, kind, what, got, want
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+type IntrinsicShape = (usize, Option<IrType>, Option<IrType>);
+
+fn intrinsic_shape(kind: IntrinsicKind) -> Option<IntrinsicShape> {
+    let word = Some(IrType::I64);
+    Some(match kind {
+        IntrinsicKind::MemMove => (3, None, None),
+        IntrinsicKind::Trap => (0, None, None),
+        IntrinsicKind::AtomicLoad => (1, word, None),
+        IntrinsicKind::AtomicStore => (2, None, None),
+        IntrinsicKind::AtomicCas => (3, word, None),
+        IntrinsicKind::AtomicFetchAdd => (2, word, None),
+        IntrinsicKind::ThreadSpawn => (2, word, None),
+        IntrinsicKind::ThreadJoin => (1, word, None),
+        IntrinsicKind::OsExit => (1, None, None),
+        IntrinsicKind::OsEnvLen => (2, word, None),
+        IntrinsicKind::OsEnv => (2, Some(IrType::Ptr), word),
+        IntrinsicKind::OsSyscall6 => (7, word, None),
+        _ => return None,
+    })
+}
+
+fn is_word(ty: IrType) -> bool {
+    matches!(ty, IrType::I64 | IrType::U64 | IrType::Usize | IrType::Ptr)
 }
 
 fn type_of(func: &IrFunc, v: ValueId) -> Option<IrType> {
@@ -1284,5 +1384,143 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("bb2 inst 0: use of v1 not dominated")));
         assert!(errs.iter().any(|e| e.contains("bb2 inst 0: use of v3 not dominated")));
         assert!(errs.iter().any(|e| e.contains("bb3 term: use of v2 not dominated")));
+    }
+
+    fn single_block(insts: Vec<Inst>, value_types: Vec<IrType>) -> IrModule {
+        let mut m = empty_module();
+        let mut main_fn = base_func(0, "main", IrRetTy::Unit);
+        main_fn.blocks[0].insts = insts;
+        main_fn.value_types = value_types;
+        let mut thread = base_func(1, "thread$f", IrRetTy::Scalar(IrType::I64));
+        thread.params = vec![IrParam::Scalar {
+            name: "cell".to_string(),
+            val: ValueId(0),
+            ty: IrType::Ptr,
+        }];
+        thread.value_types = vec![IrType::Ptr, IrType::I64];
+        thread.blocks[0].insts = vec![Inst::ConstInt {
+            dst: ValueId(1),
+            val: 0,
+            ty: IrType::I64,
+        }];
+        thread.blocks[0].term = Terminator::Return {
+            val: Some(ValueId(1)),
+            len: None,
+        };
+        m.functions = vec![main_fn, thread];
+        m
+    }
+
+    fn word_const(id: u32) -> Inst {
+        Inst::ConstInt {
+            dst: ValueId(id),
+            val: 1,
+            ty: IrType::I64,
+        }
+    }
+
+    fn intrinsic_module(kind: IntrinsicKind, argc: u32, dst: Option<IrType>, len: bool) -> IrModule {
+        let mut insts: Vec<Inst> = (0..argc).map(word_const).collect();
+        let mut types = vec![IrType::I64; argc as usize];
+        let dst_id = dst.map(|t| {
+            types.push(t);
+            ValueId(types.len() as u32 - 1)
+        });
+        let len_id = len.then(|| {
+            types.push(IrType::I64);
+            ValueId(types.len() as u32 - 1)
+        });
+        insts.push(Inst::Intrinsic {
+            dst: dst_id,
+            dst_len: len_id,
+            kind,
+            args: (0..argc).map(ValueId).collect(),
+        });
+        single_block(insts, types)
+    }
+
+    #[test]
+    fn new_intrinsic_shapes_are_checked() {
+        use IntrinsicKind as K;
+        let w = Some(IrType::I64);
+        let table = [
+            (K::MemMove, 3, None, false),
+            (K::Trap, 0, None, false),
+            (K::AtomicLoad, 1, w, false),
+            (K::AtomicStore, 2, None, false),
+            (K::AtomicCas, 3, w, false),
+            (K::AtomicFetchAdd, 2, w, false),
+            (K::ThreadSpawn, 2, w, false),
+            (K::ThreadJoin, 1, w, false),
+            (K::OsExit, 1, None, false),
+            (K::OsEnvLen, 2, w, false),
+            (K::OsEnv, 2, Some(IrType::Ptr), true),
+            (K::OsSyscall6, 7, w, false),
+        ];
+        for (kind, argc, dst, len) in table {
+            assert_eq!(verify_module(&intrinsic_module(kind, argc, dst, len)), Ok(()));
+            let rejects = |m: IrModule, what: &str| {
+                let errs = verify_module(&m).unwrap_err();
+                assert!(errs.iter().any(|e| e.contains(what)), "{:?}: {:?}", kind, errs);
+            };
+            rejects(intrinsic_module(kind, argc + 1, dst, len), "args, expected");
+            let flipped = if dst.is_some() { None } else { w };
+            rejects(intrinsic_module(kind, argc, flipped, len), "has dst=");
+            rejects(intrinsic_module(kind, argc, dst, !len), "has dst_len=");
+            if dst.is_some() {
+                let bad = intrinsic_module(kind, argc, Some(IrType::I8), len);
+                rejects(bad, "dst has type I8");
+            }
+            if argc > 0 {
+                let mut bad = intrinsic_module(kind, argc, dst, len);
+                bad.functions[0].value_types[0] = IrType::I8;
+                bad.functions[0].blocks[0].insts[0] = Inst::ConstInt {
+                    dst: ValueId(0),
+                    val: 1,
+                    ty: IrType::I8,
+                };
+                rejects(bad, "expected a 64-bit word");
+            }
+        }
+    }
+
+    #[test]
+    fn func_addr_requires_thread_entry_signature() {
+        let addr = |func: u32, ty: IrType| {
+            single_block(
+                vec![Inst::FuncAddr {
+                    dst: ValueId(0),
+                    func: FuncId(func),
+                }],
+                vec![ty],
+            )
+        };
+        let ok = addr(1, IrType::Ptr);
+        assert_eq!(verify_module(&ok), Ok(()));
+        let inst = &ok.functions[0].blocks[0].insts[0];
+        assert_eq!(inst.defs(), vec![ValueId(0)]);
+        assert!(inst.uses().is_empty());
+        assert!(inst.is_pure());
+        assert!(crate::fmt::format_module(&ok).contains("v0: ptr = func_addr @thread$f"));
+
+        let rejects = |m: &IrModule, what: &str| {
+            let errs = verify_module(m).unwrap_err();
+            assert!(errs.iter().any(|e| e.contains(what)), "{:?}", errs);
+        };
+        rejects(&addr(1, IrType::I64), "dst must be Ptr");
+        rejects(&addr(7, IrType::Ptr), "out of bounds");
+        rejects(&addr(0, IrType::Ptr), "signature (Ptr) -> I64");
+
+        let mut wrong_param = addr(1, IrType::Ptr);
+        wrong_param.functions[1].params[0] = IrParam::Scalar {
+            name: "cell".to_string(),
+            val: ValueId(0),
+            ty: IrType::I64,
+        };
+        rejects(&wrong_param, "signature (Ptr) -> I64");
+
+        let mut wrong_ret = addr(1, IrType::Ptr);
+        wrong_ret.functions[1].ret_ty = IrRetTy::Scalar(IrType::Ptr);
+        rejects(&wrong_ret, "signature (Ptr) -> I64");
     }
 }

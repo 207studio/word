@@ -2237,30 +2237,14 @@ fn test_v21_posix_fs_net_os_exec_sh_verification_and_audit() {
         );
     }
 
-    // Forbidden on all 5 non-Linux targets
-    for target in [
-        "baremetal-x64",
-        "wasm32",
-        "macos-arm64",
-        "ios-arm64",
-        "windows-x64",
-    ] {
+    // fs/net are hosted-only; os.exec_sh exists on Linux and macOS only
+    for target in ["baremetal-x64", "wasm32", "macos-arm64", "ios-arm64", "windows-x64"] {
         let rep = verify_src_target(valid_src, target);
-        assert!(
-            diag_codes_for(&rep, "fs_roundtrip").contains(&"E_TARGET_UNSUPPORTED"),
-            "fs.* must be rejected on {}",
-            target
-        );
-        assert!(
-            diag_codes_for(&rep, "net_echo").contains(&"E_TARGET_UNSUPPORTED"),
-            "net.* must be rejected on {}",
-            target
-        );
-        assert!(
-            diag_codes_for(&rep, "run_cmd").contains(&"E_TARGET_UNSUPPORTED"),
-            "os.exec_sh must be rejected on {}",
-            target
-        );
+        let rejected = |name: &str| diag_codes_for(&rep, name).contains(&"E_TARGET_UNSUPPORTED");
+        let hosted = !matches!(target, "baremetal-x64" | "wasm32");
+        assert_eq!(rejected("fs_roundtrip"), !hosted, "fs.* availability on {}", target);
+        assert_eq!(rejected("net_echo"), !hosted, "net.* availability on {}", target);
+        assert_eq!(rejected("run_cmd"), target != "macos-arm64", "os.exec_sh availability on {}", target);
     }
 
     // Adversarial POSIX misuse checks

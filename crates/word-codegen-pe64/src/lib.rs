@@ -1,4 +1,5 @@
 mod numeric;
+mod os;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -39,6 +40,8 @@ const RDX: Reg = Reg { code: 2, ext: false };
 const RBX: Reg = Reg { code: 3, ext: false };
 const RSP: Reg = Reg { code: 4, ext: false };
 const RBP: Reg = Reg { code: 5, ext: false };
+const RSI: Reg = Reg { code: 6, ext: false };
+const RDI: Reg = Reg { code: 7, ext: false };
 const R8: Reg = Reg { code: 0, ext: true };
 const R9: Reg = Reg { code: 1, ext: true };
 const R12: Reg = Reg { code: 4, ext: true };
@@ -64,6 +67,24 @@ enum CallTarget {
     WinAlloc,
     WinFree,
     WinQpc,
+    FdHandle,
+    LastError,
+    WsaError,
+    NetStartup,
+    FsOpen,
+    FsRead,
+    FsWrite,
+    FsClose,
+    NetListen,
+    NetAccept,
+    NetConnect,
+    NetSend,
+    NetRecv,
+    NetClose,
+    ThreadSpawn,
+    ThreadStart,
+    ThreadJoin,
+    Env,
 }
 
 fn rex(w: bool, r: bool, x: bool, b: bool) -> u8 {
@@ -85,25 +106,10 @@ fn forbidden_pe64_intrinsic(kind: IntrinsicKind) -> Option<(&'static str, &'stat
         IntrinsicKind::OsArgc => Some(("Linux/POSIX-only intrinsic", "os.argc")),
         IntrinsicKind::OsArgv => Some(("Linux/POSIX-only intrinsic", "os.argv")),
         IntrinsicKind::OsExecSh => Some(("Linux/POSIX-only intrinsic", "os.exec_sh")),
-        IntrinsicKind::FsOpen => Some(("Linux/POSIX-only intrinsic", "fs.open")),
-        IntrinsicKind::FsRead => Some(("Linux/POSIX-only intrinsic", "fs.read")),
-        IntrinsicKind::FsWrite => Some(("Linux/POSIX-only intrinsic", "fs.write")),
-        IntrinsicKind::FsClose => Some(("Linux/POSIX-only intrinsic", "fs.close")),
-        IntrinsicKind::NetTcpListen => Some(("Linux/POSIX-only intrinsic", "net.tcp_listen")),
-        IntrinsicKind::NetTcpAccept => Some(("Linux/POSIX-only intrinsic", "net.tcp_accept")),
-        IntrinsicKind::NetTcpConnect => Some(("Linux/POSIX-only intrinsic", "net.tcp_connect")),
-        IntrinsicKind::NetSend => Some(("Linux/POSIX-only intrinsic", "net.send")),
-        IntrinsicKind::NetRecv => Some(("Linux/POSIX-only intrinsic", "net.recv")),
-        IntrinsicKind::NetClose => Some(("Linux/POSIX-only intrinsic", "net.close")),
+        IntrinsicKind::OsSyscall6 => Some(("Linux-only intrinsic", "os.syscall6")),
         IntrinsicKind::HwOut => Some(("bare-metal hardware intrinsic", "hw.out")),
         IntrinsicKind::HwIn => Some(("bare-metal hardware intrinsic", "hw.in")),
-        IntrinsicKind::IoWriteStr
-        | IntrinsicKind::IoWrite
-        | IntrinsicKind::IoPrintI64
-        | IntrinsicKind::IoPrintln
-        | IntrinsicKind::ClockNowNs
-        | IntrinsicKind::MemAlloc
-        | IntrinsicKind::MemFree => None,
+        _ => None,
     }
 }
 
@@ -220,6 +226,7 @@ struct CodegenPe64 {
     bss_size: u32,
     targets: BTreeMap<CallTarget, usize>,
     call_fixups: Vec<(usize, CallTarget)>,
+    uses_crt: bool,
 }
 
 impl CodegenPe64 {
@@ -246,6 +253,7 @@ impl CodegenPe64 {
             bss_size: 0,
             targets: BTreeMap::new(),
             call_fixups: Vec::new(),
+            uses_crt: false,
         }
     }
 
@@ -304,10 +312,17 @@ impl CodegenPe64 {
         if uses_clock {
             kernel32.push("QueryPerformanceCounter");
         }
+        let ws2 = os::add_os_imports(module, &mut kernel32);
         let mut imports = vec![DllImports {
             dll: KERNEL32,
             names: kernel32.iter().map(|n| n.to_string()).collect(),
         }];
+        if !ws2.is_empty() {
+            imports.push(DllImports {
+                dll: os::WS2_32,
+                names: ws2.iter().map(|n| n.to_string()).collect(),
+            });
+        }
 
         let mut c_symbols = BTreeSet::new();
         for f in &module.functions {
@@ -335,6 +350,7 @@ impl CodegenPe64 {
         }
 
         let mut cg = Self::new(module);
+        cg.uses_crt = uses_crt;
 
         cg.emit(&[0x48, 0x83, 0xe4, 0xf0]);
         cg.emit(&[0x48, 0x83, 0xec, 0x20]);
@@ -368,6 +384,7 @@ impl CodegenPe64 {
         if uses_clock {
             cg.emit_runtime_win_qpc();
         }
+        cg.emit_os_runtime(module);
 
         for func in &module.functions {
             cg.compile_func(func)?;
@@ -663,6 +680,10 @@ impl CodegenPe64 {
                 self.emit(&[0x0f, 0xb6, 0xc0]);
                 self.emit_store_val(*dst, RAX, layout)?;
             }
+            Inst::FuncAddr { dst, func: target } => {
+                self.emit_func_addr(*target);
+                self.emit_store_val(*dst, RAX, layout)?;
+            }
             Inst::SlotAddr { dst, slot } => {
                 let disp = layout.slot_disp(*slot)?;
                 self.emit_lea_rbp(RAX, disp);
@@ -741,11 +762,11 @@ impl CodegenPe64 {
             }
             Inst::Intrinsic {
                 dst,
+                dst_len,
                 kind,
                 args,
-                ..
             } => {
-                self.compile_intrinsic(*kind, args, *dst, layout)?;
+                self.compile_intrinsic(*kind, args, *dst, *dst_len, layout)?;
             }
         }
         Ok(())
@@ -756,6 +777,7 @@ impl CodegenPe64 {
         kind: IntrinsicKind,
         args: &[ValueId],
         dst: Option<ValueId>,
+        dst_len: Option<ValueId>,
         layout: &FnLayout,
     ) -> Result<(), String> {
         if let Some((cat, name)) = forbidden_pe64_intrinsic(kind) {
@@ -889,7 +911,7 @@ impl CodegenPe64 {
                 self.emit_call_target(CallTarget::WinFree);
                 self.emit_add_rsp_imm(32);
             }
-            _ => unreachable!(),
+            _ => return self.compile_os_intrinsic(kind, args, dst, dst_len, layout),
         }
         if let Some(d) = dst {
             self.emit_store_val(d, RAX, layout)?;
@@ -2397,16 +2419,7 @@ mod tests {
             (IntrinsicKind::OsArgc, "os.argc"),
             (IntrinsicKind::OsArgv, "os.argv"),
             (IntrinsicKind::OsExecSh, "os.exec_sh"),
-            (IntrinsicKind::FsOpen, "fs.open"),
-            (IntrinsicKind::FsRead, "fs.read"),
-            (IntrinsicKind::FsWrite, "fs.write"),
-            (IntrinsicKind::FsClose, "fs.close"),
-            (IntrinsicKind::NetTcpListen, "net.tcp_listen"),
-            (IntrinsicKind::NetTcpAccept, "net.tcp_accept"),
-            (IntrinsicKind::NetTcpConnect, "net.tcp_connect"),
-            (IntrinsicKind::NetSend, "net.send"),
-            (IntrinsicKind::NetRecv, "net.recv"),
-            (IntrinsicKind::NetClose, "net.close"),
+            (IntrinsicKind::OsSyscall6, "os.syscall6"),
             (IntrinsicKind::HwOut, "hw.out"),
             (IntrinsicKind::HwIn, "hw.in"),
         ];
@@ -3133,5 +3146,46 @@ mod tests {
         module.functions.pop();
         module.functions[0].ret_ty = IrRetTy::Slice;
         rejected(&module, "must return a scalar or unit");
+    }
+
+    #[test]
+    fn test_malformed_runtime_intrinsics_fail_closed() {
+        let intrinsic = |kind, args: Vec<ValueId>, dst| {
+            let mut module = one_block_module(
+                vec![IrType::I64, IrType::I64],
+                vec![Inst::Intrinsic {
+                    dst,
+                    dst_len: None,
+                    kind,
+                    args,
+                }],
+            );
+            module.used_intrinsics = BTreeSet::from([kind]);
+            module
+        };
+        for (kind, arity) in [
+            (IntrinsicKind::Trap, 0),
+            (IntrinsicKind::MemMove, 3),
+            (IntrinsicKind::AtomicCas, 3),
+            (IntrinsicKind::FsOpen, 4),
+            (IntrinsicKind::NetSend, 3),
+            (IntrinsicKind::ThreadJoin, 1),
+            (IntrinsicKind::OsExit, 1),
+        ] {
+            let wrong = vec![ValueId(0); arity + 1];
+            rejected(&intrinsic(kind, wrong, None), &format!("expects {arity} args"));
+        }
+        rejected(
+            &intrinsic(IntrinsicKind::OsEnv, vec![ValueId(0); 2], Some(ValueId(1))),
+            "OsEnv without a length result",
+        );
+        let dangling = one_block_module(
+            vec![IrType::Ptr],
+            vec![Inst::FuncAddr {
+                dst: ValueId(0),
+                func: FuncId(9),
+            }],
+        );
+        rejected(&dangling, "unresolved call target");
     }
 }

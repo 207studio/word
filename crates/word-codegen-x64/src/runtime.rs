@@ -1,0 +1,187 @@
+use word_ir::{IntrinsicKind, ValueId};
+
+use super::{CodegenX64, FrameLayout, Reg, PAGE_SIZE};
+
+const GUARD_SIZE: u32 = 64 * 1024;
+const STACK_SIZE: u32 = 8 * 1024 * 1024;
+const THREAD_MAP_SIZE: u32 = GUARD_SIZE + STACK_SIZE;
+const CONTROL_SIZE: u32 = 64;
+const CLONE_THREAD_FLAGS: u32 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x4_0000 | 0x10_0000 | 0x20_0000;
+
+impl CodegenX64 {
+    pub(super) fn load_args(
+        &mut self,
+        frame: &FrameLayout,
+        kind: IntrinsicKind,
+        args: &[ValueId],
+        regs: &[Reg],
+    ) -> Result<(), String> {
+        if args.len() != regs.len() {
+            return Err(format!(
+                "codegen (x64): {:?} expects {} args, got {}",
+                kind,
+                regs.len(),
+                args.len()
+            ));
+        }
+        for (&arg, &reg) in args.iter().zip(regs) {
+            self.emit_load_rbp(reg, frame.val_disp(arg)?, 8);
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_frame_alloc(&mut self, size: u32) {
+        let mut rest = size;
+        if size > PAGE_SIZE {
+            self.emit(&[0xb8]);
+            self.emit_u32(size / PAGE_SIZE);
+            self.emit(&[0x48, 0x81, 0xec]);
+            self.emit_u32(PAGE_SIZE);
+            self.emit(&[0x85, 0x04, 0x24, 0xff, 0xc8, 0x75, 0xf2]);
+            rest = size % PAGE_SIZE;
+        }
+        if rest == 0 {
+            return;
+        }
+        if rest <= 127 {
+            self.emit(&[0x48, 0x83, 0xec, rest as u8]);
+        } else {
+            self.emit(&[0x48, 0x81, 0xec]);
+            self.emit_u32(rest);
+        }
+    }
+
+    pub(super) fn emit_nonzero_rsi(&mut self) {
+        self.emit(&[0x48, 0x85, 0xf6, 0x75, 0x02, 0xff, 0xc6]);
+    }
+
+    pub(super) fn emit_trap_on_errno(&mut self) {
+        self.emit(&[0x48, 0x3d, 0x01, 0xf0, 0xff, 0xff, 0x72, 0x02, 0x0f, 0x0b]);
+    }
+
+    pub(super) fn emit_memmove(&mut self) {
+        self.emit(&[0x48, 0x39, 0xf7]);
+        let jbe_forward = self.emit_jcc_placeholder(0x86);
+        self.emit(&[0x48, 0x8d, 0x74, 0x0e, 0xff, 0x48, 0x8d, 0x7c, 0x0f, 0xff]);
+        self.emit(&[0xfd, 0xf3, 0xa4, 0xfc]);
+        let jmp_done = self.emit_jmp_placeholder();
+        let forward = self.code.len();
+        self.patch_rel32(jbe_forward, forward);
+        self.emit(&[0xf3, 0xa4]);
+        let done = self.code.len();
+        self.patch_rel32(jmp_done, done);
+    }
+
+    pub(super) fn emit_runtime_thread_spawn(&mut self) {
+        self.fn_offsets
+            .insert("__word_thread_spawn".to_string(), self.code.len());
+        self.emit(&[0x57, 0x56, 0x31, 0xff, 0xbe]);
+        self.emit_u32(THREAD_MAP_SIZE);
+        self.emit(&[0xba, 3, 0, 0, 0, 0x41, 0xba, 0x22, 0x40, 0, 0]);
+        self.emit(&[0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x45, 0x31, 0xc9]);
+        self.emit(&[0xb8, 9, 0, 0, 0, 0x0f, 0x05]);
+        self.emit_trap_on_errno();
+
+        self.emit(&[0x50, 0x48, 0x89, 0xc7, 0xbe]);
+        self.emit_u32(GUARD_SIZE);
+        self.emit(&[0x31, 0xd2, 0xb8, 10, 0, 0, 0, 0x0f, 0x05]);
+        self.emit_trap_on_errno();
+
+        self.emit(&[0x41, 0x59, 0x4d, 0x8d, 0x89]);
+        self.emit_u32(THREAD_MAP_SIZE - CONTROL_SIZE);
+        self.emit(&[0x5e, 0x5f, 0x49, 0x89, 0x79, 0x10, 0x49, 0x89, 0x71, 0x18]);
+
+        self.emit(&[0xbf]);
+        self.emit_u32(CLONE_THREAD_FLAGS);
+        self.emit(&[0x4c, 0x89, 0xce, 0x4c, 0x89, 0xca, 0x4d, 0x89, 0xca, 0x45, 0x31, 0xc0]);
+        self.emit(&[0xb8, 56, 0, 0, 0, 0x0f, 0x05]);
+        self.emit_trap_on_errno();
+        self.emit(&[0x48, 0x85, 0xc0]);
+        let jz_child = self.emit_jz_placeholder();
+        self.emit(&[0x4c, 0x89, 0xc8, 0xc3]);
+
+        let child = self.code.len();
+        self.patch_rel32(jz_child, child);
+        self.emit(&[0x31, 0xed, 0x41, 0x51, 0x41, 0x51]);
+        self.emit(&[0x49, 0x8b, 0x79, 0x18, 0x41, 0xff, 0x51, 0x10]);
+        self.emit(&[0x59, 0x48, 0x89, 0x41, 0x08]);
+        self.emit(&[0x31, 0xff, 0xb8, 60, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b]);
+    }
+
+    pub(super) fn emit_runtime_thread_join(&mut self) {
+        self.fn_offsets
+            .insert("__word_thread_join".to_string(), self.code.len());
+        let wait = self.code.len();
+        self.emit(&[0x8b, 0x07, 0x85, 0xc0]);
+        let jz_done = self.emit_jz_placeholder();
+        self.emit(&[0x89, 0xc2, 0x31, 0xf6, 0x45, 0x31, 0xd2]);
+        self.emit(&[0xb8, 202, 0, 0, 0, 0x0f, 0x05]);
+        let jmp_wait = self.emit_jmp_placeholder();
+        self.patch_rel32(jmp_wait, wait);
+
+        let done = self.code.len();
+        self.patch_rel32(jz_done, done);
+        self.emit(&[0x48, 0x8b, 0x47, 0x08, 0x50, 0x48, 0x8d, 0xbf]);
+        self.emit_u32(CONTROL_SIZE.wrapping_sub(THREAD_MAP_SIZE));
+        self.emit(&[0xbe]);
+        self.emit_u32(THREAD_MAP_SIZE);
+        self.emit(&[0xb8, 11, 0, 0, 0, 0x0f, 0x05]);
+        self.emit_trap_on_errno();
+        self.emit(&[0x58, 0xc3]);
+    }
+
+    pub(super) fn emit_runtime_env(&mut self) {
+        self.fn_offsets
+            .insert("__word_env".to_string(), self.code.len());
+        self.emit(&[0x4c, 0x8d, 0x05]);
+        let pos = self.code.len();
+        self.emit_i32(0);
+        self.bss_fixups.push(pos);
+        self.emit(&[0x4d, 0x8b, 0x00, 0x49, 0x8b, 0x00, 0x4d, 0x8d, 0x44, 0xc0, 0x10]);
+        self.emit(&[0x48, 0x85, 0xf6]);
+        let jle_empty = self.emit_jcc_placeholder(0x8e);
+
+        let next = self.code.len();
+        self.emit(&[0x4d, 0x8b, 0x08, 0x4d, 0x85, 0xc9]);
+        let jz_end = self.emit_jz_placeholder();
+        self.emit(&[0x49, 0x83, 0xc0, 0x08, 0x31, 0xc9]);
+
+        let compare = self.code.len();
+        self.emit(&[0x48, 0x39, 0xf1]);
+        let jae_key_done = self.emit_jcc_placeholder(0x83);
+        self.emit(&[0x8a, 0x04, 0x0f, 0x3c, b'=']);
+        let je_bad_key = self.emit_jz_placeholder();
+        self.emit(&[0x41, 0x80, 0x3c, 0x09, 0x00]);
+        let je_short = self.emit_jz_placeholder();
+        self.patch_rel32(je_short, next);
+        self.emit(&[0x41, 0x38, 0x04, 0x09]);
+        let jne_differs = self.emit_jnz_placeholder();
+        self.patch_rel32(jne_differs, next);
+        self.emit(&[0x48, 0xff, 0xc1]);
+        let jmp_compare = self.emit_jmp_placeholder();
+        self.patch_rel32(jmp_compare, compare);
+
+        let key_done = self.code.len();
+        self.patch_rel32(jae_key_done, key_done);
+        self.emit(&[0x41, 0x80, 0x3c, 0x09, b'=']);
+        let jne_longer = self.emit_jnz_placeholder();
+        self.patch_rel32(jne_longer, next);
+        self.emit(&[0x49, 0x8d, 0x44, 0x09, 0x01, 0x31, 0xd2]);
+        let measure = self.code.len();
+        self.emit(&[0x80, 0x3c, 0x10, 0x00]);
+        let je_measured = self.emit_jz_placeholder();
+        self.emit(&[0x48, 0xff, 0xc2]);
+        let jmp_measure = self.emit_jmp_placeholder();
+        self.patch_rel32(jmp_measure, measure);
+
+        let missing = self.code.len();
+        self.patch_rel32(jle_empty, missing);
+        self.patch_rel32(jz_end, missing);
+        self.patch_rel32(je_bad_key, missing);
+        self.emit(&[0x31, 0xc0, 0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff]);
+
+        let done = self.code.len();
+        self.patch_rel32(je_measured, done);
+        self.emit(&[0xc3]);
+    }
+}

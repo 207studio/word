@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use word_ast::ast;
 use word_hash::{contract_hash, proof_unit_hash, ProofCache};
+use word_pkg::graph::WorkspaceGraph;
 use word_pkg::resolve::ResolvedWorkspace;
 use word_verify::Verifier;
 
@@ -15,6 +16,7 @@ use crate::json::{
 };
 use crate::pipeline;
 use crate::ws::{default_jobs, verify_workspace_crates, ALL_TARGETS, ALL_TARGETS_LIST};
+use crate::load;
 use crate::{load_program_with_imports, LoadError};
 
 /// Advances past `//` line comments, `/* ... */` block comments, `"""..."""` multiline strings,
@@ -923,6 +925,7 @@ pub fn run_ws_parallel_merge(
     b_dir: &Path,
     out_dir: &Path,
     agent_fmt: bool,
+    std_dir: Option<&Path>,
 ) {
     let t0 = Instant::now();
 
@@ -1228,8 +1231,15 @@ pub fn run_ws_parallel_merge(
     }
 
     // Immediately verify the merged workspace with `ws verify` to prove `"merged_and_proven"`!
-    let ws = match ResolvedWorkspace::load(out_dir) {
-        Ok(w) => w,
+    let std_root = match load::std_root(base_dir, std_dir) {
+        Ok(r) => r,
+        Err(e) => {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        }
+    };
+    let graph = match WorkspaceGraph::load_for_target(out_dir, "linux-x64", std_root.as_deref()) {
+        Ok(g) => g,
         Err(e) => {
             emit_pkg_error(&e, agent_fmt);
             process::exit(2);
@@ -1246,26 +1256,26 @@ pub fn run_ws_parallel_merge(
     // (using CrateProofCache per (crate, target) so repeated proofs stay fast and target-isolated).
     for &target in ALL_TARGETS {
         let mut to_verify = Vec::new();
-        for cname in &ws.graph.topo_order {
-            let spec = &ws.graph.crates[cname];
+        for cname in &graph.topo_order {
+            let spec = &graph.crates[cname];
             if !spec.supports_target(target) {
                 continue;
             }
-            match ws.graph.transitive_closure(cname) {
+            match graph.transitive_closure(cname) {
                 Ok(closure) => {
                     if closure
                         .iter()
-                        .all(|c| ws.graph.crate_supports_target(c, target))
+                        .all(|c| graph.crate_supports_target(c, target))
                     {
                         to_verify.push(cname.clone());
                     } else if spec.targets.is_some() {
                         // Crate explicitly declares `target`, yet a dependency does not support it -> fail-closed!
                         let bad_dep = closure
                             .iter()
-                            .find(|c| !ws.graph.crate_supports_target(c, target))
+                            .find(|c| !graph.crate_supports_target(c, target))
                             .cloned()
                             .unwrap_or_else(|| cname.clone());
-                        let dep_spec = &ws.graph.crates[&bad_dep];
+                        let dep_spec = &graph.crates[&bad_dep];
                         let supported = dep_spec
                             .targets
                             .as_ref()
@@ -1300,6 +1310,13 @@ pub fn run_ws_parallel_merge(
         if to_verify.is_empty() {
             continue;
         }
+        let ws = match ResolvedWorkspace::load_for_target(out_dir, target, std_root.as_deref()) {
+            Ok(w) => w,
+            Err(e) => {
+                emit_pkg_error(&e, agent_fmt);
+                process::exit(2);
+            }
+        };
         let summary = verify_workspace_crates(&ws, &to_verify, target, jobs, true);
         total_verify_us += summary.total_verify_us;
         for r in summary.results {
@@ -1334,8 +1351,7 @@ pub fn run_ws_parallel_merge(
     }
 
     // Fail-closed: EVERY workspace crate MUST have been verified on at least one valid target.
-    let unverified: Vec<String> = ws
-        .graph
+    let unverified: Vec<String> = graph
         .topo_order
         .iter()
         .filter(|c| !verified_crates.contains(*c))

@@ -1,24 +1,31 @@
 mod json;
+mod link;
+mod load;
 mod merge;
 mod pipeline;
+mod run;
+mod single;
 mod ws;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use word_ast::{ast, lexer, parser, SourceMap};
-use word_hash::{sha256_hex, ProofCache};
-use word_verify::Verifier;
+use word_hash::sha256_hex;
 
 use crate::json::{
-    contract_projection_json, diag_to_json, emit_error, emit_human_diag, extract_line_col,
-    generic_suffix, json_opt_usize, json_str, ownership_prefix, wants_agent_format,
+    contract_projection_json, diag_to_json, emit_error, emit_human_diag, emit_pkg_error,
+    extract_line_col, generic_suffix, json_opt_usize, json_str, ownership_prefix,
+    wants_agent_format,
+};
+use crate::link::{
+    can_link_apple, check_system_linker, link_executable, link_object, take_linker_flag,
+    take_std_flag, take_target_flag, Linker, TempDir, LINK_HINT, OBJ_WORKFLOW_HINT,
 };
 use crate::ws::is_valid_target;
 
@@ -31,10 +38,11 @@ pub enum LoadError {
 fn usage() {
     eprintln!("WORD v2.2 — Universal 6-Platform & Bare-Metal Proof-Carrying Language");
     eprintln!("Usage:");
-    eprintln!("  wordc verify         <file.word> [--target=<t>] [--format=agent|human] [--no-cache]");
-    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--release] [--format=agent|human] [--no-cache]");
-    eprintln!("  wordc run            <file.word> [--format=agent|human] [--no-cache]");
-    eprintln!("  wordc ir             <file.word> [--no-opt]");
+    eprintln!("  wordc verify         <file.word> [--target=<t>] [--std=DIR] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--release] [--std=DIR] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc run            <file.word> [--std=DIR] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc run --interp   <file.word> [--steps=N] [--leak-check] [--std=DIR] [--target=<t>]");
+    eprintln!("  wordc ir             <file.word> [--no-opt] [--target=<t>] [--std=DIR]");
     eprintln!("  wordc inspect        <file.word|dir> [--format=agent|human]");
     eprintln!("  wordc parallel-check <base.word> <agent_a.word> <agent_b.word> [--format=agent|human]");
     eprintln!("  wordc parallel-merge <base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--format=agent|human]");
@@ -182,37 +190,27 @@ fn codegen_hint(program: &ast::Program) -> &'static str {
     }
 }
 
-fn link_object(object: &str, exe: &str) -> Result<(), String> {
-    let out = Command::new("cc")
-        .args([object, "-o", exe])
-        .output()
-        .map_err(|e| format!("failed to invoke the system linker `cc`: {}", e))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "`cc` failed to link: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
-}
-
 fn report_rejection(
     diagnostics: &[word_verify::Diagnostic],
     format_agent: bool,
     parse_us: u128,
     verify_us: u128,
+    std_used: Option<&str>,
 ) {
     if format_agent {
         let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
         println!(
-            "{{\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"errors\": [{}], \"diagnostics\": [{}]}}",
+            "{{{}\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"errors\": [{}], \"diagnostics\": [{}]}}",
+            ws::std_root_field(std_used),
             parse_us,
             verify_us,
             diags.join(", "),
             diags.join(", "),
         );
     } else {
+        if let Some(p) = std_used {
+            eprintln!("std_root: {}", p);
+        }
         eprintln!(
             "WORD VERIFICATION FAILED ({} error(s), parse={}µs, verify={}µs):",
             diagnostics.len(),
@@ -298,19 +296,21 @@ fn main() {
 fn cmd_ir(args: &[String]) {
     let mut file: Option<String> = None;
     let mut no_opt = false;
+    let (args, std_dir) = take_std_flag(args);
+    let (args, target) = take_target_flag(&args, false);
 
-    for arg in args {
+    for arg in &args {
         if arg == "--no-opt" {
             no_opt = true;
         } else if arg.starts_with('-') {
             eprintln!("error: unknown flag '{}' for `ir`", arg);
-            eprintln!("usage: wordc ir <file.word> [--no-opt]");
+            eprintln!("usage: wordc ir <file.word> [--no-opt] [--target=<t>] [--std=DIR]");
             process::exit(2);
         } else if file.is_none() {
             file = Some(arg.clone());
         } else {
             eprintln!("error: unexpected positional argument '{}' for `ir`", arg);
-            eprintln!("usage: wordc ir <file.word> [--no-opt]");
+            eprintln!("usage: wordc ir <file.word> [--no-opt] [--target=<t>] [--std=DIR]");
             process::exit(2);
         }
     }
@@ -319,23 +319,28 @@ fn cmd_ir(args: &[String]) {
         Some(f) => f,
         None => {
             eprintln!("error: missing `<file.word>` argument for `ir`");
-            eprintln!("usage: wordc ir <file.word> [--no-opt]");
+            eprintln!("usage: wordc ir <file.word> [--no-opt] [--target=<t>] [--std=DIR]");
             process::exit(2);
         }
     };
 
-    let (program, _source_map) = match load_program_with_imports(&file) {
-        Ok(p) => p,
-        Err(LoadError::Parse(msg)) | Err(LoadError::Io(msg)) => {
-            eprintln!("error: {}", msg);
-            process::exit(1);
-        }
-    };
-    let program = match pipeline::monomorphize(&program, pipeline::diag_file(&program, &file), "") {
-        Ok(p) => p,
-        Err(d) => {
-            emit_human_diag(&d);
-            process::exit(1);
+    let program = match single::std_program(&file, &target, std_dir.as_deref(), false) {
+        Some(p) => p,
+        None => {
+            let (program, _source_map) = match load_program_with_imports(&file) {
+                Ok(p) => p,
+                Err(LoadError::Parse(msg)) | Err(LoadError::Io(msg)) => {
+                    eprintln!("error: {}", msg);
+                    process::exit(1);
+                }
+            };
+            match pipeline::monomorphize(&program, pipeline::diag_file(&program, &file), "") {
+                Ok(p) => p,
+                Err(d) => {
+                    emit_human_diag(&d);
+                    process::exit(1);
+                }
+            }
         }
     };
 
@@ -884,6 +889,16 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let mut target_explicit = false;
     let mut emit_obj = false;
     let mut _release = false;
+    let mut interp = false;
+    let mut leak_check = false;
+    let mut steps: Option<u64> = None;
+    let (args, std_dir) = take_std_flag(args);
+    let (args, linker) = if cmd == "build" {
+        take_linker_flag(&args)
+    } else {
+        (args, None)
+    };
+    let args = args.as_slice();
 
     let mut i = 0;
     while i < args.len() {
@@ -928,6 +943,18 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             }
         } else if arg == "--no-cache" {
             use_cache = false;
+        } else if cmd == "run" && arg == "--interp" {
+            interp = true;
+        } else if cmd == "run" && arg == "--leak-check" {
+            leak_check = true;
+        } else if let Some(n) = arg.strip_prefix("--steps=").filter(|_| cmd == "run") {
+            match n.parse::<u64>() {
+                Ok(n) if n > 0 => steps = Some(n),
+                _ => {
+                    emit_error(agent_fmt_early, "E_CLI_USAGE", None, None, None, None, None, "invalid --steps value", Some("pass `--steps=N` with N >= 1"));
+                    process::exit(2);
+                }
+            }
         } else if cmd == "build" && arg == "--release" {
             _release = true;
         } else if cmd == "build" && arg == "--emit=obj" {
@@ -1066,12 +1093,17 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         process::exit(2);
     }
 
+    if !interp && (leak_check || steps.is_some()) {
+        emit_error(format_agent, "E_CLI_USAGE", None, Some(&file), None, None, None, "`--steps` and `--leak-check` require `--interp`", Some("use `wordc run --interp`"));
+        process::exit(2);
+    }
+
     let native_macos = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-    if cmd == "run" && native_macos && !target_explicit {
+    if cmd == "run" && native_macos && !target_explicit && !interp {
         target = "macos-arm64".to_string();
     }
     let link_native = cmd == "run" && native_macos && target == "macos-arm64";
-    if cmd == "run" && target != "linux-x64" && !link_native {
+    if cmd == "run" && !interp && target != "linux-x64" && !link_native {
         emit_error(
             format_agent,
             "E_CLI_USAGE",
@@ -1111,12 +1143,23 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         }
     }
     let elf_object = emit_obj && target == "linux-x64";
+    if linker == Some(Linker::System) && emit_obj {
+        emit_error(format_agent, "E_CLI_USAGE", None, Some(&file), None, None, None, "`--linker=system` cannot be combined with `--emit=obj`", Some("drop one of the two flags"));
+        process::exit(2);
+    }
 
     let t0 = Instant::now();
-    let t_lex = Instant::now();
-    let (program, source_map) = match load_program_with_imports(&file) {
-        Ok(p) => p,
-        Err(LoadError::Parse(e)) => {
+    let request = single::Request {
+        file: &file,
+        target: &target,
+        std_dir: std_dir.as_deref(),
+        use_cache,
+        link: cmd != "verify",
+        export_pub: emit_obj || (ws::is_apple_object_target(&target) && cmd == "build"),
+    };
+    let checked = match single::check(&request) {
+        Ok(c) => c,
+        Err(single::Failure::Parse(e)) => {
             let (line, col) = extract_line_col(&e);
             emit_error(
                 format_agent,
@@ -1131,7 +1174,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             );
             process::exit(2);
         }
-        Err(LoadError::Io(e)) => {
+        Err(single::Failure::Io(e)) => {
             emit_error(
                 format_agent,
                 "E_IO",
@@ -1145,43 +1188,36 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             );
             process::exit(4);
         }
-    };
-    let parse_us = t_lex.elapsed().as_micros();
-
-    let t_ver = Instant::now();
-    let templates = pipeline::generic_templates(&program);
-    let program = match pipeline::monomorphize(&program, pipeline::diag_file(&program, &file), "") {
-        Ok(p) => p,
-        Err(d) => {
-            report_rejection(&[*d], format_agent, parse_us, t_ver.elapsed().as_micros());
-            process::exit(1);
+        Err(single::Failure::Pkg(e)) => {
+            emit_pkg_error(&e, format_agent);
+            process::exit(2);
+        }
+        Err(single::Failure::Rejected {
+            diagnostics,
+            parse_us,
+            verify_us,
+            std_used,
+        }) => {
+            let has_cap = diagnostics.iter().any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
+            report_rejection(&diagnostics, format_agent, parse_us, verify_us, std_used.as_deref());
+            process::exit(if has_cap { 3 } else { 1 });
         }
     };
-    let unverified: Vec<String> = templates
-        .difference(&pipeline::instantiated_templates(&program))
-        .cloned()
-        .collect();
-    let mut cache = ProofCache::load(".wordcache");
-    let mut verifier = Verifier::new_for_target(&program, &target).with_sourcemap(&source_map);
-    let report = verifier.verify_program(&mut cache, use_cache);
-    let verify_us = t_ver.elapsed().as_micros();
-
-    if report.diagnostics.is_empty() {
-        let _ = cache.save();
-    } else {
-        let has_cap = report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
-        report_rejection(&report.diagnostics, format_agent, parse_us, verify_us);
-        process::exit(if has_cap { 3 } else { 1 });
-    }
+    let single::Checked {
+        program,
+        report,
+        unverified,
+        std_used,
+        parse_us,
+        verify_us,
+    } = checked;
 
     if cmd == "verify" {
         let total_us = t0.elapsed().as_micros();
         if format_agent {
             println!(
-                "{{\"ok\": true, \"status\": \"proven\", \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"warnings\": {}}}",
+                "{{{}\"ok\": true, \"status\": \"proven\", \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"warnings\": {}}}",
+                ws::std_root_field(std_used.as_deref()),
                 json_str(&target),
                 report.total_functions,
                 report.cached_hits,
@@ -1194,6 +1230,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 pipeline::warnings_json(&unverified)
             );
         } else {
+            ws::print_std_root(std_used.as_deref());
             pipeline::print_unverified_warning(&unverified);
             println!(
                 "PROVEN OK (0 tests needed) | fns={} (cached={}) | obligations={} | bounds_eliminated={} | div_eliminated={} | parse={}µs verify={}µs total={}µs",
@@ -1210,44 +1247,38 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         return;
     }
 
-    struct TempRunDir {
-        path: PathBuf,
+    if interp {
+        run::interpret(
+            &program,
+            steps.unwrap_or(run::DEFAULT_STEP_LIMIT),
+            leak_check,
+            format_agent,
+        );
     }
 
-    impl TempRunDir {
-        fn create() -> Result<Self, String> {
-            let base = env::temp_dir();
-            let pid = process::id();
-            for attempt in 0..64u32 {
-                let nanos = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-                    .wrapping_add(attempt as u128);
-                let dir = base.join(format!("word_run_{}_{}", pid, nanos));
-                let mut builder = fs::DirBuilder::new();
-                builder.mode(0o700);
-                match builder.create(&dir) {
-                    Ok(()) => return Ok(Self { path: dir }),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => {
-                        return Err(format!(
-                            "failed to create private temp directory '{}': {}",
-                            dir.display(),
-                            e
-                        ));
-                    }
-                }
+    let has_main = program.functions.iter().any(|f| f.name == "main");
+    if linker == Some(Linker::System) {
+        let checked = check_system_linker(&target, !program.extern_fns.is_empty()).and_then(|()| {
+            if can_link_apple(&target) && !has_main {
+                Err("`--linker=system` needs a `main` function to produce an executable".to_string())
+            } else {
+                Ok(())
             }
-            Err("failed to create unique private temp directory after 64 attempts".to_string())
+        });
+        if let Err(msg) = checked {
+            emit_error(format_agent, "E_LINKER", None, Some(&file), None, None, None, &msg, Some(OBJ_WORKFLOW_HINT));
+            process::exit(2);
         }
     }
-
-    impl Drop for TempRunDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
+    let link_build = cmd == "build"
+        && !emit_obj
+        && can_link_apple(&target)
+        && has_main
+        && match linker {
+            Some(Linker::System) => true,
+            Some(Linker::None) => false,
+            None => !out_path.ends_with(".o"),
+        };
 
     let t_cg = Instant::now();
     let compiled_bytes = if elf_object {
@@ -1255,7 +1286,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     } else {
         ws::compile_target_bytes(&program, &target)
     };
-    let compiled_bytes = match compiled_bytes {
+    let mut compiled_bytes = match compiled_bytes {
         Ok(b) => b,
         Err(e) => {
             emit_error(
@@ -1274,7 +1305,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     };
 
     let (run_dir_guard, target_bin) = if cmd == "run" {
-        let dir = match TempRunDir::create() {
+        let dir = match TempDir::create() {
             Ok(d) => d,
             Err(e) => {
                 emit_error(format_agent, "E_IO", None, None, None, None, None, &e, None);
@@ -1282,49 +1313,24 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             }
         };
         let file_name = if link_native { "prog.o" } else { "prog.elf" };
-        let bin = dir.path.join(file_name).to_string_lossy().to_string();
-        if let Err(e) = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(&bin)
-            .and_then(|mut f| f.write_all(&compiled_bytes))
-        {
-            drop(dir);
-            emit_error(
-                format_agent,
-                "E_IO",
-                None,
-                Some(&bin),
-                None,
-                None,
-                None,
-                &format!("failed to write '{}': {}", bin, e),
-                None,
-            );
-            process::exit(4);
-        }
-        let bin = if link_native {
-            let exe = dir.path.join("prog").to_string_lossy().to_string();
-            if let Err(e) = link_object(&bin, &exe) {
+        let mut bin = match dir.write_executable(file_name, &compiled_bytes) {
+            Ok(p) => p,
+            Err(e) => {
                 drop(dir);
-                emit_error(
-                    format_agent,
-                    "E_LINK",
-                    None,
-                    Some(&file),
-                    None,
-                    None,
-                    None,
-                    &e,
-                    Some("install the Xcode command line tools and declare only extern symbols that libSystem provides"),
-                );
+                emit_error(format_agent, "E_IO", None, None, None, None, None, &e, None);
                 process::exit(4);
             }
-            exe
-        } else {
-            bin
         };
+        if link_native {
+            let exe = dir.path.join("prog");
+            if let Err(e) = link_object(&bin, &exe) {
+                drop(dir);
+                emit_error(format_agent, "E_LINK", None, Some(&file), None, None, None, &e, Some(LINK_HINT));
+                process::exit(4);
+            }
+            bin = exe;
+        }
+        let bin = bin.to_string_lossy().to_string();
         (Some(dir), bin)
     } else {
         if let Some(parent) = Path::new(&out_path).parent() {
@@ -1345,7 +1351,15 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 }
             }
         }
-        if let Err(e) = fs::write(&out_path, &compiled_bytes) {
+        if link_build {
+            compiled_bytes = match link_executable(&compiled_bytes, Path::new(&out_path)) {
+                Ok(b) => b,
+                Err(e) => {
+                    emit_error(format_agent, "E_LINK", None, Some(&file), None, None, None, &e, Some(LINK_HINT));
+                    process::exit(4);
+                }
+            };
+        } else if let Err(e) = fs::write(&out_path, &compiled_bytes) {
             emit_error(
                 format_agent,
                 "E_IO",
@@ -1400,7 +1414,8 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     if cmd == "build" {
         if format_agent {
             println!(
-                "{{\"ok\": true, \"status\": \"built\", \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}}}",
+                "{{{}\"ok\": true, \"status\": \"built\", \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}}}",
+                ws::std_root_field(std_used.as_deref()),
                 json_str(&target),
                 json_str(&target_bin),
                 out_bytes,
@@ -1416,6 +1431,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 pipeline::warnings_json(&unverified)
             );
         } else {
+            ws::print_std_root(std_used.as_deref());
             pipeline::print_unverified_warning(&unverified);
             println!(
                 "BUILT [{}] {} ({} bytes, sha256={}) | PROVEN (0 tests) | bounds_eliminated={} | parse={}µs verify={}µs codegen={}µs total={}µs",

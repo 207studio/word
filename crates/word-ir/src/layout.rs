@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
 
-use crate::ir::{canonical_int, eval_cast, IrType, MemWidth};
+use crate::ir::{IrType, MemWidth};
 
 /// Register type of a value of source type `ty`. Aggregates and slices map to `Ptr`;
 /// resources and payload-free enums are `I64`.
@@ -119,17 +119,17 @@ impl ConstEnv {
 
 #[derive(Debug, Clone)]
 enum ConstVal {
-    Int(i64),
+    Int(i128),
     Bool(bool),
     Str(String),
     Float(f64),
 }
 
 impl ConstVal {
-    fn as_i64(&self) -> Result<i64, String> {
+    fn as_int(&self) -> Result<i128, String> {
         match self {
             ConstVal::Int(v) => Ok(*v),
-            ConstVal::Bool(b) => Ok(if *b { 1 } else { 0 }),
+            ConstVal::Bool(b) => Ok(i128::from(*b)),
             ConstVal::Str(_) => Err("codegen: cannot use string const as integer".to_string()),
             ConstVal::Float(_) => Err("codegen: cannot use float const as integer".to_string()),
         }
@@ -320,7 +320,12 @@ fn validate_expr(expr: &Expr) -> Result<(), String> {
             validate_expr(a)?;
             validate_expr(i)
         }
-        ExprKind::Call { args, .. } => {
+        ExprKind::Call {
+            callee,
+            args,
+            type_args,
+        } => {
+            validate_builtin_call(callee, args, type_args)?;
             for a in args {
                 validate_expr(a)?;
             }
@@ -339,6 +344,74 @@ fn validate_expr(expr: &Expr) -> Result<(), String> {
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+enum BuiltinRet {
+    Fixed(Type),
+    SameAsFirst,
+    ElemOfFirst,
+    SliceOfFirstElem,
+    TypeArg,
+    SliceOfTypeArg,
+}
+
+fn builtin_ret(callee: &str) -> Option<BuiltinRet> {
+    let bytes = || Type::Slice(Box::new(Type::U8));
+    let named = |n: &str| BuiltinRet::Fixed(Type::Enum(n.to_string()));
+    Some(match callee {
+        "io.write_str" | "io.write_slice" | "io.write" | "io.print" | "io.println"
+        | "io.print_i64" | "clock.now_ns" | "hw.in" | "hw.mmio_read64" | "hw.rdtsc"
+        | "slice.len" | "slice.ptr" | "slice.load_i64" | "str.ptr" | "str.len" | "mem.alloc"
+        | "mem.load_i64" | "mem.load_u64" | "mem.size_of" | "atomic.load" | "atomic.cas"
+        | "atomic.fetch_add" | "thread.join" | "os.argc" | "os.env_len" | "os.exec_sh"
+        | "os.syscall6" | "fs.read" | "fs.write" | "fs.close" | "net.send" | "net.recv"
+        | "net.close" => BuiltinRet::Fixed(Type::I64),
+        "slice.load_u8" | "mem.load_u8" => BuiltinRet::Fixed(Type::U8),
+        "hw.out" | "hw.mmio_write64" | "slice.set" | "slice.store_u8" | "slice.store_i64"
+        | "mem.free" | "mem.store_u8" | "mem.store_i64" | "mem.store_u64" | "mem.put"
+        | "mem.move_bytes" | "rt.trap" | "atomic.store" | "os.exit" => {
+            BuiltinRet::Fixed(Type::Unit)
+        }
+        "slice.from_buf" | "slice.from_str" | "os.argv" | "os.env" => BuiltinRet::Fixed(bytes()),
+        "slice.sub" | "slice.subslice" => BuiltinRet::SameAsFirst,
+        "slice.get" => BuiltinRet::ElemOfFirst,
+        "slice.from_array" => BuiltinRet::SliceOfFirstElem,
+        "mem.take" | "mem.copy" | "mem.place" => BuiltinRet::TypeArg,
+        "mem.slice" => BuiltinRet::SliceOfTypeArg,
+        "thread.spawn" => BuiltinRet::Fixed(Type::Resource {
+            name: "Thread".to_string(),
+            state: "Running".to_string(),
+        }),
+        "fs.open" => named("FileResult"),
+        "net.tcp_listen" => named("TcpListenerResult"),
+        "net.tcp_accept" | "net.tcp_connect" => named("TcpStreamResult"),
+        _ => return None,
+    })
+}
+
+fn validate_builtin_call(callee: &str, args: &[Expr], type_args: &[Type]) -> Result<(), String> {
+    if !callee.contains('.') {
+        return Ok(());
+    }
+    let complete = match builtin_ret(callee) {
+        None => {
+            return Err(format!(
+                "codegen: E_UNKNOWN_FN: builtin '{}' has no known result type",
+                callee
+            ))
+        }
+        Some(BuiltinRet::Fixed(_)) => true,
+        Some(BuiltinRet::TypeArg | BuiltinRet::SliceOfTypeArg) => type_args.len() == 1,
+        Some(_) => !args.is_empty(),
+    };
+    if complete {
+        Ok(())
+    } else {
+        Err(format!(
+            "codegen: E_ARITY_MISMATCH: cannot type builtin '{}' without its argument",
+            callee
+        ))
     }
 }
 
@@ -372,48 +445,17 @@ pub fn eval_program_consts(
             (Type::F64, ConstVal::Float(f)) => {
                 env.floats.insert(c.name.clone(), f.to_bits());
             }
-            (Type::F32, ConstVal::Int(n)) => {
-                env.floats.insert(c.name.clone(), (*n as f32).to_bits() as u64);
-            }
-            (Type::F64, ConstVal::Int(n)) => {
-                env.floats.insert(c.name.clone(), (*n as f64).to_bits());
-            }
             (_, ConstVal::Float(_)) => {
                 return Err(format!(
                     "codegen: float value for non-float const '{}'",
                     c.name
                 ));
             }
-            (Type::Bool, ConstVal::Bool(b)) => {
-                env.bools.insert(c.name.clone(), *b);
-            }
-            (Type::Bool, ConstVal::Int(n)) => {
-                env.bools.insert(c.name.clone(), *n != 0);
-            }
-            (Type::U8, ConstVal::Int(n)) => {
-                if *n < 0 || *n > 255 {
-                    return Err(format!(
-                        "codegen: const '{}' of type u8 out of range (0..=255): {}",
-                        c.name, n
-                    ));
-                }
-                env.ints.insert(c.name.clone(), *n);
-            }
             (_, ConstVal::Str(s)) => {
                 env.strs.insert(c.name.clone(), s.clone());
             }
-            (ty, ConstVal::Int(n)) => {
-                if let Some((lo, hi)) = ty.int_bounds() {
-                    if (*n as i128) < lo || (*n as i128) > hi {
-                        return Err(format!(
-                            "codegen: const '{}' of type {} out of range: {}",
-                            c.name,
-                            ty.display(),
-                            n
-                        ));
-                    }
-                }
-                env.ints.insert(c.name.clone(), *n);
+            (_, ConstVal::Int(n)) => {
+                env.ints.insert(c.name.clone(), *n as i64);
             }
             (_, ConstVal::Bool(b)) => {
                 env.bools.insert(c.name.clone(), *b);
@@ -421,6 +463,43 @@ pub fn eval_program_consts(
         }
     }
     Ok(env)
+}
+
+fn check_const_value(
+    decl: &ConstDecl,
+    val: &ConstVal,
+    enums: &BTreeMap<String, BTreeMap<String, i64>>,
+) -> Result<(), String> {
+    let ok = match (&decl.ty, val) {
+        (Type::Bool, ConstVal::Bool(_)) => true,
+        (ty, ConstVal::Float(_)) => ty.is_float(),
+        (Type::Enum(name), ConstVal::Int(n)) => enums
+            .get(name)
+            .is_some_and(|m| m.values().any(|d| i128::from(*d) == *n)),
+        (ty, ConstVal::Int(n)) => match ty.int_bounds() {
+            Some((lo, hi)) if (lo..=hi).contains(n) => true,
+            Some(_) => {
+                return Err(format!(
+                    "codegen: const '{}' of type {} out of range: {}",
+                    decl.name,
+                    ty.display(),
+                    n
+                ))
+            }
+            None => false,
+        },
+        (Type::Slice(elem), ConstVal::Str(_)) => **elem == Type::U8,
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "codegen: const '{}' initializer does not match declared type {}",
+            decl.name,
+            decl.ty.display()
+        ))
+    }
 }
 
 fn resolve_const_decl(
@@ -439,105 +518,185 @@ fn resolve_const_decl(
     let decl = decls
         .get(name)
         .ok_or_else(|| format!("codegen: unknown const '{}'", name))?;
-    let val = eval_const_decl_expr(&decl.value, &decl.ty, decls, enums, resolved, visiting)?;
+    let mut eval = ConstEval {
+        owner: decl,
+        decls,
+        enums,
+        resolved,
+        visiting,
+    };
+    let val = eval.expr(&decl.value, &decl.ty)?;
+    check_const_value(decl, &val, enums)?;
     visiting.remove(name);
     resolved.insert(name.to_string(), val.clone());
     Ok(val)
 }
 
-fn eval_const_decl_expr(
-    e: &Expr,
-    want: &Type,
-    decls: &BTreeMap<String, &ConstDecl>,
-    enums: &BTreeMap<String, BTreeMap<String, i64>>,
-    resolved: &mut BTreeMap<String, ConstVal>,
-    visiting: &mut BTreeSet<String>,
-) -> Result<ConstVal, String> {
-    match &e.kind {
-        ExprKind::Float(bits) => Ok(ConstVal::Float(round_to(want, f64::from_bits(*bits)))),
-        ExprKind::Cast(x, to) => {
-            let v = eval_const_decl_expr(x, to, decls, enums, resolved, visiting)?;
-            if to.is_float() {
-                return Ok(ConstVal::Float(round_to(to, v.as_f64()?)));
+struct ConstEval<'a, 'b> {
+    owner: &'a ConstDecl,
+    decls: &'b BTreeMap<String, &'a ConstDecl>,
+    enums: &'b BTreeMap<String, BTreeMap<String, i64>>,
+    resolved: &'b mut BTreeMap<String, ConstVal>,
+    visiting: &'b mut BTreeSet<String>,
+}
+
+impl ConstEval<'_, '_> {
+    fn owner_is_unsigned64(&self) -> bool {
+        self.owner
+            .ty
+            .int_bounds()
+            .is_some_and(|(_, hi)| hi > i128::from(i64::MAX))
+    }
+
+    fn bounded(&self, v: Option<i128>, what: &str) -> Result<ConstVal, String> {
+        let hi = self
+            .owner
+            .ty
+            .int_bounds()
+            .map_or(i128::from(i64::MAX), |(_, hi)| {
+                hi.max(i128::from(i64::MAX))
+            });
+        v.filter(|v| (i128::from(i64::MIN)..=hi).contains(v))
+            .map(ConstVal::Int)
+            .ok_or_else(|| {
+                format!(
+                    "codegen: integer overflow in const {} while evaluating '{}'",
+                    what, self.owner.name
+                )
+            })
+    }
+
+    fn wrapped(&self, bits: u64) -> ConstVal {
+        ConstVal::Int(if self.owner_is_unsigned64() {
+            i128::from(bits)
+        } else {
+            i128::from(bits as i64)
+        })
+    }
+
+    fn expr(&mut self, e: &Expr, want: &Type) -> Result<ConstVal, String> {
+        match &e.kind {
+            ExprKind::Float(bits) => Ok(ConstVal::Float(round_to(want, f64::from_bits(*bits)))),
+            ExprKind::Cast(x, to) => {
+                let v = self.expr(x, to)?;
+                self.cast(v, to)
             }
-            if !to.is_integer() {
-                return Err(format!("codegen: unsupported const cast to {}", to.display()));
-            }
-            let out = match v {
-                ConstVal::Float(f) => {
-                    eval_cast(f.to_bits() as i64, IrType::F64, ir_type_of(to))
+            ExprKind::Int(n) => Ok(ConstVal::Int(i128::from(*n))),
+            ExprKind::Bool(b) => Ok(ConstVal::Bool(*b)),
+            ExprKind::Str(s) => Ok(ConstVal::Str(s.clone())),
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                ..
+            } => {
+                if payload.is_some() {
+                    return Err(format!(
+                        "codegen: payload enum variant {}::{} is not a scalar const expression",
+                        enum_name, variant
+                    ));
                 }
-                other => canonical_int(other.as_i64()?, ir_type_of(to)),
-            };
-            Ok(ConstVal::Int(out))
-        }
-        ExprKind::Int(n) => Ok(ConstVal::Int(*n)),
-        ExprKind::Bool(b) => Ok(ConstVal::Bool(*b)),
-        ExprKind::Str(s) => Ok(ConstVal::Str(s.clone())),
-        ExprKind::EnumVariant {
-            enum_name,
-            variant,
-            payload,
-            ..
-        } => {
-            if payload.is_some() {
-                return Err(format!(
-                    "codegen: payload enum variant {}::{} is not a scalar const expression",
-                    enum_name, variant
-                ));
+                let v = self
+                    .enums
+                    .get(enum_name)
+                    .and_then(|m| m.get(variant))
+                    .copied()
+                    .ok_or_else(|| {
+                        format!(
+                            "codegen: unknown scalar enum variant {}::{}",
+                            enum_name, variant
+                        )
+                    })?;
+                Ok(ConstVal::Int(i128::from(v)))
             }
-            let v = enums
-                .get(enum_name)
-                .and_then(|m| m.get(variant))
-                .copied()
-                .ok_or_else(|| {
-                    format!("codegen: unknown scalar enum variant {}::{}", enum_name, variant)
-                })?;
-            Ok(ConstVal::Int(v))
-        }
-        ExprKind::Var(name) => resolve_const_decl(name, decls, enums, resolved, visiting),
-        ExprKind::UnOp(UnOp::Neg, x) => {
-            let inner = eval_const_decl_expr(x, want, decls, enums, resolved, visiting)?;
-            if let ConstVal::Float(f) = inner {
-                return Ok(ConstVal::Float(-f));
+            ExprKind::Var(name) => {
+                resolve_const_decl(name, self.decls, self.enums, self.resolved, self.visiting)
             }
-            let v = inner.as_i64()?;
-            let res = v
-                .checked_neg()
-                .ok_or_else(|| "codegen: integer overflow in const negation".to_string())?;
-            Ok(ConstVal::Int(res))
-        }
-        ExprKind::UnOp(UnOp::Not, x) => {
-            let v = eval_const_decl_expr(x, want, decls, enums, resolved, visiting)?;
-            match v {
+            ExprKind::UnOp(UnOp::Neg, x) => match self.expr(x, want)? {
+                ConstVal::Float(f) => Ok(ConstVal::Float(-f)),
+                ConstVal::Int(n) => self.bounded(n.checked_neg(), "negation"),
+                _ => Err("codegen: cannot apply '-' to this const".to_string()),
+            },
+            ExprKind::UnOp(UnOp::Not, x) => match self.expr(x, want)? {
                 ConstVal::Bool(b) => Ok(ConstVal::Bool(!b)),
-                ConstVal::Int(n) => Ok(ConstVal::Bool(n == 0)),
-                ConstVal::Str(_) => Err("codegen: cannot apply '!' to string const".to_string()),
-                ConstVal::Float(_) => Err("codegen: cannot apply '!' to float const".to_string()),
+                _ => Err("codegen: '!' needs a bool const".to_string()),
+            },
+            ExprKind::BinOp(op, l, r) => {
+                let lv = self.expr(l, want)?;
+                let rv = self.expr(r, want)?;
+                self.binop(*op, lv, rv, want)
             }
-        }
-        ExprKind::BinOp(BinOp::And, l, r) => {
-            let lv = eval_const_decl_expr(l, want, decls, enums, resolved, visiting)?.as_i64()?;
-            if lv == 0 {
-                return Ok(ConstVal::Bool(false));
+            ExprKind::Call { callee, args, .. } if args.len() == 2 => {
+                let a = self.expr(&args[0], want)?.as_int()?;
+                let b = self.expr(&args[1], want)?.as_int()?;
+                match callee.as_str() {
+                    "min" => Ok(ConstVal::Int(a.min(b))),
+                    "max" => Ok(ConstVal::Int(a.max(b))),
+                    "sat_sub" => self.bounded(a.checked_sub(b).map(|v| v.max(0)), "sat_sub"),
+                    "wrapping_add" => Ok(self.wrapped((a as u64).wrapping_add(b as u64))),
+                    "wrapping_sub" => Ok(self.wrapped((a as u64).wrapping_sub(b as u64))),
+                    "wrapping_mul" => Ok(self.wrapped((a as u64).wrapping_mul(b as u64))),
+                    _ => Err(format!("codegen: non-const call '{}' in const expr", callee)),
+                }
             }
-            let rv = eval_const_decl_expr(r, want, decls, enums, resolved, visiting)?.as_i64()?;
-            Ok(ConstVal::Bool(rv != 0))
-        }
-        ExprKind::BinOp(BinOp::Or, l, r) => {
-            let lv = eval_const_decl_expr(l, want, decls, enums, resolved, visiting)?.as_i64()?;
-            if lv != 0 {
-                return Ok(ConstVal::Bool(true));
+            ExprKind::Call { callee, args, .. } if callee == "str.len" && args.len() == 1 => {
+                match self.expr(&args[0], want)? {
+                    ConstVal::Str(s) => Ok(ConstVal::Int(s.len() as i128)),
+                    _ => Err("codegen: str.len expects a string constant".to_string()),
+                }
             }
-            let rv = eval_const_decl_expr(r, want, decls, enums, resolved, visiting)?.as_i64()?;
-            Ok(ConstVal::Bool(rv != 0))
+            _ => Err(format!(
+                "codegen: non-const expression '{}'",
+                e.to_source()
+            )),
         }
-        ExprKind::BinOp(op, l, r) => {
-            let lv = eval_const_decl_expr(l, want, decls, enums, resolved, visiting)?;
-            let rv = eval_const_decl_expr(r, want, decls, enums, resolved, visiting)?;
-            if matches!(lv, ConstVal::Float(_)) || matches!(rv, ConstVal::Float(_)) {
+    }
+
+    fn cast(&self, v: ConstVal, to: &Type) -> Result<ConstVal, String> {
+        if to.is_float() {
+            if matches!(v, ConstVal::Bool(_)) {
+                return Err("codegen: cannot cast a bool const to a float".to_string());
+            }
+            return Ok(ConstVal::Float(round_to(to, v.as_f64()?)));
+        }
+        let Some((lo, hi)) = to.int_bounds() else {
+            return Err(format!(
+                "codegen: unsupported const cast to {}",
+                to.display()
+            ));
+        };
+        let (n, from_float) = match v {
+            ConstVal::Float(f) => ((f as i128).clamp(lo, hi), true),
+            other => (other.as_int()?, false),
+        };
+        if (lo..=hi).contains(&n) && !(from_float && n > i128::from(i64::MAX)) {
+            Ok(ConstVal::Int(n))
+        } else {
+            Err(format!(
+                "codegen: const cast of {} to {} is out of range",
+                n,
+                to.display()
+            ))
+        }
+    }
+
+    fn binop(
+        &self,
+        op: BinOp,
+        lv: ConstVal,
+        rv: ConstVal,
+        want: &Type,
+    ) -> Result<ConstVal, String> {
+        let invalid = || {
+            Err(format!(
+                "codegen: operator '{}' is not valid for these const operands",
+                op.sym()
+            ))
+        };
+        match (lv, rv) {
+            (lv @ ConstVal::Float(_), rv) | (lv, rv @ ConstVal::Float(_)) => {
                 let (a, b) = (lv.as_f64()?, rv.as_f64()?);
-                return Ok(match op {
+                Ok(match op {
                     BinOp::Add => ConstVal::Float(round_to(want, a + b)),
                     BinOp::Sub => ConstVal::Float(round_to(want, a - b)),
                     BinOp::Mul => ConstVal::Float(round_to(want, a * b)),
@@ -548,45 +707,48 @@ fn eval_const_decl_expr(
                     BinOp::Le => ConstVal::Bool(a <= b),
                     BinOp::Gt => ConstVal::Bool(a > b),
                     BinOp::Ge => ConstVal::Bool(a >= b),
-                    _ => {
-                        return Err(format!(
-                            "codegen: operator '{}' is not defined on floats",
-                            op.sym()
-                        ))
+                    _ => return invalid(),
+                })
+            }
+            (ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(match op {
+                BinOp::And => a && b,
+                BinOp::Or => a || b,
+                BinOp::Eq => a == b,
+                BinOp::Ne => a != b,
+                _ => return invalid(),
+            })),
+            (ConstVal::Int(a), ConstVal::Int(b)) => {
+                let shift = || {
+                    u32::try_from(b)
+                        .ok()
+                        .filter(|s| *s < 64)
+                        .ok_or_else(|| format!("codegen: const shift out of range: {}", b))
+                };
+                match op {
+                    BinOp::Add => self.bounded(a.checked_add(b), "addition"),
+                    BinOp::Sub => self.bounded(a.checked_sub(b), "subtraction"),
+                    BinOp::Mul => self.bounded(a.checked_mul(b), "multiplication"),
+                    BinOp::Div | BinOp::Mod if b == 0 => {
+                        Err("codegen: division by zero in const".to_string())
                     }
-                });
-            }
-            let a = lv.as_i64()?;
-            let b = rv.as_i64()?;
-            let res = checked_binop(*op, a, b)?;
-            match op {
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    Ok(ConstVal::Bool(res != 0))
+                    BinOp::Div => self.bounded(a.checked_div(b), "division"),
+                    BinOp::Mod => self.bounded(a.checked_rem(b), "modulo"),
+                    BinOp::BitAnd => Ok(ConstVal::Int(a & b)),
+                    BinOp::BitOr => Ok(ConstVal::Int(a | b)),
+                    BinOp::BitXor => Ok(ConstVal::Int(a ^ b)),
+                    BinOp::Shl => Ok(self.wrapped((a as u64).wrapping_shl(shift()?))),
+                    BinOp::Shr => Ok(ConstVal::Int(a >> shift()?)),
+                    BinOp::Eq => Ok(ConstVal::Bool(a == b)),
+                    BinOp::Ne => Ok(ConstVal::Bool(a != b)),
+                    BinOp::Lt => Ok(ConstVal::Bool(a < b)),
+                    BinOp::Le => Ok(ConstVal::Bool(a <= b)),
+                    BinOp::Gt => Ok(ConstVal::Bool(a > b)),
+                    BinOp::Ge => Ok(ConstVal::Bool(a >= b)),
+                    BinOp::And | BinOp::Or => invalid(),
                 }
-                _ => Ok(ConstVal::Int(res)),
             }
+            _ => invalid(),
         }
-        ExprKind::Call { callee, args, .. } if args.len() == 2 => {
-            let a = eval_const_decl_expr(&args[0], want, decls, enums, resolved, visiting)?.as_i64()?;
-            let b = eval_const_decl_expr(&args[1], want, decls, enums, resolved, visiting)?.as_i64()?;
-            match callee.as_str() {
-                "min" => Ok(ConstVal::Int(a.min(b))),
-                "max" => Ok(ConstVal::Int(a.max(b))),
-                "sat_sub" => Ok(ConstVal::Int(a.saturating_sub(b).max(0))),
-                "wrapping_add" => Ok(ConstVal::Int(a.wrapping_add(b))),
-                "wrapping_sub" => Ok(ConstVal::Int(a.wrapping_sub(b))),
-                "wrapping_mul" => Ok(ConstVal::Int(a.wrapping_mul(b))),
-                _ => Err(format!("codegen: non-const call '{}' in const expr", callee)),
-            }
-        }
-        ExprKind::Call { callee, args, .. } if callee == "str.len" && args.len() == 1 => {
-            let v = eval_const_decl_expr(&args[0], want, decls, enums, resolved, visiting)?;
-            match v {
-                ConstVal::Str(s) => Ok(ConstVal::Int(s.len() as i64)),
-                _ => Err("codegen: str.len expects a string constant".to_string()),
-            }
-        }
-        _ => Err(format!("codegen: non-const expression '{}'", e.to_source())),
     }
 }
 
@@ -629,9 +791,7 @@ pub fn checked_binop(op: BinOp, a: i64, b: i64) -> Result<i64, String> {
             if !(0..64).contains(&b) {
                 return Err(format!("codegen: const shift right out of range: {}", b));
             }
-            (a as u64)
-                .checked_shr(b as u32)
-                .map(|u| u as i64)
+            a.checked_shr(b as u32)
                 .ok_or_else(|| "codegen: shift overflow in const shr".to_string())
         }
         BinOp::Eq => Ok(if a == b { 1 } else { 0 }),
@@ -668,7 +828,10 @@ where
         ExprKind::Var(name) => match lookup_local_const(name) {
             Some(Some(v)) => Some(v),
             Some(None) => None, // shadowed by runtime local/param
-            None => consts.get_i64(name),
+            None => consts.get_i64(name).filter(|v| {
+                *v >= 0
+                    || !matches!(consts.types.get(name), Some(Type::U64 | Type::Usize))
+            }),
         },
         ExprKind::UnOp(UnOp::Neg, x) => {
             eval_checked_const_i64(x, enums, consts, lookup_local_const)?.checked_neg()
@@ -750,6 +913,8 @@ pub struct TypeLayouts {
     pub enums: BTreeMap<String, EnumLayout>, // ONLY payload enums (`has_payloads() == true`)
 }
 
+const MAX_TYPE_NESTING: usize = 256;
+
 pub fn align_up_i32(val: i32, align: i32) -> Result<i32, String> {
     if align <= 1 {
         return Ok(val);
@@ -826,6 +991,28 @@ impl TypeLayouts {
         }
     }
 
+    fn enter_type(
+        kind: &str,
+        name: &str,
+        visiting: &mut BTreeSet<String>,
+    ) -> Result<String, String> {
+        let key = format!("{}:{}", kind, name);
+        if visiting.contains(&key) {
+            return Err(format!(
+                "codegen: cyclic {} definition '{}': a type cannot contain itself by value (infinite size)",
+                kind, name
+            ));
+        }
+        if visiting.len() >= MAX_TYPE_NESTING {
+            return Err(format!(
+                "codegen: {} '{}' is nested by value more than {} levels deep",
+                kind, name, MAX_TYPE_NESTING
+            ));
+        }
+        visiting.insert(key.clone());
+        Ok(key)
+    }
+
     fn compute_struct(
         name: &str,
         struct_decls: &BTreeMap<String, StructDecl>,
@@ -837,10 +1024,7 @@ impl TypeLayouts {
         if let Some(l) = computed_structs.get(name) {
             return Ok(l.clone());
         }
-        let visit_key = format!("struct:{}", name);
-        if !visiting.insert(visit_key.clone()) {
-            return Err(format!("codegen: cyclic struct definition '{}'", name));
-        }
+        let visit_key = Self::enter_type("struct", name, visiting)?;
         let decl = struct_decls
             .get(name)
             .ok_or_else(|| format!("codegen: unknown struct '{}'", name))?;
@@ -903,10 +1087,7 @@ impl TypeLayouts {
         if !decl.has_payloads() {
             return Ok(None);
         }
-        let visit_key = format!("enum:{}", name);
-        if !visiting.insert(visit_key.clone()) {
-            return Err(format!("codegen: cyclic enum definition '{}'", name));
-        }
+        let visit_key = Self::enter_type("enum", name, visiting)?;
 
         let mut variants = BTreeMap::new();
         let mut max_payload_size: i32 = 0;
@@ -1037,6 +1218,11 @@ impl TypeLayouts {
         }
     }
 
+    /// `mem.size_of::<T>()`: the `Slice<T>` element stride, never below 1.
+    pub fn size_of_type(&self, ty: &Type) -> Result<i64, String> {
+        Ok(i64::from(self.type_size(ty)?.max(1)))
+    }
+
     pub fn resolve_field_chain(
         &self,
         base_ty: &Type,
@@ -1104,9 +1290,9 @@ pub fn infer_expr_type_with_env(
         ExprKind::Int(_) => Some(Type::I64),
         ExprKind::Float(_) => Some(Type::F64),
         ExprKind::Cast(_, ty) => Some(ty.clone()),
-        ExprKind::UnOp(UnOp::Neg, x) => Some(match infer(x) {
-            Some(Type::U8) | None => Type::I64,
-            Some(ty) => ty,
+        ExprKind::UnOp(UnOp::Neg, x) => infer(x).map(|t| match t {
+            Type::U8 => Type::I64,
+            ty => ty,
         }),
         ExprKind::Bool(_) => Some(Type::Bool),
         ExprKind::Str(_) => Some(Type::Slice(Box::new(Type::U8))),
@@ -1143,13 +1329,11 @@ pub fn infer_expr_type_with_env(
                 .iter()
                 .find(|e| !is_numeric_literal(e))
                 .or_else(|| elems.first())
-                .and_then(|e| infer_expr_type_with_env(e, fn_sigs, var_tys, layouts, consts))
-                .unwrap_or(Type::I64);
+                .map_or(Some(Type::I64), infer)?;
             Some(Type::Array(Box::new(elem_ty), elems.len()))
         }
         ExprKind::ArrayRepeat(val, n) => {
-            let elem_ty = infer_expr_type_with_env(val, fn_sigs, var_tys, layouts, consts)
-                .unwrap_or(Type::I64);
+            let elem_ty = infer(val)?;
             Some(Type::Array(Box::new(elem_ty), *n))
         }
         ExprKind::FieldAccess(_, _) => {
@@ -1181,53 +1365,39 @@ pub fn infer_expr_type_with_env(
                     return None;
                 };
                 let shift = matches!(op, BinOp::Shl | BinOp::Shr);
-                Some(common_result_type(l, r, shift, &infer))
+                common_result_type(l, r, shift, &infer)
             }
         },
-        ExprKind::Call { callee, args, .. } => match callee.as_str() {
+        ExprKind::Call {
+            callee,
+            args,
+            type_args,
+        } => match callee.as_str() {
             "min" | "max" | "sat_sub" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
                 if args.len() == 2 && !fn_sigs.contains_key(callee) =>
             {
-                Some(common_result_type(&args[0], &args[1], false, &infer))
+                common_result_type(&args[0], &args[1], false, &infer)
             }
-            "slice.from_buf" | "slice.from_str" => Some(Type::Slice(Box::new(Type::U8))),
-            "slice.from_array" => {
-                let arg_ty = args
-                    .first()
-                    .and_then(|a| infer_expr_type_with_env(a, fn_sigs, var_tys, layouts, consts))?;
-                match arg_ty {
-                    Type::Array(elem, _) | Type::Slice(elem) => Some(Type::Slice(elem)),
+            _ => {
+                let first = || args.first().and_then(infer);
+                let elem = || match first()? {
+                    Type::Array(elem, _) | Type::Slice(elem) => Some(elem),
                     _ => None,
+                };
+                match builtin_ret(callee) {
+                    Some(BuiltinRet::Fixed(ty)) => Some(ty),
+                    Some(BuiltinRet::SameAsFirst) => first(),
+                    Some(BuiltinRet::ElemOfFirst) => elem().map(|e| *e),
+                    Some(BuiltinRet::SliceOfFirstElem) => elem().map(Type::Slice),
+                    Some(BuiltinRet::TypeArg) => type_args.first().cloned(),
+                    Some(BuiltinRet::SliceOfTypeArg) => {
+                        type_args.first().map(|t| Type::Slice(Box::new(t.clone())))
+                    }
+                    None => fn_sigs.get(callee).map(|f| f.ret_ty.clone()),
                 }
             }
-            "slice.sub" => args
-                .first()
-                .and_then(|a| infer_expr_type_with_env(a, fn_sigs, var_tys, layouts, consts)),
-            "slice.load_u8" | "mem.load_u8" => Some(Type::U8),
-            "fs.open" => Some(Type::Enum("FileResult".to_string())),
-            "net.tcp_listen" => Some(Type::Enum("TcpListenerResult".to_string())),
-            "net.tcp_accept" | "net.tcp_connect" => {
-                Some(Type::Enum("TcpStreamResult".to_string()))
-            }
-            "slice.load_i64"
-            | "slice.len"
-            | "slice.ptr"
-            | "mem.load_i64"
-            | "mem.load_u64"
-            | "str.ptr"
-            | "str.len"
-            | "fs.read"
-            | "fs.write"
-            | "fs.close"
-            | "net.send"
-            | "net.recv"
-            | "net.close"
-            | "os.exec_sh" => Some(Type::I64),
-            "slice.store_u8" | "slice.store_i64" | "mem.store_u8" | "mem.store_i64"
-            | "mem.store_u64" => Some(Type::Unit),
-            _ => fn_sigs.get(callee).map(|f| f.ret_ty.clone()),
         },
-        _ => Some(Type::I64),
+        ExprKind::ArrayRepeatConst(_, _) => None,
     }
 }
 
@@ -1236,36 +1406,32 @@ fn common_result_type(
     r: &Expr,
     shift: bool,
     infer: &dyn Fn(&Expr) -> Option<Type>,
-) -> Type {
+) -> Option<Type> {
     let widen = |t: Type| if t == Type::U8 { Type::I64 } else { t };
     let (ll, rl) = (is_numeric_literal(l), is_numeric_literal(r));
     if ll && (rl || shift) {
-        return if has_float_literal(l) || has_float_literal(r) {
+        return Some(if has_float_literal(l) || has_float_literal(r) {
             Type::F64
         } else {
             Type::I64
-        };
+        });
     }
-    let lt = || infer(l).unwrap_or(Type::I64);
-    let rt = || infer(r).unwrap_or(Type::I64);
     if shift || rl {
-        return widen(lt());
+        return infer(l).map(widen);
     }
     if ll {
-        return widen(rt());
+        return infer(r).map(widen);
     }
-    let (a, b) = (lt(), rt());
-    if a == b {
-        return widen(a);
-    }
-    if matches!(a, Type::U8 | Type::I64) && matches!(b, Type::U8 | Type::I64) {
-        return Type::I64;
-    }
-    if a.can_widen_to(&b) {
+    let (a, b) = (infer(l)?, infer(r)?);
+    Some(if a == b {
+        widen(a)
+    } else if matches!(a, Type::U8 | Type::I64) && matches!(b, Type::U8 | Type::I64) {
+        Type::I64
+    } else if a.can_widen_to(&b) {
         b
     } else {
         a
-    }
+    })
 }
 
 /// DX Fix #2: Infers the real type of an untyped `let` binding (which the parser defaults to `Type::I64`)
@@ -1282,6 +1448,9 @@ pub fn infer_effective_let_type(
         return declared_ty.clone();
     }
     match infer_expr_type_with_env(value, fn_sigs, var_tys, layouts, consts) {
+        None if matches!(&value.kind, ExprKind::Call { callee, .. } if callee.contains('.')) => {
+            Type::Infer
+        }
         Some(Type::U8) | Some(Type::Infer) | None => Type::I64,
         Some(ty) => ty,
     }
@@ -1366,4 +1535,297 @@ pub fn infer_effective_let_match_type(
         }
     }
     literal_ty.unwrap_or(Type::I64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strukt(name: &str, fields: Vec<(String, Type)>, is_opaque: bool) -> StructDecl {
+        StructDecl {
+            is_pub: true,
+            crate_name: String::new(),
+            name: name.to_string(),
+            defaults: vec![None; fields.len()],
+            fields,
+            is_opaque,
+            invariants: if is_opaque {
+                vec![Expr {
+                    kind: ExprKind::Bool(true),
+                    span: Span::new(1, 1),
+                }]
+            } else {
+                Vec::new()
+            },
+            type_params: Vec::new(),
+            mono_origin: None,
+            span: Span::new(1, 1),
+        }
+    }
+
+    #[test]
+    fn size_of_type_matches_stride_and_ignores_opacity() {
+        let fields = vec![("a".to_string(), Type::U8), ("b".to_string(), Type::I64)];
+        let program = Program {
+            structs: vec![
+                strukt("Plain", fields.clone(), false),
+                strukt("Opaque", fields, true),
+                strukt("Empty", Vec::new(), true),
+            ],
+            ..Program::default()
+        };
+        assert_eq!(validate_program_ast(&program), Ok(()));
+        let layouts = TypeLayouts::build(&program).unwrap();
+        let size = |t: Type| layouts.size_of_type(&t);
+        let named = |n: &str| Type::Struct(n.to_string());
+        assert_eq!(size(Type::U8), Ok(1));
+        assert_eq!(size(Type::I32), Ok(4));
+        assert_eq!(size(Type::Bool), Ok(8));
+        assert_eq!(size(named("Plain")), Ok(16));
+        assert_eq!(size(named("Opaque")), Ok(16));
+        assert_eq!(size(named("Empty")), Ok(1));
+        assert_eq!(size(Type::Array(Box::new(Type::U8), 0)), Ok(1));
+        assert!(size(named("Missing")).is_err());
+        assert!(size(Type::TypeParam("T".to_string())).is_err());
+    }
+
+    fn call(callee: &str, args: Vec<Expr>, type_args: Vec<Type>) -> Expr {
+        expr(ExprKind::Call {
+            callee: callee.to_string(),
+            args,
+            type_args,
+        })
+    }
+
+    fn expr(kind: ExprKind) -> Expr {
+        Expr {
+            kind,
+            span: Span::new(1, 1),
+        }
+    }
+
+    fn infer(e: &Expr) -> Option<Type> {
+        let mut vars = BTreeMap::new();
+        vars.insert("s".to_string(), Type::Slice(Box::new(Type::U32)));
+        infer_expr_type_with_env(
+            e,
+            &BTreeMap::new(),
+            &vars,
+            &TypeLayouts::default(),
+            &ConstEnv::default(),
+        )
+    }
+
+    #[test]
+    fn every_builtin_has_a_result_type() {
+        let s = || expr(ExprKind::Var("s".to_string()));
+        let names = "io.write_str io.write_slice io.write io.print io.println io.print_i64 \
+            clock.now_ns hw.in hw.out hw.mmio_read64 hw.mmio_write64 hw.rdtsc slice.len \
+            slice.ptr slice.from_buf slice.from_str slice.from_array slice.sub slice.subslice \
+            slice.get slice.set slice.load_u8 slice.load_i64 slice.store_u8 slice.store_i64 \
+            str.ptr str.len mem.alloc mem.free mem.load_u8 mem.load_i64 mem.load_u64 \
+            mem.store_u8 mem.store_i64 mem.store_u64 mem.size_of mem.take mem.copy mem.put \
+            mem.place mem.slice mem.move_bytes rt.trap atomic.load atomic.store atomic.cas \
+            atomic.fetch_add thread.spawn thread.join os.argc os.argv os.env os.env_len \
+            os.exit os.exec_sh os.syscall6 fs.open fs.read fs.write fs.close net.tcp_listen \
+            net.tcp_accept net.tcp_connect net.send net.recv net.close";
+        for name in names.split_whitespace() {
+            let e = call(name, vec![s()], vec![Type::I32]);
+            assert!(infer(&e).is_some(), "{name}");
+            assert_eq!(validate_expr(&e), Ok(()), "{name}");
+        }
+        let bytes = Some(Type::Slice(Box::new(Type::U8)));
+        assert_eq!(infer(&call("os.argv", vec![s()], vec![])), bytes);
+        assert_eq!(infer(&call("os.env", vec![s()], vec![])), bytes);
+        assert_eq!(infer(&call("slice.get", vec![s()], vec![])), Some(Type::U32));
+        assert_eq!(
+            infer(&call("mem.take", vec![], vec![Type::U16])),
+            Some(Type::U16)
+        );
+        assert_eq!(
+            infer(&call("mem.slice", vec![], vec![Type::U16])),
+            Some(Type::Slice(Box::new(Type::U16)))
+        );
+    }
+
+    #[test]
+    fn unknown_result_types_fail_closed() {
+        let unknown = call("os.nope", vec![], vec![]);
+        assert_eq!(infer(&unknown), None);
+        assert!(validate_expr(&unknown).unwrap_err().contains("E_UNKNOWN_FN"));
+        assert!(validate_expr(&call("mem.take", vec![], vec![])).is_err());
+        assert!(validate_expr(&call("slice.get", vec![], vec![])).is_err());
+        let untyped = call("slice.get", vec![expr(ExprKind::Var("q".into()))], vec![]);
+        assert_eq!(infer(&untyped), None);
+        let effective = infer_effective_let_type(
+            &Type::Infer,
+            &untyped,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &TypeLayouts::default(),
+            &ConstEnv::default(),
+        );
+        assert_eq!(effective, Type::Infer);
+        for wrapped in [
+            ExprKind::ArrayLit(vec![untyped.clone()]),
+            ExprKind::ArrayRepeat(Box::new(untyped.clone()), 2),
+            ExprKind::UnOp(UnOp::Neg, Box::new(untyped.clone())),
+            ExprKind::BinOp(
+                BinOp::Add,
+                Box::new(untyped.clone()),
+                Box::new(expr(ExprKind::Int(1))),
+            ),
+        ] {
+            assert_eq!(infer(&expr(wrapped)), None);
+        }
+    }
+
+    fn int(n: i64) -> Expr {
+        expr(ExprKind::Int(n))
+    }
+
+    fn bin(op: BinOp, l: Expr, r: Expr) -> Expr {
+        expr(ExprKind::BinOp(op, Box::new(l), Box::new(r)))
+    }
+
+    fn cast(x: Expr, to: Type) -> Expr {
+        expr(ExprKind::Cast(Box::new(x), to))
+    }
+
+    fn neg(x: Expr) -> Expr {
+        expr(ExprKind::UnOp(UnOp::Neg, Box::new(x)))
+    }
+
+    fn consts(list: Vec<(&str, Type, Expr)>) -> Result<ConstEnv, String> {
+        let program = Program {
+            consts: list
+                .into_iter()
+                .map(|(name, ty, value)| ConstDecl {
+                    is_pub: false,
+                    crate_name: String::new(),
+                    name: name.to_string(),
+                    ty,
+                    value,
+                    span: Span::new(1, 1),
+                })
+                .collect(),
+            ..Program::default()
+        };
+        eval_program_consts(&program, &BTreeMap::new())
+    }
+
+    fn one(ty: Type, value: Expr) -> Result<i64, String> {
+        consts(vec![("C", ty, value)]).map(|e| e.ints["C"])
+    }
+
+    #[test]
+    fn unsigned64_consts_use_full_range() {
+        let max = i64::MAX;
+        let half = || bin(BinOp::Add, int(max), int(1));
+        let top = || bin(BinOp::Add, half(), int(max));
+        for ty in [Type::U64, Type::Usize] {
+            assert_eq!(one(ty.clone(), half()), Ok(i64::MIN));
+            assert_eq!(one(ty.clone(), top()), Ok(-1));
+            assert!(one(ty.clone(), bin(BinOp::Add, top(), int(1))).is_err());
+            assert!(one(ty.clone(), bin(BinOp::Sub, int(0), int(1))).is_err());
+            assert!(one(ty.clone(), neg(int(1))).is_err());
+            assert!(one(ty.clone(), bin(BinOp::Mul, top(), top())).is_err());
+            assert_eq!(one(ty.clone(), bin(BinOp::Shr, half(), int(63))), Ok(1));
+            assert_eq!(one(ty.clone(), bin(BinOp::Shl, int(1), int(63))), Ok(i64::MIN));
+            assert!(one(ty.clone(), bin(BinOp::Shl, int(1), int(64))).is_err());
+            assert_eq!(one(ty.clone(), bin(BinOp::Div, top(), int(2))), Ok(max));
+            assert_eq!(one(ty, bin(BinOp::Mod, top(), int(10))), Ok(5));
+        }
+        let env = consts(vec![
+            ("BIG", Type::U64, top()),
+            (
+                "GT",
+                Type::Bool,
+                bin(BinOp::Gt, expr(ExprKind::Var("BIG".into())), int(1)),
+            ),
+        ])
+        .unwrap();
+        assert!(env.bools["GT"]);
+        let var = expr(ExprKind::Var("BIG".into()));
+        let folded = eval_checked_const_i64(&var, &BTreeMap::new(), &env, &|_| None);
+        assert_eq!(folded, None);
+        assert!(one(Type::I64, half()).is_err());
+    }
+
+    #[test]
+    fn const_ranges_casts_and_shifts_match_declared_types() {
+        let cases = [
+            (Type::I8, -128, 127),
+            (Type::I16, -32768, 32767),
+            (Type::I32, i32::MIN.into(), i32::MAX.into()),
+            (Type::U8, 0, 255),
+            (Type::U16, 0, 65535),
+            (Type::U32, 0, u32::MAX.into()),
+            (Type::I64, i64::MIN, i64::MAX),
+        ];
+        for (ty, lo, hi) in cases {
+            assert_eq!(one(ty.clone(), int(lo)), Ok(lo));
+            assert_eq!(one(ty.clone(), int(hi)), Ok(hi));
+            if ty != Type::I64 {
+                assert!(one(ty.clone(), int(hi + 1)).is_err());
+                assert!(one(ty.clone(), int(lo - 1)).is_err());
+                assert!(one(Type::I64, cast(int(hi + 1), ty.clone())).is_err());
+            }
+        }
+        assert_eq!(one(Type::I64, bin(BinOp::Shr, int(-8), int(1))), Ok(-4));
+        assert!(one(Type::I64, neg(int(i64::MIN))).is_err());
+        assert!(one(Type::I64, bin(BinOp::Div, int(i64::MIN), int(-1))).is_err());
+        assert!(one(Type::I64, bin(BinOp::Div, int(1), int(0))).is_err());
+        assert!(one(Type::I8, bin(BinOp::Shl, int(1), int(10))).is_err());
+        assert!(one(Type::U64, cast(int(-1), Type::U64)).is_err());
+        assert!(one(Type::I64, cast(int(1), Type::Bool)).is_err());
+        assert!(one(Type::Bool, int(1)).is_err());
+        assert!(one(Type::I64, expr(ExprKind::Bool(true))).is_err());
+        assert!(one(Type::F64, int(1)).is_err());
+    }
+
+    fn layout_error(structs: Vec<StructDecl>) -> String {
+        TypeLayouts::build(&Program {
+            structs,
+            ..Program::default()
+        })
+        .unwrap_err()
+    }
+
+    #[test]
+    fn recursive_by_value_types_are_errors() {
+        let s = |n: &str, t: Type| strukt(n, vec![("f".to_string(), t)], false);
+        let named = |n: &str| Type::Struct(n.to_string());
+        assert!(layout_error(vec![s("A", named("A"))]).contains("cyclic struct"));
+        assert!(layout_error(vec![s("A", named("B")), s("B", named("A"))]).contains("cyclic"));
+        let arr = Type::Array(Box::new(named("A")), 0);
+        assert!(layout_error(vec![s("A", arr)]).contains("cyclic"));
+        let deep: Vec<StructDecl> = (0..100_000)
+            .map(|i| s(&format!("S{i}"), named(&format!("S{}", i + 1))))
+            .collect();
+        assert!(layout_error(deep).contains("levels deep"));
+        let through_slice = Program {
+            structs: vec![s("N", Type::Slice(Box::new(named("N"))))],
+            ..Program::default()
+        };
+        assert!(TypeLayouts::build(&through_slice).is_ok());
+        let looped = Program {
+            structs: vec![s("A", Type::Enum("E".to_string()))],
+            enums: vec![EnumDecl {
+                is_pub: false,
+                crate_name: String::new(),
+                name: "E".to_string(),
+                variants: vec![EnumVariantDecl {
+                    name: "V".to_string(),
+                    discriminant: 0,
+                    payload: Some(named("A")),
+                }],
+                type_params: Vec::new(),
+                mono_origin: None,
+                span: Span::new(1, 1),
+            }],
+            ..Program::default()
+        };
+        assert!(TypeLayouts::build(&looped).unwrap_err().contains("cyclic"));
+    }
 }

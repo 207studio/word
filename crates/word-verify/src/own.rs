@@ -32,6 +32,7 @@ pub(crate) struct OwnReport {
 pub(crate) struct Sig<'a> {
     pub(crate) params: &'a [Param],
     pub(crate) ret_ty: &'a Type,
+    pub(crate) projection: Ownership,
 }
 
 pub(crate) struct TypeTable<'a> {
@@ -60,14 +61,16 @@ impl<'a> TypeTable<'a> {
             t.enums.insert(qualified(&e.crate_name, &e.name), e);
         }
         for f in &p.extern_fns {
-            let sig = Sig { params: &f.params, ret_ty: &f.ret_ty };
+            let projection = Ownership::Copy;
+            let sig = Sig { params: &f.params, ret_ty: &f.ret_ty, projection };
             t.sigs.insert(qualified(&f.crate_name, &f.name), sig);
-            t.sigs.insert(f.name.clone(), Sig { params: &f.params, ret_ty: &f.ret_ty });
+            t.sigs.insert(f.name.clone(), Sig { params: &f.params, ret_ty: &f.ret_ty, projection });
         }
         for f in &p.functions {
-            let sig = Sig { params: &f.params, ret_ty: &f.ret_ty };
+            let projection = f.ret_ownership;
+            let sig = Sig { params: &f.params, ret_ty: &f.ret_ty, projection };
             t.sigs.insert(qualified(&f.crate_name, &f.name), sig);
-            t.sigs.insert(f.name.clone(), Sig { params: &f.params, ret_ty: &f.ret_ty });
+            t.sigs.insert(f.name.clone(), Sig { params: &f.params, ret_ty: &f.ret_ty, projection });
         }
         for c in &p.consts {
             t.consts.insert(c.name.clone(), c.ty.clone());
@@ -89,7 +92,7 @@ impl<'a> TypeTable<'a> {
             .copied()
     }
 
-    fn sig(&self, crate_name: &str, name: &str) -> Option<&Sig<'a>> {
+    pub(crate) fn sig(&self, crate_name: &str, name: &str) -> Option<&Sig<'a>> {
         self.sigs
             .get(&qualified(crate_name, name))
             .or_else(|| self.sigs.get(name))
@@ -160,6 +163,7 @@ struct Var {
     inout: bool,
     borrow: bool,
     derived: bool,
+    outlives: bool,
     live: bool,
     moved: bool,
 }
@@ -197,6 +201,8 @@ struct Pass<'t, 'a> {
     loops: Vec<LoopCtx>,
     self_name: Option<String>,
     report: OwnReport,
+    projection: bool,
+    returning_borrow: bool,
     seen: BTreeSet<(&'static str, usize, usize, String)>,
 }
 
@@ -218,7 +224,7 @@ fn is_place(e: &Expr) -> bool {
     }
 }
 
-fn place_path(e: &Expr) -> Option<Vec<String>> {
+pub(crate) fn place_path(e: &Expr) -> Option<Vec<String>> {
     match &e.kind {
         ExprKind::Var(n) => Some(vec![n.clone()]),
         ExprKind::FieldAccess(b, f) => {
@@ -235,7 +241,7 @@ fn place_path(e: &Expr) -> Option<Vec<String>> {
     }
 }
 
-fn overlaps(a: &[String], b: &[String]) -> bool {
+pub(crate) fn overlaps(a: &[String], b: &[String]) -> bool {
     a.iter().zip(b).all(|(x, y)| x == y)
 }
 
@@ -359,6 +365,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             inout: inout && is_param,
             borrow,
             derived,
+            outlives: borrow && is_param,
             live,
             moved: false,
         };
@@ -367,8 +374,26 @@ impl<'t, 'a> Pass<'t, 'a> {
         }
     }
 
+    /// True when every borrow inside `e` is rooted in a `view`/`inout` parameter.
+    fn borrows_from_params(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Var(n) => self
+                .var(n)
+                .map_or(true, |v| v.outlives || !v.derived && !self.needs_drop(v.ty.as_ref())),
+            ExprKind::Call { callee, args, .. } => match self.table.sig(&self.crate_name, callee) {
+                Some(sig) => sig.params.iter().zip(args).all(|(p, a)| {
+                    let borrowed = matches!(p.ownership, Ownership::View | Ownership::Inout);
+                    let temporary = self.needs_drop(Some(&p.ty)) && place_path(a).is_none() && !self.is_borrow_call(a);
+                    !(borrowed && temporary) && (!borrowed || self.borrows_from_params(a))
+                }),
+                None => args.iter().all(|a| self.borrows_from_params(a)),
+            },
+            _ => children(e).into_iter().all(|c| self.borrows_from_params(c)),
+        }
+    }
+
     fn no_escape(&mut self, v: &Val, span: &Span) {
-        if v.derived {
+        if v.derived && !self.returning_borrow {
             self.diag(
                 "E_STACK_ESCAPE",
                 span,
@@ -414,8 +439,26 @@ impl<'t, 'a> Pass<'t, 'a> {
         }
     }
 
+    fn linear_in_array(&mut self, span: &Span) {
+        self.diag(
+            "E_RESOURCE_LEAK",
+            span,
+            "linear resources cannot be stored in an array".to_string(),
+            "hold each resource in its own variable",
+        );
+    }
+
+    fn is_borrow_call(&self, e: &Expr) -> bool {
+        let ExprKind::Call { callee, .. } = &e.kind else { return false };
+        callee == crate::projection::PLACE
+            || self.table.sig(&self.crate_name, callee).is_some_and(|s| s.projection != Ownership::Copy)
+    }
+
     fn value(&mut self, e: &Expr, mode: Use) -> Val {
         let val = self.value_inner(e, mode);
+        if self.is_borrow_call(e) {
+            return Val { from_drop: true, ..val };
+        }
         if mode == Use::Read && !is_place(e) && self.needs_drop(val.ty.as_ref()) {
             self.diag(
                 "E_DROP_TEMP",
@@ -544,6 +587,9 @@ impl<'t, 'a> Pass<'t, 'a> {
                     elem = elem.or(v.ty);
                 }
                 let ty = elem.map(|t| Type::Array(Box::new(t), es.len()));
+                if ty.as_ref().is_some_and(|t| matches!(t, Type::Array(e, _) if e.is_linear())) {
+                    self.linear_in_array(&e.span);
+                }
                 if let Some(t) = &ty {
                     self.check_supported(t, &e.span);
                 }
@@ -552,21 +598,24 @@ impl<'t, 'a> Pass<'t, 'a> {
             ExprKind::ArrayRepeat(x, _) | ExprKind::ArrayRepeatConst(x, _) => {
                 let v = self.value(x, Use::Move);
                 self.no_escape(&v, &x.span);
+                if v.ty.as_ref().is_some_and(Type::is_linear) {
+                    self.linear_in_array(&e.span);
+                }
                 let ty = v.ty.map(|t| Type::Array(Box::new(t), 1));
                 if let Some(t) = &ty {
                     self.check_supported(t, &e.span);
                 }
                 Val::of(ty)
             }
-            ExprKind::Call { callee, args, .. } => self.call(e, callee, args),
+            ExprKind::Call { callee, args, type_args } => self.call(e, callee, type_args, args),
         }
     }
 
-    fn call(&mut self, e: &Expr, callee: &str, args: &[Expr]) -> Val {
+    fn call(&mut self, e: &Expr, callee: &str, type_args: &[Type], args: &[Expr]) -> Val {
         let table = self.table;
         let sig = table.sig(&self.crate_name, callee);
         let Some(sig) = sig else {
-            return self.intrinsic(callee, args);
+            return self.intrinsic(callee, type_args, args);
         };
         let mutable_aggregate = sig.params.iter().any(|p| {
             !matches!(p.ownership, Ownership::View | Ownership::Inout)
@@ -663,6 +712,9 @@ impl<'t, 'a> Pass<'t, 'a> {
     }
 
     fn check_inout_arg(&mut self, arg: &Expr) {
+        if self.is_borrow_call(arg) {
+            return;
+        }
         let Some(root) = place_path(arg).and_then(|p| p.first().cloned()) else {
             self.diag(
                 "E_TYPE_MISMATCH",
@@ -689,11 +741,19 @@ impl<'t, 'a> Pass<'t, 'a> {
         }
     }
 
-    fn intrinsic(&mut self, callee: &str, args: &[Expr]) -> Val {
+    fn intrinsic(&mut self, callee: &str, type_args: &[Type], args: &[Expr]) -> Val {
         let consumes = matches!(callee, "fs.close" | "net.close");
+        let typed = type_args.first().cloned();
         let mut vals = Vec::with_capacity(args.len());
-        for a in args {
-            let v = self.value(a, Use::Read);
+        for (i, a) in args.iter().enumerate() {
+            if callee == "thread.spawn" && i == 0 {
+                continue;
+            }
+            let stored = callee == "mem.put" && i == 2 || callee == "thread.spawn" || callee == "thread.join";
+            let v = self.value(a, if stored { Use::Move } else { Use::Read });
+            if stored {
+                self.no_escape(&v, &a.span);
+            }
             if consumes && matches!(a.kind, ExprKind::FieldAccess(..)) && self.move_only(v.ty.as_ref()) {
                 self.diag(
                     "E_PARTIAL_MOVE",
@@ -712,11 +772,17 @@ impl<'t, 'a> Pass<'t, 'a> {
             "slice.from_buf" | "slice.from_str" | "slice.from_array" => Some(Type::Slice(Box::new(Type::U8))),
             "slice.sub" | "slice.subslice" => vals.first().and_then(|v| v.ty.clone()),
             "slice.get" => first_elem,
+            "mem.slice" => typed.map(|t| Type::Slice(Box::new(t))),
+            "mem.take" | "mem.copy" | "mem.place" => typed,
+            "thread.spawn" => Some(Type::Resource { name: "Thread".to_string(), state: "Running".to_string() }),
+            "thread.join" => Some(Type::I64),
+            "os.env" => Some(Type::Slice(Box::new(Type::U8))),
+            "mem.alloc" | "mem.size_of" => Some(Type::I64),
             _ => None,
         };
         let constructs = matches!(
             callee,
-            "slice.from_buf" | "slice.from_array" | "slice.from_str" | "slice.sub" | "slice.subslice"
+            "slice.from_buf" | "slice.from_array" | "slice.from_str" | "slice.sub" | "slice.subslice" | "mem.slice"
         );
         let from_drop = vals.iter().any(|v| v.from_drop);
         let derived = from_drop
@@ -884,7 +950,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             }
             let mut diverged = false;
             let split = match (bind_value, arm.body.last()) {
-                (true, Some(Stmt { kind: StmtKind::Expr(e), .. })) => {
+                (true, Some(Stmt { kind: StmtKind::Expr(e), .. })) if !crate::borrow::diverges(e) => {
                     Some((&arm.body[..arm.body.len() - 1], e))
                 }
                 _ => None,
@@ -1112,15 +1178,21 @@ impl<'t, 'a> Pass<'t, 'a> {
             }
             StmtKind::Return(e) => {
                 self.check_inout_position(e, false);
-                let v = self.value(e, Use::Move);
-                self.no_escape(&v, &s.span);
+                if self.projection {
+                    self.value(e, Use::Read);
+                } else {
+                    self.returning_borrow = self.borrows_from_params(e);
+                    let v = self.value(e, Use::Move);
+                    self.no_escape(&v, &s.span);
+                    self.returning_borrow = false;
+                }
                 self.drop_scopes_from(0, &s.span);
                 true
             }
             StmtKind::Expr(e) => {
                 self.check_inout_position(e, false);
                 self.value(e, Use::Discard);
-                false
+                crate::borrow::diverges(e)
             }
             StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
         }
@@ -1135,6 +1207,8 @@ pub(crate) fn analyze<'a>(table: &TypeTable<'a>, f: &FnDecl, self_name: Option<&
         loops: Vec::new(),
         self_name: self_name.map(str::to_string),
         report: OwnReport::default(),
+        projection: f.ret_ownership != Ownership::Copy,
+        returning_borrow: false,
         seen: BTreeSet::new(),
     };
     for p in &f.params {

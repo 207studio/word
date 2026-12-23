@@ -1,0 +1,365 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
+
+use crate::state::{ExprInfo, VerifyState};
+use crate::{Verifier, MAX_SLICE_LEN};
+
+const LINUX: [&str; 3] = ["linux-x64", "linux-arm64", "android-arm64"];
+const APPLE: [&str; 2] = ["macos-arm64", "ios-arm64"];
+
+pub(crate) fn target_supports(callee: &str, target: &str) -> bool {
+    let linux = LINUX.contains(&target);
+    let apple = APPLE.contains(&target);
+    let windows = target == "windows-x64";
+    let hosted = linux || apple || windows;
+    let module = callee.split('.').next().unwrap_or_default();
+    match callee {
+        "mem.alloc" | "mem.free" => hosted || target == "wasm32",
+        "os.argc" | "os.argv" => linux || apple,
+        "os.env" | "os.env_len" | "os.exit" => hosted,
+        "os.exec_sh" => linux || target == "macos-arm64",
+        "os.syscall6" => linux,
+        "clock.now_ns" => hosted,
+        "thread.spawn" | "thread.join" => hosted,
+        _ => !matches!(module, "io" | "fs" | "net") || hosted,
+    }
+}
+
+fn arity_of(callee: &str) -> Option<(usize, usize)> {
+    Some(match callee {
+        "mem.size_of" => (0, 1),
+        "mem.take" | "mem.copy" | "mem.place" => (2, 1),
+        "mem.put" => (3, 1),
+        "mem.slice" => (3, 1),
+        "mem.move_bytes" => (5, 0),
+        "rt.trap" => (0, 0),
+        "atomic.load" => (2, 0),
+        "atomic.store" | "atomic.fetch_add" => (3, 0),
+        "atomic.cas" => (4, 0),
+        "os.exit" | "os.env" | "os.env_len" => (1, 0),
+        "os.syscall6" => (7, 0),
+        _ => return None,
+    })
+}
+
+fn is_known_elsewhere(callee: &str) -> bool {
+    matches!(
+        callee,
+        "mem.alloc"
+            | "mem.free"
+            | "mem.load_u8"
+            | "mem.store_u8"
+            | "mem.load_i64"
+            | "mem.store_i64"
+            | "mem.load_u64"
+            | "mem.store_u64"
+            | "os.argc"
+            | "os.argv"
+            | "os.exec_sh"
+    )
+}
+
+impl<'a> Verifier<'a> {
+    pub(crate) fn check_target(&mut self, f: &FnDecl, callee: &str, span: &Span) {
+        if !target_supports(callee, &self.target) {
+            self.emit_fn_diag(
+                f,
+                "E_TARGET_UNSUPPORTED",
+                span,
+                format!("`{}` is not supported on target `{}`", callee, self.target),
+                Some(format!("target {} provides {}", self.target, callee)),
+                None,
+                format!("restrict `{}` to a target that provides it, or pass the data in as arguments", callee),
+            );
+        }
+    }
+
+    fn intrinsic_error(&mut self, f: &FnDecl, code: &'static str, span: &Span, message: String) {
+        self.emit_fn_diag(f, code, span, message, None, None, "see the intrinsic reference".to_string());
+    }
+
+    fn linear_exposed(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
+        if ty.is_linear() {
+            return true;
+        }
+        match ty {
+            Type::Array(e, _) | Type::NamedArray(e, _) => self.linear_exposed(e, seen),
+            Type::Struct(n) | Type::Enum(n) => {
+                if self.types.info.decl(n).is_some() || !seen.insert(n.clone()) {
+                    return false;
+                }
+                self.types.members("", ty).iter().any(|m| self.linear_exposed(m, seen))
+            }
+            _ => false,
+        }
+    }
+
+    fn mem_type_arg(&mut self, f: &FnDecl, callee: &str, type_args: &[Type], span: &Span) -> Type {
+        let ty = self.resolve_type(&type_args[0], &f.name, &f.crate_name, span);
+        if callee == "mem.size_of" {
+            return ty;
+        }
+        if self.types.contains_slice(&f.crate_name, &ty, 0) {
+            self.intrinsic_error(
+                f,
+                "E_STACK_ESCAPE",
+                span,
+                format!("`{}::<{}>` would hide a borrowed slice in raw memory", callee, ty.display()),
+            );
+        }
+        if self.linear_exposed(&ty, &mut HashSet::new()) {
+            self.intrinsic_error(
+                f,
+                "E_RESOURCE_LEAK",
+                span,
+                format!(
+                    "`{}::<{}>` would lose track of a linear resource; wrap it in a struct with a `drop`",
+                    callee,
+                    ty.display()
+                ),
+            );
+        }
+        ty
+    }
+
+    pub(crate) fn reject_opaque_element_mutation(&mut self, f: &FnDecl, arg: &Expr) {
+        if matches!(arg.kind, ExprKind::FieldAccess(..)) && self.has_invariants() {
+            self.intrinsic_error(
+                f,
+                "E_TYPE_INV",
+                &arg.span,
+                format!("cannot track type invariants through `inout {}`", arg.to_source()),
+            );
+        }
+    }
+
+    fn prove_arg(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        arg: &Expr,
+        lin: &Option<LinExpr>,
+        bounds: (i128, Option<i128>),
+        code: &'static str,
+        callee: &str,
+    ) {
+        let (lo, hi) = bounds;
+        let want = match hi {
+            Some(hi) => format!("{} <= {} <= {}", lo, arg.to_source(), hi),
+            None => format!("{} >= {}", arg.to_source(), lo),
+        };
+        let message = format!("`{}`: cannot prove `{}`", callee, want);
+        let Some(lin) = lin else {
+            self.emit_fn_diag(f, code, &arg.span, message, Some(want), None, "bound the value with linear arithmetic".to_string());
+            return;
+        };
+        let mut goal = vec![Formula::ge(lin.clone(), LinExpr::constant(lo))];
+        if let Some(hi) = hi {
+            goal.push(Formula::le(lin.clone(), LinExpr::constant(hi)));
+        }
+        let goal = Formula::And(goal);
+        if self.check_obligation(f, st, &goal, code, &message, Some(want), &arg.span, "add a `req` or guard with `if`") {
+            st.eliminated_bounds_checks += 1;
+        }
+    }
+
+    fn check_live_ptr(&mut self, f: &FnDecl, st: &VerifyState, arg: &Expr, callee: &str) {
+        if let ExprKind::Var(name) = &arg.kind {
+            if st.freed_bufs.contains(name) {
+                self.intrinsic_error(
+                    f,
+                    "E_USE_AFTER_FREE",
+                    &arg.span,
+                    format!("use-after-free: buffer `{}` was freed before `{}`", name, callee),
+                );
+            }
+        }
+    }
+
+    fn value_of_type(&mut self, st: &mut VerifyState, ty: &Type, stem: &str) -> ExprInfo {
+        let name = st.fresh(stem);
+        self.assume_range_for_type(st, ty, &name);
+        let mut info = ExprInfo::with_lin(LinExpr::var(&name), ty.clone());
+        match ty {
+            Type::Enum(e) => self.assume_enum_range(st, &name, e),
+            Type::Struct(sname) => {
+                let mut subst = HashMap::new();
+                let mut fields = BTreeMap::new();
+                self.create_ret_struct_field_ssas(st, &name, "", sname, &mut subst, &mut fields, 0);
+                self.assume_invariants_of(st, sname, &fields);
+                info.struct_field_ssas = fields;
+            }
+            _ => {}
+        }
+        info
+    }
+
+    fn size_of_lin(&self, st: &mut VerifyState, ty: &Type) -> LinExpr {
+        if let Some(size) = self.layouts.as_ref().and_then(|l| l.size_of_type(ty).ok()) {
+            return LinExpr::constant(i128::from(size));
+        }
+        let name = format!("sizeof${}", ty.display());
+        let value = LinExpr::var(&name);
+        st.path_conds.push(Formula::ge(value.clone(), LinExpr::constant(1)));
+        st.path_conds.push(Formula::le(value.clone(), LinExpr::constant(i64::MAX as i128)));
+        value
+    }
+
+    pub(crate) fn verify_sys_intrinsic(
+        &mut self,
+        f: &FnDecl,
+        expr: &Expr,
+        callee: &str,
+        type_args: &[Type],
+        args: &[Expr],
+        infos: &[ExprInfo],
+        lins: &[Option<LinExpr>],
+        st: &mut VerifyState,
+    ) -> Option<ExprInfo> {
+        let span = &expr.span;
+        let Some((arity, type_arity)) = arity_of(callee) else {
+            let module = callee.split('.').next().unwrap_or_default();
+            if matches!(module, "mem" | "os" | "rt" | "atomic" | "thread") && !is_known_elsewhere(callee) {
+                self.intrinsic_error(f, "E_UNKNOWN_FN", span, format!("unknown or unsupported intrinsic `{}`", callee));
+                return Some(ExprInfo::none());
+            }
+            return None;
+        };
+        let effects: &[&str] = match callee {
+            "mem.size_of" | "rt.trap" => &[],
+            "os.syscall6" => &["os", "raw_mem"],
+            c if c.starts_with("mem.") => &["mem", "raw_mem"],
+            c if c.starts_with("atomic.") => &["sync", "raw_mem"],
+            _ => &["os"],
+        };
+        for eff in effects {
+            self.require_effect(f, eff, callee, span);
+        }
+        if args.len() != arity || type_args.len() != type_arity {
+            self.intrinsic_error(
+                f,
+                "E_ARITY_MISMATCH",
+                span,
+                format!(
+                    "`{}` expects {} argument(s) and {} type argument(s), got {} and {}",
+                    callee,
+                    arity,
+                    type_arity,
+                    args.len(),
+                    type_args.len()
+                ),
+            );
+            return Some(ExprInfo::none());
+        }
+        let ty = (type_arity == 1).then(|| self.mem_type_arg(f, callee, type_args, span));
+
+        for (i, (info, arg)) in infos.iter().zip(args).enumerate() {
+            let is_value = (callee == "mem.put" && i == 2) || matches!(callee, "os.env" | "os.env_len");
+            if !is_value && info.ty.as_ref().is_some_and(|t| !t.is_integer()) {
+                self.type_mismatch(f, &arg.span, format!("`{}` argument `{}` must be an integer", callee, arg.to_source()));
+            }
+        }
+        let max = MAX_SLICE_LEN;
+        let offset = |i: usize| (i, (0, None));
+        let offsets: Vec<(usize, (i128, Option<i128>))> = match callee {
+            "mem.take" | "mem.copy" | "mem.place" | "mem.put" => vec![offset(1)],
+            "mem.slice" => vec![offset(1), (2, (0, Some(max)))],
+            "mem.move_bytes" => vec![offset(1), offset(3), offset(4)],
+            c if c.starts_with("atomic.") => vec![offset(1)],
+            _ => Vec::new(),
+        };
+        for (i, bounds) in offsets {
+            self.prove_arg(f, st, &args[i], &lins[i], bounds, "E_MEM_BOUNDS_UNPROVEN", callee);
+        }
+        if callee.starts_with("mem.") && arity > 0 {
+            self.check_live_ptr(f, st, &args[0], callee);
+            if callee == "mem.move_bytes" {
+                self.check_live_ptr(f, st, &args[2], callee);
+            }
+        } else if callee.starts_with("atomic.") {
+            self.check_live_ptr(f, st, &args[0], callee);
+        }
+
+        let unit = ExprInfo::with_ty(Type::Unit);
+        Some(match callee {
+            "mem.size_of" => {
+                let ty = ty.unwrap_or(Type::I64);
+                ExprInfo::with_lin(self.size_of_lin(st, &ty), Type::I64)
+            }
+            "mem.place" => self.value_of_type(st, &ty.unwrap_or(Type::I64), "place"),
+            "mem.take" | "mem.copy" => {
+                let ty = ty.unwrap_or(Type::I64);
+                if callee == "mem.copy" && self.types.info.is_move_only(&ty) {
+                    self.intrinsic_error(
+                        f,
+                        "E_COPY_MOVE_ONLY",
+                        span,
+                        format!("`mem.copy` cannot duplicate the move-only type `{}`; use `mem.take`", ty.display()),
+                    );
+                }
+                self.value_of_type(st, &ty, "load")
+            }
+            "mem.put" => {
+                let ty = ty.unwrap_or(Type::I64);
+                self.check_flow(f, st, &ty, &infos[2], &args[2], &args[2].span);
+                unit
+            }
+            "mem.slice" => {
+                let ty = ty.unwrap_or(Type::U8);
+                let len = lins[2].clone().unwrap_or_else(|| {
+                    let l = st.fresh("mem_slice_len");
+                    st.assume_slice_len_range(&l);
+                    LinExpr::var(l)
+                });
+                ExprInfo {
+                    ty: Some(Type::Slice(Box::new(ty))),
+                    slice_len: Some(len),
+                    ..ExprInfo::none()
+                }
+            }
+            "mem.move_bytes" | "atomic.store" | "rt.trap" | "os.exit" => unit,
+            "atomic.load" | "atomic.cas" | "atomic.fetch_add" | "os.syscall6" => {
+                self.value_of_type(st, &Type::I64, "sys")
+            }
+            "os.env" | "os.env_len" => {
+                let bytes = Type::Slice(Box::new(Type::U8));
+                let key_len = match &args[0].kind {
+                    ExprKind::Str(lit) => Some(LinExpr::constant(lit.len() as i128)),
+                    _ => {
+                        if infos[0].ty.as_ref() != Some(&bytes) {
+                            self.type_mismatch(f, &args[0].span, format!("`{}` key must be a `Slice<u8>`", callee));
+                        }
+                        if infos[0].is_freed_slice {
+                            self.intrinsic_error(
+                                f,
+                                "E_USE_AFTER_FREE",
+                                &args[0].span,
+                                format!("use-after-free: `{}` passed to `{}`", args[0].to_source(), callee),
+                            );
+                        }
+                        infos[0].slice_len.clone()
+                    }
+                };
+                self.prove_arg(f, st, &args[0], &key_len, (1, Some(255)), "E_SLICE_BOUNDS", callee);
+                if callee == "os.env_len" {
+                    let info = self.value_of_type(st, &Type::I64, "env_len");
+                    if let Some(l) = &info.lin {
+                        st.path_conds.push(Formula::ge(l.clone(), LinExpr::constant(-1)));
+                    }
+                    info
+                } else {
+                    let len = st.fresh("env.len");
+                    st.assume_slice_len_range(&len);
+                    ExprInfo {
+                        ty: Some(bytes),
+                        slice_len: Some(LinExpr::var(len)),
+                        is_view: true,
+                        ..ExprInfo::none()
+                    }
+                }
+            }
+            _ => ExprInfo::none(),
+        })
+    }
+}

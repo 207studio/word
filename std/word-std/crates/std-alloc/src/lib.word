@@ -1,0 +1,378 @@
+pub opaque struct RawBuf<T> {
+    ptr: i64,
+    cap: i64,
+    init: i64
+}
+inv init >= 0 && init <= cap && cap <= 268435456
+
+// Drops elements last to first, then frees the allocation.
+drop RawBuf<T>(self) eff { mem, raw_mem } {
+    let i = self.init;
+    while i > 0
+        inv i >= 0 && i <= self.init
+        dec i
+    {
+        i = i - 1;
+        let element = mem.take::<T>(self.ptr, i * mem.size_of::<T>());
+    }
+    if self.cap > 0 {
+        mem.free(self.ptr, self.cap * mem.size_of::<T>());
+    }
+}
+
+pub fn rawbuf_new<T>() -> RawBuf<T>
+    ens ret.init == 0 && ret.cap == 0
+{
+    ret RawBuf { ptr: 0, cap: 0, init: 0 };
+}
+
+pub fn rawbuf_reserve<T>(inout b: RawBuf<T>, need: i64)
+    ens b.cap >= need && b.init == old(b.init) && b.cap >= old(b.cap)
+    eff { mem, raw_mem }
+{
+    if need <= b.cap {
+        ret;
+    }
+    let max = 268435456 / mem.size_of::<T>();
+    if need > max {
+        rt.trap();
+    }
+    let grown = b.cap * 2;
+    if grown < need {
+        grown = need;
+    }
+    if grown > max {
+        grown = max;
+    }
+    let fresh = mem.alloc(grown * mem.size_of::<T>());
+    if b.init > 0 {
+        mem.move_bytes(fresh, 0, b.ptr, 0, b.init * mem.size_of::<T>());
+    }
+    if b.cap > 0 {
+        mem.free(b.ptr, b.cap * mem.size_of::<T>());
+    }
+    b.ptr = fresh;
+    b.cap = grown;
+}
+
+pub fn rawbuf_push<T>(inout b: RawBuf<T>, own v: T)
+    ens b.init == old(b.init) + 1 && b.cap >= old(b.cap)
+    eff { mem, raw_mem }
+{
+    rawbuf_reserve(b, b.init + 1);
+    mem.put::<T>(b.ptr, b.init * mem.size_of::<T>(), v);
+    b.init = b.init + 1;
+}
+
+pub fn rawbuf_pop<T>(inout b: RawBuf<T>) -> T
+    req b.init > 0
+    ens b.init == old(b.init) - 1 && b.cap == old(b.cap)
+    eff { mem, raw_mem }
+{
+    b.init = b.init - 1;
+    ret mem.take::<T>(b.ptr, b.init * mem.size_of::<T>());
+}
+
+pub fn rawbuf_get<T>(view b: RawBuf<T>, i: i64) -> T
+    req i >= 0 && i < b.init
+    eff { mem, raw_mem }
+{
+    ret mem.copy::<T>(b.ptr, i * mem.size_of::<T>());
+}
+
+pub fn rawbuf_at<T>(view b: RawBuf<T>, i: i64) -> view T
+    req i >= 0 && i < b.init
+    eff { mem, raw_mem }
+{
+    ret mem.place::<T>(b.ptr, i * mem.size_of::<T>());
+}
+
+pub fn rawbuf_at_mut<T>(inout b: RawBuf<T>, i: i64) -> inout T
+    req i >= 0 && i < b.init
+    eff { mem, raw_mem }
+{
+    ret mem.place::<T>(b.ptr, i * mem.size_of::<T>());
+}
+
+pub fn rawbuf_replace<T>(inout b: RawBuf<T>, i: i64, own v: T) -> T
+    req i >= 0 && i < b.init
+    ens b.init == old(b.init) && b.cap == old(b.cap)
+    eff { mem, raw_mem }
+{
+    let offset = i * mem.size_of::<T>();
+    let previous = mem.take::<T>(b.ptr, offset);
+    mem.put::<T>(b.ptr, offset, v);
+    ret previous;
+}
+
+pub fn rawbuf_insert<T>(inout b: RawBuf<T>, i: i64, own v: T)
+    req i >= 0 && i <= b.init
+    ens b.init == old(b.init) + 1 && b.cap >= old(b.cap)
+    eff { mem, raw_mem }
+{
+    rawbuf_reserve(b, b.init + 1);
+    let tail = b.init - i;
+    if tail > 0 {
+        mem.move_bytes(b.ptr, (i + 1) * mem.size_of::<T>(), b.ptr, i * mem.size_of::<T>(), tail * mem.size_of::<T>());
+    }
+    mem.put::<T>(b.ptr, i * mem.size_of::<T>(), v);
+    b.init = b.init + 1;
+}
+
+pub fn rawbuf_remove<T>(inout b: RawBuf<T>, i: i64) -> T
+    req i >= 0 && i < b.init
+    ens b.init == old(b.init) - 1 && b.cap == old(b.cap)
+    eff { mem, raw_mem }
+{
+    let removed = mem.take::<T>(b.ptr, i * mem.size_of::<T>());
+    let tail = b.init - i - 1;
+    if tail > 0 {
+        mem.move_bytes(b.ptr, i * mem.size_of::<T>(), b.ptr, (i + 1) * mem.size_of::<T>(), tail * mem.size_of::<T>());
+    }
+    b.init = b.init - 1;
+    ret removed;
+}
+
+pub fn rawbuf_slice<T>(view b: RawBuf<T>, from: i64, len: i64) -> Slice<T>
+    req from >= 0 && len >= 0 && from <= b.init && len <= b.init - from
+    ens ret.len == len
+    eff { mem, raw_mem }
+{
+    ret mem.slice::<T>(b.ptr, from * mem.size_of::<T>(), len);
+}
+
+pub fn rawbuf_slice_mut<T>(inout b: RawBuf<T>, from: i64, len: i64) -> Slice<T>
+    req from >= 0 && len >= 0 && from <= b.init && len <= b.init - from
+    ens ret.len == len && b.init == old(b.init) && b.cap == old(b.cap)
+    eff { mem, raw_mem }
+{
+    ret mem.slice::<T>(b.ptr, from * mem.size_of::<T>(), len);
+}
+
+pub opaque struct Box<T> {
+    ptr: i64
+}
+
+drop Box<T>(self) eff { mem, raw_mem } {
+    if self.ptr != 0 {
+        if true {
+            let value = mem.take::<T>(self.ptr, 0);
+        }
+        mem.free(self.ptr, mem.size_of::<T>());
+    }
+}
+
+pub fn box_new<T>(own v: T) -> Box<T>
+    ens ret.ptr > 0
+    eff { mem, raw_mem }
+{
+    let p = mem.alloc(mem.size_of::<T>());
+    mem.put::<T>(p, 0, v);
+    ret Box { ptr: p };
+}
+
+pub fn box_at<T>(view b: Box<T>) -> view T
+    eff { mem, raw_mem }
+{
+    ret mem.place::<T>(b.ptr, 0);
+}
+
+pub fn box_at_mut<T>(inout b: Box<T>) -> inout T
+    eff { mem, raw_mem }
+{
+    ret mem.place::<T>(b.ptr, 0);
+}
+
+pub fn box_into<T>(own b: Box<T>) -> T
+    eff { mem, raw_mem }
+{
+    let p = b.ptr;
+    let value = mem.take::<T>(p, 0);
+    mem.free(p, mem.size_of::<T>());
+    b.ptr = 0;
+    ret value;
+}
+
+pub opaque struct AtomicCell {
+    ptr: i64
+}
+
+drop AtomicCell(self) eff { mem, sync, raw_mem } {
+    let owners = atomic.fetch_add(self.ptr, 0, -1);
+    if owners == 1 {
+        mem.free(self.ptr, 16);
+    }
+}
+
+pub fn atomic_cell_new(v: i64) -> AtomicCell
+    ens ret.ptr > 0
+    eff { mem, sync, raw_mem }
+{
+    let p = mem.alloc(16);
+    atomic.store(p, 0, 1);
+    atomic.store(p, 8, v);
+    ret AtomicCell { ptr: p };
+}
+
+pub fn atomic_cell_clone(view c: AtomicCell) -> AtomicCell
+    ens ret.ptr == c.ptr
+    eff { mem, sync, raw_mem }
+{
+    let owners = atomic.fetch_add(c.ptr, 0, 1);
+    ret AtomicCell { ptr: c.ptr };
+}
+
+pub fn atomic_cell_load(view c: AtomicCell) -> i64
+    eff { mem, sync, raw_mem }
+{
+    ret atomic.load(c.ptr, 8);
+}
+
+pub fn atomic_cell_store(view c: AtomicCell, v: i64)
+    eff { mem, sync, raw_mem }
+{
+    atomic.store(c.ptr, 8, v);
+}
+
+pub fn atomic_cell_fetch_add(view c: AtomicCell, d: i64) -> i64
+    eff { mem, sync, raw_mem }
+{
+    ret atomic.fetch_add(c.ptr, 8, d);
+}
+
+pub fn atomic_cell_cas(view c: AtomicCell, expected: i64, desired: i64) -> i64
+    eff { mem, sync, raw_mem }
+{
+    ret atomic.cas(c.ptr, 8, expected, desired);
+}
+
+pub opaque struct Shared<T> {
+    ptr: i64
+}
+
+pub opaque struct Locked<T> {
+    ptr: i64
+}
+
+drop Shared<T>(self) eff { mem, sync, raw_mem } {
+    let owners = atomic.fetch_add(self.ptr, 0, -1);
+    if owners == 1 {
+        if true {
+            let value = mem.take::<T>(self.ptr, 16);
+        }
+        mem.free(self.ptr, 16 + mem.size_of::<T>());
+    }
+}
+
+drop Locked<T>(self) eff { mem, sync, raw_mem } {
+    atomic.store(self.ptr, 8, 0);
+    let owners = atomic.fetch_add(self.ptr, 0, -1);
+    if owners == 1 {
+        if true {
+            let value = mem.take::<T>(self.ptr, 16);
+        }
+        mem.free(self.ptr, 16 + mem.size_of::<T>());
+    }
+}
+
+pub fn shared_new<T>(own v: T) -> Shared<T>
+    ens ret.ptr > 0
+    eff { mem, sync, raw_mem }
+{
+    let p = mem.alloc(16 + mem.size_of::<T>());
+    atomic.store(p, 0, 1);
+    atomic.store(p, 8, 0);
+    mem.put::<T>(p, 16, v);
+    ret Shared { ptr: p };
+}
+
+pub fn shared_clone<T>(view s: Shared<T>) -> Shared<T>
+    ens ret.ptr == s.ptr
+    eff { mem, sync, raw_mem }
+{
+    let owners = atomic.fetch_add(s.ptr, 0, 1);
+    ret Shared { ptr: s.ptr };
+}
+
+pub fn shared_lock<T>(view s: Shared<T>) -> Locked<T>
+    ens ret.ptr == s.ptr
+    eff { mem, sync, raw_mem, diverge }
+{
+    let owners = atomic.fetch_add(s.ptr, 0, 1);
+    while atomic.cas(s.ptr, 8, 0, 1) != 0
+        inv true
+    {
+    }
+    ret Locked { ptr: s.ptr };
+}
+
+pub fn locked_at<T>(view g: Locked<T>) -> view T
+    eff { mem, raw_mem }
+{
+    ret mem.place::<T>(g.ptr, 16);
+}
+
+pub fn locked_at_mut<T>(inout g: Locked<T>) -> inout T
+    eff { mem, raw_mem }
+{
+    ret mem.place::<T>(g.ptr, 16);
+}
+
+fn verify_instances() eff { mem, sync, raw_mem, diverge } {
+    let words: RawBuf<i64> = rawbuf_new();
+    rawbuf_reserve(words, 4);
+    rawbuf_push(words, 1);
+    rawbuf_insert(words, 0, 2);
+    let old_word = rawbuf_replace(words, 0, 3);
+    let got = rawbuf_get(words, 0);
+    let removed = rawbuf_remove(words, 0);
+    let popped = rawbuf_pop(words);
+
+    let bytes: RawBuf<u8> = rawbuf_new();
+    rawbuf_push(bytes, 7);
+    let n = slice_len_of_bytes(rawbuf_slice(bytes, 0, 1));
+    let m = slice_len_of_bytes(rawbuf_slice_mut(bytes, 0, 1));
+
+    let nested: RawBuf<RawBuf<i64>> = rawbuf_new();
+    let first: RawBuf<i64> = rawbuf_new();
+    rawbuf_push(nested, first);
+    let second: RawBuf<i64> = rawbuf_new();
+    rawbuf_insert(nested, 1, second);
+    let third: RawBuf<i64> = rawbuf_new();
+    let swapped = rawbuf_replace(nested, 0, third);
+    let taken = rawbuf_remove(nested, 0);
+    let tail = rawbuf_pop(nested);
+    rawbuf_push(nested, tail);
+    let seen = rawbuf_init_of(rawbuf_at(nested, 0));
+    rawbuf_reserve(rawbuf_at_mut(nested, 0), 1);
+
+    let boxed: Box<RawBuf<i64>> = box_new(swapped);
+    let inner = rawbuf_init_of(box_at(boxed));
+    rawbuf_reserve(box_at_mut(boxed), 1);
+    let unboxed = box_into(boxed);
+
+    let cell = atomic_cell_new(0);
+    let other = atomic_cell_clone(cell);
+    atomic_cell_store(other, 1);
+    let added = atomic_cell_fetch_add(other, 1);
+    let swapped_cell = atomic_cell_cas(other, 2, 3);
+    let loaded = atomic_cell_load(cell);
+
+    let shared: Shared<RawBuf<i64>> = shared_new(unboxed);
+    let again = shared_clone(shared);
+    let guard = shared_lock(again);
+    let locked_len = rawbuf_init_of(locked_at(guard));
+    rawbuf_reserve(locked_at_mut(guard), 1);
+}
+
+fn slice_len_of_bytes(view s: Slice<u8>) -> i64
+    ens ret == s.len
+{
+    ret s.len;
+}
+
+fn rawbuf_init_of(view b: RawBuf<i64>) -> i64
+    ens ret == b.init
+{
+    ret b.init;
+}
