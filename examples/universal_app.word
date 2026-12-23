@@ -1,0 +1,74 @@
+import "universal_types.word"
+
+// Compiles identically to:
+// 1. --target=linux-x64     (Strict W^X Static PIE Zero-Libc ELF64)
+// 2. --target=baremetal-x64 (Position-Independent Freestanding Flat Binary)
+// 3. --target=wasm32        (Universal WebAssembly 1.0 with dynamic $sp stack frames)
+
+// Exhaustive enum match (NO wildcard needed — compiler proves all 5 Decision variants covered!)
+fn decision_code(d: Decision) -> i64
+  ens ret >= 10 && ret <= 50
+{
+  let code = 0
+  match d {
+    Decision::Admit => { code = 10 },
+    Decision::AdmitSolo => { code = 20 },
+    Decision::WaitCpu => { code = 30 },
+    Decision::WaitMem => { code = 40 },
+    Decision::WaitPressure => { code = 50 },
+  }
+  ret code
+}
+
+fn find_first_over(arr: [i64; 5], threshold: i64) -> i64
+  ens ret >= -1 && ret < 5
+{
+  let i = 0
+  let found = -1
+  while i < 5
+    inv i >= 0 && i <= 5 && found >= -1 && found < 5
+    dec 5 - i
+  {
+    if arr[i] > threshold {
+      found = i
+      break
+    }
+    i = i + 1
+  }
+  ret found
+}
+
+// Nested local-struct/array frame isolation test (verifies dynamic WASM `$sp` never clobbers caller!)
+fn nested_frame_callee(x: i64) -> i64
+  req x >= 0 && x <= 100
+  ens ret >= 0 && ret <= 200
+{
+  let inner = Budget { total: x, limit: 1, headroom: 2, avail: 3 }
+  let scratch = [99, 88, 77, 66, 55]
+  let tail = scratch[4]
+  if tail == 55 {
+    ret inner.total + tail - 55
+  }
+  ret 0
+}
+
+fn compute_universal() -> i64
+{
+  let b = Budget { total: 16000, limit: 14000, headroom: 2000, avail: 10000 }
+  let xs = [5, 12, 25, 40, 99]
+  // Call callee that allocates its own local Budget + [i64; 5] on stack!
+  // If WASM $sp were static, `b` and `xs` would be overwritten by 99/88/77...
+  let check = nested_frame_callee(7)
+  let d1 = schedule_7(b, 0, 0, 8, 0, 500, 1)
+  let d2 = schedule_7(b, 2, 8, 8, 2000, 500, 0)
+  let c1 = decision_code(d1)
+  let c2 = decision_code(d2)
+  let idx = find_first_over(xs, 20)
+  // c1(10) + c2(30) + idx(2) + (check - 7)(0) == 42!
+  ret c1 + c2 + idx + (check - 7)
+}
+
+fn main() -> i64
+{
+  ret compute_universal()
+}

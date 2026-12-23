@@ -1,0 +1,1571 @@
+pub mod ast;
+pub mod lexer;
+pub mod parser;
+pub mod sourcemap;
+
+pub use ast::*;
+pub use sourcemap::SourceMap;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::{tokenize, TokenKind};
+    use crate::parser::Parser;
+    use std::collections::HashSet;
+
+    fn parse(src: &str) -> Result<Program, String> {
+        let tokens = tokenize(src)?;
+        let mut p = Parser::new(tokens);
+        p.parse_program()
+    }
+
+    fn parse_with_file(src: &str, file_id: u32) -> Result<Program, String> {
+        let tokens = tokenize(src)?;
+        let mut p = Parser::new_with_file(tokens, file_id);
+        p.parse_program()
+    }
+
+    #[test]
+    fn test_span_and_hash_derives() {
+        let s0 = Span::new(2, 5);
+        assert_eq!(s0.file_id, 0);
+        assert_eq!(s0.line, 2);
+        assert_eq!(s0.col, 5);
+
+        let s1 = Span::with_file(42, 2, 5);
+        assert_eq!(s1.file_id, 42);
+        assert_ne!(s0, s1);
+
+        let mut spans = HashSet::new();
+        spans.insert(s0);
+        spans.insert(s1);
+        assert_eq!(spans.len(), 2);
+
+        let mut types = HashSet::new();
+        types.insert(Type::U8);
+        types.insert(Type::Slice(Box::new(Type::U8)));
+        types.insert(Type::NamedArray(Box::new(Type::U8), "MAX_BUF".to_string()));
+        assert_eq!(types.len(), 3);
+        assert_eq!(Type::U8.display(), "u8");
+        assert_eq!(Type::Slice(Box::new(Type::U8)).display(), "Slice<u8>");
+        assert_eq!(
+            Type::NamedArray(Box::new(Type::U8), "MAX_BUF".to_string()).display(),
+            "[u8; MAX_BUF]"
+        );
+
+        let mut owns = HashSet::new();
+        owns.insert(Ownership::Copy);
+        owns.insert(Ownership::Own);
+        owns.insert(Ownership::View);
+        assert_eq!(owns.len(), 3);
+
+        let mut binops = HashSet::new();
+        binops.insert(BinOp::Add);
+        binops.insert(BinOp::Lt);
+        assert_eq!(binops.len(), 2);
+
+        let mut unops = HashSet::new();
+        unops.insert(UnOp::Neg);
+        unops.insert(UnOp::Not);
+        assert_eq!(unops.len(), 2);
+    }
+
+    #[test]
+    fn test_parser_file_id_propagation() {
+        let prog = parse_with_file("pub fn main() -> i64 { ret 0 }", 9).unwrap();
+        assert_eq!(prog.functions.len(), 1);
+        assert_eq!(prog.functions[0].span.file_id, 9);
+        assert_eq!(prog.functions[0].body[0].span.file_id, 9);
+    }
+
+    #[test]
+    fn test_pub_visibility_all_decls() {
+        let src = r#"
+            pub const MAX_LEN: i64 = 128;
+            const PRIV_LEN: i64 = 16
+            pub resource Fd [Open, Closed]
+            pub struct Packet { len: i64 }
+            struct PrivStruct { a: u8 }
+            pub enum Status { Ok = 200, Err = 500 }
+            pub type Byte = u8;
+            pub fn handle(p: Packet) -> Status {
+                ret Status::Ok
+            }
+            fn helper() -> i64 { ret 1 }
+        "#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.consts.len(), 2);
+        assert!(prog.consts[0].is_pub);
+        assert!(!prog.consts[1].is_pub);
+        assert!(prog.resources[0].is_pub);
+        assert!(prog.structs[0].is_pub);
+        assert!(!prog.structs[1].is_pub);
+        assert!(prog.enums[0].is_pub);
+        assert!(prog.type_aliases[0].is_pub);
+        assert!(prog.functions[0].is_pub);
+        assert!(!prog.functions[1].is_pub);
+
+        // `pub use` should be rejected
+        assert!(parse("pub use aether::foo;").is_err());
+    }
+
+    #[test]
+    fn test_use_declarations() {
+        let src = r#"
+            use aether_core::Request;
+            use aether_http::{Header, Response,};
+            use aether_net::*;
+            use bare_mod::single
+            fn main() -> i64 { ret 0 }
+        "#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.uses.len(), 4);
+        assert_eq!(prog.uses[0].crate_name, "aether_core");
+        assert_eq!(prog.uses[0].symbols, vec!["Request"]);
+        assert_eq!(prog.uses[1].crate_name, "aether_http");
+        assert_eq!(prog.uses[1].symbols, vec!["Header", "Response"]);
+        assert_eq!(prog.uses[2].crate_name, "aether_net");
+        assert_eq!(prog.uses[2].symbols, vec!["*"]);
+        assert_eq!(prog.uses[3].crate_name, "bare_mod");
+        assert_eq!(prog.uses[3].symbols, vec!["single"]);
+
+        // Empty selective import should error
+        assert!(parse("use foo::{};").is_err());
+    }
+
+    #[test]
+    fn test_const_and_array_lengths_and_repeat() {
+        let src = r#"
+            const LOCAL_LEN: i64 = 16;
+            const DOUBLE_LEN: i64 = LOCAL_LEN * 2;
+            struct Buf {
+                fixed: [u8; LOCAL_LEN],
+                doubled: [u8; DOUBLE_LEN],
+                remote: [u8; REMOTE_CONST],
+            }
+            fn make() -> i64 {
+                let a: [u8; 16] = [0; 16];
+                let b: [u8; LOCAL_LEN] = [1; LOCAL_LEN];
+                let c: [u8; REMOTE_CONST] = [2; REMOTE_CONST];
+                ret 0
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.consts.len(), 2);
+
+        let fields = &prog.structs[0].fields;
+        assert_eq!(fields[0].1, Type::Array(Box::new(Type::U8), 16));
+        assert_eq!(fields[1].1, Type::Array(Box::new(Type::U8), 32));
+        assert_eq!(
+            fields[2].1,
+            Type::NamedArray(Box::new(Type::U8), "REMOTE_CONST".to_string())
+        );
+
+        let body = &prog.functions[0].body;
+        match &body[0].kind {
+            StmtKind::Let { ty, value, .. } => {
+                assert_eq!(*ty, Type::Array(Box::new(Type::U8), 16));
+                assert_eq!(value.to_source(), "[0; 16]");
+                assert!(matches!(value.kind, ExprKind::ArrayRepeat(_, 16)));
+            }
+            other => panic!("expected Let, got {:?}", other),
+        }
+        match &body[1].kind {
+            StmtKind::Let { ty, value, .. } => {
+                assert_eq!(*ty, Type::Array(Box::new(Type::U8), 16));
+                assert!(matches!(value.kind, ExprKind::ArrayRepeat(_, 16)));
+            }
+            other => panic!("expected Let, got {:?}", other),
+        }
+        match &body[2].kind {
+            StmtKind::Let { ty, value, .. } => {
+                assert_eq!(
+                    *ty,
+                    Type::NamedArray(Box::new(Type::U8), "REMOTE_CONST".to_string())
+                );
+                assert_eq!(value.to_source(), "[2; REMOTE_CONST]");
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::ArrayRepeatConst(_, name) if name == "REMOTE_CONST"
+                ));
+            }
+            other => panic!("expected Let, got {:?}", other),
+        }
+
+        // Negative local const array length must be rejected
+        assert!(parse("const BAD: i64 = -1; struct X { a: [u8; BAD] }").is_err());
+    }
+
+    #[test]
+    fn test_u8_and_slice_types() {
+        let src = r#"
+            fn process(buf: Slice<u8>, nested: Slice<Slice<u8>>, b: u8) -> bool {
+                let x: i64 = 1;
+                let y: i64 = 2;
+                ret x < y && y > 0
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let f = &prog.functions[0];
+        assert_eq!(f.params[0].ty, Type::Slice(Box::new(Type::U8)));
+        assert_eq!(
+            f.params[1].ty,
+            Type::Slice(Box::new(Type::Slice(Box::new(Type::U8))))
+        );
+        assert_eq!(f.params[2].ty, Type::U8);
+    }
+
+    #[test]
+    fn test_enum_discriminants_and_duplicate_rejection() {
+        let src = r#"
+            enum E { A = 10, B, C = 403, D }
+            enum Auto { X, Y, Z }
+            enum Signed { Neg = -2, NegOne, Zero }
+        "#;
+        let prog = parse(src).unwrap();
+        assert_eq!(
+            prog.enums[0].variants,
+            vec![
+                EnumVariantDecl { name: "A".to_string(), discriminant: 10, payload: None },
+                EnumVariantDecl { name: "B".to_string(), discriminant: 11, payload: None },
+                EnumVariantDecl { name: "C".to_string(), discriminant: 403, payload: None },
+                EnumVariantDecl { name: "D".to_string(), discriminant: 404, payload: None },
+            ]
+        );
+        assert!(!prog.enums[0].has_payloads());
+        assert_eq!(
+            prog.enums[1].variants,
+            vec![
+                EnumVariantDecl { name: "X".to_string(), discriminant: 0, payload: None },
+                EnumVariantDecl { name: "Y".to_string(), discriminant: 1, payload: None },
+                EnumVariantDecl { name: "Z".to_string(), discriminant: 2, payload: None },
+            ]
+        );
+        assert_eq!(
+            prog.enums[2].variants,
+            vec![
+                EnumVariantDecl { name: "Neg".to_string(), discriminant: -2, payload: None },
+                EnumVariantDecl { name: "NegOne".to_string(), discriminant: -1, payload: None },
+                EnumVariantDecl { name: "Zero".to_string(), discriminant: 0, payload: None },
+            ]
+        );
+
+        // Explicit duplicate discriminant rejected
+        let err1 = parse("enum Bad1 { A = 5, B = 5 }").unwrap_err();
+        assert!(err1.contains("duplicate enum discriminant 5"), "got: {}", err1);
+
+        // Implicit collision rejected
+        let err2 = parse("enum Bad2 { A = 1, B = 0, C }").unwrap_err();
+        assert!(err2.contains("duplicate enum discriminant 1"), "got: {}", err2);
+
+        // Duplicate variant name rejected
+        assert!(parse("enum Bad3 { A = 0, A = 1 }").is_err());
+
+        // Overflow on implicit increment rejected
+        assert!(parse("enum Bad4 { Max = 9223372036854775807, Next }").is_err());
+    }
+
+    #[test]
+    fn test_struct_field_defaults() {
+        let src = r#"
+            struct Config {
+                port: i64 = 8080,
+                host_len: i64,
+                tls: bool = false,
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let s = &prog.structs[0];
+        assert_eq!(s.fields.len(), 3);
+        assert_eq!(s.defaults.len(), 3);
+        assert!(matches!(
+            s.defaults[0].as_ref().map(|e| &e.kind),
+            Some(ExprKind::Int(8080))
+        ));
+        assert!(s.defaults[1].is_none());
+        assert!(matches!(
+            s.defaults[2].as_ref().map(|e| &e.kind),
+            Some(ExprKind::Bool(false))
+        ));
+    }
+
+    #[test]
+    fn test_nested_field_assign() {
+        let src = r#"
+            struct Inner { c: i64 }
+            struct Outer { b: Inner, x: i64 }
+            fn update(a: Outer) -> i64 {
+                a.x = 1;
+                a.b.c = 42;
+                ret a.b.c
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let body = &prog.functions[0].body;
+        match &body[0].kind {
+            StmtKind::FieldAssign { target, fields, value } => {
+                assert_eq!(target, "a");
+                assert_eq!(fields, &vec!["x".to_string()]);
+                assert!(matches!(value.kind, ExprKind::Int(1)));
+            }
+            other => panic!("expected FieldAssign, got {:?}", other),
+        }
+        match &body[1].kind {
+            StmtKind::FieldAssign { target, fields, value } => {
+                assert_eq!(target, "a");
+                assert_eq!(fields, &vec!["b".to_string(), "c".to_string()]);
+                assert!(matches!(value.kind, ExprKind::Int(42)));
+            }
+            other => panic!("expected FieldAssign, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_for_exclusive_and_inclusive_desugaring() {
+        let src = r#"
+            fn sum_loops(n: i64) -> i64 {
+                let acc: i64 = 0;
+                for i in 0..n inv acc >= 0 {
+                    acc = acc + i;
+                }
+                for j in 0..=n inv acc >= 0 {
+                    acc = acc + j;
+                }
+                ret acc
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let body = &prog.functions[0].body;
+        // 1 (let acc) + 3 (first for) + 3 (second for) + 1 (ret) = 8 statements
+        assert_eq!(body.len(), 8);
+
+        // First loop (0..n): let __for_lo_0, let __for_hi_0, if __for_lo_0 < __for_hi_0 { let i = __for_lo_0; while i < __for_hi_0 ... }
+        assert!(matches!(&body[1].kind, StmtKind::Let { name, .. } if name == "__for_lo_0"));
+        assert!(matches!(&body[2].kind, StmtKind::Let { name, .. } if name == "__for_hi_0"));
+        match &body[3].kind {
+            StmtKind::If { cond, then_body, else_body } => {
+                assert_eq!(cond.to_source(), "(__for_lo_0 < __for_hi_0)");
+                assert!(else_body.is_empty());
+                assert_eq!(then_body.len(), 2);
+                assert!(matches!(&then_body[0].kind, StmtKind::Let { name, .. } if name == "i"));
+                match &then_body[1].kind {
+                    StmtKind::While { cond, invariants, decreases, body } => {
+                        assert_eq!(cond.to_source(), "(i < __for_hi_0)");
+                        assert_eq!(invariants.len(), 3);
+                        assert_eq!(invariants[0].to_source(), "(i >= __for_lo_0)");
+                        assert_eq!(invariants[1].to_source(), "(i <= __for_hi_0)");
+                        assert_eq!(invariants[2].to_source(), "(acc >= 0)");
+                        assert_eq!(
+                            decreases.as_ref().unwrap().to_source(),
+                            "(__for_hi_0 - i)"
+                        );
+                        // body: acc = acc + i; i = i + 1;
+                        assert_eq!(body.len(), 2);
+                        assert!(matches!(&body[1].kind, StmtKind::Assign { name, value } if name == "i" && value.to_source() == "(i + 1)"));
+                    }
+                    other => panic!("expected While, got {:?}", other),
+                }
+            }
+            other => panic!("expected If, got {:?}", other),
+        }
+
+        // Second loop (0..=n, no break): peeled-last-iteration desugaring with ZERO break
+        assert!(matches!(&body[4].kind, StmtKind::Let { name, .. } if name == "__for_lo_1"));
+        assert!(matches!(&body[5].kind, StmtKind::Let { name, .. } if name == "__for_hi_1"));
+        match &body[6].kind {
+            StmtKind::If { cond, then_body, .. } => {
+                assert_eq!(cond.to_source(), "(__for_lo_1 <= __for_hi_1)");
+                // let j = __for_lo_1; while j < __for_hi_1 ... { acc = acc + j; j = j + 1; }; acc = acc + j;
+                assert_eq!(then_body.len(), 3);
+                assert!(matches!(&then_body[0].kind, StmtKind::Let { name, .. } if name == "j"));
+                match &then_body[1].kind {
+                    StmtKind::While { cond, invariants, decreases, body } => {
+                        assert_eq!(cond.to_source(), "(j < __for_hi_1)");
+                        assert_eq!(invariants.len(), 3);
+                        assert_eq!(invariants[0].to_source(), "(j >= __for_lo_1)");
+                        assert_eq!(invariants[1].to_source(), "(j <= __for_hi_1)");
+                        assert_eq!(invariants[2].to_source(), "(acc >= 0)");
+                        assert_eq!(
+                            decreases.as_ref().unwrap().to_source(),
+                            "(__for_hi_1 - j)"
+                        );
+                        // body: acc = acc + j; j = j + 1; (ZERO synthetic break!)
+                        assert_eq!(body.len(), 2);
+                        assert!(matches!(&body[0].kind, StmtKind::Assign { name, .. } if name == "acc"));
+                        assert!(matches!(&body[1].kind, StmtKind::Assign { name, value } if name == "j" && value.to_source() == "(j + 1)"));
+                    }
+                    other => panic!("expected While, got {:?}", other),
+                }
+                // Peeled last iteration runs body once with j == __for_hi_1
+                assert!(matches!(
+                    &then_body[2].kind,
+                    StmtKind::Assign { name, value } if name == "acc" && value.to_source() == "(acc + j)"
+                ));
+            }
+            other => panic!("expected If, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_match_expressions_in_let_and_ret() {
+        let src = r#"
+            enum Code { Ok = 200, NotFound = 404 }
+            fn map_code(c: Code) -> i64 {
+                let x: i64 { v > 0 } = match c {
+                    Code::Ok => 1,
+                    _ => {
+                        let tmp: i64 = 2;
+                        tmp + 1
+                    },
+                };
+                ret match x {
+                    1 => 100,
+                    _ => {
+                        let z: i64 = 5;
+                        z + 1
+                    }
+                };
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let body = &prog.functions[0].body;
+        // Single LetMatch stmt + ret Match stmt = 2 statements (NO dummy zero-init Let!)
+        assert_eq!(body.len(), 2);
+        match &body[0].kind {
+            StmtKind::LetMatch {
+                name,
+                ownership,
+                ty,
+                refinement,
+                scrutinee,
+                arms,
+            } => {
+                assert_eq!(name, "x");
+                assert_eq!(*ownership, Ownership::Copy);
+                assert_eq!(*ty, Type::I64);
+                assert_eq!(refinement.as_ref().unwrap().to_source(), "(v > 0)");
+                assert_eq!(scrutinee.to_source(), "c");
+                assert_eq!(arms.len(), 2);
+                assert_eq!(arms[0].body.len(), 1);
+                assert!(matches!(
+                    &arms[0].body[0].kind,
+                    StmtKind::Expr(Expr { kind: ExprKind::Int(1), .. })
+                ));
+                assert!(arms[1].pattern.is_none());
+                assert_eq!(arms[1].body.len(), 2);
+                assert!(matches!(&arms[1].body[0].kind, StmtKind::Let { name, .. } if name == "tmp"));
+                assert!(matches!(
+                    &arms[1].body[1].kind,
+                    StmtKind::Expr(e) if e.to_source() == "(tmp + 1)"
+                ));
+            }
+            other => panic!("expected LetMatch, got {:?}", other),
+        }
+        match &body[1].kind {
+            StmtKind::Match { arms, .. } => {
+                assert_eq!(arms.len(), 2);
+                assert!(matches!(
+                    &arms[0].body[0].kind,
+                    StmtKind::Return(Expr { kind: ExprKind::Int(100), .. })
+                ));
+                assert_eq!(arms[1].body.len(), 2);
+                assert!(matches!(&arms[1].body[1].kind, StmtKind::Return(_)));
+            }
+            other => panic!("expected Match, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_multiline_strings_and_spans() {
+        let src = "let a = \"\"\"hello\nworld\"\"\"\nlet b = 1\nlet c = \"\"\"x\ny\"\"\" + 2";
+        let tokens = tokenize(src).unwrap();
+        // Token 0: Let (1,1), 1: Ident("a"), 2: Eq, 3: Str("hello\nworld") (1,9)
+        assert_eq!(tokens[3].kind, TokenKind::Str("hello\nworld".to_string()));
+        assert_eq!(tokens[3].span.line, 1);
+        assert_eq!(tokens[3].span.col, 9);
+
+        // Token 4: Let on line 3, col 1
+        assert_eq!(tokens[4].kind, TokenKind::Let);
+        assert_eq!(tokens[4].span.line, 3);
+        assert_eq!(tokens[4].span.col, 1);
+
+        // Token 8: Let on line 4, col 1; Token 11: Str("x\ny") on line 4, col 9
+        assert_eq!(tokens[11].kind, TokenKind::Str("x\ny".to_string()));
+        assert_eq!(tokens[11].span.line, 4);
+        assert_eq!(tokens[11].span.col, 9);
+
+        // Token 12: Plus on line 5, col 6 (after `y""" `)
+        assert_eq!(tokens[12].kind, TokenKind::Plus);
+        assert_eq!(tokens[12].span.line, 5);
+        assert_eq!(tokens[12].span.col, 6);
+
+        // Unterminated multiline string errors
+        assert!(tokenize("\"\"\"unterminated\nline2").is_err());
+    }
+
+    #[test]
+    fn test_qualified_calls_and_enum_variants() {
+        let src = r#"
+            enum Status { Ok, Err }
+            fn run(x: i64) -> Status {
+                let v: i64 = aether_core::compute(x, 10);
+                let _u: i64 = aether_core::sub::helper(v);
+                if v > 0 {
+                    ret Status::Ok
+                }
+                ret Status::Err
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let body = &prog.functions[0].body;
+        match &body[0].kind {
+            StmtKind::Let { value, .. } => match &value.kind {
+                ExprKind::Call { callee, args } => {
+                    assert_eq!(callee, "aether_core::compute");
+                    assert_eq!(args.len(), 2);
+                }
+                other => panic!("expected Call, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+        match &body[1].kind {
+            StmtKind::Let { value, .. } => match &value.kind {
+                ExprKind::Call { callee, args } => {
+                    assert_eq!(callee, "aether_core::sub::helper");
+                    assert_eq!(args.len(), 1);
+                }
+                other => panic!("expected Call, got {:?}", other),
+            },
+            other => panic!("expected Let, got {:?}", other),
+        }
+        match &body[3].kind {
+            StmtKind::Return(e) => {
+                assert!(matches!(
+                    &e.kind,
+                    ExprKind::EnumVariant { enum_name, variant, payload }
+                        if enum_name == "Status" && variant == "Err" && payload.is_none()
+                ));
+            }
+            other => panic!("expected Return, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_condition_struct_literal_disambiguation_and_refinement_brace() {
+        let src = r#"
+            struct Limit { n: i64 }
+            fn bounded(Limit: i64) -> i64 { ret >= 0 } req Limit >= 0 {
+                if Limit > 0 {
+                    for i in 0..Limit {
+                        break;
+                    }
+                }
+                while Limit > 10 {
+                    break;
+                }
+                let l: Limit = Limit { n: Limit };
+                if (Limit { n: 1 }).n == 1 {
+                    ret l.n
+                }
+                ret 0
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let f = &prog.functions[0];
+        assert!(f.ret_refinement.is_some());
+        assert_eq!(f.requires.len(), 1);
+        assert_eq!(f.body.len(), 5);
+    }
+
+    #[test]
+    fn test_lexer_preserves_existing_tokens() {
+        let tokens = tokenize("'A' '\\n' 0xFF 1_000 :: => -> .. ..=").unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Int(b'A' as i64));
+        assert_eq!(tokens[1].kind, TokenKind::Int(b'\n' as i64));
+        assert_eq!(tokens[2].kind, TokenKind::Int(0xFF));
+        assert_eq!(tokens[3].kind, TokenKind::Int(1000));
+        assert_eq!(tokens[4].kind, TokenKind::ColonColon);
+        assert_eq!(tokens[5].kind, TokenKind::FatArrow);
+        assert_eq!(tokens[6].kind, TokenKind::Arrow);
+        assert_eq!(tokens[7].kind, TokenKind::DotDot);
+        assert_eq!(tokens[8].kind, TokenKind::DotDotEq);
+    }
+
+    #[test]
+    fn test_let_match_structs_arrays_enums_and_resources() {
+        let src = r#"
+            enum Color { Red = 1, Blue = 2 }
+            struct Pair { a: i64 = 7, b: bool }
+            resource Handle [Open, Closed]
+            fn f(k: i64) -> Color {
+                let p: Pair = match k {
+                    0 => Pair { a: 1, b: true },
+                    _ => Pair { a: 2, b: false },
+                };
+                let buf: [u8; 4] = match k {
+                    0 => [1; 4],
+                    _ => [0; 4],
+                };
+                let c: Color = match k {
+                    0 => Color::Red,
+                    1 => { ret Color::Blue; },
+                    _ => Color::Blue,
+                };
+                let h: Handle@Open = match k {
+                    0 => new Handle@Open,
+                    _ => new Handle@Open,
+                };
+                consume h;
+                ret c
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let body = &prog.functions[0].body;
+        assert_eq!(body.len(), 6);
+
+        match &body[0].kind {
+            StmtKind::LetMatch { name, ty, arms, .. } => {
+                assert_eq!(name, "p");
+                assert_eq!(*ty, Type::Struct("Pair".to_string()));
+                assert_eq!(arms.len(), 2);
+                assert!(matches!(
+                    &arms[0].body[0].kind,
+                    StmtKind::Expr(Expr { kind: ExprKind::StructLit { name, .. }, .. }) if name == "Pair"
+                ));
+            }
+            other => panic!("expected LetMatch for Pair, got {:?}", other),
+        }
+        match &body[1].kind {
+            StmtKind::LetMatch { name, ty, arms, .. } => {
+                assert_eq!(name, "buf");
+                assert_eq!(*ty, Type::Array(Box::new(Type::U8), 4));
+                assert!(matches!(
+                    &arms[0].body[0].kind,
+                    StmtKind::Expr(Expr { kind: ExprKind::ArrayRepeat(_, 4), .. })
+                ));
+            }
+            other => panic!("expected LetMatch for buf, got {:?}", other),
+        }
+        match &body[2].kind {
+            StmtKind::LetMatch { name, ty, arms, .. } => {
+                assert_eq!(name, "c");
+                assert_eq!(*ty, Type::Enum("Color".to_string()));
+                assert_eq!(arms.len(), 3);
+                assert!(matches!(
+                    &arms[1].body[0].kind,
+                    StmtKind::Return(Expr {
+                        kind: ExprKind::EnumVariant { enum_name, variant, payload },
+                        ..
+                    }) if enum_name == "Color" && variant == "Blue" && payload.is_none()
+                ));
+            }
+            other => panic!("expected LetMatch for c, got {:?}", other),
+        }
+        match &body[3].kind {
+            StmtKind::LetMatch {
+                name,
+                ownership,
+                ty,
+                arms,
+                ..
+            } => {
+                assert_eq!(name, "h");
+                assert_eq!(*ownership, Ownership::Own);
+                assert_eq!(
+                    *ty,
+                    Type::Resource {
+                        name: "Handle".to_string(),
+                        state: "Open".to_string(),
+                    }
+                );
+                assert_eq!(arms.len(), 2);
+            }
+            other => panic!("expected LetMatch for linear resource, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_peeled_inclusive_for_with_inv_and_with_break() {
+        let src = r#"
+            fn f(lo: i64, hi: i64, stop: i64) -> i64 {
+                let acc: i64 = lo;
+                for i in lo..=hi inv acc == i {
+                    acc = acc + 1;
+                }
+                let found: i64 = 0;
+                for k in lo..=hi inv found >= 0 {
+                    if k == stop {
+                        break;
+                    }
+                    found = found + 1;
+                }
+                // Nested while with break must NOT trigger outer __for_broke
+                for m in lo..=hi {
+                    while found > 0 {
+                        break;
+                    }
+                    found = found + 1;
+                }
+                ret acc + found
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let body = &prog.functions[0].body;
+
+        // First inclusive loop: `for i in lo..=hi inv acc == i` (no break)
+        match &body[3].kind {
+            StmtKind::If { cond, then_body, .. } => {
+                assert_eq!(cond.to_source(), "(__for_lo_0 <= __for_hi_0)");
+                assert_eq!(then_body.len(), 3);
+                match &then_body[1].kind {
+                    StmtKind::While { cond, invariants, decreases, body: wbody } => {
+                        assert_eq!(cond.to_source(), "(i < __for_hi_0)");
+                        assert_eq!(invariants.len(), 3);
+                        assert_eq!(invariants[2].to_source(), "(acc == i)");
+                        assert_eq!(decreases.as_ref().unwrap().to_source(), "(__for_hi_0 - i)");
+                        assert_eq!(wbody.len(), 2);
+                    }
+                    other => panic!("expected While, got {:?}", other),
+                }
+                assert!(matches!(
+                    &then_body[2].kind,
+                    StmtKind::Assign { name, value } if name == "acc" && value.to_source() == "(acc + 1)"
+                ));
+            }
+            other => panic!("expected If for first inclusive loop, got {:?}", other),
+        }
+
+        // Second inclusive loop: `for k in lo..=hi inv found >= 0` (has direct break)
+        match &body[7].kind {
+            StmtKind::If { cond, then_body, .. } => {
+                assert_eq!(cond.to_source(), "(__for_lo_1 <= __for_hi_1)");
+                assert_eq!(then_body.len(), 4);
+                assert!(matches!(
+                    &then_body[0].kind,
+                    StmtKind::Let { name, ty: Type::Bool, value, .. }
+                        if name == "__for_broke_1" && matches!(value.kind, ExprKind::Bool(false))
+                ));
+                assert!(matches!(&then_body[1].kind, StmtKind::Let { name, .. } if name == "k"));
+                match &then_body[2].kind {
+                    StmtKind::While { cond, body: wbody, .. } => {
+                        assert_eq!(cond.to_source(), "(k < __for_hi_1)");
+                        // Direct break rewritten to `{ __for_broke_1 = true; break; }`
+                        match &wbody[0].kind {
+                            StmtKind::If { then_body: brk_then, .. } => {
+                                assert_eq!(brk_then.len(), 2);
+                                assert!(matches!(
+                                    &brk_then[0].kind,
+                                    StmtKind::Assign { name, value }
+                                        if name == "__for_broke_1" && matches!(value.kind, ExprKind::Bool(true))
+                                ));
+                                assert!(matches!(brk_then[1].kind, StmtKind::Break));
+                            }
+                            other => panic!("expected rewritten break If, got {:?}", other),
+                        }
+                    }
+                    other => panic!("expected While, got {:?}", other),
+                }
+                // Peeled last iteration guarded by `if !__for_broke_1` with NO raw Break
+                match &then_body[3].kind {
+                    StmtKind::If { cond, then_body: peeled, .. } => {
+                        assert_eq!(cond.to_source(), "(!__for_broke_1)");
+                        assert_eq!(peeled.len(), 2);
+                        match &peeled[0].kind {
+                            StmtKind::If { then_body: inner_then, .. } => {
+                                assert_eq!(inner_then.len(), 1);
+                                assert!(matches!(
+                                    &inner_then[0].kind,
+                                    StmtKind::Assign { name, .. } if name == "__for_broke_1"
+                                ));
+                            }
+                            other => panic!("expected peeled break flag If, got {:?}", other),
+                        }
+                        match &peeled[1].kind {
+                            StmtKind::If { cond: rest_cond, then_body: rest_body, .. } => {
+                                assert_eq!(rest_cond.to_source(), "(!__for_broke_1)");
+                                assert_eq!(rest_body.len(), 1);
+                                assert!(matches!(&rest_body[0].kind, StmtKind::Assign { name, .. } if name == "found"));
+                            }
+                            other => panic!("expected peeled guarded rest If, got {:?}", other),
+                        }
+                    }
+                    other => panic!("expected peeled If, got {:?}", other),
+                }
+            }
+            other => panic!("expected If for second inclusive loop, got {:?}", other),
+        }
+
+        // Third inclusive loop: nested `while { break; }` must NOT trigger `__for_broke_2`
+        match &body[10].kind {
+            StmtKind::If { then_body, .. } => {
+                // let m; while m < __for_hi_2; peeled while; peeled found = found + 1;
+                assert_eq!(then_body.len(), 4);
+                assert!(matches!(&then_body[0].kind, StmtKind::Let { name, .. } if name == "m"));
+            }
+            other => panic!("expected If for third inclusive loop, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_qualified_struct_literals_and_let_match() {
+        use std::collections::HashMap;
+
+        let src = r#"
+            fn build(k: i64) -> a::MyStruct {
+                let s: a::MyStruct = a::MyStruct { x: 1, y: 2 };
+                let t: a::MyStruct = match k {
+                    0 => a::MyStruct { x: 10, y: 20 },
+                    _ => a::sub::MyStruct { x: 30, y: 40 },
+                };
+                if a::Status::Ok == k {
+                    ret s
+                }
+                ret t
+            }
+        "#;
+        let tokens = tokenize(src).unwrap();
+        let mut struct_names = HashSet::new();
+        struct_names.insert("a::MyStruct".to_string());
+        let mut p = Parser::with_known_types(tokens, HashMap::new(), struct_names, HashSet::new());
+        let prog = p.parse_program().unwrap();
+        let body = &prog.functions[0].body;
+        assert_eq!(body.len(), 4);
+
+        match &body[0].kind {
+            StmtKind::Let { ty, value, .. } => {
+                assert_eq!(*ty, Type::Struct("a::MyStruct".to_string()));
+                match &value.kind {
+                    ExprKind::StructLit { name, fields } => {
+                        assert_eq!(name, "a::MyStruct");
+                        assert_eq!(fields.len(), 2);
+                        assert_eq!(fields[0].0, "x");
+                        assert_eq!(fields[1].0, "y");
+                    }
+                    other => panic!("expected qualified StructLit, got {:?}", other),
+                }
+            }
+            other => panic!("expected Let, got {:?}", other),
+        }
+
+        match &body[1].kind {
+            StmtKind::LetMatch { ty, arms, .. } => {
+                assert_eq!(*ty, Type::Struct("a::MyStruct".to_string()));
+                assert!(matches!(
+                    &arms[0].body[0].kind,
+                    StmtKind::Expr(Expr {
+                        kind: ExprKind::StructLit { name, .. },
+                        ..
+                    }) if name == "a::MyStruct"
+                ));
+                assert!(matches!(
+                    &arms[1].body[0].kind,
+                    StmtKind::Expr(Expr {
+                        kind: ExprKind::StructLit { name, .. },
+                        ..
+                    }) if name == "a::sub::MyStruct"
+                ));
+            }
+            other => panic!("expected LetMatch, got {:?}", other),
+        }
+
+        // `if a::Status::Ok == k { ... }` must remain EnumVariant, not StructLit
+        match &body[2].kind {
+            StmtKind::If { cond, .. } => {
+                assert_eq!(cond.to_source(), "(a::Status::Ok == k)");
+            }
+            other => panic!("expected If, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_error_messages_include_line_col() {
+        let lex_errs = [
+            tokenize("\"unterminated").unwrap_err(),
+            tokenize("\n'x").unwrap_err(),
+            tokenize("0xZZZZ").unwrap_err(),
+            tokenize("99999999999999999999999999").unwrap_err(),
+            tokenize("@").err().unwrap_or_else(|| tokenize("$").unwrap_err()),
+        ];
+        for e in &lex_errs {
+            assert!(
+                e.starts_with("line ") && e.contains(':'),
+                "expected 'line <L>:<C>:' prefix, got: {}",
+                e
+            );
+        }
+
+        let parse_errs = [
+            parse("fn broken(x: UnknownType) -> i64 { ret 0 }").unwrap_err(),
+            parse("fn broken() -> i64 { for i in 0 10 {} }").unwrap_err(),
+            parse("pub use foo::bar;").unwrap_err(),
+        ];
+        for e in &parse_errs {
+            assert!(
+                e.starts_with("line ") && e.contains(':'),
+                "expected 'line <L>:<C>:' prefix, got: {}",
+                e
+            );
+        }
+    }
+
+    #[test]
+    fn test_nested_for_loops_and_multiline_quotes() {
+        let src = r#"
+            fn grid(n: i64, m: i64) -> i64 {
+                let s: i64 = 0;
+                for i in 0..n {
+                    for j in 0..=m {
+                        s = s + 1;
+                    }
+                }
+                ret s
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let body = &prog.functions[0].body;
+        assert!(matches!(&body[1].kind, StmtKind::Let { name, .. } if name == "__for_lo_0"));
+        assert!(matches!(&body[2].kind, StmtKind::Let { name, .. } if name == "__for_hi_0"));
+        if let StmtKind::If { then_body, .. } = &body[3].kind {
+            if let StmtKind::While { body: outer_body, .. } = &then_body[1].kind {
+                assert!(matches!(&outer_body[0].kind, StmtKind::Let { name, .. } if name == "__for_lo_1"));
+                assert!(matches!(&outer_body[1].kind, StmtKind::Let { name, .. } if name == "__for_hi_1"));
+            } else {
+                panic!("expected outer While");
+            }
+        } else {
+            panic!("expected outer If");
+        }
+
+        let tokens = tokenize("\"\"\"a \"b\" \"\"c\"\" \\r\\n\"\"\"").unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::Str("a \"b\" \"\"c\"\" \r\n".to_string()));
+    }
+
+    #[test]
+    fn test_payload_enum_declarations_and_discriminants() {
+        let src = r#"
+            pub enum Event {
+                Delta(Slice<u8>),
+                Err(i64) = 500,
+                Done,
+            }
+            enum Plain {
+                A,
+                B = 10,
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.enums.len(), 2);
+
+        let ev = &prog.enums[0];
+        assert!(ev.is_pub);
+        assert_eq!(ev.name, "Event");
+        assert!(ev.has_payloads());
+        assert_eq!(
+            ev.variants,
+            vec![
+                EnumVariantDecl {
+                    name: "Delta".to_string(),
+                    discriminant: 0,
+                    payload: Some(Type::Slice(Box::new(Type::U8))),
+                },
+                EnumVariantDecl {
+                    name: "Err".to_string(),
+                    discriminant: 500,
+                    payload: Some(Type::I64),
+                },
+                EnumVariantDecl {
+                    name: "Done".to_string(),
+                    discriminant: 501,
+                    payload: None,
+                },
+            ]
+        );
+
+        let plain = &prog.enums[1];
+        assert!(!plain.has_payloads());
+
+        // Duplicate discriminant with payload variants must still be rejected
+        let dup_disc = parse("enum Bad { A(i64) = 5, B(bool) = 5 }").unwrap_err();
+        assert!(
+            dup_disc.contains("duplicate enum discriminant 5"),
+            "got: {}",
+            dup_disc
+        );
+
+        // Implicit discriminant collision with payload variants rejected
+        let dup_imp = parse("enum Bad2 { A(i64) = 1, B(u8) = 0, C(bool) }").unwrap_err();
+        assert!(
+            dup_imp.contains("duplicate enum discriminant 1"),
+            "got: {}",
+            dup_imp
+        );
+
+        // Duplicate variant name rejected
+        assert!(parse("enum Bad3 { A(i64), A(u8) }").is_err());
+
+        // Empty payload parens rejected
+        assert!(parse("enum Bad4 { A() }").is_err());
+    }
+
+    #[test]
+    fn test_payload_enum_construction_and_qualified_call_disambiguation() {
+        let src = r#"
+            use dep::ImportedEvent;
+            enum Event {
+                Delta(Slice<u8>),
+                Err(i64) = 500,
+                Done,
+            }
+            fn build(s: Slice<u8>, x: i64) -> Event {
+                let a = Event::Delta(s);
+                let b: Event = Event::Err(42);
+                let c = Event::Done;
+                let d = ImportedEvent::Delta(s);
+                let e = dep::Event::Delta(s);
+                let f = dep::Event::Done;
+                let g: i64 = aether_core::foo(x);
+                let h: i64 = aether_core::sub::helper(g);
+                let i: i64 = aether_core::pair(g, h);
+                ret b
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let body = &prog.functions[0].body;
+        assert_eq!(body.len(), 10);
+
+        // let a = Event::Delta(s); -> inferred Type::Enum("Event") + payload Some(Var("s"))
+        match &body[0].kind {
+            StmtKind::Let { ty, value, .. } => {
+                assert_eq!(*ty, Type::Enum("Event".to_string()));
+                assert_eq!(value.to_source(), "Event::Delta(s)");
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::EnumVariant { enum_name, variant, payload: Some(p) }
+                        if enum_name == "Event" && variant == "Delta" && matches!(&p.kind, ExprKind::Var(v) if v == "s")
+                ));
+            }
+            other => panic!("expected Let a, got {:?}", other),
+        }
+
+        // let b: Event = Event::Err(42);
+        match &body[1].kind {
+            StmtKind::Let { value, .. } => {
+                assert_eq!(value.to_source(), "Event::Err(42)");
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::EnumVariant { enum_name, variant, payload: Some(p) }
+                        if enum_name == "Event" && variant == "Err" && matches!(p.kind, ExprKind::Int(42))
+                ));
+            }
+            other => panic!("expected Let b, got {:?}", other),
+        }
+
+        // let c = Event::Done;
+        match &body[2].kind {
+            StmtKind::Let { ty, value, .. } => {
+                assert_eq!(*ty, Type::Enum("Event".to_string()));
+                assert_eq!(value.to_source(), "Event::Done");
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::EnumVariant { enum_name, variant, payload: None }
+                        if enum_name == "Event" && variant == "Done"
+                ));
+            }
+            other => panic!("expected Let c, got {:?}", other),
+        }
+
+        // let d = ImportedEvent::Delta(s); (imported, not in local enum_names)
+        match &body[3].kind {
+            StmtKind::Let { ty, value, .. } => {
+                assert_eq!(*ty, Type::Enum("ImportedEvent".to_string()));
+                assert_eq!(value.to_source(), "ImportedEvent::Delta(s)");
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::EnumVariant { enum_name, variant, payload: Some(_) }
+                        if enum_name == "ImportedEvent" && variant == "Delta"
+                ));
+            }
+            other => panic!("expected Let d, got {:?}", other),
+        }
+
+        // let e = dep::Event::Delta(s); (3-segment cross-crate payload enum)
+        match &body[4].kind {
+            StmtKind::Let { ty, value, .. } => {
+                assert_eq!(*ty, Type::Enum("dep::Event".to_string()));
+                assert_eq!(value.to_source(), "dep::Event::Delta(s)");
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::EnumVariant { enum_name, variant, payload: Some(_) }
+                        if enum_name == "dep::Event" && variant == "Delta"
+                ));
+            }
+            other => panic!("expected Let e, got {:?}", other),
+        }
+
+        // let f = dep::Event::Done; (3-segment cross-crate unit enum)
+        match &body[5].kind {
+            StmtKind::Let { ty, value, .. } => {
+                assert_eq!(*ty, Type::Enum("dep::Event".to_string()));
+                assert_eq!(value.to_source(), "dep::Event::Done");
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::EnumVariant { enum_name, variant, payload: None }
+                        if enum_name == "dep::Event" && variant == "Done"
+                ));
+            }
+            other => panic!("expected Let f, got {:?}", other),
+        }
+
+        // Cross-crate qualified function calls must NOT be misparsed as EnumVariant
+        match &body[6].kind {
+            StmtKind::Let { value, .. } => {
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::Call { callee, args } if callee == "aether_core::foo" && args.len() == 1
+                ));
+            }
+            other => panic!("expected Call aether_core::foo, got {:?}", other),
+        }
+        match &body[7].kind {
+            StmtKind::Let { value, .. } => {
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::Call { callee, args } if callee == "aether_core::sub::helper" && args.len() == 1
+                ));
+            }
+            other => panic!("expected Call aether_core::sub::helper, got {:?}", other),
+        }
+        match &body[8].kind {
+            StmtKind::Let { value, .. } => {
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::Call { callee, args } if callee == "aether_core::pair" && args.len() == 2
+                ));
+            }
+            other => panic!("expected Call aether_core::pair, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_match_and_let_match_pattern_bindings() {
+        let src = r#"
+            enum Event {
+                Delta(Slice<u8>),
+                Err(i64) = 500,
+                Done,
+            }
+            fn handle(ev: Event) -> i64 {
+                let out: i64 = 0;
+                match ev {
+                    Event::Delta(s) => {
+                        out = slice.len(s);
+                    },
+                    Event::Err(code) => {
+                        out = code;
+                    },
+                    Event::Done => {
+                        out = 1;
+                    },
+                }
+                let res: i64 = match ev {
+                    Event::Delta(_) => 10,
+                    Event::Err(code) => code + 1,
+                    dep::Event::Done => 0,
+                    _ => -1,
+                };
+                for i in 0..=2 {
+                    match ev {
+                        Event::Err(e) => {
+                            if e == i {
+                                break;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                ret match ev {
+                    Event::Err(c) => c + out + res,
+                    _ => out + res,
+                }
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let body = &prog.functions[0].body;
+        // let out, match ev, let res = match, for (3 stmts), ret match = 7 stmts
+        assert_eq!(body.len(), 7);
+
+        // Standalone match statement
+        match &body[1].kind {
+            StmtKind::Match { arms, .. } => {
+                assert_eq!(arms.len(), 3);
+                assert_eq!(arms[0].binding.as_deref(), Some("s"));
+                assert!(matches!(
+                    arms[0].pattern.as_ref().map(|p| &p.kind),
+                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None })
+                        if enum_name == "Event" && variant == "Delta"
+                ));
+                assert_eq!(arms[1].binding.as_deref(), Some("code"));
+                assert!(matches!(
+                    arms[1].pattern.as_ref().map(|p| &p.kind),
+                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None })
+                        if enum_name == "Event" && variant == "Err"
+                ));
+                assert_eq!(arms[2].binding, None);
+                assert!(matches!(
+                    arms[2].pattern.as_ref().map(|p| &p.kind),
+                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None })
+                        if enum_name == "Event" && variant == "Done"
+                ));
+            }
+            other => panic!("expected Match stmt, got {:?}", other),
+        }
+
+        // LetMatch expression with `_` payload discard, named binding, 3-segment pattern, wildcard
+        match &body[2].kind {
+            StmtKind::LetMatch { arms, .. } => {
+                assert_eq!(arms.len(), 4);
+                assert_eq!(arms[0].binding, None); // Event::Delta(_) -> None
+                assert!(matches!(
+                    arms[0].pattern.as_ref().map(|p| &p.kind),
+                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None })
+                        if enum_name == "Event" && variant == "Delta"
+                ));
+                assert_eq!(arms[1].binding.as_deref(), Some("code"));
+                assert_eq!(arms[2].binding, None);
+                assert!(matches!(
+                    arms[2].pattern.as_ref().map(|p| &p.kind),
+                    Some(ExprKind::EnumVariant { enum_name, variant, payload: None })
+                        if enum_name == "dep::Event" && variant == "Done"
+                ));
+                assert!(arms[3].pattern.is_none());
+                assert_eq!(arms[3].binding, None);
+            }
+            other => panic!("expected LetMatch, got {:?}", other),
+        }
+
+        // Peeled inclusive `for` loop containing `match` with `break` must preserve arm bindings
+        if let StmtKind::If { then_body, .. } = &body[5].kind {
+            if let StmtKind::While { body: wbody, .. } = &then_body[2].kind {
+                if let StmtKind::Match { arms, .. } = &wbody[0].kind {
+                    assert_eq!(arms[0].binding.as_deref(), Some("e"));
+                } else {
+                    panic!("expected Match inside While");
+                }
+            } else {
+                panic!("expected While inside peeled for");
+            }
+            if let StmtKind::If { then_body: peeled, .. } = &then_body[3].kind {
+                if let StmtKind::Match { arms, .. } = &peeled[0].kind {
+                    assert_eq!(arms[0].binding.as_deref(), Some("e"));
+                } else {
+                    panic!("expected Match inside peeled branch");
+                }
+            } else {
+                panic!("expected peeled If");
+            }
+        } else {
+            panic!("expected guard If for inclusive for");
+        }
+
+        // ret match
+        match &body[6].kind {
+            StmtKind::Match { arms, .. } => {
+                assert_eq!(arms.len(), 2);
+                assert_eq!(arms[0].binding.as_deref(), Some("c"));
+                assert!(matches!(arms[0].body[0].kind, StmtKind::Return(_)));
+                assert!(arms[1].pattern.is_none());
+                assert_eq!(arms[1].binding, None);
+            }
+            other => panic!("expected ret Match, got {:?}", other),
+        }
+
+        // Invalid pattern payload (non-ident) should fail to parse
+        assert!(parse("enum E { A(i64) } fn f(e: E) -> i64 { match e { E::A(123) => ret 1, _ => ret 0 } }").is_err());
+    }
+
+    #[test]
+    fn test_fs_and_net_builtin_namespaces() {
+        let src = r#"
+            fn io_ops(path: Slice<u8>, buf: Slice<u8>, port: i64) -> i64
+                eff { fs.read, net.tcp }
+            {
+                let fd: i64 = fs.open(path, 0, 0);
+                let n: i64 = fs.read(fd, buf);
+                let srv: i64 = net.tcp_listen(port);
+                let sent: i64 = net.send(srv, buf);
+                ret n + sent
+            }
+        "#;
+        let prog = parse(src).unwrap();
+        let f = &prog.functions[0];
+        assert_eq!(f.effects, vec!["fs.read", "net.tcp"]);
+        let expected = [
+            ("fs.open", 3usize),
+            ("fs.read", 2),
+            ("net.tcp_listen", 1),
+            ("net.send", 2),
+        ];
+        for (idx, (expected_callee, expected_argc)) in expected.iter().enumerate() {
+            match &f.body[idx].kind {
+                StmtKind::Let { value, .. } => match &value.kind {
+                    ExprKind::Call { callee, args } => {
+                        assert_eq!(callee, expected_callee);
+                        assert_eq!(args.len(), *expected_argc);
+                    }
+                    other => panic!("expected Call {}, got {:?}", expected_callee, other),
+                },
+                other => panic!("expected Let at {}, got {:?}", idx, other),
+            }
+        }
+    }
+
+    #[test]
+    fn test_utf8_escape_in_string_literal_no_panic() {
+        let tokens = tokenize("\"\\é\"").expect("escaped UTF-8 char must not panic");
+        assert_eq!(tokens[0].kind, TokenKind::Str("é".to_string()));
+
+        let tokens2 = tokenize("\"a\\🚀b\"").expect("escaped 4-byte UTF-8 char must not panic");
+        assert_eq!(tokens2[0].kind, TokenKind::Str("a🚀b".to_string()));
+    }
+
+    #[test]
+    fn test_i64_min_literals_and_overflow_rejection() {
+        // Expressions: decimal and hex i64::MIN
+        let prog = parse(
+            r#"
+            enum Extreme {
+                Min = -9223372036854775808,
+                Next,
+                HexMin = -0x8000000000000000
+            }
+            "#,
+        );
+        // Duplicate discriminant (-9223372036854775808 == -0x8000000000000000) should be caught!
+        assert!(prog.is_err());
+
+        let prog = parse(
+            r#"
+            enum Extreme {
+                Min = -9223372036854775808,
+                Next
+            }
+            enum ExtremeHex {
+                Min = -0x8000000000000000
+            }
+            fn main() -> i64 {
+                let x = -9223372036854775808;
+                let y = -0x8000000000000000;
+                let max_ok = 9223372036854775807;
+                let hex_max_ok = 0x7FFFFFFFFFFFFFFF;
+                ret x
+            }
+            "#,
+        )
+        .expect("i64::MIN and i64::MAX literals must parse");
+
+        assert_eq!(prog.enums[0].variants[0].discriminant, i64::MIN);
+        assert_eq!(prog.enums[0].variants[1].discriminant, i64::MIN + 1);
+        assert_eq!(prog.enums[1].variants[0].discriminant, i64::MIN);
+
+        let body = &prog.functions[0].body;
+        match &body[0].kind {
+            StmtKind::Let { value, .. } => assert!(matches!(value.kind, ExprKind::Int(i64::MIN))),
+            other => panic!("expected Let with i64::MIN, got {:?}", other),
+        }
+        match &body[1].kind {
+            StmtKind::Let { value, .. } => assert!(matches!(value.kind, ExprKind::Int(i64::MIN))),
+            other => panic!("expected Let with hex i64::MIN, got {:?}", other),
+        }
+        match &body[2].kind {
+            StmtKind::Let { value, .. } => assert!(matches!(value.kind, ExprKind::Int(i64::MAX))),
+            other => panic!("expected Let with i64::MAX, got {:?}", other),
+        }
+        match &body[3].kind {
+            StmtKind::Let { value, .. } => assert!(matches!(value.kind, ExprKind::Int(i64::MAX))),
+            other => panic!("expected Let with hex i64::MAX, got {:?}", other),
+        }
+
+        // Positive literals > i64::MAX and wrapping hex literals must be rejected cleanly
+        assert!(parse("fn f() -> i64 { let x = 9223372036854775808; ret x }").is_err());
+        assert!(parse("fn f() -> i64 { let x = 0x8000000000000000; ret x }").is_err());
+        assert!(parse("fn f() -> i64 { let x = 0xFFFFFFFFFFFFFFFF; ret x }").is_err());
+        assert!(parse("fn f() -> i64 { let x = -0xFFFFFFFFFFFFFFFF; ret x }").is_err());
+        assert!(parse("enum E { A = 9223372036854775808 }").is_err());
+        assert!(parse("enum E { A = 0x8000000000000000 }").is_err());
+        assert!(parse("enum E { A = 0xFFFFFFFFFFFFFFFF }").is_err());
+    }
+
+    #[test]
+    fn test_char_literal_rejects_unescaped_quote_and_non_ascii() {
+        assert!(tokenize("'''").is_err(), "unescaped ''' must be rejected");
+        assert!(tokenize("''").is_err(), "empty '' must be rejected");
+        assert!(tokenize("'é'").is_err(), "non-ASCII char literal must be rejected");
+        assert!(tokenize("'\\é'").is_err(), "non-ASCII escaped char literal must be rejected");
+
+        // Escaped single quote and normal ASCII remain valid
+        let toks = tokenize("'\\'' 'a'").expect("escaped quote and ASCII char must succeed");
+        assert_eq!(toks[0].kind, TokenKind::Int(b'\'' as i64));
+        assert_eq!(toks[1].kind, TokenKind::Int(b'a' as i64));
+    }
+
+    #[test]
+    fn test_expect_type_gt_splits_ge_in_slice_binding() {
+        let prog = parse(
+            r#"
+            fn f(x: Slice<u8>, y: Slice<Slice<u8>>) -> i64 {
+                let s: Slice<u8>= x;
+                let s2: Slice<Slice<u8>>= y;
+                ret 0
+            }
+            "#,
+        )
+        .expect("Slice<u8>= and Slice<Slice<u8>>= must parse cleanly");
+
+        match &prog.functions[0].body[0].kind {
+            StmtKind::Let { name, ty, .. } => {
+                assert_eq!(name, "s");
+                assert_eq!(*ty, Type::Slice(Box::new(Type::U8)));
+            }
+            other => panic!("expected Let s, got {:?}", other),
+        }
+        match &prog.functions[0].body[1].kind {
+            StmtKind::Let { name, ty, .. } => {
+                assert_eq!(name, "s2");
+                assert_eq!(*ty, Type::Slice(Box::new(Type::Slice(Box::new(Type::U8)))));
+            }
+            other => panic!("expected Let s2, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_qualified_const_array_lengths_and_new_resource() {
+        let prog = parse(
+            r#"
+            fn f() -> dep::Res@Open {
+                let buf: [u8; dep::N] = [0; dep::N];
+                let own r: dep::Res@Open = new dep::Res@Open;
+                ret r
+            }
+            "#,
+        )
+        .expect("qualified const array lengths and new dep::Res@Open must parse");
+
+        let body = &prog.functions[0].body;
+        match &body[0].kind {
+            StmtKind::Let { ty, value, .. } => {
+                assert_eq!(*ty, Type::NamedArray(Box::new(Type::U8), "dep::N".to_string()));
+                match &value.kind {
+                    ExprKind::ArrayRepeatConst(val, name) => {
+                        assert!(matches!(val.kind, ExprKind::Int(0)));
+                        assert_eq!(name, "dep::N");
+                    }
+                    other => panic!("expected ArrayRepeatConst, got {:?}", other),
+                }
+            }
+            other => panic!("expected Let buf, got {:?}", other),
+        }
+        match &body[1].kind {
+            StmtKind::Let { ty, value, .. } => {
+                assert_eq!(
+                    *ty,
+                    Type::Resource {
+                        name: "dep::Res".to_string(),
+                        state: "Open".to_string(),
+                    }
+                );
+                assert!(matches!(
+                    &value.kind,
+                    ExprKind::NewResource { name, state } if name == "dep::Res" && state == "Open"
+                ));
+            }
+            other => panic!("expected Let r, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_peeled_inclusive_for_let_match_with_break() {
+        let prog = parse(
+            r#"
+            fn f(c: i64) -> i64 {
+                let sum: i64 = 0;
+                for i in 0..=1 {
+                    let x = match c {
+                        0 => { break }
+                        _ => { 1 }
+                    };
+                    sum = sum + x;
+                }
+                for j in 0..=1 {
+                    let y = match c {
+                        0 => { break }
+                        _ => { 1 }
+                    };
+                }
+                ret sum
+            }
+            "#,
+        )
+        .expect("for ..=.. containing LetMatch with break must parse");
+
+        // First loop (with trailing statement `sum = sum + x;`):
+        // body[0] = let sum, body[1] = __for_start_0, body[2] = __for_end_0, body[3] = guard If
+        let StmtKind::If { then_body, .. } = &prog.functions[0].body[3].kind else {
+            panic!("expected guard If for first inclusive for");
+        };
+        let StmtKind::If { then_body: peeled, .. } = &then_body[3].kind else {
+            panic!("expected peeled If for first inclusive for");
+        };
+        assert_eq!(peeled.len(), 1);
+        match &peeled[0].kind {
+            StmtKind::Match { arms, .. } => {
+                assert_eq!(arms.len(), 2);
+                // Break arm sets __for_broke_0 = true and does NOT execute trailing `sum = sum + x`
+                assert_eq!(arms[0].body.len(), 1);
+                assert!(matches!(
+                    &arms[0].body[0].kind,
+                    StmtKind::Assign { name, value }
+                        if name == "__for_broke_0" && matches!(value.kind, ExprKind::Bool(true))
+                ));
+                // Value arm binds `let x = 1` and executes `sum = sum + x`
+                assert_eq!(arms[1].body.len(), 2);
+                assert!(matches!(
+                    &arms[1].body[0].kind,
+                    StmtKind::Let { name, value, .. }
+                        if name == "x" && matches!(value.kind, ExprKind::Int(1))
+                ));
+                assert!(matches!(
+                    &arms[1].body[1].kind,
+                    StmtKind::Assign { name, .. } if name == "sum"
+                ));
+            }
+            other => panic!("expected peeled LetMatch lowered to Match, got {:?}", other),
+        }
+
+        // Second loop (no trailing statement after LetMatch):
+        // body[4] = __for_start_1, body[5] = __for_end_1, body[6] = guard If
+        let StmtKind::If { then_body: then2, .. } = &prog.functions[0].body[6].kind else {
+            panic!("expected guard If for second inclusive for");
+        };
+        let StmtKind::If { then_body: peeled2, .. } = &then2[3].kind else {
+            panic!("expected peeled If for second inclusive for");
+        };
+        assert_eq!(peeled2.len(), 1);
+        match &peeled2[0].kind {
+            StmtKind::Match { arms, .. } => {
+                assert_eq!(arms.len(), 2);
+                assert_eq!(arms[0].body.len(), 1);
+                assert!(matches!(
+                    &arms[0].body[0].kind,
+                    StmtKind::Assign { name, .. } if name == "__for_broke_1"
+                ));
+                assert_eq!(arms[1].body.len(), 1);
+                assert!(matches!(
+                    &arms[1].body[0].kind,
+                    StmtKind::Let { name, value, .. }
+                        if name == "y" && matches!(value.kind, ExprKind::Int(1))
+                ));
+            }
+            other => panic!("expected peeled LetMatch lowered to Match, got {:?}", other),
+        }
+    }
+}

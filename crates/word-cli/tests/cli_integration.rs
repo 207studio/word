@@ -1,0 +1,1658 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn wordc_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_wordc")
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "word_cli_it_{}_{}_{}",
+        label,
+        std::process::id(),
+        seq
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, content).expect("write file");
+}
+
+/// Creates a realistic 4-crate WORD v2.2 workspace with pure core, math lib, io-budgeted svc, and universal bin.
+fn create_sample_workspace(root: &Path) {
+    write_file(
+        &root.join("Word.toml"),
+        r#"[workspace]
+members = ["crates/*"]
+"#,
+    );
+
+    // 1. pure core crate
+    write_file(
+        &root.join("crates/core-types/Word.toml"),
+        r#"[package]
+name = "core-types"
+kind = "lib"
+allowed_effects = []
+"#,
+    );
+    write_file(
+        &root.join("crates/core-types/src/lib.word"),
+        r#"pub const BASE_OFFSET: i64 = 10
+
+pub struct Pair {
+    a: i64,
+    b: i64,
+}
+
+pub enum Status {
+    Ok = 0,
+    Err = 1,
+}
+
+fn private_bump(x: i64) -> i64
+  req x >= 0 && x <= 1000
+  ens ret == x + 1
+{
+  ret x + 1
+}
+
+pub fn bump_sum(x: i64, y: i64) -> i64
+  req x >= 0 && x <= 1000 && y >= 0 && y <= 1000
+  ens ret == x + y + 1
+{
+  let px: i64 = private_bump(x)
+  ret px + y
+}
+"#,
+    );
+
+    // 2. math lib depending on core-types (pure)
+    write_file(
+        &root.join("crates/math-lib/Word.toml"),
+        r#"[package]
+name = "math-lib"
+kind = "lib"
+allowed_effects = []
+deps = ["core-types"]
+"#,
+    );
+    write_file(
+        &root.join("crates/math-lib/src/lib.word"),
+        r#"use core_types::{BASE_OFFSET, Pair, bump_sum}
+
+pub fn compute_score(x: i64, y: i64) -> i64
+  req x >= 0 && x <= 100 && y >= 0 && y <= 100
+  ens ret >= 10 && ret <= 220
+{
+  let p: Pair = Pair { a: x, b: y }
+  let s: i64 = bump_sum(p.a, p.b)
+  ret s + BASE_OFFSET
+}
+
+pub fn unused_dead_helper(z: i64) -> i64
+  req z >= 0 && z <= 100
+  ens ret == z + 1
+{
+  ret z + 1
+}
+"#,
+    );
+
+    // 3. io-svc lib depending on core-types (allowed io, linux-x64 only)
+    write_file(
+        &root.join("crates/io-svc/Word.toml"),
+        r#"[package]
+name = "io-svc"
+kind = "lib"
+targets = ["linux-x64"]
+allowed_effects = ["io"]
+deps = ["core-types"]
+"#,
+    );
+    write_file(
+        &root.join("crates/io-svc/src/lib.word"),
+        r#"use core_types::BASE_OFFSET
+
+pub fn log_value(x: i64) -> i64
+  eff { io }
+  req x >= 0 && x <= 1000
+  ens ret == x + BASE_OFFSET
+{
+  io.println(x)
+  ret x + BASE_OFFSET
+}
+"#,
+    );
+
+    // 4. universal binary crate (pure, supports all 3 targets!)
+    write_file(
+        &root.join("crates/uni-app/Word.toml"),
+        r#"[package]
+name = "uni-app"
+kind = "bin"
+targets = ["linux-x64", "wasm32", "baremetal-x64"]
+allowed_effects = []
+deps = ["core-types", "math-lib"]
+"#,
+    );
+    write_file(
+        &root.join("crates/uni-app/src/main.word"),
+        r#"use math_lib::compute_score
+
+pub fn main() -> i64
+{
+  let arr: [i64; 4] = [1, 2, 3, 4]
+  let idx: i64 = 2
+  let elem: i64 = arr[idx]
+  if elem >= 0 && elem <= 100 {
+    // compute_score(10, 18) = (10 + 18 + 1) + 10 = 39; 39 + elem(3) = 42!
+    ret compute_score(10, 18) + elem
+  }
+  ret 0
+}
+"#,
+    );
+}
+
+#[test]
+fn test_version_and_unknown_flag_fail_closed_exit_2() {
+    let ver = Command::new(wordc_bin())
+        .arg("--version")
+        .output()
+        .expect("run --version");
+    assert_eq!(ver.status.code(), Some(0));
+    let ver_out = String::from_utf8_lossy(&ver.stdout);
+    assert!(ver_out.contains("WORD v2.2"), "got: {}", ver_out);
+
+    // Unknown flag on single-file verify MUST exit 2 with RFC8259 JSON
+    let bad = Command::new(wordc_bin())
+        .args(["verify", "foo.word", "--bogus-flag", "--format=agent"])
+        .output()
+        .expect("run unknown flag");
+    assert_eq!(bad.status.code(), Some(2));
+    let out = String::from_utf8_lossy(&bad.stdout);
+    assert!(out.contains("\"ok\": false"), "got: {}", out);
+    assert!(out.contains("\"code\": \"E_CLI_USAGE\""), "got: {}", out);
+
+    // Unknown flag on `ws verify` MUST exit 2 with valid JSON
+    let bad_ws = Command::new(wordc_bin())
+        .args(["ws", "verify", "--definitely-invalid", "--format=agent"])
+        .output()
+        .expect("run ws unknown flag");
+    assert_eq!(bad_ws.status.code(), Some(2));
+    let out_ws = String::from_utf8_lossy(&bad_ws.stdout);
+    assert!(out_ws.contains("\"ok\": false"), "got: {}", out_ws);
+    assert!(out_ws.contains("\"code\": \"E_CLI_USAGE\""), "got: {}", out_ws);
+}
+
+#[test]
+fn test_single_file_compat_verify_build_run_and_inspect_fail_closed() {
+    let dir = temp_dir("single_file");
+    let valid = dir.join("ok.word");
+    write_file(
+        &valid,
+        r#"const BONUS: i64 = 2
+fn add_bonus(x: i64) -> i64
+  req x >= 0 && x <= 100
+  ens ret == x + 2
+{
+  ret x + BONUS
+}
+fn main() -> i64 {
+  ret add_bonus(40)
+}
+"#,
+    );
+
+    // verify --format=agent
+    let v = Command::new(wordc_bin())
+        .args(["verify", valid.to_str().unwrap(), "--format=agent", "--no-cache"])
+        .output()
+        .expect("run verify");
+    assert_eq!(v.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&v.stderr));
+    let v_out = String::from_utf8_lossy(&v.stdout);
+    assert!(v_out.contains("\"ok\": true") && v_out.contains("\"status\": \"proven\""), "got: {}", v_out);
+
+    // build --release --target=linux-x64 + execute
+    let elf = dir.join("ok_bin");
+    let b = Command::new(wordc_bin())
+        .args([
+            "build",
+            valid.to_str().unwrap(),
+            "-o",
+            elf.to_str().unwrap(),
+            "--target=linux-x64",
+            "--release",
+            "--format=agent",
+            "--no-cache",
+        ])
+        .output()
+        .expect("run build");
+    assert_eq!(b.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&b.stderr));
+    let b_out = String::from_utf8_lossy(&b.stdout);
+    assert!(b_out.contains("\"status\": \"built\"") && b_out.contains("\"sha256\":"), "got: {}", b_out);
+    let run_elf = Command::new(&elf).status().expect("exec built elf");
+    assert_eq!(run_elf.code(), Some(42));
+
+    // run
+    let r = Command::new(wordc_bin())
+        .args(["run", valid.to_str().unwrap(), "--no-cache"])
+        .output()
+        .expect("run wordc run");
+    assert_eq!(r.status.code(), Some(42));
+
+    // inspect on directory with a broken file MUST exit 2 (fail-closed!)
+    let bad_file = dir.join("broken.word");
+    write_file(&bad_file, "fn broken( { invalid syntax !!!");
+    let ins = Command::new(wordc_bin())
+        .args(["inspect", dir.to_str().unwrap(), "--format=agent"])
+        .output()
+        .expect("run inspect dir");
+    assert_eq!(ins.status.code(), Some(2), "stdout: {}", String::from_utf8_lossy(&ins.stdout));
+    let ins_out = String::from_utf8_lossy(&ins.stdout);
+    assert!(ins_out.contains("\"ok\": false"), "got: {}", ins_out);
+    assert!(ins_out.contains("\"parse_errors\": [{"), "got: {}", ins_out);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ws_verify_cache_reuse_and_abi_isolation() {
+    let dir = temp_dir("ws_verify");
+    create_sample_workspace(&dir);
+
+    // Cold ws verify (jobs=2)
+    let cold = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "verify",
+            dir.to_str().unwrap(),
+            "--jobs=2",
+            "--format=agent",
+        ])
+        .output()
+        .expect("run cold ws verify");
+    assert_eq!(cold.status.code(), Some(0), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&cold.stdout), String::from_utf8_lossy(&cold.stderr));
+    let cold_out = String::from_utf8_lossy(&cold.stdout);
+    assert!(cold_out.contains("\"ok\": true"), "got: {}", cold_out);
+    assert!(cold_out.contains("\"crates_verified\": 4"), "got: {}", cold_out);
+    assert!(cold_out.contains("\"cache_hits\": 0"), "got: {}", cold_out);
+
+    // Warm ws verify -> 100% cache hits!
+    let warm = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "verify",
+            dir.to_str().unwrap(),
+            "--jobs=2",
+            "--format=agent",
+        ])
+        .output()
+        .expect("run warm ws verify");
+    assert_eq!(warm.status.code(), Some(0));
+    let warm_out = String::from_utf8_lossy(&warm.stdout);
+    assert!(warm_out.contains("\"functions_verified\": 6"), "got: {}", warm_out);
+    assert!(warm_out.contains("\"cache_hits\": 6"), "got: {}", warm_out);
+
+    // Edit private function body in core-types WITHOUT changing its public ABI!
+    write_file(
+        &dir.join("crates/core-types/src/lib.word"),
+        r#"pub const BASE_OFFSET: i64 = 10
+
+pub struct Pair {
+    a: i64,
+    b: i64,
+}
+
+pub enum Status {
+    Ok = 0,
+    Err = 1,
+}
+
+fn private_bump(x: i64) -> i64
+  req x >= 0 && x <= 1000
+  ens ret == x + 1
+{
+  let tmp: i64 = x + 2
+  ret tmp - 1
+}
+
+pub fn bump_sum(x: i64, y: i64) -> i64
+  req x >= 0 && x <= 1000 && y >= 0 && y <= 1000
+  ens ret == x + y + 1
+{
+  let px: i64 = private_bump(x)
+  ret px + y
+}
+"#,
+    );
+
+    // Only private_bump (1 fn) should miss cache; all 5 other fns across core-types/math-lib/io-svc/uni-app hit cache!
+    let inc = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "verify",
+            dir.to_str().unwrap(),
+            "--jobs=2",
+            "--format=agent",
+        ])
+        .output()
+        .expect("run incremental ws verify");
+    assert_eq!(inc.status.code(), Some(0));
+    let inc_out = String::from_utf8_lossy(&inc.stdout);
+    assert!(inc_out.contains("\"functions_verified\": 6"), "got: {}", inc_out);
+    assert!(inc_out.contains("\"cache_hits\": 5"), "expected 5/6 cache hits after private body edit, got: {}", inc_out);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ws_build_multi_target_fanout_and_dce() {
+    let dir = temp_dir("ws_build");
+    create_sample_workspace(&dir);
+    let out_dir = dir.join("dist");
+
+    let build = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "build",
+            dir.to_str().unwrap(),
+            "--crate=uni-app",
+            "--release",
+            "--target=linux-x64,wasm32,baremetal-x64",
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--jobs=2",
+            "--format=agent",
+        ])
+        .output()
+        .expect("run ws build");
+    assert_eq!(
+        build.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let out = String::from_utf8_lossy(&build.stdout);
+    assert!(out.contains("\"ok\": true"), "got: {}", out);
+    assert!(out.contains("\"target\": \"linux-x64\""), "got: {}", out);
+    assert!(out.contains("\"target\": \"wasm32\""), "got: {}", out);
+    assert!(out.contains("\"target\": \"baremetal-x64\""), "got: {}", out);
+    assert!(out.contains("\"dce_removed_fns\": 1"), "expected unused_dead_helper removed by DCE, got: {}", out);
+    assert!(out.contains("\"sha256\":"), "got: {}", out);
+
+    // Execute the compiled Linux PIE binary -> must exit 42!
+    let elf_path = out_dir.join("uni-app");
+    let status = Command::new(&elf_path).status().expect("exec uni-app elf");
+    assert_eq!(status.code(), Some(42));
+
+    // Verify WASM magic header
+    let wasm_bytes = fs::read(out_dir.join("uni-app.wasm")).expect("read uni-app.wasm");
+    assert!(wasm_bytes.starts_with(b"\0asm\x01\0\0\0"));
+
+    // Verify bare-metal flat binary is non-empty
+    let bm_bytes = fs::read(out_dir.join("uni-app.bin")).expect("read uni-app.bin");
+    assert!(!bm_bytes.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ws_inspect_compact_no_duplicated_imports() {
+    let dir = temp_dir("ws_inspect");
+    create_sample_workspace(&dir);
+
+    let ins = Command::new(wordc_bin())
+        .args(["ws", "inspect", dir.to_str().unwrap(), "--compact", "--format=agent"])
+        .output()
+        .expect("run ws inspect --compact");
+    assert_eq!(ins.status.code(), Some(0));
+    let out = String::from_utf8_lossy(&ins.stdout);
+    assert!(out.contains("\"mode\": \"workspace_dag_compact\""), "got: {}", out);
+    assert!(out.contains("\"abi_hash\":"), "got: {}", out);
+    // `private_bump` is private and MUST NOT appear in public inspect projection!
+    assert!(!out.contains("private_bump"), "private fn leaked into ws inspect: {}", out);
+    // `bump_sum` should appear ONLY ONCE (in core-types, NOT duplicated into math-lib or uni-app!)
+    assert_eq!(out.matches("pub fn bump_sum").count(), 1, "got: {}", out);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ws_audit_clean_and_violation_exit_3() {
+    let dir = temp_dir("ws_audit");
+    create_sample_workspace(&dir);
+
+    // Clean audit -> exit 0
+    let ok_audit = Command::new(wordc_bin())
+        .args(["ws", "audit", dir.to_str().unwrap(), "--format=agent"])
+        .output()
+        .expect("run clean ws audit");
+    assert_eq!(ok_audit.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&ok_audit.stdout));
+    let ok_out = String::from_utf8_lossy(&ok_audit.stdout);
+    assert!(ok_out.contains("\"ok\": true") && ok_out.contains("\"pure\": true"), "got: {}", ok_out);
+
+    // Violate capability budget: pure `math-lib` calls `io.println`!
+    write_file(
+        &dir.join("crates/math-lib/src/lib.word"),
+        r#"use core_types::{BASE_OFFSET, Pair, bump_sum}
+
+pub fn compute_score(x: i64, y: i64) -> i64
+  eff { io }
+  req x >= 0 && x <= 100 && y >= 0 && y <= 100
+  ens ret >= 10 && ret <= 220
+{
+  io.println(x)
+  let p: Pair = Pair { a: x, b: y }
+  let s: i64 = bump_sum(p.a, p.b)
+  ret s + BASE_OFFSET
+}
+"#,
+    );
+
+    // `ws audit` MUST exit 3!
+    let bad_audit = Command::new(wordc_bin())
+        .args(["ws", "audit", dir.to_str().unwrap(), "--format=agent"])
+        .output()
+        .expect("run failing ws audit");
+    assert_eq!(
+        bad_audit.status.code(),
+        Some(3),
+        "stdout: {}",
+        String::from_utf8_lossy(&bad_audit.stdout)
+    );
+    let bad_out = String::from_utf8_lossy(&bad_audit.stdout);
+    assert!(bad_out.contains("\"ok\": false") && bad_out.contains("E_CAP_BUDGET_EXCEEDED"), "got: {}", bad_out);
+
+    // `ws verify` MUST ALSO exit 3 on capability budget violation!
+    let bad_ver = Command::new(wordc_bin())
+        .args(["ws", "verify", dir.to_str().unwrap(), "--no-cache", "--format=agent"])
+        .output()
+        .expect("run failing ws verify");
+    assert_eq!(
+        bad_ver.status.code(),
+        Some(3),
+        "stdout: {}",
+        String::from_utf8_lossy(&bad_ver.stdout)
+    );
+    let ver_out = String::from_utf8_lossy(&bad_ver.stdout);
+    assert!(ver_out.contains("E_CAP_BUDGET_EXCEEDED"), "got: {}", ver_out);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ws_parallel_merge_clean_and_conflict() {
+    let dir = temp_dir("ws_merge");
+    let base = dir.join("base");
+    let agent_a = dir.join("agent_a");
+    let agent_b = dir.join("agent_b");
+    let merged = dir.join("merged");
+
+    for d in [&base, &agent_a, &agent_b] {
+        create_sample_workspace(d);
+    }
+
+    // Agent A adds a new pub fn in math-lib/src/lib.word
+    write_file(
+        &agent_a.join("crates/math-lib/src/lib.word"),
+        r#"use core_types::{BASE_OFFSET, Pair, bump_sum}
+
+pub fn compute_score(x: i64, y: i64) -> i64
+  req x >= 0 && x <= 100 && y >= 0 && y <= 100
+  ens ret >= 10 && ret <= 220
+{
+  let p: Pair = Pair { a: x, b: y }
+  let s: i64 = bump_sum(p.a, p.b)
+  ret s + BASE_OFFSET
+}
+
+pub fn unused_dead_helper(z: i64) -> i64
+  req z >= 0 && z <= 100
+  ens ret == z + 1
+{
+  ret z + 1
+}
+
+pub fn agent_a_fn(k: i64) -> i64
+  req k >= 0 && k <= 50
+  ens ret == k + 5
+{
+  ret k + 5
+}
+"#,
+    );
+
+    // Agent B modifies a DIFFERENT fn in math-lib/src/lib.word AND adds a new source file in core-types!
+    write_file(
+        &agent_b.join("crates/math-lib/src/lib.word"),
+        r#"use core_types::{BASE_OFFSET, Pair, bump_sum}
+
+pub fn compute_score(x: i64, y: i64) -> i64
+  req x >= 0 && x <= 100 && y >= 0 && y <= 100
+  ens ret >= 10 && ret <= 220
+{
+  let p: Pair = Pair { a: x, b: y }
+  let s: i64 = bump_sum(p.a, p.b)
+  ret s + BASE_OFFSET
+}
+
+pub fn unused_dead_helper(z: i64) -> i64
+  req z >= 0 && z <= 100
+  ens ret == z + 2
+{
+  ret z + 2
+}
+"#,
+    );
+    write_file(
+        &agent_b.join("crates/core-types/src/extra.word"),
+        r#"pub fn extra_helper(x: i64) -> i64
+  req x >= 0 && x <= 100
+  ens ret == x + x
+{
+  ret x + x
+}
+"#,
+    );
+
+    let ok_merge = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "parallel-merge",
+            base.to_str().unwrap(),
+            agent_a.to_str().unwrap(),
+            agent_b.to_str().unwrap(),
+            "-o",
+            merged.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run ws parallel-merge");
+    assert_eq!(
+        ok_merge.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok_merge.stdout),
+        String::from_utf8_lossy(&ok_merge.stderr)
+    );
+    let ok_out = String::from_utf8_lossy(&ok_merge.stdout);
+    assert!(ok_out.contains("\"status\": \"merged_and_proven\""), "got: {}", ok_out);
+    assert!(merged.join("crates/core-types/src/extra.word").is_file());
+    let merged_math = fs::read_to_string(merged.join("crates/math-lib/src/lib.word")).unwrap();
+    assert!(merged_math.contains("agent_a_fn") && merged_math.contains("ret z + 2"));
+
+    // Now test same-symbol conflict -> MUST exit 1 with E_MERGE_CONFLICT + file:symbol!
+    write_file(
+        &agent_a.join("crates/math-lib/src/lib.word"),
+        r#"use core_types::{BASE_OFFSET, Pair, bump_sum}
+
+pub fn compute_score(x: i64, y: i64) -> i64
+  req x >= 0 && x <= 100 && y >= 0 && y <= 100
+  ens ret >= 10 && ret <= 220
+{
+  let p: Pair = Pair { a: x, b: y }
+  let s: i64 = bump_sum(p.a, p.b)
+  ret s + BASE_OFFSET
+}
+
+pub fn unused_dead_helper(z: i64) -> i64
+  req z >= 0 && z <= 100
+  ens ret == z + 3
+{
+  ret z + 3
+}
+"#,
+    );
+    let merged_conflict = dir.join("merged_conflict");
+    let conflict = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "parallel-merge",
+            base.to_str().unwrap(),
+            agent_a.to_str().unwrap(),
+            agent_b.to_str().unwrap(),
+            "-o",
+            merged_conflict.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run conflicting ws parallel-merge");
+    assert_eq!(conflict.status.code(), Some(1));
+    let c_out = String::from_utf8_lossy(&conflict.stdout);
+    assert!(c_out.contains("\"code\": \"E_MERGE_CONFLICT\""), "got: {}", c_out);
+    assert!(
+        c_out.contains("crates/math-lib/src/lib.word:unused_dead_helper"),
+        "expected file:symbol in conflicts, got: {}",
+        c_out
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_single_file_parallel_merge_and_parse_vs_proof_exit_codes() {
+    let dir = temp_dir("single_merge_codes");
+    let base = dir.join("base.word");
+    let a = dir.join("a.word");
+    let b = dir.join("b.word");
+    let out = dir.join("merged.word");
+
+    write_file(
+        &base,
+        r#"fn f1(x: i64) -> i64
+  req x >= 0 && x <= 10
+  ens ret >= 0
+{
+  ret x
+}
+
+fn f2(y: i64) -> i64
+  req y >= 0 && y <= 10
+  ens ret >= 0
+{
+  ret y
+}
+"#,
+    );
+    write_file(
+        &a,
+        r#"fn f1(x: i64) -> i64
+  req x >= 0 && x <= 10
+  ens ret >= 1
+{
+  ret x + 1
+}
+
+fn f2(y: i64) -> i64
+  req y >= 0 && y <= 10
+  ens ret >= 0
+{
+  ret y
+}
+"#,
+    );
+    write_file(
+        &b,
+        r#"fn f1(x: i64) -> i64
+  req x >= 0 && x <= 10
+  ens ret >= 0
+{
+  ret x
+}
+
+fn f2(y: i64) -> i64
+  req y >= 0 && y <= 10
+  ens ret >= 2
+{
+  ret y + 2
+}
+"#,
+    );
+
+    let m = Command::new(wordc_bin())
+        .current_dir(&dir)
+        .args([
+            "parallel-merge",
+            base.to_str().unwrap(),
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run single-file parallel-merge");
+    assert_eq!(m.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&m.stdout));
+    let m_out = String::from_utf8_lossy(&m.stdout);
+    assert!(m_out.contains("\"status\": \"merged_and_proven\""), "got: {}", m_out);
+
+    // Parse error -> exit 2 with RFC 8259 escaped JSON
+    let parse_bad = dir.join("bad_syntax.word");
+    write_file(&parse_bad, "fn broken(\"unterminated");
+    let p_res = Command::new(wordc_bin())
+        .args(["verify", parse_bad.to_str().unwrap(), "--format=agent"])
+        .output()
+        .expect("run parse error verify");
+    assert_eq!(p_res.status.code(), Some(2));
+    let p_out = String::from_utf8_lossy(&p_res.stdout);
+    assert!(p_out.contains("\"ok\": false") && p_out.contains("\"code\": \"E_PARSE\""), "got: {}", p_out);
+    // Ensure zero raw unescaped control chars in single-line JSON output
+    let trimmed = p_out.trim();
+    assert!(!trimmed.chars().any(|c| (c as u32) < 0x20), "unescaped control char in JSON: {:?}", trimmed);
+
+    // Proof error -> exit 1
+    let proof_bad = dir.join("bad_proof.word");
+    write_file(&proof_bad, "fn bad_div(x: i64) -> i64 { ret 10 / x }");
+    let pr_res = Command::new(wordc_bin())
+        .args(["verify", proof_bad.to_str().unwrap(), "--format=agent", "--no-cache"])
+        .output()
+        .expect("run proof error verify");
+    assert_eq!(pr_res.status.code(), Some(1));
+    let pr_out = String::from_utf8_lossy(&pr_res.stdout);
+    assert!(pr_out.contains("\"ok\": false") && pr_out.contains("E_DIV_BY_ZERO"), "got: {}", pr_out);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ws_verify_single_crate_filter_and_transitive_audit_violation() {
+    let dir = temp_dir("ws_filter_transitive");
+    create_sample_workspace(&dir);
+
+    // `ws verify --crate=math-lib` should verify only core-types + math-lib (2 crates)
+    let sub = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "verify",
+            dir.to_str().unwrap(),
+            "--crate=math-lib",
+            "--format=agent",
+            "--no-cache",
+        ])
+        .output()
+        .expect("run ws verify --crate=math-lib");
+    assert_eq!(sub.status.code(), Some(0));
+    let sub_out = String::from_utf8_lossy(&sub.stdout);
+    assert!(sub_out.contains("\"crates_verified\": 2"), "got: {}", sub_out);
+
+    // Now make pure `math-lib` depend on `io-svc` and call `log_value` -> transitive `io` violation!
+    write_file(
+        &dir.join("crates/math-lib/Word.toml"),
+        r#"[package]
+name = "math-lib"
+kind = "lib"
+targets = ["linux-x64"]
+allowed_effects = []
+deps = ["core-types", "io-svc"]
+"#,
+    );
+    write_file(
+        &dir.join("crates/math-lib/src/lib.word"),
+        r#"use io_svc::log_value
+
+pub fn compute_score(x: i64, y: i64) -> i64
+  req x >= 0 && x <= 100 && y >= 0 && y <= 100
+  ens ret >= 10 && ret <= 220
+{
+  ret log_value(x)
+}
+"#,
+    );
+
+    let audit = Command::new(wordc_bin())
+        .args(["ws", "audit", dir.to_str().unwrap(), "--format=agent"])
+        .output()
+        .expect("run transitive ws audit");
+    assert_eq!(audit.status.code(), Some(3), "stdout: {}", String::from_utf8_lossy(&audit.stdout));
+    let a_out = String::from_utf8_lossy(&audit.stdout);
+    assert!(a_out.contains("\"code\": \"E_CAP_BUDGET_EXCEEDED\""), "got: {}", a_out);
+    assert!(a_out.contains("\"via_callee\": \"io-svc::io_svc__log_value\""), "expected transitive callee provenance, got: {}", a_out);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ws_build_apple_macos_arm64_preserves_uncalled_pub_fn_and_lib_crate() {
+    let dir = temp_dir("ws_apple_pub_fn");
+    write_file(
+        &dir.join("Word.toml"),
+        r#"[workspace]
+members = ["crates/*"]
+"#,
+    );
+    // Pure library crate with multiple pub fns + a private dead fn
+    write_file(
+        &dir.join("crates/apple-core/Word.toml"),
+        r#"[package]
+name = "apple-core"
+kind = "lib"
+targets = ["macos-arm64", "ios-arm64"]
+allowed_effects = []
+"#,
+    );
+    write_file(
+        &dir.join("crates/apple-core/src/lib.word"),
+        r#"pub const MAGIC_NUM: i64 = 7
+
+fn dead_private_helper(x: i64) -> i64
+  req x >= 0 && x <= 10
+  ens ret == x + 1
+{
+  ret x + 1
+}
+
+pub fn exported_add(a: i64, b: i64) -> i64
+  req a >= 0 && a <= 100 && b >= 0 && b <= 100
+  ens ret == a + b + 7
+{
+  ret a + b + MAGIC_NUM
+}
+
+pub fn exported_uncalled_api(n: i64) -> i64
+  req n >= 0 && n <= 100
+  ens ret == n * 2
+{
+  ret n + n
+}
+"#,
+    );
+
+    // 1. Auto-fallback build for lib-only workspace on macos-arm64,ios-arm64
+    let lib_out = dir.join("dist_lib");
+    let lib_build = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "build",
+            dir.to_str().unwrap(),
+            "--target=macos-arm64,ios-arm64",
+            "-o",
+            lib_out.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run ws build apple lib fallback");
+    assert_eq!(
+        lib_build.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&lib_build.stdout),
+        String::from_utf8_lossy(&lib_build.stderr)
+    );
+    let lib_json = String::from_utf8_lossy(&lib_build.stdout);
+    assert!(lib_json.contains("\"ok\": true"), "got: {}", lib_json);
+    assert!(lib_json.contains("\"dce_removed_fns\": 1"), "expected only dead_private_helper removed, got: {}", lib_json);
+
+    let mac_o = fs::read(lib_out.join("apple-core.macos.arm64.o")).expect("read macos .o");
+    assert_eq!(&mac_o[0..4], &0xFEED_FACFu32.to_le_bytes(), "valid Mach-O 64 magic");
+    assert!(
+        mac_o.windows(b"_apple_core__exported_add\0".len()).any(|w| w == b"_apple_core__exported_add\0"),
+        "Mach-O .o must export _apple_core__exported_add"
+    );
+    assert!(
+        mac_o.windows(b"_apple_core__exported_uncalled_api\0".len()).any(|w| w == b"_apple_core__exported_uncalled_api\0"),
+        "Mach-O .o must preserve uncalled _apple_core__exported_uncalled_api"
+    );
+    assert!(
+        !mac_o.windows(b"_apple_core__dead_private_helper\0".len()).any(|w| w == b"_apple_core__dead_private_helper\0"),
+        "Mach-O .o must still DCE dead private helper"
+    );
+
+    let mac_h = fs::read_to_string(lib_out.join("apple-core.macos.arm64.h")).expect("read macos .h");
+    assert!(mac_h.contains("apple_core__exported_add"), "header missing exported_add: {}", mac_h);
+    assert!(mac_h.contains("apple_core__exported_uncalled_api"), "header missing exported_uncalled_api: {}", mac_h);
+    assert!(mac_h.contains("apple_core__MAGIC_NUM"), "header missing MAGIC_NUM: {}", mac_h);
+
+    let ios_o = fs::read(lib_out.join("apple-core.ios.arm64.o")).expect("read ios .o");
+    assert_eq!(&ios_o[0..4], &0xFEED_FACFu32.to_le_bytes());
+
+    // 2. Also add a `bin` crate with `main` AND an uncalled `pub fn`, verify BOTH are preserved in macos-arm64 .o & .h!
+    write_file(
+        &dir.join("crates/apple-app/Word.toml"),
+        r#"[package]
+name = "apple-app"
+kind = "bin"
+targets = ["macos-arm64"]
+allowed_effects = []
+deps = ["apple-core"]
+"#,
+    );
+    write_file(
+        &dir.join("crates/apple-app/src/main.word"),
+        r#"use apple_core::exported_add
+
+pub fn swift_bridge_callback(x: i64) -> i64
+  req x >= 0 && x <= 50
+  ens ret == x + 10
+{
+  ret x + 10
+}
+
+pub fn main() -> i64 {
+  ret exported_add(10, 25)
+}
+"#,
+    );
+
+    let bin_out = dir.join("dist_bin");
+    let bin_build = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "build",
+            dir.to_str().unwrap(),
+            "--crate=apple-app",
+            "--target=macos-arm64",
+            "-o",
+            bin_out.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run ws build apple bin");
+    assert_eq!(
+        bin_build.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&bin_build.stdout),
+        String::from_utf8_lossy(&bin_build.stderr)
+    );
+    let bin_o = fs::read(&bin_out).expect("read bin macos .o");
+    assert!(
+        bin_o.windows(b"_main\0".len()).any(|w| w == b"_main\0"),
+        "bin .o must export _main"
+    );
+    assert!(
+        bin_o.windows(b"_apple_app__swift_bridge_callback\0".len()).any(|w| w == b"_apple_app__swift_bridge_callback\0"),
+        "bin .o must preserve uncalled pub fn _apple_app__swift_bridge_callback"
+    );
+    assert!(
+        bin_o.windows(b"_apple_core__exported_uncalled_api\0".len()).any(|w| w == b"_apple_core__exported_uncalled_api\0"),
+        "bin .o must preserve dependency pub fn _apple_core__exported_uncalled_api"
+    );
+    let mut bin_h_path = bin_out.clone();
+    bin_h_path.set_extension("h");
+    let bin_h = fs::read_to_string(&bin_h_path).expect("read bin .h");
+    assert!(bin_h.contains("apple_app__swift_bridge_callback"), "bin .h missing pub fn: {}", bin_h);
+    assert!(bin_h.contains("main(void)"), "bin .h missing main: {}", bin_h);
+
+    // 3. Explicit --crate=<lib> on macos-arm64 succeeds even when a bin crate exists!
+    let explicit_lib_out = dir.join("dist_explicit_lib.o");
+    let explicit_lib = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "build",
+            dir.to_str().unwrap(),
+            "--crate=apple-core",
+            "--target=macos-arm64",
+            "-o",
+            explicit_lib_out.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run explicit lib build");
+    assert_eq!(
+        explicit_lib.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&explicit_lib.stdout),
+        String::from_utf8_lossy(&explicit_lib.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ws_parallel_merge_verifies_all_8_targets_and_eff_comments() {
+    let dir = temp_dir("ws_merge_8targets");
+    let base = dir.join("base");
+    let agent_a = dir.join("agent_a");
+    let agent_b = dir.join("agent_b");
+
+    // 1. Multi-target crate declaring BOTH linux-x64 and macos-arm64 where Agent A introduces
+    //    `io.println` (valid on linux-x64, FORBIDDEN on macos-arm64!) -> MUST fail verification!
+    for d in [&base, &agent_a, &agent_b] {
+        write_file(
+            &d.join("Word.toml"),
+            r#"[workspace]
+members = ["crates/*"]
+"#,
+        );
+        write_file(
+            &d.join("crates/multi/Word.toml"),
+            r#"[package]
+name = "multi"
+kind = "lib"
+targets = ["linux-x64", "macos-arm64"]
+allowed_effects = ["io"]
+"#,
+        );
+        write_file(
+            &d.join("crates/multi/src/lib.word"),
+            r#"pub fn f1(x: i64) -> i64
+  req x >= 0 && x <= 100
+  ens ret == x + 1
+{
+  ret x + 1
+}
+
+pub fn f2(y: i64) -> i64
+  req y >= 0 && y <= 100
+  ens ret == y + 2
+{
+  ret y + 2
+}
+"#,
+        );
+    }
+
+    // Agent A modifies f1 to call io.println (with `//` line comments after `eff { io }` too!)
+    write_file(
+        &agent_a.join("crates/multi/src/lib.word"),
+        r#"pub fn f1(x: i64) -> i64
+  eff { io } // line comment after eff
+  // another comment before req
+  req x >= 0 && x <= 100
+  ens ret == x + 1
+{
+  io.println(x)
+  ret x + 1
+}
+
+pub fn f2(y: i64) -> i64
+  req y >= 0 && y <= 100
+  ens ret == y + 2
+{
+  ret y + 2
+}
+"#,
+    );
+    // Agent B modifies f2 cleanly
+    write_file(
+        &agent_b.join("crates/multi/src/lib.word"),
+        r#"pub fn f1(x: i64) -> i64
+  req x >= 0 && x <= 100
+  ens ret == x + 1
+{
+  ret x + 1
+}
+
+pub fn f2(y: i64) -> i64
+  req y >= 0 && y <= 100
+  ens ret == y + 3
+{
+  ret y + 3
+}
+"#,
+    );
+
+    let merged_fail = dir.join("merged_fail");
+    let fail_res = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "parallel-merge",
+            base.to_str().unwrap(),
+            agent_a.to_str().unwrap(),
+            agent_b.to_str().unwrap(),
+            "-o",
+            merged_fail.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run ws parallel-merge secondary target fail");
+    assert_eq!(
+        fail_res.status.code(),
+        Some(1),
+        "expected failure on secondary target macos-arm64! stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fail_res.stdout),
+        String::from_utf8_lossy(&fail_res.stderr)
+    );
+    let fail_out = String::from_utf8_lossy(&fail_res.stdout);
+    assert!(
+        fail_out.contains("E_TARGET_UNSUPPORTED") && fail_out.contains("macos-arm64"),
+        "expected E_TARGET_UNSUPPORTED on macos-arm64, got: {}",
+        fail_out
+    );
+    // Also verify comment after `eff { io }` did NOT truncate f1 during merge!
+    let merged_src = fs::read_to_string(merged_fail.join("crates/multi/src/lib.word")).unwrap();
+    assert!(
+        merged_src.contains("io.println(x)") && merged_src.contains("ret y + 3"),
+        "eff comment must not truncate merged fn body! got:\n{}",
+        merged_src
+    );
+
+    // 2. Now restrict crate targets to `["windows-x64", "linux-arm64"]` (neither was in the old 3-target list!)
+    //    and make Agent A's edit pure -> MUST verify on BOTH targets and return merged_and_proven!
+    for d in [&base, &agent_a, &agent_b] {
+        write_file(
+            &d.join("crates/multi/Word.toml"),
+            r#"[package]
+name = "multi"
+kind = "lib"
+targets = ["windows-x64", "linux-arm64"]
+allowed_effects = []
+"#,
+        );
+    }
+    write_file(
+        &agent_a.join("crates/multi/src/lib.word"),
+        r#"pub fn f1(x: i64) -> i64
+  req x >= 0 && x <= 100
+  ens ret == x + 5
+{
+  ret x + 5
+}
+
+pub fn f2(y: i64) -> i64
+  req y >= 0 && y <= 100
+  ens ret == y + 2
+{
+  ret y + 2
+}
+"#,
+    );
+
+    let merged_ok = dir.join("merged_ok");
+    let ok_res = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "parallel-merge",
+            base.to_str().unwrap(),
+            agent_a.to_str().unwrap(),
+            agent_b.to_str().unwrap(),
+            "-o",
+            merged_ok.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run ws parallel-merge windows+arm64");
+    assert_eq!(
+        ok_res.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok_res.stdout),
+        String::from_utf8_lossy(&ok_res.stderr)
+    );
+    let ok_out = String::from_utf8_lossy(&ok_res.stdout);
+    assert!(ok_out.contains("\"status\": \"merged_and_proven\""), "got: {}", ok_out);
+    assert!(ok_out.contains("\"crates_verified\": 1"), "got: {}", ok_out);
+
+    // 3. Crate with 0 supported targets (`targets = []`) MUST fail-closed (exit 2) and NEVER report merged_and_proven!
+    for d in [&base, &agent_a, &agent_b] {
+        write_file(
+            &d.join("crates/multi/Word.toml"),
+            r#"[package]
+name = "multi"
+kind = "lib"
+targets = []
+allowed_effects = []
+"#,
+        );
+    }
+    let merged_zero = dir.join("merged_zero");
+    let zero_res = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "parallel-merge",
+            base.to_str().unwrap(),
+            agent_a.to_str().unwrap(),
+            agent_b.to_str().unwrap(),
+            "-o",
+            merged_zero.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run ws parallel-merge zero targets");
+    assert_eq!(
+        zero_res.status.code(),
+        Some(2),
+        "expected fail-closed exit 2 for 0-target crate! stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&zero_res.stdout),
+        String::from_utf8_lossy(&zero_res.stderr)
+    );
+    let zero_out = String::from_utf8_lossy(&zero_res.stdout);
+    assert!(zero_out.contains("\"ok\": false"), "got: {}", zero_out);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_space_separated_format_agent_parse_line_col_and_inspect_human() {
+    let dir = temp_dir("opus4_cli_polish");
+
+    // 1. Space-separated `--format agent` on unknown flag (single-file AND ws) MUST emit valid JSON!
+    let bad_single = Command::new(wordc_bin())
+        .args(["verify", "foo.word", "--bogus-unknown", "--format", "agent"])
+        .output()
+        .expect("run single-file unknown flag with --format agent");
+    assert_eq!(bad_single.status.code(), Some(2));
+    let bs_out = String::from_utf8_lossy(&bad_single.stdout);
+    assert!(bs_out.contains("\"ok\": false") && bs_out.contains("\"code\": \"E_CLI_USAGE\""), "got: {}", bs_out);
+
+    let bad_ws = Command::new(wordc_bin())
+        .args(["ws", "verify", "--bogus-ws-flag", "--format", "agent"])
+        .output()
+        .expect("run ws unknown flag with --format agent");
+    assert_eq!(bad_ws.status.code(), Some(2));
+    let bw_out = String::from_utf8_lossy(&bad_ws.stdout);
+    assert!(bw_out.contains("\"ok\": false") && bw_out.contains("\"code\": \"E_CLI_USAGE\""), "got: {}", bw_out);
+
+    // Unknown target error must mention all 8 targets (including macos-arm64 & windows-x64)
+    let bad_target = Command::new(wordc_bin())
+        .args(["ws", "verify", "--target=bogus-arch", "--format", "agent"])
+        .output()
+        .expect("run ws unknown target");
+    assert_eq!(bad_target.status.code(), Some(2));
+    let bt_out = String::from_utf8_lossy(&bad_target.stdout);
+    assert!(bt_out.contains("macos-arm64") && bt_out.contains("windows-x64") && bt_out.contains("ios-arm64"), "expected 8-target hint, got: {}", bt_out);
+
+    // 2. Parse error MUST populate non-null `line` and `col` + actionable `fix_hint` in JSON!
+    let parse_bad = dir.join("syntax_err.word");
+    write_file(&parse_bad, "fn ok_line() -> i64 {\n  ret 1\n}\nfn broken( { !!!\n");
+    let pe = Command::new(wordc_bin())
+        .args(["verify", parse_bad.to_str().unwrap(), "--format", "agent"])
+        .output()
+        .expect("run parse error");
+    assert_eq!(pe.status.code(), Some(2));
+    let pe_out = String::from_utf8_lossy(&pe.stdout);
+    assert!(pe_out.contains("\"code\": \"E_PARSE\""), "got: {}", pe_out);
+    assert!(pe_out.contains("\"line\": 4"), "expected non-null line: 4, got: {}", pe_out);
+    assert!(!pe_out.contains("\"col\": null"), "expected non-null col, got: {}", pe_out);
+    assert!(!pe_out.contains("\"fix_hint\": null"), "expected non-null fix_hint, got: {}", pe_out);
+
+    // 3. `inspect --format=human` prints human-readable contract summary (not raw JSON!)
+    let good = dir.join("contract.word");
+    write_file(
+        &good,
+        r#"pub const LIMIT: i64 = 100
+pub struct Vec2 { x: i64, y: i64 }
+pub fn clamp_add(a: i64, b: i64) -> i64
+  req a >= 0 && a <= 50 && b >= 0 && b <= 50
+  ens ret == a + b
+{
+  ret a + b
+}
+"#,
+    );
+    let hum = Command::new(wordc_bin())
+        .args(["inspect", good.to_str().unwrap(), "--format=human"])
+        .output()
+        .expect("run inspect --format=human");
+    assert_eq!(hum.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&hum.stderr));
+    let hum_out = String::from_utf8_lossy(&hum.stdout);
+    assert!(hum_out.contains("CONTRACT SUMMARY"), "expected human summary header, got: {}", hum_out);
+    assert!(hum_out.contains("pub fn clamp_add("), "expected fn signature, got: {}", hum_out);
+    assert!(hum_out.contains("pub const LIMIT: i64 = 100"), "expected const, got: {}", hum_out);
+    assert!(hum_out.contains("pub struct Vec2"), "expected struct, got: {}", hum_out);
+    assert!(!hum_out.trim_start().starts_with('{'), "human mode must not emit raw JSON: {}", hum_out);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_inspect_unreadable_dir_exits_4_and_ignores_symlink_loop() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = temp_dir("inspect_unreadable_and_symlink");
+
+    // 1. Unreadable directory (`chmod 000`) MUST fail-closed with E_IO and exit 4 (NEVER exit 0!)
+    let unreadable = dir.join("no_read");
+    fs::create_dir_all(&unreadable).expect("create unreadable dir");
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+    let res = Command::new(wordc_bin())
+        .args(["inspect", unreadable.to_str().unwrap()])
+        .output()
+        .expect("run wordc inspect on unreadable dir");
+
+    // Restore perms immediately so cleanup always succeeds even if assertions fail.
+    let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755));
+
+    assert_eq!(
+        res.status.code(),
+        Some(4),
+        "unreadable dir must exit 4! stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&res.stdout),
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let out = String::from_utf8_lossy(&res.stdout);
+    assert!(
+        out.contains("\"ok\": false") && out.contains("\"code\": \"E_IO\""),
+        "expected JSON E_IO error, got: {}",
+        out
+    );
+
+    // 2. Self-referential symlink loop inside an inspectable directory MUST NOT hang!
+    let loop_dir = dir.join("loop_dir");
+    fs::create_dir_all(&loop_dir).expect("create loop_dir");
+    write_file(
+        &loop_dir.join("ok.word"),
+        "pub fn one() -> i64\n  ens ret == 1\n{\n  ret 1\n}\n",
+    );
+    symlink(&loop_dir, loop_dir.join("self_link")).expect("create self symlink");
+
+    let loop_res = Command::new(wordc_bin())
+        .args(["inspect", loop_dir.to_str().unwrap()])
+        .output()
+        .expect("run wordc inspect with symlink loop");
+    assert_eq!(
+        loop_res.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&loop_res.stdout),
+        String::from_utf8_lossy(&loop_res.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_parallel_merge_header_deletion_does_not_corrupt_prefix_match() {
+    let dir = temp_dir("merge_header_prefix");
+    let base = dir.join("base.word");
+    let a = dir.join("a.word");
+    let b = dir.join("b.word");
+    let merged = dir.join("merged.word");
+
+    // `use math::foo_extra` appears BEFORE `use math::foo` so naive `replacen("use math::foo", "", 1)`
+    // would corrupt `use math::foo_extra` into `_extra`!
+    write_file(
+        &base,
+        r#"use math::foo_extra
+use math::foo
+
+pub fn f1(x: i64) -> i64
+  req x >= 0 && x <= 10
+  ens ret == x + 1
+{
+  ret x + 1
+}
+
+pub fn f2(y: i64) -> i64
+  req y >= 0 && y <= 10
+  ens ret == y + 2
+{
+  ret y + 2
+}
+"#,
+    );
+    // Agent A deletes `use math::foo` and edits f1
+    write_file(
+        &a,
+        r#"use math::foo_extra
+
+pub fn f1(x: i64) -> i64
+  req x >= 0 && x <= 10
+  ens ret == x + 3
+{
+  ret x + 3
+}
+
+pub fn f2(y: i64) -> i64
+  req y >= 0 && y <= 10
+  ens ret == y + 2
+{
+  ret y + 2
+}
+"#,
+    );
+    // Agent B keeps headers and edits f2
+    write_file(
+        &b,
+        r#"use math::foo_extra
+use math::foo
+
+pub fn f1(x: i64) -> i64
+  req x >= 0 && x <= 10
+  ens ret == x + 1
+{
+  ret x + 1
+}
+
+pub fn f2(y: i64) -> i64
+  req y >= 0 && y <= 10
+  ens ret == y + 4
+{
+  ret y + 4
+}
+"#,
+    );
+
+    let res = Command::new(wordc_bin())
+        .args([
+            "parallel-merge",
+            base.to_str().unwrap(),
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            "-o",
+            merged.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run parallel-merge");
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&res.stdout),
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let merged_src = fs::read_to_string(&merged).expect("read merged.word");
+    assert!(
+        merged_src.lines().any(|l| l.trim() == "use math::foo_extra"),
+        "use math::foo_extra must remain intact! got:\n{}",
+        merged_src
+    );
+    assert!(
+        !merged_src.lines().any(|l| l.trim() == "use math::foo"),
+        "use math::foo must be deleted! got:\n{}",
+        merged_src
+    );
+    assert!(
+        !merged_src.lines().any(|l| l.trim() == "_extra"),
+        "prefix-matching line was corrupted! got:\n{}",
+        merged_src
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ws_parallel_merge_rejects_input_and_output_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("ws_merge_symlinks");
+    let base = dir.join("base");
+    let agent_a = dir.join("agent_a");
+    let agent_b = dir.join("agent_b");
+
+    for d in [&base, &agent_a, &agent_b] {
+        write_file(
+            &d.join("Word.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        );
+        write_file(
+            &d.join("crates/m/Word.toml"),
+            "[package]\nname = \"m\"\nkind = \"lib\"\ntargets = [\"linux-x64\"]\n",
+        );
+        write_file(
+            &d.join("crates/m/src/lib.word"),
+            "pub fn f(x: i64) -> i64\n  req x >= 0 && x <= 10\n  ens ret == x + 1\n{\n  ret x + 1\n}\n",
+        );
+    }
+
+    // 1. Symlink inside output destination (`dst`) MUST be rejected fail-closed (exit 4, E_IO)
+    //    and MUST NOT overwrite the symlink target!
+    let victim = dir.join("victim.txt");
+    write_file(&victim, "DO_NOT_OVERWRITE");
+    let out_symlink_dst = dir.join("out_symlink_dst");
+    fs::create_dir_all(out_symlink_dst.join("crates/m/src")).expect("create out subdirs");
+    symlink(&victim, out_symlink_dst.join("crates/m/src/lib.word")).expect("create dst symlink");
+
+    let dst_res = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "parallel-merge",
+            base.to_str().unwrap(),
+            agent_a.to_str().unwrap(),
+            agent_b.to_str().unwrap(),
+            "-o",
+            out_symlink_dst.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run ws parallel-merge with symlink dst");
+    assert_eq!(
+        dst_res.status.code(),
+        Some(4),
+        "symlink dst must exit 4! stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dst_res.stdout),
+        String::from_utf8_lossy(&dst_res.stderr)
+    );
+    let dst_out = String::from_utf8_lossy(&dst_res.stdout);
+    assert!(dst_out.contains("\"code\": \"E_IO\""), "expected E_IO, got: {}", dst_out);
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "DO_NOT_OVERWRITE",
+        "symlink target file must not be overwritten!"
+    );
+
+    // 2. Symlink inside input tree MUST be rejected fail-closed (exit 4, E_IO)!
+    let secret = dir.join("outside.word");
+    write_file(&secret, "pub fn leak() -> i64 { ret 0 }\n");
+    symlink(&secret, agent_a.join("crates/m/src/evil.word")).expect("create input symlink");
+
+    let out_in_sym = dir.join("out_in_sym");
+    let in_res = Command::new(wordc_bin())
+        .args([
+            "ws",
+            "parallel-merge",
+            base.to_str().unwrap(),
+            agent_a.to_str().unwrap(),
+            agent_b.to_str().unwrap(),
+            "-o",
+            out_in_sym.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run ws parallel-merge with input symlink");
+    assert_eq!(
+        in_res.status.code(),
+        Some(4),
+        "input symlink must exit 4! stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&in_res.stdout),
+        String::from_utf8_lossy(&in_res.stderr)
+    );
+    let in_out = String::from_utf8_lossy(&in_res.stdout);
+    assert!(in_out.contains("\"code\": \"E_IO\""), "expected E_IO, got: {}", in_out);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ws_inspect_human_resource_and_default_json_errors_and_header_collision() {
+    let dir = temp_dir("inspect_res_json_header");
+
+    // 1. `inspect --bogus` and `ws inspect --bogus` MUST emit JSON by default!
+    let bad_ins = Command::new(wordc_bin())
+        .args(["inspect", "--bogus"])
+        .output()
+        .expect("run inspect --bogus");
+    assert_eq!(bad_ins.status.code(), Some(2));
+    let bi_out = String::from_utf8_lossy(&bad_ins.stdout);
+    assert!(
+        bi_out.trim_start().starts_with('{')
+            && bi_out.contains("\"ok\": false")
+            && bi_out.contains("\"code\": \"E_CLI_USAGE\""),
+        "inspect --bogus must emit JSON by default! got stdout: {}\nstderr: {}",
+        bi_out,
+        String::from_utf8_lossy(&bad_ins.stderr)
+    );
+
+    let bad_ws_ins = Command::new(wordc_bin())
+        .args(["ws", "inspect", "--bogus"])
+        .output()
+        .expect("run ws inspect --bogus");
+    assert_eq!(bad_ws_ins.status.code(), Some(2));
+    let bwi_out = String::from_utf8_lossy(&bad_ws_ins.stdout);
+    assert!(
+        bwi_out.trim_start().starts_with('{')
+            && bwi_out.contains("\"ok\": false")
+            && bwi_out.contains("\"code\": \"E_CLI_USAGE\""),
+        "ws inspect --bogus must emit JSON by default! got stdout: {}\nstderr: {}",
+        bwi_out,
+        String::from_utf8_lossy(&bad_ws_ins.stderr)
+    );
+
+    // 2. `ws inspect --format=human` MUST print `pub resource <name> [<states>]`!
+    let ws_dir = dir.join("ws_res");
+    write_file(
+        &ws_dir.join("Word.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    );
+    write_file(
+        &ws_dir.join("crates/rlib/Word.toml"),
+        "[package]\nname = \"rlib\"\nkind = \"lib\"\n",
+    );
+    write_file(
+        &ws_dir.join("crates/rlib/src/lib.word"),
+        r#"pub resource FileHandle [Closed, Open]
+pub fn id(x: i64) -> i64
+  ens ret == x
+{
+  ret x
+}
+"#,
+    );
+    let hum = Command::new(wordc_bin())
+        .args(["ws", "inspect", ws_dir.to_str().unwrap(), "--format=human"])
+        .output()
+        .expect("run ws inspect --format=human");
+    assert_eq!(
+        hum.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&hum.stderr)
+    );
+    let hum_out = String::from_utf8_lossy(&hum.stdout);
+    assert!(
+        hum_out.contains("pub resource FileHandle [Closed, Open]"),
+        "expected pub resource in ws inspect --format=human, got:\n{}",
+        hum_out
+    );
+
+    // 3. `build --target=macos-arm64 -o out.h` MUST write C header to `out.h.h`
+    //    instead of overwriting the Mach-O `.o` file at `out.h`!
+    let src = dir.join("apple_mod.word");
+    write_file(
+        &src,
+        "pub fn answer() -> i64\n  ens ret == 42\n{\n  ret 42\n}\n",
+    );
+    let out_h = dir.join("out.h");
+    let bld = Command::new(wordc_bin())
+        .args([
+            "build",
+            src.to_str().unwrap(),
+            "--target=macos-arm64",
+            "-o",
+            out_h.to_str().unwrap(),
+            "--format=agent",
+        ])
+        .output()
+        .expect("run macos-arm64 build -o out.h");
+    assert_eq!(
+        bld.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&bld.stdout),
+        String::from_utf8_lossy(&bld.stderr)
+    );
+    let obj_bytes = fs::read(&out_h).expect("read out.h Mach-O");
+    assert!(
+        obj_bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]),
+        "out.h must still be a Mach-O 64-bit object (not overwritten by C header!)"
+    );
+    let sibling_hh = dir.join("out.h.h");
+    let hh_src = fs::read_to_string(&sibling_hh).expect("read out.h.h");
+    assert!(
+        hh_src.contains("answer(void)"),
+        "expected C header in out.h.h, got:\n{}",
+        hh_src
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+

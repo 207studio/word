@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/word-ast",
+    "crates/word-smt",
+    "crates/word-hash",
+    "crates/word-pkg",
+    "crates/word-verify",
+    "crates/word-codegen",
+    "crates/word-cli",
+]
+default-members = ["crates/word-cli"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

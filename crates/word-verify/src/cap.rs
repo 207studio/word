@@ -1,0 +1,980 @@
+use std::collections::{BTreeMap, BTreeSet};
+use word_ast::ast::*;
+
+/// Per-crate capability budget policy enforced by the WORD v2.0 verifier.
+///
+/// Supports both single-crate mode (`crate_name` + `allowed_effects`) and multi-crate
+/// merged workspace mode (`crate_budgets`, keyed by each function's owning `f.crate_name`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CrateCapPolicy {
+    pub crate_name: String,
+    pub allowed_effects: Option<BTreeSet<String>>,
+    pub crate_budgets: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl CrateCapPolicy {
+    pub fn unrestricted() -> Self {
+        Self::default()
+    }
+
+    pub fn for_crate(crate_name: impl Into<String>, allowed_effects: BTreeSet<String>) -> Self {
+        Self {
+            crate_name: crate_name.into(),
+            allowed_effects: Some(allowed_effects),
+            crate_budgets: BTreeMap::new(),
+        }
+    }
+
+    pub fn from_budgets(crate_budgets: BTreeMap<String, BTreeSet<String>>) -> Self {
+        Self {
+            crate_name: String::new(),
+            allowed_effects: None,
+            crate_budgets,
+        }
+    }
+
+    /// Returns the active capability budget for `crate_name`, if any.
+    /// `None` means unrestricted; `Some(empty)` means strictly pure (zero effects allowed).
+    pub fn budget_for_crate(&self, crate_name: &str) -> Option<&BTreeSet<String>> {
+        if let Some(budget) = self.crate_budgets.get(crate_name) {
+            return Some(budget);
+        }
+        if crate_name.is_empty() {
+            if let Some(budget) = self.crate_budgets.get("root") {
+                return Some(budget);
+            }
+        }
+        if let Some(ref allowed) = self.allowed_effects {
+            if self.crate_name.is_empty()
+                || crate_name.is_empty()
+                || self.crate_name == crate_name
+            {
+                return Some(allowed);
+            }
+        }
+        None
+    }
+}
+
+/// Checks whether a required effect `eff` is permitted by an `allowed_effects` budget.
+pub fn effect_permitted_by_budget(allowed: &BTreeSet<String>, eff: &str) -> bool {
+    allowed.contains(eff)
+        || (eff == "io.out" && allowed.contains("io"))
+        || (eff == "io" && allowed.contains("io.out"))
+}
+
+/// Single capability budget violation discovered during `audit_program_effects`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectBudgetViolation {
+    pub crate_name: String,
+    pub fn_name: String,
+    pub effect: String,
+    pub via_callee: Option<String>,
+    pub span: Span,
+    pub fix_hint: String,
+}
+
+/// Per-crate summary in an [`EffectAuditReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrateEffectAudit {
+    pub crate_name: String,
+    pub direct_effects: BTreeSet<String>,
+    pub transitive_effects: BTreeSet<String>,
+    pub allowed_effects: Option<BTreeSet<String>>,
+    pub violations: Vec<EffectBudgetViolation>,
+}
+
+/// Deterministic workspace-wide capability audit report (used by `wordc ws audit`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectAuditReport {
+    pub crates: BTreeMap<String, CrateEffectAudit>,
+    pub fn_direct_effects: BTreeMap<String, BTreeSet<String>>,
+    pub fn_transitive_effects: BTreeMap<String, BTreeSet<String>>,
+    pub violations: Vec<EffectBudgetViolation>,
+}
+
+impl EffectAuditReport {
+    pub fn is_clean(&self) -> bool {
+        self.violations.is_empty()
+    }
+}
+
+/// Canonical unique key for a function inside a (possibly multi-crate) `Program`.
+pub(crate) fn fn_canonical_key(f: &FnDecl) -> String {
+    if f.crate_name.is_empty() {
+        f.name.clone()
+    } else {
+        format!("{}::{}", f.crate_name, f.name)
+    }
+}
+
+/// Intrinsic capabilities required by a direct built-in call (used for effect auditing).
+pub(crate) fn intrinsic_required_effects(callee: &str) -> &'static [&'static str] {
+    match callee {
+        "io.println" | "io.print" | "io.write_str" | "io.write_slice" | "io.write"
+        | "io.print_i64" => &["io"],
+        "clock.now_ns" => &["clock"],
+        "mem.alloc"
+        | "mem.free"
+        | "slice.from_buf"
+        | "slice.store_u8"
+        | "slice.store_i64"
+        | "slice.set" => &["mem"],
+        "fs.read" => &["fs", "mem"],
+        "net.recv" => &["net", "mem"],
+        c if c.starts_with("fs.") => &["fs"],
+        c if c.starts_with("net.") => &["net"],
+        c if c.starts_with("mem.") => &["mem"],
+        c if c.starts_with("os.") => &["os"],
+        c if c.starts_with("hw.") => &["hw"],
+        _ => &[],
+    }
+}
+
+struct CapCollectCtx<'a> {
+    fn_crate: &'a str,
+    fn_declares_raw_mem: bool,
+    fn_ret_is_slice: &'a BTreeSet<String>,
+    fn_ret_struct: &'a BTreeMap<String, String>,
+    name_to_key: &'a BTreeMap<String, String>,
+    enum_slice_variants: &'a BTreeSet<(String, String)>,
+    enum_struct_variants: &'a BTreeMap<(String, String), String>,
+    struct_fields: &'a BTreeMap<String, BTreeMap<String, Type>>,
+    slice_vars: BTreeSet<String>,
+    var_structs: BTreeMap<String, String>,
+    alloc_vars: BTreeSet<String>,
+}
+
+impl<'a> CapCollectCtx<'a> {
+    fn lookup_struct_field(&self, sname: &str, field: &str) -> Option<&Type> {
+        if let Some(fields) = self.struct_fields.get(sname) {
+            return fields.get(field);
+        }
+        if !sname.contains("::") && !self.fn_crate.is_empty() {
+            let qual = format!("{}::{}", self.fn_crate, sname);
+            if let Some(fields) = self.struct_fields.get(&qual) {
+                return fields.get(field);
+            }
+        }
+        None
+    }
+
+    fn expr_struct_name(&self, expr: &Expr) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Var(v) => self.var_structs.get(v).cloned(),
+            ExprKind::StructLit { name, .. } => Some(name.clone()),
+            ExprKind::FieldAccess(base, field) => {
+                let sname = self.expr_struct_name(base)?;
+                match self.lookup_struct_field(&sname, field)? {
+                    Type::Struct(sub) => Some(sub.clone()),
+                    _ => None,
+                }
+            }
+            ExprKind::Call { callee, .. } => {
+                if !callee.contains("::") && !self.fn_crate.is_empty() {
+                    let same = format!("{}::{}", self.fn_crate, callee);
+                    if let Some(s) = self.fn_ret_struct.get(&same) {
+                        return Some(s.clone());
+                    }
+                }
+                if let Some(k) = self.name_to_key.get(callee) {
+                    if let Some(s) = self.fn_ret_struct.get(k) {
+                        return Some(s.clone());
+                    }
+                }
+                self.fn_ret_struct.get(callee).cloned()
+            }
+            _ => None,
+        }
+    }
+
+    fn is_slice_expr(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Var(v) => self.slice_vars.contains(v),
+            ExprKind::FieldAccess(base, field) => {
+                if let Some(sname) = self.expr_struct_name(base) {
+                    if let Some(fty) = self.lookup_struct_field(&sname, field) {
+                        return matches!(fty, Type::Slice(_));
+                    }
+                }
+                false
+            }
+            ExprKind::Call { callee, .. } => {
+                if matches!(
+                    callee.as_str(),
+                    "slice.from_buf"
+                        | "slice.from_array"
+                        | "slice.from_str"
+                        | "slice.sub"
+                        | "slice.subslice"
+                ) {
+                    return true;
+                }
+                if !callee.contains("::") && !self.fn_crate.is_empty() {
+                    let same = format!("{}::{}", self.fn_crate, callee);
+                    if self.fn_ret_is_slice.contains(&same) {
+                        return true;
+                    }
+                }
+                if let Some(k) = self.name_to_key.get(callee) {
+                    if self.fn_ret_is_slice.contains(k) {
+                        return true;
+                    }
+                }
+                self.fn_ret_is_slice.contains(callee)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_mem_alloc_expr(expr: &Expr) -> bool {
+        matches!(&expr.kind, ExprKind::Call { callee, .. } if callee == "mem.alloc")
+    }
+}
+
+fn collect_stmts_invalidated_allocs(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Let { value, .. } => collect_expr_freed_allocs(value, out),
+            StmtKind::LetMatch {
+                scrutinee, arms, ..
+            } => {
+                collect_expr_freed_allocs(scrutinee, out);
+                for arm in arms {
+                    collect_stmts_invalidated_allocs(&arm.body, out);
+                }
+            }
+            StmtKind::Assign { name, value } => {
+                out.insert(name.clone());
+                collect_expr_freed_allocs(value, out);
+            }
+            StmtKind::FieldAssign { value, .. } => collect_expr_freed_allocs(value, out),
+            StmtKind::IndexAssign { index, value, .. } => {
+                collect_expr_freed_allocs(index, out);
+                collect_expr_freed_allocs(value, out);
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_expr_freed_allocs(cond, out);
+                collect_stmts_invalidated_allocs(then_body, out);
+                collect_stmts_invalidated_allocs(else_body, out);
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                collect_expr_freed_allocs(scrutinee, out);
+                for arm in arms {
+                    collect_stmts_invalidated_allocs(&arm.body, out);
+                }
+            }
+            StmtKind::While { cond, body, .. } => {
+                collect_expr_freed_allocs(cond, out);
+                collect_stmts_invalidated_allocs(body, out);
+            }
+            StmtKind::Return(e) | StmtKind::Expr(e) => collect_expr_freed_allocs(e, out),
+            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        }
+    }
+}
+
+fn collect_expr_freed_allocs(expr: &Expr, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            if callee == "mem.free" {
+                if let Some(Expr {
+                    kind: ExprKind::Var(b),
+                    ..
+                }) = args.first()
+                {
+                    out.insert(b.clone());
+                }
+            }
+            for a in args {
+                collect_expr_freed_allocs(a, out);
+            }
+        }
+        ExprKind::BinOp(_, l, r) => {
+            collect_expr_freed_allocs(l, out);
+            collect_expr_freed_allocs(r, out);
+        }
+        ExprKind::UnOp(_, x)
+        | ExprKind::FieldAccess(x, _)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatConst(x, _) => collect_expr_freed_allocs(x, out),
+        ExprKind::ArrayLit(xs) => {
+            for x in xs {
+                collect_expr_freed_allocs(x, out);
+            }
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_freed_allocs(v, out);
+            }
+        }
+        ExprKind::Index(a, i) => {
+            collect_expr_freed_allocs(a, out);
+            collect_expr_freed_allocs(i, out);
+        }
+        ExprKind::EnumVariant { payload: Some(p), .. } => {
+            collect_expr_freed_allocs(p, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_stmt_direct_calls_and_effects(
+    stmt: &Stmt,
+    ctx: &mut CapCollectCtx<'_>,
+    callees: &mut BTreeSet<String>,
+    intrinsic_effs: &mut BTreeSet<String>,
+) {
+    match &stmt.kind {
+        StmtKind::Let {
+            name,
+            ty,
+            value,
+            refinement,
+            ..
+        } => {
+            collect_expr_direct_calls_and_effects(value, ctx, callees, intrinsic_effs);
+            if let Some(r) = refinement {
+                collect_expr_direct_calls_and_effects(r, ctx, callees, intrinsic_effs);
+            }
+            if matches!(ty, Type::Slice(_)) || ctx.is_slice_expr(value) {
+                ctx.slice_vars.insert(name.clone());
+            } else {
+                ctx.slice_vars.remove(name);
+            }
+            if let Type::Struct(sname) = ty {
+                ctx.var_structs.insert(name.clone(), sname.clone());
+            } else if let Some(sname) = ctx.expr_struct_name(value) {
+                ctx.var_structs.insert(name.clone(), sname);
+            } else {
+                ctx.var_structs.remove(name);
+            }
+            if CapCollectCtx::is_mem_alloc_expr(value) {
+                ctx.alloc_vars.insert(name.clone());
+            } else {
+                ctx.alloc_vars.remove(name);
+            }
+        }
+        StmtKind::LetMatch {
+            name,
+            ty,
+            refinement,
+            scrutinee,
+            arms,
+            ..
+        } => {
+            collect_expr_direct_calls_and_effects(scrutinee, ctx, callees, intrinsic_effs);
+            if let Some(r) = refinement {
+                collect_expr_direct_calls_and_effects(r, ctx, callees, intrinsic_effs);
+            }
+            let base_allocs = ctx.alloc_vars.clone();
+            let base_slices = ctx.slice_vars.clone();
+            let base_structs = ctx.var_structs.clone();
+            let mut merged_allocs: Option<BTreeSet<String>> = None;
+            let mut any_arm_slice = matches!(ty, Type::Slice(_));
+            let mut inferred_struct = match ty {
+                Type::Struct(s) => Some(s.clone()),
+                _ => None,
+            };
+            for arm in arms {
+                if let Some(p) = &arm.pattern {
+                    collect_expr_direct_calls_and_effects(p, ctx, callees, intrinsic_effs);
+                }
+                let mut arm_ctx = CapCollectCtx {
+                    fn_crate: ctx.fn_crate,
+                    fn_declares_raw_mem: ctx.fn_declares_raw_mem,
+                    fn_ret_is_slice: ctx.fn_ret_is_slice,
+                    fn_ret_struct: ctx.fn_ret_struct,
+                    name_to_key: ctx.name_to_key,
+                    enum_slice_variants: ctx.enum_slice_variants,
+                    enum_struct_variants: ctx.enum_struct_variants,
+                    struct_fields: ctx.struct_fields,
+                    slice_vars: base_slices.clone(),
+                    var_structs: base_structs.clone(),
+                    alloc_vars: base_allocs.clone(),
+                };
+                if let (
+                    Some(Expr {
+                        kind: ExprKind::EnumVariant { enum_name, variant, .. },
+                        ..
+                    }),
+                    Some(bname),
+                ) = (&arm.pattern, &arm.binding)
+                {
+                    let key = (enum_name.clone(), variant.clone());
+                    if ctx.enum_slice_variants.contains(&key) {
+                        arm_ctx.slice_vars.insert(bname.clone());
+                    }
+                    if let Some(sname) = ctx.enum_struct_variants.get(&key) {
+                        arm_ctx.var_structs.insert(bname.clone(), sname.clone());
+                    }
+                }
+                for s in &arm.body {
+                    collect_stmt_direct_calls_and_effects(s, &mut arm_ctx, callees, intrinsic_effs);
+                }
+                let arm_diverges = matches!(
+                    arm.body.last().map(|s| &s.kind),
+                    Some(StmtKind::Return(_) | StmtKind::Break)
+                );
+                if !arm_diverges {
+                    if let Some(Stmt {
+                        kind: StmtKind::Expr(val_e),
+                        ..
+                    }) = arm.body.last()
+                    {
+                        if arm_ctx.is_slice_expr(val_e) {
+                            any_arm_slice = true;
+                        }
+                        if inferred_struct.is_none() {
+                            inferred_struct = arm_ctx.expr_struct_name(val_e);
+                        }
+                        if CapCollectCtx::is_mem_alloc_expr(val_e) {
+                            arm_ctx.alloc_vars.insert(name.clone());
+                        } else {
+                            arm_ctx.alloc_vars.remove(name);
+                        }
+                    }
+                    merged_allocs = Some(match merged_allocs {
+                        Some(prev) => prev.intersection(&arm_ctx.alloc_vars).cloned().collect(),
+                        None => arm_ctx.alloc_vars,
+                    });
+                }
+            }
+            ctx.alloc_vars = merged_allocs.unwrap_or(base_allocs);
+            if any_arm_slice {
+                ctx.slice_vars.insert(name.clone());
+            } else {
+                ctx.slice_vars.remove(name);
+            }
+            if let Some(sname) = inferred_struct {
+                ctx.var_structs.insert(name.clone(), sname);
+            } else {
+                ctx.var_structs.remove(name);
+            }
+        }
+        StmtKind::Assign { name, value } => {
+            collect_expr_direct_calls_and_effects(value, ctx, callees, intrinsic_effs);
+            if ctx.is_slice_expr(value) {
+                ctx.slice_vars.insert(name.clone());
+            }
+            if let Some(sname) = ctx.expr_struct_name(value) {
+                ctx.var_structs.insert(name.clone(), sname);
+            }
+            if CapCollectCtx::is_mem_alloc_expr(value) {
+                ctx.alloc_vars.insert(name.clone());
+            } else {
+                ctx.alloc_vars.remove(name);
+            }
+        }
+        StmtKind::FieldAssign { value, .. } => {
+            collect_expr_direct_calls_and_effects(value, ctx, callees, intrinsic_effs);
+        }
+        StmtKind::IndexAssign {
+            array,
+            index,
+            value,
+        } => {
+            if ctx.slice_vars.contains(array) {
+                intrinsic_effs.insert("mem".to_string());
+            }
+            collect_expr_direct_calls_and_effects(index, ctx, callees, intrinsic_effs);
+            collect_expr_direct_calls_and_effects(value, ctx, callees, intrinsic_effs);
+        }
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            collect_expr_direct_calls_and_effects(cond, ctx, callees, intrinsic_effs);
+            let base_allocs = ctx.alloc_vars.clone();
+            let base_slices = ctx.slice_vars.clone();
+            let base_structs = ctx.var_structs.clone();
+
+            let mut then_ctx = CapCollectCtx {
+                fn_crate: ctx.fn_crate,
+                fn_declares_raw_mem: ctx.fn_declares_raw_mem,
+                fn_ret_is_slice: ctx.fn_ret_is_slice,
+                fn_ret_struct: ctx.fn_ret_struct,
+                name_to_key: ctx.name_to_key,
+                enum_slice_variants: ctx.enum_slice_variants,
+                enum_struct_variants: ctx.enum_struct_variants,
+                struct_fields: ctx.struct_fields,
+                slice_vars: base_slices.clone(),
+                var_structs: base_structs.clone(),
+                alloc_vars: base_allocs.clone(),
+            };
+            for s in then_body {
+                collect_stmt_direct_calls_and_effects(s, &mut then_ctx, callees, intrinsic_effs);
+            }
+
+            let mut else_ctx = CapCollectCtx {
+                fn_crate: ctx.fn_crate,
+                fn_declares_raw_mem: ctx.fn_declares_raw_mem,
+                fn_ret_is_slice: ctx.fn_ret_is_slice,
+                fn_ret_struct: ctx.fn_ret_struct,
+                name_to_key: ctx.name_to_key,
+                enum_slice_variants: ctx.enum_slice_variants,
+                enum_struct_variants: ctx.enum_struct_variants,
+                struct_fields: ctx.struct_fields,
+                slice_vars: base_slices,
+                var_structs: base_structs,
+                alloc_vars: base_allocs,
+            };
+            for s in else_body {
+                collect_stmt_direct_calls_and_effects(s, &mut else_ctx, callees, intrinsic_effs);
+            }
+
+            ctx.alloc_vars = then_ctx
+                .alloc_vars
+                .intersection(&else_ctx.alloc_vars)
+                .cloned()
+                .collect();
+            ctx.slice_vars.extend(then_ctx.slice_vars);
+            ctx.slice_vars.extend(else_ctx.slice_vars);
+            for (k, v) in then_ctx.var_structs {
+                ctx.var_structs.entry(k).or_insert(v);
+            }
+            for (k, v) in else_ctx.var_structs {
+                ctx.var_structs.entry(k).or_insert(v);
+            }
+        }
+        StmtKind::Match { scrutinee, arms } => {
+            collect_expr_direct_calls_and_effects(scrutinee, ctx, callees, intrinsic_effs);
+            let base_allocs = ctx.alloc_vars.clone();
+            let base_slices = ctx.slice_vars.clone();
+            let base_structs = ctx.var_structs.clone();
+            let mut merged_allocs: Option<BTreeSet<String>> = None;
+            for arm in arms {
+                if let Some(p) = &arm.pattern {
+                    collect_expr_direct_calls_and_effects(p, ctx, callees, intrinsic_effs);
+                }
+                let mut arm_ctx = CapCollectCtx {
+                    fn_crate: ctx.fn_crate,
+                    fn_declares_raw_mem: ctx.fn_declares_raw_mem,
+                    fn_ret_is_slice: ctx.fn_ret_is_slice,
+                    fn_ret_struct: ctx.fn_ret_struct,
+                    name_to_key: ctx.name_to_key,
+                    enum_slice_variants: ctx.enum_slice_variants,
+                    enum_struct_variants: ctx.enum_struct_variants,
+                    struct_fields: ctx.struct_fields,
+                    slice_vars: base_slices.clone(),
+                    var_structs: base_structs.clone(),
+                    alloc_vars: base_allocs.clone(),
+                };
+                if let (
+                    Some(Expr {
+                        kind: ExprKind::EnumVariant { enum_name, variant, .. },
+                        ..
+                    }),
+                    Some(bname),
+                ) = (&arm.pattern, &arm.binding)
+                {
+                    let key = (enum_name.clone(), variant.clone());
+                    if ctx.enum_slice_variants.contains(&key) {
+                        arm_ctx.slice_vars.insert(bname.clone());
+                    }
+                    if let Some(sname) = ctx.enum_struct_variants.get(&key) {
+                        arm_ctx.var_structs.insert(bname.clone(), sname.clone());
+                    }
+                }
+                for s in &arm.body {
+                    collect_stmt_direct_calls_and_effects(s, &mut arm_ctx, callees, intrinsic_effs);
+                }
+                let arm_diverges = matches!(
+                    arm.body.last().map(|s| &s.kind),
+                    Some(StmtKind::Return(_) | StmtKind::Break)
+                );
+                if !arm_diverges {
+                    merged_allocs = Some(match merged_allocs {
+                        Some(prev) => prev.intersection(&arm_ctx.alloc_vars).cloned().collect(),
+                        None => arm_ctx.alloc_vars,
+                    });
+                }
+                ctx.slice_vars.extend(arm_ctx.slice_vars);
+            }
+            ctx.alloc_vars = merged_allocs.unwrap_or(base_allocs);
+        }
+        StmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            body,
+        } => {
+            // Conservatively invalidate any buffer freed or reassigned inside the loop before auditing body!
+            let mut invalidated = BTreeSet::new();
+            collect_expr_freed_allocs(cond, &mut invalidated);
+            collect_stmts_invalidated_allocs(body, &mut invalidated);
+            for b in &invalidated {
+                ctx.alloc_vars.remove(b);
+            }
+
+            collect_expr_direct_calls_and_effects(cond, ctx, callees, intrinsic_effs);
+            for inv in invariants {
+                collect_expr_direct_calls_and_effects(inv, ctx, callees, intrinsic_effs);
+            }
+            if let Some(dec) = decreases {
+                collect_expr_direct_calls_and_effects(dec, ctx, callees, intrinsic_effs);
+            }
+            for s in body {
+                collect_stmt_direct_calls_and_effects(s, ctx, callees, intrinsic_effs);
+            }
+            for b in &invalidated {
+                ctx.alloc_vars.remove(b);
+            }
+        }
+        StmtKind::Return(e) | StmtKind::Expr(e) => {
+            collect_expr_direct_calls_and_effects(e, ctx, callees, intrinsic_effs);
+        }
+        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+    }
+}
+
+fn collect_expr_direct_calls_and_effects(
+    expr: &Expr,
+    ctx: &mut CapCollectCtx<'_>,
+    callees: &mut BTreeSet<String>,
+    intrinsic_effs: &mut BTreeSet<String>,
+) {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            for a in args {
+                collect_expr_direct_calls_and_effects(a, ctx, callees, intrinsic_effs);
+            }
+            if callee == "mem.free" {
+                intrinsic_effs.insert("mem".to_string());
+                if let Some(Expr {
+                    kind: ExprKind::Var(b),
+                    ..
+                }) = args.first()
+                {
+                    ctx.alloc_vars.remove(b);
+                }
+            } else if matches!(
+                callee.as_str(),
+                "mem.load_u8"
+                    | "mem.store_u8"
+                    | "mem.load_i64"
+                    | "mem.store_i64"
+                    | "mem.load_u64"
+                    | "mem.store_u64"
+            ) {
+                let is_tracked_alloc = matches!(
+                    args.first().map(|a| &a.kind),
+                    Some(ExprKind::Var(b)) if ctx.alloc_vars.contains(b)
+                );
+                if ctx.fn_declares_raw_mem || !is_tracked_alloc {
+                    intrinsic_effs.insert("raw_mem".to_string());
+                } else {
+                    intrinsic_effs.insert("mem".to_string());
+                }
+            } else {
+                let reqs = intrinsic_required_effects(callee);
+                if !reqs.is_empty() {
+                    for eff in reqs {
+                        intrinsic_effs.insert((*eff).to_string());
+                    }
+                } else {
+                    callees.insert(callee.clone());
+                }
+            }
+        }
+        ExprKind::BinOp(_, l, r) => {
+            collect_expr_direct_calls_and_effects(l, ctx, callees, intrinsic_effs);
+            collect_expr_direct_calls_and_effects(r, ctx, callees, intrinsic_effs);
+        }
+        ExprKind::UnOp(_, x)
+        | ExprKind::FieldAccess(x, _)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatConst(x, _) => {
+            collect_expr_direct_calls_and_effects(x, ctx, callees, intrinsic_effs);
+        }
+        ExprKind::ArrayLit(xs) => {
+            for x in xs {
+                collect_expr_direct_calls_and_effects(x, ctx, callees, intrinsic_effs);
+            }
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_direct_calls_and_effects(v, ctx, callees, intrinsic_effs);
+            }
+        }
+        ExprKind::Index(a, i) => {
+            collect_expr_direct_calls_and_effects(a, ctx, callees, intrinsic_effs);
+            collect_expr_direct_calls_and_effects(i, ctx, callees, intrinsic_effs);
+        }
+        ExprKind::EnumVariant { payload: Some(p), .. } => {
+            collect_expr_direct_calls_and_effects(p, ctx, callees, intrinsic_effs);
+        }
+        ExprKind::Int(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Unit
+        | ExprKind::Var(_)
+        | ExprKind::EnumVariant { payload: None, .. }
+        | ExprKind::NewResource { .. } => {}
+    }
+}
+
+/// Computes deterministic direct & transitive effect maps for every function in `prog`.
+///
+/// Each function is indexed by its canonical key (`crate::name` when `crate_name` is non-empty,
+/// else `name`) as well as its unqualified `name` when unambiguous.
+pub(crate) fn compute_transitive_effects(
+    prog: &Program,
+) -> (
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, BTreeMap<String, Option<String>>>,
+) {
+    // Map lookup names (both `crate::name` and unqualified `name`) -> canonical key.
+    let mut name_to_key: BTreeMap<String, String> = BTreeMap::new();
+    let mut fn_ret_is_slice: BTreeSet<String> = BTreeSet::new();
+    let mut fn_ret_struct: BTreeMap<String, String> = BTreeMap::new();
+    for f in &prog.functions {
+        let key = fn_canonical_key(f);
+        name_to_key.insert(key.clone(), key.clone());
+        name_to_key.entry(f.name.clone()).or_insert_with(|| key.clone());
+        if matches!(f.ret_ty, Type::Slice(_)) {
+            fn_ret_is_slice.insert(key);
+        } else if let Type::Struct(ref sname) = f.ret_ty {
+            fn_ret_struct.insert(key, sname.clone());
+        }
+    }
+
+    let mut struct_fields: BTreeMap<String, BTreeMap<String, Type>> = BTreeMap::new();
+    for s in &prog.structs {
+        let mut fmap = BTreeMap::new();
+        for (fname, fty) in &s.fields {
+            fmap.insert(fname.clone(), fty.clone());
+        }
+        struct_fields.insert(s.name.clone(), fmap.clone());
+        if !s.crate_name.is_empty() {
+            struct_fields.insert(format!("{}::{}", s.crate_name, s.name), fmap);
+        }
+    }
+
+    let mut enum_slice_variants: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut enum_struct_variants: BTreeMap<(String, String), String> = BTreeMap::new();
+    for e in &prog.enums {
+        for v in &e.variants {
+            if matches!(v.payload, Some(Type::Slice(_))) {
+                enum_slice_variants.insert((e.name.clone(), v.name.clone()));
+                if !e.crate_name.is_empty() {
+                    enum_slice_variants.insert((format!("{}::{}", e.crate_name, e.name), v.name.clone()));
+                }
+            } else if let Some(Type::Struct(ref sname)) = v.payload {
+                enum_struct_variants.insert((e.name.clone(), v.name.clone()), sname.clone());
+                if !e.crate_name.is_empty() {
+                    enum_struct_variants.insert(
+                        (format!("{}::{}", e.crate_name, e.name), v.name.clone()),
+                        sname.clone(),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut direct_effs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut direct_callees: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for f in &prog.functions {
+        let key = fn_canonical_key(f);
+        let mut effs: BTreeSet<String> = f.effects.iter().cloned().collect();
+        let mut raw_callees = BTreeSet::new();
+        let mut slice_vars = BTreeSet::new();
+        let mut var_structs = BTreeMap::new();
+        for p in &f.params {
+            if matches!(p.ty, Type::Slice(_)) {
+                slice_vars.insert(p.name.clone());
+            } else if let Type::Struct(ref sname) = p.ty {
+                var_structs.insert(p.name.clone(), sname.clone());
+            }
+        }
+        let mut ctx = CapCollectCtx {
+            fn_crate: &f.crate_name,
+            fn_declares_raw_mem: effs.contains("raw_mem"),
+            fn_ret_is_slice: &fn_ret_is_slice,
+            fn_ret_struct: &fn_ret_struct,
+            name_to_key: &name_to_key,
+            enum_slice_variants: &enum_slice_variants,
+            enum_struct_variants: &enum_struct_variants,
+            struct_fields: &struct_fields,
+            slice_vars,
+            var_structs,
+            alloc_vars: BTreeSet::new(),
+        };
+        for s in &f.body {
+            collect_stmt_direct_calls_and_effects(s, &mut ctx, &mut raw_callees, &mut effs);
+        }
+        let mut resolved = BTreeSet::new();
+        for c in raw_callees {
+            // Prefer same-crate callee if unqualified and present.
+            if !c.contains("::") && !f.crate_name.is_empty() {
+                let same_crate = format!("{}::{}", f.crate_name, c);
+                if name_to_key.contains_key(&same_crate) {
+                    resolved.insert(same_crate);
+                    continue;
+                }
+            }
+            if let Some(target_key) = name_to_key.get(&c) {
+                resolved.insert(target_key.clone());
+            }
+        }
+        direct_effs.insert(key.clone(), effs);
+        direct_callees.insert(key, resolved);
+    }
+
+    // Track provenance: for each fn key -> (effect -> Option<first direct callee introducing it>)
+    // `None` means direct effect on the function itself.
+    let mut trans_provenance: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
+    for (k, effs) in &direct_effs {
+        let mut prov = BTreeMap::new();
+        for e in effs {
+            prov.insert(e.clone(), None);
+        }
+        trans_provenance.insert(k.clone(), prov);
+    }
+
+    // Fixed-point propagation in deterministic BTreeMap order.
+    loop {
+        let mut changed = false;
+        let keys: Vec<String> = direct_callees.keys().cloned().collect();
+        for k in keys {
+            let callees = match direct_callees.get(&k) {
+                Some(cs) => cs.clone(),
+                None => continue,
+            };
+            let mut additions: Vec<(String, String)> = Vec::new();
+            for callee_key in callees {
+                if let Some(callee_prov) = trans_provenance.get(&callee_key) {
+                    let my_prov = trans_provenance.get(&k);
+                    for eff in callee_prov.keys() {
+                        let already = my_prov.map(|m| m.contains_key(eff)).unwrap_or(false);
+                        if !already {
+                            additions.push((eff.clone(), callee_key.clone()));
+                        }
+                    }
+                }
+            }
+            if !additions.is_empty() {
+                let entry = trans_provenance.entry(k).or_default();
+                for (eff, via) in additions {
+                    if !entry.contains_key(&eff) {
+                        entry.insert(eff, Some(via));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut trans_effs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (k, prov) in &trans_provenance {
+        trans_effs.insert(k.clone(), prov.keys().cloned().collect());
+    }
+
+    (direct_effs, trans_effs, trans_provenance)
+}
+
+/// Audits direct & transitive effects per crate across a program and flags every capability budget violation.
+///
+/// Intended for `wordc ws audit` and security policy verification.
+pub fn audit_program_effects(
+    prog: &Program,
+    budgets: &BTreeMap<String, BTreeSet<String>>,
+) -> EffectAuditReport {
+    let (fn_direct_effects, fn_transitive_effects, provenance) = compute_transitive_effects(prog);
+    let mut crates: BTreeMap<String, CrateEffectAudit> = BTreeMap::new();
+    let mut all_violations: Vec<EffectBudgetViolation> = Vec::new();
+
+    // Ensure every crate listed in `budgets` appears in the report even if it has zero functions.
+    for (cname, allowed) in budgets {
+        crates.insert(
+            cname.clone(),
+            CrateEffectAudit {
+                crate_name: cname.clone(),
+                direct_effects: BTreeSet::new(),
+                transitive_effects: BTreeSet::new(),
+                allowed_effects: Some(allowed.clone()),
+                violations: Vec::new(),
+            },
+        );
+    }
+
+    for f in &prog.functions {
+        let key = fn_canonical_key(f);
+        let crate_label = if f.crate_name.is_empty() {
+            if budgets.contains_key("") {
+                String::new()
+            } else {
+                "root".to_string()
+            }
+        } else {
+            f.crate_name.clone()
+        };
+
+        let budget = budgets
+            .get(&f.crate_name)
+            .or_else(|| if f.crate_name.is_empty() { budgets.get("root") } else { None });
+
+        let entry = crates
+            .entry(crate_label.clone())
+            .or_insert_with(|| CrateEffectAudit {
+                crate_name: crate_label.clone(),
+                direct_effects: BTreeSet::new(),
+                transitive_effects: BTreeSet::new(),
+                allowed_effects: budget.cloned(),
+                violations: Vec::new(),
+            });
+
+        if let Some(d_effs) = fn_direct_effects.get(&key) {
+            entry.direct_effects.extend(d_effs.iter().cloned());
+        }
+        if let Some(t_effs) = fn_transitive_effects.get(&key) {
+            entry.transitive_effects.extend(t_effs.iter().cloned());
+        }
+
+        if let Some(allowed) = budget {
+            if let Some(prov) = provenance.get(&key) {
+                for (eff, via_callee) in prov {
+                    if !effect_permitted_by_budget(allowed, eff) {
+                        let fix_hint = match via_callee {
+                            Some(callee) => format!(
+                                "remove call to `{}` from `{}` or add \"{}\" to crate `{}` allowed_effects in word.toml",
+                                callee, f.name, eff, crate_label
+                            ),
+                            None => format!(
+                                "remove `eff {{ {} }}` from `{}` or add \"{}\" to crate `{}` allowed_effects in word.toml",
+                                eff, f.name, eff, crate_label
+                            ),
+                        };
+                        let violation = EffectBudgetViolation {
+                            crate_name: crate_label.clone(),
+                            fn_name: f.name.clone(),
+                            effect: eff.clone(),
+                            via_callee: via_callee.clone(),
+                            span: f.span,
+                            fix_hint,
+                        };
+                        entry.violations.push(violation.clone());
+                        all_violations.push(violation);
+                    }
+                }
+            }
+        }
+    }
+
+    EffectAuditReport {
+        crates,
+        fn_direct_effects,
+        fn_transitive_effects,
+        violations: all_violations,
+    }
+}

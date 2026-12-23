@@ -1,0 +1,17 @@
+/target/
+**/target/
+.wordcache/
+**/.wordcache/
+/word-aether/
+/word-hstn/
+/eval-bench/
+/selfhost/wordc-stage1
+/selfhost/wordc-bootstrap
+*.elf
+*.bin
+*.exe
+*.arm64
+*.tmp
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,109 @@
+// WORD v0.1 Showcase: 100% Formally Verified — Zero Unit Tests Needed
+// Proves: contracts, refinement types, bounds safety, div-by-zero freedom,
+// loop termination (totality), linear typestate protocols, and capability effects.
+
+type Nat = i64{v >= 0}
+type Pos = i64{v > 0}
+
+resource Channel [Closed, Open]
+
+// 1. Pure contract-verified clamp: provably returns value in [lo, hi]
+fn clamp(x: i64, lo: i64, hi: i64) -> i64
+  req lo <= hi
+  ens ret >= lo && ret <= hi
+{
+  if x < lo {
+    ret lo
+  }
+  if x > hi {
+    ret hi
+  }
+  ret x
+}
+
+// 2. Pure division with refinement type: div-by-zero statically impossible
+fn safe_div(a: Nat, b: Pos) -> Nat
+{
+  ret a / b
+}
+
+// 3. Total verified loop: proves invariant + termination (dec n - i)
+fn sum_to(n: i64) -> i64
+  req n >= 0 && n <= 100000
+  ens ret >= 0
+{
+  let i: i64 = 0
+  let acc: i64 = 0
+  while i < n
+    inv i >= 0 && i <= n && acc >= 0
+    dec n - i
+  {
+    acc = acc + i
+    i = i + 1
+  }
+  ret acc
+}
+
+// 4. Zero-bounds-check array summation: SMT proves 0 <= i < 5 at compile time
+fn sum_arr5(arr: [i64; 5]) -> i64
+{
+  let i: i64 = 0
+  let total: i64 = 0
+  while i < 5
+    inv i >= 0 && i <= 5
+    dec 5 - i
+  {
+    total = total + arr[i]
+    i = i + 1
+  }
+  ret total
+}
+
+// 5. Linear typestate protocol (zero GC, zero borrow-checker lifetimes 'a)
+fn open_chan(own c: Channel@Closed) -> Channel@Open
+  eff { net }
+{
+  transition c -> Open
+  ret c
+}
+
+fn inspect_chan(view c: Channel@Open) -> i64
+  ens ret == 1
+{
+  // `view` borrows read-only without lifetime annotations; cannot mutate or consume!
+  ret 1
+}
+
+fn close_chan(own c: Channel@Open) -> ()
+  eff { net }
+{
+  consume c
+  ret ()
+}
+
+// 6. Entry point declaring exact minimal capabilities { io, net }
+fn main() -> i64
+  eff { io, net }
+{
+  let clamped: i64 = clamp(250, 0, 100)
+  io.println(clamped)
+
+  let q: i64 = safe_div(clamped, 4)
+  io.println(q)
+
+  let s: i64 = sum_to(101)
+  io.println(s)
+
+  let data: [i64; 5] = [10, 20, 30, 40, 50]
+  let arr_total: i64 = sum_arr5(data)
+  io.println(arr_total)
+
+  // Verified linear typestate lifecycle: Closed -> Open -> view -> Consumed
+  let own ch: Channel@Closed = new Channel@Closed
+  let own ch2: Channel@Open = open_chan(ch)
+  let ok: i64 = inspect_chan(ch2)
+  io.println(ok)
+  close_chan(ch2)
+
+  ret 0
+}

@@ -1,0 +1,1212 @@
+mod json;
+mod merge;
+mod ws;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use word_ast::{ast, lexer, parser, SourceMap};
+use word_hash::{sha256_hex, ProofCache};
+use word_verify::Verifier;
+
+use crate::json::{
+    contract_projection_json, diag_to_json, emit_error, emit_human_diag, extract_line_col,
+    json_opt_usize, json_str, wants_agent_format,
+};
+use crate::ws::is_valid_target;
+
+#[derive(Debug)]
+pub enum LoadError {
+    Io(String),
+    Parse(String),
+}
+
+fn usage() {
+    eprintln!("WORD v2.2 — Universal 6-Platform & Bare-Metal Proof-Carrying Language");
+    eprintln!("Usage:");
+    eprintln!("  wordc verify         <file.word> [--target=<t>] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--release] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc run            <file.word> [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc inspect        <file.word|dir> [--format=agent|human]");
+    eprintln!("  wordc parallel-check <base.word> <agent_a.word> <agent_b.word> [--format=agent|human]");
+    eprintln!("  wordc parallel-merge <base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--format=agent|human]");
+    eprintln!("  Targets: {}", ws::ALL_TARGETS_LIST);
+    eprintln!();
+    ws::ws_usage();
+}
+
+/// Loads a WORD file and recursively resolves all `import "..."` modules deterministically
+/// using `BTreeMap`/`BTreeSet` and a populated `SourceMap`.
+pub fn load_program_with_imports(entry: &str) -> Result<(ast::Program, SourceMap), LoadError> {
+    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut aliases: BTreeMap<String, (ast::Type, Option<ast::Expr>)> = BTreeMap::new();
+    let mut struct_names: BTreeSet<String> = BTreeSet::new();
+    let mut enum_names: BTreeSet<String> = BTreeSet::new();
+    let mut source_map = SourceMap::new();
+    let mut merged = ast::Program {
+        imports: Vec::new(),
+        uses: Vec::new(),
+        consts: Vec::new(),
+        resources: Vec::new(),
+        structs: Vec::new(),
+        enums: Vec::new(),
+        type_aliases: Vec::new(),
+        functions: Vec::new(),
+    };
+    load_recursive(
+        Path::new(entry),
+        &mut visited,
+        &mut aliases,
+        &mut struct_names,
+        &mut enum_names,
+        &mut source_map,
+        &mut merged,
+    )?;
+    Ok((merged, source_map))
+}
+
+fn load_recursive(
+    path: &Path,
+    visited: &mut BTreeSet<PathBuf>,
+    aliases: &mut BTreeMap<String, (ast::Type, Option<ast::Expr>)>,
+    struct_names: &mut BTreeSet<String>,
+    enum_names: &mut BTreeSet<String>,
+    source_map: &mut SourceMap,
+    merged: &mut ast::Program,
+) -> Result<(), LoadError> {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(());
+    }
+    let src = fs::read_to_string(path)
+        .map_err(|e| LoadError::Io(format!("cannot read '{}': {}", path.display(), e)))?;
+    let file_id = source_map.add_file("", path.display().to_string());
+
+    // Pre-scan imports first so imported structs/enums/aliases/consts are visible to this file.
+    let tokens = lexer::tokenize_with_file(&src, file_id).map_err(LoadError::Parse)?;
+    let mut raw_imports = Vec::new();
+    let mut idx = 0usize;
+    while idx + 1 < tokens.len() {
+        if tokens[idx].kind == lexer::TokenKind::Import {
+            if let lexer::TokenKind::Str(ref rel) = tokens[idx + 1].kind {
+                raw_imports.push(rel.clone());
+            }
+        }
+        idx += 1;
+    }
+
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for rel in &raw_imports {
+        let child = base_dir.join(rel);
+        load_recursive(
+            &child,
+            visited,
+            aliases,
+            struct_names,
+            enum_names,
+            source_map,
+            merged,
+        )?;
+    }
+
+    let parser_aliases: HashMap<String, (ast::Type, Option<ast::Expr>)> = aliases
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let parser_structs: HashSet<String> = struct_names.iter().cloned().collect();
+    let parser_enums: HashSet<String> = enum_names.iter().cloned().collect();
+
+    let mut parser = parser::Parser::with_known_types_and_file(
+        tokens,
+        parser_aliases,
+        parser_structs,
+        parser_enums,
+        file_id,
+    );
+    let prog = parser.parse_program().map_err(LoadError::Parse)?;
+
+    for s in &prog.structs {
+        struct_names.insert(s.name.clone());
+    }
+    for e in &prog.enums {
+        enum_names.insert(e.name.clone());
+    }
+    for a in &prog.type_aliases {
+        aliases.insert(a.name.clone(), (a.base.clone(), a.refinement.clone()));
+    }
+
+    merged.imports.extend(prog.imports);
+    merged.uses.extend(prog.uses);
+    merged.consts.extend(prog.consts);
+    merged.resources.extend(prog.resources);
+    merged.structs.extend(prog.structs);
+    merged.enums.extend(prog.enums);
+    merged.type_aliases.extend(prog.type_aliases);
+    merged.functions.extend(prog.functions);
+    Ok(())
+}
+
+fn collect_word_files(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
+    let rd = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {}", dir.display(), e))?;
+    for entry_res in rd {
+        let entry = entry_res
+            .map_err(|e| format!("failed to read entry in '{}': {}", dir.display(), e))?;
+        let p = entry.path();
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if matches!(name, ".wordcache" | "target" | ".git") {
+                continue;
+            }
+        }
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("failed to inspect file type of '{}': {}", p.display(), e))?;
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_word_files(&p, out)?;
+        } else if ft.is_file() && p.extension().and_then(|e| e.to_str()) == Some("word") {
+            out.insert(p);
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let agent_fmt_any = wants_agent_format(&args, false);
+
+    if args.len() < 2 {
+        if agent_fmt_any {
+            emit_error(
+                true,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                "missing command",
+                Some("run `wordc --help` for usage"),
+            );
+        } else {
+            usage();
+        }
+        process::exit(2);
+    }
+
+    let cmd = args[1].as_str();
+    match cmd {
+        "-h" | "--help" => {
+            usage();
+            process::exit(0);
+        }
+        "-V" | "--version" => {
+            println!("wordc 2.2.0 (WORD v2.2)");
+            process::exit(0);
+        }
+        "ws" => {
+            ws::dispatch_ws(&args[2..]);
+            return;
+        }
+        "parallel-check" | "parallel-merge" => {
+            cmd_parallel(cmd, &args[2..]);
+            return;
+        }
+        "inspect" => {
+            cmd_inspect(&args[2..]);
+            return;
+        }
+        "verify" | "build" | "run" => {
+            cmd_single_file(cmd, &args[2..]);
+            return;
+        }
+        other => {
+            emit_error(
+                agent_fmt_any,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unknown command '{}'", other),
+                Some("supported commands: verify, build, run, inspect, parallel-check, parallel-merge, ws"),
+            );
+            process::exit(2);
+        }
+    }
+}
+
+fn cmd_parallel(cmd: &str, args: &[String]) {
+    let agent_fmt_early = wants_agent_format(args, false);
+    let mut positional: Vec<String> = Vec::new();
+    let mut agent_fmt = false;
+    let mut out_file: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--format=agent" || arg == "--json" {
+            agent_fmt = true;
+        } else if arg == "--format=human" {
+            agent_fmt = false;
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--format`",
+                    Some("use `--format=agent` or `--format=human`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            match args[i].as_str() {
+                "agent" => agent_fmt = true,
+                "human" => agent_fmt = false,
+                other => {
+                    emit_error(
+                        agent_fmt_early,
+                        "E_CLI_USAGE",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &format!("unknown --format value '{}'", other),
+                        Some("use `--format=agent` or `--format=human`"),
+                    );
+                    process::exit(2);
+                }
+            }
+        } else if cmd == "parallel-merge" && arg == "-o" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing output file after `-o`",
+                    Some("pass `-o <merged.word>`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            out_file = Some(args[i].clone());
+        } else if cmd == "parallel-merge" && arg.starts_with("-o=") {
+            out_file = Some(arg[3..].to_string());
+        } else if arg.starts_with('-') {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unknown flag '{}' for `{}`", arg, cmd),
+                Some("check `wordc --help` for supported flags"),
+            );
+            process::exit(2);
+        } else {
+            positional.push(arg.to_string());
+        }
+        i += 1;
+    }
+
+    if positional.len() != 3 {
+        emit_error(
+            agent_fmt,
+            "E_CLI_USAGE",
+            None,
+            None,
+            None,
+            None,
+            None,
+            &format!(
+                "`{}` requires exactly 3 file arguments: <base.word> <agent_a.word> <agent_b.word>",
+                cmd
+            ),
+            Some("run `wordc --help` for usage"),
+        );
+        process::exit(2);
+    }
+
+    if cmd == "parallel-merge" && out_file.is_none() {
+        out_file = Some("merged.word".to_string());
+    }
+
+    merge::run_parallel_op(
+        &positional[0],
+        &positional[1],
+        &positional[2],
+        out_file.as_deref(),
+        agent_fmt,
+    );
+}
+
+fn format_fn_contract_human(f: &ast::FnDecl) -> String {
+    let vis = if f.is_pub { "pub " } else { "" };
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| {
+            let own = match p.ownership {
+                ast::Ownership::Own => "own ",
+                ast::Ownership::View => "view ",
+                ast::Ownership::Copy => "",
+            };
+            let rf = p
+                .refinement
+                .as_ref()
+                .map(|r| format!("{{{}}}", r.to_source()))
+                .unwrap_or_default();
+            format!("{}{}: {}{}", own, p.name, p.ty.display(), rf)
+        })
+        .collect();
+    let mut sig = format!(
+        "{}fn {}({}) -> {}",
+        vis,
+        f.name,
+        params.join(", "),
+        f.ret_ty.display()
+    );
+    if let Some(ref rr) = f.ret_refinement {
+        sig.push_str(&format!(" {{{}}}", rr.to_source()));
+    }
+    if !f.effects.is_empty() {
+        sig.push_str(&format!(" eff {{{}}}", f.effects.join(", ")));
+    }
+    for req in &f.requires {
+        sig.push_str(&format!(" req {}", req.to_source()));
+    }
+    for ens in &f.ensures {
+        sig.push_str(&format!(" ens {}", ens.to_source()));
+    }
+    sig
+}
+
+fn print_human_program_contracts(prog: &ast::Program, indent: &str) {
+    for c in &prog.consts {
+        let vis = if c.is_pub { "pub " } else { "" };
+        println!(
+            "{}{}const {}: {} = {}",
+            indent,
+            vis,
+            c.name,
+            c.ty.display(),
+            c.value.to_source()
+        );
+    }
+    for s in &prog.structs {
+        let vis = if s.is_pub { "pub " } else { "" };
+        let fs: Vec<String> = s
+            .fields
+            .iter()
+            .map(|(k, t)| format!("{}: {}", k, t.display()))
+            .collect();
+        println!("{}{}struct {} {{ {} }}", indent, vis, s.name, fs.join(", "));
+    }
+    for e in &prog.enums {
+        let vis = if e.is_pub { "pub " } else { "" };
+        let vs: Vec<String> = e
+            .variants
+            .iter()
+            .map(|v| match &v.payload {
+                Some(ty) => format!("{}({})={}", v.name, ty.display(), v.discriminant),
+                None => format!("{}={}", v.name, v.discriminant),
+            })
+            .collect();
+        println!("{}{}enum {} {{ {} }}", indent, vis, e.name, vs.join(", "));
+    }
+    for r in &prog.resources {
+        let vis = if r.is_pub { "pub " } else { "" };
+        println!(
+            "{}{}resource {} [{}]",
+            indent,
+            vis,
+            r.name,
+            r.states.join(", ")
+        );
+    }
+    for f in &prog.functions {
+        println!("{}{}", indent, format_fn_contract_human(f));
+    }
+}
+
+fn cmd_inspect(args: &[String]) {
+    let agent_fmt_early = wants_agent_format(args, true);
+    let mut target_path: Option<String> = None;
+    let mut human_fmt = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--format=agent" || arg == "--json" {
+            human_fmt = false;
+        } else if arg == "--format=human" {
+            human_fmt = true;
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--format`",
+                    Some("use `--format=agent` or `--format=human`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            match args[i].as_str() {
+                "agent" => human_fmt = false,
+                "human" => human_fmt = true,
+                other => {
+                    emit_error(
+                        agent_fmt_early,
+                        "E_CLI_USAGE",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &format!("unknown --format value '{}'", other),
+                        Some("use `--format=agent` or `--format=human`"),
+                    );
+                    process::exit(2);
+                }
+            }
+        } else if arg.starts_with('-') {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unknown flag '{}' for `inspect`", arg),
+                Some("usage: wordc inspect <file.word|dir> [--format=agent|human]"),
+            );
+            process::exit(2);
+        } else if target_path.is_none() {
+            target_path = Some(arg.to_string());
+        } else {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unexpected positional argument '{}' for `inspect`", arg),
+                Some("usage: wordc inspect <file.word|dir> [--format=agent|human]"),
+            );
+            process::exit(2);
+        }
+        i += 1;
+    }
+
+    let file = match target_path {
+        Some(f) => f,
+        None => {
+            emit_error(
+                !human_fmt,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                "missing <file.word|dir> argument for `inspect`",
+                Some("usage: wordc inspect <file.word|dir> [--format=agent]"),
+            );
+            process::exit(2);
+        }
+    };
+
+    let t_ins = Instant::now();
+    let path = Path::new(&file);
+    if path.is_dir() {
+        let mut files = BTreeSet::new();
+        let mut ok_modules: Vec<(String, ast::Program)> = Vec::new();
+        let mut err_modules: Vec<(&'static str, String, Option<usize>, Option<usize>, String)> =
+            Vec::new();
+        if let Err(msg) = collect_word_files(path, &mut files) {
+            err_modules.push(("E_IO", file.clone(), None, None, msg));
+        }
+        for f in files {
+            let f_str = f.to_string_lossy().to_string();
+            match load_program_with_imports(&f_str) {
+                Ok((prog, _)) => ok_modules.push((f_str, prog)),
+                Err(e) => {
+                    let (code, msg) = match e {
+                        LoadError::Parse(m) => ("E_PARSE", m),
+                        LoadError::Io(m) => ("E_IO", m),
+                    };
+                    let (line, col) = extract_line_col(&msg);
+                    err_modules.push((code, f_str, line, col, msg));
+                }
+            }
+        }
+        let ok = err_modules.is_empty();
+        if human_fmt {
+            println!(
+                "CONTRACT SUMMARY [dir] {} ({} module(s), {}µs):",
+                file,
+                ok_modules.len(),
+                t_ins.elapsed().as_micros()
+            );
+            for (f_str, prog) in &ok_modules {
+                println!("  module {}", f_str);
+                print_human_program_contracts(prog, "    ");
+            }
+            for (code, f_str, line, col, msg) in &err_modules {
+                emit_error(
+                    false,
+                    code,
+                    None,
+                    Some(f_str),
+                    *line,
+                    *col,
+                    None,
+                    msg,
+                    Some(if *code == "E_PARSE" {
+                        "fix the syntax error at the reported line and column"
+                    } else {
+                        "verify the file path exists and is readable"
+                    }),
+                );
+            }
+        } else {
+            let entries: Vec<String> = ok_modules
+                .iter()
+                .map(|(f_str, prog)| {
+                    format!(
+                        "{{\"file\": {}, \"projection\": {}}}",
+                        json_str(f_str),
+                        contract_projection_json(prog)
+                    )
+                })
+                .collect();
+            let parse_errors: Vec<String> = err_modules
+                .iter()
+                .map(|(code, f_str, line, col, msg)| {
+                    format!(
+                        "{{\"code\": {}, \"file\": {}, \"line\": {}, \"col\": {}, \"error\": {}, \"message\": {}, \"fix_hint\": {}}}",
+                        json_str(code),
+                        json_str(f_str),
+                        json_opt_usize(*line),
+                        json_opt_usize(*col),
+                        json_str(msg),
+                        json_str(msg),
+                        json_str(if *code == "E_PARSE" {
+                            "fix the syntax error at the reported line and column"
+                        } else {
+                            "verify the file path exists and is readable"
+                        }),
+                    )
+                })
+                .collect();
+            println!(
+                "{{\"ok\": {}, \"mode\": \"workspace_contract_dag\", \"parse_us\": {}, \"modules\": [{}], \"parse_errors\": [{}]}}",
+                ok,
+                t_ins.elapsed().as_micros(),
+                entries.join(", "),
+                parse_errors.join(", ")
+            );
+        }
+        if !ok {
+            let has_parse_err = err_modules.iter().any(|(code, ..)| *code == "E_PARSE");
+            if has_parse_err {
+                process::exit(2);
+            } else {
+                process::exit(4);
+            }
+        }
+        return;
+    }
+
+    match load_program_with_imports(&file) {
+        Ok((prog, _)) => {
+            if human_fmt {
+                println!(
+                    "CONTRACT SUMMARY {} ({} fn(s), {}µs):",
+                    file,
+                    prog.functions.len(),
+                    t_ins.elapsed().as_micros()
+                );
+                print_human_program_contracts(&prog, "  ");
+            } else {
+                println!(
+                    "{{\"ok\": true, \"mode\": \"contract_projection\", \"parse_us\": {}, \"projection\": {}}}",
+                    t_ins.elapsed().as_micros(),
+                    contract_projection_json(&prog)
+                );
+            }
+        }
+        Err(LoadError::Parse(msg)) => {
+            let (line, col) = extract_line_col(&msg);
+            emit_error(
+                !human_fmt,
+                "E_PARSE",
+                None,
+                Some(&file),
+                line,
+                col,
+                None,
+                &msg,
+                Some("fix the syntax error in the WORD source file at the reported line and column"),
+            );
+            process::exit(2);
+        }
+        Err(LoadError::Io(msg)) => {
+            emit_error(
+                !human_fmt,
+                "E_IO",
+                None,
+                Some(&file),
+                None,
+                None,
+                None,
+                &msg,
+                Some("verify the path exists and is readable"),
+            );
+            process::exit(4);
+        }
+    }
+}
+
+fn cmd_single_file(cmd: &str, args: &[String]) {
+    let agent_fmt_early = wants_agent_format(args, false);
+    let mut file: Option<String> = None;
+    let mut format_agent = false;
+    let mut use_cache = true;
+    let mut out_path = String::from("a.word.out");
+    let mut target = String::from("linux-x64");
+    let mut _release = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--format=agent" || arg == "--json" {
+            format_agent = true;
+        } else if arg == "--format=human" {
+            format_agent = false;
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--format`",
+                    Some("use `--format=agent` or `--format=human`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            match args[i].as_str() {
+                "agent" => format_agent = true,
+                "human" => format_agent = false,
+                other => {
+                    emit_error(
+                        agent_fmt_early,
+                        "E_CLI_USAGE",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &format!("unknown --format value '{}'", other),
+                        Some("use `--format=agent` or `--format=human`"),
+                    );
+                    process::exit(2);
+                }
+            }
+        } else if arg == "--no-cache" {
+            use_cache = false;
+        } else if cmd == "build" && arg == "--release" {
+            _release = true;
+        } else if let Some(t) = arg.strip_prefix("--target=") {
+            target = t.to_string();
+        } else if arg == "--target" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--target`",
+                    Some(&format!(
+                        "pass `--target=<t>` where `<t>` is one of: {}",
+                        ws::ALL_TARGETS_LIST
+                    )),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            target = args[i].clone();
+        } else if cmd == "build" && arg == "-o" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing output path after `-o`",
+                    Some("pass `-o <out>`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            out_path = args[i].clone();
+        } else if cmd == "build" && arg.starts_with("-o=") {
+            out_path = arg[3..].to_string();
+        } else if arg.starts_with('-') {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unknown flag '{}' for `{}`", arg, cmd),
+                Some("run `wordc --help` to see supported flags"),
+            );
+            process::exit(2);
+        } else if file.is_none() {
+            file = Some(arg.to_string());
+        } else {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unexpected positional argument '{}' for `{}`", arg, cmd),
+                Some("pass a single `<file.word>` path"),
+            );
+            process::exit(2);
+        }
+        i += 1;
+    }
+
+    let file = match file {
+        Some(f) => f,
+        None => {
+            emit_error(
+                format_agent,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("missing `<file.word>` argument for `{}`", cmd),
+                Some("run `wordc --help` for usage"),
+            );
+            process::exit(2);
+        }
+    };
+
+    if !is_valid_target(&target) {
+        emit_error(
+            format_agent,
+            "E_CLI_USAGE",
+            None,
+            Some(&file),
+            None,
+            None,
+            None,
+            &format!(
+                "unknown target '{}' (supported targets: {})",
+                target,
+                ws::ALL_TARGETS_LIST
+            ),
+            Some(&format!(
+                "pass `--target=<t>` where `<t>` is one of: {}",
+                ws::ALL_TARGETS_LIST
+            )),
+        );
+        process::exit(2);
+    }
+
+    if cmd == "run" && target != "linux-x64" {
+        emit_error(
+            format_agent,
+            "E_CLI_USAGE",
+            None,
+            Some(&file),
+            None,
+            None,
+            None,
+            &format!("`wordc run` only supports target `linux-x64` (got '{}')", target),
+            Some(&format!(
+                "use `wordc build --target=<t>` for cross targets ({})",
+                ws::ALL_TARGETS_LIST
+            )),
+        );
+        process::exit(2);
+    }
+
+    let t0 = Instant::now();
+    let t_lex = Instant::now();
+    let (program, source_map) = match load_program_with_imports(&file) {
+        Ok(p) => p,
+        Err(LoadError::Parse(e)) => {
+            let (line, col) = extract_line_col(&e);
+            emit_error(
+                format_agent,
+                "E_PARSE",
+                None,
+                Some(&file),
+                line,
+                col,
+                None,
+                &e,
+                Some("fix the syntax error in the WORD source file at the reported line and column"),
+            );
+            process::exit(2);
+        }
+        Err(LoadError::Io(e)) => {
+            emit_error(
+                format_agent,
+                "E_IO",
+                None,
+                Some(&file),
+                None,
+                None,
+                None,
+                &e,
+                Some("verify the file path exists and is readable"),
+            );
+            process::exit(4);
+        }
+    };
+    let parse_us = t_lex.elapsed().as_micros();
+
+    let t_ver = Instant::now();
+    let mut cache = ProofCache::load(".wordcache");
+    let mut verifier = Verifier::new_for_target(&program, &target).with_sourcemap(&source_map);
+    let report = verifier.verify_program(&mut cache, use_cache);
+    let verify_us = t_ver.elapsed().as_micros();
+
+    if report.diagnostics.is_empty() {
+        let _ = cache.save();
+    } else {
+        let has_cap = report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
+        if format_agent {
+            let diags: Vec<String> = report.diagnostics.iter().map(diag_to_json).collect();
+            println!(
+                "{{\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"errors\": [{}], \"diagnostics\": [{}]}}",
+                parse_us,
+                verify_us,
+                diags.join(", "),
+                diags.join(", "),
+            );
+        } else {
+            eprintln!(
+                "WORD VERIFICATION FAILED ({} error(s), parse={}µs, verify={}µs):",
+                report.diagnostics.len(),
+                parse_us,
+                verify_us
+            );
+            for d in &report.diagnostics {
+                emit_human_diag(d);
+            }
+        }
+        process::exit(if has_cap { 3 } else { 1 });
+    }
+
+    if cmd == "verify" {
+        let total_us = t0.elapsed().as_micros();
+        if format_agent {
+            println!(
+                "{{\"ok\": true, \"status\": \"proven\", \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}}}",
+                json_str(&target),
+                report.total_functions,
+                report.cached_hits,
+                report.proven_obligations,
+                report.eliminated_bounds_checks,
+                report.eliminated_div_checks,
+                parse_us,
+                verify_us,
+                total_us
+            );
+        } else {
+            println!(
+                "PROVEN OK (0 tests needed) | fns={} (cached={}) | obligations={} | bounds_eliminated={} | div_eliminated={} | parse={}µs verify={}µs total={}µs",
+                report.total_functions,
+                report.cached_hits,
+                report.proven_obligations,
+                report.eliminated_bounds_checks,
+                report.eliminated_div_checks,
+                parse_us,
+                verify_us,
+                total_us
+            );
+        }
+        return;
+    }
+
+    struct TempRunDir {
+        path: PathBuf,
+    }
+
+    impl TempRunDir {
+        fn create() -> Result<Self, String> {
+            let base = env::temp_dir();
+            let pid = process::id();
+            for attempt in 0..64u32 {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+                    .wrapping_add(attempt as u128);
+                let dir = base.join(format!("word_run_{}_{}", pid, nanos));
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&dir) {
+                    Ok(()) => return Ok(Self { path: dir }),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to create private temp directory '{}': {}",
+                            dir.display(),
+                            e
+                        ));
+                    }
+                }
+            }
+            Err("failed to create unique private temp directory after 64 attempts".to_string())
+        }
+    }
+
+    impl Drop for TempRunDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    let t_cg = Instant::now();
+    let compiled_bytes = ws::compile_target_bytes(&program, &target);
+    let compiled_bytes = match compiled_bytes {
+        Ok(b) => b,
+        Err(e) => {
+            emit_error(
+                format_agent,
+                "E_CODEGEN",
+                None,
+                Some(&file),
+                None,
+                None,
+                None,
+                &e,
+                Some("ensure all functions and builtins are supported on the selected target"),
+            );
+            process::exit(4);
+        }
+    };
+
+    let (run_dir_guard, target_bin) = if cmd == "run" {
+        let dir = match TempRunDir::create() {
+            Ok(d) => d,
+            Err(e) => {
+                emit_error(format_agent, "E_IO", None, None, None, None, None, &e, None);
+                process::exit(4);
+            }
+        };
+        let bin = dir.path.join("prog.elf").to_string_lossy().to_string();
+        if let Err(e) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&bin)
+            .and_then(|mut f| f.write_all(&compiled_bytes))
+        {
+            drop(dir);
+            emit_error(
+                format_agent,
+                "E_IO",
+                None,
+                Some(&bin),
+                None,
+                None,
+                None,
+                &format!("failed to write '{}': {}", bin, e),
+                None,
+            );
+            process::exit(4);
+        }
+        (Some(dir), bin)
+    } else {
+        if let Some(parent) = Path::new(&out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    emit_error(
+                        format_agent,
+                        "E_IO",
+                        None,
+                        Some(&out_path),
+                        None,
+                        None,
+                        None,
+                        &format!("failed to create output directory: {}", e),
+                        None,
+                    );
+                    process::exit(4);
+                }
+            }
+        }
+        if let Err(e) = fs::write(&out_path, &compiled_bytes) {
+            emit_error(
+                format_agent,
+                "E_IO",
+                None,
+                Some(&out_path),
+                None,
+                None,
+                None,
+                &format!("failed to write '{}': {}", out_path, e),
+                None,
+            );
+            process::exit(4);
+        }
+        if ws::is_apple_object_target(&target) {
+            let stem = Path::new(&out_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("word_module");
+            if let Err(e) = ws::write_sibling_c_header(Path::new(&out_path), &program, stem) {
+                emit_error(format_agent, "E_IO", None, Some(&out_path), None, None, None, &e, None);
+                process::exit(4);
+            }
+        }
+        if ws::is_elf_exec_target(&target) {
+            if let Ok(meta) = fs::metadata(&out_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                if let Err(e) = fs::set_permissions(&out_path, perms) {
+                    emit_error(
+                        format_agent,
+                        "E_IO",
+                        None,
+                        Some(&out_path),
+                        None,
+                        None,
+                        None,
+                        &format!("failed to set executable permissions: {}", e),
+                        None,
+                    );
+                    process::exit(4);
+                }
+            }
+        }
+        (None, out_path)
+    };
+
+    let out_bytes = compiled_bytes.len();
+    let sha256 = sha256_hex(&compiled_bytes);
+    let codegen_us = t_cg.elapsed().as_micros();
+    let total_us = t0.elapsed().as_micros();
+
+    if cmd == "build" {
+        if format_agent {
+            println!(
+                "{{\"ok\": true, \"status\": \"built\", \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}}}",
+                json_str(&target),
+                json_str(&target_bin),
+                out_bytes,
+                json_str(&sha256),
+                report.total_functions,
+                report.cached_hits,
+                report.proven_obligations,
+                report.eliminated_bounds_checks,
+                parse_us,
+                verify_us,
+                codegen_us,
+                total_us
+            );
+        } else {
+            println!(
+                "BUILT [{}] {} ({} bytes, sha256={}) | PROVEN (0 tests) | bounds_eliminated={} | parse={}µs verify={}µs codegen={}µs total={}µs",
+                target,
+                target_bin,
+                out_bytes,
+                &sha256[..16],
+                report.eliminated_bounds_checks,
+                parse_us,
+                verify_us,
+                codegen_us,
+                total_us
+            );
+        }
+        return;
+    }
+
+    let status = Command::new(&target_bin).status();
+    drop(run_dir_guard);
+    match status {
+        Ok(st) => {
+            let code = st.code().unwrap_or(1);
+            if !format_agent {
+                eprintln!(
+                    "[wordc] verified+compiled [{}] in {}µs ({}B W^X ELF64, 0 bounds checks) | exit={}",
+                    target, total_us, out_bytes, code
+                );
+            }
+            process::exit(code);
+        }
+        Err(e) => {
+            emit_error(
+                format_agent,
+                "E_EXEC",
+                None,
+                Some(&target_bin),
+                None,
+                None,
+                None,
+                &format!("failed to execute {}: {}", target_bin, e),
+                None,
+            );
+            process::exit(4);
+        }
+    }
+}

@@ -1,0 +1,45 @@
+name: WORD CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Workspace Unit & Integration Tests (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace
+
+      - name: Release Build (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --release
+
+      - name: Verify Soundness Regressions & Showcases
+        run: |
+          ./target/release/wordc verify examples/v2_1_showcase.word --no-cache
+          ./target/release/wordc verify examples/http_loopback_demo.word --no-cache
+          ./target/release/wordc ws verify std/word-ui --no-cache
+          ./target/release/wordc ws audit std/word-ui
+          ./target/release/wordc verify selfhost/wordc_bootstrap.word --no-cache
+          ! ./target/release/wordc verify examples/v1_soundness_regressions.word --no-cache
+
+      - name: 3-Stage Self-Hosting Bootstrap Fixed-Point
+        run: |
+          ./target/release/wordc build selfhost/wordc_bootstrap.word --release -o /tmp/wordc_s1
+          /tmp/wordc_s1 selfhost/wordc_bootstrap.word /tmp/wordc_s2 && chmod +x /tmp/wordc_s2
+          /tmp/wordc_s2 selfhost/wordc_bootstrap.word /tmp/wordc_s3 && chmod +x /tmp/wordc_s3
+          cmp /tmp/wordc_s2 /tmp/wordc_s3
+
+      - name: Differential Fuzzing (linux-x64 == wasm32 + Adversarial Soundness)
+        run: python3 tools/diff_fuzz.py --cases=100 --mutations=60 --seed=2026

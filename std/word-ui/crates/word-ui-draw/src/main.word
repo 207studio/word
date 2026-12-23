@@ -1,0 +1,190 @@
+// WORD v2.0 Deterministic GPU DrawList Builder (`word-ui-draw`)
+// Capability budget: `allowed_effects = ["mem"]` ONLY — ZERO `os`, ZERO `io`, ZERO `raw_mem`.
+// Writes packed 8-word GPU DrawCmd records directly into a caller-owned `Slice<i64>`
+// with 100% SMT-eliminated bounds checks.
+
+use word_ui_core::{
+    DRAW_STRIDE,
+    MAX_COORD,
+    MAX_INSET,
+    MOD_CMD,
+    MOD_CTRL,
+    MOD_SHIFT,
+    PlatformId,
+    DrawOp,
+    Rect,
+    SafeArea,
+    clamp_i64,
+    default_safe_area,
+    apply_safe_area,
+    vstack_item,
+    hstack_split,
+    is_primary_shortcut,
+    hit_test
+};
+
+// Appends one 8-word GPU DrawCmd `[op, x, y, w, h, color_rgba, radius, aux]`
+// directly into `buf` at offset `count * DRAW_STRIDE`.
+// SMT proves all 8 `slice.store_i64` calls are strictly in-bounds -> 0 runtime checks!
+pub fn push_rect(buf: Slice<i64>, count: i64, view r: Rect, rgba: i64, radius: i64) -> i64
+    req count >= 0 && count <= 1000000
+    req (count + 1) * DRAW_STRIDE <= buf.len
+    ens ret == count + 1
+    eff { mem }
+{
+    let base = count * DRAW_STRIDE
+    let op = DrawOp::Rect
+    if radius > 0 {
+        op = DrawOp::RoundedRect
+    }
+    slice.store_i64(buf, base + 0, op)
+    slice.store_i64(buf, base + 1, r.x)
+    slice.store_i64(buf, base + 2, r.y)
+    slice.store_i64(buf, base + 3, r.w)
+    slice.store_i64(buf, base + 4, r.h)
+    slice.store_i64(buf, base + 5, rgba)
+    slice.store_i64(buf, base + 6, radius)
+    slice.store_i64(buf, base + 7, 0)
+    ret count + 1
+}
+
+// Renders a deterministic multi-panel dashboard frame into `buf`:
+//   0: Safe-area root background
+//   1: Left sidebar panel
+//   2: Main header bar
+//   3..6: 4 vertically stacked metric cards (via `for i in 0..4`)
+// Returns exact GPU command count (7).
+pub fn render_dashboard_scene(buf: Slice<i64>, vp_w: i64, vp_h: i64, platform: i64) -> i64
+    req vp_w >= 320 && vp_w <= 16384
+    req vp_h >= 240 && vp_h <= 16384
+    req buf.len >= 128
+    ens ret == 7
+    eff { mem }
+{
+    let viewport = Rect { x: 0, y: 0, w: vp_w, h: vp_h }
+    let raw_sa: SafeArea = default_safe_area(platform)
+    let sa_t = clamp_i64(raw_sa.top, 0, MAX_INSET)
+    let sa_r = clamp_i64(raw_sa.right, 0, MAX_INSET)
+    let sa_b = clamp_i64(raw_sa.bottom, 0, MAX_INSET)
+    let sa_l = clamp_i64(raw_sa.left, 0, MAX_INSET)
+    let sa = SafeArea { top: sa_t, right: sa_r, bottom: sa_b, left: sa_l }
+
+    let raw_safe: Rect = apply_safe_area(viewport, sa)
+    let sx = clamp_i64(raw_safe.x, 0, MAX_COORD)
+    let sy = clamp_i64(raw_safe.y, 0, MAX_COORD)
+    let sw = clamp_i64(raw_safe.w, 0, MAX_COORD)
+    let sh = clamp_i64(raw_safe.h, 0, MAX_COORD)
+    let safe = Rect { x: sx, y: sy, w: sw, h: sh }
+
+    let count = 0
+    // 0. Root canvas background (slate #0F172AFF)
+    count = push_rect(buf, count, safe, 253176575, 0)
+
+    // 1. Fixed 240px left sidebar inside safe area
+    let sidebar_w = clamp_i64(safe.w, 0, 240)
+    let sidebar = Rect { x: safe.x, y: safe.y, w: sidebar_w, h: safe.h }
+    count = push_rect(buf, count, sidebar, 505290495, 12)
+
+    // 2. Right content pane via verified hstack_split + header bar
+    let raw_main: Rect = hstack_split(safe, sidebar_w, 16)
+    let mx = clamp_i64(raw_main.x, 0, MAX_COORD)
+    let my = clamp_i64(raw_main.y, 0, MAX_COORD)
+    let mw = clamp_i64(raw_main.w, 0, MAX_COORD)
+    let mh = clamp_i64(raw_main.h, 0, MAX_COORD)
+    let main_pane = Rect { x: mx, y: my, w: mw, h: mh }
+    let header: Rect = vstack_item(main_pane, 16, 12, 56, 0)
+    count = push_rect(buf, count, header, 859045887, 10)
+
+    // 3..6. 4 vertically stacked dashboard cards in the content area below header
+    let body_h = clamp_i64(main_pane.h - 84, 0, MAX_COORD)
+    let body_y = clamp_i64(main_pane.y + 84, 0, MAX_COORD)
+    let body_pane = Rect {
+        x: main_pane.x,
+        y: body_y,
+        w: main_pane.w,
+        h: body_h
+    }
+
+    for i in 0..4 inv count == 3 + i {
+        let card: Rect = vstack_item(body_pane, 16, 12, 88, i)
+        count = push_rect(buf, count, card, 1145324799, 8)
+    }
+
+    ret count
+}
+
+fn main() -> i64
+    eff { mem }
+{
+    let raw: [i64; 128] = [0; 128]
+    let buf: Slice<i64> = slice.from_array(raw, 0, 128)
+
+    // 1. Render deterministic dashboard scene on macOS (top safe inset = 28)
+    let cmds = render_dashboard_scene(buf, 1280, 720, PlatformId::MacOS)
+    if cmds != 7 {
+        ret 1
+    }
+
+    // 2. Verify emitted GPU DrawCmd words directly from the buffer:
+    //    cmd 0 (root): op=Rect(1), x=0, y=28, w=1280, h=692
+    if slice.load_i64(buf, 0) != DrawOp::Rect || slice.load_i64(buf, 2) != 28 || slice.load_i64(buf, 4) != 692 {
+        ret 2
+    }
+    //    cmd 1 (sidebar): op=RoundedRect(2), x=0, y=28, w=240, h=692, radius=12
+    if slice.load_i64(buf, 8) != DrawOp::RoundedRect || slice.load_i64(buf, 11) != 240 || slice.load_i64(buf, 14) != 12 {
+        ret 3
+    }
+    //    cmd 2 (header): x = 240 + 16 + 16 = 272, y = 28 + 16 = 44, w = 1024 - 32 = 992, h = 56
+    if slice.load_i64(buf, 17) != 272 || slice.load_i64(buf, 18) != 44 || slice.load_i64(buf, 19) != 992 {
+        ret 4
+    }
+    //    cmd 6 (4th card, i=3): x = 272, y = 28 + 84 + 16 + 3*(88+12) = 428, w = 992, h = 88
+    if slice.load_i64(buf, 49) != 272 || slice.load_i64(buf, 50) != 428 || slice.load_i64(buf, 52) != 88 {
+        ret 5
+    }
+
+    // 3. Verify pixel-identical desktop layout on Web (and Windows/Linux)
+    let raw_web: [i64; 128] = [0; 128]
+    let buf_web: Slice<i64> = slice.from_array(raw_web, 0, 128)
+    let cmds_web = render_dashboard_scene(buf_web, 1280, 720, PlatformId::Web)
+    if cmds_web != 7 || slice.load_i64(buf_web, 49) != 272 || slice.load_i64(buf_web, 50) != 400 {
+        ret 6
+    }
+
+    // 4. Verify small mobile viewport safe-area clamping (never underflows!)
+    //    w = sat_sub(40, 16 + 16) = 8; h = sat_sub(40, 59 + 34) = 0
+    let tiny_vp = Rect { x: 0, y: 0, w: 40, h: 40 }
+    let tiny_sa = SafeArea { top: 59, right: 16, bottom: 34, left: 16 }
+    let tiny: Rect = apply_safe_area(tiny_vp, tiny_sa)
+    if tiny.w != 8 || tiny.h != 0 {
+        ret 7
+    }
+
+    // 5. Verify hit_test (inside vs outside half-open bounds)
+    let card3 = Rect { x: 272, y: 428, w: 992, h: 88 }
+    if !hit_test(card3, 272, 428) {
+        ret 8
+    }
+    if hit_test(card3, 272 + 992, 428) || hit_test(card3, 100, 450) {
+        ret 9
+    }
+
+    // 6. Verify unified primary shortcut mapping across all 6 platforms
+    if !is_primary_shortcut(PlatformId::MacOS, MOD_CMD) || is_primary_shortcut(PlatformId::MacOS, MOD_CTRL) {
+        ret 10
+    }
+    if !is_primary_shortcut(PlatformId::IOS, MOD_CMD | MOD_SHIFT) || is_primary_shortcut(PlatformId::IOS, MOD_CTRL) {
+        ret 11
+    }
+    if !is_primary_shortcut(PlatformId::Windows, MOD_CTRL) || is_primary_shortcut(PlatformId::Windows, MOD_CMD) {
+        ret 12
+    }
+    if !is_primary_shortcut(PlatformId::Linux, MOD_CTRL)
+        || !is_primary_shortcut(PlatformId::Web, MOD_CTRL)
+        || !is_primary_shortcut(PlatformId::Android, MOD_CTRL)
+    {
+        ret 13
+    }
+
+    ret 42
+}

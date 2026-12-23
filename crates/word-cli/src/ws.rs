@@ -1,0 +1,2353 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use word_ast::ast;
+use word_codegen::{
+    aarch64,
+    c_header,
+    macho64::{self, ApplePlatform},
+    pe64,
+    wasm::CodegenWasm,
+    x64::CodegenX64,
+};
+use word_hash::{cap_policy_hash, contract_hash, proof_unit_hash_v2, sha256_hex, CrateProofCache};
+use word_pkg::dce::eliminate_dead_code;
+use word_pkg::manifest::CrateKind;
+use word_pkg::resolve::ResolvedWorkspace;
+use word_pkg::{PkgError, PkgErrorCode};
+use word_verify::{audit_program_effects, CrateCapPolicy, Diagnostic, Verifier};
+
+use crate::json::{
+    diag_to_json, emit_error, emit_human_diag, emit_pkg_error, json_opt_str, json_str,
+    json_str_array, wants_agent_format,
+};
+use crate::merge;
+
+pub const ALL_TARGETS: &[&str] = &[
+    "linux-x64",
+    "wasm32",
+    "baremetal-x64",
+    "windows-x64",
+    "linux-arm64",
+    "android-arm64",
+    "macos-arm64",
+    "ios-arm64",
+];
+
+pub const ALL_TARGETS_LIST: &str =
+    "linux-x64, baremetal-x64, wasm32, windows-x64, linux-arm64, android-arm64, macos-arm64, ios-arm64";
+
+pub fn is_valid_target(target: &str) -> bool {
+    matches!(
+        target,
+        "linux-x64"
+            | "baremetal-x64"
+            | "wasm32"
+            | "windows-x64"
+            | "linux-arm64"
+            | "android-arm64"
+            | "macos-arm64"
+            | "ios-arm64"
+    )
+}
+
+pub fn is_elf_exec_target(target: &str) -> bool {
+    matches!(target, "linux-x64" | "linux-arm64" | "android-arm64")
+}
+
+pub fn is_apple_object_target(target: &str) -> bool {
+    matches!(target, "macos-arm64" | "ios-arm64")
+}
+
+pub fn compile_target_bytes(prog: &ast::Program, target: &str) -> Result<Vec<u8>, String> {
+    match target {
+        "linux-x64" => CodegenX64::compile_to_elf_bytes(prog),
+        "baremetal-x64" => CodegenX64::compile_to_baremetal_bytes(prog, 0x100000),
+        "wasm32" => CodegenWasm::compile_to_wasm_bytes(prog),
+        "windows-x64" => pe64::compile_to_pe64_bytes(prog),
+        "linux-arm64" | "android-arm64" => aarch64::compile_to_elf_arm64_bytes(prog),
+        "macos-arm64" => macho64::compile_to_macho_arm64_bytes(prog, ApplePlatform::MacOS),
+        "ios-arm64" => macho64::compile_to_macho_arm64_bytes(prog, ApplePlatform::IOS),
+        other => Err(format!("unknown target '{}'", other)),
+    }
+}
+
+pub fn write_sibling_c_header(out_path: &Path, prog: &ast::Program, stem: &str) -> Result<(), String> {
+    let mut header_path = out_path.to_path_buf();
+    header_path.set_extension("h");
+    if header_path == out_path {
+        let mut os = out_path.as_os_str().to_os_string();
+        os.push(".h");
+        header_path = PathBuf::from(os);
+    }
+    let guard: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .collect();
+    let header_src = c_header::generate_c_header(prog, &format!("WORD_{}_H", guard));
+    fs::write(&header_path, header_src).map_err(|e| format!("failed to write C ABI header '{}': {}", header_path.display(), e))
+}
+
+pub fn default_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+#[derive(Debug, Clone)]
+pub struct CrateVerifyResult {
+    pub crate_name: String,
+    pub abi_hash: String,
+    pub functions_verified: usize,
+    pub cache_hits: usize,
+    pub proven_obligations: usize,
+    pub eliminated_bounds_checks: usize,
+    pub eliminated_div_checks: usize,
+    pub verify_us: u128,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceVerifySummary {
+    pub results: Vec<CrateVerifyResult>,
+    pub total_verify_us: u128,
+}
+
+impl WorkspaceVerifySummary {
+    pub fn is_ok(&self) -> bool {
+        self.results.iter().all(|r| r.diagnostics.is_empty())
+    }
+
+    pub fn has_cap_violation(&self) -> bool {
+        self.results
+            .iter()
+            .flat_map(|r| r.diagnostics.iter())
+            .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED")
+    }
+
+    pub fn failure_exit_code(&self) -> i32 {
+        if self.has_cap_violation() {
+            3
+        } else {
+            1
+        }
+    }
+
+    pub fn total_functions(&self) -> usize {
+        self.results.iter().map(|r| r.functions_verified).sum()
+    }
+
+    pub fn total_cache_hits(&self) -> usize {
+        self.results.iter().map(|r| r.cache_hits).sum()
+    }
+
+    pub fn total_eliminated_bounds(&self) -> usize {
+        self.results
+            .iter()
+            .map(|r| r.eliminated_bounds_checks)
+            .sum()
+    }
+}
+
+pub fn dispatch_ws(args: &[String]) {
+    let agent_fmt = wants_agent_format(args, false);
+    if args.is_empty() {
+        emit_error(
+            agent_fmt,
+            "E_CLI_USAGE",
+            None,
+            None,
+            None,
+            None,
+            None,
+            "missing workspace subcommand (expected: verify, build, inspect, audit, parallel-merge)",
+            Some("run `wordc ws verify`, `wordc ws build`, `wordc ws inspect`, `wordc ws audit`, or `wordc ws parallel-merge`"),
+        );
+        process::exit(2);
+    }
+
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "verify" => cmd_ws_verify(rest),
+        "build" => cmd_ws_build(rest),
+        "inspect" => cmd_ws_inspect(rest),
+        "audit" => cmd_ws_audit(rest),
+        "parallel-merge" => cmd_ws_parallel_merge(rest),
+        "-h" | "--help" => {
+            ws_usage();
+            process::exit(0);
+        }
+        other => {
+            emit_error(
+                agent_fmt,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unknown workspace subcommand '{}'", other),
+                Some("supported workspace subcommands: verify, build, inspect, audit, parallel-merge"),
+            );
+            process::exit(2);
+        }
+    }
+}
+
+pub fn ws_usage() {
+    eprintln!("WORD v2.0 Workspace Commands:");
+    eprintln!("  wordc ws verify         [dir] [--crate=<name>] [--target=<t>] [--jobs=N] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc ws build          [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--jobs=N] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc ws inspect        [dir] [--compact] [--format=agent|human]");
+    eprintln!("  wordc ws audit          [dir] [--format=agent|human]");
+    eprintln!("  wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--format=agent|human]");
+    eprintln!("  Targets: {}", ALL_TARGETS_LIST);
+}
+
+fn parse_jobs(raw: &str, agent_fmt: bool) -> usize {
+    match raw.parse::<usize>() {
+        Ok(n) if n >= 1 => n,
+        _ => {
+            emit_error(
+                agent_fmt,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("invalid --jobs value '{}' (expected positive integer >= 1)", raw),
+                Some("pass `--jobs=1` or a positive integer such as `--jobs=4`"),
+            );
+            process::exit(2);
+        }
+    }
+}
+
+fn validate_target_or_exit(target: &str, agent_fmt: bool) {
+    if !is_valid_target(target) {
+        emit_error(
+            agent_fmt,
+            "E_CLI_USAGE",
+            None,
+            None,
+            None,
+            None,
+            None,
+            &format!(
+                "unknown target '{}' (supported targets: {})",
+                target, ALL_TARGETS_LIST
+            ),
+            Some(&format!(
+                "pass `--target=<t>` where `<t>` is one of: {}",
+                ALL_TARGETS_LIST
+            )),
+        );
+        process::exit(2);
+    }
+}
+
+fn collect_all_budgets(ws: &ResolvedWorkspace) -> BTreeMap<String, BTreeSet<String>> {
+    let mut budgets = BTreeMap::new();
+    for (cname, rc) in &ws.crates {
+        if let Some(ref allowed) = rc.allowed_effects {
+            budgets.insert(cname.clone(), allowed.clone());
+        }
+    }
+    budgets
+}
+
+/// Groups `selected` crates into deterministic parallelizable DAG waves.
+/// Dependencies are guaranteed to appear in strictly earlier waves than dependents.
+pub fn build_dag_waves(selected: &[String], ws: &ResolvedWorkspace) -> Vec<Vec<String>> {
+    let sel_set: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
+    let mut in_deg: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for cname in selected {
+        let mut deg = 0usize;
+        if let Some(spec) = ws.graph.crates.get(cname) {
+            for dep in &spec.deps {
+                if sel_set.contains(dep.as_str()) {
+                    deg += 1;
+                    dependents
+                        .entry(dep.clone())
+                        .or_default()
+                        .insert(cname.clone());
+                }
+            }
+        }
+        in_deg.insert(cname.clone(), deg);
+        dependents.entry(cname.clone()).or_default();
+    }
+
+    let mut ready: BTreeSet<String> = in_deg
+        .iter()
+        .filter(|(_, &deg)| deg == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let mut waves = Vec::new();
+    while !ready.is_empty() {
+        let wave: Vec<String> = ready.iter().cloned().collect();
+        ready.clear();
+        for u in &wave {
+            if let Some(children) = dependents.get(u) {
+                for v in children {
+                    if let Some(d) = in_deg.get_mut(v) {
+                        *d = d.saturating_sub(1);
+                        if *d == 0 {
+                            ready.insert(v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        waves.push(wave);
+    }
+
+    waves
+}
+
+fn verify_single_crate(
+    ws: &ResolvedWorkspace,
+    cname: &str,
+    target: &str,
+    all_budgets: &BTreeMap<String, BTreeSet<String>>,
+    use_cache: bool,
+) -> CrateVerifyResult {
+    let t0 = Instant::now();
+    let rc = &ws.crates[cname];
+    let cache = CrateProofCache::new(ws.graph.root_dir.join(".wordcache"), cname);
+
+    let mut policy = match &rc.allowed_effects {
+        Some(allowed) => CrateCapPolicy::for_crate(&rc.name, allowed.clone()),
+        None => {
+            let mut p = CrateCapPolicy::unrestricted();
+            p.crate_name = rc.name.clone();
+            p
+        }
+    };
+    policy.crate_budgets = all_budgets.clone();
+
+    let cap_hash = cap_policy_hash(policy.budget_for_crate(&rc.name));
+    let own_cache_hits = if use_cache {
+        rc.own_program
+            .functions
+            .iter()
+            .filter(|f| {
+                let ph = proof_unit_hash_v2(
+                    f,
+                    &rc.verify_program,
+                    target,
+                    &cap_hash,
+                    &rc.dep_abi_hashes,
+                );
+                cache.is_verified(&ph)
+            })
+            .count()
+    } else {
+        0
+    };
+
+    let mut verifier = Verifier::new_for_target(&rc.verify_program, target)
+        .with_sourcemap(&ws.source_map)
+        .with_cap_policy(policy)
+        .with_crate_budgets(all_budgets.clone())
+        .with_dep_abi_hashes(rc.dep_abi_hashes.clone());
+
+    let report = verifier.verify_program_with_crate_cache(&cache, use_cache);
+
+    // Filter out diagnostics emitted only for upstream empty-body pub fn stubs (which were
+    // already verified in full in their own earlier DAG wave).
+    let own_diags: Vec<Diagnostic> = report
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.crate_name.is_empty() || d.crate_name == rc.name)
+        .collect();
+
+    CrateVerifyResult {
+        crate_name: rc.name.clone(),
+        abi_hash: rc.crate_abi_hash.clone(),
+        functions_verified: rc.own_program.functions.len(),
+        cache_hits: own_cache_hits,
+        proven_obligations: report.proven_obligations,
+        eliminated_bounds_checks: report.eliminated_bounds_checks,
+        eliminated_div_checks: report.eliminated_div_checks,
+        verify_us: t0.elapsed().as_micros(),
+        diagnostics: own_diags,
+    }
+}
+
+pub fn verify_workspace_crates(
+    ws: &ResolvedWorkspace,
+    selected: &[String],
+    target: &str,
+    jobs: usize,
+    use_cache: bool,
+) -> WorkspaceVerifySummary {
+    let t_total = Instant::now();
+    let all_budgets = collect_all_budgets(ws);
+    let waves = build_dag_waves(selected, ws);
+    let mut by_name: BTreeMap<String, CrateVerifyResult> = BTreeMap::new();
+
+    for wave in &waves {
+        if jobs <= 1 || wave.len() <= 1 {
+            for cname in wave {
+                let res = verify_single_crate(ws, cname, target, &all_budgets, use_cache);
+                by_name.insert(res.crate_name.clone(), res);
+            }
+        } else {
+            let worker_count = jobs.min(wave.len());
+            let next_idx = AtomicUsize::new(0);
+            let collected: Mutex<Vec<CrateVerifyResult>> =
+                Mutex::new(Vec::with_capacity(wave.len()));
+
+            std::thread::scope(|s| {
+                for _ in 0..worker_count {
+                    s.spawn(|| loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= wave.len() {
+                            break;
+                        }
+                        let cname = &wave[idx];
+                        let res = verify_single_crate(ws, cname, target, &all_budgets, use_cache);
+                        if let Ok(mut guard) = collected.lock() {
+                            guard.push(res);
+                        }
+                    });
+                }
+            });
+
+            if let Ok(guard) = collected.into_inner() {
+                for res in guard {
+                    by_name.insert(res.crate_name.clone(), res);
+                }
+            }
+        }
+    }
+
+    // Reassemble strictly in deterministic topological order (`selected`).
+    let mut ordered = Vec::with_capacity(selected.len());
+    for cname in selected {
+        if let Some(res) = by_name.remove(cname) {
+            ordered.push(res);
+        }
+    }
+
+    WorkspaceVerifySummary {
+        results: ordered,
+        total_verify_us: t_total.elapsed().as_micros(),
+    }
+}
+
+fn select_crates_for_verify(
+    ws: &ResolvedWorkspace,
+    crate_filter: Option<&str>,
+    target: &str,
+) -> Result<Vec<String>, PkgError> {
+    if let Some(name) = crate_filter {
+        let closure = ws.graph.transitive_closure(name)?;
+        for cname in &closure {
+            let spec = &ws.graph.crates[cname];
+            if !spec.supports_target(target) {
+                let supported = spec
+                    .targets
+                    .as_ref()
+                    .map(|t| t.iter().cloned().collect::<Vec<_>>().join(", "))
+                    .unwrap_or_else(|| "all".to_string());
+                return Err(PkgError::new(
+                    PkgErrorCode::TargetUnsupported,
+                    format!(
+                        "crate '{}' (required by '{}') does not support target '{}' (supports [{}])",
+                        cname, name, target, supported
+                    ),
+                )
+                .with_crate(cname)
+                .with_file(spec.manifest_path.display().to_string())
+                .with_hint(format!(
+                    "add \"{}\" to `targets` in {} or verify with a supported --target",
+                    target,
+                    spec.manifest_path.display()
+                )));
+            }
+        }
+        Ok(closure)
+    } else {
+        ws.graph.filter_for_target(target)
+    }
+}
+
+fn crate_verify_result_to_json(r: &CrateVerifyResult) -> String {
+    let diags: Vec<String> = r.diagnostics.iter().map(diag_to_json).collect();
+    format!(
+        "{{\"crate\": {}, \"abi_hash\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"verify_us\": {}, \"diagnostics\": [{}]}}",
+        json_str(&r.crate_name),
+        json_str(&r.abi_hash),
+        r.functions_verified,
+        r.cache_hits,
+        r.proven_obligations,
+        r.eliminated_bounds_checks,
+        r.eliminated_div_checks,
+        r.verify_us,
+        diags.join(", "),
+    )
+}
+
+fn cmd_ws_verify(args: &[String]) {
+    let agent_fmt_early = wants_agent_format(args, false);
+    let mut dir: Option<String> = None;
+    let mut crate_filter: Option<String> = None;
+    let mut target = String::from("linux-x64");
+    let mut jobs = default_jobs();
+    let mut agent_fmt = false;
+    let mut use_cache = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--format=agent" || arg == "--json" {
+            agent_fmt = true;
+        } else if arg == "--format=human" {
+            agent_fmt = false;
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--format` (expected `agent` or `human`)",
+                    Some("pass `--format=agent` or `--format=human`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            match args[i].as_str() {
+                "agent" => agent_fmt = true,
+                "human" => agent_fmt = false,
+                other => {
+                    emit_error(
+                        agent_fmt_early,
+                        "E_CLI_USAGE",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &format!("unknown --format value '{}'", other),
+                        Some("use `--format=agent` or `--format=human`"),
+                    );
+                    process::exit(2);
+                }
+            }
+        } else if arg == "--no-cache" {
+            use_cache = false;
+        } else if let Some(c) = arg.strip_prefix("--crate=") {
+            crate_filter = Some(c.to_string());
+        } else if arg == "--crate" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--crate`",
+                    Some("pass `--crate=<crate_name>`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            crate_filter = Some(args[i].clone());
+        } else if let Some(t) = arg.strip_prefix("--target=") {
+            target = t.to_string();
+        } else if arg == "--target" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--target`",
+                    Some(&format!(
+                        "pass `--target=<t>` where `<t>` is one of: {}",
+                        ALL_TARGETS_LIST
+                    )),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            target = args[i].clone();
+        } else if let Some(j) = arg.strip_prefix("--jobs=") {
+            jobs = parse_jobs(j, agent_fmt_early);
+        } else if arg == "--jobs" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--jobs`",
+                    Some("pass `--jobs=N`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            jobs = parse_jobs(&args[i], agent_fmt_early);
+        } else if arg.starts_with('-') {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unknown flag '{}' for `ws verify`", arg),
+                Some("supported flags: --crate=<name>, --target=<t>, --jobs=N, --format=agent|human, --no-cache"),
+            );
+            process::exit(2);
+        } else if dir.is_none() {
+            dir = Some(arg.to_string());
+        } else {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unexpected positional argument '{}' for `ws verify`", arg),
+                Some("usage: wordc ws verify [dir] [--crate=<name>] [--target=<t>] [--jobs=N] [--format=agent] [--no-cache]"),
+            );
+            process::exit(2);
+        }
+        i += 1;
+    }
+
+    validate_target_or_exit(&target, agent_fmt);
+
+    let ws_dir = dir.as_deref().unwrap_or(".");
+    let t0 = Instant::now();
+    let t_parse = Instant::now();
+    let ws = match ResolvedWorkspace::load(Path::new(ws_dir)) {
+        Ok(w) => w,
+        Err(e) => {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        }
+    };
+    let parse_us = t_parse.elapsed().as_micros();
+
+    let selected = match select_crates_for_verify(&ws, crate_filter.as_deref(), &target) {
+        Ok(list) => list,
+        Err(e) => {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        }
+    };
+
+    let summary = verify_workspace_crates(&ws, &selected, &target, jobs, use_cache);
+    let total_us = t0.elapsed().as_micros();
+    let ok = summary.is_ok();
+
+    if agent_fmt {
+        let crates_json: Vec<String> = summary
+            .results
+            .iter()
+            .map(crate_verify_result_to_json)
+            .collect();
+        let all_diags: Vec<String> = summary
+            .results
+            .iter()
+            .flat_map(|r| r.diagnostics.iter())
+            .map(diag_to_json)
+            .collect();
+        println!(
+            "{{\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}]}}",
+            ok,
+            json_str(if ok { "proven" } else { "rejected" }),
+            json_str(&target),
+            jobs,
+            summary.results.len(),
+            summary.total_functions(),
+            summary.total_cache_hits(),
+            summary.total_eliminated_bounds(),
+            parse_us,
+            summary.total_verify_us,
+            total_us,
+            crates_json.join(", "),
+            all_diags.join(", "),
+        );
+    } else if ok {
+        println!(
+            "WS PROVEN OK [{}] | crates={} fns={} (cached={}) | bounds_eliminated={} | parse={}µs verify={}µs total={}µs",
+            target,
+            summary.results.len(),
+            summary.total_functions(),
+            summary.total_cache_hits(),
+            summary.total_eliminated_bounds(),
+            parse_us,
+            summary.total_verify_us,
+            total_us,
+        );
+        for r in &summary.results {
+            let short_abi = &r.abi_hash[..r.abi_hash.len().min(12)];
+            println!(
+                "  crate {:<20} abi={} fns={} cached={} bounds_elim={} ({}µs)",
+                r.crate_name,
+                short_abi,
+                r.functions_verified,
+                r.cache_hits,
+                r.eliminated_bounds_checks,
+                r.verify_us,
+            );
+        }
+    } else {
+        let total_errs: usize = summary.results.iter().map(|r| r.diagnostics.len()).sum();
+        eprintln!(
+            "WS VERIFICATION FAILED [{}] ({} error(s), parse={}µs, verify={}µs):",
+            target, total_errs, parse_us, summary.total_verify_us
+        );
+        for r in &summary.results {
+            for d in &r.diagnostics {
+                emit_human_diag(d);
+            }
+        }
+    }
+
+    if !ok {
+        process::exit(summary.failure_exit_code());
+    }
+}
+
+struct BuildArtifactTelemetry {
+    crate_name: String,
+    target: String,
+    output: String,
+    bytes: usize,
+    sha256: String,
+    dce_removed_fns: usize,
+    eliminated_bounds_checks: usize,
+    cache_hits: usize,
+    parse_us: u128,
+    verify_us: u128,
+    codegen_us: u128,
+}
+
+fn artifact_filename(bin_crate: &str, target: &str) -> String {
+    match target {
+        "linux-x64" => bin_crate.to_string(),
+        "wasm32" => format!("{}.wasm", bin_crate),
+        "baremetal-x64" => format!("{}.bin", bin_crate),
+        "windows-x64" => format!("{}.exe", bin_crate),
+        "linux-arm64" => format!("{}.arm64", bin_crate),
+        "android-arm64" => format!("{}.android.arm64", bin_crate),
+        "macos-arm64" => format!("{}.macos.arm64.o", bin_crate),
+        "ios-arm64" => format!("{}.ios.arm64.o", bin_crate),
+        _ => bin_crate.to_string(),
+    }
+}
+
+fn resolve_artifact_output_path(
+    ws_root: &Path,
+    out_opt: Option<&str>,
+    release: bool,
+    bin_crate: &str,
+    target: &str,
+    total_artifacts: usize,
+) -> PathBuf {
+    let fname = artifact_filename(bin_crate, target);
+    if let Some(out) = out_opt {
+        let p = Path::new(out);
+        let treat_as_dir = total_artifacts > 1 || out.ends_with('/') || p.is_dir();
+        if treat_as_dir {
+            p.join(fname)
+        } else {
+            p.to_path_buf()
+        }
+    } else {
+        let profile = if release { "release" } else { "debug" };
+        ws_root.join("target").join(profile).join(target).join(fname)
+    }
+}
+
+fn cmd_ws_build(args: &[String]) {
+    let agent_fmt_early = wants_agent_format(args, false);
+    let mut dir: Option<String> = None;
+    let mut crate_filter: Option<String> = None;
+    let mut release = false;
+    let mut target_raw = String::from("linux-x64");
+    let mut out_opt: Option<String> = None;
+    let mut jobs = default_jobs();
+    let mut agent_fmt = false;
+    let mut use_cache = true;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--format=agent" || arg == "--json" {
+            agent_fmt = true;
+        } else if arg == "--format=human" {
+            agent_fmt = false;
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--format`",
+                    Some("use `--format=agent` or `--format=human`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            match args[i].as_str() {
+                "agent" => agent_fmt = true,
+                "human" => agent_fmt = false,
+                other => {
+                    emit_error(
+                        agent_fmt_early,
+                        "E_CLI_USAGE",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &format!("unknown --format value '{}'", other),
+                        Some("use `--format=agent` or `--format=human`"),
+                    );
+                    process::exit(2);
+                }
+            }
+        } else if arg == "--release" {
+            release = true;
+        } else if arg == "--no-cache" {
+            use_cache = false;
+        } else if let Some(c) = arg.strip_prefix("--crate=") {
+            crate_filter = Some(c.to_string());
+        } else if arg == "--crate" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--crate`",
+                    Some("pass `--crate=<bin_crate>`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            crate_filter = Some(args[i].clone());
+        } else if let Some(t) = arg.strip_prefix("--target=") {
+            target_raw = t.to_string();
+        } else if arg == "--target" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--target`",
+                    Some(&format!(
+                        "pass comma-separated `--target=<t1,t2,...>` from: {}",
+                        ALL_TARGETS_LIST
+                    )),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            target_raw = args[i].clone();
+        } else if let Some(o) = arg.strip_prefix("-o=") {
+            out_opt = Some(o.to_string());
+        } else if arg == "-o" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing path after `-o`",
+                    Some("pass `-o <output_path_or_dir>`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            out_opt = Some(args[i].clone());
+        } else if let Some(j) = arg.strip_prefix("--jobs=") {
+            jobs = parse_jobs(j, agent_fmt_early);
+        } else if arg == "--jobs" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--jobs`",
+                    Some("pass `--jobs=N`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            jobs = parse_jobs(&args[i], agent_fmt_early);
+        } else if arg.starts_with('-') {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unknown flag '{}' for `ws build`", arg),
+                Some("supported flags: --crate=<name>, --release, --target=<t1,t2>, -o <out>, --jobs=N, --format=agent|human, --no-cache"),
+            );
+            process::exit(2);
+        } else if dir.is_none() {
+            dir = Some(arg.to_string());
+        } else {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unexpected positional argument '{}' for `ws build`", arg),
+                Some("usage: wordc ws build [dir] [--crate=<name>] [--release] [--target=...] [-o <out>] [--jobs=N] [--format=agent] [--no-cache]"),
+            );
+            process::exit(2);
+        }
+        i += 1;
+    }
+
+    // Parse comma-separated targets preserving order without duplicates.
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen_targets: BTreeSet<String> = BTreeSet::new();
+    for raw in target_raw.split(',') {
+        let t = raw.trim();
+        if t.is_empty() {
+            emit_error(
+                agent_fmt,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                "empty target in `--target` list",
+                Some(&format!(
+                    "use comma-separated targets from: {}",
+                    ALL_TARGETS_LIST
+                )),
+            );
+            process::exit(2);
+        }
+        validate_target_or_exit(t, agent_fmt);
+        if seen_targets.insert(t.to_string()) {
+            targets.push(t.to_string());
+        }
+    }
+
+    let ws_dir = dir.as_deref().unwrap_or(".");
+    let t0 = Instant::now();
+    let t_parse = Instant::now();
+    let ws = match ResolvedWorkspace::load(Path::new(ws_dir)) {
+        Ok(w) => w,
+        Err(e) => {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        }
+    };
+    let parse_us = t_parse.elapsed().as_micros();
+
+    // Build `(bin_crate, target)` plan.
+    let mut plan: Vec<(String, String)> = Vec::new();
+    if let Some(ref requested) = crate_filter {
+        let canon = match ws.graph.resolve_crate_name(requested) {
+            Some(c) => c.to_string(),
+            None => {
+                let err = PkgError::new(
+                    PkgErrorCode::UnknownCrate,
+                    format!("unknown crate '{}'", requested),
+                )
+                .with_hint(format!(
+                    "available crates: {}",
+                    ws.graph
+                        .crates
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                emit_pkg_error(&err, agent_fmt);
+                process::exit(2);
+            }
+        };
+        let spec = &ws.graph.crates[&canon];
+        let all_apple_obj = targets.iter().all(|t| is_apple_object_target(t));
+        if spec.kind != CrateKind::Bin && !all_apple_obj {
+            let err = PkgError::new(
+                PkgErrorCode::InvalidEntry,
+                format!(
+                    "crate '{}' is a `lib` crate; `ws build` requires a `bin` crate (except for Apple object targets `macos-arm64`, `ios-arm64`)",
+                    canon
+                ),
+            )
+            .with_crate(&canon)
+            .with_file(spec.manifest_path.display().to_string())
+            .with_hint("specify a `bin` crate via `--crate=<bin>`, set `kind = \"bin\"` in Word.toml, or target `macos-arm64`/`ios-arm64`");
+            emit_pkg_error(&err, agent_fmt);
+            process::exit(2);
+        }
+        for target in &targets {
+            if let Err(e) = select_crates_for_verify(&ws, Some(&canon), target) {
+                emit_pkg_error(&e, agent_fmt);
+                process::exit(2);
+            }
+            plan.push((canon.clone(), target.clone()));
+        }
+    } else {
+        for target in &targets {
+            let mut matched_any = false;
+            for cname in &ws.graph.topo_order {
+                let spec = &ws.graph.crates[cname];
+                if spec.kind == CrateKind::Bin && spec.supports_target(target) {
+                    // Validate dependency closure supports `target` (fail-closed if broken).
+                    if let Err(e) = select_crates_for_verify(&ws, Some(cname), target) {
+                        emit_pkg_error(&e, agent_fmt);
+                        process::exit(2);
+                    }
+                    plan.push((cname.clone(), target.clone()));
+                    matched_any = true;
+                }
+            }
+            if !matched_any && is_apple_object_target(target) {
+                for cname in &ws.graph.topo_order {
+                    let spec = &ws.graph.crates[cname];
+                    if spec.kind == CrateKind::Lib && spec.supports_target(target) {
+                        if let Err(e) = select_crates_for_verify(&ws, Some(cname), target) {
+                            emit_pkg_error(&e, agent_fmt);
+                            process::exit(2);
+                        }
+                        plan.push((cname.clone(), target.clone()));
+                        matched_any = true;
+                    }
+                }
+            }
+            if !matched_any {
+                let err = PkgError::new(
+                    PkgErrorCode::TargetUnsupported,
+                    if is_apple_object_target(target) {
+                        format!("no `bin` or `lib` crate in workspace supports target '{}'", target)
+                    } else {
+                        format!("no `bin` crate in workspace supports target '{}'", target)
+                    },
+                )
+                .with_hint(&format!(
+                    "add a crate supporting this target or pass `--target=<t>` from: {}",
+                    ALL_TARGETS_LIST
+                ));
+                emit_pkg_error(&err, agent_fmt);
+                process::exit(2);
+            }
+        }
+    }
+
+    // Verify all crates required for each target first (reusing CrateProofCache).
+    let mut target_summaries: BTreeMap<String, WorkspaceVerifySummary> = BTreeMap::new();
+    for target in &targets {
+        let mut needed_set: BTreeSet<String> = BTreeSet::new();
+        for (bin_crate, t) in &plan {
+            if t == target {
+                match ws.graph.transitive_closure(bin_crate) {
+                    Ok(closure) => needed_set.extend(closure),
+                    Err(e) => {
+                        emit_pkg_error(&e, agent_fmt);
+                        process::exit(2);
+                    }
+                }
+            }
+        }
+        let ordered_needed: Vec<String> = ws
+            .graph
+            .topo_order
+            .iter()
+            .filter(|c| needed_set.contains(*c))
+            .cloned()
+            .collect();
+        let summary = verify_workspace_crates(&ws, &ordered_needed, target, jobs, use_cache);
+        if !summary.is_ok() {
+            if agent_fmt {
+                let crates_json: Vec<String> = summary
+                    .results
+                    .iter()
+                    .map(crate_verify_result_to_json)
+                    .collect();
+                let all_diags: Vec<String> = summary
+                    .results
+                    .iter()
+                    .flat_map(|r| r.diagnostics.iter())
+                    .map(diag_to_json)
+                    .collect();
+                println!(
+                    "{{\"ok\": false, \"status\": \"rejected\", \"target\": {}, \"parse_us\": {}, \"verify_us\": {}, \"crates\": [{}], \"diagnostics\": [{}]}}",
+                    json_str(target),
+                    parse_us,
+                    summary.total_verify_us,
+                    crates_json.join(", "),
+                    all_diags.join(", "),
+                );
+            } else {
+                eprintln!(
+                    "WS BUILD ABORTED — VERIFICATION FAILED [{}]:",
+                    target
+                );
+                for r in &summary.results {
+                    for d in &r.diagnostics {
+                        emit_human_diag(d);
+                    }
+                }
+            }
+            process::exit(summary.failure_exit_code());
+        }
+        target_summaries.insert(target.clone(), summary);
+    }
+
+    // Link, DCE, codegen, write, and SHA-256 hash every `(bin_crate, target)` artifact.
+    let mut artifacts: Vec<BuildArtifactTelemetry> = Vec::with_capacity(plan.len());
+    let total_artifacts = plan.len();
+
+    for (bin_crate, target) in &plan {
+        let t_cg = Instant::now();
+        let mut linked = match ws.linked_program(bin_crate, target) {
+            Ok(p) => p,
+            Err(e) => {
+                emit_pkg_error(&e, agent_fmt);
+                process::exit(2);
+            }
+        };
+        let dce_stats = if is_apple_object_target(target) {
+            let mut roots: Vec<String> = Vec::new();
+            for f in &linked.functions {
+                if f.is_pub || f.name == "main" {
+                    roots.push(f.name.clone());
+                }
+            }
+            for c in &linked.consts {
+                if c.is_pub {
+                    roots.push(c.name.clone());
+                }
+            }
+            for s in &linked.structs {
+                if s.is_pub {
+                    roots.push(s.name.clone());
+                }
+            }
+            for e in &linked.enums {
+                if e.is_pub {
+                    roots.push(e.name.clone());
+                }
+            }
+            let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+            eliminate_dead_code(&mut linked, &root_refs)
+        } else {
+            eliminate_dead_code(&mut linked, &["main"])
+        };
+
+        let bytes = compile_target_bytes(&linked, target);
+        let bytes = match bytes {
+            Ok(b) => b,
+            Err(e) => {
+                emit_error(
+                    agent_fmt,
+                    "E_CODEGEN",
+                    Some(bin_crate),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &e,
+                    Some("ensure all linked functions are supported by the selected target backend"),
+                );
+                process::exit(4);
+            }
+        };
+
+        let out_path = resolve_artifact_output_path(
+            &ws.graph.root_dir,
+            out_opt.as_deref(),
+            release,
+            bin_crate,
+            target,
+            total_artifacts,
+        );
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    emit_error(
+                        agent_fmt,
+                        "E_IO",
+                        Some(bin_crate),
+                        Some(&out_path.display().to_string()),
+                        None,
+                        None,
+                        None,
+                        &format!("failed to create output directory: {}", e),
+                        Some("check directory permissions and `-o` output path"),
+                    );
+                    process::exit(4);
+                }
+            }
+        }
+        if let Err(e) = fs::write(&out_path, &bytes) {
+            emit_error(
+                agent_fmt,
+                "E_IO",
+                Some(bin_crate),
+                Some(&out_path.display().to_string()),
+                None,
+                None,
+                None,
+                &format!("failed to write artifact: {}", e),
+                Some("check filesystem permissions and disk space"),
+            );
+            process::exit(4);
+        }
+        if is_apple_object_target(target) {
+            if let Err(e) = write_sibling_c_header(&out_path, &linked, bin_crate) {
+                emit_error(
+                    agent_fmt,
+                    "E_IO",
+                    Some(bin_crate),
+                    Some(&out_path.display().to_string()),
+                    None,
+                    None,
+                    None,
+                    &e,
+                    None,
+                );
+                process::exit(4);
+            }
+        }
+        if is_elf_exec_target(target) {
+            if let Ok(meta) = fs::metadata(&out_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                if let Err(e) = fs::set_permissions(&out_path, perms) {
+                    emit_error(
+                        agent_fmt,
+                        "E_IO",
+                        Some(bin_crate),
+                        Some(&out_path.display().to_string()),
+                        None,
+                        None,
+                        None,
+                        &format!("failed to chmod +x artifact: {}", e),
+                        None,
+                    );
+                    process::exit(4);
+                }
+            }
+        }
+
+        let sha256 = sha256_hex(&bytes);
+        let codegen_us = t_cg.elapsed().as_micros();
+
+        // Aggregate verification stats for this binary's dependency closure.
+        let closure: BTreeSet<String> = ws
+            .graph
+            .transitive_closure(bin_crate)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let (eliminated_bounds_checks, cache_hits, verify_us) = target_summaries
+            .get(target)
+            .map(|s| {
+                let mut b = 0usize;
+                let mut h = 0usize;
+                let mut v = 0u128;
+                for r in &s.results {
+                    if closure.contains(&r.crate_name) {
+                        b += r.eliminated_bounds_checks;
+                        h += r.cache_hits;
+                        v += r.verify_us;
+                    }
+                }
+                (b, h, v)
+            })
+            .unwrap_or((0, 0, 0));
+
+        artifacts.push(BuildArtifactTelemetry {
+            crate_name: bin_crate.clone(),
+            target: target.clone(),
+            output: out_path.display().to_string(),
+            bytes: bytes.len(),
+            sha256,
+            dce_removed_fns: dce_stats.functions_removed,
+            eliminated_bounds_checks,
+            cache_hits,
+            parse_us,
+            verify_us,
+            codegen_us,
+        });
+    }
+
+    let total_us = t0.elapsed().as_micros();
+    if agent_fmt {
+        let items: Vec<String> = artifacts
+            .iter()
+            .map(|a| {
+                format!(
+                    "{{\"crate\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"dce_removed_fns\": {}, \"eliminated_bounds_checks\": {}, \"cache_hits\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}}}",
+                    json_str(&a.crate_name),
+                    json_str(&a.target),
+                    json_str(&a.output),
+                    a.bytes,
+                    json_str(&a.sha256),
+                    a.dce_removed_fns,
+                    a.eliminated_bounds_checks,
+                    a.cache_hits,
+                    a.parse_us,
+                    a.verify_us,
+                    a.codegen_us,
+                )
+            })
+            .collect();
+        println!(
+            "{{\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}]}}",
+            release,
+            parse_us,
+            total_us,
+            items.join(", "),
+        );
+    } else {
+        println!(
+            "WS BUILT {} artifact(s) in {}µs (PROVEN, 0 tests needed):",
+            artifacts.len(),
+            total_us
+        );
+        for a in &artifacts {
+            println!(
+                "  [{}] {} -> {} ({} bytes, sha256={}) | dce_removed={} bounds_elim={} cached={} | parse={}µs verify={}µs codegen={}µs",
+                a.target,
+                a.crate_name,
+                a.output,
+                a.bytes,
+                &a.sha256[..16],
+                a.dce_removed_fns,
+                a.eliminated_bounds_checks,
+                a.cache_hits,
+                a.parse_us,
+                a.verify_us,
+                a.codegen_us,
+            );
+        }
+    }
+}
+
+fn demangle_local<'a>(ident: &str, name: &'a str) -> &'a str {
+    let prefix = format!("{}__", ident);
+    name.strip_prefix(&prefix).unwrap_or(name)
+}
+
+fn format_demangled_symbol(own_ident: &str, sym: &str) -> String {
+    let own_prefix = format!("{}__", own_ident);
+    if let Some(local) = sym.strip_prefix(&own_prefix) {
+        return local.to_string();
+    }
+    if let Some((crate_ident, rest)) = sym.split_once("__") {
+        return format!("{}::{}", crate_ident, rest);
+    }
+    sym.to_string()
+}
+
+fn format_demangled_type(own_ident: &str, ty: &ast::Type) -> String {
+    match ty {
+        ast::Type::I64 => "i64".to_string(),
+        ast::Type::U8 => "u8".to_string(),
+        ast::Type::Bool => "bool".to_string(),
+        ast::Type::Unit => "()".to_string(),
+        ast::Type::Array(elem, n) => format!("[{}; {}]", format_demangled_type(own_ident, elem), n),
+        ast::Type::NamedArray(elem, name) => format!(
+            "[{}; {}]",
+            format_demangled_type(own_ident, elem),
+            format_demangled_symbol(own_ident, name)
+        ),
+        ast::Type::Slice(elem) => format!("Slice<{}>", format_demangled_type(own_ident, elem)),
+        ast::Type::Struct(name) | ast::Type::Enum(name) => format_demangled_symbol(own_ident, name),
+        ast::Type::Resource { name, state } => {
+            format!("{}@{}", format_demangled_symbol(own_ident, name), state)
+        }
+    }
+}
+
+fn format_compact_fn(own_ident: &str, f: &ast::FnDecl) -> String {
+    let name = demangle_local(own_ident, &f.name);
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| {
+            let own = match p.ownership {
+                ast::Ownership::Own => "own ",
+                ast::Ownership::View => "view ",
+                ast::Ownership::Copy => "",
+            };
+            let rf = p
+                .refinement
+                .as_ref()
+                .map(|r| format!("{{{}}}", r.to_source()))
+                .unwrap_or_default();
+            format!(
+                "{}{}: {}{}",
+                own,
+                p.name,
+                format_demangled_type(own_ident, &p.ty),
+                rf
+            )
+        })
+        .collect();
+    let mut sig = format!(
+        "pub fn {}({}) -> {}",
+        name,
+        params.join(", "),
+        format_demangled_type(own_ident, &f.ret_ty)
+    );
+    if let Some(ref rr) = f.ret_refinement {
+        sig.push_str(&format!(" {{{}}}", rr.to_source()));
+    }
+    if !f.effects.is_empty() {
+        sig.push_str(&format!(" eff {{{}}}", f.effects.join(", ")));
+    }
+    for req in &f.requires {
+        sig.push_str(&format!(" req {}", req.to_source()));
+    }
+    for ens in &f.ensures {
+        sig.push_str(&format!(" ens {}", ens.to_source()));
+    }
+    sig
+}
+
+fn cmd_ws_inspect(args: &[String]) {
+    let agent_fmt_early = wants_agent_format(args, true);
+    let mut dir: Option<String> = None;
+    let mut compact = false;
+    let mut human_fmt = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--compact" {
+            compact = true;
+        } else if arg == "--format=agent" || arg == "--json" {
+            human_fmt = false;
+        } else if arg == "--format=human" {
+            human_fmt = true;
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--format`",
+                    Some("use `--format=agent` or `--format=human`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            match args[i].as_str() {
+                "agent" => human_fmt = false,
+                "human" => human_fmt = true,
+                other => {
+                    emit_error(
+                        agent_fmt_early,
+                        "E_CLI_USAGE",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &format!("unknown --format value '{}'", other),
+                        Some("use `--format=agent` or `--format=human`"),
+                    );
+                    process::exit(2);
+                }
+            }
+        } else if arg.starts_with('-') {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unknown flag '{}' for `ws inspect`", arg),
+                Some("supported flags: --compact, --format=agent|human"),
+            );
+            process::exit(2);
+        } else if dir.is_none() {
+            dir = Some(arg.to_string());
+        } else {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unexpected positional argument '{}' for `ws inspect`", arg),
+                Some("usage: wordc ws inspect [dir] [--compact] [--format=agent|human]"),
+            );
+            process::exit(2);
+        }
+        i += 1;
+    }
+
+    let ws_dir = dir.as_deref().unwrap_or(".");
+    let t0 = Instant::now();
+    let ws = match ResolvedWorkspace::load(Path::new(ws_dir)) {
+        Ok(w) => w,
+        Err(e) => {
+            emit_pkg_error(&e, !human_fmt);
+            process::exit(2);
+        }
+    };
+    let parse_us = t0.elapsed().as_micros();
+
+    if human_fmt {
+        println!(
+            "WORKSPACE DAG ({} crates, {}µs):",
+            ws.graph.topo_order.len(),
+            parse_us
+        );
+        for cname in &ws.graph.topo_order {
+            let rc = &ws.crates[cname];
+            let kind_str = match rc.kind {
+                CrateKind::Lib => "lib",
+                CrateKind::Bin => "bin",
+            };
+            let deps: Vec<&str> = rc.deps.iter().map(String::as_str).collect();
+            let targets_str = match &rc.targets {
+                Some(ts) => ts.iter().cloned().collect::<Vec<_>>().join(","),
+                None => "all".to_string(),
+            };
+            let eff_str = match &rc.allowed_effects {
+                Some(es) if es.is_empty() => "pure".to_string(),
+                Some(es) => es.iter().cloned().collect::<Vec<_>>().join(","),
+                None => "unrestricted".to_string(),
+            };
+            let short_abi = &rc.crate_abi_hash[..rc.crate_abi_hash.len().min(12)];
+            println!(
+                "  {} [{}] abi={} deps=[{}] targets=[{}] allowed_effects=[{}]",
+                rc.name,
+                kind_str,
+                short_abi,
+                deps.join(", "),
+                targets_str,
+                eff_str
+            );
+            for c in &rc.own_program.consts {
+                if c.is_pub {
+                    println!(
+                        "    pub const {}: {} = {}",
+                        demangle_local(&rc.ident, &c.name),
+                        format_demangled_type(&rc.ident, &c.ty),
+                        c.value.to_source()
+                    );
+                }
+            }
+            for s in &rc.own_program.structs {
+                if s.is_pub {
+                    let fs: Vec<String> = s
+                        .fields
+                        .iter()
+                        .map(|(k, t)| format!("{}: {}", k, format_demangled_type(&rc.ident, t)))
+                        .collect();
+                    println!(
+                        "    pub struct {} {{ {} }}",
+                        demangle_local(&rc.ident, &s.name),
+                        fs.join(", ")
+                    );
+                }
+            }
+            for e in &rc.own_program.enums {
+                if e.is_pub {
+                    let vs: Vec<String> = e
+                        .variants
+                        .iter()
+                        .map(|v| match &v.payload {
+                            Some(ty) => format!(
+                                "{}({})={}",
+                                v.name,
+                                format_demangled_type(&rc.ident, ty),
+                                v.discriminant
+                            ),
+                            None => format!("{}={}", v.name, v.discriminant),
+                        })
+                        .collect();
+                    println!(
+                        "    pub enum {} {{ {} }}",
+                        demangle_local(&rc.ident, &e.name),
+                        vs.join(", ")
+                    );
+                }
+            }
+            for r in &rc.own_program.resources {
+                if r.is_pub {
+                    println!(
+                        "    pub resource {} [{}]",
+                        demangle_local(&rc.ident, &r.name),
+                        r.states.join(", ")
+                    );
+                }
+            }
+            for f in &rc.own_program.functions {
+                if f.is_pub {
+                    println!("    {}", format_compact_fn(&rc.ident, f));
+                }
+            }
+        }
+        return;
+    }
+
+    let mut crates_json = Vec::with_capacity(ws.graph.topo_order.len());
+    for cname in &ws.graph.topo_order {
+        let rc = &ws.crates[cname];
+        let kind_str = match rc.kind {
+            CrateKind::Lib => "lib",
+            CrateKind::Bin => "bin",
+        };
+        let deps_j = json_str_array(rc.deps.iter().map(String::as_str));
+        let targets_j = match &rc.targets {
+            Some(ts) => json_str_array(ts.iter().map(String::as_str)),
+            None => "null".to_string(),
+        };
+        let allowed_j = match &rc.allowed_effects {
+            Some(es) => json_str_array(es.iter().map(String::as_str)),
+            None => "null".to_string(),
+        };
+
+        if compact {
+            let pub_consts: Vec<String> = rc
+                .own_program
+                .consts
+                .iter()
+                .filter(|c| c.is_pub)
+                .map(|c| {
+                    json_str(&format!(
+                        "pub const {}: {} = {}",
+                        demangle_local(&rc.ident, &c.name),
+                        format_demangled_type(&rc.ident, &c.ty),
+                        c.value.to_source()
+                    ))
+                })
+                .collect();
+            let pub_structs: Vec<String> = rc
+                .own_program
+                .structs
+                .iter()
+                .filter(|s| s.is_pub)
+                .map(|s| {
+                    let fs: Vec<String> = s
+                        .fields
+                        .iter()
+                        .map(|(k, t)| format!("{}: {}", k, format_demangled_type(&rc.ident, t)))
+                        .collect();
+                    json_str(&format!(
+                        "pub struct {} {{ {} }}",
+                        demangle_local(&rc.ident, &s.name),
+                        fs.join(", ")
+                    ))
+                })
+                .collect();
+            let pub_enums: Vec<String> = rc
+                .own_program
+                .enums
+                .iter()
+                .filter(|e| e.is_pub)
+                .map(|e| {
+                    let vs: Vec<String> = e
+                        .variants
+                        .iter()
+                        .map(|v| match &v.payload {
+                            Some(ty) => format!(
+                                "{}({})={}",
+                                v.name,
+                                format_demangled_type(&rc.ident, ty),
+                                v.discriminant
+                            ),
+                            None => format!("{}={}", v.name, v.discriminant),
+                        })
+                        .collect();
+                    json_str(&format!(
+                        "pub enum {} {{ {} }}",
+                        demangle_local(&rc.ident, &e.name),
+                        vs.join(", ")
+                    ))
+                })
+                .collect();
+            let pub_resources: Vec<String> = rc
+                .own_program
+                .resources
+                .iter()
+                .filter(|r| r.is_pub)
+                .map(|r| {
+                    json_str(&format!(
+                        "pub resource {} [{}]",
+                        demangle_local(&rc.ident, &r.name),
+                        r.states.join(", ")
+                    ))
+                })
+                .collect();
+            let pub_fns: Vec<String> = rc
+                .own_program
+                .functions
+                .iter()
+                .filter(|f| f.is_pub)
+                .map(|f| json_str(&format_compact_fn(&rc.ident, f)))
+                .collect();
+
+            crates_json.push(format!(
+                "{{\"name\": {}, \"kind\": {}, \"deps\": {}, \"targets\": {}, \"allowed_effects\": {}, \"abi_hash\": {}, \"pub_consts\": [{}], \"pub_structs\": [{}], \"pub_enums\": [{}], \"pub_resources\": [{}], \"pub_functions\": [{}]}}",
+                json_str(&rc.name),
+                json_str(kind_str),
+                deps_j,
+                targets_j,
+                allowed_j,
+                json_str(&rc.crate_abi_hash),
+                pub_consts.join(", "),
+                pub_structs.join(", "),
+                pub_enums.join(", "),
+                pub_resources.join(", "),
+                pub_fns.join(", "),
+            ));
+        } else {
+            let pub_consts: Vec<String> = rc
+                .own_program
+                .consts
+                .iter()
+                .filter(|c| c.is_pub)
+                .map(|c| {
+                    format!(
+                        "{{\"name\": {}, \"type\": {}, \"value\": {}}}",
+                        json_str(demangle_local(&rc.ident, &c.name)),
+                        json_str(&format_demangled_type(&rc.ident, &c.ty)),
+                        json_str(&c.value.to_source()),
+                    )
+                })
+                .collect();
+            let pub_structs: Vec<String> = rc
+                .own_program
+                .structs
+                .iter()
+                .filter(|s| s.is_pub)
+                .map(|s| {
+                    let fs: Vec<String> = s
+                        .fields
+                        .iter()
+                        .map(|(k, t)| {
+                            json_str(&format!("{}: {}", k, format_demangled_type(&rc.ident, t)))
+                        })
+                        .collect();
+                    format!(
+                        "{{\"name\": {}, \"fields\": [{}]}}",
+                        json_str(demangle_local(&rc.ident, &s.name)),
+                        fs.join(", "),
+                    )
+                })
+                .collect();
+            let pub_enums: Vec<String> = rc
+                .own_program
+                .enums
+                .iter()
+                .filter(|e| e.is_pub)
+                .map(|e| {
+                    let vs: Vec<String> = e
+                        .variants
+                        .iter()
+                        .map(|v| match &v.payload {
+                            Some(ty) => json_str(&format!(
+                                "{}({})={}",
+                                v.name,
+                                format_demangled_type(&rc.ident, ty),
+                                v.discriminant
+                            )),
+                            None => json_str(&format!("{}={}", v.name, v.discriminant)),
+                        })
+                        .collect();
+                    format!(
+                        "{{\"name\": {}, \"variants\": [{}]}}",
+                        json_str(demangle_local(&rc.ident, &e.name)),
+                        vs.join(", "),
+                    )
+                })
+                .collect();
+            let pub_resources: Vec<String> = rc
+                .own_program
+                .resources
+                .iter()
+                .filter(|r| r.is_pub)
+                .map(|r| {
+                    format!(
+                        "{{\"name\": {}, \"states\": {}}}",
+                        json_str(demangle_local(&rc.ident, &r.name)),
+                        json_str_array(r.states.iter().map(String::as_str)),
+                    )
+                })
+                .collect();
+            let pub_fns: Vec<String> = rc
+                .own_program
+                .functions
+                .iter()
+                .filter(|f| f.is_pub)
+                .map(|f| {
+                    let ch = contract_hash(f);
+                    let params: Vec<String> = f
+                        .params
+                        .iter()
+                        .map(|p| {
+                            let own = match p.ownership {
+                                ast::Ownership::Own => "own ",
+                                ast::Ownership::View => "view ",
+                                ast::Ownership::Copy => "",
+                            };
+                            let rf = p
+                                .refinement
+                                .as_ref()
+                                .map(|r| format!("{{{}}}", r.to_source()))
+                                .unwrap_or_default();
+                            json_str(&format!(
+                                "{}{}: {}{}",
+                                own,
+                                p.name,
+                                format_demangled_type(&rc.ident, &p.ty),
+                                rf
+                            ))
+                        })
+                        .collect();
+                    let reqs: Vec<String> =
+                        f.requires.iter().map(|r| json_str(&r.to_source())).collect();
+                    let enss: Vec<String> =
+                        f.ensures.iter().map(|e| json_str(&e.to_source())).collect();
+                    let ret_ref = f
+                        .ret_refinement
+                        .as_ref()
+                        .map(|r| json_str(&r.to_source()))
+                        .unwrap_or_else(|| "null".to_string());
+                    let effs = json_str_array(f.effects.iter().map(String::as_str));
+                    format!(
+                        "{{\"name\": {}, \"contract_hash\": {}, \"params\": [{}], \"ret\": {}, \"ret_refinement\": {}, \"eff\": {}, \"req\": [{}], \"ens\": [{}]}}",
+                        json_str(demangle_local(&rc.ident, &f.name)),
+                        json_str(&ch),
+                        params.join(", "),
+                        json_str(&format_demangled_type(&rc.ident, &f.ret_ty)),
+                        ret_ref,
+                        effs,
+                        reqs.join(", "),
+                        enss.join(", "),
+                    )
+                })
+                .collect();
+
+            crates_json.push(format!(
+                "{{\"name\": {}, \"kind\": {}, \"deps\": {}, \"targets\": {}, \"allowed_effects\": {}, \"abi_hash\": {}, \"pub_consts\": [{}], \"pub_structs\": [{}], \"pub_enums\": [{}], \"pub_resources\": [{}], \"pub_functions\": [{}]}}",
+                json_str(&rc.name),
+                json_str(kind_str),
+                deps_j,
+                targets_j,
+                allowed_j,
+                json_str(&rc.crate_abi_hash),
+                pub_consts.join(", "),
+                pub_structs.join(", "),
+                pub_enums.join(", "),
+                pub_resources.join(", "),
+                pub_fns.join(", "),
+            ));
+        }
+    }
+
+    println!(
+        "{{\"ok\": true, \"mode\": {}, \"compact\": {}, \"parse_us\": {}, \"topo_order\": {}, \"crates\": [{}]}}",
+        json_str(if compact {
+            "workspace_dag_compact"
+        } else {
+            "workspace_dag"
+        }),
+        compact,
+        parse_us,
+        json_str_array(ws.graph.topo_order.iter().map(String::as_str)),
+        crates_json.join(", "),
+    );
+}
+
+fn cmd_ws_audit(args: &[String]) {
+    let agent_fmt_early = wants_agent_format(args, false);
+    let mut dir: Option<String> = None;
+    let mut agent_fmt = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--format=agent" || arg == "--json" {
+            agent_fmt = true;
+        } else if arg == "--format=human" {
+            agent_fmt = false;
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--format`",
+                    Some("use `--format=agent` or `--format=human`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            match args[i].as_str() {
+                "agent" => agent_fmt = true,
+                "human" => agent_fmt = false,
+                other => {
+                    emit_error(
+                        agent_fmt_early,
+                        "E_CLI_USAGE",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &format!("unknown --format value '{}'", other),
+                        Some("use `--format=agent` or `--format=human`"),
+                    );
+                    process::exit(2);
+                }
+            }
+        } else if arg.starts_with('-') {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unknown flag '{}' for `ws audit`", arg),
+                Some("supported flags: --format=agent|human"),
+            );
+            process::exit(2);
+        } else if dir.is_none() {
+            dir = Some(arg.to_string());
+        } else {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unexpected positional argument '{}' for `ws audit`", arg),
+                Some("usage: wordc ws audit [dir] [--format=agent|human]"),
+            );
+            process::exit(2);
+        }
+        i += 1;
+    }
+
+    let ws_dir = dir.as_deref().unwrap_or(".");
+    let t0 = Instant::now();
+    let ws = match ResolvedWorkspace::load(Path::new(ws_dir)) {
+        Ok(w) => w,
+        Err(e) => {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        }
+    };
+
+    // Assemble full workspace program preserving per-crate `crate_name` for transitive effect auditing.
+    let mut combined = ast::Program {
+        imports: Vec::new(),
+        uses: Vec::new(),
+        consts: Vec::new(),
+        resources: Vec::new(),
+        structs: Vec::new(),
+        enums: Vec::new(),
+        type_aliases: Vec::new(),
+        functions: Vec::new(),
+    };
+    let budgets = collect_all_budgets(&ws);
+    for cname in &ws.graph.topo_order {
+        let rc = &ws.crates[cname];
+        combined.consts.extend(rc.own_program.consts.clone());
+        combined.resources.extend(rc.own_program.resources.clone());
+        combined.structs.extend(rc.own_program.structs.clone());
+        combined.enums.extend(rc.own_program.enums.clone());
+        combined
+            .type_aliases
+            .extend(rc.own_program.type_aliases.clone());
+        combined.functions.extend(rc.own_program.functions.clone());
+    }
+
+    let report = audit_program_effects(&combined, &budgets);
+    let elapsed_us = t0.elapsed().as_micros();
+    let ok = report.is_clean();
+
+    if agent_fmt {
+        let mut crates_json = Vec::with_capacity(ws.graph.topo_order.len());
+        for cname in &ws.graph.topo_order {
+            let rc = &ws.crates[cname];
+            let kind_str = match rc.kind {
+                CrateKind::Lib => "lib",
+                CrateKind::Bin => "bin",
+            };
+            let direct: BTreeSet<String> = report
+                .crates
+                .get(cname)
+                .map(|c| c.direct_effects.clone())
+                .unwrap_or_default();
+            let transitive: BTreeSet<String> = report
+                .crates
+                .get(cname)
+                .map(|c| c.transitive_effects.clone())
+                .unwrap_or_default();
+            let pure = direct.is_empty() && transitive.is_empty();
+            let touches: Vec<String> = if pure {
+                vec!["pure".to_string()]
+            } else {
+                transitive.iter().cloned().collect()
+            };
+            let allowed_j = match &rc.allowed_effects {
+                Some(es) => json_str_array(es.iter().map(String::as_str)),
+                None => "null".to_string(),
+            };
+            let crate_viols: Vec<String> = report
+                .crates
+                .get(cname)
+                .map(|c| {
+                    c.violations
+                        .iter()
+                        .map(|v| {
+                            let file_opt = ws.source_map.get(v.span.file_id).map(|(_, p)| p);
+                            format!(
+                                "{{\"code\": \"E_CAP_BUDGET_EXCEEDED\", \"crate\": {}, \"file\": {}, \"line\": {}, \"col\": {}, \"fn\": {}, \"effect\": {}, \"via_callee\": {}, \"fix_hint\": {}}}",
+                                json_str(&v.crate_name),
+                                json_opt_str(file_opt),
+                                v.span.line,
+                                v.span.col,
+                                json_str(&v.fn_name),
+                                json_str(&v.effect),
+                                json_opt_str(v.via_callee.as_deref()),
+                                json_str(&v.fix_hint),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            crates_json.push(format!(
+                "{{\"crate\": {}, \"kind\": {}, \"pure\": {}, \"allowed_effects\": {}, \"direct_effects\": {}, \"transitive_effects\": {}, \"touches\": {}, \"violations\": [{}]}}",
+                json_str(cname),
+                json_str(kind_str),
+                pure,
+                allowed_j,
+                json_str_array(direct.iter().map(String::as_str)),
+                json_str_array(transitive.iter().map(String::as_str)),
+                json_str_array(touches.iter().map(String::as_str)),
+                crate_viols.join(", "),
+            ));
+        }
+
+        let all_viols: Vec<String> = report
+            .violations
+            .iter()
+            .map(|v| {
+                let file_opt = ws.source_map.get(v.span.file_id).map(|(_, p)| p);
+                format!(
+                    "{{\"code\": \"E_CAP_BUDGET_EXCEEDED\", \"crate\": {}, \"file\": {}, \"line\": {}, \"col\": {}, \"fn\": {}, \"effect\": {}, \"via_callee\": {}, \"message\": {}, \"counterexample\": null, \"fix_hint\": {}}}",
+                    json_str(&v.crate_name),
+                    json_opt_str(file_opt),
+                    v.span.line,
+                    v.span.col,
+                    json_str(&v.fn_name),
+                    json_str(&v.effect),
+                    json_opt_str(v.via_callee.as_deref()),
+                    json_str(&format!(
+                        "crate '{}' fn '{}' uses disallowed effect '{}'{}",
+                        v.crate_name,
+                        v.fn_name,
+                        v.effect,
+                        v.via_callee
+                            .as_ref()
+                            .map(|c| format!(" (transitively via `{}`)", c))
+                            .unwrap_or_default()
+                    )),
+                    json_str(&v.fix_hint),
+                )
+            })
+            .collect();
+
+        println!(
+            "{{\"ok\": {}, \"status\": {}, \"code\": {}, \"elapsed_us\": {}, \"crates\": [{}], \"violations\": [{}]}}",
+            ok,
+            json_str(if ok { "audit_ok" } else { "audit_failed" }),
+            if ok { "null".to_string() } else { json_str("E_CAP_BUDGET_EXCEEDED") },
+            elapsed_us,
+            crates_json.join(", "),
+            all_viols.join(", "),
+        );
+    } else {
+        println!(
+            "WS CAPABILITY AUDIT ({} crates, {}µs) | status={}",
+            ws.graph.topo_order.len(),
+            elapsed_us,
+            if ok { "CLEAN" } else { "VIOLATION" }
+        );
+        for cname in &ws.graph.topo_order {
+            let rc = &ws.crates[cname];
+            let direct: Vec<String> = report
+                .crates
+                .get(cname)
+                .map(|c| c.direct_effects.iter().cloned().collect())
+                .unwrap_or_default();
+            let transitive: Vec<String> = report
+                .crates
+                .get(cname)
+                .map(|c| c.transitive_effects.iter().cloned().collect())
+                .unwrap_or_default();
+            let touches = if direct.is_empty() && transitive.is_empty() {
+                "pure".to_string()
+            } else {
+                transitive.join(", ")
+            };
+            let budget_str = match &rc.allowed_effects {
+                Some(es) if es.is_empty() => "pure".to_string(),
+                Some(es) => es.iter().cloned().collect::<Vec<_>>().join(", "),
+                None => "unrestricted".to_string(),
+            };
+            let viol_count = report
+                .crates
+                .get(cname)
+                .map(|c| c.violations.len())
+                .unwrap_or(0);
+            println!(
+                "  {:<20} touches=[{:<24}] direct=[{}] budget=[{}]{}",
+                cname,
+                touches,
+                if direct.is_empty() {
+                    "pure".to_string()
+                } else {
+                    direct.join(", ")
+                },
+                budget_str,
+                if viol_count > 0 {
+                    format!("  !! {} VIOLATION(S)", viol_count)
+                } else {
+                    String::new()
+                }
+            );
+        }
+        if !ok {
+            eprintln!("CAPABILITY POLICY VIOLATIONS ({}):", report.violations.len());
+            for v in &report.violations {
+                let file_str = ws
+                    .source_map
+                    .get(v.span.file_id)
+                    .map(|(_, p)| format!("{}:", p))
+                    .unwrap_or_default();
+                eprintln!(
+                    "  [E_CAP_BUDGET_EXCEEDED] ({}) {}{}:{} in fn `{}`: disallowed effect '{}'{}",
+                    v.crate_name,
+                    file_str,
+                    v.span.line,
+                    v.span.col,
+                    v.fn_name,
+                    v.effect,
+                    v.via_callee
+                        .as_ref()
+                        .map(|c| format!(" (via `{}`)", c))
+                        .unwrap_or_default()
+                );
+                eprintln!("    fix hint: {}", v.fix_hint);
+            }
+        }
+    }
+
+    if !ok {
+        process::exit(3);
+    }
+}
+
+fn cmd_ws_parallel_merge(args: &[String]) {
+    let agent_fmt_early = wants_agent_format(args, false);
+    let mut positional: Vec<String> = Vec::new();
+    let mut out_dir: Option<String> = None;
+    let mut agent_fmt = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--format=agent" || arg == "--json" {
+            agent_fmt = true;
+        } else if arg == "--format=human" {
+            agent_fmt = false;
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing value for `--format`",
+                    Some("use `--format=agent` or `--format=human`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            match args[i].as_str() {
+                "agent" => agent_fmt = true,
+                "human" => agent_fmt = false,
+                other => {
+                    emit_error(
+                        agent_fmt_early,
+                        "E_CLI_USAGE",
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &format!("unknown --format value '{}'", other),
+                        Some("use `--format=agent` or `--format=human`"),
+                    );
+                    process::exit(2);
+                }
+            }
+        } else if let Some(o) = arg.strip_prefix("-o=") {
+            out_dir = Some(o.to_string());
+        } else if arg == "-o" {
+            if i + 1 >= args.len() {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "missing output directory after `-o`",
+                    Some("pass `-o <out_dir>`"),
+                );
+                process::exit(2);
+            }
+            i += 1;
+            out_dir = Some(args[i].clone());
+        } else if arg.starts_with('-') {
+            emit_error(
+                agent_fmt_early,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!("unknown flag '{}' for `ws parallel-merge`", arg),
+                Some("usage: wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--format=agent|human]"),
+            );
+            process::exit(2);
+        } else {
+            positional.push(arg.to_string());
+        }
+        i += 1;
+    }
+
+    if positional.len() != 3 {
+        emit_error(
+            agent_fmt,
+            "E_CLI_USAGE",
+            None,
+            None,
+            None,
+            None,
+            None,
+            "expected exactly 3 directory arguments: <base_dir> <a_dir> <b_dir>",
+            Some("usage: wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--format=agent]"),
+        );
+        process::exit(2);
+    }
+
+    let out_dir = match out_dir {
+        Some(d) => d,
+        None => {
+            emit_error(
+                agent_fmt,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                "missing required `-o <out_dir>` for `ws parallel-merge`",
+                Some("pass `-o <out_dir>`"),
+            );
+            process::exit(2);
+        }
+    };
+
+    merge::run_ws_parallel_merge(
+        Path::new(&positional[0]),
+        Path::new(&positional[1]),
+        Path::new(&positional[2]),
+        Path::new(&out_dir),
+        agent_fmt,
+    );
+}

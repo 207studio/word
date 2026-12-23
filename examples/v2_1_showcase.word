@@ -1,0 +1,166 @@
+// WORD v2.1 Complete Feature Showcase (1-Shot DX + Payload Enums + POSIX fs/net/os, ZERO raw_mem!)
+
+enum Event {
+    Delta(Slice<u8>) = 1,
+    Err(i64) = 500,
+    Done = 2
+}
+
+struct Stats {
+    found_idx: i64,
+    refilled: i64,
+    event_score: i64
+}
+
+resource Tx [Idle, Active, Committed, RolledBack]
+
+// DX #1: Half-open [lo, hi) binary_search with `lo + (hi - lo) / 2` — 1-shot proven!
+fn binary_search_half_open(view arr: Slice<i64>, target: i64) -> i64
+    req arr.len >= 0 && arr.len <= 100000
+    ens ret >= -1 && ret < arr.len
+{
+    let lo: i64 = 0;
+    let hi: i64 = arr.len;
+    while lo < hi
+        inv lo >= 0 && lo <= hi && hi <= arr.len
+        dec hi - lo
+    {
+        let mid: i64 = lo + (hi - lo) / 2;
+        let v: i64 = slice.load_i64(arr, mid);
+        if v == target {
+            ret mid;
+        }
+        if v < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    ret -1;
+}
+
+enum TxAction { Commit = 1, Rollback = 2 }
+
+// DX #3: Linear resource consumed on DIFFERENT lines across match arms — 1-shot proven!
+fn run_tx_linear(action: TxAction) -> i64
+    ens ret == 10 || ret == 20
+{
+    let tx: Tx@Idle = new Tx@Idle;
+    transition tx -> Active;
+    let code: i64 = 0;
+    match action {
+        TxAction::Commit => {
+            transition tx -> Committed;
+            consume tx;
+            code = 10;
+        },
+        TxAction::Rollback => {
+            transition tx -> RolledBack;
+            consume tx;
+            code = 20;
+        }
+    }
+    ret code;
+}
+
+// DX #4: Nonlinear `elapsed * rate` interval propagation into `tokens + added` — 1-shot proven!
+fn refill_tokens(tokens: i64, elapsed: i64, rate: i64) -> i64
+    req tokens >= 0 && tokens <= 1000
+    req elapsed >= 0 && elapsed <= 1000
+    req rate >= 0 && rate <= 1000
+    ens ret >= 0 && ret <= 1001000
+{
+    let added: i64 = elapsed * rate;
+    ret tokens + added;
+}
+
+// Payload Tagged Union construction + match binding (Mythos anti-laundering requires `view`!)
+fn make_event(kind: i64) -> Event {
+    if kind == 1 {
+        ret Event::Delta(slice.from_str("WORD"));
+    }
+    if kind == 2 {
+        ret Event::Err(7);
+    }
+    ret Event::Done;
+}
+
+fn score_event(view ev: Event) -> i64
+    ens ret >= 0 && ret <= 268435456
+{
+    let score: i64 = match ev {
+        Event::Delta(s) => s.len,
+        Event::Err(code) => min(max(code, 0), 1000),
+        Event::Done => 1
+    };
+    ret score;
+}
+
+fn build_stats() -> Stats {
+    let arr: [i64; 5] = [10, 20, 30, 40, 50];
+    let s: Slice<i64> = slice.from_array(arr, 0, 5);
+    let idx: i64 = binary_search_half_open(s, 40);
+    let r: i64 = refill_tokens(10, 3, 5);
+    // DX #2: untyped `let ev = make_event(...)` inferred as payload enum Event!
+    let ev1 = make_event(1);
+    let ev2 = make_event(2);
+    let ev3 = make_event(3);
+    let sc: i64 = score_event(ev1) + score_event(ev2) + score_event(ev3);
+    ret Stats { found_idx: idx, refilled: r, event_score: sc };
+}
+
+fn main() -> i64
+    eff { mem, io, fs, net, os }
+{
+    // DX #2: untyped `let st = build_stats()` inferred as Struct `Stats`!
+    let st = build_stats();
+    let tx_ok: i64 = run_tx_linear(TxAction::Commit) + run_tx_linear(TxAction::Rollback);
+
+    // Real POSIX File I/O (O_CREAT|O_RDWR|O_TRUNC = 578, mode 0644 = 420)
+    let fd: i64 = fs.open("/tmp/word_v21_showcase.txt", 578, 420);
+    if fd < 0 { ret 11; }
+    let nw: i64 = fs.write(fd, "WORD_V21_FS");
+    let _ = fs.close(fd);
+    if nw != 11 { ret 12; }
+
+    let rfd: i64 = fs.open("/tmp/word_v21_showcase.txt", 0, 0);
+    if rfd < 0 { ret 13; }
+    let fbuf: [u8; 32] = [0; 32];
+    let fslice: Slice<u8> = slice.from_array(fbuf, 0, 32);
+    let nr: i64 = fs.read(rfd, fslice);
+    let _ = fs.close(rfd);
+    if nr != 11 { ret 14; }
+    let f0: i64 = slice.load_u8(fslice, 0);
+    if f0 != 87 { ret 15; } // 'W'
+
+    // Real POSIX Process Execution
+    let sh_rc: i64 = os.exec_sh("exit 7");
+    if sh_rc != 7 { ret 16; }
+
+    // Real POSIX Loopback TCP Socket (127.0.0.1 = 2130706433, port 19876)
+    let lfd: i64 = net.tcp_listen(19876);
+    if lfd < 0 { ret 17; }
+    let cfd: i64 = net.tcp_connect(2130706433, 19876);
+    if cfd < 0 { let _ = net.close(lfd); ret 18; }
+    let sfd: i64 = net.tcp_accept(lfd);
+    if sfd < 0 { let _ = net.close(cfd); let _ = net.close(lfd); ret 19; }
+
+    let sent: i64 = net.send(cfd, "PING");
+    let nbuf: [u8; 16] = [0; 16];
+    let nslice: Slice<u8> = slice.from_array(nbuf, 0, 16);
+    let recvd: i64 = net.recv(sfd, nslice);
+    let _ = net.close(sfd);
+    let _ = net.close(cfd);
+    let _ = net.close(lfd);
+    if sent != 4 || recvd != 4 { ret 20; }
+    let p0: i64 = slice.load_u8(nslice, 0);
+    if p0 != 80 { ret 21; } // 'P'
+
+    // Verify all computed results:
+    // st.found_idx == 3, st.refilled == 25, st.event_score == 4 + 7 + 1 = 12, tx_ok == 30
+    if st.found_idx == 3 && st.refilled == 25 && st.event_score == 12 && tx_ok == 30 {
+        let _ = io.write_str("WORD_V21_ALL_PASS\n");
+        ret 42;
+    }
+    ret 99;
+}

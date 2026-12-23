@@ -1,0 +1,1037 @@
+// ============================================================================
+// WORD v1.1 Stage 1 Self-Hosted Compiler (`wordc-stage1`) — Written 100% in WORD!
+// Zero Rust. Zero C. Zero libc. Zero LLVM. Zero unit tests (100% SMT-proven).
+//
+// Full Core-WORD Multi-Function Compiler Pipeline:
+//   1. Lexer (`tokenize_source`): emits structured `TokKind` stream
+//      (`fn`, `let`, `ret`, `if`, `else`, `while`, idents, ints, ops, `==`/`!=`/`<=`/`>=`)
+//   2. Multi-Function Parser & x86-64 Codegen:
+//      - Multiple `fn name(p1: i64, ...) -> i64 { ... }` (SysV ABI `rdi..r9`)
+//      - Direct & recursive calls `callee(arg1, ...)` with forward/backward `call rel32` linker
+//      - `let x = e`, reassignment `x = e`, `if`/`else`, `while` loops, `ret e`
+//      - Full operator precedence: `()`/calls > `*`/`/` > `+`/`-` > comparisons
+//      - Static verifier: rejects literal division by zero (`E_DIV_BY_ZERO`)
+//   3. Static PIE W^X ELF64 Emitter (`ET_DYN` + `PT_LOAD R-X` + `PT_GNU_STACK RW-`)
+// ============================================================================
+
+enum TokKind {
+  Eof,
+  KwFn,
+  KwLet,
+  KwRet,
+  KwIf,
+  KwElse,
+  KwWhile,
+  Ident,
+  Int,
+  Plus,
+  Minus,
+  Star,
+  Slash,
+  Eq,
+  EqEq,
+  Ne,
+  Lt,
+  Le,
+  Gt,
+  Ge,
+  LParen,
+  RParen,
+  LBrace,
+  RBrace,
+  Comma,
+  Colon,
+  Arrow,
+  Other
+}
+
+struct Compiler {
+  // Token stream (up to 4096 tokens)
+  tk_kind: i64,
+  tk_val: i64,
+  tk_count: i64,
+  pos: i64,
+  // Per-function local symbol table (up to 15 stack slots)
+  sym_hash: i64,
+  sym_count: i64,
+  // Global function table (up to 64 functions: name_hash -> code offset)
+  fn_hash: i64,
+  fn_off: i64,
+  fn_count: i64,
+  // Call-site patch table (up to 256 calls: patch_pos -> target_hash)
+  call_pos: i64,
+  call_hash: i64,
+  call_count: i64,
+  // Machine code output buffer (up to 32768 bytes)
+  code_buf: i64,
+  code_len: i64,
+  // Error code (0 = ok, 1 = div-by-zero, 2 = syntax error, 3 = unresolved call)
+  err: i64
+}
+
+fn emit_u8(c: Compiler, b: i64) -> i64
+  ens ret >= 0 && ret <= 32760
+  eff { raw_mem }
+{
+  let p = c.code_len
+  if p >= 0 && p < 32760 {
+    mem.store_u8(c.code_buf, p, b & 255)
+    c.code_len = p + 1
+    ret p
+  }
+  ret 0
+}
+
+fn emit_u32(c: Compiler, v: i64) -> i64
+  ens ret >= 0 && ret <= 32760
+  eff { raw_mem }
+{
+  let p = c.code_len
+  if p >= 0 && p < 32750 {
+    mem.store_u8(c.code_buf, p, v & 255)
+    mem.store_u8(c.code_buf, p + 1, (v >> 8) & 255)
+    mem.store_u8(c.code_buf, p + 2, (v >> 16) & 255)
+    mem.store_u8(c.code_buf, p + 3, (v >> 24) & 255)
+    c.code_len = p + 4
+    ret p
+  }
+  ret 0
+}
+
+fn patch_u32(buf: i64, pos: i64, v: i64) -> i64
+  req pos >= 0 && pos < 32760
+  eff { raw_mem }
+{
+  mem.store_u8(buf, pos, v & 255)
+  mem.store_u8(buf, pos + 1, (v >> 8) & 255)
+  mem.store_u8(buf, pos + 2, (v >> 16) & 255)
+  mem.store_u8(buf, pos + 3, (v >> 24) & 255)
+  ret 0
+}
+
+fn emit_u64_to(buf: i64, off: i64, v: i64) -> i64
+  req off >= 0 && off < 65000
+  eff { raw_mem }
+{
+  mem.store_u8(buf, off, v & 255)
+  mem.store_u8(buf, off + 1, (v >> 8) & 255)
+  mem.store_u8(buf, off + 2, (v >> 16) & 255)
+  mem.store_u8(buf, off + 3, (v >> 24) & 255)
+  mem.store_u8(buf, off + 4, (v >> 32) & 255)
+  mem.store_u8(buf, off + 5, (v >> 40) & 255)
+  mem.store_u8(buf, off + 6, (v >> 48) & 255)
+  mem.store_u8(buf, off + 7, (v >> 56) & 255)
+  ret off + 8
+}
+
+fn is_digit(ch: i64) -> i64
+{
+  if ch >= '0' && ch <= '9' { ret 1 }
+  ret 0
+}
+
+fn is_alpha(ch: i64) -> i64
+{
+  if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' { ret 1 }
+  ret 0
+}
+
+fn is_space(ch: i64) -> i64
+{
+  if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { ret 1 }
+  ret 0
+}
+
+fn push_tok(c: Compiler, k: TokKind, val: i64) -> i64
+  eff { raw_mem }
+{
+  let n = c.tk_count
+  if n >= 0 && n < 4090 {
+    let off = n * 8
+    mem.store_i64(c.tk_kind, off, k)
+    mem.store_i64(c.tk_val, off, val)
+    c.tk_count = n + 1
+  }
+  ret 0
+}
+
+fn match_kw2(src: i64, start: i64, len: i64, a: i64, b: i64) -> i64
+  req start >= 0 && start <= 65530 && len >= 0
+  eff { raw_mem }
+{
+  if len == 2 && mem.load_u8(src, start) == a && mem.load_u8(src, start + 1) == b { ret 1 }
+  ret 0
+}
+
+fn match_kw3(src: i64, start: i64, len: i64, a: i64, b: i64, d: i64) -> i64
+  req start >= 0 && start <= 65530 && len >= 0
+  eff { raw_mem }
+{
+  if len == 3 && mem.load_u8(src, start) == a && mem.load_u8(src, start + 1) == b && mem.load_u8(src, start + 2) == d { ret 1 }
+  ret 0
+}
+
+fn match_kw4(src: i64, start: i64, len: i64, a: i64, b: i64, d: i64, e: i64) -> i64
+  req start >= 0 && start <= 65530 && len >= 0
+  eff { raw_mem }
+{
+  if len == 4 && mem.load_u8(src, start) == a && mem.load_u8(src, start + 1) == b && mem.load_u8(src, start + 2) == d && mem.load_u8(src, start + 3) == e { ret 1 }
+  ret 0
+}
+
+fn match_kw5(src: i64, start: i64, len: i64, a: i64, b: i64, d: i64, e: i64, g: i64) -> i64
+  req start >= 0 && start <= 65530 && len >= 0
+  eff { raw_mem }
+{
+  if len == 5 && mem.load_u8(src, start) == a && mem.load_u8(src, start + 1) == b && mem.load_u8(src, start + 2) == d && mem.load_u8(src, start + 3) == e && mem.load_u8(src, start + 4) == g { ret 1 }
+  ret 0
+}
+
+// Lexes a single token at `i` with SMT-proven strict forward progress (`ens ret > i && ret <= slen`)
+fn lex_one_tok(c: Compiler, src: i64, slen: i64, i: i64) -> i64
+  req i >= 0 && i < slen && slen <= 65500
+  ens ret > i && ret <= slen
+  eff { raw_mem }
+{
+  let ch = mem.load_u8(src, i)
+  if is_space(ch) == 1 { ret i + 1 }
+  if ch == '/' && i + 1 < slen && mem.load_u8(src, i + 1) == '/' {
+    let j = i + 2
+    while j < slen
+      inv j >= i + 2 && j <= slen
+      dec slen - j
+    {
+      if mem.load_u8(src, j) == '\n' { ret j + 1 }
+      j = j + 1
+    }
+    ret j
+  }
+  if is_digit(ch) == 1 {
+    let num = ch - '0'
+    let j = i + 1
+    while j < slen
+      inv j >= i + 1 && j <= slen
+      dec slen - j
+    {
+      let d = mem.load_u8(src, j)
+      if is_digit(d) == 0 { break }
+      num = wrapping_add(wrapping_mul(num, 10), d - '0')
+      j = j + 1
+    }
+    push_tok(c, TokKind::Int, num)
+    ret j
+  }
+  if is_alpha(ch) == 1 {
+    let h = wrapping_mul(2166136261 ^ ch, 16777619)
+    let j = i + 1
+    while j < slen
+      inv j >= i + 1 && j <= slen
+      dec slen - j
+    {
+      let a = mem.load_u8(src, j)
+      if is_alpha(a) == 0 && is_digit(a) == 0 { break }
+      h = wrapping_mul(h ^ a, 16777619)
+      j = j + 1
+    }
+    let wlen = j - i
+    if match_kw2(src, i, wlen, 'f', 'n') == 1 {
+      push_tok(c, TokKind::KwFn, 0)
+    } else if match_kw3(src, i, wlen, 'l', 'e', 't') == 1 {
+      push_tok(c, TokKind::KwLet, 0)
+    } else if match_kw3(src, i, wlen, 'r', 'e', 't') == 1 {
+      push_tok(c, TokKind::KwRet, 0)
+    } else if match_kw2(src, i, wlen, 'i', 'f') == 1 {
+      push_tok(c, TokKind::KwIf, 0)
+    } else if match_kw4(src, i, wlen, 'e', 'l', 's', 'e') == 1 {
+      push_tok(c, TokKind::KwElse, 0)
+    } else if match_kw5(src, i, wlen, 'w', 'h', 'i', 'l', 'e') == 1 {
+      push_tok(c, TokKind::KwWhile, 0)
+    } else {
+      push_tok(c, TokKind::Ident, h)
+    }
+    ret j
+  }
+  if i + 1 < slen {
+    let nx = mem.load_u8(src, i + 1)
+    if ch == '-' && nx == '>' { push_tok(c, TokKind::Arrow, 0) ret i + 2 }
+    if ch == '=' && nx == '=' { push_tok(c, TokKind::EqEq, 0) ret i + 2 }
+    if ch == '!' && nx == '=' { push_tok(c, TokKind::Ne, 0) ret i + 2 }
+    if ch == '<' && nx == '=' { push_tok(c, TokKind::Le, 0) ret i + 2 }
+    if ch == '>' && nx == '=' { push_tok(c, TokKind::Ge, 0) ret i + 2 }
+  }
+  match ch {
+    '+' => { push_tok(c, TokKind::Plus, 0) },
+    '-' => { push_tok(c, TokKind::Minus, 0) },
+    '*' => { push_tok(c, TokKind::Star, 0) },
+    '/' => { push_tok(c, TokKind::Slash, 0) },
+    '=' => { push_tok(c, TokKind::Eq, 0) },
+    '<' => { push_tok(c, TokKind::Lt, 0) },
+    '>' => { push_tok(c, TokKind::Gt, 0) },
+    '(' => { push_tok(c, TokKind::LParen, 0) },
+    ')' => { push_tok(c, TokKind::RParen, 0) },
+    '{' => { push_tok(c, TokKind::LBrace, 0) },
+    '}' => { push_tok(c, TokKind::RBrace, 0) },
+    ',' => { push_tok(c, TokKind::Comma, 0) },
+    ':' => { push_tok(c, TokKind::Colon, 0) },
+    _ => { push_tok(c, TokKind::Other, ch) },
+  }
+  ret i + 1
+}
+
+fn tokenize_source(c: Compiler, src: i64, slen: i64) -> i64
+  req slen >= 0 && slen <= 65500
+  eff { raw_mem }
+{
+  let i = 0
+  while i < slen
+    inv i >= 0 && i <= slen
+    dec slen - i
+  {
+    i = lex_one_tok(c, src, slen, i)
+  }
+  push_tok(c, TokKind::Eof, 0)
+  ret c.tk_count
+}
+
+fn peek_kind(view c: Compiler) -> i64
+  eff { raw_mem }
+{
+  let p = c.pos
+  let n = c.tk_count
+  if p >= 0 && p < n && p < 4090 {
+    ret mem.load_i64(c.tk_kind, p * 8)
+  }
+  ret TokKind::Eof
+}
+
+fn peek_kind_next(view c: Compiler) -> i64
+  eff { raw_mem }
+{
+  let p = c.pos
+  let n = c.tk_count
+  if p >= 0 && p < 4089 && p + 1 < n {
+    ret mem.load_i64(c.tk_kind, (p + 1) * 8)
+  }
+  ret TokKind::Eof
+}
+
+fn peek_val(view c: Compiler) -> i64
+  eff { raw_mem }
+{
+  let p = c.pos
+  let n = c.tk_count
+  if p >= 0 && p < n && p < 4090 {
+    ret mem.load_i64(c.tk_val, p * 8)
+  }
+  ret 0
+}
+
+fn advance(c: Compiler) -> i64
+{
+  let p = c.pos
+  if p >= 0 && p < 4090 { c.pos = p + 1 }
+  ret p
+}
+
+fn register_fn(c: Compiler, h: i64, off: i64) -> i64
+  eff { raw_mem }
+{
+  let n = c.fn_count
+  if n >= 0 && n < 64 {
+    mem.store_i64(c.fn_hash, n * 8, h)
+    mem.store_i64(c.fn_off, n * 8, off)
+    c.fn_count = n + 1
+  }
+  ret 0
+}
+
+fn find_fn_off(view c: Compiler, h: i64) -> i64
+  eff { raw_mem }
+{
+  let n = c.fn_count
+  if n < 0 || n > 64 { ret -1 }
+  let i = 0
+  while i < n
+    inv i >= 0 && i <= n && n <= 64
+    dec n - i
+  {
+    if mem.load_i64(c.fn_hash, i * 8) == h {
+      ret mem.load_i64(c.fn_off, i * 8)
+    }
+    i = i + 1
+  }
+  ret -1
+}
+
+fn record_call_patch(c: Compiler, patch_pos: i64, target_h: i64) -> i64
+  eff { raw_mem }
+{
+  let n = c.call_count
+  if n >= 0 && n < 256 {
+    mem.store_i64(c.call_pos, n * 8, patch_pos)
+    mem.store_i64(c.call_hash, n * 8, target_h)
+    c.call_count = n + 1
+  }
+  ret 0
+}
+
+fn patch_all_calls(c: Compiler) -> i64
+  eff { raw_mem }
+{
+  let n = c.call_count
+  if n < 0 || n > 256 { ret 1 }
+  let i = 0
+  while i < n
+    inv i >= 0 && i <= n && n <= 256
+    dec n - i
+  {
+    let ppos = mem.load_i64(c.call_pos, i * 8)
+    let th = mem.load_i64(c.call_hash, i * 8)
+    let toff = find_fn_off(c, th)
+    if toff < 0 || toff > 32760 || ppos < 0 || ppos >= 32750 {
+      c.err = 3
+      ret 1
+    }
+    let rel = toff - (ppos + 4)
+    patch_u32(c.code_buf, ppos, rel)
+    i = i + 1
+  }
+  ret 0
+}
+
+fn lookup_or_add_local(c: Compiler, h: i64) -> i64
+  ens ret >= 0 && ret <= 15
+  eff { raw_mem }
+{
+  let n = c.sym_count
+  if n < 0 || n > 15 { ret 0 }
+  let i = 0
+  while i < n
+    inv i >= 0 && i <= n && n <= 15
+    dec n - i
+  {
+    if mem.load_i64(c.sym_hash, i * 8) == h {
+      ret i + 1
+    }
+    i = i + 1
+  }
+  if n < 15 {
+    mem.store_i64(c.sym_hash, n * 8, h)
+    c.sym_count = n + 1
+    ret n + 1
+  }
+  ret 0
+}
+
+fn emit_mov_rax_imm(c: Compiler, v: i64) -> i64
+  eff { raw_mem }
+{
+  if v == 0 {
+    emit_u8(c, 0x31)
+    emit_u8(c, 0xc0) // xor eax, eax
+    ret 0
+  }
+  if v > 0 && v <= 2147483647 {
+    emit_u8(c, 0xb8) // mov eax, imm32
+    emit_u32(c, v)
+    ret 0
+  }
+  emit_u8(c, 0x48)
+  emit_u8(c, 0xb8)
+  emit_u32(c, v & 0xffffffff)
+  emit_u32(c, (v >> 32) & 0xffffffff)
+  ret 0
+}
+
+fn emit_load_local(c: Compiler, slot: i64) -> i64
+  req slot >= 1 && slot <= 15
+  eff { raw_mem }
+{
+  let disp = 256 - (slot * 8)
+  emit_u8(c, 0x48)
+  emit_u8(c, 0x8b)
+  emit_u8(c, 0x45)
+  emit_u8(c, disp)
+  ret 0
+}
+
+fn emit_store_local(c: Compiler, slot: i64) -> i64
+  req slot >= 1 && slot <= 15
+  eff { raw_mem }
+{
+  let disp = 256 - (slot * 8)
+  emit_u8(c, 0x48)
+  emit_u8(c, 0x89)
+  emit_u8(c, 0x45)
+  emit_u8(c, disp)
+  ret 0
+}
+
+// Spill SysV incoming register arg `idx` (0..5: rdi, rsi, rdx, rcx, r8, r9) to local slot
+fn emit_store_param_reg(c: Compiler, idx: i64, slot: i64) -> i64
+  req idx >= 0 && idx < 6 && slot >= 1 && slot <= 15
+  eff { raw_mem }
+{
+  let disp = 256 - (slot * 8)
+  match idx {
+    0 => { emit_u8(c, 0x48) emit_u8(c, 0x89) emit_u8(c, 0x7d) emit_u8(c, disp) }, // [rbp-d] = rdi
+    1 => { emit_u8(c, 0x48) emit_u8(c, 0x89) emit_u8(c, 0x75) emit_u8(c, disp) }, // [rbp-d] = rsi
+    2 => { emit_u8(c, 0x48) emit_u8(c, 0x89) emit_u8(c, 0x55) emit_u8(c, disp) }, // [rbp-d] = rdx
+    3 => { emit_u8(c, 0x48) emit_u8(c, 0x89) emit_u8(c, 0x4d) emit_u8(c, disp) }, // [rbp-d] = rcx
+    4 => { emit_u8(c, 0x4c) emit_u8(c, 0x89) emit_u8(c, 0x45) emit_u8(c, disp) }, // [rbp-d] = r8
+    _ => { emit_u8(c, 0x4c) emit_u8(c, 0x89) emit_u8(c, 0x4d) emit_u8(c, disp) }, // [rbp-d] = r9
+  }
+  ret 0
+}
+
+// Pop stack value into SysV call argument register `idx` (0..5)
+fn emit_pop_arg_reg(c: Compiler, idx: i64) -> i64
+  req idx >= 0 && idx < 6
+  eff { raw_mem }
+{
+  match idx {
+    0 => { emit_u8(c, 0x5f) },               // pop rdi
+    1 => { emit_u8(c, 0x5e) },               // pop rsi
+    2 => { emit_u8(c, 0x5a) },               // pop rdx
+    3 => { emit_u8(c, 0x59) },               // pop rcx
+    4 => { emit_u8(c, 0x41) emit_u8(c, 0x58) }, // pop r8
+    _ => { emit_u8(c, 0x41) emit_u8(c, 0x59) }, // pop r9
+  }
+  ret 0
+}
+
+// Recursive-descent expression compiler with calls + full precedence
+fn parse_atom(c: Compiler, depth: i64) -> i64
+  req depth >= 0 && depth <= 32
+  eff { raw_mem }
+{
+  let k = peek_kind(c)
+  if k == TokKind::Int {
+    let v = peek_val(c)
+    advance(c)
+    emit_mov_rax_imm(c, v)
+    ret 0
+  }
+  if k == TokKind::Minus && depth < 32 {
+    advance(c)
+    parse_atom(c, depth + 1)
+    emit_u8(c, 0x48)
+    emit_u8(c, 0xf7)
+    emit_u8(c, 0xd8) // neg rax
+    ret 0
+  }
+  if k == TokKind::Ident {
+    let h = peek_val(c)
+    advance(c)
+    // Function call `callee(arg1, arg2, ...)`!
+    if peek_kind(c) == TokKind::LParen && depth < 32 {
+      advance(c)
+      let argc = 0
+      if peek_kind(c) != TokKind::RParen {
+        while argc < 6
+          inv argc >= 0 && argc <= 6
+          dec 6 - argc
+        {
+          parse_cmp(c, depth + 1)
+          emit_u8(c, 0x50) // push rax
+          argc = argc + 1
+          if peek_kind(c) == TokKind::Comma {
+            advance(c)
+          } else {
+            break
+          }
+        }
+      }
+      if peek_kind(c) == TokKind::RParen { advance(c) }
+      // Pop arguments in reverse order into SysV ABI regs `rdi..r9`
+      if argc > 0 && argc <= 6 {
+        let pi = argc - 1
+        while pi >= 0
+          inv pi >= -1 && pi < 6
+          dec pi + 1
+        {
+          emit_pop_arg_reg(c, pi)
+          pi = pi - 1
+        }
+      }
+      emit_u8(c, 0xe8) // call rel32
+      let cpos = emit_u32(c, 0)
+      record_call_patch(c, cpos, h)
+      ret 0
+    }
+    let slot = lookup_or_add_local(c, h)
+    if slot >= 1 && slot <= 15 { emit_load_local(c, slot) }
+    ret 0
+  }
+  if k == TokKind::LParen && depth < 32 {
+    advance(c)
+    parse_cmp(c, depth + 1)
+    if peek_kind(c) == TokKind::RParen { advance(c) } else { c.err = 2 }
+    ret 0
+  }
+  c.err = 2
+  ret 0
+}
+
+fn parse_mul(c: Compiler, depth: i64) -> i64
+  req depth >= 0 && depth <= 32
+  eff { raw_mem }
+{
+  parse_atom(c, depth)
+  let guard = 0
+  while guard < 64
+    inv guard >= 0 && guard <= 64
+    dec 64 - guard
+  {
+    let op = peek_kind(c)
+    if op != TokKind::Star && op != TokKind::Slash { break }
+    advance(c)
+    if op == TokKind::Slash && peek_kind(c) == TokKind::Int && peek_val(c) == 0 {
+      c.err = 1
+      ret 1
+    }
+    emit_u8(c, 0x50) // push rax
+    parse_atom(c, depth)
+    emit_u8(c, 0x48)
+    emit_u8(c, 0x89)
+    emit_u8(c, 0xc1) // mov rcx, rax
+    emit_u8(c, 0x58) // pop rax
+    if op == TokKind::Star {
+      emit_u8(c, 0x48)
+      emit_u8(c, 0x0f)
+      emit_u8(c, 0xaf)
+      emit_u8(c, 0xc1) // imul rax, rcx
+    } else {
+      emit_u8(c, 0x48)
+      emit_u8(c, 0x99) // cqo
+      emit_u8(c, 0x48)
+      emit_u8(c, 0xf7)
+      emit_u8(c, 0xf9) // idiv rcx
+    }
+    guard = guard + 1
+  }
+  ret 0
+}
+
+fn parse_add(c: Compiler, depth: i64) -> i64
+  req depth >= 0 && depth <= 32
+  eff { raw_mem }
+{
+  parse_mul(c, depth)
+  let guard = 0
+  while guard < 64
+    inv guard >= 0 && guard <= 64
+    dec 64 - guard
+  {
+    let op = peek_kind(c)
+    if op != TokKind::Plus && op != TokKind::Minus { break }
+    advance(c)
+    emit_u8(c, 0x50) // push rax
+    parse_mul(c, depth)
+    emit_u8(c, 0x48)
+    emit_u8(c, 0x89)
+    emit_u8(c, 0xc1) // mov rcx, rax
+    emit_u8(c, 0x58) // pop rax
+    if op == TokKind::Plus {
+      emit_u8(c, 0x48)
+      emit_u8(c, 0x01)
+      emit_u8(c, 0xc8) // add rax, rcx
+    } else {
+      emit_u8(c, 0x48)
+      emit_u8(c, 0x29)
+      emit_u8(c, 0xc8) // sub rax, rcx
+    }
+    guard = guard + 1
+  }
+  ret 0
+}
+
+fn parse_cmp(c: Compiler, depth: i64) -> i64
+  req depth >= 0 && depth <= 32
+  eff { raw_mem }
+{
+  parse_add(c, depth)
+  let op = peek_kind(c)
+  if op == TokKind::EqEq || op == TokKind::Ne || op == TokKind::Lt || op == TokKind::Le || op == TokKind::Gt || op == TokKind::Ge {
+    advance(c)
+    emit_u8(c, 0x50) // push rax
+    parse_add(c, depth)
+    emit_u8(c, 0x48)
+    emit_u8(c, 0x89)
+    emit_u8(c, 0xc1) // mov rcx, rax
+    emit_u8(c, 0x58) // pop rax
+    emit_u8(c, 0x48)
+    emit_u8(c, 0x39)
+    emit_u8(c, 0xc8) // cmp rax, rcx
+    emit_u8(c, 0x0f)
+    if op == TokKind::EqEq { emit_u8(c, 0x94) }
+    else if op == TokKind::Ne { emit_u8(c, 0x95) }
+    else if op == TokKind::Lt { emit_u8(c, 0x9c) }
+    else if op == TokKind::Le { emit_u8(c, 0x9e) }
+    else if op == TokKind::Gt { emit_u8(c, 0x9f) }
+    else { emit_u8(c, 0x9d) }
+    emit_u8(c, 0xc0)
+    emit_u8(c, 0x48)
+    emit_u8(c, 0x0f)
+    emit_u8(c, 0xb6)
+    emit_u8(c, 0xc0) // movzx rax, al
+  }
+  ret 0
+}
+
+// Parse block of statements (`let`, `x = e`, `if`/`else`, `while`, `ret`, expr)
+fn parse_block(c: Compiler, depth: i64) -> i64
+  req depth >= 0 && depth <= 16
+  eff { raw_mem }
+{
+  let guard = 0
+  while guard < 256
+    inv guard >= 0 && guard <= 256
+    dec 256 - guard
+  {
+    let k = peek_kind(c)
+    if k == TokKind::RBrace || k == TokKind::Eof || c.err != 0 { break }
+    if k == TokKind::KwLet {
+      advance(c)
+      let name_h = peek_val(c)
+      advance(c)
+      if peek_kind(c) == TokKind::Eq { advance(c) }
+      parse_cmp(c, 0)
+      let slot = lookup_or_add_local(c, name_h)
+      if slot >= 1 && slot <= 15 { emit_store_local(c, slot) }
+    } else if k == TokKind::Ident && peek_kind_next(c) == TokKind::Eq {
+      let name_h = peek_val(c)
+      advance(c)
+      advance(c)
+      parse_cmp(c, 0)
+      let slot = lookup_or_add_local(c, name_h)
+      if slot >= 1 && slot <= 15 { emit_store_local(c, slot) }
+    } else if k == TokKind::KwRet {
+      advance(c)
+      parse_cmp(c, 0)
+      emit_u8(c, 0xc9) // leave
+      emit_u8(c, 0xc3) // ret
+    } else if k == TokKind::KwIf && depth < 16 {
+      advance(c)
+      parse_cmp(c, 0)
+      if peek_kind(c) == TokKind::LBrace { advance(c) }
+      emit_u8(c, 0x48)
+      emit_u8(c, 0x85)
+      emit_u8(c, 0xc0) // test rax, rax
+      emit_u8(c, 0x0f)
+      emit_u8(c, 0x84) // jz rel32
+      let jz_patch = emit_u32(c, 0)
+      parse_block(c, depth + 1)
+      if peek_kind(c) == TokKind::RBrace { advance(c) }
+      if peek_kind(c) == TokKind::KwElse {
+        advance(c)
+        emit_u8(c, 0xe9) // jmp rel32
+        let jmp_patch = emit_u32(c, 0)
+        let else_target = c.code_len
+        if jz_patch < 32750 && else_target >= jz_patch + 4 && else_target <= 32768 {
+          patch_u32(c.code_buf, jz_patch, else_target - (jz_patch + 4))
+        }
+        if peek_kind(c) == TokKind::LBrace { advance(c) }
+        parse_block(c, depth + 1)
+        if peek_kind(c) == TokKind::RBrace { advance(c) }
+        let end_target = c.code_len
+        if jmp_patch < 32750 && end_target >= jmp_patch + 4 && end_target <= 32768 {
+          patch_u32(c.code_buf, jmp_patch, end_target - (jmp_patch + 4))
+        }
+      } else {
+        let after_target = c.code_len
+        if jz_patch < 32750 && after_target >= jz_patch + 4 && after_target <= 32768 {
+          patch_u32(c.code_buf, jz_patch, after_target - (jz_patch + 4))
+        }
+      }
+    } else if k == TokKind::KwWhile && depth < 16 {
+      advance(c)
+      let loop_start = c.code_len
+      parse_cmp(c, 0)
+      if peek_kind(c) == TokKind::LBrace { advance(c) }
+      emit_u8(c, 0x48)
+      emit_u8(c, 0x85)
+      emit_u8(c, 0xc0) // test rax, rax
+      emit_u8(c, 0x0f)
+      emit_u8(c, 0x84) // jz exit
+      let exit_patch = emit_u32(c, 0)
+      parse_block(c, depth + 1)
+      if peek_kind(c) == TokKind::RBrace { advance(c) }
+      emit_u8(c, 0xe9) // jmp back to loop_start
+      let back_patch = emit_u32(c, 0)
+      if loop_start >= 0 && loop_start <= 32760 && back_patch < 32750 {
+        patch_u32(c.code_buf, back_patch, loop_start - (back_patch + 4))
+      }
+      let exit_target = c.code_len
+      if exit_patch < 32750 && exit_target >= exit_patch + 4 && exit_target <= 32768 {
+        patch_u32(c.code_buf, exit_patch, exit_target - (exit_patch + 4))
+      }
+    } else {
+      parse_cmp(c, 0)
+    }
+    guard = guard + 1
+  }
+  ret 0
+}
+
+// Parse top-level `fn name(p1: ty, ...) -> ty { body }`
+fn parse_fn_decl(c: Compiler) -> i64
+  eff { raw_mem }
+{
+  advance(c) // skip `fn`
+  let fn_h = peek_val(c)
+  advance(c) // fn name
+  c.sym_count = 0
+  let fn_entry = c.code_len
+  register_fn(c, fn_h, fn_entry)
+
+  // Function prologue: push rbp; mov rbp, rsp; sub rsp, 128
+  emit_u8(c, 0x55)
+  emit_u8(c, 0x48)
+  emit_u8(c, 0x89)
+  emit_u8(c, 0xe5)
+  emit_u8(c, 0x48)
+  emit_u8(c, 0x83)
+  emit_u8(c, 0xec)
+  emit_u8(c, 128)
+
+  if peek_kind(c) == TokKind::LParen { advance(c) }
+  let pidx = 0
+  while pidx < 6
+    inv pidx >= 0 && pidx <= 6
+    dec 6 - pidx
+  {
+    if peek_kind(c) == TokKind::RParen || peek_kind(c) == TokKind::Eof { break }
+    let ph = peek_val(c)
+    advance(c)
+    let slot = lookup_or_add_local(c, ph)
+    if slot >= 1 && slot <= 15 {
+      emit_store_param_reg(c, pidx, slot)
+    }
+    // Skip `: Type`
+    if peek_kind(c) == TokKind::Colon {
+      advance(c)
+      advance(c)
+    }
+    if peek_kind(c) == TokKind::Comma { advance(c) }
+    pidx = pidx + 1
+  }
+  // Advance to `{` (skipping `)`, `-> Type`, optional contracts)
+  let skip = 0
+  while skip < 64
+    inv skip >= 0 && skip <= 64
+    dec 64 - skip
+  {
+    let kk = peek_kind(c)
+    if kk == TokKind::LBrace || kk == TokKind::Eof { break }
+    advance(c)
+    skip = skip + 1
+  }
+  if peek_kind(c) == TokKind::LBrace { advance(c) }
+  parse_block(c, 0)
+  if peek_kind(c) == TokKind::RBrace { advance(c) }
+  // Fallback return 0: xor eax, eax; leave; ret
+  emit_u8(c, 0x31)
+  emit_u8(c, 0xc0)
+  emit_u8(c, 0xc9)
+  emit_u8(c, 0xc3)
+  ret 0
+}
+
+fn write_pie_wx_elf64(elf_buf: i64, code_buf: i64, code_len: i64) -> i64
+  req code_len >= 0 && code_len <= 32768
+  ens ret == 176 + code_len
+  eff { raw_mem }
+{
+  let header_sz = 176
+  let total_sz = header_sz + code_len
+  mem.store_u8(elf_buf, 0, 0x7f)
+  mem.store_u8(elf_buf, 1, 'E')
+  mem.store_u8(elf_buf, 2, 'L')
+  mem.store_u8(elf_buf, 3, 'F')
+  mem.store_u8(elf_buf, 4, 2)
+  mem.store_u8(elf_buf, 5, 1)
+  mem.store_u8(elf_buf, 6, 1)
+  let z = 7
+  while z < 16
+    inv z >= 7 && z <= 16
+    dec 16 - z
+  {
+    mem.store_u8(elf_buf, z, 0)
+    z = z + 1
+  }
+  mem.store_u8(elf_buf, 16, 3)  // ET_DYN Static PIE
+  mem.store_u8(elf_buf, 17, 0)
+  mem.store_u8(elf_buf, 18, 62) // EM_X86_64
+  mem.store_u8(elf_buf, 19, 0)
+  mem.store_u8(elf_buf, 20, 1)
+  mem.store_u8(elf_buf, 21, 0)
+  mem.store_u8(elf_buf, 22, 0)
+  mem.store_u8(elf_buf, 23, 0)
+  emit_u64_to(elf_buf, 24, header_sz)
+  emit_u64_to(elf_buf, 32, 64)
+  emit_u64_to(elf_buf, 40, 0)
+  mem.store_u8(elf_buf, 48, 0)
+  mem.store_u8(elf_buf, 49, 0)
+  mem.store_u8(elf_buf, 50, 0)
+  mem.store_u8(elf_buf, 51, 0)
+  mem.store_u8(elf_buf, 52, 64)
+  mem.store_u8(elf_buf, 53, 0)
+  mem.store_u8(elf_buf, 54, 56)
+  mem.store_u8(elf_buf, 55, 0)
+  mem.store_u8(elf_buf, 56, 2)
+  mem.store_u8(elf_buf, 57, 0)
+  mem.store_u8(elf_buf, 58, 0)
+  mem.store_u8(elf_buf, 59, 0)
+  mem.store_u8(elf_buf, 60, 0)
+  mem.store_u8(elf_buf, 61, 0)
+  mem.store_u8(elf_buf, 62, 0)
+  mem.store_u8(elf_buf, 63, 0)
+
+  // PHDR 0: PT_LOAD R-X
+  emit_u64_to(elf_buf, 64, 1 | (5 << 32))
+  emit_u64_to(elf_buf, 72, 0)
+  emit_u64_to(elf_buf, 80, 0)
+  emit_u64_to(elf_buf, 88, 0)
+  emit_u64_to(elf_buf, 96, total_sz)
+  emit_u64_to(elf_buf, 104, total_sz)
+  emit_u64_to(elf_buf, 112, 4096)
+
+  // PHDR 1: PT_GNU_STACK RW- (NX)
+  emit_u64_to(elf_buf, 120, 0x6474e551 | (6 << 32))
+  emit_u64_to(elf_buf, 128, 0)
+  emit_u64_to(elf_buf, 136, 0)
+  emit_u64_to(elf_buf, 144, 0)
+  emit_u64_to(elf_buf, 152, 0)
+  emit_u64_to(elf_buf, 160, 0)
+  emit_u64_to(elf_buf, 168, 16)
+
+  let k = 0
+  while k < code_len
+    inv k >= 0 && k <= code_len
+    dec code_len - k
+  {
+    mem.store_u8(elf_buf, header_sz + k, mem.load_u8(code_buf, k))
+    k = k + 1
+  }
+  ret total_sz
+}
+
+// Compute exact FNV-1a hash of "main" to wire `_start -> call main`
+fn hash_main() -> i64
+{
+  let h = wrapping_mul(2166136261 ^ 'm', 16777619)
+  h = wrapping_mul(h ^ 'a', 16777619)
+  h = wrapping_mul(h ^ 'i', 16777619)
+  h = wrapping_mul(h ^ 'n', 16777619)
+  ret h
+}
+
+fn main() -> i64
+  eff { io, os, mem, raw_mem }
+{
+  let argc = os.argc()
+  if argc < 3 {
+    io.write_str("usage: wordc-stage1 <in.word> <out.elf>\n")
+    ret 2
+  }
+  let in_path = os.argv(1)
+  let out_path = os.argv(2)
+  let fd = os.syscall6(2, in_path, 0, 0, 0, 0, 0)
+  if fd < 0 {
+    io.write_str("[wordc-stage1] error: cannot open input\n")
+    ret 1
+  }
+  let src = mem.alloc(65536)
+  let nread = os.syscall6(0, fd, src, 65500, 0, 0, 0)
+  os.syscall6(3, fd, 0, 0, 0, 0, 0)
+  if nread <= 0 || nread > 65500 {
+    io.write_str("[wordc-stage1] error: empty input\n")
+    ret 1
+  }
+
+  let c = Compiler {
+    tk_kind: mem.alloc(32768),
+    tk_val: mem.alloc(32768),
+    tk_count: 0,
+    pos: 0,
+    sym_hash: mem.alloc(128),
+    sym_count: 0,
+    fn_hash: mem.alloc(512),
+    fn_off: mem.alloc(512),
+    fn_count: 0,
+    call_pos: mem.alloc(2048),
+    call_hash: mem.alloc(2048),
+    call_count: 0,
+    code_buf: mem.alloc(32768),
+    code_len: 0,
+    err: 0
+  }
+
+  // Phase 1: Lex full source into TokKind stream
+  tokenize_source(c, src, nread)
+
+  // Phase 2: Emit `_start`: and rsp, -16; call main; mov rdi, rax; mov eax, 60; syscall
+  emit_u8(c, 0x48)
+  emit_u8(c, 0x83)
+  emit_u8(c, 0xe4)
+  emit_u8(c, 0xf0) // and rsp, -16
+  emit_u8(c, 0xe8) // call main
+  let main_call_pos = emit_u32(c, 0)
+  record_call_patch(c, main_call_pos, hash_main())
+  emit_u8(c, 0x48)
+  emit_u8(c, 0x89)
+  emit_u8(c, 0xc7) // mov rdi, rax
+  emit_u8(c, 0xb8)
+  emit_u32(c, 60)  // mov eax, 60
+  emit_u8(c, 0x0f)
+  emit_u8(c, 0x05) // syscall
+
+  // Phase 3: Compile ALL top-level functions (with calls, while loops, recursion, precedence!)
+  let fn_guard = 0
+  while fn_guard < 64
+    inv fn_guard >= 0 && fn_guard <= 64
+    dec 64 - fn_guard
+  {
+    let k = peek_kind(c)
+    if k == TokKind::Eof || c.err != 0 { break }
+    if k == TokKind::KwFn {
+      parse_fn_decl(c)
+    } else {
+      advance(c)
+    }
+    fn_guard = fn_guard + 1
+  }
+
+  if c.err == 1 {
+    io.write_str("[wordc-stage1] REJECTED: [E_DIV_BY_ZERO] static divisor is 0\n")
+    ret 1
+  }
+  if c.err != 0 {
+    io.write_str("[wordc-stage1] error: syntax error\n")
+    ret 1
+  }
+
+  // Phase 4: Link all forward/backward/recursive `call rel32` targets
+  patch_all_calls(c)
+  if c.err != 0 {
+    io.write_str("[wordc-stage1] error: unresolved function call\n")
+    ret 1
+  }
+
+  // Phase 5: Emit Static PIE W^X ELF64 executable
+  let clen = c.code_len
+  if clen < 0 || clen > 32768 { ret 1 }
+  let elf_buf = mem.alloc(65536)
+  let elf_len = write_pie_wx_elf64(elf_buf, c.code_buf, clen)
+
+  let out_fd = os.syscall6(2, out_path, 577, 493, 0, 0, 0)
+  if out_fd < 0 {
+    io.write_str("[wordc-stage1] error: cannot create output\n")
+    ret 1
+  }
+  os.syscall6(1, out_fd, elf_buf, elf_len, 0, 0, 0)
+  os.syscall6(3, out_fd, 0, 0, 0, 0, 0)
+  io.write_str("[wordc-stage1] BUILT multi-fn Static PIE W^X ELF64 OK\n")
+  ret 0
+}

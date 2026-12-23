@@ -1,0 +1,4 @@
+module CWordUI {
+    header "../libword_ui.macos.arm64.h"
+    export *
+}

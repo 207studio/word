@@ -1,0 +1,483 @@
+use crate::ast::Span;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenKind {
+    // Keywords
+    Import,
+    Pub,
+    Use,
+    Const,
+    Struct,
+    Enum,
+    Match,
+    Break,
+    Fn,
+    Type,
+    Resource,
+    Req,
+    Ens,
+    Inv,
+    Dec,
+    Eff,
+    Own,
+    View,
+    Let,
+    If,
+    Else,
+    While,
+    For,
+    In,
+    Ret,
+    New,
+    Transition,
+    Consume,
+    True,
+    False,
+    I64,
+    Bool,
+
+    // Identifiers & Literals
+    Ident(String),
+    Int(i64),
+    /// Exact unsigned magnitude `9223372036854775808` (`0x8000000000000000`),
+    /// valid only when immediately preceded by unary `-` to form `i64::MIN`.
+    IntMinMag,
+    Str(String),
+
+    // Punctuation & Operators
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    ColonColon, // ::
+    Semi,
+    Dot,
+    DotDot,   // ..
+    DotDotEq, // ..=
+    At,
+    Arrow,    // ->
+    FatArrow, // =>
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Amp,
+    Pipe,
+    Caret,
+    Shl,
+    Shr,
+    Eq,
+    EqEq,
+    Bang,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
+
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+    tokenize_with_file(src, 0)
+}
+
+pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String> {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut line = 1;
+    let mut col = 1;
+    let mut tokens = Vec::new();
+
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == ' ' || ch == '\t' || ch == '\r' {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if ch == '\n' {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] as char == '/' {
+            while i < bytes.len() && bytes[i] as char != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        let span = Span::with_file(file_id, line, col);
+
+        // Multiline string literal `"""..."""`
+        if ch == '"' && i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+            i += 3;
+            col += 3;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if i + 2 < bytes.len()
+                    && bytes[i] == b'"'
+                    && bytes[i + 1] == b'"'
+                    && bytes[i + 2] == b'"'
+                {
+                    i += 3;
+                    col += 3;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    s.push('\n');
+                    i += 1;
+                    line += 1;
+                    col = 1;
+                    continue;
+                }
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let esc = match bytes[i + 1] {
+                        b'n' => Some('\n'),
+                        b'r' => Some('\r'),
+                        b't' => Some('\t'),
+                        b'0' => Some('\0'),
+                        b'\\' => Some('\\'),
+                        b'"' => Some('"'),
+                        _ => None,
+                    };
+                    if let Some(ec) = esc {
+                        s.push(ec);
+                        i += 2;
+                        col += 2;
+                        continue;
+                    }
+                }
+                let c = src[i..].chars().next().unwrap();
+                s.push(c);
+                i += c.len_utf8();
+                col += 1;
+            }
+            if !closed {
+                return Err(format!(
+                    "line {}:{}: unterminated multiline string literal",
+                    span.line, span.col
+                ));
+            }
+            tokens.push(Token {
+                kind: TokenKind::Str(s),
+                span,
+            });
+            continue;
+        }
+
+        if ch == '"' {
+            i += 1;
+            col += 1;
+            let mut s = String::new();
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    col += 1;
+                    let c = src[i..].chars().next().unwrap();
+                    let esc = match c {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        '0' => '\0',
+                        '\\' => '\\',
+                        '"' => '"',
+                        other => other,
+                    };
+                    s.push(esc);
+                    if c == '\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        col += 1;
+                    }
+                    i += c.len_utf8();
+                } else {
+                    let c = src[i..].chars().next().unwrap();
+                    s.push(c);
+                    i += c.len_utf8();
+                    if c == '\n' {
+                        line += 1;
+                        col = 1;
+                    } else {
+                        col += 1;
+                    }
+                }
+            }
+            if i >= bytes.len() {
+                return Err(format!(
+                    "line {}:{}: unterminated string literal",
+                    span.line, span.col
+                ));
+            }
+            i += 1;
+            col += 1;
+            tokens.push(Token {
+                kind: TokenKind::Str(s),
+                span,
+            });
+            continue;
+        }
+
+        if ch == '\'' {
+            i += 1;
+            col += 1;
+            if i >= bytes.len() {
+                return Err(format!(
+                    "line {}:{}: unterminated char literal",
+                    span.line, span.col
+                ));
+            }
+            let val: u8 = if bytes[i] as char == '\\' {
+                i += 1;
+                col += 1;
+                if i >= bytes.len() {
+                    return Err(format!(
+                        "line {}:{}: unterminated escape in char literal",
+                        span.line, span.col
+                    ));
+                }
+                if !bytes[i].is_ascii() {
+                    return Err(format!(
+                        "line {}:{}: non-ASCII character in char literal",
+                        line, col
+                    ));
+                }
+                let esc = match bytes[i] as char {
+                    'n' => b'\n',
+                    'r' => b'\r',
+                    't' => b'\t',
+                    '0' => 0,
+                    '\\' => b'\\',
+                    '\'' => b'\'',
+                    '"' => b'"',
+                    other => other as u8,
+                };
+                i += 1;
+                col += 1;
+                esc
+            } else {
+                let b = bytes[i];
+                if b == b'\'' {
+                    return Err(format!(
+                        "line {}:{}: unescaped `'` in char literal",
+                        line, col
+                    ));
+                }
+                if !b.is_ascii() {
+                    return Err(format!(
+                        "line {}:{}: non-ASCII character in char literal",
+                        line, col
+                    ));
+                }
+                i += 1;
+                col += 1;
+                b
+            };
+            if i >= bytes.len() || bytes[i] as char != '\'' {
+                return Err(format!("line {}:{}: expected closing `'` in char literal", line, col));
+            }
+            i += 1;
+            col += 1;
+            tokens.push(Token {
+                kind: TokenKind::Int(val as i64),
+                span,
+            });
+            continue;
+        }
+
+        if ch.is_ascii_digit() {
+            if ch == '0' && i + 1 < bytes.len() && (bytes[i + 1] as char == 'x' || bytes[i + 1] as char == 'X') {
+                i += 2;
+                col += 2;
+                let start = i;
+                while i < bytes.len() && (bytes[i] as char).is_ascii_hexdigit() {
+                    i += 1;
+                    col += 1;
+                }
+                let text = &src[start..i];
+                let raw = u64::from_str_radix(text, 16).map_err(|_| {
+                    format!(
+                        "line {}:{}: invalid hex literal '0x{}'",
+                        span.line, span.col, text
+                    )
+                })?;
+                let kind = if raw <= i64::MAX as u64 {
+                    TokenKind::Int(raw as i64)
+                } else if raw == i64::MIN.unsigned_abs() {
+                    TokenKind::IntMinMag
+                } else {
+                    return Err(format!(
+                        "line {}:{}: hex literal '0x{}' exceeds i64 range",
+                        span.line, span.col, text
+                    ));
+                };
+                tokens.push(Token { kind, span });
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && ((bytes[i] as char).is_ascii_digit() || bytes[i] as char == '_') {
+                i += 1;
+                col += 1;
+            }
+            let text: String = src[start..i].chars().filter(|&c| c != '_').collect();
+            let raw: u64 = text.parse().map_err(|_| {
+                format!(
+                    "line {}:{}: invalid integer literal '{}'",
+                    span.line, span.col, text
+                )
+            })?;
+            let kind = if raw <= i64::MAX as u64 {
+                TokenKind::Int(raw as i64)
+            } else if raw == i64::MIN.unsigned_abs() {
+                TokenKind::IntMinMag
+            } else {
+                return Err(format!(
+                    "line {}:{}: integer literal '{}' exceeds i64 range",
+                    span.line, span.col, text
+                ));
+            };
+            tokens.push(Token { kind, span });
+            continue;
+        }
+
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            while i < bytes.len()
+                && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] as char == '_')
+            {
+                i += 1;
+                col += 1;
+            }
+            let text = &src[start..i];
+            let kind = match text {
+                "import" => TokenKind::Import,
+                "pub" => TokenKind::Pub,
+                "use" => TokenKind::Use,
+                "const" => TokenKind::Const,
+                "struct" => TokenKind::Struct,
+                "enum" => TokenKind::Enum,
+                "match" => TokenKind::Match,
+                "break" => TokenKind::Break,
+                "fn" => TokenKind::Fn,
+                "type" => TokenKind::Type,
+                "resource" => TokenKind::Resource,
+                "req" => TokenKind::Req,
+                "ens" => TokenKind::Ens,
+                "inv" => TokenKind::Inv,
+                "dec" => TokenKind::Dec,
+                "eff" => TokenKind::Eff,
+                "own" => TokenKind::Own,
+                "view" => TokenKind::View,
+                "let" => TokenKind::Let,
+                "if" => TokenKind::If,
+                "else" => TokenKind::Else,
+                "while" => TokenKind::While,
+                "for" => TokenKind::For,
+                "in" => TokenKind::In,
+                "ret" => TokenKind::Ret,
+                "new" => TokenKind::New,
+                "transition" => TokenKind::Transition,
+                "consume" => TokenKind::Consume,
+                "true" => TokenKind::True,
+                "false" => TokenKind::False,
+                "i64" => TokenKind::I64,
+                "bool" => TokenKind::Bool,
+                _ => TokenKind::Ident(text.to_string()),
+            };
+            tokens.push(Token { kind, span });
+            continue;
+        }
+
+        // Three-character operators (`..=`)
+        if ch == '.' && i + 2 < bytes.len() && bytes[i + 1] == b'.' && bytes[i + 2] == b'=' {
+            tokens.push(Token {
+                kind: TokenKind::DotDotEq,
+                span,
+            });
+            i += 3;
+            col += 3;
+            continue;
+        }
+
+        let next = if i + 1 < bytes.len() {
+            Some(bytes[i + 1] as char)
+        } else {
+            None
+        };
+        let two = match (ch, next) {
+            ('-', Some('>')) => Some(TokenKind::Arrow),
+            ('=', Some('>')) => Some(TokenKind::FatArrow),
+            (':', Some(':')) => Some(TokenKind::ColonColon),
+            ('.', Some('.')) => Some(TokenKind::DotDot),
+            ('=', Some('=')) => Some(TokenKind::EqEq),
+            ('!', Some('=')) => Some(TokenKind::Ne),
+            ('<', Some('=')) => Some(TokenKind::Le),
+            ('>', Some('=')) => Some(TokenKind::Ge),
+            ('<', Some('<')) => Some(TokenKind::Shl),
+            ('>', Some('>')) => Some(TokenKind::Shr),
+            ('&', Some('&')) => Some(TokenKind::AndAnd),
+            ('|', Some('|')) => Some(TokenKind::OrOr),
+            _ => None,
+        };
+        if let Some(kind) = two {
+            tokens.push(Token { kind, span });
+            i += 2;
+            col += 2;
+            continue;
+        }
+
+        let one = match ch {
+            '(' => TokenKind::LParen,
+            ')' => TokenKind::RParen,
+            '{' => TokenKind::LBrace,
+            '}' => TokenKind::RBrace,
+            '[' => TokenKind::LBracket,
+            ']' => TokenKind::RBracket,
+            ',' => TokenKind::Comma,
+            ':' => TokenKind::Colon,
+            ';' => TokenKind::Semi,
+            '.' => TokenKind::Dot,
+            '@' => TokenKind::At,
+            '+' => TokenKind::Plus,
+            '-' => TokenKind::Minus,
+            '*' => TokenKind::Star,
+            '/' => TokenKind::Slash,
+            '%' => TokenKind::Percent,
+            '&' => TokenKind::Amp,
+            '|' => TokenKind::Pipe,
+            '^' => TokenKind::Caret,
+            '=' => TokenKind::Eq,
+            '!' => TokenKind::Bang,
+            '<' => TokenKind::Lt,
+            '>' => TokenKind::Gt,
+            _ => return Err(format!("line {}:{}: unexpected character '{}'", line, col, ch)),
+        };
+        tokens.push(Token { kind: one, span });
+        i += 1;
+        col += 1;
+    }
+
+    tokens.push(Token {
+        kind: TokenKind::Eof,
+        span: Span::with_file(file_id, line, col),
+    });
+    Ok(tokens)
+}

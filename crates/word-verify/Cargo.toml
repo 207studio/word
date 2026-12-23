@@ -1,0 +1,9 @@
+[package]
+name = "word-verify"
+version = "2.2.0"
+edition = "2021"
+
+[dependencies]
+word-ast = { path = "../word-ast" }
+word-smt = { path = "../word-smt" }
+word-hash = { path = "../word-hash" }

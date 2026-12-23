@@ -1,0 +1,15 @@
+[package]
+name = "word-cli"
+version = "2.2.0"
+edition = "2021"
+
+[[bin]]
+name = "wordc"
+path = "src/main.rs"
+
+[dependencies]
+word-ast = { path = "../word-ast" }
+word-hash = { path = "../word-hash" }
+word-pkg = { path = "../word-pkg" }
+word-verify = { path = "../word-verify" }
+word-codegen = { path = "../word-codegen" }

@@ -1,0 +1,1133 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::{is_valid_crate_name, PkgError, PkgErrorCode};
+
+/// Crate artifact kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrateKind {
+    Lib,
+    Bin,
+}
+
+/// Workspace root `[workspace]` configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceManifest {
+    pub members: Vec<String>,
+}
+
+/// Dependency specification declared via `deps = [...]` or `[dependencies]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepSpec {
+    pub name: String,
+    pub path: Option<PathBuf>,
+}
+
+/// Package `Word.toml` configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageManifest {
+    pub name: String,
+    pub kind: CrateKind,
+    pub entry: Option<PathBuf>,
+    /// Supported compilation targets. `None` means all targets are supported.
+    pub targets: Option<BTreeSet<String>>,
+    /// Explicit capability/effect budget.
+    /// - `Some(empty)` enforces a strictly pure crate (no effects allowed).
+    /// - `Some(set)` enforces the exact effect allowlist.
+    /// - `None` indicates no manifest override was specified.
+    pub allowed_effects: Option<BTreeSet<String>>,
+    /// Direct dependencies keyed deterministically by declared name.
+    pub deps: BTreeMap<String, DepSpec>,
+}
+
+/// Parsed contents of a `Word.toml` file (may contain `[workspace]`, `[package]`/`[crate]`, or both).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestFile {
+    pub workspace: Option<WorkspaceManifest>,
+    pub package: Option<PackageManifest>,
+}
+
+impl ManifestFile {
+    /// Loads and parses a `Word.toml` file from disk.
+    pub fn load(manifest_path: &Path) -> Result<Self, PkgError> {
+        let src = fs::read_to_string(manifest_path).map_err(|e| {
+            PkgError::new(
+                PkgErrorCode::ManifestIo,
+                format!("failed to read manifest: {}", e),
+            )
+            .with_file(manifest_path.display().to_string())
+            .with_hint("ensure Word.toml exists and is readable")
+        })?;
+        parse_manifest(&src, manifest_path.parent(), Some(manifest_path))
+    }
+}
+
+/// Parses a `Word.toml` string (supports `[workspace]`, `[package]`, `[crate]`, `[dependencies]`,
+/// and compact headerless 3-line package manifests).
+pub fn parse_manifest(
+    src: &str,
+    crate_dir: Option<&Path>,
+    manifest_path: Option<&Path>,
+) -> Result<ManifestFile, PkgError> {
+    let file_str = manifest_path.map(|p| p.display().to_string());
+    let doc = parse_toml_doc(src, file_str.as_deref())?;
+
+    let mut workspace: Option<WorkspaceManifest> = None;
+    if let Some(ws_tbl) = doc.sections.get("workspace") {
+        let members = match ws_tbl.get("members") {
+            Some((TomlValue::Array(items), _)) => {
+                let mut out = Vec::with_capacity(items.len());
+                let members_line = ws_tbl.get("members").map(|(_, l)| *l);
+                for item in items {
+                    match item {
+                        TomlValue::Str(s) => {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() || !is_safe_relative_subpath(Path::new(trimmed)) {
+                                return Err(make_parse_err(
+                                    file_str.as_deref(),
+                                    members_line,
+                                    &format!(
+                                        "invalid workspace member path '{}': must be a relative path inside the workspace without '..'",
+                                        s
+                                    ),
+                                    "use workspace-relative paths such as `members = [\"crates/*\"]`",
+                                ));
+                            }
+                            out.push(s.clone());
+                        }
+                        _ => {
+                            return Err(make_parse_err(
+                                file_str.as_deref(),
+                                members_line,
+                                "`workspace.members` must be an array of strings",
+                                "use `members = [\"crates/*\"]`",
+                            ));
+                        }
+                    }
+                }
+                out
+            }
+            Some((_, line)) => {
+                return Err(make_parse_err(
+                    file_str.as_deref(),
+                    Some(*line),
+                    "`workspace.members` must be an array of strings",
+                    "use `members = [\"crates/*\"]`",
+                ));
+            }
+            None => {
+                return Err(make_parse_err(
+                    file_str.as_deref(),
+                    None,
+                    "`[workspace]` is missing required key `members`",
+                    "add `members = [\"crates/*\"]` under `[workspace]`",
+                ));
+            }
+        };
+        workspace = Some(WorkspaceManifest { members });
+    }
+
+    // Collect package keys from `[package]`, `[crate]`, or top-level (compact 3-line style).
+    let has_package_section = doc.sections.contains_key("package");
+    let has_crate_section = doc.sections.contains_key("crate");
+    if has_package_section && has_crate_section {
+        return Err(make_parse_err(
+            file_str.as_deref(),
+            None,
+            "manifest cannot define both `[package]` and `[crate]` sections",
+            "use either `[package]` or `[crate]`",
+        ));
+    }
+
+    let pkg_tbl_opt = if has_package_section {
+        doc.sections.get("package")
+    } else if has_crate_section {
+        doc.sections.get("crate")
+    } else if !doc.root.is_empty() {
+        Some(&doc.root)
+    } else {
+        None
+    };
+
+    if has_package_section || has_crate_section {
+        if !doc.root.is_empty() {
+            let line = doc.root.values().next().map(|(_, l)| *l);
+            return Err(make_parse_err(
+                file_str.as_deref(),
+                line,
+                "unexpected top-level keys alongside `[package]`/`[crate]` section",
+                "move package keys under `[package]` or `[crate]`",
+            ));
+        }
+    }
+
+    let dep_tbl = doc.sections.get("dependencies");
+
+    let package = if let Some(pkg_tbl) = pkg_tbl_opt {
+        Some(build_package_manifest(
+            pkg_tbl,
+            dep_tbl,
+            crate_dir,
+            file_str.as_deref(),
+        )?)
+    } else if dep_tbl.is_some() {
+        return Err(make_parse_err(
+            file_str.as_deref(),
+            None,
+            "`[dependencies]` specified without a `[package]` or `[crate]` definition",
+            "add `[package]` with `name = \"...\"`",
+        ));
+    } else {
+        None
+    };
+
+    // Reject unknown sections (fail-closed)
+    for sec in doc.sections.keys() {
+        if !matches!(sec.as_str(), "workspace" | "package" | "crate" | "dependencies") {
+            return Err(make_parse_err(
+                file_str.as_deref(),
+                None,
+                &format!("unknown manifest section `[{}]`", sec),
+                "supported sections are `[workspace]`, `[package]`, `[crate]`, `[dependencies]`",
+            ));
+        }
+    }
+
+    if workspace.is_none() && package.is_none() {
+        return Err(make_parse_err(
+            file_str.as_deref(),
+            None,
+            "empty Word.toml manifest",
+            "define `[workspace]` or `[package]` with `name = \"...\"`",
+        ));
+    }
+
+    Ok(ManifestFile { workspace, package })
+}
+
+/// Returns `true` iff `p` is a relative path containing no `..`, root dir, or platform prefix.
+pub(crate) fn is_safe_relative_subpath(p: &Path) -> bool {
+    if p.is_absolute() {
+        return false;
+    }
+    !p.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
+/// Expands workspace `members` patterns (supports explicit paths, `dir/*`, `*`, and `dir/prefix*suffix`)
+/// into a deterministically sorted, deduplicated list of crate root directories.
+pub fn expand_workspace_members(
+    workspace_root: &Path,
+    members: &[String],
+) -> Result<Vec<PathBuf>, PkgError> {
+    let ws_manifest_str = workspace_root.join("Word.toml").display().to_string();
+    let canon_root = fs::canonicalize(workspace_root).map_err(|e| {
+        PkgError::new(
+            PkgErrorCode::ManifestIo,
+            format!(
+                "failed to canonicalize workspace root {}: {}",
+                workspace_root.display(),
+                e
+            ),
+        )
+        .with_file(&ws_manifest_str)
+    })?;
+
+    let mut dirs = BTreeSet::new();
+
+    for pattern in members {
+        let trimmed = pattern.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Err(PkgError::new(
+                PkgErrorCode::ManifestParse,
+                "empty member path in `[workspace].members`",
+            )
+            .with_file(&ws_manifest_str)
+            .with_hint("specify a directory path or glob such as `crates/*`"));
+        }
+        if !is_safe_relative_subpath(Path::new(trimmed)) {
+            return Err(PkgError::new(
+                PkgErrorCode::ManifestParse,
+                format!(
+                    "invalid workspace member path '{}': must be a relative path inside the workspace without '..'",
+                    pattern
+                ),
+            )
+            .with_file(&ws_manifest_str)
+            .with_hint("use workspace-relative paths such as `crates/*`"));
+        }
+
+        if trimmed.contains('*') {
+            let expanded = expand_glob_pattern(workspace_root, &canon_root, trimmed)?;
+            for p in expanded {
+                dirs.insert(p);
+            }
+        } else {
+            let member_dir = workspace_root.join(trimmed);
+            let manifest_file = member_dir.join("Word.toml");
+            if !manifest_file.is_file() {
+                return Err(PkgError::new(
+                    PkgErrorCode::ManifestIo,
+                    format!(
+                        "workspace member '{}' does not contain Word.toml (expected {})",
+                        trimmed,
+                        manifest_file.display()
+                    ),
+                )
+                .with_file(&ws_manifest_str)
+                .with_hint(format!(
+                    "create {} or remove '{}' from `[workspace].members`",
+                    manifest_file.display(),
+                    trimmed
+                )));
+            }
+            let canon_member = fs::canonicalize(&member_dir).map_err(|e| {
+                PkgError::new(
+                    PkgErrorCode::ManifestIo,
+                    format!(
+                        "failed to canonicalize workspace member {}: {}",
+                        member_dir.display(),
+                        e
+                    ),
+                )
+                .with_file(&ws_manifest_str)
+            })?;
+            if !canon_member.starts_with(&canon_root) {
+                return Err(PkgError::new(
+                    PkgErrorCode::ManifestIo,
+                    format!(
+                        "workspace member '{}' resolves outside workspace root {}",
+                        trimmed,
+                        canon_root.display()
+                    ),
+                )
+                .with_file(&ws_manifest_str)
+                .with_hint("keep all workspace members inside the workspace root directory"));
+            }
+            dirs.insert(member_dir);
+        }
+    }
+
+    Ok(dirs.into_iter().collect())
+}
+
+fn expand_glob_pattern(
+    workspace_root: &Path,
+    canon_root: &Path,
+    pattern: &str,
+) -> Result<Vec<PathBuf>, PkgError> {
+    let ws_manifest_str = workspace_root.join("Word.toml").display().to_string();
+    // Split into parent directory (must not contain '*') and final component containing '*'.
+    let (parent_rel, leaf_pat) = match pattern.rfind('/') {
+        Some(idx) => (&pattern[..idx], &pattern[idx + 1..]),
+        None => ("", pattern),
+    };
+    if parent_rel.contains('*') {
+        return Err(PkgError::new(
+            PkgErrorCode::ManifestParse,
+            format!(
+                "unsupported nested wildcard in workspace member pattern '{}'",
+                pattern
+            ),
+        )
+        .with_file(&ws_manifest_str)
+        .with_hint("use single-level globs such as `crates/*` or explicit member paths"));
+    }
+
+    let search_dir = if parent_rel.is_empty() {
+        workspace_root.to_path_buf()
+    } else {
+        workspace_root.join(parent_rel)
+    };
+
+    if !search_dir.is_dir() {
+        return Err(PkgError::new(
+            PkgErrorCode::ManifestIo,
+            format!(
+                "workspace member glob '{}' directory does not exist: {}",
+                pattern,
+                search_dir.display()
+            ),
+        )
+        .with_file(&ws_manifest_str)
+        .with_hint(format!("create directory {}", search_dir.display())));
+    }
+
+    let canon_search = fs::canonicalize(&search_dir).map_err(|e| {
+        PkgError::new(
+            PkgErrorCode::ManifestIo,
+            format!("failed to canonicalize directory {}: {}", search_dir.display(), e),
+        )
+        .with_file(&ws_manifest_str)
+    })?;
+    if !canon_search.starts_with(canon_root) {
+        return Err(PkgError::new(
+            PkgErrorCode::ManifestIo,
+            format!(
+                "workspace member glob '{}' resolves outside workspace root {}",
+                pattern,
+                canon_root.display()
+            ),
+        )
+        .with_file(&ws_manifest_str)
+        .with_hint("keep all workspace members inside the workspace root directory"));
+    }
+
+    let mut matched = Vec::new();
+    let entries = fs::read_dir(&search_dir).map_err(|e| {
+        PkgError::new(
+            PkgErrorCode::ManifestIo,
+            format!("failed to read directory {}: {}", search_dir.display(), e),
+        )
+    })?;
+
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            PkgError::new(
+                PkgErrorCode::ManifestIo,
+                format!("failed to read directory entry in {}: {}", search_dir.display(), e),
+            )
+        })?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        if glob_match_component(leaf_pat, &fname) && path.join("Word.toml").is_file() {
+            let canon_member = fs::canonicalize(&path).map_err(|e| {
+                PkgError::new(
+                    PkgErrorCode::ManifestIo,
+                    format!(
+                        "failed to canonicalize workspace member {}: {}",
+                        path.display(),
+                        e
+                    ),
+                )
+                .with_file(&ws_manifest_str)
+            })?;
+            if !canon_member.starts_with(canon_root) {
+                return Err(PkgError::new(
+                    PkgErrorCode::ManifestIo,
+                    format!(
+                        "workspace member '{}' resolves outside workspace root {}",
+                        path.display(),
+                        canon_root.display()
+                    ),
+                )
+                .with_file(&ws_manifest_str)
+                .with_hint("keep all workspace members inside the workspace root directory"));
+            }
+            matched.push(path);
+        }
+    }
+
+    matched.sort();
+    Ok(matched)
+}
+
+fn glob_match_component(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 2 {
+        let (prefix, suffix) = (parts[0], parts[1]);
+        return text.len() >= prefix.len() + suffix.len()
+            && text.starts_with(prefix)
+            && text.ends_with(suffix);
+    }
+    // General multi-* wildcard match
+    let mut rest = text;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            if let Some(after) = rest.strip_prefix(part) {
+                rest = after;
+            } else {
+                return false;
+            }
+        } else if idx + 1 == parts.len() {
+            return rest.ends_with(part);
+        } else if let Some(pos) = rest.find(part) {
+            rest = &rest[pos + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn build_package_manifest(
+    pkg_tbl: &BTreeMap<String, (TomlValue, usize)>,
+    dep_tbl: Option<&BTreeMap<String, (TomlValue, usize)>>,
+    crate_dir: Option<&Path>,
+    file_str: Option<&str>,
+) -> Result<PackageManifest, PkgError> {
+    // Validate allowed keys (fail-closed on typos like `allow_effects`)
+    for (key, (_, line)) in pkg_tbl {
+        if !matches!(
+            key.as_str(),
+            "name" | "kind" | "entry" | "targets" | "allowed_effects" | "deps" | "version" | "edition"
+        ) {
+            return Err(make_parse_err(
+                file_str,
+                Some(*line),
+                &format!("unknown key `{}` in package manifest", key),
+                "allowed keys are `name`, `kind`, `entry`, `targets`, `allowed_effects`, `deps`",
+            ));
+        }
+    }
+
+    let name = match pkg_tbl.get("name") {
+        Some((TomlValue::Str(s), line)) => {
+            if !is_valid_crate_name(s) {
+                return Err(make_parse_err(
+                    file_str,
+                    Some(*line),
+                    &format!("invalid crate name '{}'", s),
+                    "crate names must start with an ASCII letter, end with an ASCII alphanumeric, contain only ASCII alphanumerics, '-', or '_', and not contain consecutive '-'/'_' separators",
+                ));
+            }
+            s.clone()
+        }
+        Some((_, line)) => {
+            return Err(make_parse_err(
+                file_str,
+                Some(*line),
+                "`name` must be a string",
+                "use `name = \"my-crate\"`",
+            ));
+        }
+        None => {
+            return Err(make_parse_err(
+                file_str,
+                None,
+                "package manifest is missing required key `name`",
+                "add `name = \"my-crate\"`",
+            ));
+        }
+    };
+
+    let kind = match pkg_tbl.get("kind") {
+        Some((TomlValue::Str(k), line)) => match k.as_str() {
+            "lib" => CrateKind::Lib,
+            "bin" => CrateKind::Bin,
+            other => {
+                return Err(make_parse_err(
+                    file_str,
+                    Some(*line),
+                    &format!("invalid crate kind '{}'", other),
+                    "use `kind = \"lib\"` or `kind = \"bin\"`",
+                ));
+            }
+        },
+        Some((_, line)) => {
+            return Err(make_parse_err(
+                file_str,
+                Some(*line),
+                "`kind` must be a string",
+                "use `kind = \"lib\"` or `kind = \"bin\"`",
+            ));
+        }
+        None => {
+            if crate_dir
+                .map(|dir| dir.join("src").join("main.word").is_file())
+                .unwrap_or(false)
+            {
+                CrateKind::Bin
+            } else {
+                CrateKind::Lib
+            }
+        }
+    };
+
+    let entry = match pkg_tbl.get("entry") {
+        Some((TomlValue::Str(s), line)) => {
+            if s.trim().is_empty() {
+                return Err(make_parse_err(
+                    file_str,
+                    Some(*line),
+                    "`entry` cannot be empty",
+                    "omit `entry` to auto-scan `src/*.word` or provide a path like `entry = \"src/lib.word\"`",
+                ));
+            }
+            let entry_path = PathBuf::from(s);
+            if !is_safe_relative_subpath(&entry_path) {
+                return Err(make_parse_err(
+                    file_str,
+                    Some(*line),
+                    &format!(
+                        "`entry` path '{}' must be a relative path within the crate directory without '..'",
+                        s
+                    ),
+                    "use a crate-relative path such as `entry = \"src/lib.word\"`",
+                ));
+            }
+            Some(entry_path)
+        }
+        Some((_, line)) => {
+            return Err(make_parse_err(
+                file_str,
+                Some(*line),
+                "`entry` must be a string path",
+                "use `entry = \"src/lib.word\"`",
+            ));
+        }
+        None => None,
+    };
+
+    let targets = match pkg_tbl.get("targets") {
+        Some((val, line)) => Some(expect_string_set(val, "targets", file_str, *line)?),
+        None => None,
+    };
+
+    let allowed_effects = match pkg_tbl.get("allowed_effects") {
+        Some((val, line)) => Some(expect_string_set(val, "allowed_effects", file_str, *line)?),
+        None => None,
+    };
+
+    let mut deps: BTreeMap<String, DepSpec> = BTreeMap::new();
+
+    if let Some((val, line)) = pkg_tbl.get("deps") {
+        let dep_names = expect_string_list(val, "deps", file_str, *line)?;
+        for d in dep_names {
+            if !is_valid_crate_name(&d) {
+                return Err(make_parse_err(
+                    file_str,
+                    Some(*line),
+                    &format!("invalid dependency crate name '{}'", d),
+                    "use valid crate names in `deps = [...]`",
+                ));
+            }
+            deps.entry(d.clone()).or_insert(DepSpec {
+                name: d,
+                path: None,
+            });
+        }
+    }
+
+    if let Some(dtbl) = dep_tbl {
+        for (dep_name, (val, line)) in dtbl {
+            if !is_valid_crate_name(dep_name) {
+                return Err(make_parse_err(
+                    file_str,
+                    Some(*line),
+                    &format!("invalid dependency crate name '{}'", dep_name),
+                    "dependency keys under `[dependencies]` must be valid crate names",
+                ));
+            }
+            let dep_path = match val {
+                TomlValue::Str(s) => Some(PathBuf::from(s)),
+                TomlValue::InlineTable(tbl) => {
+                    for k in tbl.keys() {
+                        if k != "path" {
+                            return Err(make_parse_err(
+                                file_str,
+                                Some(*line),
+                                &format!("unsupported key `{}` in dependency `{}`", k, dep_name),
+                                "only `{ path = \"...\" }` is supported in `[dependencies]`",
+                            ));
+                        }
+                    }
+                    match tbl.get("path") {
+                        Some(TomlValue::Str(p)) => Some(PathBuf::from(p)),
+                        Some(_) => {
+                            return Err(make_parse_err(
+                                file_str,
+                                Some(*line),
+                                &format!("dependency `{}` `path` must be a string", dep_name),
+                                "use `dep = { path = \"../dep\" }`",
+                            ));
+                        }
+                        None => None,
+                    }
+                }
+                _ => {
+                    return Err(make_parse_err(
+                        file_str,
+                        Some(*line),
+                        &format!(
+                            "dependency `{}` must be a path string or inline table `{{ path = \"...\" }}`",
+                            dep_name
+                        ),
+                        "use `dep = { path = \"../dep\" }` or `dep = \"../dep\"`",
+                    ));
+                }
+            };
+            deps.insert(
+                dep_name.clone(),
+                DepSpec {
+                    name: dep_name.clone(),
+                    path: dep_path,
+                },
+            );
+        }
+    }
+
+    Ok(PackageManifest {
+        name,
+        kind,
+        entry,
+        targets,
+        allowed_effects,
+        deps,
+    })
+}
+
+fn expect_string_list(
+    val: &TomlValue,
+    key: &str,
+    file_str: Option<&str>,
+    line: usize,
+) -> Result<Vec<String>, PkgError> {
+    match val {
+        TomlValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    TomlValue::Str(s) => out.push(s.clone()),
+                    _ => {
+                        return Err(make_parse_err(
+                            file_str,
+                            Some(line),
+                            &format!("`{}` must be an array of strings", key),
+                            &format!("use `{} = [\"...\"]`", key),
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(make_parse_err(
+            file_str,
+            Some(line),
+            &format!("`{}` must be an array of strings", key),
+            &format!("use `{} = [\"...\"]`", key),
+        )),
+    }
+}
+
+fn expect_string_set(
+    val: &TomlValue,
+    key: &str,
+    file_str: Option<&str>,
+    line: usize,
+) -> Result<BTreeSet<String>, PkgError> {
+    let list = expect_string_list(val, key, file_str, line)?;
+    Ok(list.into_iter().collect())
+}
+
+fn make_parse_err(file: Option<&str>, line: Option<usize>, msg: &str, hint: &str) -> PkgError {
+    let mut err = PkgError::new(PkgErrorCode::ManifestParse, msg).with_hint(hint);
+    if let Some(f) = file {
+        err.file = Some(f.to_string());
+    }
+    err.line = line;
+    err
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency structured TOML subset parser
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum TomlValue {
+    Str(String),
+    Bool,
+    Int,
+    Array(Vec<TomlValue>),
+    InlineTable(BTreeMap<String, TomlValue>),
+}
+
+#[derive(Debug, Default)]
+struct TomlDoc {
+    root: BTreeMap<String, (TomlValue, usize)>,
+    sections: BTreeMap<String, BTreeMap<String, (TomlValue, usize)>>,
+}
+
+struct TomlParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+    file: Option<&'a str>,
+}
+
+impl<'a> TomlParser<'a> {
+    fn new(src: &'a str, file: Option<&'a str>) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+            line: 1,
+            file,
+        }
+    }
+
+    fn err(&self, msg: impl Into<String>, hint: impl Into<String>) -> PkgError {
+        self.err_at_line(self.line, msg, hint)
+    }
+
+    fn err_at_line(
+        &self,
+        line: usize,
+        msg: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> PkgError {
+        let mut e = PkgError::new(PkgErrorCode::ManifestParse, msg).with_hint(hint);
+        if let Some(f) = self.file {
+            e.file = Some(f.to_string());
+        }
+        e.line = Some(line);
+        e
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn advance(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        if b == b'\n' {
+            self.line += 1;
+        }
+        Some(b)
+    }
+
+    fn skip_inline_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if b == b' ' || b == b'\t' || b == b'\r' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while let Some(b) = self.peek() {
+                if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if self.peek() == Some(b'#') {
+                while let Some(b) = self.advance() {
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_rest_of_line(&mut self) -> Result<(), PkgError> {
+        self.skip_inline_ws();
+        match self.peek() {
+            None => Ok(()),
+            Some(b'\n') => {
+                self.advance();
+                Ok(())
+            }
+            Some(b'#') => {
+                while let Some(b) = self.advance() {
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Some(other) => Err(self.err(
+                format!("unexpected trailing character '{}'", other as char),
+                "place each key = value pair on its own line",
+            )),
+        }
+    }
+
+    fn parse_key(&mut self) -> Result<String, PkgError> {
+        self.skip_inline_ws();
+        match self.peek() {
+            Some(b'"') => self.parse_basic_string(),
+            Some(b'\'') => self.parse_literal_string(),
+            Some(_) => {
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if self.pos == start {
+                    return Err(self.err(
+                        "expected key identifier",
+                        "keys must be bare identifiers or quoted strings",
+                    ));
+                }
+                let s = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| self.err("invalid UTF-8 in key", "use valid UTF-8 in Word.toml"))?;
+                Ok(s.to_string())
+            }
+            None => Err(self.err("unexpected end of file while parsing key", "check Word.toml syntax")),
+        }
+    }
+
+    fn parse_basic_string(&mut self) -> Result<String, PkgError> {
+        let start_line = self.line;
+        if self.advance() != Some(b'"') {
+            return Err(self.err("expected '\"'", "strings must be quoted"));
+        }
+        let mut out = Vec::new();
+        while let Some(b) = self.advance() {
+            match b {
+                b'"' => {
+                    return String::from_utf8(out).map_err(|_| {
+                        self.err("invalid UTF-8 in string", "use valid UTF-8 in Word.toml")
+                    });
+                }
+                b'\\' => {
+                    let esc = self.advance().ok_or_else(|| {
+                        self.err("unterminated escape sequence in string", "close the string with '\"'")
+                    })?;
+                    match esc {
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        other => {
+                            return Err(self.err(
+                                format!("unsupported escape sequence '\\{}'", other as char),
+                                "supported escapes are \\\", \\\\, \\n, \\r, \\t",
+                            ));
+                        }
+                    }
+                }
+                b'\n' => {
+                    return Err(self.err_at_line(
+                        start_line,
+                        "unterminated string literal",
+                        "close quoted string before end of line",
+                    ));
+                }
+                other => out.push(other),
+            }
+        }
+        Err(self.err_at_line(start_line, "unterminated string literal", "close quoted string with '\"'"))
+    }
+
+    fn parse_literal_string(&mut self) -> Result<String, PkgError> {
+        let start_line = self.line;
+        if self.advance() != Some(b'\'') {
+            return Err(self.err("expected '''", "strings must be quoted"));
+        }
+        let start = self.pos;
+        while let Some(b) = self.advance() {
+            if b == b'\'' {
+                let s = std::str::from_utf8(&self.bytes[start..self.pos - 1])
+                    .map_err(|_| self.err("invalid UTF-8 in string", "use valid UTF-8 in Word.toml"))?;
+                return Ok(s.to_string());
+            }
+            if b == b'\n' {
+                return Err(self.err_at_line(
+                    start_line,
+                    "unterminated literal string",
+                    "close single-quoted string before end of line",
+                ));
+            }
+        }
+        Err(self.err_at_line(
+            start_line,
+            "unterminated literal string",
+            "close single-quoted string with '''",
+        ))
+    }
+
+    fn parse_value(&mut self) -> Result<TomlValue, PkgError> {
+        self.skip_inline_ws();
+        match self.peek() {
+            Some(b'"') => Ok(TomlValue::Str(self.parse_basic_string()?)),
+            Some(b'\'') => Ok(TomlValue::Str(self.parse_literal_string()?)),
+            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.parse_inline_table(),
+            Some(_) => {
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'+' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| self.err("invalid UTF-8 in value", "check Word.toml syntax"))?;
+                if raw == "true" || raw == "false" {
+                    Ok(TomlValue::Bool)
+                } else if raw.replace('_', "").parse::<i64>().is_ok() {
+                    Ok(TomlValue::Int)
+                } else {
+                    Err(self.err(
+                        format!("invalid value '{}'", raw),
+                        "quote strings with \"...\" or use valid TOML values",
+                    ))
+                }
+            }
+            None => Err(self.err("expected value", "provide a value after '='")),
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<TomlValue, PkgError> {
+        self.advance(); // '['
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.peek() == Some(b']') {
+                self.advance();
+                return Ok(TomlValue::Array(items));
+            }
+            let val = self.parse_value()?;
+            items.push(val);
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(b',') => {
+                    self.advance();
+                }
+                Some(b']') => {
+                    self.advance();
+                    return Ok(TomlValue::Array(items));
+                }
+                _ => {
+                    return Err(self.err(
+                        "expected ',' or ']' in array",
+                        "separate array elements with commas and close with ']'",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_inline_table(&mut self) -> Result<TomlValue, PkgError> {
+        self.advance(); // '{'
+        let mut tbl = BTreeMap::new();
+        loop {
+            self.skip_inline_ws();
+            if self.peek() == Some(b'}') {
+                self.advance();
+                return Ok(TomlValue::InlineTable(tbl));
+            }
+            let key = self.parse_key()?;
+            self.skip_inline_ws();
+            if self.advance() != Some(b'=') {
+                return Err(self.err(
+                    format!("expected '=' after key '{}' in inline table", key),
+                    "use `{ path = \"../crate\" }`",
+                ));
+            }
+            let val = self.parse_value()?;
+            if tbl.insert(key.clone(), val).is_some() {
+                return Err(self.err(
+                    format!("duplicate key '{}' in inline table", key),
+                    "remove the duplicate key",
+                ));
+            }
+            self.skip_inline_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.advance();
+                }
+                Some(b'}') => {
+                    self.advance();
+                    return Ok(TomlValue::InlineTable(tbl));
+                }
+                _ => {
+                    return Err(self.err(
+                        "expected ',' or '}' in inline table",
+                        "close inline table with '}'",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_doc(&mut self) -> Result<TomlDoc, PkgError> {
+        let mut doc = TomlDoc::default();
+        let mut current_section: Option<String> = None;
+
+        loop {
+            self.skip_ws_and_comments();
+            let Some(b) = self.peek() else {
+                break;
+            };
+            if b == b'[' {
+                let sec_line = self.line;
+                self.advance();
+                self.skip_inline_ws();
+                let sec = self.parse_key()?;
+                self.skip_inline_ws();
+                if self.advance() != Some(b']') {
+                    return Err(self.err_at_line(
+                        sec_line,
+                        format!("expected ']' after section name '{}'", sec),
+                        "close section header with ']'",
+                    ));
+                }
+                self.skip_rest_of_line()?;
+                if doc.sections.contains_key(&sec) {
+                    return Err(self.err_at_line(
+                        sec_line,
+                        format!("duplicate section `[{}]`", sec),
+                        "combine all keys for a section under a single header",
+                    ));
+                }
+                doc.sections.insert(sec.clone(), BTreeMap::new());
+                current_section = Some(sec);
+            } else {
+                let key_line = self.line;
+                let key = self.parse_key()?;
+                self.skip_inline_ws();
+                if self.advance() != Some(b'=') {
+                    return Err(self.err(
+                        format!("expected '=' after key '{}'", key),
+                        "use `key = value` syntax in Word.toml",
+                    ));
+                }
+                let val = self.parse_value()?;
+                self.skip_rest_of_line()?;
+
+                let target_map = match &current_section {
+                    Some(sec) => doc.sections.get_mut(sec).unwrap(),
+                    None => &mut doc.root,
+                };
+                if target_map.insert(key.clone(), (val, key_line)).is_some() {
+                    return Err(self.err_at_line(
+                        key_line,
+                        format!("duplicate key '{}'", key),
+                        "remove the duplicate key from Word.toml",
+                    ));
+                }
+            }
+        }
+
+        Ok(doc)
+    }
+}
+
+fn parse_toml_doc(src: &str, file: Option<&str>) -> Result<TomlDoc, PkgError> {
+    let mut parser = TomlParser::new(src, file);
+    parser.parse_doc()
+}

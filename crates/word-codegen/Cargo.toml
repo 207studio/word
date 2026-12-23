@@ -1,0 +1,7 @@
+[package]
+name = "word-codegen"
+version = "2.2.0"
+edition = "2021"
+
+[dependencies]
+word-ast = { path = "../word-ast" }

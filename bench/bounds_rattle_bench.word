@@ -1,0 +1,29 @@
+// Benchmark demonstrating the exact Rattle/WORD advantage:
+// SMT proves `0 <= idx < 16` at compile time -> 0 runtime bounds checks in native x86-64!
+fn lookup_sum(tbl: [i64; 16], iters: i64) -> i64
+  req iters >= 0
+{
+  let i = 0
+  let acc = 0
+  while i < iters
+    inv i >= 0 && i <= iters
+    dec iters - i
+  {
+    let idx = wrapping_add(wrapping_mul(i, 7), acc) & 15
+    acc = wrapping_add(acc, tbl[idx])
+    i = i + 1
+  }
+  ret acc
+}
+
+fn main() -> i64
+  eff { io, clock }
+{
+  let tbl = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3]
+  let t0 = clock.now_ns()
+  let res = lookup_sum(tbl, 50000000)
+  let t1 = clock.now_ns()
+  io.println(res)
+  io.println((t1 - t0) / 1000)
+  ret 0
+}
