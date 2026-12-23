@@ -1,7 +1,13 @@
 use word_ast::ast::Program;
 use word_ast::lexer::tokenize;
 use word_ast::parser::Parser;
+use word_c_abi::c_header;
 use word_ir::*;
+use word_ir_interp::{
+    interpret_entry, interpret_entry_with_hosts, HostRegistry, InterpVal,
+};
+use word_ir_lower::{lower_program, LowerOptions};
+use word_ir_opt::optimize_module;
 
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))

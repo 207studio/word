@@ -339,9 +339,9 @@ fn cmd_ir(args: &[String]) {
         }
     };
 
-    let mut module = match word_ir::lower_program(
+    let mut module = match word_ir_lower::lower_program(
         &program,
-        word_ir::LowerOptions {
+        word_ir_lower::LowerOptions {
             keep_pub_exports: true,
         },
     ) {
@@ -358,7 +358,7 @@ fn cmd_ir(args: &[String]) {
     }
 
     if !no_opt {
-        word_ir::optimize_module(&mut module);
+        word_ir_opt::optimize_module(&mut module);
         if let Err(errs) = word_ir::verify_module(&module) {
             eprintln!("error: word-ir post-opt verify failed:\n{}", errs.join("\n"));
             process::exit(1);

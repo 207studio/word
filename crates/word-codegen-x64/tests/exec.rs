@@ -9,6 +9,10 @@ use word_ast::lexer::tokenize;
 use word_ast::parser::Parser;
 use word_codegen_x64::CodegenX64;
 use word_ir::*;
+use word_ir_interp::{
+    interpret_entry, interpret_fn, interpret_fn_with_hosts, HostRegistry, InterpVal,
+};
+use word_ir_lower::{compile_to_ir, LowerOptions};
 
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))

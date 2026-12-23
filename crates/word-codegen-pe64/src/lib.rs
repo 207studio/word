@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use word_ast::ast::Program;
 use word_ir::{
-    compile_to_ir, FuncId, Inst, IntrinsicKind, IrExtern, IrFunc, IrModule, IrParam, IrRetTy,
-    IrType, LowerOptions, MemWidth, Terminator, ValueId,
+    FuncId, Inst, IntrinsicKind, IrExtern, IrFunc, IrModule, IrParam, IrRetTy, IrType, MemWidth,
+    Terminator, ValueId,
 };
+use word_ir_lower::{compile_to_ir, LowerOptions};
 
 const DOS_HEADER_SIZE: u32 = 0x40;
 const PE_OPT_HEADER_SIZE: u16 = 0x00F0;

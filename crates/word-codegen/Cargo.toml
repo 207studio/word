@@ -6,7 +6,12 @@ edition = "2021"
 [dependencies]
 word-ast = { path = "../word-ast" }
 word-ir = { path = "../word-ir" }
+word-c-abi = { path = "../word-c-abi" }
 word-codegen-x64 = { path = "../word-codegen-x64" }
 word-codegen-aarch64 = { path = "../word-codegen-aarch64" }
 word-codegen-pe64 = { path = "../word-codegen-pe64" }
 word-codegen-wasm = { path = "../word-codegen-wasm" }
+
+[dev-dependencies]
+word-ir-lower = { path = "../word-ir-lower" }
+word-ir-interp = { path = "../word-ir-interp" }

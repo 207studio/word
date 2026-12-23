@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
 
-use crate::layout::{build_scalar_enum_map, eval_program_consts, ConstEnv};
+use word_ir::{build_scalar_enum_map, eval_program_consts, ConstEnv};
 
 const C_KEYWORDS: &[&str] = &[
     "alignas", "alignof", "asm", "auto", "bool", "break", "case", "catch", "char", "class",
@@ -772,5 +772,72 @@ mod tests {
             String::from_utf8_lossy(&cc_out.stderr),
             hdr
         );
+    }
+
+    fn header_for(src: &str) -> String {
+        let tokens = lexer::tokenize(src).expect("tokenize");
+        let prog = parser::Parser::new(tokens).parse_program().expect("parse");
+        generate_c_header(&prog, "abi_probe_h")
+    }
+
+    fn cc_syntax_check(tag: &str, hdr: &str) -> Option<bool> {
+        let path = std::env::temp_dir().join(format!(
+            "word_c_abi_{}_{}.c",
+            tag,
+            std::process::id()
+        ));
+        fs::write(&path, hdr).expect("write probe");
+        let res = Command::new("cc")
+            .args(["-std=c11", "-Wall", "-Werror", "-fsyntax-only"])
+            .arg(&path)
+            .output();
+        let _ = fs::remove_file(&path);
+        match res {
+            Ok(o) => Some(o.status.success()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("invoke cc: {}", e),
+        }
+    }
+
+    #[test]
+    fn test_header_with_exports_struct_and_slice_is_valid_c11() {
+        let hdr = header_for(
+            r#"
+            pub struct Point { x: i64, y: i32 }
+
+            pub extern "C" fn w_sum(view s: Slice<u8>, p: Point) -> i64 {
+                ret p.x;
+            }
+
+            pub fn helper(s: Slice<u8>) -> Point {
+                ret Point { x: 1, y: 2 };
+            }
+        "#,
+        );
+        assert!(hdr.contains("typedef struct Point {"), "{}", hdr);
+        assert!(
+            hdr.contains("int64_t w_sum(const uint8_t* s, size_t s_len, Point* p);"),
+            "{}",
+            hdr
+        );
+        assert!(
+            hdr.contains("Point* helper(Point* _out, word_slice_t s);"),
+            "{}",
+            hdr
+        );
+        assert!(!hdr.contains("#error"), "{}", hdr);
+        assert_ne!(cc_syntax_check("ok", &hdr), Some(false), "{}", hdr);
+    }
+
+    #[test]
+    fn test_export_named_like_c_keyword_fails_closed() {
+        let hdr = header_for(r#"pub extern "C" fn register(x: i64) -> i64 { ret x; }"#);
+        assert!(
+            hdr.contains("#error \"word: exported symbol register_ is not a valid C identifier\""),
+            "{}",
+            hdr
+        );
+        assert!(!hdr.contains("register_("), "{}", hdr);
+        assert_ne!(cc_syntax_check("err", &hdr), Some(true), "{}", hdr);
     }
 }

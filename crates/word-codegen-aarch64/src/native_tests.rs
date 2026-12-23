@@ -4,10 +4,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use word_ir::{
-    canonical_int, interpret_fn, verify_module, BasicBlock, BlockId, FuncId, Inst, InterpVal,
-    IrBinOp, IrFunc, IrModule, IrParam, IrRetTy, IrType, IrUnOp, SlotId, StackSlot, Terminator,
-    ValueId,
+    canonical_int, verify_module, BasicBlock, BlockId, FuncId, Inst, IrBinOp, IrFunc, IrModule,
+    IrParam, IrRetTy, IrType, IrUnOp, SlotId, StackSlot, Terminator, ValueId,
 };
+use word_ir_interp::{interpret_fn, InterpVal};
 
 use crate::macho64::{wrap_macho64_arm64_object, ApplePlatform};
 use crate::object_artifact_from_module;

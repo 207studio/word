@@ -57,7 +57,7 @@ fn link_and_run(prog: &Program, c_src: &str) -> String {
     std::fs::write(&c, c_src).unwrap();
     std::fs::write(
         dir.join("w.h"),
-        word_ir::c_header::generate_c_header(prog, "w_h"),
+        word_c_abi::c_header::generate_c_header(prog, "w_h"),
     )
     .unwrap();
     let cc = Command::new("cc")
@@ -471,7 +471,7 @@ fn source_programs_match_the_interpreter() {
     ];
 
     let prog = parse(src);
-    let module = word_ir::compile_to_ir(&prog, word_ir::LowerOptions { keep_pub_exports: true })
+    let module = word_ir_lower::compile_to_ir(&prog, word_ir_lower::LowerOptions { keep_pub_exports: true })
         .expect("lower");
 
     let mut driver = String::from(
@@ -486,7 +486,7 @@ fn source_programs_match_the_interpreter() {
         driver.push_str(&format!("{ret} {name}({});\n", params.join(",")));
         for input in inputs {
             let log = std::rc::Rc::new(std::cell::Cell::new(0i64));
-            let mut hosts = word_ir::HostRegistry::new();
+            let mut hosts = word_ir_interp::HostRegistry::new();
             let w = log.clone();
             hosts.register("h_record", move |_, a| {
                 w.set(w.get() * 100 + a[0]);
@@ -494,9 +494,9 @@ fn source_programs_match_the_interpreter() {
             });
             let r = log.clone();
             hosts.register("h_total", move |_, _| Ok(r.get()));
-            let out = word_ir::interpret_fn_with_hosts(&module, name, input, &hosts)
+            let out = word_ir_interp::interpret_fn_with_hosts(&module, name, input, &hosts)
                 .unwrap_or_else(|e| panic!("{name}{input:?}: {e}"));
-            let word_ir::InterpVal::Scalar(want) = out.ret else {
+            let word_ir_interp::InterpVal::Scalar(want) = out.ret else {
                 panic!("{name}: scalar expected")
             };
             expected.push((format!("{name}{input:?}"), want));

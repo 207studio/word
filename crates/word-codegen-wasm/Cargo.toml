@@ -6,3 +6,8 @@ edition = "2021"
 [dependencies]
 word-ast = { path = "../word-ast" }
 word-ir = { path = "../word-ir" }
+word-ir-lower = { path = "../word-ir-lower" }
+
+[dev-dependencies]
+word-ir-interp = { path = "../word-ir-interp" }
+word-c-abi = { path = "../word-c-abi" }

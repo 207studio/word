@@ -1,0 +1,14 @@
+[package]
+name = "word-ir-lower"
+version = "3.0.0"
+edition = "2021"
+
+[dependencies]
+word-ast = { path = "../word-ast" }
+word-mono = { path = "../word-mono" }
+word-ir = { path = "../word-ir" }
+word-ir-opt = { path = "../word-ir-opt" }
+
+[dev-dependencies]
+word-ir-interp = { path = "../word-ir-interp" }
+word-c-abi = { path = "../word-c-abi" }

@@ -8,9 +8,10 @@ use std::os::unix::fs::PermissionsExt;
 
 use word_ast::ast::{Expr, ExprKind, Program, Stmt, StmtKind};
 use word_ir::{
-    align_up_i32, compile_to_ir, BasicBlock, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule,
-    IrRetTy, IrType, IrUnOp, LowerOptions, Terminator, ValueId,
+    align_up_i32, BasicBlock, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrRetTy, IrType,
+    IrUnOp, Terminator, ValueId,
 };
+use word_ir_lower::{compile_to_ir, LowerOptions};
 
 const EHDR_SIZE: u64 = 64;
 const PHDR_SIZE: u64 = 56;

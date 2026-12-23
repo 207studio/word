@@ -3,9 +3,10 @@ use std::fs;
 use std::process::Command;
 
 use word_ir::{
-    interpret_fn, BasicBlock, BlockId, FuncId, Inst, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy,
-    IrType, IrUnOp, MemWidth, SlotId, StackSlot, Terminator, ValueId,
+    BasicBlock, BlockId, FuncId, Inst, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy, IrType, IrUnOp,
+    MemWidth, SlotId, StackSlot, Terminator, ValueId,
 };
+use word_ir_interp::interpret_fn;
 
 use super::compile_ir_module;
 
@@ -181,7 +182,7 @@ fn run_matrix(tag: &str, mut cases: Vec<Case>) {
             let Ok(result) = interpret_fn(&module, &case.func.name, args) else {
                 continue;
             };
-            let word_ir::InterpVal::Scalar(v) = result.ret else {
+            let word_ir_interp::InterpVal::Scalar(v) = result.ret else {
                 panic!("non-scalar result");
             };
             calls.push_str(&case.func.name);

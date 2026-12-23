@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use word_ast::ast::Program;
 use word_codegen_wasm::CodegenWasm;
-use word_ir::{compile_to_ir, interpret_entry_with_hosts, HostRegistry, InterpVal, LowerOptions};
+use word_ir_interp::{interpret_entry_with_hosts, HostRegistry, InterpVal};
+use word_ir_lower::{compile_to_ir, LowerOptions};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -175,7 +176,7 @@ fn unit_externs_slices_strings_and_inout_pointers() {
             .map(|&b| i64::from(b))
             .sum())
     });
-    let word = |ctx: &word_ir::HostCtx<'_>, at: i64| -> Result<i64, String> {
+    let word = |ctx: &word_ir_interp::HostCtx<'_>, at: i64| -> Result<i64, String> {
         let bytes = ctx.read(at, 8)?;
         Ok(i64::from_le_bytes(bytes.try_into().map_err(|_| "short")?))
     };

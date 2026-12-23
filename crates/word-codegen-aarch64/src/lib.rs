@@ -12,9 +12,10 @@ use abi::{AbiArg, AbiAssigner, ArgLoc};
 use num::{enc_fmov_from_gpr, enc_fmov_to_gpr, enc_mem};
 use word_ast::ast::Program;
 use word_ir::{
-    compile_to_ir, BasicBlock, BlockId, Inst, IntrinsicKind, IrFunc, IrModule, IrParam,
-    IrRetTy, IrType, IrUnOp, LowerOptions, MemWidth, Terminator, ValueId,
+    BasicBlock, BlockId, Inst, IntrinsicKind, IrFunc, IrModule, IrParam, IrRetTy, IrType, IrUnOp,
+    MemWidth, Terminator, ValueId,
 };
+use word_ir_lower::{compile_to_ir, LowerOptions};
 
 const EHDR_SIZE: u64 = 64;
 const PHDR_SIZE: u64 = 56;
@@ -2423,7 +2424,7 @@ fn wrap_elf64_arm64_pie_wx(payload: &[u8], with_bss: bool, bss_vaddr: u64) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use word_ir::c_header::generate_c_header;
+    use word_c_abi::c_header::generate_c_header;
     use crate::macho64::{compile_to_macho_arm64, compile_to_macho_arm64_bytes, ApplePlatform};
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};

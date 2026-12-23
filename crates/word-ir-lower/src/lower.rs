@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use word_ast::ast::*;
 
-use crate::ir::{
+use word_ir::ir::{
     BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrExtern, IrFunc, IrModule, IrParam,
     IrRetTy, IrType, IrUnOp, MemWidth, SlotId, StackSlot, StrId, Terminator, ValueId,
 };
-use crate::layout::{
+use word_ir::layout::{
     build_enum_map, build_scalar_enum_map, eval_program_consts, flatten_field_access,
     infer_effective_let_match_type, infer_expr_type_with_env, ir_type_of, mem_width_of,
     validate_program_ast, ConstEnv, TypeLayouts,

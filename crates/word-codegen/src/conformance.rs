@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use word_ast::ast::Program;
 use word_ast::lexer::tokenize;
 use word_ast::parser::Parser;
-
-use crate::ir::{
-    compile_to_ir, interpret_entry_with_hosts, interpret_fn_with_hosts, HostRegistry, InterpVal,
-    IrModule, LowerOptions,
+use word_ir_interp::{
+    interpret_entry_with_hosts, interpret_fn_with_hosts, HostRegistry, InterpVal,
 };
+use word_ir_lower::{compile_to_ir, LowerOptions};
+
+use crate::ir::IrModule;
 use crate::macho64::{compile_to_macho_arm64_bytes, ApplePlatform};
 use crate::wasm::CodegenWasm;
 use crate::x64::CodegenX64;

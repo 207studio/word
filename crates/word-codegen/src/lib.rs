@@ -4,7 +4,7 @@ pub use word_codegen_pe64 as pe64;
 pub use word_codegen_wasm as wasm;
 pub use word_codegen_x64 as x64;
 pub use word_ir as ir;
-pub use word_ir::c_header;
+pub use word_c_abi::c_header;
 
 #[allow(unused_imports)]
 pub(crate) use word_ir::layout::{
@@ -222,17 +222,17 @@ mod tests {
             let elf2 = CodegenX64::compile_to_elf_bytes(prog).expect("compile_to_elf_bytes failed");
             assert_eq!(&elf1[0..4], b"\x7fELF", "x64 ELF magic mismatch");
             assert_eq!(sha256(&elf1), sha256(&elf2), "x64 ELF not deterministic");
-            let ir = word_ir::compile_to_ir(
+            let ir = word_ir_lower::compile_to_ir(
                 prog,
-                word_ir::LowerOptions {
+                word_ir_lower::LowerOptions {
                     keep_pub_exports: false,
                 },
             )
             .expect("word-ir compile failed");
-            let res = word_ir::interpret_entry(&ir).expect("word-ir interpret_entry failed");
+            let res = word_ir_interp::interpret_entry(&ir).expect("word-ir interpret_entry failed");
             let code = match res.ret {
-                word_ir::InterpVal::Scalar(v) => (v as u8) as i32,
-                word_ir::InterpVal::Unit => 0,
+                word_ir_interp::InterpVal::Scalar(v) => (v as u8) as i32,
+                word_ir_interp::InterpVal::Unit => 0,
                 _ => 0,
             };
             let stdout = String::from_utf8_lossy(&res.stdout).into_owned();

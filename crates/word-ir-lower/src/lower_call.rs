@@ -1,7 +1,7 @@
 use word_ast::ast::*;
 
-use crate::ir::{Inst, IrExtern, IrRetTy, IrType, ValueId};
-use crate::layout::ir_type_of;
+use word_ir::ir::{Inst, IrExtern, IrRetTy, IrType, ValueId};
+use word_ir::layout::ir_type_of;
 use crate::lower::{ir_ret_ty, FnLowerCtx};
 
 pub(crate) fn c_symbol(name: &str) -> &str {
@@ -97,7 +97,7 @@ impl<'a> FnLowerCtx<'a> {
         let slot = self.alloc_slot(size.max(8), 8);
         let addr = self.emit_slot_addr(slot);
         let zero = self.emit_const_int(0, IrType::I64);
-        self.emit_store(addr, 0, zero, crate::ir::MemWidth::I64);
+        self.emit_store(addr, 0, zero, word_ir::ir::MemWidth::I64);
         self.lower_init_at_addr(addr, &param.ty, arg)?;
         Ok(addr)
     }

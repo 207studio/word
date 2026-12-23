@@ -1,7 +1,7 @@
 use word_ast::ast::*;
 
-use crate::ir::{IrBinOp, IrRetTy, IrType, IrUnOp, Inst, MemWidth, Terminator, ValueId};
-use crate::layout::{flatten_field_access, ir_type_of, is_numeric_literal, mem_width_of};
+use word_ir::ir::{IrBinOp, IrRetTy, IrType, IrUnOp, Inst, MemWidth, Terminator, ValueId};
+use word_ir::layout::{flatten_field_access, ir_type_of, is_numeric_literal, mem_width_of};
 use crate::lower::{Binding, FnLowerCtx, Place};
 
 fn is_legacy_class(ty: IrType) -> bool {

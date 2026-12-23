@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::ir::{
+use word_ir::ir::{
     eval_cast, BlockId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrRetTy, IrType, IrUnOp,
     MemWidth, SlotId, Terminator, ValueId,
 };
@@ -1159,9 +1159,9 @@ fn recompute_used_intrinsics(module: &mut IrModule) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{BasicBlock, FuncId, IrParam, StackSlot};
-    use crate::layout::{ConstEnv, TypeLayouts};
-    use crate::verify::verify_module;
+    use word_ir::ir::{BasicBlock, FuncId, IrParam, StackSlot};
+    use word_ir::layout::{ConstEnv, TypeLayouts};
+    use word_ir::verify::verify_module;
 
     fn empty_module(funcs: Vec<IrFunc>) -> IrModule {
         let mut fn_index = BTreeMap::new();

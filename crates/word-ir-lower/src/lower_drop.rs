@@ -1,9 +1,9 @@
 use word_ast::ast::*;
 
-use crate::ir::{
+use word_ir::ir::{
     FuncId, Inst, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, MemWidth, SlotId, Terminator, ValueId,
 };
-use crate::layout::{mem_width_of, resolve_match_arm_binding_type};
+use word_ir::layout::{mem_width_of, resolve_match_arm_binding_type};
 use crate::lower::{Binding, Droppable, FnLowerCtx, ModuleLowerCtx, Place};
 
 pub(crate) fn drop_fn_name(type_name: &str) -> String {
@@ -281,7 +281,7 @@ impl<'a> FnLowerCtx<'a> {
         Ok(())
     }
 
-    pub(crate) fn join(&mut self, ends: Vec<crate::ir::BlockId>) {
+    pub(crate) fn join(&mut self, ends: Vec<word_ir::ir::BlockId>) {
         match ends.len() {
             0 => self.cur_terminated = true,
             1 => self.switch_to(ends[0]),

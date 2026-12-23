@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::ir::{
+use word_ir::ir::{
     canonical_int, eval_cast, BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc,
     IrModule, IrParam, IrRetTy, IrType, IrUnOp, MemWidth, Terminator, ValueId,
 };
@@ -1389,8 +1389,8 @@ pub fn interpret_fn_with_hosts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{SlotId, StackSlot, StrId};
-    use crate::layout::{ConstEnv, TypeLayouts};
+    use word_ir::ir::{SlotId, StackSlot, StrId};
+    use word_ir::layout::{ConstEnv, TypeLayouts};
     use std::collections::BTreeSet;
 
     fn make_module(functions: Vec<IrFunc>, entry: Option<FuncId>, strings: Vec<String>) -> IrModule {

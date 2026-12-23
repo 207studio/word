@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use word_ast::ast::Program;
 use word_ir::{
-    align_up_i32, compile_to_ir, BasicBlock, Inst, IntrinsicKind, IrExtern, IrFunc, IrModule,
-    IrParam, IrRetTy, IrType, LowerOptions, MemWidth, Terminator, ValueId,
+    align_up_i32, BasicBlock, Inst, IntrinsicKind, IrExtern, IrFunc, IrModule, IrParam, IrRetTy,
+    IrType, MemWidth, Terminator, ValueId,
 };
+use word_ir_lower::{compile_to_ir, LowerOptions};
 
 const WASM_STACK_TOP: i32 = 65536;
 const WASM_RODATA_BASE: i32 = 65536;
@@ -1111,7 +1112,8 @@ mod tests {
     use super::*;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use word_ir::{interpret_entry, InterpVal, IrBinOp};
+    use word_ir::IrBinOp;
+    use word_ir_interp::{interpret_entry, InterpVal};
 
     static WASM_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 

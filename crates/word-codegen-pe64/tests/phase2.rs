@@ -8,10 +8,10 @@ use word_ast::ast::Program;
 use word_ast::lexer::tokenize;
 use word_ast::parser::Parser;
 use word_codegen_pe64::compile_to_pe64_bytes;
-use word_ir::{
-    compile_to_ir, interpret_entry_with_hosts, interpret_fn_with_hosts, HostRegistry, InterpVal,
-    LowerOptions,
+use word_ir_interp::{
+    interpret_entry_with_hosts, interpret_fn_with_hosts, HostRegistry, InterpVal,
 };
+use word_ir_lower::{compile_to_ir, LowerOptions};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 

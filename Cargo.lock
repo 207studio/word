@@ -7,6 +7,15 @@ name = "word-ast"
 version = "2.2.0"
 
 [[package]]
+name = "word-c-abi"
+version = "3.0.0"
+dependencies = [
+ "word-ast",
+ "word-ir",
+ "word-mono",
+]
+
+[[package]]
 name = "word-cli"
 version = "2.2.0"
 dependencies = [
@@ -14,6 +23,8 @@ dependencies = [
  "word-codegen",
  "word-hash",
  "word-ir",
+ "word-ir-lower",
+ "word-ir-opt",
  "word-mono",
  "word-pkg",
  "word-verify",
@@ -24,11 +35,14 @@ name = "word-codegen"
 version = "2.2.0"
 dependencies = [
  "word-ast",
+ "word-c-abi",
  "word-codegen-aarch64",
  "word-codegen-pe64",
  "word-codegen-wasm",
  "word-codegen-x64",
  "word-ir",
+ "word-ir-interp",
+ "word-ir-lower",
 ]
 
 [[package]]
@@ -36,7 +50,10 @@ name = "word-codegen-aarch64"
 version = "3.0.0"
 dependencies = [
  "word-ast",
+ "word-c-abi",
  "word-ir",
+ "word-ir-interp",
+ "word-ir-lower",
 ]
 
 [[package]]
@@ -44,7 +61,10 @@ name = "word-codegen-pe64"
 version = "3.0.0"
 dependencies = [
  "word-ast",
+ "word-c-abi",
  "word-ir",
+ "word-ir-interp",
+ "word-ir-lower",
 ]
 
 [[package]]
@@ -52,7 +72,10 @@ name = "word-codegen-wasm"
 version = "3.0.0"
 dependencies = [
  "word-ast",
+ "word-c-abi",
  "word-ir",
+ "word-ir-interp",
+ "word-ir-lower",
 ]
 
 [[package]]
@@ -60,7 +83,10 @@ name = "word-codegen-x64"
 version = "3.0.0"
 dependencies = [
  "word-ast",
+ "word-c-abi",
  "word-ir",
+ "word-ir-interp",
+ "word-ir-lower",
 ]
 
 [[package]]
@@ -75,7 +101,32 @@ name = "word-ir"
 version = "3.0.0"
 dependencies = [
  "word-ast",
+]
+
+[[package]]
+name = "word-ir-interp"
+version = "3.0.0"
+dependencies = [
+ "word-ir",
+]
+
+[[package]]
+name = "word-ir-lower"
+version = "3.0.0"
+dependencies = [
+ "word-ast",
+ "word-c-abi",
+ "word-ir",
+ "word-ir-interp",
+ "word-ir-opt",
  "word-mono",
+]
+
+[[package]]
+name = "word-ir-opt"
+version = "3.0.0"
+dependencies = [
+ "word-ir",
 ]
 
 [[package]]
