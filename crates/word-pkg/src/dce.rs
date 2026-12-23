@@ -136,6 +136,9 @@ pub fn eliminate_dead_code(prog: &mut Program, roots: &[&str]) -> DceStats {
                         for req in &f.requires {
                             state.visit_expr(req, &locals);
                         }
+                        if let Some(dec) = &f.decreases {
+                            state.visit_expr(dec, &locals);
+                        }
                         let mut ens_locals = locals.clone();
                         ens_locals.insert("ret".to_string());
                         for ens in &f.ensures {

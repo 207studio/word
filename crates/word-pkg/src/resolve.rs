@@ -821,6 +821,25 @@ impl ResolvedWorkspace {
                     }
                 }
 
+                if let Some(ref mut dec) = f.decreases {
+                    ctx.resolve_expr(dec, &bound_locals)?;
+                    if f.is_pub {
+                        check_expr_visibility_for_pub(
+                            dec,
+                            &bound_locals,
+                            &orig_name,
+                            "fn",
+                            dec.span,
+                            spec,
+                            &local_symbols,
+                            &global_type_vis,
+                            &global_const_vis,
+                            &global_fn_vis,
+                            &source_map,
+                        )?;
+                    }
+                }
+
                 ctx.resolve_stmts(&mut f.body, &mut bound_locals)?;
 
                 f.name = mangled;
@@ -1885,6 +1904,9 @@ impl<'a> ResolveCtx<'a> {
                 Ok(())
             }
             Type::Enum(name) => {
+                if is_builtin_os_result_enum(name.as_str()) {
+                    return Ok(());
+                }
                 if !self.local.has_type_name(name.as_str()) {
                     if let Some((owner_crate, orig_name, is_pub, kind)) =
                         self.type_vis.get(name.as_str())
@@ -1908,6 +1930,19 @@ impl<'a> ResolveCtx<'a> {
                 Ok(())
             }
             Type::Resource { name, state } => {
+                if is_builtin_os_resource(name.as_str()) {
+                    if state != "Open" {
+                        return Err(span_error(
+                            PkgErrorCode::UnresolvedSymbol,
+                            format!("unknown state '{}' for built-in OS handle '{}'", state, name),
+                            &self.spec.name,
+                            span,
+                            self.source_map,
+                            "built-in OS handles only have state `Open`",
+                        ));
+                    }
+                    return Ok(());
+                }
                 if !self.local.has_type_name(name.as_str()) {
                     if let Some((owner_crate, orig_name, is_pub, kind)) =
                         self.type_vis.get(name.as_str())
@@ -2869,6 +2904,21 @@ impl<'a> ResolveCtx<'a> {
                         self.source_map,
                         &format!("check public enums in crate '{}'", target_crate),
                     ));
+                }
+
+                // Built-in OS handle Result enums (`FileResult`, `TcpListenerResult`, `TcpStreamResult`)
+                if is_builtin_os_result_enum(enum_name.as_str()) {
+                    if variant != "Ok" && variant != "Err" {
+                        return Err(span_error(
+                            PkgErrorCode::UnresolvedSymbol,
+                            format!("built-in enum '{}' has no variant '{}'", enum_name, variant),
+                            &self.spec.name,
+                            span,
+                            self.source_map,
+                            "use `Ok` or `Err`",
+                        ));
+                    }
+                    return Ok(());
                 }
 
                 // Case 2a: Local enum `EnumName::Variant`
@@ -3843,6 +3893,9 @@ fn rename_fn_in_program(prog: &mut Program, old_name: &str, new_name: &str) {
         }
         for ens in &mut f.ensures {
             rename_callee_in_expr(ens, old_name, new_name);
+        }
+        if let Some(ref mut dec) = f.decreases {
+            rename_callee_in_expr(dec, old_name, new_name);
         }
         rename_callee_in_stmts(&mut f.body, old_name, new_name);
     }

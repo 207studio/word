@@ -1,0 +1,3486 @@
+pub mod macho64;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+use word_ast::ast::Program;
+use word_ir::{
+    compile_to_ir, BasicBlock, BlockId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrParam,
+    IrRetTy, IrType, IrUnOp, LowerOptions, MemWidth, Terminator, ValueId,
+};
+
+const EHDR_SIZE: u64 = 64;
+const PHDR_SIZE: u64 = 56;
+const EM_AARCH64: u16 = 183;
+const ET_DYN: u16 = 3;
+const PT_LOAD: u32 = 1;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+
+const SYS_OPENAT: u64 = 56;
+const SYS_CLOSE: u64 = 57;
+const SYS_READ: u64 = 63;
+const SYS_WRITE: u64 = 64;
+const SYS_EXIT_GROUP: u64 = 94;
+const SYS_CLOCK_GETTIME: u64 = 113;
+const SYS_SOCKET: u64 = 198;
+const SYS_BIND: u64 = 200;
+const SYS_LISTEN: u64 = 201;
+const SYS_ACCEPT: u64 = 202;
+const SYS_CONNECT: u64 = 203;
+const SYS_SENDTO: u64 = 206;
+const SYS_RECVFROM: u64 = 207;
+const SYS_SETSOCKOPT: u64 = 208;
+const SYS_MUNMAP: u64 = 215;
+const SYS_CLONE: u64 = 220;
+const SYS_EXECVE: u64 = 221;
+const SYS_MMAP: u64 = 222;
+const SYS_WAIT4: u64 = 260;
+
+const X0: u32 = 0;
+const X1: u32 = 1;
+const X2: u32 = 2;
+const X3: u32 = 3;
+const X4: u32 = 4;
+const X5: u32 = 5;
+const X8: u32 = 8;
+const X9: u32 = 9;
+const X10: u32 = 10;
+const X11: u32 = 11;
+const X12: u32 = 12;
+const X13: u32 = 13;
+const X14: u32 = 14;
+const X15: u32 = 15;
+const FP: u32 = 29;
+const LR: u32 = 30;
+const SP: u32 = 31;
+const XZR: u32 = 31;
+
+const COND_EQ: u32 = 0x0;
+const COND_NE: u32 = 0x1;
+const COND_CC: u32 = 0x3;
+const COND_VS: u32 = 0x6;
+const COND_HI: u32 = 0x8;
+const COND_GE: u32 = 0xA;
+const COND_LT: u32 = 0xB;
+const COND_GT: u32 = 0xC;
+const COND_LE: u32 = 0xD;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arm64Reloc {
+    pub code_offset: usize,
+    pub rodata_offset: usize,
+    pub reg: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct Arm64Artifact {
+    pub code: Vec<u8>,
+    pub rodata: Vec<u8>,
+    pub entry_offset: usize,
+    pub exports: BTreeMap<String, usize>,
+    pub rodata_relocs: Vec<Arm64Reloc>,
+}
+
+#[inline]
+fn enc_movz(rd: u32, imm16: u16, hw: u32) -> u32 {
+    0xD280_0000 | ((hw & 3) << 21) | ((imm16 as u32) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_movk(rd: u32, imm16: u16, hw: u32) -> u32 {
+    0xF280_0000 | ((hw & 3) << 21) | ((imm16 as u32) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_movn(rd: u32, imm16: u16, hw: u32) -> u32 {
+    0x9280_0000 | ((hw & 3) << 21) | ((imm16 as u32) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_mov_reg(rd: u32, rm: u32) -> u32 {
+    debug_assert!(rd != SP || rm != SP);
+    enc_orr(rd, XZR, rm)
+}
+
+#[inline]
+fn enc_mov_sp(rd: u32, rn: u32) -> u32 {
+    enc_add_imm(rd, rn, 0, false)
+}
+
+#[inline]
+fn enc_add_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
+    0x9100_0000
+        | ((shift12 as u32) << 22)
+        | ((imm12 & 0xFFF) << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+}
+
+#[inline]
+fn enc_sub_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
+    0xD100_0000
+        | ((shift12 as u32) << 22)
+        | ((imm12 & 0xFFF) << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+}
+
+#[inline]
+fn enc_adds_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
+    0xB100_0000
+        | ((shift12 as u32) << 22)
+        | ((imm12 & 0xFFF) << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+}
+
+#[inline]
+fn enc_subs_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
+    0xF100_0000
+        | ((shift12 as u32) << 22)
+        | ((imm12 & 0xFFF) << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+}
+
+#[inline]
+fn enc_add_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8B00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_sub_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xCB00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_subs_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xEB00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_add_ext_uxtx(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8B20_6000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_sub_ext_uxtx(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xCB20_6000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_cmp_reg(rn: u32, rm: u32) -> u32 {
+    enc_subs_reg(XZR, rn, rm)
+}
+
+#[inline]
+fn enc_cmp_imm(rn: u32, imm12: u32) -> u32 {
+    enc_subs_imm(XZR, rn, imm12, false)
+}
+
+#[inline]
+fn enc_mul(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9B00_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_msub(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x9B00_8000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_sdiv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC0_0C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_udiv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC0_0800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_and(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8A00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_and_u8(rd: u32, rn: u32) -> u32 {
+    0x9240_1C00 | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_and_0x7f(rd: u32, rn: u32) -> u32 {
+    0x9240_1800 | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_orr(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xAA00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_eor(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xCA00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_lslv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC0_2000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_lsrv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC0_2400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+#[allow(dead_code)]
+fn enc_asrv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC0_2800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+#[allow(dead_code)]
+fn enc_lsl_imm(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!((1..64).contains(&shift));
+    let immr = (64 - shift) & 63;
+    let imms = (63 - shift) & 63;
+    0xD340_0000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_lsr_imm(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!((1..64).contains(&shift));
+    0xD340_FC00 | ((shift & 63) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_rev16_32(rd: u32, rn: u32) -> u32 {
+    0x5AC0_0400 | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_rev_32(rd: u32, rn: u32) -> u32 {
+    0x5AC0_0800 | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_strh_uimm(rt: u32, rn: u32, uimm_halfwords: u32) -> u32 {
+    0x7900_0000 | ((uimm_halfwords & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_str_w_uimm(rt: u32, rn: u32, uimm_words: u32) -> u32 {
+    0xB900_0000 | ((uimm_words & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_ldr_w_uimm(rt: u32, rn: u32, uimm_words: u32) -> u32 {
+    0xB940_0000 | ((uimm_words & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_cset(rd: u32, cond: u32) -> u32 {
+    0x9A9F_07E0 | (((cond ^ 1) & 15) << 12) | (rd & 31)
+}
+
+#[inline]
+fn enc_csel(rd: u32, rn: u32, rm: u32, cond: u32) -> u32 {
+    0x9A80_0000 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_b(imm26: i32) -> u32 {
+    0x1400_0000 | ((imm26 as u32) & 0x03FF_FFFF)
+}
+
+#[inline]
+fn enc_bl(imm26: i32) -> u32 {
+    0x9400_0000 | ((imm26 as u32) & 0x03FF_FFFF)
+}
+
+#[inline]
+fn enc_b_cond(cond: u32, imm19: i32) -> u32 {
+    0x5400_0000 | (((imm19 as u32) & 0x7FFFF) << 5) | (cond & 15)
+}
+
+#[inline]
+fn enc_cbz(rt: u32, imm19: i32) -> u32 {
+    0xB400_0000 | (((imm19 as u32) & 0x7FFFF) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_cbnz(rt: u32, imm19: i32) -> u32 {
+    0xB500_0000 | (((imm19 as u32) & 0x7FFFF) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_ret() -> u32 {
+    0xD65F_03C0
+}
+
+#[inline]
+fn enc_brk(imm16: u16) -> u32 {
+    0xD420_0000 | ((imm16 as u32) << 5)
+}
+
+#[inline]
+fn enc_stp_pre(rt1: u32, rt2: u32, rn: u32, imm7_words: i32) -> u32 {
+    0xA980_0000
+        | (((imm7_words as u32) & 0x7F) << 15)
+        | ((rt2 & 31) << 10)
+        | ((rn & 31) << 5)
+        | (rt1 & 31)
+}
+
+#[inline]
+fn enc_ldp_post(rt1: u32, rt2: u32, rn: u32, imm7_words: i32) -> u32 {
+    0xA8C0_0000
+        | (((imm7_words as u32) & 0x7F) << 15)
+        | ((rt2 & 31) << 10)
+        | ((rn & 31) << 5)
+        | (rt1 & 31)
+}
+
+#[inline]
+fn enc_ldr_uimm(rt: u32, rn: u32, scaled_imm12: u32) -> u32 {
+    0xF940_0000 | ((scaled_imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_str_uimm(rt: u32, rn: u32, scaled_imm12: u32) -> u32 {
+    0xF900_0000 | ((scaled_imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_ldur(rt: u32, rn: u32, simm9: i32) -> u32 {
+    0xF840_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_stur(rt: u32, rn: u32, simm9: i32) -> u32 {
+    0xF800_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_ldrb_uimm(rt: u32, rn: u32, imm12: u32) -> u32 {
+    0x3940_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_strb_uimm(rt: u32, rn: u32, imm12: u32) -> u32 {
+    0x3900_0000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_ldurb(rt: u32, rn: u32, simm9: i32) -> u32 {
+    0x3840_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_sturb(rt: u32, rn: u32, simm9: i32) -> u32 {
+    0x3800_0000 | (((simm9 as u32) & 0x1FF) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_ldr_reg(rt: u32, rn: u32, rm: u32, scale_lsl3: bool) -> u32 {
+    let s_bit = if scale_lsl3 { 0x1000 } else { 0 };
+    0xF860_6800 | s_bit | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+#[allow(dead_code)]
+fn enc_str_reg(rt: u32, rn: u32, rm: u32, scale_lsl3: bool) -> u32 {
+    let s_bit = if scale_lsl3 { 0x1000 } else { 0 };
+    0xF820_6800 | s_bit | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_ldrb_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+    0x3860_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+fn enc_strb_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+    0x3820_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline]
+#[allow(dead_code)]
+fn enc_push_16(rt: u32) -> u32 {
+    0xF81F_0FE0 | (rt & 31)
+}
+
+#[inline]
+#[allow(dead_code)]
+fn enc_pop_16(rt: u32) -> u32 {
+    0xF841_07E0 | (rt & 31)
+}
+
+#[inline]
+#[allow(dead_code)]
+fn enc_adr(rd: u32, simm21: i32) -> u32 {
+    let u = simm21 as u32;
+    let immlo = u & 3;
+    let immhi = (u >> 2) & 0x7FFFF;
+    0x1000_0000 | (immlo << 29) | (immhi << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_adrp(rd: u32, simm21_pages: i32) -> u32 {
+    let u = simm21_pages as u32;
+    let immlo = u & 3;
+    let immhi = (u >> 2) & 0x7FFFF;
+    0x9000_0000 | (immlo << 29) | (immhi << 5) | (rd & 31)
+}
+
+#[inline]
+fn enc_svc0() -> u32 {
+    0xD400_0001
+}
+
+#[inline]
+#[allow(dead_code)]
+fn enc_mrs_cntvct_el0(rd: u32) -> u32 {
+    0xD53B_E040 | (rd & 31)
+}
+
+fn ir_cmp_cond(op: IrBinOp) -> u32 {
+    match op {
+        IrBinOp::Eq => COND_EQ,
+        IrBinOp::Ne => COND_NE,
+        IrBinOp::Lt => COND_LT,
+        IrBinOp::Le => COND_LE,
+        IrBinOp::Gt => COND_GT,
+        IrBinOp::Ge => COND_GE,
+        _ => unreachable!(),
+    }
+}
+
+#[derive(Default)]
+struct RuntimeNeeds {
+    os_rsp: bool,
+    print_i64: bool,
+    println_str: bool,
+    os_argv: bool,
+    fs_open: bool,
+    net_listen: bool,
+    net_connect: bool,
+    os_exec_sh: bool,
+}
+
+impl RuntimeNeeds {
+    fn scan(module: &IrModule) -> Self {
+        let mut needs = Self::default();
+        for func in &module.functions {
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    if let Inst::Intrinsic { kind, args, .. } = inst {
+                        match kind {
+                            IntrinsicKind::OsArgc => needs.os_rsp = true,
+                            IntrinsicKind::OsArgv => {
+                                needs.os_rsp = true;
+                                needs.os_argv = true;
+                            }
+                            IntrinsicKind::IoPrintI64 => needs.print_i64 = true,
+                            IntrinsicKind::IoWrite if args.len() == 1 => needs.print_i64 = true,
+                            IntrinsicKind::IoPrintln => {
+                                if args.len() == 1 {
+                                    needs.print_i64 = true;
+                                } else {
+                                    needs.println_str = true;
+                                }
+                            }
+                            IntrinsicKind::FsOpen => needs.fs_open = true,
+                            IntrinsicKind::NetTcpListen => needs.net_listen = true,
+                            IntrinsicKind::NetTcpConnect => needs.net_connect = true,
+                            IntrinsicKind::OsExecSh => needs.os_exec_sh = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        needs
+    }
+}
+
+enum IncomingLoc {
+    Reg { reg: u32, dst: ValueId, ty: IrType },
+    Stack { caller_disp: i32, dst: ValueId, ty: IrType },
+}
+
+struct FnLayout {
+    sret_disp: Option<i32>,
+    slot_disps: Vec<i32>,
+    val_disps: Vec<Option<i32>>,
+    edge_tmp_disp: Option<i32>,
+    incoming: Vec<IncomingLoc>,
+    frame_size: u32,
+}
+
+impl FnLayout {
+    fn build(func: &IrFunc) -> Result<Self, String> {
+        let mut next_off: i32 = 0;
+
+        let has_sret = matches!(func.ret_ty, IrRetTy::SRet(_));
+        let sret_disp = if has_sret {
+            next_off = next_off
+                .checked_sub(8)
+                .ok_or_else(|| "codegen (aarch64): stack frame overflow".to_string())?;
+            Some(next_off)
+        } else {
+            None
+        };
+
+        let mut slot_disps = vec![0i32; func.slots.len()];
+        for slot in &func.slots {
+            let sz = slot.size.max(1);
+            let align = slot.align.max(8);
+            next_off = next_off
+                .checked_sub(sz)
+                .ok_or_else(|| "codegen (aarch64): stack frame overflow".to_string())?;
+            next_off &= !(align - 1);
+            slot_disps[slot.id.0 as usize] = next_off;
+        }
+
+        let mut defined = vec![false; func.value_types.len()];
+        for p in &func.params {
+            match *p {
+                IrParam::Scalar { val, .. } => defined[val.0 as usize] = true,
+                IrParam::Slice { ptr, len, .. } => {
+                    defined[ptr.0 as usize] = true;
+                    defined[len.0 as usize] = true;
+                }
+                IrParam::AggPtr { ptr, .. } => defined[ptr.0 as usize] = true,
+            }
+        }
+        for bb in &func.blocks {
+            for &(v, _) in &bb.params {
+                defined[v.0 as usize] = true;
+            }
+            for inst in &bb.insts {
+                for v in inst.defs() {
+                    defined[v.0 as usize] = true;
+                }
+            }
+        }
+
+        let mut val_disps = vec![None; func.value_types.len()];
+        for (idx, &is_def) in defined.iter().enumerate() {
+            if is_def {
+                next_off = next_off
+                    .checked_sub(8)
+                    .ok_or_else(|| "codegen (aarch64): stack frame overflow".to_string())?;
+                val_disps[idx] = Some(next_off);
+            }
+        }
+
+        let mut max_edge_args = 0usize;
+        for bb in &func.blocks {
+            match &bb.term {
+                Terminator::Jump { args, .. } => {
+                    max_edge_args = max_edge_args.max(args.len());
+                }
+                Terminator::Branch {
+                    then_args,
+                    else_args,
+                    ..
+                } => {
+                    max_edge_args = max_edge_args.max(then_args.len()).max(else_args.len());
+                }
+                Terminator::Return { .. } | Terminator::Unreachable => {}
+            }
+        }
+
+        let edge_tmp_disp = if max_edge_args > 1 {
+            let bytes = i32::try_from(max_edge_args)
+                .ok()
+                .and_then(|n| n.checked_mul(8))
+                .ok_or_else(|| "codegen (aarch64): edge copy scratch overflow".to_string())?;
+            next_off = next_off
+                .checked_sub(bytes)
+                .ok_or_else(|| "codegen (aarch64): stack frame overflow".to_string())?;
+            Some(next_off)
+        } else {
+            None
+        };
+
+        let mut incoming = Vec::new();
+        let mut reg_idx: usize = if has_sret { 1 } else { 0 };
+        let mut stack_off: i32 = 0;
+
+        for p in &func.params {
+            match *p {
+                IrParam::Slice { ptr, len, .. } => {
+                    if reg_idx + 2 <= 8 {
+                        incoming.push(IncomingLoc::Reg {
+                            reg: reg_idx as u32,
+                            dst: ptr,
+                            ty: IrType::Ptr,
+                        });
+                        incoming.push(IncomingLoc::Reg {
+                            reg: (reg_idx + 1) as u32,
+                            dst: len,
+                            ty: IrType::I64,
+                        });
+                        reg_idx += 2;
+                    } else {
+                        reg_idx = 8;
+                        incoming.push(IncomingLoc::Stack {
+                            caller_disp: 16 + stack_off,
+                            dst: ptr,
+                            ty: IrType::Ptr,
+                        });
+                        incoming.push(IncomingLoc::Stack {
+                            caller_disp: 16 + stack_off + 8,
+                            dst: len,
+                            ty: IrType::I64,
+                        });
+                        stack_off += 16;
+                    }
+                }
+                IrParam::Scalar { val, ty, .. } => {
+                    if reg_idx < 8 {
+                        incoming.push(IncomingLoc::Reg {
+                            reg: reg_idx as u32,
+                            dst: val,
+                            ty,
+                        });
+                        reg_idx += 1;
+                    } else {
+                        incoming.push(IncomingLoc::Stack {
+                            caller_disp: 16 + stack_off,
+                            dst: val,
+                            ty,
+                        });
+                        stack_off += 8;
+                    }
+                }
+                IrParam::AggPtr { ptr, .. } => {
+                    if reg_idx < 8 {
+                        incoming.push(IncomingLoc::Reg {
+                            reg: reg_idx as u32,
+                            dst: ptr,
+                            ty: IrType::Ptr,
+                        });
+                        reg_idx += 1;
+                    } else {
+                        incoming.push(IncomingLoc::Stack {
+                            caller_disp: 16 + stack_off,
+                            dst: ptr,
+                            ty: IrType::Ptr,
+                        });
+                        stack_off += 8;
+                    }
+                }
+            }
+        }
+
+        let raw = u32::try_from(-(next_off as i64))
+            .map_err(|_| "codegen (aarch64): stack frame size overflow".to_string())?;
+        let frame_size = raw
+            .checked_add(15)
+            .ok_or_else(|| "codegen (aarch64): stack frame size overflow".to_string())?
+            & !15;
+
+        Ok(Self {
+            sret_disp,
+            slot_disps,
+            val_disps,
+            edge_tmp_disp,
+            incoming,
+            frame_size,
+        })
+    }
+
+    fn val_disp(&self, v: ValueId) -> Result<i32, String> {
+        self.val_disps
+            .get(v.0 as usize)
+            .and_then(|o| *o)
+            .ok_or_else(|| format!("codegen (aarch64): missing stack slot for v{}", v.0))
+    }
+}
+
+enum BranchFixup {
+    B(usize, BlockId),
+    Cbz(usize, u32, BlockId),
+    Cbnz(usize, u32, BlockId),
+}
+
+struct CodegenAArch64 {
+    code: Vec<u8>,
+    rodata: Vec<u8>,
+    string_offsets: BTreeMap<u32, usize>,
+    rodata_relocs: Vec<Arm64Reloc>,
+    bss_relocs: Vec<(usize, u32)>,
+    fn_offsets: BTreeMap<String, usize>,
+    call_fixups: Vec<(usize, String)>,
+}
+
+pub fn compile_to_object_artifact(prog: &Program) -> Result<Arm64Artifact, String> {
+    let module = compile_to_ir(
+        prog,
+        LowerOptions {
+            keep_pub_exports: true,
+        },
+    )?;
+
+    let has_export = module
+        .functions
+        .iter()
+        .any(|f| f.is_pub || f.name == "main");
+    if !has_export {
+        return Err(
+            "codegen (macho-arm64): no exported `pub fn` or `main` function found".to_string(),
+        );
+    }
+
+    if let Some(&kind) = module.used_intrinsics.iter().next() {
+        return Err(format!(
+            "codegen (macho-arm64): syscall/hardware intrinsic '{:?}' is forbidden in Apple Mach-O objects",
+            kind
+        ));
+    }
+
+    let mut cg = CodegenAArch64::new();
+    for func in &module.functions {
+        cg.compile_fn(func, &module, true)?;
+    }
+    cg.patch_calls()?;
+
+    let mut exports = BTreeMap::new();
+    for func in &module.functions {
+        if func.is_pub || func.name == "main" {
+            if let Some(&off) = cg.fn_offsets.get(&func.name) {
+                exports.insert(func.name.clone(), off);
+            }
+        }
+    }
+    let entry_offset = exports.get("main").copied().unwrap_or(0);
+
+    Ok(Arm64Artifact {
+        code: cg.code,
+        rodata: cg.rodata,
+        entry_offset,
+        exports,
+        rodata_relocs: cg.rodata_relocs,
+    })
+}
+
+pub fn compile_to_elf_arm64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
+    let module = compile_to_ir(
+        prog,
+        LowerOptions {
+            keep_pub_exports: false,
+        },
+    )?;
+
+    let entry_id = module
+        .entry
+        .ok_or_else(|| "codegen (elf-arm64): missing entry function 'main'".to_string())?;
+    let entry_name = module.functions[entry_id.0 as usize].name.clone();
+
+    for &kind in &module.used_intrinsics {
+        if matches!(kind, IntrinsicKind::HwOut | IntrinsicKind::HwIn) {
+            return Err(format!(
+                "codegen (elf-arm64): bare-metal hardware intrinsic '{:?}' is forbidden in Linux ELF executables",
+                kind
+            ));
+        }
+    }
+
+    let needs = RuntimeNeeds::scan(&module);
+    let mut cg = CodegenAArch64::new();
+
+    if needs.os_rsp {
+        cg.emit_load_bss_addr(X9);
+        cg.emit_u32(enc_mov_sp(X10, SP));
+        cg.emit_u32(enc_str_uimm(X10, X9, 0));
+    }
+    cg.emit_bl_placeholder(&entry_name);
+    cg.emit_u32(enc_movz(X8, SYS_EXIT_GROUP as u16, 0));
+    cg.emit_u32(enc_svc0());
+
+    if needs.print_i64 {
+        cg.emit_runtime_print_i64();
+    }
+    if needs.println_str {
+        cg.emit_runtime_println_str();
+    }
+    if needs.os_argv {
+        cg.emit_runtime_os_argv();
+    }
+    if needs.fs_open {
+        cg.emit_runtime_fs_open();
+    }
+    if needs.net_listen {
+        cg.emit_runtime_net_tcp_listen();
+    }
+    if needs.net_connect {
+        cg.emit_runtime_net_tcp_connect();
+    }
+    if needs.os_exec_sh {
+        cg.emit_runtime_os_exec_sh();
+    }
+
+    for func in &module.functions {
+        cg.compile_fn(func, &module, false)?;
+    }
+
+    cg.patch_calls()?;
+
+    let phdr_count: u64 = if needs.os_rsp { 3 } else { 2 };
+    let header_size = EHDR_SIZE + PHDR_SIZE * phdr_count;
+    let code_len = cg.code.len();
+    let payload_len = code_len + cg.rodata.len();
+    let bss_vaddr = (header_size + payload_len as u64 + 0xFFFF) & !0xFFFF;
+
+    cg.patch_rodata_adrp_elf(header_size, code_len)?;
+    cg.patch_bss_adrp_elf(header_size, bss_vaddr)?;
+
+    let mut payload = Vec::with_capacity(payload_len);
+    payload.extend_from_slice(&cg.code);
+    payload.extend_from_slice(&cg.rodata);
+
+    Ok(wrap_elf64_arm64_pie_wx(&payload, needs.os_rsp, bss_vaddr))
+}
+
+pub fn compile_to_elf_arm64(prog: &Program, path: &str) -> Result<(), String> {
+    let elf = compile_to_elf_arm64_bytes(prog)?;
+    fs::write(path, &elf).map_err(|e| format!("failed to write {}: {}", path, e))?;
+    let mut perms = fs::metadata(path)
+        .map_err(|e| e.to_string())?
+        .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+impl CodegenAArch64 {
+    fn new() -> Self {
+        Self {
+            code: Vec::with_capacity(4096),
+            rodata: Vec::with_capacity(512),
+            string_offsets: BTreeMap::new(),
+            rodata_relocs: Vec::new(),
+            bss_relocs: Vec::new(),
+            fn_offsets: BTreeMap::new(),
+            call_fixups: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn emit_u32(&mut self, inst: u32) {
+        self.code.extend_from_slice(&inst.to_le_bytes());
+    }
+
+    fn emit_mov_imm64(&mut self, rd: u32, val: u64) {
+        if val == 0 {
+            self.emit_u32(enc_movz(rd, 0, 0));
+            return;
+        }
+        if (!val) <= 0xFFFF {
+            self.emit_u32(enc_movn(rd, (!val) as u16, 0));
+            return;
+        }
+        let chunks = [
+            (val & 0xFFFF) as u16,
+            ((val >> 16) & 0xFFFF) as u16,
+            ((val >> 32) & 0xFFFF) as u16,
+            ((val >> 48) & 0xFFFF) as u16,
+        ];
+        let zero_cnt = chunks.iter().filter(|&&c| c == 0).count();
+        let ones_cnt = chunks.iter().filter(|&&c| c == 0xFFFF).count();
+
+        if ones_cnt > zero_cnt {
+            let mut started = false;
+            for (hw, &c) in chunks.iter().enumerate() {
+                if c != 0xFFFF {
+                    if !started {
+                        self.emit_u32(enc_movn(rd, !c, hw as u32));
+                        started = true;
+                    } else {
+                        self.emit_u32(enc_movk(rd, c, hw as u32));
+                    }
+                }
+            }
+        } else {
+            let mut started = false;
+            for (hw, &c) in chunks.iter().enumerate() {
+                if c != 0 {
+                    if !started {
+                        self.emit_u32(enc_movz(rd, c, hw as u32));
+                        started = true;
+                    } else {
+                        self.emit_u32(enc_movk(rd, c, hw as u32));
+                    }
+                }
+            }
+        }
+    }
+
+    fn emit_sp_sub(&mut self, bytes: u32) {
+        if bytes == 0 {
+            return;
+        }
+        if bytes <= 4095 {
+            self.emit_u32(enc_sub_imm(SP, SP, bytes, false));
+        } else if (bytes & 0xFFF) == 0 && (bytes >> 12) <= 4095 {
+            self.emit_u32(enc_sub_imm(SP, SP, bytes >> 12, true));
+        } else {
+            self.emit_mov_imm64(X15, bytes as u64);
+            self.emit_u32(enc_sub_ext_uxtx(SP, SP, X15));
+        }
+    }
+
+    fn emit_sp_add(&mut self, bytes: u32) {
+        if bytes == 0 {
+            return;
+        }
+        if bytes <= 4095 {
+            self.emit_u32(enc_add_imm(SP, SP, bytes, false));
+        } else if (bytes & 0xFFF) == 0 && (bytes >> 12) <= 4095 {
+            self.emit_u32(enc_add_imm(SP, SP, bytes >> 12, true));
+        } else {
+            self.emit_mov_imm64(X15, bytes as u64);
+            self.emit_u32(enc_add_ext_uxtx(SP, SP, X15));
+        }
+    }
+
+    fn emit_add_disp(&mut self, dst: u32, base: u32, disp: i32) {
+        if disp == 0 {
+            if dst != base {
+                self.emit_u32(enc_mov_reg(dst, base));
+            }
+            return;
+        }
+        if disp > 0 && disp <= 4095 {
+            self.emit_u32(enc_add_imm(dst, base, disp as u32, false));
+        } else if disp < 0 && -(disp as i64) <= 4095 {
+            self.emit_u32(enc_sub_imm(dst, base, (-(disp as i64)) as u32, false));
+        } else {
+            let tmp = if dst != base { dst } else { X15 };
+            if disp > 0 {
+                self.emit_mov_imm64(tmp, disp as u64);
+                self.emit_u32(enc_add_reg(dst, base, tmp));
+            } else {
+                self.emit_mov_imm64(tmp, (-(disp as i64)) as u64);
+                self.emit_u32(enc_sub_reg(dst, base, tmp));
+            }
+        }
+    }
+
+    fn emit_load_reg_disp(&mut self, rt: u32, base: u32, disp: i32, width: MemWidth) {
+        match width {
+            MemWidth::U8 => {
+                if (0..=4095).contains(&disp) {
+                    self.emit_u32(enc_ldrb_uimm(rt, base, disp as u32));
+                } else if (-256..=255).contains(&disp) {
+                    self.emit_u32(enc_ldurb(rt, base, disp));
+                } else {
+                    self.emit_add_disp(X15, base, disp);
+                    self.emit_u32(enc_ldrb_uimm(rt, X15, 0));
+                }
+            }
+            MemWidth::I64 => {
+                if disp >= 0 && (disp % 8 == 0) && (disp / 8) <= 4095 {
+                    self.emit_u32(enc_ldr_uimm(rt, base, (disp / 8) as u32));
+                } else if (-256..=255).contains(&disp) {
+                    self.emit_u32(enc_ldur(rt, base, disp));
+                } else {
+                    self.emit_add_disp(X15, base, disp);
+                    self.emit_u32(enc_ldr_uimm(rt, X15, 0));
+                }
+            }
+        }
+    }
+
+    fn emit_store_reg_disp(&mut self, base: u32, disp: i32, rt: u32, width: MemWidth) {
+        match width {
+            MemWidth::U8 => {
+                if (0..=4095).contains(&disp) {
+                    self.emit_u32(enc_strb_uimm(rt, base, disp as u32));
+                } else if (-256..=255).contains(&disp) {
+                    self.emit_u32(enc_sturb(rt, base, disp));
+                } else {
+                    self.emit_add_disp(X15, base, disp);
+                    self.emit_u32(enc_strb_uimm(rt, X15, 0));
+                }
+            }
+            MemWidth::I64 => {
+                if disp >= 0 && (disp % 8 == 0) && (disp / 8) <= 4095 {
+                    self.emit_u32(enc_str_uimm(rt, base, (disp / 8) as u32));
+                } else if (-256..=255).contains(&disp) {
+                    self.emit_u32(enc_stur(rt, base, disp));
+                } else {
+                    self.emit_add_disp(X15, base, disp);
+                    self.emit_u32(enc_str_uimm(rt, X15, 0));
+                }
+            }
+        }
+    }
+
+    fn emit_load_fp(&mut self, rt: u32, disp: i32, width: MemWidth) {
+        self.emit_load_reg_disp(rt, FP, disp, width);
+    }
+
+    fn emit_store_fp(&mut self, disp: i32, rt: u32, width: MemWidth) {
+        self.emit_store_reg_disp(FP, disp, rt, width);
+    }
+
+    fn emit_load_val(&mut self, rt: u32, v: ValueId, layout: &FnLayout) -> Result<(), String> {
+        let disp = layout.val_disp(v)?;
+        self.emit_load_fp(rt, disp, MemWidth::I64);
+        Ok(())
+    }
+
+    fn emit_store_val(&mut self, v: ValueId, rt: u32, layout: &FnLayout) -> Result<(), String> {
+        let disp = layout.val_disp(v)?;
+        self.emit_store_fp(disp, rt, MemWidth::I64);
+        Ok(())
+    }
+
+    fn intern_str_id(&mut self, str_id: u32, module: &IrModule) -> Result<usize, String> {
+        if let Some(&off) = self.string_offsets.get(&str_id) {
+            return Ok(off);
+        }
+        let s = module
+            .strings
+            .get(str_id as usize)
+            .ok_or_else(|| format!("codegen (aarch64): invalid StrId({})", str_id))?;
+        let off = self.rodata.len();
+        self.rodata.extend_from_slice(s.as_bytes());
+        self.rodata.push(0);
+        self.string_offsets.insert(str_id, off);
+        Ok(off)
+    }
+
+    fn emit_load_rodata_addr(&mut self, rd: u32, rodata_offset: usize) {
+        let pos = self.code.len();
+        self.emit_u32(enc_adrp(rd, 0));
+        self.emit_u32(enc_add_imm(rd, rd, 0, false));
+        self.rodata_relocs.push(Arm64Reloc {
+            code_offset: pos,
+            rodata_offset,
+            reg: rd as u8,
+        });
+    }
+
+    fn emit_load_bss_addr(&mut self, rd: u32) {
+        let pos = self.code.len();
+        self.emit_u32(enc_adrp(rd, 0));
+        self.emit_u32(enc_add_imm(rd, rd, 0, false));
+        self.bss_relocs.push((pos, rd));
+    }
+
+    fn emit_bl_placeholder(&mut self, target: &str) {
+        let pos = self.code.len();
+        self.emit_u32(enc_bl(0));
+        self.call_fixups.push((pos, target.to_string()));
+    }
+
+    fn emit_b_placeholder(&mut self) -> usize {
+        let pos = self.code.len();
+        self.emit_u32(enc_b(0));
+        pos
+    }
+
+    fn emit_b_cond_placeholder(&mut self, cond: u32) -> usize {
+        let pos = self.code.len();
+        self.emit_u32(enc_b_cond(cond, 0));
+        pos
+    }
+
+    fn emit_cbz_placeholder(&mut self, rt: u32) -> usize {
+        let pos = self.code.len();
+        self.emit_u32(enc_cbz(rt, 0));
+        pos
+    }
+
+    fn emit_cbnz_placeholder(&mut self, rt: u32) -> usize {
+        let pos = self.code.len();
+        self.emit_u32(enc_cbnz(rt, 0));
+        pos
+    }
+
+    fn patch_b(&mut self, pos: usize, target: usize) -> Result<(), String> {
+        let words = (target as isize - pos as isize) / 4;
+        if !(-(1 << 25)..(1 << 25)).contains(&words) {
+            return Err("codegen (aarch64): branch target out of ±128MB B range".to_string());
+        }
+        let inst = enc_b(words as i32);
+        self.code[pos..pos + 4].copy_from_slice(&inst.to_le_bytes());
+        Ok(())
+    }
+
+    fn patch_b_cond(&mut self, pos: usize, cond: u32, target: usize) -> Result<(), String> {
+        let words = (target as isize - pos as isize) / 4;
+        if !(-(1 << 18)..(1 << 18)).contains(&words) {
+            return Err("codegen (aarch64): conditional branch target out of ±1MB range".to_string());
+        }
+        let inst = enc_b_cond(cond, words as i32);
+        self.code[pos..pos + 4].copy_from_slice(&inst.to_le_bytes());
+        Ok(())
+    }
+
+    fn patch_cbz(&mut self, pos: usize, rt: u32, target: usize) -> Result<(), String> {
+        let words = (target as isize - pos as isize) / 4;
+        if !(-(1 << 18)..(1 << 18)).contains(&words) {
+            return Err("codegen (aarch64): CBZ target out of ±1MB range".to_string());
+        }
+        let inst = enc_cbz(rt, words as i32);
+        self.code[pos..pos + 4].copy_from_slice(&inst.to_le_bytes());
+        Ok(())
+    }
+
+    fn patch_cbnz(&mut self, pos: usize, rt: u32, target: usize) -> Result<(), String> {
+        let words = (target as isize - pos as isize) / 4;
+        if !(-(1 << 18)..(1 << 18)).contains(&words) {
+            return Err("codegen (aarch64): CBNZ target out of ±1MB range".to_string());
+        }
+        let inst = enc_cbnz(rt, words as i32);
+        self.code[pos..pos + 4].copy_from_slice(&inst.to_le_bytes());
+        Ok(())
+    }
+
+    fn patch_calls(&mut self) -> Result<(), String> {
+        for (pos, target) in &self.call_fixups {
+            let target_off = *self
+                .fn_offsets
+                .get(target)
+                .ok_or_else(|| format!("codegen (aarch64): unresolved function '{}'", target))?;
+            let words = (target_off as isize - *pos as isize) / 4;
+            if !(-(1 << 25)..(1 << 25)).contains(&words) {
+                return Err(format!(
+                    "codegen (aarch64): call to '{}' out of ±128MB BL range",
+                    target
+                ));
+            }
+            let inst = enc_bl(words as i32);
+            self.code[*pos..*pos + 4].copy_from_slice(&inst.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn patch_adrp_pair(
+        &mut self,
+        code_offset: usize,
+        reg: u32,
+        pc_vaddr: u64,
+        target_vaddr: u64,
+    ) -> Result<(), String> {
+        let pc_page = pc_vaddr & !0xFFF;
+        let target_page = target_vaddr & !0xFFF;
+        let delta_pages = (target_page as i64 - pc_page as i64) >> 12;
+        if !(-(1 << 20)..(1 << 20)).contains(&delta_pages) {
+            return Err("codegen (aarch64): ADRP target exceeds ±4GB range".to_string());
+        }
+        let page_off = (target_vaddr & 0xFFF) as u32;
+        let adrp = enc_adrp(reg, delta_pages as i32);
+        let add = enc_add_imm(reg, reg, page_off, false);
+        self.code[code_offset..code_offset + 4].copy_from_slice(&adrp.to_le_bytes());
+        self.code[code_offset + 4..code_offset + 8].copy_from_slice(&add.to_le_bytes());
+        Ok(())
+    }
+
+    fn patch_rodata_adrp_elf(&mut self, code_vaddr: u64, code_len: usize) -> Result<(), String> {
+        let relocs = self.rodata_relocs.clone();
+        for r in relocs {
+            let pc_vaddr = code_vaddr + r.code_offset as u64;
+            let target_vaddr = code_vaddr + code_len as u64 + r.rodata_offset as u64;
+            self.patch_adrp_pair(r.code_offset, r.reg as u32, pc_vaddr, target_vaddr)?;
+        }
+        Ok(())
+    }
+
+    fn patch_bss_adrp_elf(&mut self, code_vaddr: u64, bss_vaddr: u64) -> Result<(), String> {
+        let relocs = self.bss_relocs.clone();
+        for (pos, reg) in relocs {
+            let pc_vaddr = code_vaddr + pos as u64;
+            self.patch_adrp_pair(pos, reg, pc_vaddr, bss_vaddr)?;
+        }
+        Ok(())
+    }
+
+    fn emit_ir_binop(&mut self, op: IrBinOp, dst: u32, lhs: u32, rhs: u32) {
+        match op {
+            IrBinOp::Add | IrBinOp::WrappingAdd => self.emit_u32(enc_add_reg(dst, lhs, rhs)),
+            IrBinOp::Sub | IrBinOp::WrappingSub => self.emit_u32(enc_sub_reg(dst, lhs, rhs)),
+            IrBinOp::Mul | IrBinOp::WrappingMul => self.emit_u32(enc_mul(dst, lhs, rhs)),
+            IrBinOp::Div => self.emit_u32(enc_sdiv(dst, lhs, rhs)),
+            IrBinOp::Mod => {
+                self.emit_u32(enc_sdiv(X11, lhs, rhs));
+                self.emit_u32(enc_msub(dst, X11, rhs, lhs));
+            }
+            IrBinOp::BitAnd => self.emit_u32(enc_and(dst, lhs, rhs)),
+            IrBinOp::BitOr => self.emit_u32(enc_orr(dst, lhs, rhs)),
+            IrBinOp::BitXor => self.emit_u32(enc_eor(dst, lhs, rhs)),
+            IrBinOp::Shl => self.emit_u32(enc_lslv(dst, lhs, rhs)),
+            IrBinOp::Shr => self.emit_u32(enc_lsrv(dst, lhs, rhs)),
+            IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
+                self.emit_u32(enc_cmp_reg(lhs, rhs));
+                self.emit_u32(enc_cset(dst, ir_cmp_cond(op)));
+            }
+            IrBinOp::Min => {
+                self.emit_u32(enc_cmp_reg(lhs, rhs));
+                self.emit_u32(enc_csel(dst, lhs, rhs, COND_LE));
+            }
+            IrBinOp::Max => {
+                self.emit_u32(enc_cmp_reg(lhs, rhs));
+                self.emit_u32(enc_csel(dst, lhs, rhs, COND_GE));
+            }
+            IrBinOp::SatSub => {
+                self.emit_u32(enc_subs_reg(X11, lhs, rhs));
+                self.emit_mov_imm64(X12, i64::MAX as u64);
+                self.emit_u32(enc_csel(X11, X12, X11, COND_VS));
+                self.emit_u32(enc_csel(dst, X11, XZR, COND_GT));
+            }
+        }
+    }
+
+    fn emit_normalize_param_reg(&mut self, reg: u32, ty: IrType) {
+        match ty {
+            IrType::U8 => {
+                self.emit_u32(enc_and_u8(reg, reg));
+            }
+            IrType::Bool => {
+                self.emit_u32(enc_and_u8(reg, reg));
+                self.emit_u32(enc_cmp_imm(reg, 0));
+                self.emit_u32(enc_cset(reg, COND_NE));
+            }
+            _ => {}
+        }
+    }
+
+    fn try_compile_leaf(&mut self, func: &IrFunc) -> bool {
+        if let Some(val) = func.leaf_const_ret {
+            let imm = if matches!(func.ret_ty, IrRetTy::Scalar(IrType::U8)) {
+                (val & 0xFF) as u64
+            } else {
+                val as u64
+            };
+            self.emit_mov_imm64(X0, imm);
+            self.emit_u32(enc_ret());
+            return true;
+        }
+
+        if func.blocks.len() != 1
+            || !func.blocks[0].params.is_empty()
+            || func.params.len() > 8
+            || matches!(func.ret_ty, IrRetTy::SRet(_) | IrRetTy::Slice)
+        {
+            return false;
+        }
+
+        let mut param_regs: BTreeMap<ValueId, (u32, IrType)> = BTreeMap::new();
+        for (i, p) in func.params.iter().enumerate() {
+            match *p {
+                IrParam::Scalar { val, ty, .. } => {
+                    param_regs.insert(val, (i as u32, ty));
+                }
+                IrParam::AggPtr { ptr, .. } => {
+                    param_regs.insert(ptr, (i as u32, IrType::Ptr));
+                }
+                IrParam::Slice { .. } => return false,
+            }
+        }
+
+        let bb0 = &func.blocks[0];
+        let Terminator::Return { val: ret_opt, len: None } = bb0.term else {
+            return false;
+        };
+
+        let mut consts: BTreeMap<ValueId, i64> = BTreeMap::new();
+        let mut compute_inst: Option<&Inst> = None;
+        for inst in &bb0.insts {
+            match inst {
+                Inst::ConstInt { dst, val, .. } => {
+                    consts.insert(*dst, *val);
+                }
+                Inst::BinOp { .. } | Inst::UnOp { .. } | Inst::MaskU8 { .. } => {
+                    if compute_inst.is_some() {
+                        return false;
+                    }
+                    compute_inst = Some(inst);
+                }
+                _ => return false,
+            }
+        }
+
+        let is_atom = |v: ValueId| param_regs.contains_key(&v) || consts.contains_key(&v);
+
+        let Some(ret_val) = ret_opt else {
+            if compute_inst.is_some() {
+                return false;
+            }
+            self.emit_u32(enc_movz(X0, 0, 0));
+            self.emit_u32(enc_ret());
+            return true;
+        };
+
+        match compute_inst {
+            None => {
+                if !is_atom(ret_val) {
+                    return false;
+                }
+                self.emit_leaf_atom(ret_val, X0, &param_regs, &consts);
+            }
+            Some(Inst::UnOp { dst, op, val }) if *dst == ret_val && is_atom(*val) => {
+                self.emit_leaf_atom(*val, X0, &param_regs, &consts);
+                match op {
+                    IrUnOp::Neg => self.emit_u32(enc_sub_reg(X0, XZR, X0)),
+                    IrUnOp::Not => {
+                        self.emit_u32(enc_cmp_imm(X0, 0));
+                        self.emit_u32(enc_cset(X0, COND_EQ));
+                    }
+                }
+            }
+            Some(Inst::MaskU8 { dst, val }) if *dst == ret_val && is_atom(*val) => {
+                self.emit_leaf_atom(*val, X0, &param_regs, &consts);
+                self.emit_u32(enc_and_u8(X0, X0));
+            }
+            Some(Inst::BinOp { dst, op, lhs, rhs })
+                if *dst == ret_val && is_atom(*lhs) && is_atom(*rhs) =>
+            {
+                let lr = match param_regs.get(lhs) {
+                    Some(&(r, ty)) if !matches!(ty, IrType::U8 | IrType::Bool) => r,
+                    _ => {
+                        self.emit_leaf_atom(*lhs, X9, &param_regs, &consts);
+                        X9
+                    }
+                };
+                let rr = match param_regs.get(rhs) {
+                    Some(&(r, ty)) if !matches!(ty, IrType::U8 | IrType::Bool) => r,
+                    _ => {
+                        self.emit_leaf_atom(*rhs, X10, &param_regs, &consts);
+                        X10
+                    }
+                };
+                self.emit_ir_binop(*op, X0, lr, rr);
+            }
+            _ => return false,
+        }
+
+        if matches!(func.ret_ty, IrRetTy::Scalar(IrType::U8)) {
+            self.emit_u32(enc_and_u8(X0, X0));
+        }
+        self.emit_u32(enc_ret());
+        true
+    }
+
+    fn emit_leaf_atom(
+        &mut self,
+        v: ValueId,
+        dst: u32,
+        param_regs: &BTreeMap<ValueId, (u32, IrType)>,
+        consts: &BTreeMap<ValueId, i64>,
+    ) {
+        if let Some(&c) = consts.get(&v) {
+            self.emit_mov_imm64(dst, c as u64);
+            return;
+        }
+        if let Some(&(r, ty)) = param_regs.get(&v) {
+            if r != dst {
+                self.emit_u32(enc_mov_reg(dst, r));
+            }
+            self.emit_normalize_param_reg(dst, ty);
+        }
+    }
+
+    fn compile_fn(&mut self, func: &IrFunc, module: &IrModule, is_object: bool) -> Result<(), String> {
+        self.fn_offsets.insert(func.name.clone(), self.code.len());
+
+        if self.try_compile_leaf(func) {
+            return Ok(());
+        }
+
+        let layout = FnLayout::build(func)?;
+
+        self.emit_u32(enc_stp_pre(FP, LR, SP, -2));
+        self.emit_u32(enc_mov_sp(FP, SP));
+        self.emit_sp_sub(layout.frame_size);
+
+        if let Some(sret_disp) = layout.sret_disp {
+            self.emit_store_fp(sret_disp, X0, MemWidth::I64);
+        }
+
+        for inc in &layout.incoming {
+            match *inc {
+                IncomingLoc::Reg { reg, dst, ty } => {
+                    self.emit_normalize_param_reg(reg, ty);
+                    self.emit_store_val(dst, reg, &layout)?;
+                }
+                IncomingLoc::Stack {
+                    caller_disp,
+                    dst,
+                    ty,
+                } => {
+                    let width = match ty {
+                        IrType::U8 | IrType::Bool => MemWidth::U8,
+                        _ => MemWidth::I64,
+                    };
+                    self.emit_load_fp(X9, caller_disp, width);
+                    if ty == IrType::Bool {
+                        self.emit_normalize_param_reg(X9, IrType::Bool);
+                    }
+                    self.emit_store_val(dst, X9, &layout)?;
+                }
+            }
+        }
+
+        let mut bb_offsets = vec![0usize; func.blocks.len()];
+        let mut fixups: Vec<BranchFixup> = Vec::new();
+
+        for (bb_idx, bb) in func.blocks.iter().enumerate() {
+            bb_offsets[bb_idx] = self.code.len();
+            for inst in &bb.insts {
+                self.compile_inst(inst, func, &layout, module, is_object)?;
+            }
+            self.compile_terminator(bb, bb_idx, func, &layout, &mut fixups)?;
+        }
+
+        for fix in fixups {
+            match fix {
+                BranchFixup::B(pos, target) => {
+                    self.patch_b(pos, bb_offsets[target.0 as usize])?;
+                }
+                BranchFixup::Cbz(pos, reg, target) => {
+                    self.patch_cbz(pos, reg, bb_offsets[target.0 as usize])?;
+                }
+                BranchFixup::Cbnz(pos, reg, target) => {
+                    self.patch_cbnz(pos, reg, bb_offsets[target.0 as usize])?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn emit_epilogue(&mut self) {
+        self.emit_u32(enc_mov_sp(SP, FP));
+        self.emit_u32(enc_ldp_post(FP, LR, SP, 2));
+        self.emit_u32(enc_ret());
+    }
+
+    fn emit_edge_copies(
+        &mut self,
+        target: BlockId,
+        args: &[ValueId],
+        func: &IrFunc,
+        layout: &FnLayout,
+    ) -> Result<(), String> {
+        if args.is_empty() {
+            return Ok(());
+        }
+        let target_params = &func.blocks[target.0 as usize].params;
+        if args.len() == 1 {
+            let (param_v, _) = target_params[0];
+            if args[0] != param_v {
+                self.emit_load_val(X9, args[0], layout)?;
+                self.emit_store_val(param_v, X9, layout)?;
+            }
+            return Ok(());
+        }
+        let tmp_base = layout
+            .edge_tmp_disp
+            .ok_or_else(|| "codegen (aarch64): missing edge copy scratch area".to_string())?;
+        for (i, &arg) in args.iter().enumerate() {
+            self.emit_load_val(X9, arg, layout)?;
+            self.emit_store_fp(tmp_base + (i as i32) * 8, X9, MemWidth::I64);
+        }
+        for (i, &(param_v, _)) in target_params.iter().enumerate() {
+            self.emit_load_fp(X9, tmp_base + (i as i32) * 8, MemWidth::I64);
+            self.emit_store_val(param_v, X9, layout)?;
+        }
+        Ok(())
+    }
+
+    fn compile_terminator(
+        &mut self,
+        bb: &BasicBlock,
+        bb_idx: usize,
+        func: &IrFunc,
+        layout: &FnLayout,
+        fixups: &mut Vec<BranchFixup>,
+    ) -> Result<(), String> {
+        match &bb.term {
+            Terminator::Jump { target, args } => {
+                self.emit_edge_copies(*target, args, func, layout)?;
+                if target.0 as usize != bb_idx + 1 {
+                    let pos = self.emit_b_placeholder();
+                    fixups.push(BranchFixup::B(pos, *target));
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                self.emit_load_val(X9, *cond, layout)?;
+                if then_args.is_empty() && else_args.is_empty() {
+                    if then_bb.0 as usize == bb_idx + 1 {
+                        let pos = self.emit_cbz_placeholder(X9);
+                        fixups.push(BranchFixup::Cbz(pos, X9, *else_bb));
+                    } else if else_bb.0 as usize == bb_idx + 1 {
+                        let pos = self.emit_cbnz_placeholder(X9);
+                        fixups.push(BranchFixup::Cbnz(pos, X9, *then_bb));
+                    } else {
+                        let cbnz_pos = self.emit_cbnz_placeholder(X9);
+                        fixups.push(BranchFixup::Cbnz(cbnz_pos, X9, *then_bb));
+                        let b_pos = self.emit_b_placeholder();
+                        fixups.push(BranchFixup::B(b_pos, *else_bb));
+                    }
+                } else {
+                    let cbz_else = self.emit_cbz_placeholder(X9);
+                    self.emit_edge_copies(*then_bb, then_args, func, layout)?;
+                    let b_then = self.emit_b_placeholder();
+                    fixups.push(BranchFixup::B(b_then, *then_bb));
+
+                    let else_tramp = self.code.len();
+                    self.patch_cbz(cbz_else, X9, else_tramp)?;
+                    self.emit_edge_copies(*else_bb, else_args, func, layout)?;
+                    if else_bb.0 as usize != bb_idx + 1 {
+                        let b_else = self.emit_b_placeholder();
+                        fixups.push(BranchFixup::B(b_else, *else_bb));
+                    }
+                }
+            }
+            Terminator::Return { val, len } => {
+                match func.ret_ty {
+                    IrRetTy::Unit => {
+                        self.emit_u32(enc_movz(X0, 0, 0));
+                    }
+                    IrRetTy::Scalar(ir_ty) => {
+                        if let Some(v) = val {
+                            self.emit_load_val(X0, *v, layout)?;
+                            if ir_ty == IrType::U8 {
+                                self.emit_u32(enc_and_u8(X0, X0));
+                            }
+                        } else {
+                            self.emit_u32(enc_movz(X0, 0, 0));
+                        }
+                    }
+                    IrRetTy::Slice => {
+                        let p = val.ok_or_else(|| {
+                            "codegen (aarch64): slice return missing ptr".to_string()
+                        })?;
+                        let l = len.ok_or_else(|| {
+                            "codegen (aarch64): slice return missing len".to_string()
+                        })?;
+                        self.emit_load_val(X0, p, layout)?;
+                        self.emit_load_val(X1, l, layout)?;
+                    }
+                    IrRetTy::SRet(_) => {
+                        let sret_disp = layout.sret_disp.ok_or_else(|| {
+                            "codegen (aarch64): missing sret slot on return".to_string()
+                        })?;
+                        self.emit_load_fp(X0, sret_disp, MemWidth::I64);
+                    }
+                }
+                self.emit_epilogue();
+            }
+            Terminator::Unreachable => {
+                self.emit_u32(enc_brk(0));
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_inst(
+        &mut self,
+        inst: &Inst,
+        func: &IrFunc,
+        layout: &FnLayout,
+        module: &IrModule,
+        is_object: bool,
+    ) -> Result<(), String> {
+        match inst {
+            Inst::ConstInt { dst, val, .. } => {
+                self.emit_mov_imm64(X9, *val as u64);
+                self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::StrPtr { dst, str_id } => {
+                let roff = self.intern_str_id(str_id.0, module)?;
+                self.emit_load_rodata_addr(X9, roff);
+                self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::BinOp { dst, op, lhs, rhs } => {
+                self.emit_load_val(X9, *lhs, layout)?;
+                self.emit_load_val(X10, *rhs, layout)?;
+                self.emit_ir_binop(*op, X9, X9, X10);
+                self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::UnOp { dst, op, val } => {
+                self.emit_load_val(X9, *val, layout)?;
+                match op {
+                    IrUnOp::Neg => self.emit_u32(enc_sub_reg(X9, XZR, X9)),
+                    IrUnOp::Not => {
+                        self.emit_u32(enc_cmp_imm(X9, 0));
+                        self.emit_u32(enc_cset(X9, COND_EQ));
+                    }
+                }
+                self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::MaskU8 { dst, val } => {
+                self.emit_load_val(X9, *val, layout)?;
+                self.emit_u32(enc_and_u8(X9, X9));
+                self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::SlotAddr { dst, slot } => {
+                let disp = *layout
+                    .slot_disps
+                    .get(slot.0 as usize)
+                    .ok_or_else(|| format!("codegen (aarch64): invalid SlotId({})", slot.0))?;
+                self.emit_add_disp(X9, FP, disp);
+                self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::SRetAddr { dst } => {
+                let disp = layout.sret_disp.ok_or_else(|| {
+                    format!(
+                        "codegen (aarch64): SRetAddr in non-SRet function '{}'",
+                        func.name
+                    )
+                })?;
+                self.emit_load_fp(X9, disp, MemWidth::I64);
+                self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::Load {
+                dst,
+                addr,
+                offset,
+                width,
+            } => {
+                self.emit_load_val(X9, *addr, layout)?;
+                self.emit_load_reg_disp(X9, X9, *offset, *width);
+                self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::Store {
+                addr,
+                offset,
+                val,
+                width,
+            } => {
+                self.emit_load_val(X9, *addr, layout)?;
+                self.emit_load_val(X10, *val, layout)?;
+                self.emit_store_reg_disp(X9, *offset, X10, *width);
+            }
+            Inst::MemCopy { dst, src, size } => {
+                if *size > 0 {
+                    self.emit_load_val(X12, *dst, layout)?;
+                    self.emit_load_val(X11, *src, layout)?;
+                    self.emit_u32(enc_cmp_reg(X12, X11));
+                    let bhi_bwd = self.emit_b_cond_placeholder(COND_HI);
+
+                    self.emit_u32(enc_movz(X13, 0, 0));
+                    self.emit_mov_imm64(X10, *size as u64);
+                    let fwd_loop = self.code.len();
+                    self.emit_u32(enc_ldrb_reg(X14, X11, X13));
+                    self.emit_u32(enc_strb_reg(X14, X12, X13));
+                    self.emit_u32(enc_add_imm(X13, X13, 1, false));
+                    self.emit_u32(enc_cmp_reg(X13, X10));
+                    let fwd_back = ((fwd_loop as isize - self.code.len() as isize) / 4) as i32;
+                    self.emit_u32(enc_b_cond(COND_CC, fwd_back));
+                    let b_done = self.emit_b_placeholder();
+
+                    let bwd_off = self.code.len();
+                    self.patch_b_cond(bhi_bwd, COND_HI, bwd_off)?;
+                    self.emit_mov_imm64(X13, *size as u64);
+                    let bwd_loop = self.code.len();
+                    self.emit_u32(enc_sub_imm(X13, X13, 1, false));
+                    self.emit_u32(enc_ldrb_reg(X14, X11, X13));
+                    self.emit_u32(enc_strb_reg(X14, X12, X13));
+                    let bwd_back = ((bwd_loop as isize - self.code.len() as isize) / 4) as i32;
+                    self.emit_u32(enc_cbnz(X13, bwd_back));
+
+                    let done_off = self.code.len();
+                    self.patch_b(b_done, done_off)?;
+                }
+            }
+            Inst::MemZero { dst, size } => {
+                if *size > 0 {
+                    self.emit_load_val(X12, *dst, layout)?;
+                    if *size <= 64 && *size % 8 == 0 {
+                        for off in (0..*size).step_by(8) {
+                            self.emit_u32(enc_str_uimm(XZR, X12, (off / 8) as u32));
+                        }
+                    } else if *size == 1 {
+                        self.emit_u32(enc_strb_uimm(XZR, X12, 0));
+                    } else {
+                        self.emit_mov_imm64(X13, *size as u64);
+                        let loop_pos = self.code.len();
+                        self.emit_u32(enc_sub_imm(X13, X13, 1, false));
+                        self.emit_u32(enc_strb_reg(XZR, X12, X13));
+                        let back = ((loop_pos as isize - self.code.len() as isize) / 4) as i32;
+                        self.emit_u32(enc_cbnz(X13, back));
+                    }
+                }
+            }
+            Inst::Call {
+                dst,
+                dst_len,
+                callee,
+                args,
+                sret,
+            } => {
+                self.compile_call(*dst, *dst_len, *callee, args, *sret, layout, module)?;
+            }
+            Inst::Intrinsic {
+                dst,
+                dst_len,
+                kind,
+                args,
+            } => {
+                if is_object {
+                    return Err(format!(
+                        "codegen (macho-arm64): syscall/hardware intrinsic '{:?}' is forbidden in Apple Mach-O objects",
+                        kind
+                    ));
+                }
+                self.compile_intrinsic(*dst, *dst_len, *kind, args, layout)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_call(
+        &mut self,
+        dst: Option<ValueId>,
+        dst_len: Option<ValueId>,
+        callee: word_ir::FuncId,
+        args: &[ValueId],
+        sret: Option<ValueId>,
+        layout: &FnLayout,
+        module: &IrModule,
+    ) -> Result<(), String> {
+        let callee_fn = module
+            .functions
+            .get(callee.0 as usize)
+            .ok_or_else(|| format!("codegen (aarch64): invalid FuncId({})", callee.0))?;
+
+        let mut reg_moves: Vec<(u32, ValueId)> = Vec::new();
+        let mut stack_moves: Vec<(u32, ValueId)> = Vec::new();
+        let mut reg_idx: usize = 0;
+        let mut stack_bytes: u32 = 0;
+
+        if let Some(sv) = sret {
+            reg_moves.push((X0, sv));
+            reg_idx = 1;
+        }
+
+        let mut arg_cursor = 0usize;
+        for p in &callee_fn.params {
+            match p {
+                IrParam::Slice { .. } => {
+                    let v_ptr = args[arg_cursor];
+                    let v_len = args[arg_cursor + 1];
+                    arg_cursor += 2;
+                    if reg_idx + 2 <= 8 {
+                        reg_moves.push((reg_idx as u32, v_ptr));
+                        reg_moves.push(((reg_idx + 1) as u32, v_len));
+                        reg_idx += 2;
+                    } else {
+                        reg_idx = 8;
+                        stack_moves.push((stack_bytes, v_ptr));
+                        stack_moves.push((stack_bytes + 8, v_len));
+                        stack_bytes += 16;
+                    }
+                }
+                IrParam::Scalar { .. } | IrParam::AggPtr { .. } => {
+                    let v = args[arg_cursor];
+                    arg_cursor += 1;
+                    if reg_idx < 8 {
+                        reg_moves.push((reg_idx as u32, v));
+                        reg_idx += 1;
+                    } else {
+                        stack_moves.push((stack_bytes, v));
+                        stack_bytes += 8;
+                    }
+                }
+            }
+        }
+
+        let aligned_out = (stack_bytes + 15) & !15;
+        if aligned_out > 0 {
+            self.emit_sp_sub(aligned_out);
+            for (out_off, v) in stack_moves {
+                self.emit_load_val(X9, v, layout)?;
+                if out_off % 8 == 0 && (out_off / 8) <= 4095 {
+                    self.emit_u32(enc_str_uimm(X9, SP, out_off / 8));
+                } else {
+                    self.emit_mov_imm64(X15, out_off as u64);
+                    self.emit_u32(enc_add_ext_uxtx(X15, SP, X15));
+                    self.emit_u32(enc_str_uimm(X9, X15, 0));
+                }
+            }
+        }
+
+        for (reg, v) in reg_moves {
+            self.emit_load_val(reg, v, layout)?;
+        }
+
+        self.emit_bl_placeholder(&callee_fn.name);
+
+        if aligned_out > 0 {
+            self.emit_sp_add(aligned_out);
+        }
+
+        if let Some(d) = dst {
+            self.emit_store_val(d, X0, layout)?;
+        }
+        if let Some(dl) = dst_len {
+            self.emit_store_val(dl, X1, layout)?;
+        }
+
+        Ok(())
+    }
+
+    fn compile_intrinsic(
+        &mut self,
+        dst: Option<ValueId>,
+        dst_len: Option<ValueId>,
+        kind: IntrinsicKind,
+        args: &[ValueId],
+        layout: &FnLayout,
+    ) -> Result<(), String> {
+        match kind {
+            IntrinsicKind::IoWriteStr => {
+                self.emit_u32(enc_movz(X0, 1, 0));
+                self.emit_load_val(X1, args[0], layout)?;
+                self.emit_load_val(X2, args[1], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::IoWrite => match args.len() {
+                1 => {
+                    self.emit_load_val(X0, args[0], layout)?;
+                    self.emit_u32(enc_movz(X1, 0, 0));
+                    self.emit_bl_placeholder("__word_print_i64");
+                }
+                2 => {
+                    self.emit_u32(enc_movz(X0, 1, 0));
+                    self.emit_load_val(X1, args[0], layout)?;
+                    self.emit_load_val(X2, args[1], layout)?;
+                    self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+                    self.emit_u32(enc_svc0());
+                }
+                3 => {
+                    self.emit_load_val(X0, args[0], layout)?;
+                    self.emit_load_val(X1, args[1], layout)?;
+                    self.emit_load_val(X2, args[2], layout)?;
+                    self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+                    self.emit_u32(enc_svc0());
+                }
+                n => {
+                    return Err(format!(
+                        "codegen (aarch64): IoWrite expects 1..=3 args, got {}",
+                        n
+                    ));
+                }
+            },
+            IntrinsicKind::IoPrintI64 => {
+                self.emit_load_val(X0, args[0], layout)?;
+                if args.len() >= 2 {
+                    self.emit_load_val(X1, args[1], layout)?;
+                } else {
+                    self.emit_u32(enc_movz(X1, 0, 0));
+                }
+                self.emit_bl_placeholder("__word_print_i64");
+            }
+            IntrinsicKind::IoPrintln => {
+                if args.len() == 1 {
+                    self.emit_load_val(X0, args[0], layout)?;
+                    self.emit_u32(enc_movz(X1, 1, 0));
+                    self.emit_bl_placeholder("__word_print_i64");
+                } else {
+                    self.emit_load_val(X0, args[0], layout)?;
+                    self.emit_load_val(X1, args[1], layout)?;
+                    self.emit_bl_placeholder("__word_println_str");
+                }
+            }
+            IntrinsicKind::ClockNowNs => {
+                self.emit_u32(enc_sub_imm(SP, SP, 16, false));
+                self.emit_u32(enc_movz(X0, 1, 0));
+                self.emit_u32(enc_mov_sp(X1, SP));
+                self.emit_u32(enc_movz(X8, SYS_CLOCK_GETTIME as u16, 0));
+                self.emit_u32(enc_svc0());
+                self.emit_u32(enc_ldr_uimm(X0, SP, 0));
+                self.emit_u32(enc_ldr_uimm(X9, SP, 1));
+                self.emit_mov_imm64(X10, 1_000_000_000);
+                self.emit_u32(enc_mul(X0, X0, X10));
+                self.emit_u32(enc_add_reg(X0, X0, X9));
+                self.emit_u32(enc_add_imm(SP, SP, 16, false));
+            }
+            IntrinsicKind::MemAlloc => {
+                self.emit_load_val(X1, args[0], layout)?;
+                self.emit_u32(enc_movz(X0, 0, 0));
+                self.emit_u32(enc_movz(X2, 3, 0));
+                self.emit_u32(enc_movz(X3, 0x22, 0));
+                self.emit_u32(enc_movn(X4, 0, 0));
+                self.emit_u32(enc_movz(X5, 0, 0));
+                self.emit_u32(enc_movz(X8, SYS_MMAP as u16, 0));
+                self.emit_u32(enc_svc0());
+                self.emit_u32(enc_adds_imm(XZR, X0, 4095, false));
+                self.emit_u32(enc_b_cond(COND_CC, 4));
+                self.emit_u32(enc_movz(X0, 137, 0));
+                self.emit_u32(enc_movz(X8, SYS_EXIT_GROUP as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::MemFree => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_MUNMAP as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::OsArgc => {
+                self.emit_load_bss_addr(X9);
+                self.emit_u32(enc_ldr_uimm(X9, X9, 0));
+                self.emit_u32(enc_ldr_uimm(X0, X9, 0));
+            }
+            IntrinsicKind::OsArgv => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_bl_placeholder("__word_os_argv");
+            }
+            IntrinsicKind::OsExecSh => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_bl_placeholder("__word_os_exec_sh");
+            }
+            IntrinsicKind::FsOpen => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_load_val(X2, args[2], layout)?;
+                self.emit_load_val(X3, args[3], layout)?;
+                self.emit_bl_placeholder("__word_fs_open");
+            }
+            IntrinsicKind::FsRead => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_load_val(X2, args[2], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_READ as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::FsWrite => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_load_val(X2, args[2], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::FsClose | IntrinsicKind::NetClose => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_CLOSE as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::NetTcpListen => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_bl_placeholder("__word_net_tcp_listen");
+            }
+            IntrinsicKind::NetTcpAccept => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_u32(enc_movz(X1, 0, 0));
+                self.emit_u32(enc_movz(X2, 0, 0));
+                self.emit_u32(enc_movz(X8, SYS_ACCEPT as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::NetTcpConnect => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_bl_placeholder("__word_net_tcp_connect");
+            }
+            IntrinsicKind::NetSend => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_load_val(X2, args[2], layout)?;
+                self.emit_u32(enc_movz(X3, 0, 0));
+                self.emit_u32(enc_movz(X4, 0, 0));
+                self.emit_u32(enc_movz(X5, 0, 0));
+                self.emit_u32(enc_movz(X8, SYS_SENDTO as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::NetRecv => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_load_val(X2, args[2], layout)?;
+                self.emit_u32(enc_movz(X3, 0, 0));
+                self.emit_u32(enc_movz(X4, 0, 0));
+                self.emit_u32(enc_movz(X5, 0, 0));
+                self.emit_u32(enc_movz(X8, SYS_RECVFROM as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::HwOut | IntrinsicKind::HwIn => {
+                return Err(format!(
+                    "codegen (elf-arm64): bare-metal hardware intrinsic '{:?}' is forbidden in Linux ELF executables",
+                    kind
+                ));
+            }
+        }
+
+        if let Some(d) = dst {
+            self.emit_store_val(d, X0, layout)?;
+        }
+        if let Some(dl) = dst_len {
+            self.emit_store_val(dl, X1, layout)?;
+        }
+        Ok(())
+    }
+
+    fn emit_runtime_print_i64(&mut self) {
+        self.fn_offsets
+            .insert("__word_print_i64".to_string(), self.code.len());
+        self.emit_u32(enc_sub_imm(SP, SP, 32, false));
+        self.emit_u32(enc_add_imm(X9, SP, 32, false));
+        self.emit_u32(enc_mov_reg(X10, X9));
+
+        let skip_nl = self.emit_cbz_placeholder(X1);
+        self.emit_u32(enc_sub_imm(X10, X10, 1, false));
+        self.emit_u32(enc_movz(X11, b'\n' as u16, 0));
+        self.emit_u32(enc_strb_uimm(X11, X10, 0));
+        let after_nl = self.code.len();
+        let _ = self.patch_cbz(skip_nl, X1, after_nl);
+
+        self.emit_u32(enc_movz(X12, 0, 0));
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let not_neg = self.emit_b_cond_placeholder(COND_GE);
+        self.emit_u32(enc_movz(X12, 1, 0));
+        self.emit_u32(enc_sub_reg(X0, XZR, X0));
+        let after_neg = self.code.len();
+        let _ = self.patch_b_cond(not_neg, COND_GE, after_neg);
+
+        self.emit_u32(enc_movz(X13, 10, 0));
+        let digit_loop = self.code.len();
+        self.emit_u32(enc_udiv(X14, X0, X13));
+        self.emit_u32(enc_msub(X15, X14, X13, X0));
+        self.emit_u32(enc_add_imm(X15, X15, b'0' as u32, false));
+        self.emit_u32(enc_sub_imm(X10, X10, 1, false));
+        self.emit_u32(enc_strb_uimm(X15, X10, 0));
+        self.emit_u32(enc_mov_reg(X0, X14));
+        let back_words = ((digit_loop as isize - self.code.len() as isize) / 4) as i32;
+        self.emit_u32(enc_cbnz(X0, back_words));
+
+        let skip_minus = self.emit_cbz_placeholder(X12);
+        self.emit_u32(enc_sub_imm(X10, X10, 1, false));
+        self.emit_u32(enc_movz(X11, b'-' as u16, 0));
+        self.emit_u32(enc_strb_uimm(X11, X10, 0));
+        let after_minus = self.code.len();
+        let _ = self.patch_cbz(skip_minus, X12, after_minus);
+
+        self.emit_u32(enc_movz(X0, 1, 0));
+        self.emit_u32(enc_mov_reg(X1, X10));
+        self.emit_u32(enc_sub_reg(X2, X9, X10));
+        self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+        self.emit_u32(enc_svc0());
+
+        self.emit_u32(enc_add_imm(SP, SP, 32, false));
+        self.emit_u32(enc_ret());
+    }
+
+    fn emit_runtime_println_str(&mut self) {
+        self.fn_offsets
+            .insert("__word_println_str".to_string(), self.code.len());
+        self.emit_u32(enc_sub_imm(SP, SP, 16, false));
+        self.emit_u32(enc_movz(X9, b'\n' as u16, 0));
+        self.emit_u32(enc_strb_uimm(X9, SP, 0));
+        self.emit_u32(enc_movz(X10, 0, 0));
+
+        self.emit_u32(enc_cmp_imm(X1, 0));
+        let skip_str = self.emit_b_cond_placeholder(COND_LE);
+        self.emit_u32(enc_mov_reg(X2, X1));
+        self.emit_u32(enc_mov_reg(X1, X0));
+        self.emit_u32(enc_movz(X0, 1, 0));
+        self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_mov_reg(X10, X0));
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let err_ret = self.emit_b_cond_placeholder(COND_LT);
+
+        let write_nl = self.code.len();
+        let _ = self.patch_b_cond(skip_str, COND_LE, write_nl);
+        self.emit_u32(enc_movz(X0, 1, 0));
+        self.emit_u32(enc_mov_sp(X1, SP));
+        self.emit_u32(enc_movz(X2, 1, 0));
+        self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let nl_err = self.emit_b_cond_placeholder(COND_LT);
+        self.emit_u32(enc_add_reg(X0, X10, X0));
+
+        let done = self.code.len();
+        let _ = self.patch_b_cond(err_ret, COND_LT, done);
+        let _ = self.patch_b_cond(nl_err, COND_LT, done);
+        self.emit_u32(enc_add_imm(SP, SP, 16, false));
+        self.emit_u32(enc_ret());
+    }
+
+    fn emit_runtime_os_argv(&mut self) {
+        self.fn_offsets
+            .insert("__word_os_argv".to_string(), self.code.len());
+        self.emit_load_bss_addr(X9);
+        self.emit_u32(enc_ldr_uimm(X9, X9, 0));
+        self.emit_u32(enc_ldr_uimm(X10, X9, 0));
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let blt_empty = self.emit_b_cond_placeholder(COND_LT);
+        self.emit_u32(enc_cmp_reg(X0, X10));
+        let bge_empty = self.emit_b_cond_placeholder(COND_GE);
+
+        self.emit_u32(enc_add_imm(X9, X9, 8, false));
+        self.emit_u32(enc_ldr_reg(X0, X9, X0, true));
+        let cbz_empty = self.emit_cbz_placeholder(X0);
+
+        self.emit_u32(enc_movz(X1, 0, 0));
+        let strlen_loop = self.code.len();
+        self.emit_u32(enc_ldrb_reg(X11, X0, X1));
+        let cbz_done = self.emit_cbz_placeholder(X11);
+        self.emit_u32(enc_add_imm(X1, X1, 1, false));
+        let back = ((strlen_loop as isize - self.code.len() as isize) / 4) as i32;
+        self.emit_u32(enc_b(back));
+
+        let empty_off = self.code.len();
+        let _ = self.patch_b_cond(blt_empty, COND_LT, empty_off);
+        let _ = self.patch_b_cond(bge_empty, COND_GE, empty_off);
+        let _ = self.patch_cbz(cbz_empty, X0, empty_off);
+        self.emit_u32(enc_movz(X0, 0, 0));
+        self.emit_u32(enc_movz(X1, 0, 0));
+
+        let done_off = self.code.len();
+        let _ = self.patch_cbz(cbz_done, X11, done_off);
+        self.emit_u32(enc_ret());
+    }
+
+    fn emit_runtime_fs_open(&mut self) {
+        self.fn_offsets
+            .insert("__word_fs_open".to_string(), self.code.len());
+        self.emit_u32(enc_cmp_imm(X1, 0));
+        let bge_nonneg = self.emit_b_cond_placeholder(COND_GE);
+        self.emit_mov_imm64(X0, (-22i64) as u64);
+        self.emit_u32(enc_ret());
+        let nonneg_off = self.code.len();
+        let _ = self.patch_b_cond(bge_nonneg, COND_GE, nonneg_off);
+        self.emit_u32(enc_cmp_imm(X1, 4095));
+        let ble_ok = self.emit_b_cond_placeholder(COND_LE);
+        self.emit_mov_imm64(X0, (-36i64) as u64);
+        self.emit_u32(enc_ret());
+        let ok_off = self.code.len();
+        let _ = self.patch_b_cond(ble_ok, COND_LE, ok_off);
+
+        self.emit_sp_sub(4096);
+
+        self.emit_u32(enc_mov_sp(X10, SP));
+        let skip_copy = self.emit_cbz_placeholder(X1);
+        self.emit_u32(enc_mov_reg(X9, X1));
+        let loop_pos = self.code.len();
+        self.emit_u32(enc_sub_imm(X9, X9, 1, false));
+        self.emit_u32(enc_ldrb_reg(X11, X0, X9));
+        self.emit_u32(enc_strb_reg(X11, X10, X9));
+        let back = ((loop_pos as isize - self.code.len() as isize) / 4) as i32;
+        self.emit_u32(enc_cbnz(X9, back));
+        let after_copy = self.code.len();
+        let _ = self.patch_cbz(skip_copy, X1, after_copy);
+        self.emit_u32(enc_strb_reg(XZR, X10, X1));
+
+        self.emit_mov_imm64(X0, (-100i64) as u64);
+        self.emit_u32(enc_mov_reg(X1, X10));
+        self.emit_u32(enc_movz(X8, SYS_OPENAT as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_sp_add(4096);
+        self.emit_u32(enc_ret());
+    }
+
+    fn emit_runtime_net_tcp_listen(&mut self) {
+        self.fn_offsets
+            .insert("__word_net_tcp_listen".to_string(), self.code.len());
+        self.emit_sp_sub(48);
+        self.emit_u32(enc_str_uimm(X0, SP, 3));
+
+        self.emit_u32(enc_movz(X0, 2, 0));
+        self.emit_u32(enc_movz(X1, 1, 0));
+        self.emit_u32(enc_movz(X2, 0, 0));
+        self.emit_u32(enc_movz(X8, SYS_SOCKET as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let blt_sock_err = self.emit_b_cond_placeholder(COND_LT);
+        self.emit_u32(enc_str_uimm(X0, SP, 4));
+
+        self.emit_u32(enc_movz(X9, 1, 0));
+        self.emit_u32(enc_str_w_uimm(X9, SP, 4));
+        self.emit_u32(enc_movz(X1, 1, 0));
+        self.emit_u32(enc_movz(X2, 2, 0));
+        self.emit_u32(enc_add_imm(X3, SP, 16, false));
+        self.emit_u32(enc_movz(X4, 4, 0));
+        self.emit_u32(enc_movz(X8, SYS_SETSOCKOPT as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let blt_opt_err = self.emit_b_cond_placeholder(COND_LT);
+
+        self.emit_u32(enc_str_uimm(XZR, SP, 1));
+        self.emit_u32(enc_movz(X9, 2, 0));
+        self.emit_u32(enc_strh_uimm(X9, SP, 0));
+        self.emit_u32(enc_ldr_uimm(X9, SP, 3));
+        self.emit_u32(enc_rev16_32(X9, X9));
+        self.emit_u32(enc_strh_uimm(X9, SP, 1));
+        self.emit_mov_imm64(X9, 0x0100_007F);
+        self.emit_u32(enc_str_w_uimm(X9, SP, 1));
+
+        self.emit_u32(enc_ldr_uimm(X0, SP, 4));
+        self.emit_u32(enc_mov_sp(X1, SP));
+        self.emit_u32(enc_movz(X2, 16, 0));
+        self.emit_u32(enc_movz(X8, SYS_BIND as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let blt_bind_err = self.emit_b_cond_placeholder(COND_LT);
+
+        self.emit_u32(enc_ldr_uimm(X0, SP, 4));
+        self.emit_u32(enc_movz(X1, 16, 0));
+        self.emit_u32(enc_movz(X8, SYS_LISTEN as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let blt_listen_err = self.emit_b_cond_placeholder(COND_LT);
+
+        self.emit_u32(enc_ldr_uimm(X0, SP, 4));
+        let b_ret = self.emit_b_placeholder();
+
+        let fail_close = self.code.len();
+        let _ = self.patch_b_cond(blt_opt_err, COND_LT, fail_close);
+        let _ = self.patch_b_cond(blt_bind_err, COND_LT, fail_close);
+        let _ = self.patch_b_cond(blt_listen_err, COND_LT, fail_close);
+        self.emit_u32(enc_mov_reg(X11, X0));
+        self.emit_u32(enc_ldr_uimm(X0, SP, 4));
+        self.emit_u32(enc_movz(X8, SYS_CLOSE as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_mov_reg(X0, X11));
+
+        let ret_off = self.code.len();
+        let _ = self.patch_b_cond(blt_sock_err, COND_LT, ret_off);
+        let _ = self.patch_b(b_ret, ret_off);
+        self.emit_sp_add(48);
+        self.emit_u32(enc_ret());
+    }
+
+    fn emit_runtime_net_tcp_connect(&mut self) {
+        self.fn_offsets
+            .insert("__word_net_tcp_connect".to_string(), self.code.len());
+        self.emit_sp_sub(48);
+        self.emit_u32(enc_str_uimm(X0, SP, 3));
+        self.emit_u32(enc_str_uimm(X1, SP, 4));
+
+        self.emit_u32(enc_movz(X0, 2, 0));
+        self.emit_u32(enc_movz(X1, 1, 0));
+        self.emit_u32(enc_movz(X2, 0, 0));
+        self.emit_u32(enc_movz(X8, SYS_SOCKET as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let blt_sock_err = self.emit_b_cond_placeholder(COND_LT);
+        self.emit_u32(enc_str_uimm(X0, SP, 5));
+
+        self.emit_u32(enc_str_uimm(XZR, SP, 1));
+        self.emit_u32(enc_movz(X9, 2, 0));
+        self.emit_u32(enc_strh_uimm(X9, SP, 0));
+        self.emit_u32(enc_ldr_uimm(X9, SP, 4));
+        self.emit_u32(enc_rev16_32(X9, X9));
+        self.emit_u32(enc_strh_uimm(X9, SP, 1));
+        self.emit_u32(enc_ldr_uimm(X9, SP, 3));
+        self.emit_u32(enc_rev_32(X9, X9));
+        self.emit_u32(enc_str_w_uimm(X9, SP, 1));
+
+        self.emit_u32(enc_ldr_uimm(X0, SP, 5));
+        self.emit_u32(enc_mov_sp(X1, SP));
+        self.emit_u32(enc_movz(X2, 16, 0));
+        self.emit_u32(enc_movz(X8, SYS_CONNECT as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let blt_conn_err = self.emit_b_cond_placeholder(COND_LT);
+
+        self.emit_u32(enc_ldr_uimm(X0, SP, 5));
+        let b_ret = self.emit_b_placeholder();
+
+        let fail_close = self.code.len();
+        let _ = self.patch_b_cond(blt_conn_err, COND_LT, fail_close);
+        self.emit_u32(enc_mov_reg(X11, X0));
+        self.emit_u32(enc_ldr_uimm(X0, SP, 5));
+        self.emit_u32(enc_movz(X8, SYS_CLOSE as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_mov_reg(X0, X11));
+
+        let ret_off = self.code.len();
+        let _ = self.patch_b_cond(blt_sock_err, COND_LT, ret_off);
+        let _ = self.patch_b(b_ret, ret_off);
+        self.emit_sp_add(48);
+        self.emit_u32(enc_ret());
+    }
+
+    fn emit_runtime_os_exec_sh(&mut self) {
+        self.fn_offsets
+            .insert("__word_os_exec_sh".to_string(), self.code.len());
+        self.emit_u32(enc_cmp_imm(X1, 0));
+        let bge_nonneg = self.emit_b_cond_placeholder(COND_GE);
+        self.emit_mov_imm64(X0, (-22i64) as u64);
+        self.emit_u32(enc_ret());
+        let nonneg_off = self.code.len();
+        let _ = self.patch_b_cond(bge_nonneg, COND_GE, nonneg_off);
+        self.emit_u32(enc_cmp_imm(X1, 4095));
+        let ble_ok = self.emit_b_cond_placeholder(COND_LE);
+        self.emit_mov_imm64(X0, (-7i64) as u64);
+        self.emit_u32(enc_ret());
+        let ok_off = self.code.len();
+        let _ = self.patch_b_cond(ble_ok, COND_LE, ok_off);
+
+        self.emit_sp_sub(4176);
+
+        self.emit_u32(enc_mov_sp(X10, SP));
+        let skip_copy = self.emit_cbz_placeholder(X1);
+        self.emit_u32(enc_mov_reg(X9, X1));
+        let loop_pos = self.code.len();
+        self.emit_u32(enc_sub_imm(X9, X9, 1, false));
+        self.emit_u32(enc_ldrb_reg(X11, X0, X9));
+        self.emit_u32(enc_strb_reg(X11, X10, X9));
+        let back = ((loop_pos as isize - self.code.len() as isize) / 4) as i32;
+        self.emit_u32(enc_cbnz(X9, back));
+        let after_copy = self.code.len();
+        let _ = self.patch_cbz(skip_copy, X1, after_copy);
+        self.emit_u32(enc_strb_reg(XZR, X10, X1));
+
+        self.emit_u32(enc_add_imm(X12, SP, 1, true));
+        self.emit_mov_imm64(X9, u64::from_le_bytes(*b"/bin/sh\0"));
+        self.emit_u32(enc_str_uimm(X9, X12, 0));
+        self.emit_mov_imm64(X9, u64::from_le_bytes(*b"-c\0\0\0\0\0\0"));
+        self.emit_u32(enc_str_uimm(X9, X12, 1));
+        self.emit_u32(enc_str_uimm(X12, X12, 2));
+        self.emit_u32(enc_add_imm(X9, X12, 8, false));
+        self.emit_u32(enc_str_uimm(X9, X12, 3));
+        self.emit_u32(enc_str_uimm(X10, X12, 4));
+        self.emit_u32(enc_str_uimm(XZR, X12, 5));
+        self.emit_u32(enc_str_uimm(XZR, X12, 6));
+        self.emit_u32(enc_str_uimm(XZR, X12, 7));
+
+        self.emit_u32(enc_movz(X0, 17, 0));
+        self.emit_u32(enc_movz(X1, 0, 0));
+        self.emit_u32(enc_movz(X2, 0, 0));
+        self.emit_u32(enc_movz(X3, 0, 0));
+        self.emit_u32(enc_movz(X4, 0, 0));
+        self.emit_u32(enc_movz(X8, SYS_CLONE as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let blt_clone_err = self.emit_b_cond_placeholder(COND_LT);
+        let cbnz_parent = self.emit_cbnz_placeholder(X0);
+
+        self.emit_u32(enc_add_imm(X12, SP, 1, true));
+        self.emit_u32(enc_mov_reg(X0, X12));
+        self.emit_u32(enc_add_imm(X1, X12, 16, false));
+        self.emit_u32(enc_add_imm(X2, X12, 48, false));
+        self.emit_u32(enc_movz(X8, SYS_EXECVE as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_movz(X0, 127, 0));
+        self.emit_u32(enc_movz(X8, SYS_EXIT_GROUP as u16, 0));
+        self.emit_u32(enc_svc0());
+
+        let parent_off = self.code.len();
+        let _ = self.patch_cbnz(cbnz_parent, X0, parent_off);
+        self.emit_u32(enc_add_imm(X12, SP, 1, true));
+        self.emit_u32(enc_add_imm(X1, X12, 56, false));
+        self.emit_u32(enc_movz(X2, 0, 0));
+        self.emit_u32(enc_movz(X3, 0, 0));
+        self.emit_u32(enc_movz(X8, SYS_WAIT4 as u16, 0));
+        self.emit_u32(enc_svc0());
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let blt_wait_err = self.emit_b_cond_placeholder(COND_LT);
+        self.emit_u32(enc_add_imm(X12, SP, 1, true));
+        self.emit_u32(enc_ldr_w_uimm(X0, X12, 14));
+        self.emit_u32(enc_and_0x7f(X9, X0));
+        let cbz_exited = self.emit_cbz_placeholder(X9);
+        self.emit_u32(enc_add_imm(X0, X9, 128, false));
+        let b_ret = self.emit_b_placeholder();
+        let exited_off = self.code.len();
+        let _ = self.patch_cbz(cbz_exited, X9, exited_off);
+        self.emit_u32(enc_lsr_imm(X0, X0, 8));
+        self.emit_u32(enc_and_u8(X0, X0));
+
+        let ret_off = self.code.len();
+        let _ = self.patch_b_cond(blt_clone_err, COND_LT, ret_off);
+        let _ = self.patch_b_cond(blt_wait_err, COND_LT, ret_off);
+        let _ = self.patch_b(b_ret, ret_off);
+        self.emit_sp_add(4176);
+        self.emit_u32(enc_ret());
+    }
+}
+
+fn wrap_elf64_arm64_pie_wx(payload: &[u8], with_bss: bool, bss_vaddr: u64) -> Vec<u8> {
+    let phdr_count: u64 = if with_bss { 3 } else { 2 };
+    let header_size = EHDR_SIZE + PHDR_SIZE * phdr_count;
+    let total_size = header_size + payload.len() as u64;
+    let mut out = Vec::with_capacity(total_size as usize);
+
+    out.extend_from_slice(&[
+        0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    out.extend_from_slice(&ET_DYN.to_le_bytes());
+    out.extend_from_slice(&EM_AARCH64.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&header_size.to_le_bytes());
+    out.extend_from_slice(&EHDR_SIZE.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(EHDR_SIZE as u16).to_le_bytes());
+    out.extend_from_slice(&(PHDR_SIZE as u16).to_le_bytes());
+    out.extend_from_slice(&(phdr_count as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    out.extend_from_slice(&PT_LOAD.to_le_bytes());
+    out.extend_from_slice(&5u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&0x10000u64.to_le_bytes());
+
+    if with_bss {
+        out.extend_from_slice(&PT_LOAD.to_le_bytes());
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&bss_vaddr.to_le_bytes());
+        out.extend_from_slice(&bss_vaddr.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0x1000u64.to_le_bytes());
+        out.extend_from_slice(&0x10000u64.to_le_bytes());
+    }
+
+    out.extend_from_slice(&PT_GNU_STACK.to_le_bytes());
+    out.extend_from_slice(&6u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&16u64.to_le_bytes());
+
+    out.extend_from_slice(payload);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use word_ir::c_header::generate_c_header;
+    use crate::macho64::{compile_to_macho_arm64, compile_to_macho_arm64_bytes, ApplePlatform};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use word_ast::ast::*;
+
+    static TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_path(suffix: &str) -> String {
+        let id = TMP_ID.fetch_add(1, Ordering::Relaxed);
+        format!("/tmp/word_arm64_test_{}_{}{}", std::process::id(), id, suffix)
+    }
+
+    fn sp() -> Span {
+        Span::new(1, 1)
+    }
+
+    fn ex(kind: ExprKind) -> Expr {
+        Expr { kind, span: sp() }
+    }
+
+    fn st(kind: StmtKind) -> Stmt {
+        Stmt { kind, span: sp() }
+    }
+
+    fn int(v: i64) -> Expr {
+        ex(ExprKind::Int(v))
+    }
+
+    fn var(name: &str) -> Expr {
+        ex(ExprKind::Var(name.to_string()))
+    }
+
+    fn str_lit(s: &str) -> Expr {
+        ex(ExprKind::Str(s.to_string()))
+    }
+
+    fn bin(op: BinOp, l: Expr, r: Expr) -> Expr {
+        ex(ExprKind::BinOp(op, Box::new(l), Box::new(r)))
+    }
+
+    fn call(callee: &str, args: Vec<Expr>) -> Expr {
+        ex(ExprKind::Call {
+            callee: callee.to_string(),
+            args,
+        })
+    }
+
+    fn field(base: Expr, name: &str) -> Expr {
+        ex(ExprKind::FieldAccess(Box::new(base), name.to_string()))
+    }
+
+    fn index(arr: Expr, idx: Expr) -> Expr {
+        ex(ExprKind::Index(Box::new(arr), Box::new(idx)))
+    }
+
+    fn param(name: &str, ty: Type) -> Param {
+        Param {
+            name: name.to_string(),
+            ownership: Ownership::Copy,
+            ty,
+            refinement: None,
+            span: sp(),
+        }
+    }
+
+    fn func(is_pub: bool, name: &str, params: Vec<Param>, ret_ty: Type, body: Vec<Stmt>) -> FnDecl {
+        FnDecl {
+            is_pub,
+            crate_name: "main".to_string(),
+            name: name.to_string(),
+            params,
+            ret_ty,
+            ret_refinement: None,
+            effects: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            decreases: None,
+            body,
+            span: sp(),
+        }
+    }
+
+    fn empty_prog(functions: Vec<FnDecl>) -> Program {
+        Program {
+            imports: Vec::new(),
+            uses: Vec::new(),
+            consts: Vec::new(),
+            resources: Vec::new(),
+            structs: Vec::new(),
+            enums: Vec::new(),
+            type_aliases: Vec::new(),
+            functions,
+        }
+    }
+
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[4 * i],
+                    chunk[4 * i + 1],
+                    chunk[4 * i + 2],
+                    chunk[4 * i + 3],
+                ]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+            }
+            for (slot, val) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *slot = slot.wrapping_add(val);
+            }
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn test_aarch64_instruction_encodings() {
+        assert_eq!(enc_movz(X0, 42, 0), 0xD280_0540);
+        assert_eq!(enc_movn(X4, 0, 0), 0x9280_0004);
+        assert_eq!(enc_movk(X0, 0x1234, 1), 0xF2A2_4680);
+        assert_eq!(enc_stp_pre(FP, LR, SP, -2), 0xA9BF_7BFD);
+        assert_eq!(enc_ldp_post(FP, LR, SP, 2), 0xA8C1_7BFD);
+        assert_eq!(enc_mov_sp(FP, SP), 0x9100_03FD);
+        assert_eq!(enc_mov_sp(SP, FP), 0x9100_03BF);
+        assert_eq!(enc_add_reg(X0, X0, X1), 0x8B01_0000);
+        assert_eq!(enc_sub_reg(X0, X9, X0), 0xCB00_0120);
+        assert_eq!(enc_mul(X0, X9, X0), 0x9B00_7D20);
+        assert_eq!(enc_sdiv(X0, X9, X0), 0x9AC0_0D20);
+        assert_eq!(enc_udiv(X14, X0, X13), 0x9ACD_080E);
+        assert_eq!(enc_msub(X0, X11, X0, X9), 0x9B00_A560);
+        assert_eq!(enc_and(X0, X9, X0), 0x8A00_0120);
+        assert_eq!(enc_orr(X0, X9, X0), 0xAA00_0120);
+        assert_eq!(enc_eor(X0, X9, X0), 0xCA00_0120);
+        assert_eq!(enc_asrv(X0, X9, X0), 0x9AC0_2920);
+        assert_eq!(enc_lsrv(X0, X9, X0), 0x9AC0_2520);
+        assert_eq!(enc_lslv(X0, X9, X0), 0x9AC0_2120);
+        assert_eq!(enc_lsl_imm(X0, X0, 3), 0xD37D_F000);
+        assert_eq!(enc_and_u8(X0, X0), 0x9240_1C00);
+        assert_eq!(enc_cmp_reg(X9, X0), 0xEB00_013F);
+        assert_eq!(enc_cset(X0, COND_EQ), 0x9A9F_17E0);
+        assert_eq!(enc_cset(X0, COND_LT), 0x9A9F_A7E0);
+        assert_eq!(enc_csel(X0, X9, X0, COND_LE), 0x9A80_D120);
+        assert_eq!(enc_push_16(X0), 0xF81F_0FE0);
+        assert_eq!(enc_pop_16(X9), 0xF841_07E9);
+        assert_eq!(enc_ldr_reg(X0, X9, X0, true), 0xF860_7920);
+        assert_eq!(enc_str_reg(X0, X10, X9, true), 0xF829_7940);
+        assert_eq!(enc_ldrb_reg(X0, X9, X0), 0x3860_6920);
+        assert_eq!(enc_strb_reg(X0, X10, X9), 0x3829_6940);
+        assert_eq!(enc_adds_imm(XZR, X0, 4095, false), 0xB13F_FC1F);
+        assert_eq!(enc_add_ext_uxtx(SP, SP, X15), 0x8B2F_63FF);
+        assert_eq!(enc_sub_ext_uxtx(SP, SP, X15), 0xCB2F_63FF);
+        assert_eq!(enc_mrs_cntvct_el0(X0), 0xD53B_E040);
+        assert_eq!(enc_ret(), 0xD65F_03C0);
+        assert_eq!(enc_brk(0), 0xD420_0000);
+        assert_eq!(enc_svc0(), 0xD400_0001);
+        assert_eq!(enc_adr(X0, 16), 0x1000_0080);
+        assert_eq!(enc_adrp(X0, 0), 0x9000_0000);
+    }
+
+    #[test]
+    fn test_minimal_elf_arm64_size_and_file_readelf() {
+        let prog = empty_prog(vec![func(
+            true,
+            "main",
+            vec![],
+            Type::I64,
+            vec![st(StmtKind::Return(int(42)))],
+        )]);
+
+        let bytes = compile_to_elf_arm64_bytes(&prog).expect("compile minimal elf arm64");
+        assert!(
+            bytes.len() <= 196,
+            "Minimal ELF64-ARM64 binary must be <= 196 bytes, got {} bytes",
+            bytes.len()
+        );
+        assert_eq!(&bytes[0..4], b"\x7fELF");
+        assert_eq!(u16::from_le_bytes([bytes[16], bytes[17]]), ET_DYN);
+        assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), EM_AARCH64);
+
+        let path = temp_path("_min_arm64");
+        compile_to_elf_arm64(&prog, &path).expect("write elf arm64");
+
+        if std::path::Path::new("/usr/bin/file").exists() {
+            let file_out = Command::new("/usr/bin/file")
+                .arg(&path)
+                .output()
+                .expect("run /usr/bin/file");
+            let file_stdout = String::from_utf8_lossy(&file_out.stdout);
+            assert!(
+                file_stdout.contains("ELF 64-bit LSB")
+                    && (file_stdout.contains("ARM aarch64") || file_stdout.contains("aarch64")),
+                "Unexpected /usr/bin/file output: {}",
+                file_stdout
+            );
+        }
+
+        if std::path::Path::new("/usr/bin/readelf").exists() {
+            let readelf_out = Command::new("/usr/bin/readelf")
+                .args(["-h", &path])
+                .output()
+                .expect("run /usr/bin/readelf -h");
+            let readelf_stdout = String::from_utf8_lossy(&readelf_out.stdout);
+            assert!(
+                readelf_stdout.contains("AArch64"),
+                "readelf -h missing AArch64: {}",
+                readelf_stdout
+            );
+            assert!(
+                readelf_stdout.contains("DYN"),
+                "readelf -h missing DYN (PIE): {}",
+                readelf_stdout
+            );
+        }
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_minimal_macho64_macos_and_ios_size_format_and_symbols() {
+        let prog = empty_prog(vec![func(
+            true,
+            "add",
+            vec![param("a", Type::I64), param("b", Type::I64)],
+            Type::I64,
+            vec![st(StmtKind::Return(bin(BinOp::Add, var("a"), var("b"))))],
+        )]);
+
+        for (platform, expected_plat_id, expected_minos) in [
+            (ApplePlatform::MacOS, 1u32, 14u32 << 16),
+            (ApplePlatform::IOS, 2u32, 17u32 << 16),
+        ] {
+            let bytes = compile_to_macho_arm64_bytes(&prog, platform)
+                .expect("compile minimal macho64 arm64");
+            assert!(
+                bytes.len() <= 264,
+                "Minimal Mach-O 64 .o must be <= 264 bytes, got {} bytes",
+                bytes.len()
+            );
+
+            assert_eq!(
+                u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+                0xFEED_FACF
+            );
+            assert_eq!(
+                u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                0x0100_000C
+            );
+            assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 1);
+            assert_eq!(
+                u32::from_le_bytes(bytes[24..28].try_into().unwrap()),
+                0,
+                "Mach-O 64 header flags must be 0 (no MH_SUBSECTIONS_VIA_SYMBOLS)"
+            );
+
+            let ncmds = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+            assert_eq!(ncmds, 3);
+            let mut off = 32usize;
+            let mut found_build_ver = false;
+            let mut found_add_sym = false;
+
+            for _ in 0..ncmds {
+                let cmd = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                let cmdsize =
+                    u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+                if cmd == 0x32 {
+                    let plat = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+                    let minos = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
+                    assert_eq!(plat, expected_plat_id);
+                    assert_eq!(minos, expected_minos);
+                    found_build_ver = true;
+                } else if cmd == 0x02 {
+                    let symoff =
+                        u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
+                    let nsyms =
+                        u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap()) as usize;
+                    let stroff =
+                        u32::from_le_bytes(bytes[off + 16..off + 20].try_into().unwrap()) as usize;
+                    for i in 0..nsyms {
+                        let s = symoff + i * 16;
+                        let strx =
+                            u32::from_le_bytes(bytes[s..s + 4].try_into().unwrap()) as usize;
+                        let n_type = bytes[s + 4];
+                        let n_sect = bytes[s + 5];
+                        let name_end = bytes[stroff + strx..]
+                            .iter()
+                            .position(|&b| b == 0)
+                            .unwrap();
+                        let sym_name =
+                            std::str::from_utf8(&bytes[stroff + strx..stroff + strx + name_end])
+                                .unwrap();
+                        if sym_name == "_add" {
+                            assert_eq!(n_type, 0x0F);
+                            assert_eq!(n_sect, 1);
+                            found_add_sym = true;
+                        }
+                    }
+                }
+                off += cmdsize;
+            }
+            assert!(found_build_ver, "LC_BUILD_VERSION missing");
+            assert!(found_add_sym, "LC_SYMTAB missing exported _add symbol");
+
+            let path = temp_path(match platform {
+                ApplePlatform::MacOS => "_macos.o",
+                ApplePlatform::IOS => "_ios.o",
+            });
+            compile_to_macho_arm64(&prog, platform, &path).expect("write macho64");
+            if std::path::Path::new("/usr/bin/file").exists() {
+                let file_out = Command::new("/usr/bin/file")
+                    .arg(&path)
+                    .output()
+                    .expect("run /usr/bin/file");
+                let file_stdout = String::from_utf8_lossy(&file_out.stdout);
+                assert!(
+                    file_stdout.contains("Mach-O 64-bit")
+                        && file_stdout.contains("arm64")
+                        && file_stdout.contains("object"),
+                    "Unexpected /usr/bin/file output for Mach-O: {}",
+                    file_stdout
+                );
+            }
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn test_complex_program_determinism_elf_macho_and_c_header() {
+        let prog = Program {
+            imports: vec![],
+            uses: vec![],
+            consts: vec![
+                ConstDecl {
+                    is_pub: true,
+                    crate_name: "main".to_string(),
+                    name: "MAGIC".to_string(),
+                    ty: Type::I64,
+                    value: bin(BinOp::Add, int(40), int(2)),
+                    span: sp(),
+                },
+                ConstDecl {
+                    is_pub: true,
+                    crate_name: "main".to_string(),
+                    name: "TAG_BYTE".to_string(),
+                    ty: Type::U8,
+                    value: int(0x7F),
+                    span: sp(),
+                },
+            ],
+            resources: vec![],
+            structs: vec![
+                StructDecl {
+                    is_pub: true,
+                    crate_name: "main".to_string(),
+                    name: "Inner".to_string(),
+                    fields: vec![
+                        ("flag".to_string(), Type::U8),
+                        ("val".to_string(), Type::I64),
+                    ],
+                    defaults: vec![Some(int(7)), Some(var("MAGIC"))],
+                    span: sp(),
+                },
+                StructDecl {
+                    is_pub: true,
+                    crate_name: "main".to_string(),
+                    name: "Outer".to_string(),
+                    fields: vec![
+                        ("inner".to_string(), Type::Struct("Inner".to_string())),
+                        ("buf".to_string(), Type::Array(Box::new(Type::U8), 8)),
+                        ("view".to_string(), Type::Slice(Box::new(Type::U8))),
+                    ],
+                    defaults: vec![None, None, None],
+                    span: sp(),
+                },
+            ],
+            enums: vec![EnumDecl {
+                is_pub: true,
+                crate_name: "main".to_string(),
+                name: "Status".to_string(),
+                variants: vec![
+                    EnumVariantDecl {
+                        name: "Ok".to_string(),
+                        discriminant: 100,
+                        payload: None,
+                    },
+                    EnumVariantDecl {
+                        name: "Err".to_string(),
+                        discriminant: 404,
+                        payload: None,
+                    },
+                ],
+                span: sp(),
+            }],
+            type_aliases: vec![],
+            functions: vec![
+                func(
+                    true,
+                    "fact",
+                    vec![param("n", Type::I64)],
+                    Type::I64,
+                    vec![
+                        st(StmtKind::If {
+                            cond: bin(BinOp::Le, var("n"), int(1)),
+                            then_body: vec![st(StmtKind::Return(int(1)))],
+                            else_body: vec![],
+                        }),
+                        st(StmtKind::Return(bin(
+                            BinOp::Mul,
+                            var("n"),
+                            call("fact", vec![bin(BinOp::Sub, var("n"), int(1))]),
+                        ))),
+                    ],
+                ),
+                func(
+                    true,
+                    "process",
+                    vec![
+                        param("s", Type::Slice(Box::new(Type::U8))),
+                        param("code", Type::Enum("Status".to_string())),
+                    ],
+                    Type::I64,
+                    vec![
+                        st(StmtKind::Let {
+                            name: "o".to_string(),
+                            ownership: Ownership::Own,
+                            ty: Type::Struct("Outer".to_string()),
+                            refinement: None,
+                            value: ex(ExprKind::StructLit {
+                                name: "Outer".to_string(),
+                                fields: vec![
+                                    (
+                                        "inner".to_string(),
+                                        ex(ExprKind::StructLit {
+                                            name: "Inner".to_string(),
+                                            fields: vec![],
+                                        }),
+                                    ),
+                                    (
+                                        "buf".to_string(),
+                                        ex(ExprKind::ArrayRepeat(Box::new(int(3)), 8)),
+                                    ),
+                                    (
+                                        "view".to_string(),
+                                        call("slice.from_str", vec![str_lit("WORD")]),
+                                    ),
+                                ],
+                            }),
+                        }),
+                        st(StmtKind::FieldAssign {
+                            target: "o".to_string(),
+                            fields: vec!["inner".to_string(), "flag".to_string()],
+                            value: var("TAG_BYTE"),
+                        }),
+                        st(StmtKind::Let {
+                            name: "acc".to_string(),
+                            ownership: Ownership::Own,
+                            ty: Type::I64,
+                            refinement: None,
+                            value: int(0),
+                        }),
+                        st(StmtKind::Let {
+                            name: "i".to_string(),
+                            ownership: Ownership::Own,
+                            ty: Type::I64,
+                            refinement: None,
+                            value: int(0),
+                        }),
+                        st(StmtKind::While {
+                            cond: bin(BinOp::Lt, var("i"), call("slice.len", vec![var("s")])),
+                            invariants: vec![],
+                            decreases: None,
+                            body: vec![
+                                st(StmtKind::If {
+                                    cond: bin(BinOp::Ge, var("i"), int(4)),
+                                    then_body: vec![st(StmtKind::Break)],
+                                    else_body: vec![],
+                                }),
+                                st(StmtKind::Assign {
+                                    name: "acc".to_string(),
+                                    value: bin(
+                                        BinOp::Add,
+                                        var("acc"),
+                                        call("slice.load_u8", vec![var("s"), var("i")]),
+                                    ),
+                                }),
+                                st(StmtKind::Assign {
+                                    name: "i".to_string(),
+                                    value: bin(BinOp::Add, var("i"), int(1)),
+                                }),
+                            ],
+                        }),
+                        st(StmtKind::Match {
+                            scrutinee: var("code"),
+                            arms: vec![
+                                MatchArm {
+                                    pattern: Some(ex(ExprKind::EnumVariant {
+                                        enum_name: "Status".to_string(),
+                                        variant: "Ok".to_string(),
+                                        payload: None,
+                                    })),
+                                    binding: None,
+                                    body: vec![st(StmtKind::Assign {
+                                        name: "acc".to_string(),
+                                        value: bin(
+                                            BinOp::Add,
+                                            var("acc"),
+                                            field(field(var("o"), "inner"), "val"),
+                                        ),
+                                    })],
+                                },
+                                MatchArm {
+                                    pattern: None,
+                                    binding: None,
+                                    body: vec![st(StmtKind::Return(int(-1)))],
+                                },
+                            ],
+                        }),
+                        st(StmtKind::Return(bin(
+                            BinOp::Add,
+                            var("acc"),
+                            index(field(var("o"), "buf"), int(0)),
+                        ))),
+                    ],
+                ),
+                func(
+                    false,
+                    "dead_unused_helper",
+                    vec![],
+                    Type::I64,
+                    vec![st(StmtKind::Return(int(999)))],
+                ),
+                func(
+                    true,
+                    "main",
+                    vec![],
+                    Type::I64,
+                    vec![
+                        st(StmtKind::Let {
+                            name: "sl".to_string(),
+                            ownership: Ownership::Own,
+                            ty: Type::Slice(Box::new(Type::U8)),
+                            refinement: None,
+                            value: call("slice.from_str", vec![str_lit("HELLO")]),
+                        }),
+                        st(StmtKind::Return(bin(
+                            BinOp::Add,
+                            call("fact", vec![int(5)]),
+                            call(
+                                "process",
+                                vec![
+                                    var("sl"),
+                                    ex(ExprKind::EnumVariant {
+                                        enum_name: "Status".to_string(),
+                                        variant: "Ok".to_string(),
+                                        payload: None,
+                                    }),
+                                ],
+                            ),
+                        ))),
+                    ],
+                ),
+            ],
+        };
+
+        let elf1 = compile_to_elf_arm64_bytes(&prog).expect("elf arm64 run 1");
+        let elf2 = compile_to_elf_arm64_bytes(&prog).expect("elf arm64 run 2");
+        assert_eq!(sha256(&elf1), sha256(&elf2), "ELF64-ARM64 not bit-deterministic");
+
+        let mac1 = compile_to_macho_arm64_bytes(&prog, ApplePlatform::MacOS).expect("macos run 1");
+        let mac2 = compile_to_macho_arm64_bytes(&prog, ApplePlatform::MacOS).expect("macos run 2");
+        assert_eq!(sha256(&mac1), sha256(&mac2), "macOS Mach-O not bit-deterministic");
+
+        let ios1 = compile_to_macho_arm64_bytes(&prog, ApplePlatform::IOS).expect("ios run 1");
+        let ios2 = compile_to_macho_arm64_bytes(&prog, ApplePlatform::IOS).expect("ios run 2");
+        assert_eq!(sha256(&ios1), sha256(&ios2), "iOS Mach-O not bit-deterministic");
+        assert_ne!(mac1, ios1, "macOS and iOS LC_BUILD_VERSION must differ");
+
+        let art = compile_to_object_artifact(&prog).expect("artifact");
+        assert!(!art.rodata.is_empty());
+        assert!(!art.rodata_relocs.is_empty());
+        assert!(art.exports.contains_key("fact"));
+        assert!(art.exports.contains_key("process"));
+        assert!(art.exports.contains_key("main"));
+        assert!(!art.exports.contains_key("dead_unused_helper"));
+
+        let path = temp_path("_complex_macos.o");
+        compile_to_macho_arm64(&prog, ApplePlatform::MacOS, &path).expect("write complex macho");
+        if std::path::Path::new("/usr/bin/file").exists() {
+            let file_out = Command::new("/usr/bin/file")
+                .arg(&path)
+                .output()
+                .expect("run /usr/bin/file");
+            let file_stdout = String::from_utf8_lossy(&file_out.stdout);
+            assert!(
+                file_stdout.contains("Mach-O 64-bit")
+                    && file_stdout.contains("arm64")
+                    && file_stdout.contains("object"),
+                "Unexpected /usr/bin/file output: {}",
+                file_stdout
+            );
+        }
+        let _ = fs::remove_file(&path);
+
+        let hdr = generate_c_header(&prog, "my_word_lib_h");
+        assert!(hdr.contains("#ifndef MY_WORD_LIB_H"));
+        assert!(hdr.contains("#include <stdint.h>"));
+        assert!(hdr.contains("#include <stdbool.h>"));
+        assert!(
+            hdr.contains("typedef struct {\n    const void* ptr;\n    int64_t len;\n} word_slice_t;")
+        );
+        assert!(hdr.contains("static const int64_t MAGIC = INT64_C(42);"));
+        assert!(hdr.contains("static const uint8_t TAG_BYTE = 127U;"));
+        assert!(hdr.contains("typedef int64_t Status;"));
+        assert!(hdr.contains("static const Status Status_Ok = INT64_C(100);"));
+        assert!(hdr.contains("typedef struct Inner {"));
+        assert!(hdr.contains("typedef struct Outer {"));
+        assert!(hdr.contains("int64_t fact(int64_t n);"));
+        assert!(hdr.contains("int64_t process(word_slice_t s, Status code);"));
+        assert!(hdr.contains("int64_t main(void);"));
+        assert!(!hdr.contains("dead_unused_helper"));
+
+        if std::path::Path::new("/usr/bin/cc").exists() {
+            let hdr_path = temp_path("_abi.h");
+            let c_src_path = temp_path("_abi_check.c");
+            fs::write(&hdr_path, &hdr).expect("write generated C header");
+            fs::write(
+                &c_src_path,
+                format!("#include \"{}\"\nint _word_abi_check_ok = 1;\n", hdr_path),
+            )
+            .expect("write C syntax probe");
+            let cc_out = Command::new("/usr/bin/cc")
+                .args([
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fsyntax-only",
+                    &c_src_path,
+                ])
+                .output()
+                .expect("run /usr/bin/cc");
+            let _ = fs::remove_file(&hdr_path);
+            let _ = fs::remove_file(&c_src_path);
+            assert!(
+                cc_out.status.success(),
+                "Generated C11 header failed strict cc -std=c11 check:\n{}\n{}",
+                String::from_utf8_lossy(&cc_out.stdout),
+                String::from_utf8_lossy(&cc_out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn test_apple_macho_rejects_linux_syscalls_and_hw_fail_closed() {
+        for forbidden_call in [
+            call("io.println", vec![int(1)]),
+            call("io.write_str", vec![str_lit("hi")]),
+            call("clock.now_ns", vec![]),
+            call("mem.alloc", vec![int(64)]),
+            call("mem.free", vec![int(0), int(64)]),
+            call("os.argc", vec![]),
+            call("hw.rdtsc", vec![]),
+            call("hw.in", vec![int(0x3f8)]),
+        ] {
+            let prog = empty_prog(vec![func(
+                true,
+                "bad",
+                vec![],
+                Type::I64,
+                vec![st(StmtKind::Return(forbidden_call))],
+            )]);
+            let mac_err = compile_to_macho_arm64_bytes(&prog, ApplePlatform::MacOS);
+            assert!(
+                mac_err.is_err(),
+                "macOS Mach-O must reject raw syscall/hw intrinsic fail-closed"
+            );
+            let ios_err = compile_to_macho_arm64_bytes(&prog, ApplePlatform::IOS);
+            assert!(
+                ios_err.is_err(),
+                "iOS Mach-O must reject raw syscall/hw intrinsic fail-closed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_elf_arm64_syscalls_and_stack_spill_args() {
+        let mut many_params = Vec::new();
+        let mut sum_expr = int(0);
+        for i in 0..10 {
+            let name = format!("p{}", i);
+            many_params.push(param(&name, Type::I64));
+            sum_expr = bin(BinOp::Add, sum_expr, var(&name));
+        }
+        let prog = empty_prog(vec![
+            func(
+                false,
+                "sum10",
+                many_params,
+                Type::I64,
+                vec![st(StmtKind::Return(sum_expr))],
+            ),
+            func(
+                true,
+                "main",
+                vec![],
+                Type::I64,
+                vec![
+                    st(StmtKind::Let {
+                        name: "buf".to_string(),
+                        ownership: Ownership::Own,
+                        ty: Type::I64,
+                        refinement: None,
+                        value: call("mem.alloc", vec![int(4096)]),
+                    }),
+                    st(StmtKind::Let {
+                        name: "t".to_string(),
+                        ownership: Ownership::Own,
+                        ty: Type::I64,
+                        refinement: None,
+                        value: call("clock.now_ns", vec![]),
+                    }),
+                    st(StmtKind::Expr(call("io.println", vec![var("t")]))),
+                    st(StmtKind::Expr(call(
+                        "mem.free",
+                        vec![var("buf"), int(4096)],
+                    ))),
+                    st(StmtKind::Return(call("sum10", (1..=10).map(int).collect()))),
+                ],
+            ),
+        ]);
+
+        let bytes = compile_to_elf_arm64_bytes(&prog).expect("compile syscalls + 10-arg elf");
+        assert!(bytes.len() > 256);
+        assert_eq!(&bytes[0..4], b"\x7fELF");
+
+        let hw_prog = empty_prog(vec![func(
+            true,
+            "main",
+            vec![],
+            Type::I64,
+            vec![st(StmtKind::Return(call("hw.in", vec![int(0x3f8)])))],
+        )]);
+        assert!(
+            compile_to_elf_arm64_bytes(&hw_prog).is_err(),
+            "ELF ARM64 must reject hw.in cleanly"
+        );
+    }
+
+    #[test]
+    fn test_aarch64_bool_param_abi_normalization() {
+        let decode_words = |code: &[u8]| -> Vec<u32> {
+            assert_eq!(code.len() % 4, 0);
+            code.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+
+        let leaf_prog = empty_prog(vec![func(
+            true,
+            "leaf_bool",
+            vec![param("flag", Type::Bool)],
+            Type::Bool,
+            vec![st(StmtKind::Return(var("flag")))],
+        )]);
+        let leaf_art = compile_to_object_artifact(&leaf_prog).expect("leaf_bool compile");
+        let leaf_words = decode_words(&leaf_art.code);
+        let expected_x0_norm = [
+            enc_and_u8(X0, X0),
+            enc_cmp_imm(X0, 0),
+            enc_cset(X0, COND_NE),
+        ];
+        assert!(
+            leaf_words.windows(3).any(|w| w == expected_x0_norm),
+            "leaf bool param must emit `and x0, x0, #0xff; cmp x0, #0; cset x0, ne`, got {:08x?}",
+            leaf_words
+        );
+
+        let leaf_eq_prog = empty_prog(vec![func(
+            true,
+            "bool_eq",
+            vec![param("a", Type::Bool), param("b", Type::Bool)],
+            Type::Bool,
+            vec![st(StmtKind::Return(bin(BinOp::Eq, var("a"), var("b"))))],
+        )]);
+        let leaf_eq_art = compile_to_object_artifact(&leaf_eq_prog).expect("bool_eq compile");
+        let leaf_eq_words = decode_words(&leaf_eq_art.code);
+        let expected_x9_norm = [
+            enc_and_u8(X9, X9),
+            enc_cmp_imm(X9, 0),
+            enc_cset(X9, COND_NE),
+        ];
+        let expected_x10_norm = [
+            enc_and_u8(X10, X10),
+            enc_cmp_imm(X10, 0),
+            enc_cset(X10, COND_NE),
+        ];
+        assert!(
+            leaf_eq_words.windows(3).any(|w| w == expected_x9_norm),
+            "leaf binop lhs bool param must normalize via 0xff mask + cset"
+        );
+        assert!(
+            leaf_eq_words.windows(3).any(|w| w == expected_x10_norm),
+            "leaf binop rhs bool param must normalize via 0xff mask + cset"
+        );
+
+        let mut params = vec![param("b0", Type::Bool)];
+        for i in 1..8 {
+            params.push(param(&format!("p{}", i), Type::I64));
+        }
+        params.push(param("b8_stack", Type::Bool));
+        params.push(param("u9_stack", Type::U8));
+        let frame_prog = empty_prog(vec![func(
+            true,
+            "many_bools",
+            params,
+            Type::I64,
+            vec![
+                st(StmtKind::Let {
+                    name: "r".to_string(),
+                    ownership: Ownership::Copy,
+                    ty: Type::I64,
+                    refinement: None,
+                    value: bin(
+                        BinOp::Add,
+                        bin(BinOp::Add, var("b0"), var("b8_stack")),
+                        var("u9_stack"),
+                    ),
+                }),
+                st(StmtKind::Return(var("r"))),
+            ],
+        )]);
+        let frame_art = compile_to_object_artifact(&frame_prog).expect("many_bools compile");
+        let frame_words = decode_words(&frame_art.code);
+        assert!(
+            frame_words.windows(3).any(|w| w == expected_x0_norm),
+            "register bool param (x0) must emit `and x0, x0, #0xff; cmp x0, #0; cset x0, ne`"
+        );
+        assert!(
+            frame_words.windows(3).any(|w| w == expected_x9_norm),
+            "stack-spilled bool param (loaded into x9) must emit `and x9, x9, #0xff; cmp x9, #0; cset x9, ne`"
+        );
+        assert!(
+            !frame_words.contains(&enc_str_uimm(X9, FP, 2)),
+            "stack-spilled bool param must NOT overwrite caller stack slot [FP + 16]"
+        );
+        assert!(
+            !frame_words.contains(&enc_str_uimm(X9, FP, 3)),
+            "stack-spilled u8 param must NOT overwrite caller stack slot [FP + 24]"
+        );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn test_native_macos_arm64_link_and_exec_end_to_end() {
+        let src = r#"
+            struct Pair { a: i64 = 10, b: i64 = 32 }
+            enum Msg {
+                Data(Slice<u8>) = 1,
+                Num(i64) = 2
+            }
+
+            pub fn make_pair(x: i64, y: i64) -> Pair {
+                ret Pair { a: x, b: y };
+            }
+
+            pub fn make_msg(k: i64) -> Msg {
+                if k == 1 { ret Msg::Data("WORD"); }
+                ret Msg::Num(99);
+            }
+
+            pub fn sum10(p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64, p6: i64, p7: i64, p8: i64, p9: i64) -> i64 {
+                ret p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+            }
+
+            pub fn all_ops(a: i64, b: i64, flag: bool) -> i64 {
+                let arith: i64 = (a / b) + (a % b);
+                let bits: i64 = ((a & b) | (1 << 3)) ^ (32 >> 2);
+                let mm: i64 = min(a, b) + max(a, b);
+                let wrap: i64 = wrapping_add(wrapping_sub(10, 3), wrapping_mul(2, 4));
+                let sc: bool = (!flag) && (a == 23 || (1 / 0) == 0);
+                if sc { ret arith + bits + mm + wrap; }
+                ret -1;
+            }
+
+            pub fn straddle_slice(p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64, p6: i64, s: Slice<u8>, p7: i64) -> Slice<u8> {
+                ret slice.sub(s, p0, p7);
+            }
+
+            pub fn large_frame_and_ops(x: i64, y: i64) -> i64 {
+                let big: [u8; 5000] = [3; 5000];
+                big[4999] = 7;
+                let p: Pair = make_pair(x, y);
+                let m: Msg = make_msg(1);
+                let mlen: i64 = match m {
+                    Msg::Data(d) => d.len,
+                    _ => 0
+                };
+                let s10: i64 = sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+                let sat: i64 = sat_sub(-9223372036854775807 - 1, 1) + sat_sub(10, 3);
+                ret p.a + p.b + big[0] + big[4999] + mlen + s10 + sat;
+            }
+        "#;
+        let tokens = word_ast::lexer::tokenize(src).expect("tokenize");
+        let mut parser = word_ast::parser::Parser::new(tokens);
+        let prog = parser.parse_program().expect("parse");
+
+        let obj_path = temp_path("_e2e.o");
+        let hdr_path = temp_path("_e2e.h");
+        let drv_path = temp_path("_e2e_drv.c");
+        let bin_path = temp_path("_e2e_bin");
+
+        compile_to_macho_arm64(&prog, ApplePlatform::MacOS, &obj_path).expect("compile macho");
+        let hdr = generate_c_header(&prog, "e2e_h");
+        fs::write(&hdr_path, &hdr).expect("write hdr");
+        fs::write(
+            &drv_path,
+            format!(
+                "#include <stdio.h>\n#include <string.h>\n#include \"{}\"\nint main(void) {{\n  Pair out = {{0, 0}};\n  Pair* p = make_pair(&out, 11, 22);\n  if (p != &out || out.a != 11 || out.b != 22) return 1;\n  int64_t r = large_frame_and_ops(10, 20);\n  if (r != 106) {{ fprintf(stderr, \"got %lld\\n\", (long long)r); return 2; }}\n  int64_t ops = all_ops(23, 5, false);\n  if (ops != 55) {{ fprintf(stderr, \"ops got %lld\\n\", (long long)ops); return 3; }}\n  const char* msg = \"ABCDEF\";\n  word_slice_t in_s = {{ msg, 6 }};\n  word_slice_t sub = straddle_slice(1, 0, 0, 0, 0, 0, 0, in_s, 5);\n  if (sub.len != 4 || memcmp(sub.ptr, \"BCDE\", 4) != 0) return 4;\n  return 0;\n}}\n",
+                hdr_path
+            ),
+        )
+        .expect("write driver");
+
+        let cc_out = Command::new("/usr/bin/cc")
+            .args(["-std=c11", &drv_path, &obj_path, "-o", &bin_path])
+            .output()
+            .expect("link with cc");
+        assert!(
+            cc_out.status.success(),
+            "cc link failed:\n{}",
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+
+        let run_out = Command::new(&bin_path).output().expect("exec native arm64");
+        let _ = fs::remove_file(&obj_path);
+        let _ = fs::remove_file(&hdr_path);
+        let _ = fs::remove_file(&drv_path);
+        let _ = fs::remove_file(&bin_path);
+        assert!(
+            run_out.status.success(),
+            "native ARM64 execution failed (exit {:?}): {}",
+            run_out.status.code(),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+    }
+
+    #[test]
+    fn test_elf_arm64_compiles_os_examples() {
+        for path in [
+            "../../examples/http_loopback_demo.word",
+            "../../examples/v2_1_showcase.word",
+        ] {
+            let src = fs::read_to_string(path).expect(path);
+            let tokens = word_ast::lexer::tokenize(&src).expect("tokenize");
+            let mut parser = word_ast::parser::Parser::new(tokens);
+            let prog = parser.parse_program().expect("parse");
+            let elf1 = compile_to_elf_arm64_bytes(&prog)
+                .unwrap_or_else(|e| panic!("failed elf arm64 compile {}: {}", path, e));
+            let elf2 = compile_to_elf_arm64_bytes(&prog).expect("run 2");
+            assert_eq!(&elf1[0..4], b"\x7fELF");
+            assert_eq!(u16::from_le_bytes([elf1[18], elf1[19]]), EM_AARCH64);
+            assert_eq!(sha256(&elf1), sha256(&elf2), "determinism failed for {}", path);
+        }
+    }
+}

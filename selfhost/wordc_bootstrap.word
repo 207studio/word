@@ -734,6 +734,7 @@ fn emit_pop_arg_reg(st: i64, idx: i64) -> i64
 
 fn parse_intrinsic(st: i64, mod_h: i64, fn_h: i64, depth: i64) -> i64
   req depth >= 0 && depth < 64
+  dec (64 - depth) * 12
   eff { raw_mem }
 {
   if peek_kind(st) == 32 { advance(st) }
@@ -877,6 +878,7 @@ fn parse_intrinsic(st: i64, mod_h: i64, fn_h: i64, depth: i64) -> i64
 
 fn parse_atom(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 64
+  dec (64 - depth) * 12 + 1
   eff { raw_mem }
 {
   let k = peek_kind(st)
@@ -974,6 +976,7 @@ fn parse_atom(st: i64, depth: i64) -> i64
 
 fn parse_unary(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 64
+  dec (64 - depth) * 12 + 2
   eff { raw_mem }
 {
   let k = peek_kind(st)
@@ -1005,6 +1008,7 @@ fn parse_unary(st: i64, depth: i64) -> i64
 
 fn parse_mul(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 64
+  dec (64 - depth) * 12 + 3
   eff { raw_mem }
 {
   parse_unary(st, depth)
@@ -1050,6 +1054,7 @@ fn parse_mul(st: i64, depth: i64) -> i64
 
 fn parse_add(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 64
+  dec (64 - depth) * 12 + 4
   eff { raw_mem }
 {
   parse_mul(st, depth)
@@ -1083,6 +1088,7 @@ fn parse_add(st: i64, depth: i64) -> i64
 
 fn parse_shift(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 64
+  dec (64 - depth) * 12 + 5
   eff { raw_mem }
 {
   parse_add(st, depth)
@@ -1111,6 +1117,7 @@ fn parse_shift(st: i64, depth: i64) -> i64
 
 fn parse_bitand(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 64
+  dec (64 - depth) * 12 + 6
   eff { raw_mem }
 {
   parse_shift(st, depth)
@@ -1137,6 +1144,7 @@ fn parse_bitand(st: i64, depth: i64) -> i64
 
 fn parse_bitxor(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 64
+  dec (64 - depth) * 12 + 7
   eff { raw_mem }
 {
   parse_bitand(st, depth)
@@ -1163,6 +1171,7 @@ fn parse_bitxor(st: i64, depth: i64) -> i64
 
 fn parse_bitor(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 64
+  dec (64 - depth) * 12 + 8
   eff { raw_mem }
 {
   parse_bitxor(st, depth)
@@ -1189,6 +1198,7 @@ fn parse_bitor(st: i64, depth: i64) -> i64
 
 fn parse_cmp(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 64
+  dec (64 - depth) * 12 + 9
   eff { raw_mem }
 {
   parse_bitor(st, depth)
@@ -1222,6 +1232,7 @@ fn parse_cmp(st: i64, depth: i64) -> i64
 
 fn parse_and(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 64
+  dec (64 - depth) * 12 + 10
   eff { raw_mem }
 {
   parse_cmp(st, depth)
@@ -1260,6 +1271,7 @@ fn parse_and(st: i64, depth: i64) -> i64
 
 fn parse_or(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 64
+  dec (64 - depth) * 12 + 11
   eff { raw_mem }
 {
   parse_and(st, depth)
@@ -1310,6 +1322,7 @@ fn parse_or(st: i64, depth: i64) -> i64
 
 fn parse_if(st: i64, depth: i64) -> i64
   req depth >= 0 && depth < 32
+  dec (32 - depth) * 2
   eff { raw_mem }
 {
   advance(st) // skip `if`
@@ -1353,6 +1366,7 @@ fn parse_if(st: i64, depth: i64) -> i64
 
 fn parse_block(st: i64, depth: i64) -> i64
   req depth >= 0 && depth <= 32
+  dec (32 - depth) * 2 + 1
   eff { raw_mem }
 {
   let guard = 0

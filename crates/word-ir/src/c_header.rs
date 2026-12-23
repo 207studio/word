@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
 
-use crate::{build_scalar_enum_map, eval_program_consts, ConstEnv};
+use crate::layout::{build_scalar_enum_map, eval_program_consts, ConstEnv};
 
 /// Generates a deterministic C11/C++ ABI header for all exported (`pub`) items
 /// and `main` (if present) in `prog`.
@@ -204,7 +204,17 @@ pub fn generate_c_header(prog: &Program, guard_name: &str) -> String {
         } else {
             param_list.join(", ")
         };
-        out.push_str(&format!("{} {}({});\n", ret_str, f.name, params_str));
+        if f.name == "main"
+            && f.params.is_empty()
+            && !is_aggregate_return_type(&f.ret_ty, &payload_enums)
+        {
+            out.push_str(&format!(
+                "int main(void); /* WORD ABI: {} main(void); */\n",
+                ret_str
+            ));
+        } else {
+            out.push_str(&format!("{} {}({});\n", ret_str, f.name, params_str));
+        }
     }
 
     out.push_str("\n#ifdef __cplusplus\n");
@@ -547,5 +557,65 @@ fn format_elem_c_type(ty: &Type) -> String {
         Type::Slice(_) => "word_slice_t".to_string(),
         Type::Struct(s) | Type::Enum(s) => s.clone(),
         Type::Array(inner, _) | Type::NamedArray(inner, _) => format_elem_c_type(inner),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_c_header;
+    use std::fs;
+    use std::process::Command;
+    use word_ast::{lexer, parser};
+
+    #[test]
+    fn test_main_prototype_is_c11_compliant_under_cc() {
+        let src = r#"
+            pub fn helper(x: i64) -> i64 {
+                ret x + 1;
+            }
+            pub fn main() -> i64 {
+                ret helper(41);
+            }
+        "#;
+        let tokens = lexer::tokenize(src).expect("tokenize");
+        let mut p = parser::Parser::new(tokens);
+        let prog = p.parse_program().expect("parse");
+
+        let hdr = generate_c_header(&prog, "main_c11_test_h");
+        assert!(hdr.contains("int main(void);"));
+        assert!(hdr.contains("int64_t helper(int64_t x);"));
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let hdr_path = dir.join(format!("word_c_header_main_{}.h", pid));
+        let c_path = dir.join(format!("word_c_header_main_{}.c", pid));
+        fs::write(&hdr_path, &hdr).expect("write header");
+        fs::write(
+            &c_path,
+            format!(
+                "#include \"{}\"\nint _word_main_hdr_ok = 1;\n",
+                hdr_path.display()
+            ),
+        )
+        .expect("write c probe");
+        let cc_out = Command::new("cc")
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsyntax-only",
+                c_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke cc");
+        let _ = fs::remove_file(&hdr_path);
+        let _ = fs::remove_file(&c_path);
+        assert!(
+            cc_out.status.success(),
+            "C11 header syntax check failed:\n{}\nHeader:\n{}",
+            String::from_utf8_lossy(&cc_out.stderr),
+            hdr
+        );
     }
 }

@@ -1,0 +1,381 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use word_ast::ast::{Expr, Ownership, Type};
+use word_smt::{Formula, LinExpr};
+use crate::MAX_SLICE_LEN;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConstVal {
+    Int(i64),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConstEvalMark {
+    Visiting,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResourceStatus {
+    Live(String),
+    Consumed(usize),
+}
+
+impl ResourceStatus {
+    /// Line-agnostic linear state comparison (DX #3): two `Consumed(_)` states match
+    /// regardless of which source line consumed the resource in each branch.
+    pub(crate) fn same_state(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ResourceStatus::Live(a), ResourceStatus::Live(b)) => a == b,
+            (ResourceStatus::Consumed(_), ResourceStatus::Consumed(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExprInfo {
+    pub(crate) lin: Option<LinExpr>,
+    pub(crate) ty: Option<Type>,
+    pub(crate) slice_len: Option<LinExpr>,
+    pub(crate) is_view: bool,
+    /// Relative field paths within a returned/evaluated struct that hold a read-only `view` slice.
+    pub(crate) ro_struct_fields: BTreeSet<String>,
+    /// Relative field paths within a returned struct expression (e.g. from a call) -> fresh SSA var.
+    pub(crate) struct_field_ssas: BTreeMap<String, String>,
+    /// Backing `mem.alloc` buffer variable(s) from which this slice expression was derived.
+    pub(crate) buf_origins: BTreeSet<String>,
+    /// True if this slice expression derives from a buffer that has already been freed (or may be freed).
+    pub(crate) is_freed_slice: bool,
+    /// True if this slice/enum expression derives from a local stack array (`slice.from_array`).
+    pub(crate) is_stack_slice: bool,
+    /// Relative field paths within a struct expression holding a stack-backed slice.
+    pub(crate) stack_struct_fields: BTreeSet<String>,
+}
+
+impl ExprInfo {
+    pub(crate) fn none() -> Self {
+        Self {
+            lin: None,
+            ty: None,
+            slice_len: None,
+            is_view: false,
+            ro_struct_fields: BTreeSet::new(),
+            struct_field_ssas: BTreeMap::new(),
+            buf_origins: BTreeSet::new(),
+            is_freed_slice: false,
+            is_stack_slice: false,
+            stack_struct_fields: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn with_lin(lin: LinExpr, ty: Type) -> Self {
+        Self {
+            lin: Some(lin),
+            ty: Some(ty),
+            slice_len: None,
+            is_view: false,
+            ro_struct_fields: BTreeSet::new(),
+            struct_field_ssas: BTreeMap::new(),
+            buf_origins: BTreeSet::new(),
+            is_freed_slice: false,
+            is_stack_slice: false,
+            stack_struct_fields: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn with_ty(ty: Type) -> Self {
+        Self {
+            lin: None,
+            ty: Some(ty),
+            slice_len: None,
+            is_view: false,
+            ro_struct_fields: BTreeSet::new(),
+            struct_field_ssas: BTreeMap::new(),
+            buf_origins: BTreeSet::new(),
+            is_freed_slice: false,
+            is_stack_slice: false,
+            stack_struct_fields: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VerifyState {
+    pub(crate) ssa_map: HashMap<String, String>,
+    pub(crate) var_types: HashMap<String, Type>,
+    pub(crate) var_ownership: HashMap<String, Ownership>,
+    /// Tracks keys in `ssa_map` that represent `Slice<T>` lengths (`*.len`) so merges/havocs
+    /// preserve `0 <= len <= MAX_SLICE_LEN`.
+    pub(crate) slice_len_keys: HashSet<String>,
+    /// Tracks struct field paths (e.g. `pkt.data`) initialized/assigned from a read-only `view` slice
+    /// so storing a `view Slice<T>` in a struct cannot launder mutability.
+    pub(crate) view_fields: HashSet<String>,
+    /// Tracks enum variables carrying a read-only (`view`/`.rodata`) slice payload (directly or
+    /// via a struct/nested enum/function return) to prevent mutability laundering via `match`.
+    pub(crate) ro_enum_vars: HashSet<String>,
+    pub(crate) buf_caps: HashMap<String, LinExpr>,
+    /// Maps slice variables / field paths to the backing buffer variable(s) they derive from.
+    pub(crate) slice_buf_origin: BTreeMap<String, BTreeSet<String>>,
+    /// Buffer variables that have been freed (or possibly freed along a branch/loop).
+    pub(crate) freed_bufs: BTreeSet<String>,
+    /// Slice variables / field paths invalidated because a backing buffer was freed.
+    pub(crate) freed_slices: BTreeSet<String>,
+    /// Slice/enum variables & struct field paths backed by a local stack array (`slice.from_array`).
+    pub(crate) stack_slices: BTreeSet<String>,
+    /// Entry termination measure `dec` for the current function (for recursive call verification).
+    pub(crate) fn_dec_entry: Option<LinExpr>,
+    pub(crate) argc_ssa: Option<String>,
+    pub(crate) linear_state: HashMap<String, (String, Ownership, ResourceStatus)>,
+    pub(crate) path_conds: Vec<Formula>,
+    pub(crate) break_states: Vec<BreakExitState>,
+    pub(crate) active_loop_invs: Vec<Vec<Expr>>,
+    pub(crate) ssa_counter: usize,
+    pub(crate) proven_obligations: usize,
+    pub(crate) eliminated_bounds_checks: usize,
+    pub(crate) eliminated_div_checks: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BreakExitState {
+    pub(crate) linear_state: HashMap<String, (String, Ownership, ResourceStatus)>,
+    pub(crate) view_vars: BTreeSet<String>,
+    pub(crate) view_fields: BTreeSet<String>,
+    pub(crate) ro_enum_vars: BTreeSet<String>,
+    pub(crate) freed_bufs: BTreeSet<String>,
+    pub(crate) freed_slices: BTreeSet<String>,
+    pub(crate) stack_slices: BTreeSet<String>,
+    pub(crate) slice_buf_origin: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl VerifyState {
+    pub(crate) fn new() -> Self {
+        Self {
+            ssa_map: HashMap::new(),
+            var_types: HashMap::new(),
+            var_ownership: HashMap::new(),
+            slice_len_keys: HashSet::new(),
+            view_fields: HashSet::new(),
+            ro_enum_vars: HashSet::new(),
+            buf_caps: HashMap::new(),
+            slice_buf_origin: BTreeMap::new(),
+            freed_bufs: BTreeSet::new(),
+            freed_slices: BTreeSet::new(),
+            stack_slices: BTreeSet::new(),
+            fn_dec_entry: None,
+            argc_ssa: None,
+            linear_state: HashMap::new(),
+            path_conds: Vec::new(),
+            break_states: Vec::new(),
+            active_loop_invs: Vec::new(),
+            ssa_counter: 0,
+            proven_obligations: 0,
+            eliminated_bounds_checks: 0,
+            eliminated_div_checks: 0,
+        }
+    }
+
+    pub(crate) fn fresh(&mut self, base: &str) -> String {
+        self.ssa_counter += 1;
+        format!("{}#{}", base, self.ssa_counter)
+    }
+
+    pub(crate) fn current_ssa(&self, var: &str) -> String {
+        self.ssa_map
+            .get(var)
+            .cloned()
+            .unwrap_or_else(|| var.to_string())
+    }
+
+    pub(crate) fn mark_buf_freed(&mut self, buf: &str) {
+        self.buf_caps.remove(buf);
+        self.freed_bufs.insert(buf.to_string());
+        let derived: Vec<String> = self
+            .slice_buf_origin
+            .iter()
+            .filter_map(|(slice_key, origins)| {
+                if origins.contains(buf) {
+                    Some(slice_key.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for sk in derived {
+            self.freed_slices.insert(sk);
+        }
+    }
+
+    pub(crate) fn is_slice_freed(&self, key: &str) -> bool {
+        if self.freed_slices.contains(key) {
+            return true;
+        }
+        if let Some(origins) = self.slice_buf_origin.get(key) {
+            if origins.iter().any(|b| self.freed_bufs.contains(b)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn clear_struct_prefix_meta(&mut self, prefix: &str) {
+        let dot = format!("{}.", prefix);
+        self.view_fields
+            .retain(|k| k != prefix && !k.starts_with(&dot));
+        self.slice_buf_origin
+            .retain(|k, _| k != prefix && !k.starts_with(&dot));
+        self.freed_slices
+            .retain(|k| k != prefix && !k.starts_with(&dot));
+        self.stack_slices
+            .retain(|k| k != prefix && !k.starts_with(&dot));
+    }
+
+    pub(crate) fn collect_struct_stack_fields(&self, prefix: &str) -> BTreeSet<String> {
+        let dot = format!("{}.", prefix);
+        let mut out = BTreeSet::new();
+        for k in &self.stack_slices {
+            if let Some(rel) = k.strip_prefix(&dot) {
+                out.insert(rel.to_string());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn collect_struct_ro_fields(&self, prefix: &str) -> BTreeSet<String> {
+        let dot = format!("{}.", prefix);
+        let mut out = BTreeSet::new();
+        for k in &self.view_fields {
+            if let Some(rel) = k.strip_prefix(&dot) {
+                out.insert(rel.to_string());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn collect_struct_buf_origins(&self, prefix: &str) -> (BTreeSet<String>, bool) {
+        let dot = format!("{}.", prefix);
+        let mut origins = BTreeSet::new();
+        let mut freed = false;
+        for (k, origs) in &self.slice_buf_origin {
+            if k == prefix || k.starts_with(&dot) {
+                for b in origs {
+                    if self.freed_bufs.contains(b) {
+                        freed = true;
+                    }
+                    origins.insert(b.clone());
+                }
+            }
+        }
+        for k in &self.freed_slices {
+            if k == prefix || k.starts_with(&dot) {
+                freed = true;
+            }
+        }
+        (origins, freed)
+    }
+
+    pub(crate) fn snapshot_break_state(&self) -> BreakExitState {
+        let view_vars: BTreeSet<String> = self
+            .var_ownership
+            .iter()
+            .filter_map(|(k, o)| if *o == Ownership::View { Some(k.clone()) } else { None })
+            .collect();
+        BreakExitState {
+            linear_state: self.linear_state.clone(),
+            view_vars,
+            view_fields: self.view_fields.iter().cloned().collect(),
+            ro_enum_vars: self.ro_enum_vars.iter().cloned().collect(),
+            freed_bufs: self.freed_bufs.clone(),
+            freed_slices: self.freed_slices.clone(),
+            stack_slices: self.stack_slices.clone(),
+            slice_buf_origin: self.slice_buf_origin.clone(),
+        }
+    }
+
+    pub(crate) fn restore_shadowed_var(&mut self, outer: &VerifyState, bname: &str) {
+        let dot = format!("{}.", bname);
+        self.ssa_map.retain(|k, _| k != bname && !k.starts_with(&dot));
+        for (k, v) in &outer.ssa_map {
+            if k == bname || k.starts_with(&dot) {
+                self.ssa_map.insert(k.clone(), v.clone());
+            }
+        }
+        self.var_types.remove(bname);
+        if let Some(t) = outer.var_types.get(bname) {
+            self.var_types.insert(bname.to_string(), t.clone());
+        }
+        self.var_ownership.remove(bname);
+        if let Some(o) = outer.var_ownership.get(bname) {
+            self.var_ownership.insert(bname.to_string(), *o);
+        }
+        self.ro_enum_vars.remove(bname);
+        if outer.ro_enum_vars.contains(bname) {
+            self.ro_enum_vars.insert(bname.to_string());
+        }
+        self.view_fields.retain(|k| k != bname && !k.starts_with(&dot));
+        for k in &outer.view_fields {
+            if k == bname || k.starts_with(&dot) {
+                self.view_fields.insert(k.clone());
+            }
+        }
+        self.slice_len_keys.retain(|k| k != bname && !k.starts_with(&dot));
+        for k in &outer.slice_len_keys {
+            if k == bname || k.starts_with(&dot) {
+                self.slice_len_keys.insert(k.clone());
+            }
+        }
+        self.buf_caps.remove(bname);
+        if let Some(c) = outer.buf_caps.get(bname) {
+            self.buf_caps.insert(bname.to_string(), c.clone());
+        }
+        self.freed_bufs.remove(bname);
+        if outer.freed_bufs.contains(bname) {
+            self.freed_bufs.insert(bname.to_string());
+        }
+        self.slice_buf_origin
+            .retain(|k, _| k != bname && !k.starts_with(&dot));
+        for (k, v) in &outer.slice_buf_origin {
+            if k == bname || k.starts_with(&dot) {
+                self.slice_buf_origin.insert(k.clone(), v.clone());
+            }
+        }
+        self.freed_slices.retain(|k| k != bname && !k.starts_with(&dot));
+        for k in &outer.freed_slices {
+            if k == bname || k.starts_with(&dot) {
+                self.freed_slices.insert(k.clone());
+            }
+        }
+        self.stack_slices.retain(|k| k != bname && !k.starts_with(&dot));
+        for k in &outer.stack_slices {
+            if k == bname || k.starts_with(&dot) {
+                self.stack_slices.insert(k.clone());
+            }
+        }
+        self.linear_state.remove(bname);
+        if let Some(l) = outer.linear_state.get(bname) {
+            self.linear_state.insert(bname.to_string(), l.clone());
+        }
+    }
+
+    pub(crate) fn assume_i64_range(&mut self, var: &str) {
+        self.path_conds
+            .push(Formula::ge(LinExpr::var(var), LinExpr::constant(i64::MIN as i128)));
+        self.path_conds
+            .push(Formula::le(LinExpr::var(var), LinExpr::constant(i64::MAX as i128)));
+    }
+
+    pub(crate) fn assume_u8_range(&mut self, var: &str) {
+        self.path_conds
+            .push(Formula::ge(LinExpr::var(var), LinExpr::constant(0)));
+        self.path_conds
+            .push(Formula::le(LinExpr::var(var), LinExpr::constant(255)));
+    }
+
+    pub(crate) fn assume_slice_len_range(&mut self, var: &str) {
+        self.path_conds
+            .push(Formula::ge(LinExpr::var(var), LinExpr::constant(0)));
+        self.path_conds
+            .push(Formula::le(LinExpr::var(var), LinExpr::constant(MAX_SLICE_LEN)));
+    }
+}
+

@@ -1825,3 +1825,229 @@ fn test_bin_dep_main_and_call_fn_vis_and_toml_line_numbers() {
     assert_eq!(err_dup_key.line, Some(3));
 }
 
+#[test]
+fn test_phase1_builtin_os_handles_and_fn_dec_resolution() {
+    let td = TempDir::new("phase1_handles_and_dec");
+    td.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    td.write(
+        "crates/sys-lib/Word.toml",
+        "[package]\nname = \"sys-lib\"\n",
+    );
+    td.write(
+        "crates/sys-lib/src/lib.word",
+        r#"
+pub const DEC_BASE: i64 = 10;
+pub const DEAD_CONST: i64 = 999;
+
+pub fn countdown(n: i64) -> i64
+    req n >= 0
+    dec n + DEC_BASE
+{
+    if n == 0 {
+        ret 0;
+    }
+    ret countdown(n - 1);
+}
+
+pub fn inspect_file(view f: File@Open) -> i64 {
+    ret 1;
+}
+
+pub fn inspect_listener(view l: TcpListener@Open) -> i64 {
+    ret 2;
+}
+
+pub fn inspect_stream(view s: TcpStream@Open) -> i64 {
+    ret 3;
+}
+
+pub fn open_file_res() -> FileResult
+    eff { fs }
+{
+    ret fs.open("/tmp/word_phase1_test", 0, 0);
+}
+
+pub fn listen_res(port: i64) -> TcpListenerResult
+    eff { net }
+{
+    ret net.tcp_listen(port);
+}
+
+pub fn connect_res(port: i64) -> TcpStreamResult
+    eff { net }
+{
+    ret net.tcp_connect(2130706433, port);
+}
+"#,
+    );
+
+    td.write(
+        "crates/app-bin/Word.toml",
+        "[package]\nname = \"app-bin\"\nkind = \"bin\"\ndeps = [\"sys-lib\"]\n",
+    );
+    td.write(
+        "crates/app-bin/src/main.word",
+        r#"
+fn inspect_all(view f: File@Open, view l: TcpListener@Open, view s: TcpStream@Open) -> i64 {
+    ret sys_lib::inspect_file(f) + sys_lib::inspect_listener(l) + sys_lib::inspect_stream(s);
+}
+
+fn main() -> i64
+    eff { fs, net }
+{
+    let c: i64 = sys_lib::countdown(3);
+    let direct_fs: i64 = match fs.open("/tmp/word_phase1_direct", 0, 0) {
+        FileResult::Ok(f) => {
+            let v: i64 = sys_lib::inspect_file(f);
+            let _ = fs.close(f);
+            v
+        },
+        FileResult::Err(_) => 0
+    };
+    let cross_res: i64 = match sys_lib::open_file_res() {
+        FileResult::Ok(f) => {
+            let r1: i64 = match sys_lib::listen_res(19990) {
+                TcpListenerResult::Ok(l) => {
+                    let r2: i64 = match sys_lib::connect_res(19990) {
+                        TcpStreamResult::Ok(s) => {
+                            let total: i64 = inspect_all(f, l, s);
+                            let _ = net.close(s);
+                            total
+                        },
+                        TcpStreamResult::Err(_) => 0
+                    };
+                    let _ = net.close(l);
+                    r2
+                },
+                TcpListenerResult::Err(_) => 0
+            };
+            let _ = fs.close(f);
+            r1
+        },
+        FileResult::Err(_) => 0
+    };
+    ret c + direct_fs + cross_res;
+}
+"#,
+    );
+
+    let ws = ResolvedWorkspace::load(td.path())
+        .expect("workspace with fn dec and built-in OS handles should resolve");
+    let mut linked = ws
+        .linked_program("app-bin", "linux-x64")
+        .expect("linked_program should succeed");
+
+    let countdown = linked
+        .functions
+        .iter()
+        .find(|f| f.name == "sys_lib__countdown")
+        .expect("sys_lib__countdown");
+    match countdown.decreases.as_ref().expect("decreases clause") {
+        word_ast::ast::Expr {
+            kind: ExprKind::BinOp(word_ast::ast::BinOp::Add, lhs, rhs),
+            ..
+        } => {
+            assert!(matches!(&lhs.kind, ExprKind::Var(v) if v == "n"));
+            assert!(matches!(&rhs.kind, ExprKind::Var(v) if v == "sys_lib__DEC_BASE"));
+        }
+        other => panic!("unexpected resolved decreases expr: {:?}", other),
+    }
+
+    let open_fn = linked
+        .functions
+        .iter()
+        .find(|f| f.name == "sys_lib__open_file_res")
+        .expect("sys_lib__open_file_res");
+    assert_eq!(open_fn.ret_ty, Type::Enum("FileResult".to_string()));
+
+    let listen_fn = linked
+        .functions
+        .iter()
+        .find(|f| f.name == "sys_lib__listen_res")
+        .expect("sys_lib__listen_res");
+    assert_eq!(
+        listen_fn.ret_ty,
+        Type::Enum("TcpListenerResult".to_string())
+    );
+
+    let connect_fn = linked
+        .functions
+        .iter()
+        .find(|f| f.name == "sys_lib__connect_res")
+        .expect("sys_lib__connect_res");
+    assert_eq!(
+        connect_fn.ret_ty,
+        Type::Enum("TcpStreamResult".to_string())
+    );
+
+    let inspect_all = linked
+        .functions
+        .iter()
+        .find(|f| f.name == "app_bin__inspect_all")
+        .expect("app_bin__inspect_all");
+    assert_eq!(
+        inspect_all.params[0].ty,
+        Type::Resource {
+            name: "File".to_string(),
+            state: "Open".to_string(),
+        }
+    );
+    assert_eq!(
+        inspect_all.params[1].ty,
+        Type::Resource {
+            name: "TcpListener".to_string(),
+            state: "Open".to_string(),
+        }
+    );
+    assert_eq!(
+        inspect_all.params[2].ty,
+        Type::Resource {
+            name: "TcpStream".to_string(),
+            state: "Open".to_string(),
+        }
+    );
+
+    let main_fn = linked
+        .functions
+        .iter()
+        .find(|f| f.name == "main")
+        .expect("main");
+    match &main_fn.body[1].kind {
+        StmtKind::LetMatch {
+            scrutinee, arms, ..
+        } => {
+            assert!(matches!(
+                &scrutinee.kind,
+                ExprKind::Call { callee, .. } if callee == "fs.open"
+            ));
+            assert!(matches!(
+                &arms[0].pattern.as_ref().expect("Ok pattern").kind,
+                ExprKind::EnumVariant { enum_name, variant, .. }
+                    if enum_name == "FileResult" && variant == "Ok"
+            ));
+            assert!(matches!(
+                &arms[1].pattern.as_ref().expect("Err pattern").kind,
+                ExprKind::EnumVariant { enum_name, variant, .. }
+                    if enum_name == "FileResult" && variant == "Err"
+            ));
+        }
+        other => panic!("expected LetMatch on fs.open, got {:?}", other),
+    }
+
+    let stats = eliminate_dead_code(&mut linked, &["main"]);
+    assert_eq!(stats.consts_after, 1);
+    assert_eq!(stats.consts_removed, 1);
+    assert!(linked.consts.iter().any(|c| c.name == "sys_lib__DEC_BASE"));
+    assert!(!linked.consts.iter().any(|c| c.name == "sys_lib__DEAD_CONST"));
+
+    let td_bad = TempDir::new("phase1_bad_os_handle");
+    td_bad.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    td_bad.write("crates/bad/Word.toml", "[package]\nname = \"bad\"\n");
+    td_bad.write(
+        "crates/bad/src/lib.word",
+        "pub fn bad_state(view f: File@Closed) -> i64 { ret 0; }\n",
+    );
+    let err_state = ResolvedWorkspace::load(td_bad.path()).unwrap_err();
+    assert_eq!(err_state.code, PkgErrorCode::UnresolvedSymbol);
+}
+

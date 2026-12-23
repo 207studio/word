@@ -243,15 +243,20 @@ fn main() -> i64 {
     assert_eq!(b.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&b.stderr));
     let b_out = String::from_utf8_lossy(&b.stdout);
     assert!(b_out.contains("\"status\": \"built\"") && b_out.contains("\"sha256\":"), "got: {}", b_out);
-    let run_elf = Command::new(&elf).status().expect("exec built elf");
-    assert_eq!(run_elf.code(), Some(42));
+    let elf_bytes = fs::read(&elf).expect("read built elf");
+    assert!(elf_bytes.starts_with(b"\x7fELF"), "expected ELF magic header");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let run_elf = Command::new(&elf).status().expect("exec built elf");
+        assert_eq!(run_elf.code(), Some(42));
 
-    // run
-    let r = Command::new(wordc_bin())
-        .args(["run", valid.to_str().unwrap(), "--no-cache"])
-        .output()
-        .expect("run wordc run");
-    assert_eq!(r.status.code(), Some(42));
+        // run
+        let r = Command::new(wordc_bin())
+            .args(["run", valid.to_str().unwrap(), "--no-cache"])
+            .output()
+            .expect("run wordc run");
+        assert_eq!(r.status.code(), Some(42));
+    }
 
     // inspect on directory with a broken file MUST exit 2 (fail-closed!)
     let bad_file = dir.join("broken.word");
@@ -394,10 +399,14 @@ fn test_ws_build_multi_target_fanout_and_dce() {
     assert!(out.contains("\"dce_removed_fns\": 1"), "expected unused_dead_helper removed by DCE, got: {}", out);
     assert!(out.contains("\"sha256\":"), "got: {}", out);
 
-    // Execute the compiled Linux PIE binary -> must exit 42!
     let elf_path = out_dir.join("uni-app");
-    let status = Command::new(&elf_path).status().expect("exec uni-app elf");
-    assert_eq!(status.code(), Some(42));
+    let elf_bytes = fs::read(&elf_path).expect("read uni-app elf");
+    assert!(elf_bytes.starts_with(b"\x7fELF"), "expected ELF magic header");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let status = Command::new(&elf_path).status().expect("exec uni-app elf");
+        assert_eq!(status.code(), Some(42));
+    }
 
     // Verify WASM magic header
     let wasm_bytes = fs::read(out_dir.join("uni-app.wasm")).expect("read uni-app.wasm");
@@ -1650,6 +1659,64 @@ pub fn id(x: i64) -> i64
         "expected C header in out.h.h, got:\n{}",
         hh_src
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ir_subcommand_outputs_verified_ssa_ir() {
+    let dir = temp_dir("ir_subcmd");
+    let valid = dir.join("ir_sample.word");
+    write_file(
+        &valid,
+        r#"pub fn add_pair(a: i64, b: i64) -> i64 {
+  ret a + b
+}
+
+pub fn main() -> i64 {
+  let x: i64 = 20 + 22
+  ret x
+}
+"#,
+    );
+
+    let opt = Command::new(wordc_bin())
+        .args(["ir", valid.to_str().unwrap()])
+        .output()
+        .expect("run wordc ir");
+    assert_eq!(
+        opt.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&opt.stderr)
+    );
+    let opt_out = String::from_utf8_lossy(&opt.stdout);
+    assert!(opt_out.contains("entry @main"), "got:\n{}", opt_out);
+    assert!(opt_out.contains("pub fn @add_pair("), "got:\n{}", opt_out);
+    assert!(opt_out.contains("pub fn @main() -> i64 [leaf_const_ret=42]"), "got:\n{}", opt_out);
+    assert!(opt_out.contains("bb0:"), "got:\n{}", opt_out);
+
+    let unopt = Command::new(wordc_bin())
+        .args(["ir", valid.to_str().unwrap(), "--no-opt"])
+        .output()
+        .expect("run wordc ir --no-opt");
+    assert_eq!(
+        unopt.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&unopt.stderr)
+    );
+    let unopt_out = String::from_utf8_lossy(&unopt.stdout);
+    assert!(unopt_out.contains("pub fn @main() -> i64 {"), "got:\n{}", unopt_out);
+    assert!(unopt_out.contains("add "), "expected unoptimized add inst, got:\n{}", unopt_out);
+
+    let invalid = dir.join("ir_invalid.word");
+    write_file(&invalid, "fn broken( { !!!");
+    let bad = Command::new(wordc_bin())
+        .args(["ir", invalid.to_str().unwrap()])
+        .output()
+        .expect("run wordc ir invalid");
+    assert_eq!(bad.status.code(), Some(1));
 
     let _ = fs::remove_dir_all(&dir);
 }

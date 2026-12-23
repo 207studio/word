@@ -49,8 +49,67 @@ impl Type {
     }
 
     pub fn is_linear(&self) -> bool {
-        matches!(self, Type::Resource { .. })
+        match self {
+            Type::Resource { .. } => true,
+            Type::Enum(name) => is_builtin_os_result_enum(name),
+            _ => false,
+        }
     }
+}
+
+pub fn is_builtin_os_resource(name: &str) -> bool {
+    matches!(name, "File" | "TcpListener" | "TcpStream")
+}
+
+pub fn is_builtin_os_result_enum(name: &str) -> bool {
+    matches!(name, "FileResult" | "TcpListenerResult" | "TcpStreamResult")
+}
+
+pub fn builtin_os_resources() -> Vec<ResourceDecl> {
+    let sp = Span::new(0, 0);
+    ["File", "TcpListener", "TcpStream"]
+        .iter()
+        .map(|name| ResourceDecl {
+            is_pub: true,
+            crate_name: String::new(),
+            name: (*name).to_string(),
+            states: vec!["Open".to_string()],
+            span: sp,
+        })
+        .collect()
+}
+
+pub fn builtin_os_result_enums() -> Vec<EnumDecl> {
+    let sp = Span::new(0, 0);
+    let specs = [
+        ("FileResult", "File"),
+        ("TcpListenerResult", "TcpListener"),
+        ("TcpStreamResult", "TcpStream"),
+    ];
+    specs
+        .iter()
+        .map(|(ename, rname)| EnumDecl {
+            is_pub: true,
+            crate_name: String::new(),
+            name: (*ename).to_string(),
+            variants: vec![
+                EnumVariantDecl {
+                    name: "Ok".to_string(),
+                    discriminant: 0,
+                    payload: Some(Type::Resource {
+                        name: (*rname).to_string(),
+                        state: "Open".to_string(),
+                    }),
+                },
+                EnumVariantDecl {
+                    name: "Err".to_string(),
+                    discriminant: 1,
+                    payload: Some(Type::I64),
+                },
+            ],
+            span: sp,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -151,6 +210,7 @@ pub struct FnDecl {
     pub effects: Vec<String>,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
+    pub decreases: Option<Expr>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }

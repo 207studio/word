@@ -199,6 +199,13 @@ pub fn contract_hash(f: &FnDecl) -> String {
         hash_expr(&mut h, ens, &ens_env);
     }
 
+    if let Some(dec) = &f.decreases {
+        h.write_bool(true);
+        hash_expr(&mut h, dec, &env);
+    } else {
+        h.write_bool(false);
+    }
+
     h.finish_hex()
 }
 
@@ -580,6 +587,9 @@ fn collect_fn_sig_refs(f: &FnDecl, refs: &mut SymbolRefs) {
     }
     for req in &f.requires {
         collect_expr_refs(req, &env, refs);
+    }
+    if let Some(dec) = &f.decreases {
+        collect_expr_refs(dec, &env, refs);
     }
     let mut ens_env = env;
     ens_env.insert("ret".to_string(), "$ret".to_string());
@@ -1802,6 +1812,7 @@ mod tests {
             effects: Vec::new(),
             requires: Vec::new(),
             ensures: vec![binop_expr(BinOp::Ge, var_expr("ret"), int_expr(0))],
+            decreases: None,
             body,
             span: sp(),
         }
@@ -2092,6 +2103,7 @@ mod tests {
             effects: Vec::new(),
             requires: Vec::new(),
             ensures: Vec::new(),
+            decreases: None,
             body: vec![
                 Stmt {
                     kind: StmtKind::Let {
@@ -2979,5 +2991,85 @@ mod tests {
         let cache = ProofCache::load("");
         assert_ne!(cache.path, "/proofs.db");
         assert_eq!(cache.path, "proofs.db");
+    }
+
+    #[test]
+    fn test_fn_decreases_affects_contract_and_proof_hash() {
+        let mut prog = empty_program();
+        prog.consts.push(ConstDecl {
+            is_pub: false,
+            crate_name: "term".to_string(),
+            name: "DEC_OFFSET".to_string(),
+            ty: Type::I64,
+            value: int_expr(1),
+            span: sp(),
+        });
+
+        let make_fn = |param_name: &str, decreases: Option<Expr>| {
+            let mut f = sample_fn(
+                "term",
+                true,
+                "countdown",
+                vec![Stmt {
+                    kind: StmtKind::Return(var_expr(param_name)),
+                    span: sp(),
+                }],
+            );
+            f.params[0].name = param_name.to_string();
+            f.decreases = decreases;
+            f
+        };
+
+        let f_none = make_fn("x", None);
+        let f_dec_x = make_fn("x", Some(var_expr("x")));
+        let f_dec_x_plus_1 = make_fn("x", Some(binop_expr(BinOp::Add, var_expr("x"), int_expr(1))));
+        let f_dec_renamed = make_fn("n", Some(var_expr("n")));
+        let f_dec_const = make_fn(
+            "x",
+            Some(binop_expr(BinOp::Add, var_expr("x"), var_expr("DEC_OFFSET"))),
+        );
+
+        let cap = cap_policy_hash(None);
+        let deps = BTreeMap::from([("core".to_string(), sha256_hex(b"abi-v1"))]);
+
+        assert_ne!(contract_hash(&f_none), contract_hash(&f_dec_x));
+        assert_ne!(contract_hash(&f_dec_x), contract_hash(&f_dec_x_plus_1));
+
+        assert_ne!(
+            proof_unit_hash(&f_none, &prog),
+            proof_unit_hash(&f_dec_x, &prog)
+        );
+        assert_ne!(
+            proof_unit_hash_v2(&f_none, &prog, "linux-x64", &cap, &deps),
+            proof_unit_hash_v2(&f_dec_x, &prog, "linux-x64", &cap, &deps)
+        );
+        assert_ne!(
+            proof_unit_hash_v2(&f_dec_x, &prog, "linux-x64", &cap, &deps),
+            proof_unit_hash_v2(&f_dec_x_plus_1, &prog, "linux-x64", &cap, &deps)
+        );
+
+        assert_eq!(contract_hash(&f_dec_x), contract_hash(&f_dec_renamed));
+        assert_eq!(
+            proof_unit_hash(&f_dec_x, &prog),
+            proof_unit_hash(&f_dec_renamed, &prog)
+        );
+        assert_eq!(
+            proof_unit_hash_v2(&f_dec_x, &prog, "linux-x64", &cap, &deps),
+            proof_unit_hash_v2(&f_dec_renamed, &prog, "linux-x64", &cap, &deps)
+        );
+
+        let mut prog_base = prog.clone();
+        prog_base.functions.push(f_dec_const.clone());
+        let mut prog_const_changed = prog_base.clone();
+        prog_const_changed.consts[0].value = int_expr(2);
+
+        assert_ne!(
+            proof_unit_hash_v2(&f_dec_const, &prog_base, "linux-x64", &cap, &deps),
+            proof_unit_hash_v2(&f_dec_const, &prog_const_changed, "linux-x64", &cap, &deps)
+        );
+        assert_ne!(
+            crate_abi_hash("term", &prog_base, &deps, None),
+            crate_abi_hash("term", &prog_const_changed, &deps, None)
+        );
     }
 }

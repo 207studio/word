@@ -33,6 +33,7 @@ fn usage() {
     eprintln!("  wordc verify         <file.word> [--target=<t>] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--release] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc run            <file.word> [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc ir             <file.word> [--no-opt]");
     eprintln!("  wordc inspect        <file.word|dir> [--format=agent|human]");
     eprintln!("  wordc parallel-check <base.word> <agent_a.word> <agent_b.word> [--format=agent|human]");
     eprintln!("  wordc parallel-merge <base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--format=agent|human]");
@@ -224,6 +225,10 @@ fn main() {
             cmd_inspect(&args[2..]);
             return;
         }
+        "ir" => {
+            cmd_ir(&args[2..]);
+            return;
+        }
         "verify" | "build" | "run" => {
             cmd_single_file(cmd, &args[2..]);
             return;
@@ -238,11 +243,77 @@ fn main() {
                 None,
                 None,
                 &format!("unknown command '{}'", other),
-                Some("supported commands: verify, build, run, inspect, parallel-check, parallel-merge, ws"),
+                Some("supported commands: verify, build, run, ir, inspect, parallel-check, parallel-merge, ws"),
             );
             process::exit(2);
         }
     }
+}
+
+fn cmd_ir(args: &[String]) {
+    let mut file: Option<String> = None;
+    let mut no_opt = false;
+
+    for arg in args {
+        if arg == "--no-opt" {
+            no_opt = true;
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown flag '{}' for `ir`", arg);
+            eprintln!("usage: wordc ir <file.word> [--no-opt]");
+            process::exit(2);
+        } else if file.is_none() {
+            file = Some(arg.clone());
+        } else {
+            eprintln!("error: unexpected positional argument '{}' for `ir`", arg);
+            eprintln!("usage: wordc ir <file.word> [--no-opt]");
+            process::exit(2);
+        }
+    }
+
+    let file = match file {
+        Some(f) => f,
+        None => {
+            eprintln!("error: missing `<file.word>` argument for `ir`");
+            eprintln!("usage: wordc ir <file.word> [--no-opt]");
+            process::exit(2);
+        }
+    };
+
+    let (program, _source_map) = match load_program_with_imports(&file) {
+        Ok(p) => p,
+        Err(LoadError::Parse(msg)) | Err(LoadError::Io(msg)) => {
+            eprintln!("error: {}", msg);
+            process::exit(1);
+        }
+    };
+
+    let mut module = match word_ir::lower_program(
+        &program,
+        word_ir::LowerOptions {
+            keep_pub_exports: true,
+        },
+    ) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("error: word-ir lowering failed: {}", msg);
+            process::exit(1);
+        }
+    };
+
+    if let Err(errs) = word_ir::verify_module(&module) {
+        eprintln!("error: word-ir pre-opt verify failed:\n{}", errs.join("\n"));
+        process::exit(1);
+    }
+
+    if !no_opt {
+        word_ir::optimize_module(&mut module);
+        if let Err(errs) = word_ir::verify_module(&module) {
+            eprintln!("error: word-ir post-opt verify failed:\n{}", errs.join("\n"));
+            process::exit(1);
+        }
+    }
+
+    print!("{}", word_ir::format_module(&module));
 }
 
 fn cmd_parallel(cmd: &str, args: &[String]) {

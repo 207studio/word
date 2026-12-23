@@ -1,0 +1,543 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use word_ast::ast::*;
+use word_smt::{prove_implication, Formula, LinExpr, ProveErr};
+use crate::cap::fn_canonical_key;
+use crate::state::{ConstVal, VerifyState};
+use crate::summary::{field_path, scan_stmts_loop_uaf_escape, RoSummaryCtx};
+use crate::Verifier;
+
+impl<'a> Verifier<'a> {
+    pub(crate) fn require_effect(&mut self, f: &FnDecl, eff: &str, callee: &str, span: &Span) {
+        let declared = f.effects.iter().any(|e| e == eff || (eff == "io" && e == "io.out"));
+        if !declared {
+            self.emit_fn_diag(
+                f,
+                "E_EFFECT_DENIED",
+                span,
+                format!(
+                    "undeclared capability effect: '{}' requires `eff {{ {} }}`, but '{}' only declares `eff {{ {} }}`",
+                    callee, eff, f.name, f.effects.join(", ")
+                ),
+                Some(format!("eff {{ {} }}", eff)),
+                None,
+                format!("add `eff {{ {} }}` to `{}` signature or keep function pure", eff, f.name),
+            );
+            // Also check crate capability budget if undeclared effect would exceed crate policy
+            self.check_crate_cap_budget(f, eff, Some(callee), span);
+        }
+    }
+
+    pub(crate) fn check_obligation(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        goal: &Formula,
+        code: &'static str,
+        msg: &str,
+        violated: Option<String>,
+        span: &Span,
+        hint: &str,
+    ) -> bool {
+        match prove_implication(&st.path_conds, goal) {
+            Ok(()) => {
+                st.proven_obligations += 1;
+                true
+            }
+            Err(ProveErr::Counterexample(raw_model)) => {
+                let mut clean_ce = BTreeMap::new();
+                for p in &f.params {
+                    if let Some(&v) = raw_model.get(&p.name) {
+                        clean_ce.insert(p.name.clone(), v);
+                    }
+                    let plen = format!("{}.len", p.name);
+                    if let Some(&v) = raw_model.get(&plen) {
+                        clean_ce.insert(plen, v);
+                    }
+                }
+                for (src_name, ssa_name) in &st.ssa_map {
+                    if let Some(&v) = raw_model.get(ssa_name) {
+                        clean_ce.insert(src_name.clone(), v);
+                    }
+                }
+                if clean_ce.is_empty() {
+                    clean_ce = raw_model;
+                }
+                self.emit_fn_diag(
+                    f,
+                    code,
+                    span,
+                    msg.to_string(),
+                    violated,
+                    Some(clean_ce),
+                    hint.to_string(),
+                );
+                false
+            }
+            Err(ProveErr::Unknown(reason)) => {
+                self.emit_fn_diag(
+                    f,
+                    "E_PROOF_UNKNOWN",
+                    span,
+                    format!("{} (solver returned Unknown: {})", msg, reason),
+                    violated,
+                    None,
+                    "simplify constraint or split into smaller verified helper functions".to_string(),
+                );
+                false
+            }
+        }
+    }
+
+    pub(crate) fn expr_to_lin(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<LinExpr> {
+        match &e.kind {
+            ExprKind::Int(n) => Some(LinExpr::constant(*n as i128)),
+            ExprKind::Bool(b) => Some(LinExpr::constant(if *b { 1 } else { 0 })),
+            ExprKind::EnumVariant { enum_name, variant, .. } => {
+                let tag = self.enums.get(enum_name)?.get(variant)?.discriminant;
+                Some(LinExpr::constant(tag as i128))
+            }
+            ExprKind::FieldAccess(_, _) => {
+                if let Some(key) = field_path(e) {
+                    if let Some(s) = subst.get(&key) {
+                        return Some(s.clone());
+                    }
+                    return Some(LinExpr::var(st.current_ssa(&key)));
+                }
+                None
+            }
+            ExprKind::Call { callee, args } => {
+                if callee == "slice.len" && args.len() == 1 {
+                    if let Some(path) = field_path(&args[0]) {
+                        let key = format!("{}.len", path);
+                        if let Some(s) = subst.get(&key) {
+                            return Some(s.clone());
+                        }
+                        return Some(LinExpr::var(st.current_ssa(&key)));
+                    }
+                    if let ExprKind::Str(s) = &args[0].kind {
+                        return Some(LinExpr::constant(s.len() as i128));
+                    }
+                } else if callee == "str.len" && args.len() == 1 {
+                    if let ExprKind::Str(s) = &args[0].kind {
+                        return Some(LinExpr::constant(s.len() as i128));
+                    }
+                }
+                None
+            }
+            ExprKind::Var(name) => {
+                if let Some(s) = subst.get(name) {
+                    Some(s.clone())
+                } else if st.var_types.contains_key(name) || st.ssa_map.contains_key(name) {
+                    Some(LinExpr::var(st.current_ssa(name)))
+                } else if let Some(&cval) = self.const_env.get(name) {
+                    match cval {
+                        ConstVal::Int(v) => Some(LinExpr::constant(v as i128)),
+                        ConstVal::Bool(b) => Some(LinExpr::constant(if b { 1 } else { 0 })),
+                    }
+                } else {
+                    Some(LinExpr::var(st.current_ssa(name)))
+                }
+            }
+            ExprKind::UnOp(UnOp::Neg, inner) => self.expr_to_lin(inner, st, subst)?.checked_scale(-1),
+            ExprKind::BinOp(BinOp::Add, l, r) => {
+                self.expr_to_lin(l, st, subst)?.checked_add(&self.expr_to_lin(r, st, subst)?)
+            }
+            ExprKind::BinOp(BinOp::Sub, l, r) => {
+                self.expr_to_lin(l, st, subst)?.checked_sub(&self.expr_to_lin(r, st, subst)?)
+            }
+            ExprKind::BinOp(BinOp::Mul, l, r) => {
+                let a = self.expr_to_lin(l, st, subst)?;
+                let b = self.expr_to_lin(r, st, subst)?;
+                if let Some(c) = a.as_const() {
+                    b.checked_scale(c)
+                } else if let Some(c) = b.as_const() {
+                    a.checked_scale(c)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn expr_to_formula(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<Formula> {
+        match &e.kind {
+            ExprKind::Bool(true) => Some(Formula::True),
+            ExprKind::Bool(false) => Some(Formula::False),
+            ExprKind::Var(name) => {
+                if !subst.contains_key(name) && !st.var_types.contains_key(name) {
+                    if let Some(ConstVal::Bool(b)) = self.const_env.get(name) {
+                        return Some(if *b { Formula::True } else { Formula::False });
+                    }
+                }
+                None
+            }
+            ExprKind::UnOp(UnOp::Not, inner) => {
+                Some(Formula::not(self.expr_to_formula(inner, st, subst)?))
+            }
+            ExprKind::BinOp(BinOp::And, l, r) => Some(Formula::And(vec![
+                self.expr_to_formula(l, st, subst)?,
+                self.expr_to_formula(r, st, subst)?,
+            ])),
+            ExprKind::BinOp(BinOp::Or, l, r) => Some(Formula::Or(vec![
+                self.expr_to_formula(l, st, subst)?,
+                self.expr_to_formula(r, st, subst)?,
+            ])),
+            ExprKind::BinOp(op, l, r) => {
+                let a = self.expr_to_lin(l, st, subst)?;
+                let b = self.expr_to_lin(r, st, subst)?;
+                match op {
+                    BinOp::Eq => Some(Formula::eq(a, b)),
+                    BinOp::Ne => Some(Formula::ne(a, b)),
+                    BinOp::Lt => Some(Formula::lt(a, b)),
+                    BinOp::Le => Some(Formula::le(a, b)),
+                    BinOp::Gt => Some(Formula::gt(a, b)),
+                    BinOp::Ge => Some(Formula::ge(a, b)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn extract_then_conjuncts(&self, e: &Expr, st: &VerifyState, out: &mut Vec<Formula>) {
+        if let ExprKind::BinOp(BinOp::And, l, r) = &e.kind {
+            self.extract_then_conjuncts(l, st, out);
+            self.extract_then_conjuncts(r, st, out);
+        } else if let Some(f) = self.expr_to_formula(e, st, &HashMap::new()) {
+            out.push(f);
+        }
+    }
+
+    pub(crate) fn collect_struct_field_keys(&self, prefix: &str, sname: &str, out: &mut BTreeSet<String>, depth: usize) {
+        if depth > 16 {
+            return;
+        }
+        if let Some(fields) = self.structs.get(sname) {
+            for (fname, fty, _) in fields {
+                let key = format!("{}.{}", prefix, fname);
+                out.insert(key.clone());
+                match fty {
+                    Type::Struct(sub) => self.collect_struct_field_keys(&key, sub, out, depth + 1),
+                    Type::Slice(_) => {
+                        out.insert(format!("{}.len", key));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(crate) fn collect_assigned_vars_deep(&self, f: &FnDecl, stmts: &[Stmt], out: &mut BTreeSet<String>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Let { value, .. } => {
+                    self.collect_expr_mutated_structs(f, value, out);
+                }
+                StmtKind::LetMatch { scrutinee, arms, .. } => {
+                    self.collect_expr_mutated_structs(f, scrutinee, out);
+                    for a in arms {
+                        self.collect_assigned_vars_deep(f, &a.body, out);
+                    }
+                }
+                StmtKind::Assign { name, value } => {
+                    out.insert(name.clone());
+                    self.collect_expr_mutated_structs(f, value, out);
+                }
+                StmtKind::FieldAssign { target, fields, value } => {
+                    let key = if fields.is_empty() {
+                        target.clone()
+                    } else {
+                        format!("{}.{}", target, fields.join("."))
+                    };
+                    out.insert(key);
+                    self.collect_expr_mutated_structs(f, value, out);
+                }
+                StmtKind::IndexAssign { index, value, .. } => {
+                    self.collect_expr_mutated_structs(f, index, out);
+                    self.collect_expr_mutated_structs(f, value, out);
+                }
+                StmtKind::If { cond, then_body, else_body } => {
+                    self.collect_expr_mutated_structs(f, cond, out);
+                    self.collect_assigned_vars_deep(f, then_body, out);
+                    self.collect_assigned_vars_deep(f, else_body, out);
+                }
+                StmtKind::Match { scrutinee, arms } => {
+                    self.collect_expr_mutated_structs(f, scrutinee, out);
+                    for a in arms {
+                        self.collect_assigned_vars_deep(f, &a.body, out);
+                    }
+                }
+                StmtKind::While { cond, body, .. } => {
+                    self.collect_expr_mutated_structs(f, cond, out);
+                    self.collect_assigned_vars_deep(f, body, out);
+                }
+                StmtKind::Return(e) | StmtKind::Expr(e) => {
+                    self.collect_expr_mutated_structs(f, e, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn collect_expr_mutated_structs(&self, f: &FnDecl, e: &Expr, out: &mut BTreeSet<String>) {
+        match &e.kind {
+            ExprKind::BinOp(_, l, r) => {
+                self.collect_expr_mutated_structs(f, l, out);
+                self.collect_expr_mutated_structs(f, r, out);
+            }
+            ExprKind::UnOp(_, x)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _) => {
+                self.collect_expr_mutated_structs(f, x, out);
+            }
+            ExprKind::Index(a, i) => {
+                self.collect_expr_mutated_structs(f, a, out);
+                self.collect_expr_mutated_structs(f, i, out);
+            }
+            ExprKind::ArrayLit(es) => {
+                for el in es {
+                    self.collect_expr_mutated_structs(f, el, out);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for (_, fe) in fields {
+                    self.collect_expr_mutated_structs(f, fe, out);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                for a in args {
+                    self.collect_expr_mutated_structs(f, a, out);
+                }
+                if let Some(sig) = self.resolve_callee_sig(f, callee) {
+                    for (param, arg) in sig.params.iter().zip(args.iter()) {
+                        if let Type::Struct(sname) = &param.ty {
+                            if param.ownership != Ownership::View {
+                                if let Some(arg_path) = field_path(arg) {
+                                    self.collect_struct_field_keys(&arg_path, sname, out, 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::EnumVariant { payload: Some(p), .. } => {
+                self.collect_expr_mutated_structs(f, p, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// Pre-scans a `while` loop body before single-pass verification to propagate:
+    /// 1. 2nd-iteration `view`/`.rodata` slice/struct/enum taint into outer variables (`body_st`),
+    /// 2. loop-local freed buffer slices that escape into outer variables/fields (`body_st.freed_slices`).
+    pub(crate) fn prescan_while_body_taint(
+        &self,
+        f: &FnDecl,
+        body: &[Stmt],
+        outer_st: &VerifyState,
+        freed_in_loop: &BTreeSet<String>,
+        body_st: &mut VerifyState,
+    ) {
+        // Pass 1: RO / `view` taint fixed-point over `body`
+        let mut ro_vars: BTreeSet<String> = BTreeSet::new();
+        let mut ro_struct_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (k, own) in &outer_st.var_ownership {
+            if *own == Ownership::View {
+                ro_vars.insert(k.clone());
+            }
+        }
+        for v in &outer_st.ro_enum_vars {
+            ro_vars.insert(v.clone());
+        }
+        for vf in &outer_st.view_fields {
+            if let Some((root, rel)) = vf.split_once('.') {
+                ro_struct_fields
+                    .entry(root.to_string())
+                    .or_default()
+                    .insert(rel.to_string());
+            }
+        }
+        let ctx = RoSummaryCtx {
+            caller_crate: &f.crate_name,
+            structs: &self.structs,
+            enums: &self.enums,
+            name_to_key: &self.fn_name_to_key,
+            fn_returns_ro_slice: &self.fn_returns_ro_slice,
+            fn_returns_ro_struct_fields: &self.fn_returns_ro_struct_fields,
+            fn_returns_ro_enum: &self.fn_returns_ro_enum,
+            fn_writes_ro_to_param_fields: &self.fn_writes_ro_to_param_fields,
+        };
+        let mut dummy_s = false;
+        let mut dummy_f = BTreeSet::new();
+        let mut dummy_e = false;
+        loop {
+            let prev_v = ro_vars.len();
+            let prev_sf: usize = ro_struct_fields.values().map(|s| s.len()).sum();
+            ctx.scan_stmts(
+                body,
+                &Type::Unit,
+                &mut ro_vars,
+                &mut ro_struct_fields,
+                &mut dummy_s,
+                &mut dummy_f,
+                &mut dummy_e,
+            );
+            let cur_sf: usize = ro_struct_fields.values().map(|s| s.len()).sum();
+            if ro_vars.len() == prev_v && cur_sf == prev_sf {
+                break;
+            }
+        }
+        for v in &ro_vars {
+            if let Some(vty) = outer_st.var_types.get(v) {
+                match vty {
+                    Type::Slice(_) | Type::Struct(_) => {
+                        body_st.var_ownership.insert(v.clone(), Ownership::View);
+                    }
+                    Type::Enum(_) => {
+                        body_st.ro_enum_vars.insert(v.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (root, rels) in &ro_struct_fields {
+            if outer_st.var_types.contains_key(root) {
+                for rel in rels {
+                    body_st.view_fields.insert(format!("{}.{}", root, rel));
+                }
+            }
+        }
+
+        // Pass 2: Loop-local UAF escape (slice derived from any `freed_in_loop` buffer escaping to an outer var/field)
+        if !freed_in_loop.is_empty() {
+            let mut origins: BTreeMap<String, BTreeSet<String>> = outer_st.slice_buf_origin.clone();
+            let mut tainted: BTreeSet<String> = outer_st.freed_slices.clone();
+            for (k, origs) in &origins {
+                if origs.iter().any(|b| freed_in_loop.contains(b)) {
+                    tainted.insert(k.clone());
+                }
+            }
+            loop {
+                let prev_t = tainted.len();
+                let prev_o: usize = origins.values().map(|s| s.len()).sum();
+                scan_stmts_loop_uaf_escape(body, freed_in_loop, &mut origins, &mut tainted);
+                let cur_o: usize = origins.values().map(|s| s.len()).sum();
+                if tainted.len() == prev_t && cur_o == prev_o {
+                    break;
+                }
+            }
+            for tk in &tainted {
+                let root = tk.split('.').next().unwrap_or(tk);
+                if outer_st.var_types.contains_key(root) {
+                    body_st.freed_slices.insert(tk.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn collect_freed_bufs_deep(&self, f: &FnDecl, stmts: &[Stmt], out: &mut BTreeSet<String>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Let { value, .. } => {
+                    self.collect_expr_freed_bufs(f, value, out);
+                }
+                StmtKind::LetMatch { scrutinee, arms, .. } => {
+                    self.collect_expr_freed_bufs(f, scrutinee, out);
+                    for a in arms {
+                        self.collect_freed_bufs_deep(f, &a.body, out);
+                    }
+                }
+                StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+                    self.collect_expr_freed_bufs(f, value, out);
+                }
+                StmtKind::IndexAssign { index, value, .. } => {
+                    self.collect_expr_freed_bufs(f, index, out);
+                    self.collect_expr_freed_bufs(f, value, out);
+                }
+                StmtKind::If { cond, then_body, else_body } => {
+                    self.collect_expr_freed_bufs(f, cond, out);
+                    self.collect_freed_bufs_deep(f, then_body, out);
+                    self.collect_freed_bufs_deep(f, else_body, out);
+                }
+                StmtKind::Match { scrutinee, arms } => {
+                    self.collect_expr_freed_bufs(f, scrutinee, out);
+                    for a in arms {
+                        self.collect_freed_bufs_deep(f, &a.body, out);
+                    }
+                }
+                StmtKind::While { cond, body, .. } => {
+                    self.collect_expr_freed_bufs(f, cond, out);
+                    self.collect_freed_bufs_deep(f, body, out);
+                }
+                StmtKind::Return(e) | StmtKind::Expr(e) => {
+                    self.collect_expr_freed_bufs(f, e, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn collect_expr_freed_bufs(&self, f: &FnDecl, e: &Expr, out: &mut BTreeSet<String>) {
+        match &e.kind {
+            ExprKind::BinOp(_, l, r) => {
+                self.collect_expr_freed_bufs(f, l, out);
+                self.collect_expr_freed_bufs(f, r, out);
+            }
+            ExprKind::UnOp(_, x)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _) => {
+                self.collect_expr_freed_bufs(f, x, out);
+            }
+            ExprKind::Index(a, i) => {
+                self.collect_expr_freed_bufs(f, a, out);
+                self.collect_expr_freed_bufs(f, i, out);
+            }
+            ExprKind::ArrayLit(es) => {
+                for el in es {
+                    self.collect_expr_freed_bufs(f, el, out);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for (_, fe) in fields {
+                    self.collect_expr_freed_bufs(f, fe, out);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                for a in args {
+                    self.collect_expr_freed_bufs(f, a, out);
+                }
+                if callee == "mem.free" {
+                    if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.first() {
+                        out.insert(bname.clone());
+                    }
+                } else if let Some(sig) = self.resolve_callee_sig(f, callee) {
+                    let ckey = fn_canonical_key(sig);
+                    if let Some(freed_idxs) = self.fn_frees_params.get(&ckey) {
+                        for &idx in freed_idxs {
+                            if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.get(idx) {
+                                out.insert(bname.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::EnumVariant { payload: Some(p), .. } => {
+                self.collect_expr_freed_bufs(f, p, out);
+            }
+            _ => {}
+        }
+    }
+}

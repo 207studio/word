@@ -1,0 +1,2834 @@
+use std::collections::BTreeMap;
+use std::fs;
+use word_ast::ast::Program;
+use word_ir::{
+    compile_to_ir, FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy,
+    IrUnOp, LowerOptions, MemWidth, Terminator, ValueId,
+};
+
+const DOS_HEADER_SIZE: u32 = 0x40;
+const PE_OPT_HEADER_SIZE: u16 = 0x00F0;
+const FILE_ALIGNMENT: u32 = 0x0200;
+const SECTION_ALIGNMENT: u32 = 0x1000;
+const SIZE_OF_HEADERS: u32 = 0x0200;
+const TEXT_RVA: u32 = 0x1000;
+const IMAGE_BASE: u64 = 0x0000_0001_4000_0000;
+
+const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+const IMAGE_FILE_CHARACTERISTICS: u16 = 0x0022;
+const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
+const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
+const IMAGE_DLLCHARACTERISTICS_WX_ASLR: u16 = 0x8160;
+
+const SCN_TEXT: u32 = 0x6000_0020;
+const SCN_RDATA: u32 = 0x4000_0040;
+const SCN_BSS: u32 = 0xC000_0080;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reg {
+    code: u8,
+    ext: bool,
+}
+
+const RAX: Reg = Reg { code: 0, ext: false };
+const RCX: Reg = Reg { code: 1, ext: false };
+const RDX: Reg = Reg { code: 2, ext: false };
+const RBX: Reg = Reg { code: 3, ext: false };
+const RSP: Reg = Reg { code: 4, ext: false };
+const R8: Reg = Reg { code: 0, ext: true };
+const R9: Reg = Reg { code: 1, ext: true };
+const R12: Reg = Reg { code: 4, ext: true };
+
+const ABI_ARG_REGS: [Reg; 4] = [RCX, RDX, R8, R9];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CallTarget {
+    Func(FuncId),
+    WinWrite,
+    WinWriteln,
+    PrintI64,
+    WinAlloc,
+    WinFree,
+    WinQpc,
+}
+
+fn rex(w: bool, r: bool, x: bool, b: bool) -> u8 {
+    0x40 | ((w as u8) << 3) | ((r as u8) << 2) | ((x as u8) << 1) | (b as u8)
+}
+
+fn align_up_u32(val: u32, align: u32) -> Result<u32, String> {
+    if align <= 1 {
+        return Ok(val);
+    }
+    let mask = align - 1;
+    val.checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or_else(|| "codegen (pe64): section/file alignment overflow".to_string())
+}
+
+fn forbidden_pe64_intrinsic(kind: IntrinsicKind) -> Option<(&'static str, &'static str)> {
+    match kind {
+        IntrinsicKind::OsArgc => Some(("Linux/POSIX-only intrinsic", "os.argc")),
+        IntrinsicKind::OsArgv => Some(("Linux/POSIX-only intrinsic", "os.argv")),
+        IntrinsicKind::OsExecSh => Some(("Linux/POSIX-only intrinsic", "os.exec_sh")),
+        IntrinsicKind::FsOpen => Some(("Linux/POSIX-only intrinsic", "fs.open")),
+        IntrinsicKind::FsRead => Some(("Linux/POSIX-only intrinsic", "fs.read")),
+        IntrinsicKind::FsWrite => Some(("Linux/POSIX-only intrinsic", "fs.write")),
+        IntrinsicKind::FsClose => Some(("Linux/POSIX-only intrinsic", "fs.close")),
+        IntrinsicKind::NetTcpListen => Some(("Linux/POSIX-only intrinsic", "net.tcp_listen")),
+        IntrinsicKind::NetTcpAccept => Some(("Linux/POSIX-only intrinsic", "net.tcp_accept")),
+        IntrinsicKind::NetTcpConnect => Some(("Linux/POSIX-only intrinsic", "net.tcp_connect")),
+        IntrinsicKind::NetSend => Some(("Linux/POSIX-only intrinsic", "net.send")),
+        IntrinsicKind::NetRecv => Some(("Linux/POSIX-only intrinsic", "net.recv")),
+        IntrinsicKind::NetClose => Some(("Linux/POSIX-only intrinsic", "net.close")),
+        IntrinsicKind::HwOut => Some(("bare-metal hardware intrinsic", "hw.out")),
+        IntrinsicKind::HwIn => Some(("bare-metal hardware intrinsic", "hw.in")),
+        IntrinsicKind::IoWriteStr
+        | IntrinsicKind::IoWrite
+        | IntrinsicKind::IoPrintI64
+        | IntrinsicKind::IoPrintln
+        | IntrinsicKind::ClockNowNs
+        | IntrinsicKind::MemAlloc
+        | IntrinsicKind::MemFree => None,
+    }
+}
+
+pub fn compile_to_pe64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
+    let module = compile_to_ir(prog, LowerOptions { keep_pub_exports: false })?;
+    CodegenPe64::compile_module(&module)
+}
+
+pub fn compile_to_pe64(prog: &Program, path: &str) -> Result<(), String> {
+    let bytes = compile_to_pe64_bytes(prog)?;
+    fs::write(path, &bytes).map_err(|e| format!("failed to write {}: {}", path, e))
+}
+
+struct FnLayout {
+    val_disps: Vec<i32>,
+    slot_disps: Vec<i32>,
+    sret_disp: Option<i32>,
+    edge_scratch_disp: i32,
+    frame_size: u32,
+}
+
+impl FnLayout {
+    fn build(func: &IrFunc) -> Result<Self, String> {
+        let mut next_offset: i32 = 0;
+
+        let sret_disp = if matches!(func.ret_ty, IrRetTy::SRet(_)) {
+            next_offset = next_offset
+                .checked_sub(8)
+                .ok_or_else(|| "codegen (pe64): stack frame overflow".to_string())?;
+            Some(next_offset)
+        } else {
+            None
+        };
+
+        let mut val_disps = Vec::with_capacity(func.value_types.len());
+        for _ in 0..func.value_types.len() {
+            next_offset = next_offset
+                .checked_sub(8)
+                .ok_or_else(|| "codegen (pe64): stack frame overflow".to_string())?;
+            val_disps.push(next_offset);
+        }
+
+        let mut slot_disps = Vec::with_capacity(func.slots.len());
+        for slot in &func.slots {
+            let size = slot.size.max(1);
+            let align = slot.align.max(1);
+            next_offset = next_offset
+                .checked_sub(size)
+                .ok_or_else(|| "codegen (pe64): stack frame overflow".to_string())?;
+            next_offset &= !(align - 1);
+            slot_disps.push(next_offset);
+        }
+
+        let max_block_params = func
+            .blocks
+            .iter()
+            .map(|b| b.params.len())
+            .max()
+            .unwrap_or(0);
+        let edge_scratch_disp = if max_block_params > 1 {
+            let bytes = i32::try_from(max_block_params)
+                .ok()
+                .and_then(|n| n.checked_mul(8))
+                .ok_or_else(|| "codegen (pe64): edge scratch overflow".to_string())?;
+            next_offset = next_offset
+                .checked_sub(bytes)
+                .ok_or_else(|| "codegen (pe64): stack frame overflow".to_string())?;
+            next_offset &= !7;
+            next_offset
+        } else {
+            0
+        };
+
+        let raw = u32::try_from(
+            next_offset
+                .checked_neg()
+                .ok_or_else(|| "codegen (pe64): stack frame overflow".to_string())?,
+        )
+        .map_err(|_| "codegen (pe64): stack frame overflow".to_string())?;
+        let frame_size = align_up_u32(raw, 16)?;
+
+        Ok(Self {
+            val_disps,
+            slot_disps,
+            sret_disp,
+            edge_scratch_disp,
+            frame_size,
+        })
+    }
+
+    fn val_disp(&self, v: ValueId) -> Result<i32, String> {
+        self.val_disps
+            .get(v.0 as usize)
+            .copied()
+            .ok_or_else(|| format!("codegen (pe64): invalid ValueId({})", v.0))
+    }
+
+    fn slot_disp(&self, s: word_ir::SlotId) -> Result<i32, String> {
+        self.slot_disps
+            .get(s.0 as usize)
+            .copied()
+            .ok_or_else(|| format!("codegen (pe64): invalid SlotId({})", s.0))
+    }
+}
+
+struct CodegenPe64 {
+    code: Vec<u8>,
+    rodata: Vec<u8>,
+    str_offsets: Vec<usize>,
+    str_fixups: Vec<(usize, usize)>,
+    iat_fixups: Vec<(usize, &'static str)>,
+    bss_fixups: Vec<(usize, u32)>,
+    bss_size: u32,
+    targets: BTreeMap<CallTarget, usize>,
+    call_fixups: Vec<(usize, CallTarget)>,
+}
+
+impl CodegenPe64 {
+    fn new(module: &IrModule) -> Self {
+        let mut rodata = Vec::new();
+        let mut str_offsets = Vec::with_capacity(module.strings.len());
+        for s in &module.strings {
+            str_offsets.push(rodata.len());
+            rodata.extend_from_slice(s.as_bytes());
+            rodata.push(0);
+        }
+        Self {
+            code: Vec::with_capacity(4096),
+            rodata,
+            str_offsets,
+            str_fixups: Vec::new(),
+            iat_fixups: Vec::new(),
+            bss_fixups: Vec::new(),
+            bss_size: 0,
+            targets: BTreeMap::new(),
+            call_fixups: Vec::new(),
+        }
+    }
+
+    fn compile_module(module: &IrModule) -> Result<Vec<u8>, String> {
+        let entry_id = module
+            .entry
+            .ok_or_else(|| "codegen (pe64): program must define a 'main' function".to_string())?;
+
+        for &kind in &module.used_intrinsics {
+            if let Some((cat, name)) = forbidden_pe64_intrinsic(kind) {
+                return Err(format!(
+                    "codegen (pe64): {} '{}' is not supported on Windows PE32+ target",
+                    cat, name
+                ));
+            }
+        }
+
+        let uses_io = module.uses_any_intrinsic(&[
+            IntrinsicKind::IoWriteStr,
+            IntrinsicKind::IoWrite,
+            IntrinsicKind::IoPrintI64,
+            IntrinsicKind::IoPrintln,
+        ]);
+        let mut uses_print_i64 = false;
+        let mut uses_writeln = false;
+        for f in &module.functions {
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let Inst::Intrinsic { kind, args, .. } = inst {
+                        match (kind, args.len()) {
+                            (IntrinsicKind::IoPrintI64, _)
+                            | (IntrinsicKind::IoWrite, 1)
+                            | (IntrinsicKind::IoPrintln, 1) => uses_print_i64 = true,
+                            (IntrinsicKind::IoPrintln, 2) => uses_writeln = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let uses_mem_alloc = module.uses_intrinsic(IntrinsicKind::MemAlloc);
+        let uses_mem_free = module.uses_intrinsic(IntrinsicKind::MemFree);
+        let uses_clock = module.uses_intrinsic(IntrinsicKind::ClockNowNs);
+
+        let mut imports: Vec<&'static str> = vec!["ExitProcess"];
+        if uses_io {
+            imports.push("GetStdHandle");
+            imports.push("WriteFile");
+        }
+        if uses_mem_alloc {
+            imports.push("VirtualAlloc");
+        }
+        if uses_mem_free {
+            imports.push("VirtualFree");
+        }
+        if uses_clock {
+            imports.push("QueryPerformanceCounter");
+        }
+
+        let mut cg = Self::new(module);
+
+        cg.emit(&[0x48, 0x83, 0xe4, 0xf0]);
+        cg.emit(&[0x48, 0x83, 0xec, 0x20]);
+        cg.emit_call_target(CallTarget::Func(entry_id));
+        cg.emit(&[0x89, 0xc1]);
+        cg.emit_iat_call("ExitProcess");
+        cg.emit(&[0xcc]);
+
+        if uses_io {
+            cg.emit_runtime_win_write();
+        }
+        if uses_writeln {
+            cg.emit_runtime_win_writeln();
+        }
+        if uses_print_i64 {
+            cg.emit_runtime_print_i64();
+        }
+        if uses_mem_alloc {
+            cg.emit_runtime_win_alloc();
+        }
+        if uses_mem_free {
+            cg.emit_runtime_win_free();
+        }
+        if uses_clock {
+            cg.emit_runtime_win_qpc();
+        }
+
+        for func in &module.functions {
+            cg.compile_func(func)?;
+        }
+
+        cg.patch_calls()?;
+        cg.assemble_pe32_plus(&imports)
+    }
+
+    fn compile_func(&mut self, func: &IrFunc) -> Result<(), String> {
+        self.targets.insert(CallTarget::Func(func.id), self.code.len());
+
+        if let Some(c) = func.leaf_const_ret {
+            self.emit_mov_rax_imm64(c);
+            self.emit(&[0xc3]);
+            return Ok(());
+        }
+
+        let layout = FnLayout::build(func)?;
+
+        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
+        if layout.frame_size > 0 {
+            self.emit_sub_rsp_imm(layout.frame_size);
+        }
+
+        let mut abi_slot: usize = 0;
+        if let Some(sret_disp) = layout.sret_disp {
+            self.emit_store_rbp(sret_disp, ABI_ARG_REGS[0], 8);
+            abi_slot = 1;
+        }
+        for param in &func.params {
+            match *param {
+                IrParam::Scalar { val, .. } => {
+                    self.emit_store_incoming_abi_slot(abi_slot, val, &layout)?;
+                    abi_slot += 1;
+                }
+                IrParam::AggPtr { ptr, .. } => {
+                    self.emit_store_incoming_abi_slot(abi_slot, ptr, &layout)?;
+                    abi_slot += 1;
+                }
+                IrParam::Slice { ptr, len, .. } => {
+                    self.emit_store_incoming_abi_slot(abi_slot, ptr, &layout)?;
+                    self.emit_store_incoming_abi_slot(abi_slot + 1, len, &layout)?;
+                    abi_slot += 2;
+                }
+            }
+        }
+
+        let mut block_offsets = vec![0usize; func.blocks.len()];
+        let mut jump_patches: Vec<(usize, usize)> = Vec::new();
+
+        for (bb_idx, bb) in func.blocks.iter().enumerate() {
+            block_offsets[bb_idx] = self.code.len();
+            for inst in &bb.insts {
+                self.compile_inst(inst, &layout)?;
+            }
+            let next_bb = if bb_idx + 1 < func.blocks.len() {
+                Some(bb_idx + 1)
+            } else {
+                None
+            };
+            self.compile_terminator(
+                func,
+                &bb.term,
+                next_bb,
+                &layout,
+                &mut jump_patches,
+            )?;
+        }
+
+        for (patch_pos, target_bb) in jump_patches {
+            let target_off = *block_offsets
+                .get(target_bb)
+                .ok_or_else(|| format!("codegen (pe64): invalid target BlockId({})", target_bb))?;
+            self.patch_rel32(patch_pos, target_off)?;
+        }
+
+        Ok(())
+    }
+
+    fn emit_store_incoming_abi_slot(
+        &mut self,
+        slot_idx: usize,
+        dst_val: ValueId,
+        layout: &FnLayout,
+    ) -> Result<(), String> {
+        let dst_disp = layout.val_disp(dst_val)?;
+        if slot_idx < ABI_ARG_REGS.len() {
+            self.emit_store_rbp(dst_disp, ABI_ARG_REGS[slot_idx], 8);
+        } else {
+            let caller_disp = 16i32
+                .checked_add(
+                    i32::try_from(slot_idx)
+                        .ok()
+                        .and_then(|s| s.checked_mul(8))
+                        .ok_or_else(|| "codegen (pe64): ABI arg offset overflow".to_string())?,
+                )
+                .ok_or_else(|| "codegen (pe64): ABI arg offset overflow".to_string())?;
+            self.emit_load_rbp(RAX, caller_disp, 8);
+            self.emit_store_rbp(dst_disp, RAX, 8);
+        }
+        Ok(())
+    }
+
+    fn compile_inst(&mut self, inst: &Inst, layout: &FnLayout) -> Result<(), String> {
+        match inst {
+            Inst::ConstInt { dst, val, .. } => {
+                self.emit_mov_rax_imm64(*val);
+                self.emit_store_val(*dst, RAX, layout)?;
+            }
+            Inst::StrPtr { dst, str_id } => {
+                let roff = *self
+                    .str_offsets
+                    .get(str_id.0 as usize)
+                    .ok_or_else(|| format!("codegen (pe64): invalid StrId({})", str_id.0))?;
+                self.emit_lea_str(RAX, roff);
+                self.emit_store_val(*dst, RAX, layout)?;
+            }
+            Inst::BinOp { dst, op, lhs, rhs } => {
+                self.emit_load_val(RAX, *lhs, layout)?;
+                self.emit_load_val(RCX, *rhs, layout)?;
+                match op {
+                    IrBinOp::Add | IrBinOp::WrappingAdd => self.emit(&[0x48, 0x01, 0xc8]),
+                    IrBinOp::Sub | IrBinOp::WrappingSub => self.emit(&[0x48, 0x29, 0xc8]),
+                    IrBinOp::Mul | IrBinOp::WrappingMul => self.emit(&[0x48, 0x0f, 0xaf, 0xc1]),
+                    IrBinOp::Div => self.emit(&[0x48, 0x99, 0x48, 0xf7, 0xf9]),
+                    IrBinOp::Mod => {
+                        self.emit(&[0x48, 0x99, 0x48, 0xf7, 0xf9, 0x48, 0x89, 0xd0]);
+                    }
+                    IrBinOp::BitAnd => self.emit(&[0x48, 0x21, 0xc8]),
+                    IrBinOp::BitOr => self.emit(&[0x48, 0x09, 0xc8]),
+                    IrBinOp::BitXor => self.emit(&[0x48, 0x31, 0xc8]),
+                    IrBinOp::Shl => self.emit(&[0x48, 0xd3, 0xe0]),
+                    IrBinOp::Shr => self.emit(&[0x48, 0xd3, 0xe8]),
+                    IrBinOp::Eq
+                    | IrBinOp::Ne
+                    | IrBinOp::Lt
+                    | IrBinOp::Le
+                    | IrBinOp::Gt
+                    | IrBinOp::Ge => {
+                        let cc = match op {
+                            IrBinOp::Eq => 0x94,
+                            IrBinOp::Ne => 0x95,
+                            IrBinOp::Lt => 0x9c,
+                            IrBinOp::Le => 0x9e,
+                            IrBinOp::Gt => 0x9f,
+                            IrBinOp::Ge => 0x9d,
+                            _ => unreachable!(),
+                        };
+                        self.emit(&[0x48, 0x39, 0xc8, 0x0f, cc, 0xc0, 0x0f, 0xb6, 0xc0]);
+                    }
+                    IrBinOp::Min => {
+                        self.emit(&[0x48, 0x39, 0xc8, 0x48, 0x0f, 0x4f, 0xc1]);
+                    }
+                    IrBinOp::Max => {
+                        self.emit(&[0x48, 0x39, 0xc8, 0x48, 0x0f, 0x4c, 0xc1]);
+                    }
+                    IrBinOp::SatSub => {
+                        self.emit(&[
+                            0x48, 0x29, 0xc8, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x48, 0x0f, 0x4c, 0xc1,
+                        ]);
+                    }
+                }
+                self.emit_store_val(*dst, RAX, layout)?;
+            }
+            Inst::UnOp { dst, op, val } => {
+                self.emit_load_val(RAX, *val, layout)?;
+                match op {
+                    IrUnOp::Neg => self.emit(&[0x48, 0xf7, 0xd8]),
+                    IrUnOp::Not => {
+                        self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0]);
+                    }
+                }
+                self.emit_store_val(*dst, RAX, layout)?;
+            }
+            Inst::MaskU8 { dst, val } => {
+                self.emit_load_val(RAX, *val, layout)?;
+                self.emit(&[0x0f, 0xb6, 0xc0]);
+                self.emit_store_val(*dst, RAX, layout)?;
+            }
+            Inst::SlotAddr { dst, slot } => {
+                let disp = layout.slot_disp(*slot)?;
+                self.emit_lea_rbp(RAX, disp);
+                self.emit_store_val(*dst, RAX, layout)?;
+            }
+            Inst::SRetAddr { dst } => {
+                let sret_disp = layout.sret_disp.ok_or_else(|| {
+                    "codegen (pe64): SRetAddr in function without SRet return".to_string()
+                })?;
+                self.emit_load_rbp(RAX, sret_disp, 8);
+                self.emit_store_val(*dst, RAX, layout)?;
+            }
+            Inst::Load {
+                dst,
+                addr,
+                offset,
+                width,
+            } => {
+                self.emit_load_val(RCX, *addr, layout)?;
+                let sz = match width {
+                    MemWidth::U8 => 1,
+                    MemWidth::I64 => 8,
+                };
+                self.emit_load_reg_disp(RAX, RCX, *offset, sz);
+                self.emit_store_val(*dst, RAX, layout)?;
+            }
+            Inst::Store {
+                addr,
+                offset,
+                val,
+                width,
+            } => {
+                self.emit_load_val(RCX, *addr, layout)?;
+                self.emit_load_val(RAX, *val, layout)?;
+                let sz = match width {
+                    MemWidth::U8 => 1,
+                    MemWidth::I64 => 8,
+                };
+                self.emit_store_reg_disp(RCX, *offset, RAX, sz);
+            }
+            Inst::MemCopy { dst, src, size } => {
+                if *size < 0 {
+                    return Err(format!("codegen (pe64): negative MemCopy size {}", size));
+                }
+                if *size > 0 {
+                    self.emit_load_val(RCX, *dst, layout)?;
+                    self.emit_load_val(RDX, *src, layout)?;
+                    self.emit_overlap_safe_memcpy(*size)?;
+                }
+            }
+            Inst::MemZero { dst, size } => {
+                if *size < 0 {
+                    return Err(format!("codegen (pe64): negative MemZero size {}", size));
+                }
+                if *size > 0 {
+                    self.emit_load_val(RCX, *dst, layout)?;
+                    self.emit_memzero(*size)?;
+                }
+            }
+            Inst::Call {
+                dst,
+                dst_len,
+                callee,
+                args,
+                sret,
+            } => {
+                let mut abi_args = Vec::with_capacity(args.len() + usize::from(sret.is_some()));
+                if let Some(sv) = sret {
+                    abi_args.push(*sv);
+                }
+                abi_args.extend_from_slice(args);
+
+                let total = abi_args.len();
+                let alloc_slots = (total.max(ABI_ARG_REGS.len()) + 1) & !1;
+                let alloc_bytes = u32::try_from(alloc_slots.checked_mul(8).ok_or_else(|| {
+                    "codegen (pe64): call frame size overflow".to_string()
+                })?)
+                .map_err(|_| "codegen (pe64): call frame size overflow".to_string())?;
+
+                self.emit_sub_rsp_imm(alloc_bytes);
+
+                for (idx, &arg) in abi_args.iter().enumerate().skip(ABI_ARG_REGS.len()) {
+                    let stack_off = i32::try_from(idx * 8)
+                        .map_err(|_| "codegen (pe64): stack arg offset overflow".to_string())?;
+                    self.emit_load_val(RAX, arg, layout)?;
+                    self.emit_store_reg_disp(RSP, stack_off, RAX, 8);
+                }
+                for (idx, &arg) in abi_args.iter().take(ABI_ARG_REGS.len()).enumerate() {
+                    self.emit_load_val(ABI_ARG_REGS[idx], arg, layout)?;
+                }
+
+                self.emit_call_target(CallTarget::Func(*callee));
+                self.emit_add_rsp_imm(alloc_bytes);
+
+                if let Some(d) = dst {
+                    self.emit_store_val(*d, RAX, layout)?;
+                }
+                if let Some(dl) = dst_len {
+                    self.emit_store_val(*dl, RDX, layout)?;
+                }
+            }
+            Inst::Intrinsic {
+                dst,
+                kind,
+                args,
+                ..
+            } => {
+                self.compile_intrinsic(*kind, args, *dst, layout)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_intrinsic(
+        &mut self,
+        kind: IntrinsicKind,
+        args: &[ValueId],
+        dst: Option<ValueId>,
+        layout: &FnLayout,
+    ) -> Result<(), String> {
+        if let Some((cat, name)) = forbidden_pe64_intrinsic(kind) {
+            return Err(format!(
+                "codegen (pe64): {} '{}' is not supported on Windows PE32+ target",
+                cat, name
+            ));
+        }
+        match kind {
+            IntrinsicKind::IoWriteStr => {
+                if args.len() != 2 {
+                    return Err(format!(
+                        "codegen (pe64): IoWriteStr expects 2 args, got {}",
+                        args.len()
+                    ));
+                }
+                self.emit_sub_rsp_imm(32);
+                self.emit_mov_reg_imm64(RCX, 1);
+                self.emit_load_val(RDX, args[0], layout)?;
+                self.emit_load_val(R8, args[1], layout)?;
+                self.emit_call_target(CallTarget::WinWrite);
+                self.emit_add_rsp_imm(32);
+            }
+            IntrinsicKind::IoWrite => match args.len() {
+                1 => {
+                    self.emit_sub_rsp_imm(32);
+                    self.emit_load_val(RCX, args[0], layout)?;
+                    self.emit_mov_reg_imm64(RDX, 0);
+                    self.emit_call_target(CallTarget::PrintI64);
+                    self.emit_add_rsp_imm(32);
+                }
+                2 => {
+                    self.emit_sub_rsp_imm(32);
+                    self.emit_mov_reg_imm64(RCX, 1);
+                    self.emit_load_val(RDX, args[0], layout)?;
+                    self.emit_load_val(R8, args[1], layout)?;
+                    self.emit_call_target(CallTarget::WinWrite);
+                    self.emit_add_rsp_imm(32);
+                }
+                3 => {
+                    self.emit_sub_rsp_imm(32);
+                    self.emit_load_val(RCX, args[0], layout)?;
+                    self.emit_load_val(RDX, args[1], layout)?;
+                    self.emit_load_val(R8, args[2], layout)?;
+                    self.emit_call_target(CallTarget::WinWrite);
+                    self.emit_add_rsp_imm(32);
+                }
+                n => {
+                    return Err(format!(
+                        "codegen (pe64): IoWrite expects 1, 2, or 3 args, got {}",
+                        n
+                    ));
+                }
+            },
+            IntrinsicKind::IoPrintI64 => match args.len() {
+                1 => {
+                    self.emit_sub_rsp_imm(32);
+                    self.emit_load_val(RCX, args[0], layout)?;
+                    self.emit_mov_reg_imm64(RDX, 0);
+                    self.emit_call_target(CallTarget::PrintI64);
+                    self.emit_add_rsp_imm(32);
+                }
+                2 => {
+                    self.emit_sub_rsp_imm(32);
+                    self.emit_load_val(RCX, args[0], layout)?;
+                    self.emit_load_val(RDX, args[1], layout)?;
+                    self.emit_call_target(CallTarget::PrintI64);
+                    self.emit_add_rsp_imm(32);
+                }
+                n => {
+                    return Err(format!(
+                        "codegen (pe64): IoPrintI64 expects 1 or 2 args, got {}",
+                        n
+                    ));
+                }
+            },
+            IntrinsicKind::IoPrintln => match args.len() {
+                1 => {
+                    self.emit_sub_rsp_imm(32);
+                    self.emit_load_val(RCX, args[0], layout)?;
+                    self.emit_mov_reg_imm64(RDX, 1);
+                    self.emit_call_target(CallTarget::PrintI64);
+                    self.emit_add_rsp_imm(32);
+                }
+                2 => {
+                    self.emit_sub_rsp_imm(32);
+                    self.emit_load_val(RCX, args[0], layout)?;
+                    self.emit_load_val(RDX, args[1], layout)?;
+                    self.emit_call_target(CallTarget::WinWriteln);
+                    self.emit_add_rsp_imm(32);
+                }
+                n => {
+                    return Err(format!(
+                        "codegen (pe64): IoPrintln expects 1 or 2 args, got {}",
+                        n
+                    ));
+                }
+            },
+            IntrinsicKind::ClockNowNs => {
+                if !args.is_empty() {
+                    return Err(format!(
+                        "codegen (pe64): ClockNowNs expects 0 args, got {}",
+                        args.len()
+                    ));
+                }
+                self.emit_sub_rsp_imm(32);
+                self.emit_call_target(CallTarget::WinQpc);
+                self.emit_add_rsp_imm(32);
+            }
+            IntrinsicKind::MemAlloc => {
+                if args.len() != 1 {
+                    return Err(format!(
+                        "codegen (pe64): MemAlloc expects 1 arg, got {}",
+                        args.len()
+                    ));
+                }
+                self.emit_sub_rsp_imm(32);
+                self.emit_load_val(RCX, args[0], layout)?;
+                self.emit_call_target(CallTarget::WinAlloc);
+                self.emit_add_rsp_imm(32);
+            }
+            IntrinsicKind::MemFree => {
+                if args.len() != 2 {
+                    return Err(format!(
+                        "codegen (pe64): MemFree expects 2 args, got {}",
+                        args.len()
+                    ));
+                }
+                self.emit_sub_rsp_imm(32);
+                self.emit_load_val(RCX, args[0], layout)?;
+                self.emit_call_target(CallTarget::WinFree);
+                self.emit_add_rsp_imm(32);
+            }
+            _ => unreachable!(),
+        }
+        if let Some(d) = dst {
+            self.emit_store_val(d, RAX, layout)?;
+        }
+        Ok(())
+    }
+
+    fn emit_parallel_block_copies(
+        &mut self,
+        func: &IrFunc,
+        target_bb: usize,
+        args: &[ValueId],
+        layout: &FnLayout,
+    ) -> Result<(), String> {
+        let target = func
+            .blocks
+            .get(target_bb)
+            .ok_or_else(|| format!("codegen (pe64): invalid target BlockId({})", target_bb))?;
+        if args.len() != target.params.len() {
+            return Err(format!(
+                "codegen (pe64): edge to bb{} passes {} args, expected {}",
+                target_bb,
+                args.len(),
+                target.params.len()
+            ));
+        }
+        let pairs: Vec<(ValueId, ValueId)> = target
+            .params
+            .iter()
+            .zip(args.iter())
+            .filter_map(|(&(dst, _), &src)| if dst != src { Some((dst, src)) } else { None })
+            .collect();
+
+        if pairs.is_empty() {
+            return Ok(());
+        }
+
+        let has_conflict = pairs.iter().enumerate().any(|(i, &(dst, _))| {
+            pairs[i + 1..].iter().any(|&(_, later_src)| later_src == dst)
+        });
+
+        if !has_conflict {
+            for (dst, src) in pairs {
+                self.emit_load_val(RAX, src, layout)?;
+                self.emit_store_val(dst, RAX, layout)?;
+            }
+        } else {
+            for (i, &(_, src)) in pairs.iter().enumerate() {
+                let scratch_off = layout.edge_scratch_disp + (i as i32) * 8;
+                self.emit_load_val(RAX, src, layout)?;
+                self.emit_store_rbp(scratch_off, RAX, 8);
+            }
+            for (i, &(dst, _)) in pairs.iter().enumerate() {
+                let scratch_off = layout.edge_scratch_disp + (i as i32) * 8;
+                self.emit_load_rbp(RAX, scratch_off, 8);
+                self.emit_store_val(dst, RAX, layout)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_terminator(
+        &mut self,
+        func: &IrFunc,
+        term: &Terminator,
+        next_bb: Option<usize>,
+        layout: &FnLayout,
+        jump_patches: &mut Vec<(usize, usize)>,
+    ) -> Result<(), String> {
+        match term {
+            Terminator::Jump { target, args } => {
+                let tid = target.0 as usize;
+                self.emit_parallel_block_copies(func, tid, args, layout)?;
+                if next_bb != Some(tid) {
+                    let pos = self.emit_jmp_placeholder();
+                    jump_patches.push((pos, tid));
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                let tid = then_bb.0 as usize;
+                let eid = else_bb.0 as usize;
+                self.emit_load_val(RAX, *cond, layout)?;
+                self.emit(&[0x48, 0x85, 0xc0]);
+                if then_args.is_empty() && else_args.is_empty() {
+                    if next_bb == Some(eid) {
+                        let pos = self.emit_jnz_placeholder();
+                        jump_patches.push((pos, tid));
+                    } else if next_bb == Some(tid) {
+                        let pos = self.emit_jz_placeholder();
+                        jump_patches.push((pos, eid));
+                    } else {
+                        let pos_t = self.emit_jnz_placeholder();
+                        jump_patches.push((pos_t, tid));
+                        let pos_e = self.emit_jmp_placeholder();
+                        jump_patches.push((pos_e, eid));
+                    }
+                } else {
+                    let jz_else = self.emit_jz_placeholder();
+                    self.emit_parallel_block_copies(func, tid, then_args, layout)?;
+                    let pos_t = self.emit_jmp_placeholder();
+                    jump_patches.push((pos_t, tid));
+                    let else_off = self.code.len();
+                    self.patch_rel32(jz_else, else_off)?;
+                    self.emit_parallel_block_copies(func, eid, else_args, layout)?;
+                    if next_bb != Some(eid) {
+                        let pos_e = self.emit_jmp_placeholder();
+                        jump_patches.push((pos_e, eid));
+                    }
+                }
+            }
+            Terminator::Return { val, len } => {
+                match func.ret_ty {
+                    IrRetTy::Unit => {
+                        self.emit(&[0x31, 0xc0]);
+                    }
+                    IrRetTy::Scalar(_) => {
+                        if let Some(v) = val {
+                            self.emit_load_val(RAX, *v, layout)?;
+                        } else {
+                            self.emit(&[0x31, 0xc0]);
+                        }
+                    }
+                    IrRetTy::Slice => {
+                        let pv = val.ok_or_else(|| {
+                            "codegen (pe64): Slice return missing ptr value".to_string()
+                        })?;
+                        let lv = len.ok_or_else(|| {
+                            "codegen (pe64): Slice return missing len value".to_string()
+                        })?;
+                        self.emit_load_val(RAX, pv, layout)?;
+                        self.emit_load_val(RDX, lv, layout)?;
+                    }
+                    IrRetTy::SRet(_) => {
+                        let sret_disp = layout.sret_disp.ok_or_else(|| {
+                            "codegen (pe64): missing sret slot in SRet return".to_string()
+                        })?;
+                        self.emit_load_rbp(RAX, sret_disp, 8);
+                    }
+                }
+                self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
+            }
+            Terminator::Unreachable => {
+                self.emit(&[0x0f, 0x0b]);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_overlap_safe_memcpy(&mut self, size: i32) -> Result<(), String> {
+        match size {
+            1 => {
+                self.emit_load_reg_disp(RAX, RDX, 0, 1);
+                self.emit_store_reg_disp(RCX, 0, RAX, 1);
+            }
+            8 => {
+                self.emit_load_reg_disp(RAX, RDX, 0, 8);
+                self.emit_store_reg_disp(RCX, 0, RAX, 8);
+            }
+            16 => {
+                self.emit_load_reg_disp(RAX, RDX, 0, 8);
+                self.emit_load_reg_disp(R8, RDX, 8, 8);
+                self.emit_store_reg_disp(RCX, 0, RAX, 8);
+                self.emit_store_reg_disp(RCX, 8, R8, 8);
+            }
+            n => {
+                self.emit(&[0x48, 0x39, 0xd1]);
+                let je_done = self.emit_jz_placeholder();
+                let jb_fwd = self.emit_jcc_placeholder(0x82);
+
+                self.emit_mov_reg_imm64(R8, n as i64);
+                let bwd_top = self.code.len();
+                self.emit(&[0x49, 0xff, 0xc8]);
+                self.emit(&[0x42, 0x8a, 0x04, 0x02]);
+                self.emit(&[0x42, 0x88, 0x04, 0x01]);
+                self.emit(&[0x4d, 0x85, 0xc0]);
+                let jnz_bwd = self.emit_jnz_placeholder();
+                self.patch_rel32(jnz_bwd, bwd_top)?;
+                let jmp_done = self.emit_jmp_placeholder();
+
+                let fwd_off = self.code.len();
+                self.patch_rel32(jb_fwd, fwd_off)?;
+                self.emit(&[0x45, 0x31, 0xc0]);
+                self.emit_mov_reg_imm64(R9, n as i64);
+                let fwd_top = self.code.len();
+                self.emit(&[0x42, 0x8a, 0x04, 0x02]);
+                self.emit(&[0x42, 0x88, 0x04, 0x01]);
+                self.emit(&[0x49, 0xff, 0xc0]);
+                self.emit(&[0x4d, 0x39, 0xc8]);
+                let jb_loop = self.emit_jcc_placeholder(0x82);
+                self.patch_rel32(jb_loop, fwd_top)?;
+
+                let done_off = self.code.len();
+                self.patch_rel32(je_done, done_off)?;
+                self.patch_rel32(jmp_done, done_off)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_memzero(&mut self, size: i32) -> Result<(), String> {
+        self.emit(&[0x31, 0xc0]);
+        match size {
+            1 => self.emit_store_reg_disp(RCX, 0, RAX, 1),
+            8 => self.emit_store_reg_disp(RCX, 0, RAX, 8),
+            16 => {
+                self.emit_store_reg_disp(RCX, 0, RAX, 8);
+                self.emit_store_reg_disp(RCX, 8, RAX, 8);
+            }
+            n => {
+                self.emit_mov_reg_imm64(R8, n as i64);
+                let top = self.code.len();
+                self.emit(&[0x49, 0xff, 0xc8]);
+                self.emit(&[0x42, 0x88, 0x04, 0x01]);
+                self.emit(&[0x4d, 0x85, 0xc0]);
+                let jnz = self.emit_jnz_placeholder();
+                self.patch_rel32(jnz, top)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_runtime_win_write(&mut self) {
+        self.targets.insert(CallTarget::WinWrite, self.code.len());
+
+        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
+        self.emit_push_reg(RBX);
+        self.emit_push_reg(R12);
+        self.emit(&[0x48, 0x83, 0xe4, 0xf0]);
+        self.emit(&[0x48, 0x83, 0xec, 0x30]);
+
+        self.emit_mov_reg_reg(RBX, RDX);
+        self.emit_mov_reg_reg(R12, R8);
+
+        self.emit(&[0x48, 0x83, 0xf9, 0x01]);
+        let jne_stderr = self.emit_jnz_placeholder();
+        self.emit(&[0xb9]);
+        self.emit_u32((-11i32) as u32);
+        self.emit_iat_call("GetStdHandle");
+        let jmp_write_1 = self.emit_jmp_placeholder();
+
+        let check_stderr = self.code.len();
+        self.patch_rel32_unchecked(jne_stderr, check_stderr);
+        self.emit(&[0x48, 0x83, 0xf9, 0x02]);
+        let jne_raw = self.emit_jnz_placeholder();
+        self.emit(&[0xb9]);
+        self.emit_u32((-12i32) as u32);
+        self.emit_iat_call("GetStdHandle");
+        let jmp_write_2 = self.emit_jmp_placeholder();
+
+        let raw_handle = self.code.len();
+        self.patch_rel32_unchecked(jne_raw, raw_handle);
+        self.emit_mov_reg_reg(RAX, RCX);
+
+        let do_write = self.code.len();
+        self.patch_rel32_unchecked(jmp_write_1, do_write);
+        self.patch_rel32_unchecked(jmp_write_2, do_write);
+
+        self.emit(&[0x48, 0xc7, 0x44, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00]);
+        self.emit(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00]);
+        self.emit_mov_reg_reg(RCX, RAX);
+        self.emit_mov_reg_reg(RDX, RBX);
+        self.emit_mov_reg_reg(R8, R12);
+        self.emit(&[0x4c, 0x8d, 0x4c, 0x24, 0x28]);
+        self.emit_iat_call("WriteFile");
+
+        self.emit(&[0x85, 0xc0]);
+        let jz_err = self.emit_jz_placeholder();
+        self.emit(&[0x8b, 0x44, 0x24, 0x28]);
+        let jmp_done = self.emit_jmp_placeholder();
+
+        let err_off = self.code.len();
+        self.patch_rel32_unchecked(jz_err, err_off);
+        self.emit_mov_rax_imm64(-1);
+
+        let done_off = self.code.len();
+        self.patch_rel32_unchecked(jmp_done, done_off);
+        self.emit(&[0x48, 0x8d, 0x65, 0xf0]);
+        self.emit_pop_reg(R12);
+        self.emit_pop_reg(RBX);
+        self.emit(&[0x5d, 0xc3]);
+    }
+
+    fn emit_runtime_win_writeln(&mut self) {
+        self.targets.insert(CallTarget::WinWriteln, self.code.len());
+
+        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
+        self.emit_push_reg(RBX);
+        self.emit(&[0x48, 0x83, 0xec, 0x28]);
+
+        self.emit(&[0x31, 0xdb]);
+        self.emit(&[0x48, 0x85, 0xd2]);
+        let jz_nl = self.emit_jz_placeholder();
+        self.emit_mov_reg_reg(R8, RDX);
+        self.emit_mov_reg_reg(RDX, RCX);
+        self.emit_mov_reg_imm64(RCX, 1);
+        self.emit_call_target(CallTarget::WinWrite);
+        self.emit(&[0x48, 0x85, 0xc0]);
+        let js_err1 = self.emit_jcc_placeholder(0x88);
+        self.emit_mov_reg_reg(RBX, RAX);
+
+        let nl_off = self.code.len();
+        self.patch_rel32_unchecked(jz_nl, nl_off);
+        self.emit(&[0xc6, 0x44, 0x24, 0x20, 0x0a]);
+        self.emit_mov_reg_imm64(RCX, 1);
+        self.emit(&[0x48, 0x8d, 0x54, 0x24, 0x20]);
+        self.emit_mov_reg_imm64(R8, 1);
+        self.emit_call_target(CallTarget::WinWrite);
+        self.emit(&[0x48, 0x85, 0xc0]);
+        let js_err2 = self.emit_jcc_placeholder(0x88);
+        self.emit(&[0x48, 0x01, 0xd8]);
+        let jmp_done = self.emit_jmp_placeholder();
+
+        let err_off = self.code.len();
+        self.patch_rel32_unchecked(js_err1, err_off);
+        self.patch_rel32_unchecked(js_err2, err_off);
+        self.emit_mov_rax_imm64(-1);
+
+        let done_off = self.code.len();
+        self.patch_rel32_unchecked(jmp_done, done_off);
+        self.emit(&[0x48, 0x83, 0xc4, 0x28]);
+        self.emit_pop_reg(RBX);
+        self.emit(&[0x5d, 0xc3]);
+    }
+
+    fn emit_runtime_print_i64(&mut self) {
+        self.targets.insert(CallTarget::PrintI64, self.code.len());
+
+        self.emit(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40]);
+        self.emit(&[0x49, 0x89, 0xe8, 0x49, 0x89, 0xe9]);
+
+        self.emit(&[0x48, 0x85, 0xd2]);
+        let skip_nl = self.emit_jz_placeholder();
+        self.emit(&[0x49, 0xff, 0xc9, 0x41, 0xc6, 0x01, 0x0a]);
+        let after_nl = self.code.len();
+        self.patch_rel32_unchecked(skip_nl, after_nl);
+
+        self.emit(&[0x4d, 0x31, 0xd2]);
+        self.emit_mov_reg_reg(RAX, RCX);
+        self.emit(&[0x48, 0x85, 0xc0]);
+        let jns_patch = self.emit_jcc_placeholder(0x89);
+        self.emit(&[0x41, 0xba, 0x01, 0x00, 0x00, 0x00, 0x48, 0xf7, 0xd8]);
+        let non_neg = self.code.len();
+        self.patch_rel32_unchecked(jns_patch, non_neg);
+
+        self.emit(&[0x48, 0xc7, 0xc1, 0x0a, 0x00, 0x00, 0x00]);
+        let loop_start = self.code.len();
+        self.emit(&[0x48, 0x31, 0xd2, 0x48, 0xf7, 0xf1, 0x80, 0xc2, 0x30]);
+        self.emit(&[0x49, 0xff, 0xc9, 0x41, 0x88, 0x11, 0x48, 0x85, 0xc0]);
+        let jnz_back = self.emit_jnz_placeholder();
+        self.patch_rel32_unchecked(jnz_back, loop_start);
+
+        self.emit(&[0x4d, 0x85, 0xd2]);
+        let skip_minus = self.emit_jz_placeholder();
+        self.emit(&[0x49, 0xff, 0xc9, 0x41, 0xc6, 0x01, 0x2d]);
+        let after_minus = self.code.len();
+        self.patch_rel32_unchecked(skip_minus, after_minus);
+
+        self.emit(&[0x4d, 0x29, 0xc8]);
+        self.emit_mov_reg_reg(RDX, R9);
+        self.emit_mov_reg_imm64(RCX, 1);
+        self.emit_call_target(CallTarget::WinWrite);
+
+        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
+    }
+
+    fn emit_runtime_win_alloc(&mut self) {
+        self.targets.insert(CallTarget::WinAlloc, self.code.len());
+
+        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
+        self.emit(&[0x48, 0x83, 0xe4, 0xf0]);
+        self.emit(&[0x48, 0x83, 0xec, 0x20]);
+        self.emit_mov_reg_reg(RDX, RCX);
+        self.emit(&[0x31, 0xc9]);
+        self.emit(&[0x41, 0xb8, 0x00, 0x30, 0x00, 0x00]);
+        self.emit(&[0x41, 0xb9, 0x04, 0x00, 0x00, 0x00]);
+        self.emit_iat_call("VirtualAlloc");
+
+        self.emit(&[0x48, 0x85, 0xc0]);
+        let jnz_ok = self.emit_jnz_placeholder();
+        self.emit(&[0xb9, 0x89, 0x00, 0x00, 0x00]);
+        self.emit_iat_call("ExitProcess");
+        self.emit(&[0xcc]);
+
+        let ok_off = self.code.len();
+        self.patch_rel32_unchecked(jnz_ok, ok_off);
+        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
+    }
+
+    fn emit_runtime_win_free(&mut self) {
+        self.targets.insert(CallTarget::WinFree, self.code.len());
+
+        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
+        self.emit(&[0x48, 0x83, 0xe4, 0xf0]);
+        self.emit(&[0x48, 0x83, 0xec, 0x20]);
+        self.emit(&[0x31, 0xd2]);
+        self.emit(&[0x41, 0xb8, 0x00, 0x80, 0x00, 0x00]);
+        self.emit_iat_call("VirtualFree");
+
+        self.emit(&[0x85, 0xc0]);
+        let jz_err = self.emit_jz_placeholder();
+        self.emit(&[0x31, 0xc0]);
+        let jmp_done = self.emit_jmp_placeholder();
+
+        let err_off = self.code.len();
+        self.patch_rel32_unchecked(jz_err, err_off);
+        self.emit_mov_rax_imm64(-1);
+
+        let done_off = self.code.len();
+        self.patch_rel32_unchecked(jmp_done, done_off);
+        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
+    }
+
+    fn emit_runtime_win_qpc(&mut self) {
+        self.targets.insert(CallTarget::WinQpc, self.code.len());
+
+        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
+        self.emit(&[0x48, 0x83, 0xe4, 0xf0]);
+        self.emit(&[0x48, 0x83, 0xec, 0x30]);
+        self.emit(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00]);
+        self.emit(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        self.emit_iat_call("QueryPerformanceCounter");
+        self.emit(&[0x48, 0x8b, 0x44, 0x24, 0x20]);
+        self.emit(&[0x48, 0x6b, 0xc0, 0x64]);
+        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
+    }
+
+    fn patch_calls(&mut self) -> Result<(), String> {
+        for &(patch_pos, target) in &self.call_fixups {
+            let target_off = *self
+                .targets
+                .get(&target)
+                .ok_or_else(|| format!("codegen (pe64): unresolved call target {:?}", target))?;
+            let next_ip = patch_pos + 4;
+            let rel = i32::try_from(target_off as isize - next_ip as isize)
+                .map_err(|_| "codegen (pe64): relative call target out of range".to_string())?;
+            self.code[patch_pos..patch_pos + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn assemble_pe32_plus(&mut self, imports: &[&'static str]) -> Result<Vec<u8>, String> {
+        let text_vsize = u32::try_from(self.code.len())
+            .map_err(|_| "codegen (pe64): .text section exceeds u32::MAX".to_string())?;
+        let text_raw_size = align_up_u32(text_vsize.max(1), FILE_ALIGNMENT)?;
+        let text_raw_ptr = SIZE_OF_HEADERS;
+
+        let text_vsize_aligned = align_up_u32(text_vsize.max(1), SECTION_ALIGNMENT)?;
+        let rdata_rva = TEXT_RVA
+            .checked_add(text_vsize_aligned)
+            .ok_or_else(|| "codegen (pe64): .rdata RVA overflow".to_string())?;
+
+        let iat_entries = imports.len() + 1;
+        let iat_size = u32::try_from(
+            iat_entries
+                .checked_mul(8)
+                .ok_or_else(|| "codegen (pe64): IAT size overflow".to_string())?,
+        )
+        .map_err(|_| "codegen (pe64): IAT size exceeds u32::MAX".to_string())?;
+        let iat_off: u32 = 0;
+        let ilt_off: u32 = iat_size;
+        let import_dir_off: u32 = ilt_off
+            .checked_add(iat_size)
+            .ok_or_else(|| "codegen (pe64): Import Directory offset overflow".to_string())?;
+        let import_dir_size: u32 = 40;
+        let fixed_rdata_len = import_dir_off
+            .checked_add(import_dir_size)
+            .ok_or_else(|| "codegen (pe64): .rdata header overflow".to_string())?;
+
+        let mut rdata_buf = vec![0u8; fixed_rdata_len as usize];
+        let mut iat_slot_rvas: BTreeMap<&'static str, u32> = BTreeMap::new();
+
+        for (i, &sym) in imports.iter().enumerate() {
+            if rdata_buf.len() % 2 != 0 {
+                rdata_buf.push(0);
+            }
+            let hn_off = u32::try_from(rdata_buf.len())
+                .map_err(|_| "codegen (pe64): .rdata exceeds u32::MAX".to_string())?;
+            let hn_rva = rdata_rva
+                .checked_add(hn_off)
+                .ok_or_else(|| "codegen (pe64): Hint/Name RVA overflow".to_string())?;
+
+            rdata_buf.extend_from_slice(&0u16.to_le_bytes());
+            rdata_buf.extend_from_slice(sym.as_bytes());
+            rdata_buf.push(0);
+            if rdata_buf.len() % 2 != 0 {
+                rdata_buf.push(0);
+            }
+
+            let thunk_val = (hn_rva as u64).to_le_bytes();
+            let slot_byte_off = i * 8;
+            rdata_buf[iat_off as usize + slot_byte_off..iat_off as usize + slot_byte_off + 8]
+                .copy_from_slice(&thunk_val);
+            rdata_buf[ilt_off as usize + slot_byte_off..ilt_off as usize + slot_byte_off + 8]
+                .copy_from_slice(&thunk_val);
+
+            let slot_rva = rdata_rva
+                .checked_add(iat_off)
+                .and_then(|v| v.checked_add(slot_byte_off as u32))
+                .ok_or_else(|| "codegen (pe64): IAT slot RVA overflow".to_string())?;
+            iat_slot_rvas.insert(sym, slot_rva);
+        }
+
+        let dll_name_off = u32::try_from(rdata_buf.len())
+            .map_err(|_| "codegen (pe64): .rdata exceeds u32::MAX".to_string())?;
+        let dll_name_rva = rdata_rva
+            .checked_add(dll_name_off)
+            .ok_or_else(|| "codegen (pe64): DLL name RVA overflow".to_string())?;
+        rdata_buf.extend_from_slice(b"KERNEL32.dll\0");
+
+        let ilt_rva = rdata_rva
+            .checked_add(ilt_off)
+            .ok_or_else(|| "codegen (pe64): ILT RVA overflow".to_string())?;
+        let iat_rva = rdata_rva
+            .checked_add(iat_off)
+            .ok_or_else(|| "codegen (pe64): IAT RVA overflow".to_string())?;
+        let id = import_dir_off as usize;
+        rdata_buf[id..id + 4].copy_from_slice(&ilt_rva.to_le_bytes());
+        rdata_buf[id + 4..id + 8].copy_from_slice(&0u32.to_le_bytes());
+        rdata_buf[id + 8..id + 12].copy_from_slice(&0u32.to_le_bytes());
+        rdata_buf[id + 12..id + 16].copy_from_slice(&dll_name_rva.to_le_bytes());
+        rdata_buf[id + 16..id + 20].copy_from_slice(&iat_rva.to_le_bytes());
+
+        let rodata_base_off = u32::try_from(rdata_buf.len())
+            .map_err(|_| "codegen (pe64): .rdata exceeds u32::MAX".to_string())?;
+        rdata_buf.extend_from_slice(&self.rodata);
+
+        let rdata_vsize = u32::try_from(rdata_buf.len())
+            .map_err(|_| "codegen (pe64): .rdata exceeds u32::MAX".to_string())?;
+        let rdata_raw_size = align_up_u32(rdata_vsize.max(1), FILE_ALIGNMENT)?;
+        let rdata_raw_ptr = text_raw_ptr
+            .checked_add(text_raw_size)
+            .ok_or_else(|| "codegen (pe64): .rdata raw offset overflow".to_string())?;
+
+        let rdata_vsize_aligned = align_up_u32(rdata_vsize.max(1), SECTION_ALIGNMENT)?;
+        let bss_rva = rdata_rva
+            .checked_add(rdata_vsize_aligned)
+            .ok_or_else(|| "codegen (pe64): .bss RVA overflow".to_string())?;
+
+        let has_bss = self.bss_size > 0;
+        let num_sections: u16 = if has_bss { 3 } else { 2 };
+        let size_of_image = if has_bss {
+            let bss_aligned = align_up_u32(self.bss_size, SECTION_ALIGNMENT)?;
+            bss_rva
+                .checked_add(bss_aligned)
+                .ok_or_else(|| "codegen (pe64): SizeOfImage overflow".to_string())?
+        } else {
+            bss_rva
+        };
+
+        for &(patch_pos, sym) in &self.iat_fixups {
+            let target_rva = *iat_slot_rvas
+                .get(sym)
+                .ok_or_else(|| format!("codegen (pe64): unresolved IAT symbol '{}'", sym))?;
+            let next_rip = (TEXT_RVA as i64) + (patch_pos as i64) + 4;
+            let disp = i32::try_from((target_rva as i64) - next_rip)
+                .map_err(|_| "codegen (pe64): IAT RIP-relative displacement overflow".to_string())?;
+            self.code[patch_pos..patch_pos + 4].copy_from_slice(&disp.to_le_bytes());
+        }
+
+        for &(patch_pos, str_off) in &self.str_fixups {
+            let target_rva = (rdata_rva as i64) + (rodata_base_off as i64) + (str_off as i64);
+            let next_rip = (TEXT_RVA as i64) + (patch_pos as i64) + 4;
+            let disp = i32::try_from(target_rva - next_rip).map_err(|_| {
+                "codegen (pe64): rodata RIP-relative displacement overflow".to_string()
+            })?;
+            self.code[patch_pos..patch_pos + 4].copy_from_slice(&disp.to_le_bytes());
+        }
+
+        for &(patch_pos, bss_off) in &self.bss_fixups {
+            let target_rva = (bss_rva as i64) + (bss_off as i64);
+            let next_rip = (TEXT_RVA as i64) + (patch_pos as i64) + 4;
+            let disp = i32::try_from(target_rva - next_rip)
+                .map_err(|_| "codegen (pe64): .bss RIP-relative displacement overflow".to_string())?;
+            self.code[patch_pos..patch_pos + 4].copy_from_slice(&disp.to_le_bytes());
+        }
+
+        let total_file_size = rdata_raw_ptr
+            .checked_add(rdata_raw_size)
+            .ok_or_else(|| "codegen (pe64): total file size overflow".to_string())?;
+        let mut out = Vec::with_capacity(total_file_size as usize);
+
+        let mut dos = [0u8; DOS_HEADER_SIZE as usize];
+        dos[0] = b'M';
+        dos[1] = b'Z';
+        dos[0x3C..0x40].copy_from_slice(&DOS_HEADER_SIZE.to_le_bytes());
+        out.extend_from_slice(&dos);
+
+        out.extend_from_slice(b"PE\0\0");
+
+        out.extend_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        out.extend_from_slice(&num_sections.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&PE_OPT_HEADER_SIZE.to_le_bytes());
+        out.extend_from_slice(&IMAGE_FILE_CHARACTERISTICS.to_le_bytes());
+
+        out.extend_from_slice(&IMAGE_NT_OPTIONAL_HDR64_MAGIC.to_le_bytes());
+        out.push(2);
+        out.push(0);
+        out.extend_from_slice(&text_raw_size.to_le_bytes());
+        out.extend_from_slice(&rdata_raw_size.to_le_bytes());
+        out.extend_from_slice(&self.bss_size.to_le_bytes());
+        out.extend_from_slice(&TEXT_RVA.to_le_bytes());
+        out.extend_from_slice(&TEXT_RVA.to_le_bytes());
+
+        out.extend_from_slice(&IMAGE_BASE.to_le_bytes());
+        out.extend_from_slice(&SECTION_ALIGNMENT.to_le_bytes());
+        out.extend_from_slice(&FILE_ALIGNMENT.to_le_bytes());
+        out.extend_from_slice(&6u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&6u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&size_of_image.to_le_bytes());
+        out.extend_from_slice(&SIZE_OF_HEADERS.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&IMAGE_SUBSYSTEM_WINDOWS_CUI.to_le_bytes());
+        out.extend_from_slice(&IMAGE_DLLCHARACTERISTICS_WX_ASLR.to_le_bytes());
+        out.extend_from_slice(&0x0010_0000u64.to_le_bytes());
+        out.extend_from_slice(&0x0000_1000u64.to_le_bytes());
+        out.extend_from_slice(&0x0010_0000u64.to_le_bytes());
+        out.extend_from_slice(&0x0000_1000u64.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&16u32.to_le_bytes());
+
+        let import_dir_rva = rdata_rva
+            .checked_add(import_dir_off)
+            .ok_or_else(|| "codegen (pe64): Import Directory RVA overflow".to_string())?;
+        for idx in 0..16u32 {
+            match idx {
+                1 => {
+                    out.extend_from_slice(&import_dir_rva.to_le_bytes());
+                    out.extend_from_slice(&import_dir_size.to_le_bytes());
+                }
+                12 => {
+                    out.extend_from_slice(&iat_rva.to_le_bytes());
+                    out.extend_from_slice(&iat_size.to_le_bytes());
+                }
+                _ => {
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
+            }
+        }
+
+        emit_section_header(
+            &mut out,
+            *b".text\0\0\0",
+            text_vsize,
+            TEXT_RVA,
+            text_raw_size,
+            text_raw_ptr,
+            SCN_TEXT,
+        );
+        emit_section_header(
+            &mut out,
+            *b".rdata\0\0",
+            rdata_vsize,
+            rdata_rva,
+            rdata_raw_size,
+            rdata_raw_ptr,
+            SCN_RDATA,
+        );
+        if has_bss {
+            emit_section_header(
+                &mut out,
+                *b".bss\0\0\0\0",
+                self.bss_size,
+                bss_rva,
+                0,
+                0,
+                SCN_BSS,
+            );
+        }
+
+        debug_assert!(out.len() <= SIZE_OF_HEADERS as usize);
+        out.resize(SIZE_OF_HEADERS as usize, 0);
+
+        out.extend_from_slice(&self.code);
+        out.resize((text_raw_ptr + text_raw_size) as usize, 0);
+
+        out.extend_from_slice(&rdata_buf);
+        out.resize((rdata_raw_ptr + rdata_raw_size) as usize, 0);
+
+        Ok(out)
+    }
+
+    fn emit(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
+    fn emit_u32(&mut self, v: u32) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn emit_i32(&mut self, v: i32) {
+        self.code.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn emit_sub_rsp_imm(&mut self, bytes: u32) {
+        if bytes <= 127 {
+            self.emit(&[0x48, 0x83, 0xec, bytes as u8]);
+        } else {
+            self.emit(&[0x48, 0x81, 0xec]);
+            self.emit_u32(bytes);
+        }
+    }
+
+    fn emit_add_rsp_imm(&mut self, bytes: u32) {
+        if bytes <= 127 {
+            self.emit(&[0x48, 0x83, 0xc4, bytes as u8]);
+        } else {
+            self.emit(&[0x48, 0x81, 0xc4]);
+            self.emit_u32(bytes);
+        }
+    }
+
+    fn emit_iat_call(&mut self, sym: &'static str) {
+        self.emit(&[0xff, 0x15]);
+        let pos = self.code.len();
+        self.emit_i32(0);
+        self.iat_fixups.push((pos, sym));
+    }
+
+    fn emit_call_target(&mut self, target: CallTarget) {
+        self.emit(&[0xe8]);
+        let pos = self.code.len();
+        self.emit_i32(0);
+        self.call_fixups.push((pos, target));
+    }
+
+    fn emit_lea_str(&mut self, dst: Reg, rodata_off: usize) {
+        self.emit(&[
+            rex(true, dst.ext, false, false),
+            0x8d,
+            0x05 | (dst.code << 3),
+        ]);
+        let pos = self.code.len();
+        self.emit_i32(0);
+        self.str_fixups.push((pos, rodata_off));
+    }
+
+    fn emit_mov_rax_imm64(&mut self, v: i64) {
+        if v == 0 {
+            self.emit(&[0x31, 0xc0]);
+        } else if v >= 0 && v <= i32::MAX as i64 {
+            self.emit(&[0xb8]);
+            self.emit_u32(v as u32);
+        } else if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
+            self.emit(&[0x48, 0xc7, 0xc0]);
+            self.emit_i32(v as i32);
+        } else {
+            self.emit(&[0x48, 0xb8]);
+            self.code.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn emit_mov_reg_imm64(&mut self, dst: Reg, v: i64) {
+        if v == 0 {
+            if dst.ext {
+                self.emit(&[
+                    rex(false, dst.ext, false, dst.ext),
+                    0x31,
+                    0xc0 | (dst.code << 3) | dst.code,
+                ]);
+            } else {
+                self.emit(&[0x31, 0xc0 | (dst.code << 3) | dst.code]);
+            }
+        } else if v >= 0 && v <= i32::MAX as i64 {
+            if dst.ext {
+                self.emit(&[0x41, 0xb8 | dst.code]);
+            } else {
+                self.emit(&[0xb8 | dst.code]);
+            }
+            self.emit_u32(v as u32);
+        } else if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
+            self.emit(&[rex(true, false, false, dst.ext), 0xc7, 0xc0 | dst.code]);
+            self.emit_i32(v as i32);
+        } else {
+            self.emit(&[rex(true, false, false, dst.ext), 0xb8 | dst.code]);
+            self.code.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn emit_push_reg(&mut self, r: Reg) {
+        if r.ext {
+            self.emit(&[0x41, 0x50 | r.code]);
+        } else {
+            self.emit(&[0x50 | r.code]);
+        }
+    }
+
+    fn emit_pop_reg(&mut self, r: Reg) {
+        if r.ext {
+            self.emit(&[0x41, 0x58 | r.code]);
+        } else {
+            self.emit(&[0x58 | r.code]);
+        }
+    }
+
+    fn emit_mov_reg_reg(&mut self, dst: Reg, src: Reg) {
+        if dst == src {
+            return;
+        }
+        self.emit(&[
+            rex(true, src.ext, false, dst.ext),
+            0x89,
+            0xc0 | (src.code << 3) | dst.code,
+        ]);
+    }
+
+    fn emit_load_val(&mut self, dst: Reg, val: ValueId, layout: &FnLayout) -> Result<(), String> {
+        let disp = layout.val_disp(val)?;
+        self.emit_load_rbp(dst, disp, 8);
+        Ok(())
+    }
+
+    fn emit_store_val(&mut self, val: ValueId, src: Reg, layout: &FnLayout) -> Result<(), String> {
+        let disp = layout.val_disp(val)?;
+        self.emit_store_rbp(disp, src, 8);
+        Ok(())
+    }
+
+    fn emit_load_rbp(&mut self, dst: Reg, disp: i32, size: u8) {
+        if size == 1 {
+            self.emit(&[
+                rex(true, dst.ext, false, false),
+                0x0f,
+                0xb6,
+                0x85 | (dst.code << 3),
+            ]);
+            self.emit_i32(disp);
+        } else {
+            self.emit(&[
+                rex(true, dst.ext, false, false),
+                0x8b,
+                0x85 | (dst.code << 3),
+            ]);
+            self.emit_i32(disp);
+        }
+    }
+
+    fn emit_store_rbp(&mut self, disp: i32, src: Reg, size: u8) {
+        if size == 1 {
+            self.emit(&[
+                rex(false, src.ext, false, false),
+                0x88,
+                0x85 | (src.code << 3),
+            ]);
+            self.emit_i32(disp);
+        } else {
+            self.emit(&[
+                rex(true, src.ext, false, false),
+                0x89,
+                0x85 | (src.code << 3),
+            ]);
+            self.emit_i32(disp);
+        }
+    }
+
+    fn emit_lea_rbp(&mut self, dst: Reg, disp: i32) {
+        self.emit(&[
+            rex(true, dst.ext, false, false),
+            0x8d,
+            0x85 | (dst.code << 3),
+        ]);
+        self.emit_i32(disp);
+    }
+
+    fn emit_load_reg_disp(&mut self, dst: Reg, base: Reg, disp: i32, size: u8) {
+        if size == 1 {
+            if base.code == 4 {
+                self.emit(&[
+                    rex(true, dst.ext, false, base.ext),
+                    0x0f,
+                    0xb6,
+                    0x84 | (dst.code << 3),
+                    0x24,
+                ]);
+            } else {
+                self.emit(&[
+                    rex(true, dst.ext, false, base.ext),
+                    0x0f,
+                    0xb6,
+                    0x80 | (dst.code << 3) | base.code,
+                ]);
+            }
+            self.emit_i32(disp);
+        } else {
+            if base.code == 4 {
+                self.emit(&[
+                    rex(true, dst.ext, false, base.ext),
+                    0x8b,
+                    0x84 | (dst.code << 3),
+                    0x24,
+                ]);
+            } else {
+                self.emit(&[
+                    rex(true, dst.ext, false, base.ext),
+                    0x8b,
+                    0x80 | (dst.code << 3) | base.code,
+                ]);
+            }
+            self.emit_i32(disp);
+        }
+    }
+
+    fn emit_store_reg_disp(&mut self, base: Reg, disp: i32, src: Reg, size: u8) {
+        if size == 1 {
+            if base.code == 4 {
+                self.emit(&[
+                    rex(false, src.ext, false, base.ext),
+                    0x88,
+                    0x84 | (src.code << 3),
+                    0x24,
+                ]);
+            } else {
+                self.emit(&[
+                    rex(false, src.ext, false, base.ext),
+                    0x88,
+                    0x80 | (src.code << 3) | base.code,
+                ]);
+            }
+            self.emit_i32(disp);
+        } else {
+            if base.code == 4 {
+                self.emit(&[
+                    rex(true, src.ext, false, base.ext),
+                    0x89,
+                    0x84 | (src.code << 3),
+                    0x24,
+                ]);
+            } else {
+                self.emit(&[
+                    rex(true, src.ext, false, base.ext),
+                    0x89,
+                    0x80 | (src.code << 3) | base.code,
+                ]);
+            }
+            self.emit_i32(disp);
+        }
+    }
+
+    fn emit_jmp_placeholder(&mut self) -> usize {
+        self.emit(&[0xe9]);
+        let pos = self.code.len();
+        self.emit_i32(0);
+        pos
+    }
+
+    fn emit_jcc_placeholder(&mut self, cc: u8) -> usize {
+        self.emit(&[0x0f, cc]);
+        let pos = self.code.len();
+        self.emit_i32(0);
+        pos
+    }
+
+    fn emit_jz_placeholder(&mut self) -> usize {
+        self.emit_jcc_placeholder(0x84)
+    }
+
+    fn emit_jnz_placeholder(&mut self) -> usize {
+        self.emit_jcc_placeholder(0x85)
+    }
+
+    fn patch_rel32(&mut self, patch_pos: usize, target_off: usize) -> Result<(), String> {
+        let rel = i32::try_from(target_off as isize - (patch_pos + 4) as isize)
+            .map_err(|_| "codegen (pe64): branch displacement out of range".to_string())?;
+        self.code[patch_pos..patch_pos + 4].copy_from_slice(&rel.to_le_bytes());
+        Ok(())
+    }
+
+    fn patch_rel32_unchecked(&mut self, patch_pos: usize, target_off: usize) {
+        let rel = (target_off as isize - (patch_pos + 4) as isize) as i32;
+        self.code[patch_pos..patch_pos + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+}
+
+fn emit_section_header(
+    out: &mut Vec<u8>,
+    name: [u8; 8],
+    virtual_size: u32,
+    virtual_address: u32,
+    size_of_raw_data: u32,
+    pointer_to_raw_data: u32,
+    characteristics: u32,
+) {
+    out.extend_from_slice(&name);
+    out.extend_from_slice(&virtual_size.to_le_bytes());
+    out.extend_from_slice(&virtual_address.to_le_bytes());
+    out.extend_from_slice(&size_of_raw_data.to_le_bytes());
+    out.extend_from_slice(&pointer_to_raw_data.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&characteristics.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use word_ast::lexer::tokenize;
+    use word_ast::parser::Parser;
+    use word_ir::{BasicBlock, BlockId, ConstEnv, IrType, TypeLayouts};
+
+    static PE_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn parse(src: &str) -> Program {
+        let tokens = tokenize(src).expect("lex failed");
+        let mut parser = Parser::new(tokens);
+        parser.parse_program().expect("parse failed")
+    }
+
+    fn read_u16(buf: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([buf[off], buf[off + 1]])
+    }
+
+    fn read_u32(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    fn read_u64(buf: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ])
+    }
+
+    fn read_cstr(buf: &[u8], off: usize) -> String {
+        let end = buf[off..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|p| off + p)
+            .unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[off..end]).into_owned()
+    }
+
+    fn rva_to_file_offset(pe: &[u8], rva: u32) -> Option<usize> {
+        let pe_off = read_u32(pe, 0x3C) as usize;
+        let num_sections = read_u16(pe, pe_off + 6) as usize;
+        let opt_size = read_u16(pe, pe_off + 20) as usize;
+        let sec_table = pe_off + 24 + opt_size;
+        for i in 0..num_sections {
+            let sh = sec_table + i * 40;
+            let vsize = read_u32(pe, sh + 8);
+            let vaddr = read_u32(pe, sh + 12);
+            let raw_size = read_u32(pe, sh + 16);
+            let raw_ptr = read_u32(pe, sh + 20);
+            let span = vsize.max(raw_size);
+            if rva >= vaddr && rva < vaddr + span {
+                return Some((raw_ptr + (rva - vaddr)) as usize);
+            }
+        }
+        None
+    }
+
+    fn parse_pe_imports(pe: &[u8]) -> Vec<(String, Vec<String>)> {
+        let pe_off = read_u32(pe, 0x3C) as usize;
+        let opt_off = pe_off + 24;
+        let imp_rva = read_u32(pe, opt_off + 120);
+        let imp_size = read_u32(pe, opt_off + 124);
+        if imp_rva == 0 || imp_size == 0 {
+            return Vec::new();
+        }
+        let mut desc_off = rva_to_file_offset(pe, imp_rva).expect("valid import dir RVA");
+        let mut result = Vec::new();
+        loop {
+            let orig_first_thunk = read_u32(pe, desc_off);
+            let name_rva = read_u32(pe, desc_off + 12);
+            let first_thunk = read_u32(pe, desc_off + 16);
+            if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+                break;
+            }
+            let dll_name = read_cstr(
+                pe,
+                rva_to_file_offset(pe, name_rva).expect("valid DLL name RVA"),
+            );
+            let mut thunk_off = rva_to_file_offset(pe, orig_first_thunk).expect("valid ILT RVA");
+            let mut iat_off = rva_to_file_offset(pe, first_thunk).expect("valid IAT RVA");
+            let mut funcs = Vec::new();
+            loop {
+                let ilt_entry = read_u64(pe, thunk_off);
+                let iat_entry = read_u64(pe, iat_off);
+                assert_eq!(ilt_entry, iat_entry, "ILT and initial IAT must match");
+                if ilt_entry == 0 {
+                    break;
+                }
+                let hn_off = rva_to_file_offset(pe, ilt_entry as u32).expect("valid Hint/Name RVA");
+                let fn_name = read_cstr(pe, hn_off + 2);
+                funcs.push(fn_name);
+                thunk_off += 8;
+                iat_off += 8;
+            }
+            result.push((dll_name, funcs));
+            desc_off += 20;
+        }
+        result
+    }
+
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[4 * i],
+                    chunk[4 * i + 1],
+                    chunk[4 * i + 2],
+                    chunk[4 * i + 3],
+                ]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+            h[5] = h[5].wrapping_add(f);
+            h[6] = h[6].wrapping_add(g);
+            h[7] = h[7].wrapping_add(hh);
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn test_minimal_ret42_pe32_plus_size_headers_wx_aslr_file_and_determinism() {
+        let prog = parse("fn main() -> i64 { ret 42; }");
+        let pe1 = compile_to_pe64_bytes(&prog).expect("compile_to_pe64_bytes failed");
+        let pe2 = compile_to_pe64_bytes(&prog).expect("second compile failed");
+
+        assert!(
+            pe1.len() <= 1536,
+            "minimal ret 42 .exe must be <= 1,536 bytes, got {}",
+            pe1.len()
+        );
+        assert_eq!(pe1.len(), 1536);
+
+        assert_eq!(sha256(&pe1), sha256(&pe2));
+
+        assert_eq!(&pe1[0..2], b"MZ");
+        let e_lfanew = read_u32(&pe1, 0x3C);
+        assert_eq!(e_lfanew, 0x40);
+        assert_eq!(&pe1[0x40..0x44], b"PE\0\0");
+
+        assert_eq!(read_u16(&pe1, 0x44), 0x8664);
+        assert_eq!(read_u16(&pe1, 0x46), 2);
+        assert_eq!(read_u32(&pe1, 0x48), 0);
+        assert_eq!(read_u16(&pe1, 0x54), 0x00F0);
+        assert_eq!(read_u16(&pe1, 0x56), 0x0022);
+
+        let opt = 0x58;
+        assert_eq!(read_u16(&pe1, opt), 0x020B);
+        assert_eq!(read_u32(&pe1, opt + 16), 0x1000);
+        assert_eq!(read_u32(&pe1, opt + 20), 0x1000);
+        assert_eq!(read_u32(&pe1, opt + 32), 0x1000);
+        assert_eq!(read_u32(&pe1, opt + 36), 0x0200);
+        assert_eq!(read_u16(&pe1, opt + 40), 6);
+        assert_eq!(read_u16(&pe1, opt + 48), 6);
+        assert_eq!(read_u16(&pe1, opt + 68), 3);
+        assert_eq!(read_u16(&pe1, opt + 70), 0x8160);
+        assert_eq!(read_u32(&pe1, opt + 108), 16);
+
+        let imp_rva = read_u32(&pe1, opt + 112 + 8);
+        let imp_sz = read_u32(&pe1, opt + 112 + 12);
+        assert_ne!(imp_rva, 0);
+        assert_eq!(imp_sz, 40);
+        let iat_rva = read_u32(&pe1, opt + 112 + 12 * 8);
+        let iat_sz = read_u32(&pe1, opt + 112 + 12 * 8 + 4);
+        assert_eq!(iat_rva, 0x2000);
+        assert_eq!(iat_sz, 16);
+
+        let sec0 = opt + 240;
+        assert_eq!(&pe1[sec0..sec0 + 8], b".text\0\0\0");
+        let text_chars = read_u32(&pe1, sec0 + 36);
+        assert_eq!(text_chars, 0x6000_0020);
+        assert_eq!(text_chars & 0x8000_0000, 0, ".text MUST NOT be writable (W^X)");
+
+        let sec1 = sec0 + 40;
+        assert_eq!(&pe1[sec1..sec1 + 8], b".rdata\0\0");
+        let rdata_chars = read_u32(&pe1, sec1 + 36);
+        assert_eq!(rdata_chars, 0x4000_0040);
+        assert_eq!(rdata_chars & 0x2000_0000, 0, ".rdata MUST NOT be executable");
+
+        let imports = parse_pe_imports(&pe1);
+        assert_eq!(
+            imports,
+            vec![("KERNEL32.dll".to_string(), vec!["ExitProcess".to_string()])]
+        );
+
+        let id = PE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = format!("/tmp/word_pe64_min_{}_{}.exe", std::process::id(), id);
+        compile_to_pe64(&prog, &tmp_path).expect("compile_to_pe64 failed");
+        let out = Command::new("/usr/bin/file")
+            .arg(&tmp_path)
+            .output()
+            .expect("failed to run /usr/bin/file");
+        let _ = fs::remove_file(&tmp_path);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("PE32+ executable (console) x86-64, for MS Windows"),
+            "unexpected /usr/bin/file output: {}",
+            stdout
+        );
+    }
+
+    #[test]
+    fn test_dce_omits_unused_imports_from_dead_functions() {
+        let src = r#"
+            fn dead_io_and_mem() -> i64 {
+                io.write_str("never emitted");
+                let p: i64 = mem.alloc(4096);
+                let t: i64 = clock.now_ns();
+                mem.free(p, 4096);
+                ret t;
+            }
+            fn main() -> i64 {
+                ret 7;
+            }
+        "#;
+        let prog = parse(src);
+        let pe = compile_to_pe64_bytes(&prog).expect("compile failed");
+        let imports = parse_pe_imports(&pe);
+        assert_eq!(
+            imports,
+            vec![("KERNEL32.dll".to_string(), vec!["ExitProcess".to_string()])],
+            "dead functions must not drag in WriteFile/VirtualAlloc/QPC imports"
+        );
+        assert_eq!(pe.len(), 1536);
+    }
+
+    #[test]
+    fn test_complex_program_and_conditional_imports() {
+        let src = r#"
+            const BASE: i64 = 10;
+            const LIMIT: i64 = BASE * 2 + 5;
+            const GREETING: Slice<u8> = "WORD PE32+ OK\n";
+
+            enum Status {
+                Ok = 200,
+                Created = 201,
+                Error = 500
+            }
+
+            struct Inner {
+                val: i64 = 7,
+                tag: u8 = 3
+            }
+
+            struct Outer {
+                inner: Inner,
+                code: Status = Status::Ok
+            }
+
+            fn sum_slice(s: Slice<u8>, extra: i64) -> i64 {
+                let acc: i64 = extra;
+                let i: i64 = 0;
+                while i < s.len {
+                    let b: u8 = slice.load_u8(s, i);
+                    acc = acc + b;
+                    i = i + 1;
+                    if i == 100 {
+                        break;
+                    }
+                }
+                ret acc;
+            }
+
+            fn many_args(a: i64, b: i64, c: i64, s: Slice<u8>, d: i64) -> i64 {
+                ret a + b + c + s.len + d;
+            }
+
+            fn fact(n: i64) -> i64 {
+                if n <= 1 {
+                    ret 1;
+                }
+                ret n * fact(n - 1);
+            }
+
+            fn main() -> i64 {
+                let o: Outer = Outer { inner: Inner { val: LIMIT } };
+                o.inner.val = o.inner.val + 1;
+                let arr: [u8; 4] = [1, 2, 3, 4];
+                let rep: [u8; 16] = [5; 16];
+                let s1: Slice<u8> = slice.from_array(arr, 0, 4);
+                let s2: Slice<u8> = slice.sub(s1, 1, 3);
+                let s_str: Slice<u8> = slice.from_str(GREETING);
+
+                io.write_str(GREETING);
+                io.write_slice(1, s_str);
+                io.write(1, str.ptr(GREETING), str.len(GREETING));
+                io.print_i64(fact(5));
+                io.println("done");
+
+                let buf: i64 = mem.alloc(4096);
+                mem.store_u8(buf, 0, rep[0]);
+                let heap_slice: Slice<u8> = slice.from_buf(buf, 0, 1);
+                let total: i64 = sum_slice(s2, o.inner.val)
+                    + slice.load_u8(heap_slice, 0)
+                    + many_args(1, 2, 3, s2, 4);
+                mem.free(buf, 4096);
+
+                let status_val: i64 = match o.code {
+                    Status::Ok => 1,
+                    Status::Created => 2,
+                    _ => 0
+                };
+                let bits: i64 = ((total << 1) >> 1) ^ 0x0F;
+                let ok: bool = (bits > 0) && (status_val == 1 || false);
+                if ok {
+                    ret total & 255;
+                }
+                ret 0;
+            }
+        "#;
+        let prog = parse(src);
+        let pe = compile_to_pe64_bytes(&prog).expect("complex program compile failed");
+        let imports = parse_pe_imports(&pe);
+        assert_eq!(
+            imports,
+            vec![(
+                "KERNEL32.dll".to_string(),
+                vec![
+                    "ExitProcess".to_string(),
+                    "GetStdHandle".to_string(),
+                    "WriteFile".to_string(),
+                    "VirtualAlloc".to_string(),
+                    "VirtualFree".to_string(),
+                ]
+            )]
+        );
+        assert!(
+            !imports[0].1.iter().any(|s| s == "QueryPerformanceCounter"),
+            "QueryPerformanceCounter must only be imported when clock.now_ns is called"
+        );
+
+        let pe2 = compile_to_pe64_bytes(&prog).expect("second complex compile failed");
+        assert_eq!(sha256(&pe), sha256(&pe2));
+
+        let id = PE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = format!("/tmp/word_pe64_complex_{}_{}.exe", std::process::id(), id);
+        compile_to_pe64(&prog, &tmp_path).expect("compile_to_pe64 failed");
+        let out = Command::new("/usr/bin/file")
+            .arg(&tmp_path)
+            .output()
+            .expect("failed to run /usr/bin/file");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("PE32+ executable (console) x86-64, for MS Windows"),
+            "unexpected /usr/bin/file output: {}",
+            stdout
+        );
+        let obj = Command::new("/usr/bin/objdump")
+            .args(["-p", &tmp_path])
+            .output()
+            .expect("failed to run objdump");
+        let _ = fs::remove_file(&tmp_path);
+        let obj_stdout = String::from_utf8_lossy(&obj.stdout);
+        assert!(
+            obj.status.success(),
+            "objdump -p failed: {}",
+            String::from_utf8_lossy(&obj.stderr)
+        );
+        assert!(obj_stdout.contains("KERNEL32.dll"), "objdump missing KERNEL32.dll");
+        assert!(obj_stdout.contains("ExitProcess"), "objdump missing ExitProcess");
+        assert!(obj_stdout.contains("WriteFile"), "objdump missing WriteFile");
+        assert!(obj_stdout.contains("VirtualAlloc"), "objdump missing VirtualAlloc");
+        assert!(obj_stdout.contains("VirtualFree"), "objdump missing VirtualFree");
+    }
+
+    #[test]
+    fn test_clock_import_conditional_and_linux_hw_fail_closed() {
+        let clock_prog = parse("fn main() -> i64 { let t: i64 = clock.now_ns(); ret t & 255; }");
+        let pe = compile_to_pe64_bytes(&clock_prog).expect("clock compile failed");
+        let imports = parse_pe_imports(&pe);
+        assert_eq!(
+            imports,
+            vec![(
+                "KERNEL32.dll".to_string(),
+                vec![
+                    "ExitProcess".to_string(),
+                    "QueryPerformanceCounter".to_string(),
+                ]
+            )]
+        );
+
+        let os_prog = parse("fn main() -> i64 { ret os.argc(); }");
+        let err = compile_to_pe64_bytes(&os_prog).unwrap_err();
+        assert!(err.contains("os.argc"), "unexpected error: {}", err);
+
+        let hw_out_prog = parse("fn main() -> i64 { hw.out(96, 1); ret 0; }");
+        let err_hw_out = compile_to_pe64_bytes(&hw_out_prog).unwrap_err();
+        assert!(
+            err_hw_out.contains("hw.out"),
+            "unexpected error: {}",
+            err_hw_out
+        );
+
+        let forbidden_kinds = [
+            (IntrinsicKind::OsArgc, "os.argc"),
+            (IntrinsicKind::OsArgv, "os.argv"),
+            (IntrinsicKind::OsExecSh, "os.exec_sh"),
+            (IntrinsicKind::FsOpen, "fs.open"),
+            (IntrinsicKind::FsRead, "fs.read"),
+            (IntrinsicKind::FsWrite, "fs.write"),
+            (IntrinsicKind::FsClose, "fs.close"),
+            (IntrinsicKind::NetTcpListen, "net.tcp_listen"),
+            (IntrinsicKind::NetTcpAccept, "net.tcp_accept"),
+            (IntrinsicKind::NetTcpConnect, "net.tcp_connect"),
+            (IntrinsicKind::NetSend, "net.send"),
+            (IntrinsicKind::NetRecv, "net.recv"),
+            (IntrinsicKind::NetClose, "net.close"),
+            (IntrinsicKind::HwOut, "hw.out"),
+            (IntrinsicKind::HwIn, "hw.in"),
+        ];
+        for (kind, expected_name) in forbidden_kinds {
+            let mut fn_index = BTreeMap::new();
+            fn_index.insert("main".to_string(), FuncId(0));
+            let module = IrModule {
+                functions: vec![IrFunc {
+                    id: FuncId(0),
+                    name: "main".to_string(),
+                    is_pub: true,
+                    crate_name: "main".to_string(),
+                    params: Vec::new(),
+                    ret_ty: IrRetTy::Scalar(IrType::I64),
+                    slots: Vec::new(),
+                    blocks: vec![BasicBlock {
+                        id: BlockId(0),
+                        params: Vec::new(),
+                        insts: Vec::new(),
+                        term: Terminator::Return {
+                            val: None,
+                            len: None,
+                        },
+                    }],
+                    value_types: Vec::new(),
+                    leaf_const_ret: Some(0),
+                }],
+                fn_index,
+                entry: Some(FuncId(0)),
+                strings: Vec::new(),
+                layouts: TypeLayouts::default(),
+                consts: ConstEnv::default(),
+                used_intrinsics: BTreeSet::from([kind]),
+            };
+            let err = CodegenPe64::compile_module(&module).unwrap_err();
+            assert!(
+                err.contains(expected_name),
+                "expected '{}' in error for {:?}, got: {}",
+                expected_name,
+                kind,
+                err
+            );
+        }
+
+        let no_main = parse("fn helper() -> i64 { ret 1; }");
+        let err3 = compile_to_pe64_bytes(&no_main).unwrap_err();
+        assert!(err3.contains("main"), "unexpected error: {}", err3);
+    }
+
+    #[test]
+    fn test_sat_sub_preserves_rflags_and_alloc_only_omits_virtual_free() {
+        let sat_src = r#"
+            fn f(x: i64, y: i64) -> i64 {
+                let a: i64 = sat_sub(x, y);
+                let b: i64 = sat_sub(x, y + 1);
+                ret a + b;
+            }
+            fn main() -> i64 {
+                ret f(3, 5);
+            }
+        "#;
+        let sat_prog = parse(sat_src);
+        let sat_pe = compile_to_pe64_bytes(&sat_prog).expect("sat_sub pe64 compile failed");
+        let text = &sat_pe[0x200..0x400];
+
+        let expected_sat_sub = [
+            0x48u8, 0x29, 0xc8, 0xb9, 0x00, 0x00, 0x00, 0x00, 0x48, 0x0f, 0x4c, 0xc1,
+        ];
+        let forbidden_xor_ecx = [0x48u8, 0x29, 0xc8, 0x31, 0xc9];
+        let forbidden_xor_eax = [0x48u8, 0x29, 0xc1, 0x31, 0xc0];
+
+        assert!(
+            text.windows(expected_sat_sub.len())
+                .any(|w| w == expected_sat_sub),
+            "pe64 sat_sub must emit `sub rax, rcx; mov ecx, 0; cmovl rax, rcx`"
+        );
+        assert!(
+            !text
+                .windows(forbidden_xor_ecx.len())
+                .any(|w| w == forbidden_xor_ecx),
+            "pe64 sat_sub must NOT emit `xor ecx, ecx` (clobbers RFLAGS!)"
+        );
+        assert!(
+            !text
+                .windows(forbidden_xor_eax.len())
+                .any(|w| w == forbidden_xor_eax),
+            "pe64 sat_sub must NOT emit `xor eax, eax` (clobbers RFLAGS!)"
+        );
+
+        let alloc_only_prog = parse("fn main() -> i64 { let p: i64 = mem.alloc(4096); ret p & 1; }");
+        let alloc_pe = compile_to_pe64_bytes(&alloc_only_prog).expect("alloc-only compile failed");
+        let imports = parse_pe_imports(&alloc_pe);
+        assert_eq!(
+            imports,
+            vec![(
+                "KERNEL32.dll".to_string(),
+                vec!["ExitProcess".to_string(), "VirtualAlloc".to_string()]
+            )],
+            "mem.alloc without mem.free must NOT import VirtualFree"
+        );
+    }
+
+    #[test]
+    fn test_ir_parallel_block_param_swap_unreachable_and_all_binops() {
+        let mut fn_index = BTreeMap::new();
+        fn_index.insert("main".to_string(), FuncId(0));
+
+        let func = IrFunc {
+            id: FuncId(0),
+            name: "main".to_string(),
+            is_pub: true,
+            crate_name: "main".to_string(),
+            params: Vec::new(),
+            ret_ty: IrRetTy::Scalar(IrType::I64),
+            slots: Vec::new(),
+            value_types: vec![
+                IrType::I64,
+                IrType::I64,
+                IrType::I64,
+                IrType::I64,
+                IrType::I64,
+                IrType::Bool,
+                IrType::I64,
+            ],
+            leaf_const_ret: None,
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    params: Vec::new(),
+                    insts: vec![
+                        Inst::ConstInt {
+                            dst: ValueId(0),
+                            val: 10,
+                            ty: IrType::I64,
+                        },
+                        Inst::ConstInt {
+                            dst: ValueId(1),
+                            val: 32,
+                            ty: IrType::I64,
+                        },
+                    ],
+                    term: Terminator::Jump {
+                        target: BlockId(1),
+                        args: vec![ValueId(0), ValueId(1)],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    params: vec![(ValueId(2), IrType::I64), (ValueId(3), IrType::I64)],
+                    insts: vec![
+                        Inst::BinOp {
+                            dst: ValueId(4),
+                            op: IrBinOp::Min,
+                            lhs: ValueId(2),
+                            rhs: ValueId(3),
+                        },
+                        Inst::BinOp {
+                            dst: ValueId(5),
+                            op: IrBinOp::Lt,
+                            lhs: ValueId(2),
+                            rhs: ValueId(3),
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: ValueId(5),
+                        then_bb: BlockId(1),
+                        then_args: vec![ValueId(3), ValueId(2)],
+                        else_bb: BlockId(2),
+                        else_args: vec![ValueId(4)],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    params: vec![(ValueId(6), IrType::I64)],
+                    insts: Vec::new(),
+                    term: Terminator::Return {
+                        val: Some(ValueId(6)),
+                        len: None,
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    params: Vec::new(),
+                    insts: Vec::new(),
+                    term: Terminator::Unreachable,
+                },
+            ],
+        };
+
+        let module = IrModule {
+            functions: vec![func],
+            fn_index,
+            entry: Some(FuncId(0)),
+            strings: Vec::new(),
+            layouts: TypeLayouts::default(),
+            consts: ConstEnv::default(),
+            used_intrinsics: BTreeSet::new(),
+        };
+
+        let pe = CodegenPe64::compile_module(&module).expect("IR module compile failed");
+        assert_eq!(&pe[0..2], b"MZ");
+        let text = &pe[0x200..0x400];
+        assert!(
+            text.windows(2).any(|w| w == [0x0f, 0x0b]),
+            "Terminator::Unreachable must emit ud2 (0f 0b)"
+        );
+    }
+
+    #[test]
+    fn test_all_ir_insts_win64_abi_and_objdump_disassembly() {
+        use word_ir::{SlotId, StackSlot, StrId};
+
+        let all_ops = [
+            IrBinOp::Add,
+            IrBinOp::Sub,
+            IrBinOp::Mul,
+            IrBinOp::Div,
+            IrBinOp::Mod,
+            IrBinOp::BitAnd,
+            IrBinOp::BitOr,
+            IrBinOp::BitXor,
+            IrBinOp::Shl,
+            IrBinOp::Shr,
+            IrBinOp::Eq,
+            IrBinOp::Ne,
+            IrBinOp::Lt,
+            IrBinOp::Le,
+            IrBinOp::Gt,
+            IrBinOp::Ge,
+            IrBinOp::Min,
+            IrBinOp::Max,
+            IrBinOp::SatSub,
+            IrBinOp::WrappingAdd,
+            IrBinOp::WrappingSub,
+            IrBinOp::WrappingMul,
+        ];
+
+        let mut value_types = vec![IrType::I64, IrType::I64];
+        let mut insts = vec![
+            Inst::ConstInt {
+                dst: ValueId(0),
+                val: 100,
+                ty: IrType::I64,
+            },
+            Inst::ConstInt {
+                dst: ValueId(1),
+                val: 7,
+                ty: IrType::I64,
+            },
+        ];
+        let mut acc = ValueId(0);
+        for op in all_ops {
+            let dst = ValueId(value_types.len() as u32);
+            value_types.push(IrType::I64);
+            insts.push(Inst::BinOp {
+                dst,
+                op,
+                lhs: acc,
+                rhs: ValueId(1),
+            });
+            acc = dst;
+        }
+
+        let neg_v = ValueId(value_types.len() as u32);
+        value_types.push(IrType::I64);
+        insts.push(Inst::UnOp {
+            dst: neg_v,
+            op: IrUnOp::Neg,
+            val: acc,
+        });
+
+        let not_v = ValueId(value_types.len() as u32);
+        value_types.push(IrType::Bool);
+        insts.push(Inst::UnOp {
+            dst: not_v,
+            op: IrUnOp::Not,
+            val: neg_v,
+        });
+
+        let u8_v = ValueId(value_types.len() as u32);
+        value_types.push(IrType::U8);
+        insts.push(Inst::MaskU8 {
+            dst: u8_v,
+            val: not_v,
+        });
+
+        let str_v = ValueId(value_types.len() as u32);
+        value_types.push(IrType::Ptr);
+        insts.push(Inst::StrPtr {
+            dst: str_v,
+            str_id: StrId(0),
+        });
+
+        let s0_addr = ValueId(value_types.len() as u32);
+        value_types.push(IrType::Ptr);
+        insts.push(Inst::SlotAddr {
+            dst: s0_addr,
+            slot: SlotId(0),
+        });
+        let s1_addr = ValueId(value_types.len() as u32);
+        value_types.push(IrType::Ptr);
+        insts.push(Inst::SlotAddr {
+            dst: s1_addr,
+            slot: SlotId(1),
+        });
+
+        insts.push(Inst::Store {
+            addr: s0_addr,
+            offset: 0,
+            val: u8_v,
+            width: MemWidth::U8,
+        });
+        insts.push(Inst::Store {
+            addr: s0_addr,
+            offset: 8,
+            val: acc,
+            width: MemWidth::I64,
+        });
+        let ld_u8 = ValueId(value_types.len() as u32);
+        value_types.push(IrType::U8);
+        insts.push(Inst::Load {
+            dst: ld_u8,
+            addr: s0_addr,
+            offset: 0,
+            width: MemWidth::U8,
+        });
+        let ld_i64 = ValueId(value_types.len() as u32);
+        value_types.push(IrType::I64);
+        insts.push(Inst::Load {
+            dst: ld_i64,
+            addr: s0_addr,
+            offset: 8,
+            width: MemWidth::I64,
+        });
+
+        for sz in [1, 8, 16, 37] {
+            insts.push(Inst::MemCopy {
+                dst: s1_addr,
+                src: s0_addr,
+                size: sz,
+            });
+            insts.push(Inst::MemZero {
+                dst: s1_addr,
+                size: sz,
+            });
+        }
+
+        let sret_call_slot = ValueId(value_types.len() as u32);
+        value_types.push(IrType::Ptr);
+        insts.push(Inst::SlotAddr {
+            dst: sret_call_slot,
+            slot: SlotId(2),
+        });
+        insts.push(Inst::Call {
+            dst: None,
+            dst_len: None,
+            callee: FuncId(1),
+            args: vec![ValueId(0), ValueId(1), ld_u8, ld_i64, ValueId(0)],
+            sret: Some(sret_call_slot),
+        });
+
+        let sl_ptr = ValueId(value_types.len() as u32);
+        value_types.push(IrType::Ptr);
+        let sl_len = ValueId(value_types.len() as u32);
+        value_types.push(IrType::I64);
+        insts.push(Inst::Call {
+            dst: Some(sl_ptr),
+            dst_len: Some(sl_len),
+            callee: FuncId(2),
+            args: vec![str_v, ValueId(1)],
+            sret: None,
+        });
+
+        let io1 = ValueId(value_types.len() as u32);
+        value_types.push(IrType::I64);
+        insts.push(Inst::Intrinsic {
+            dst: Some(io1),
+            dst_len: None,
+            kind: IntrinsicKind::IoWriteStr,
+            args: vec![sl_ptr, sl_len],
+        });
+        let io2 = ValueId(value_types.len() as u32);
+        value_types.push(IrType::I64);
+        insts.push(Inst::Intrinsic {
+            dst: Some(io2),
+            dst_len: None,
+            kind: IntrinsicKind::IoWrite,
+            args: vec![io1],
+        });
+        let io3 = ValueId(value_types.len() as u32);
+        value_types.push(IrType::I64);
+        insts.push(Inst::Intrinsic {
+            dst: Some(io3),
+            dst_len: None,
+            kind: IntrinsicKind::IoPrintln,
+            args: vec![sl_ptr, sl_len],
+        });
+        let io4 = ValueId(value_types.len() as u32);
+        value_types.push(IrType::I64);
+        insts.push(Inst::Intrinsic {
+            dst: Some(io4),
+            dst_len: None,
+            kind: IntrinsicKind::IoPrintI64,
+            args: vec![io3],
+        });
+        let clk = ValueId(value_types.len() as u32);
+        value_types.push(IrType::I64);
+        insts.push(Inst::Intrinsic {
+            dst: Some(clk),
+            dst_len: None,
+            kind: IntrinsicKind::ClockNowNs,
+            args: Vec::new(),
+        });
+        let mem_p = ValueId(value_types.len() as u32);
+        value_types.push(IrType::Ptr);
+        insts.push(Inst::Intrinsic {
+            dst: Some(mem_p),
+            dst_len: None,
+            kind: IntrinsicKind::MemAlloc,
+            args: vec![ValueId(0)],
+        });
+        insts.push(Inst::Intrinsic {
+            dst: None,
+            dst_len: None,
+            kind: IntrinsicKind::MemFree,
+            args: vec![mem_p, ValueId(0)],
+        });
+
+        let main_fn = IrFunc {
+            id: FuncId(0),
+            name: "main".to_string(),
+            is_pub: true,
+            crate_name: "main".to_string(),
+            params: Vec::new(),
+            ret_ty: IrRetTy::Scalar(IrType::I64),
+            slots: vec![
+                StackSlot {
+                    id: SlotId(0),
+                    size: 40,
+                    align: 8,
+                },
+                StackSlot {
+                    id: SlotId(1),
+                    size: 40,
+                    align: 8,
+                },
+                StackSlot {
+                    id: SlotId(2),
+                    size: 16,
+                    align: 8,
+                },
+            ],
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                params: Vec::new(),
+                insts,
+                term: Terminator::Return {
+                    val: Some(clk),
+                    len: None,
+                },
+            }],
+            value_types,
+            leaf_const_ret: None,
+        };
+
+        let sret_callee = IrFunc {
+            id: FuncId(1),
+            name: "fill_sret".to_string(),
+            is_pub: false,
+            crate_name: "main".to_string(),
+            params: vec![
+                IrParam::Scalar {
+                    name: "a".to_string(),
+                    val: ValueId(0),
+                    ty: IrType::I64,
+                },
+                IrParam::Scalar {
+                    name: "b".to_string(),
+                    val: ValueId(1),
+                    ty: IrType::I64,
+                },
+                IrParam::Scalar {
+                    name: "c".to_string(),
+                    val: ValueId(2),
+                    ty: IrType::I64,
+                },
+                IrParam::Scalar {
+                    name: "d".to_string(),
+                    val: ValueId(3),
+                    ty: IrType::I64,
+                },
+                IrParam::Scalar {
+                    name: "e".to_string(),
+                    val: ValueId(4),
+                    ty: IrType::I64,
+                },
+            ],
+            ret_ty: IrRetTy::SRet(16),
+            slots: Vec::new(),
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                params: Vec::new(),
+                insts: vec![
+                    Inst::SRetAddr { dst: ValueId(5) },
+                    Inst::Store {
+                        addr: ValueId(5),
+                        offset: 0,
+                        val: ValueId(4),
+                        width: MemWidth::I64,
+                    },
+                ],
+                term: Terminator::Return {
+                    val: None,
+                    len: None,
+                },
+            }],
+            value_types: vec![
+                IrType::I64,
+                IrType::I64,
+                IrType::I64,
+                IrType::I64,
+                IrType::I64,
+                IrType::Ptr,
+            ],
+            leaf_const_ret: None,
+        };
+
+        let slice_callee = IrFunc {
+            id: FuncId(2),
+            name: "id_slice".to_string(),
+            is_pub: false,
+            crate_name: "main".to_string(),
+            params: vec![IrParam::Slice {
+                name: "s".to_string(),
+                ptr: ValueId(0),
+                len: ValueId(1),
+            }],
+            ret_ty: IrRetTy::Slice,
+            slots: Vec::new(),
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                params: Vec::new(),
+                insts: Vec::new(),
+                term: Terminator::Return {
+                    val: Some(ValueId(0)),
+                    len: Some(ValueId(1)),
+                },
+            }],
+            value_types: vec![IrType::Ptr, IrType::I64],
+            leaf_const_ret: None,
+        };
+
+        let mut fn_index = BTreeMap::new();
+        fn_index.insert("main".to_string(), FuncId(0));
+        fn_index.insert("fill_sret".to_string(), FuncId(1));
+        fn_index.insert("id_slice".to_string(), FuncId(2));
+
+        let module = IrModule {
+            functions: vec![main_fn, sret_callee, slice_callee],
+            fn_index,
+            entry: Some(FuncId(0)),
+            strings: vec!["hello".to_string()],
+            layouts: TypeLayouts::default(),
+            consts: ConstEnv::default(),
+            used_intrinsics: BTreeSet::from([
+                IntrinsicKind::IoWriteStr,
+                IntrinsicKind::IoWrite,
+                IntrinsicKind::IoPrintln,
+                IntrinsicKind::IoPrintI64,
+                IntrinsicKind::ClockNowNs,
+                IntrinsicKind::MemAlloc,
+                IntrinsicKind::MemFree,
+            ]),
+        };
+
+        word_ir::verify_module(&module).expect("synthetic IR module must verify");
+        let pe = CodegenPe64::compile_module(&module).expect("compile_module failed");
+
+        let id = PE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = format!("/tmp/word_pe64_all_ops_{}_{}.exe", std::process::id(), id);
+        fs::write(&tmp_path, &pe).expect("write temp exe");
+        let dis = Command::new("/usr/bin/objdump")
+            .args(["-d", &tmp_path])
+            .output()
+            .expect("failed to run objdump -d");
+        let _ = fs::remove_file(&tmp_path);
+        assert!(
+            dis.status.success(),
+            "objdump -d failed: {}",
+            String::from_utf8_lossy(&dis.stderr)
+        );
+        let asm = String::from_utf8_lossy(&dis.stdout);
+        assert!(
+            !asm.contains("(bad)"),
+            "objdump -d found invalid x86-64 opcode:\n{}",
+            asm
+        );
+        assert!(asm.contains("cmovl"), "missing cmovl in disassembly");
+        assert!(asm.contains("cmovg"), "missing cmovg in disassembly");
+        assert!(asm.contains("idiv"), "missing idiv in disassembly");
+        assert!(asm.contains("shr"), "missing shr in disassembly");
+        assert!(asm.contains("shl"), "missing shl in disassembly");
+    }
+}

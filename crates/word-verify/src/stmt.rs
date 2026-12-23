@@ -1,0 +1,2814 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
+use crate::cap::fn_canonical_key;
+use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
+use crate::summary::{field_path, stmts_contain_break};
+use crate::Verifier;
+
+impl<'a> Verifier<'a> {
+
+    pub(crate) fn verify_fn(&mut self, f: &FnDecl) -> (usize, usize, usize) {
+        self.ensure_consts_evaluated();
+
+        // Per-crate capability budget check on every declared effect of `f`.
+        for eff in &f.effects {
+            self.check_crate_cap_budget(f, eff, None, &f.span);
+        }
+
+        // Resolve function return type (rejecting unresolved NamedArray cleanly).
+        let fn_ret_ty = self.resolve_type(&f.ret_ty, &f.name, &f.crate_name, &f.span);
+
+        let mut st = VerifyState::new();
+
+        for p in &f.params {
+            let p_ty = self.resolve_type(&p.ty, &f.name, &f.crate_name, &p.span);
+            st.var_types.insert(p.name.clone(), p_ty.clone());
+            st.var_ownership.insert(p.name.clone(), p.ownership);
+            st.ssa_map.insert(p.name.clone(), p.name.clone());
+            match &p_ty {
+                Type::I64 => {
+                    st.assume_i64_range(&p.name);
+                }
+                Type::U8 => {
+                    st.assume_u8_range(&p.name);
+                }
+                Type::Slice(_) => {
+                    let len_key = format!("{}.len", p.name);
+                    st.ssa_map.insert(len_key.clone(), len_key.clone());
+                    st.slice_len_keys.insert(len_key.clone());
+                    st.assume_slice_len_range(&len_key);
+                }
+                Type::Enum(ename) => {
+                    self.assume_enum_range(&mut st, &p.name, ename);
+                    if is_builtin_os_result_enum(ename) {
+                        st.linear_state.insert(
+                            p.name.clone(),
+                            (ename.clone(), p.ownership, ResourceStatus::Live("Pending".to_string())),
+                        );
+                    }
+                }
+                Type::Struct(sname) => {
+                    self.register_struct_fields_ssa(&mut st, &p.name, sname, 0);
+                }
+                Type::Resource { name, state } => {
+                    if let Some(valid_states) = self.resource_states.get(name) {
+                        if !valid_states.contains(state) {
+                            self.emit_fn_diag(
+                                f,
+                                "E_STATE_INVALID",
+                                &p.span,
+                                format!("unknown state '{}' for resource '{}'", state, name),
+                                None,
+                                None,
+                                format!("use a declared state of resource {}", name),
+                            );
+                        }
+                    } else {
+                        self.emit_fn_diag(
+                            f,
+                            "E_RESOURCE_UNKNOWN",
+                            &p.span,
+                            format!("undeclared resource '{}'", name),
+                            None,
+                            None,
+                            format!("declare `resource {} [{}]` at top level", name, state),
+                        );
+                    }
+                    st.linear_state.insert(
+                        p.name.clone(),
+                        (name.clone(), p.ownership, ResourceStatus::Live(state.clone())),
+                    );
+                }
+                _ => {}
+            }
+            if let Some(ref_expr) = &p.refinement {
+                let mut subst = HashMap::new();
+                subst.insert("v".to_string(), LinExpr::var(&p.name));
+                match self.expr_to_formula(ref_expr, &st, &subst) {
+                    Some(form) => st.path_conds.push(form),
+                    None => self.push_undecidable(f, ref_expr),
+                }
+            }
+        }
+
+        let empty_subst = HashMap::new();
+        for req in &f.requires {
+            match self.expr_to_formula(req, &st, &empty_subst) {
+                Some(form) => st.path_conds.push(form),
+                None => self.push_undecidable(f, req),
+            }
+        }
+
+        // Recursion termination setup (direct & mutual recursion via SCC):
+        let fn_key = fn_canonical_key(f);
+        let allows_diverge = f.effects.iter().any(|e| e == "diverge");
+        if self.call_graph.is_recursive(&fn_key) && !allows_diverge && f.decreases.is_none() {
+            self.emit_fn_diag(
+                f,
+                "E_RECURSION_NON_TOTAL",
+                &f.span,
+                format!(
+                    "recursive function '{}' missing termination measure `dec <expr>` (totality required)",
+                    f.name
+                ),
+                Some("totality: dec >= 0 && dec' < dec".to_string()),
+                None,
+                "add `dec <non-negative decreasing expression>` on the function or declare `eff { diverge }`".to_string(),
+            );
+        }
+        if let Some(ref dec_expr) = f.decreases {
+            if let Some(dec_lin) = self.expr_to_lin(dec_expr, &st, &empty_subst) {
+                let non_neg = Formula::ge(dec_lin.clone(), LinExpr::constant(0));
+                self.check_obligation(
+                    f,
+                    &mut st,
+                    &non_neg,
+                    "E_FN_DEC_NEG",
+                    &format!(
+                        "function termination measure `{}` may be negative on entry",
+                        dec_expr.to_source()
+                    ),
+                    Some(format!("{} >= 0", dec_expr.to_source())),
+                    &dec_expr.span,
+                    "strengthen `req` preconditions to prove termination measure >= 0",
+                );
+                st.fn_dec_entry = Some(dec_lin);
+            } else {
+                self.push_undecidable(f, dec_expr);
+            }
+        }
+
+        let returned = self.verify_block(f, &f.body, &mut st, &fn_ret_ty);
+
+        if !returned {
+            if fn_ret_ty != Type::Unit {
+                self.emit_fn_diag(
+                    f,
+                    "E_MISSING_RETURN",
+                    &f.span,
+                    format!("function '{}' can exit without returning {}", f.name, fn_ret_ty.display()),
+                    None,
+                    None,
+                    "add an explicit `ret <expr>` along every control-flow path".to_string(),
+                );
+            } else {
+                self.check_no_leaks(f, &st, None, &f.span);
+            }
+        }
+
+        (
+            st.proven_obligations,
+            st.eliminated_bounds_checks,
+            st.eliminated_div_checks,
+        )
+    }
+
+    pub(crate) fn push_undecidable(&mut self, f: &FnDecl, e: &Expr) {
+        self.emit_fn_diag(
+            f,
+            "E_CONTRACT_UNDECIDABLE",
+            &e.span,
+            format!("contract expression `{}` is outside decidable QF_LIA fragment", e.to_source()),
+            Some(e.to_source()),
+            None,
+            "express contract using linear arithmetic, comparisons, and boolean logic".to_string(),
+        );
+    }
+
+    pub(crate) fn verify_block(&mut self, f: &FnDecl, stmts: &[Stmt], st: &mut VerifyState, fn_ret_ty: &Type) -> bool {
+        for stmt in stmts {
+            if self.verify_stmt(f, stmt, st, fn_ret_ty) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn check_u8_narrowing(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        val_info: &ExprInfo,
+        expr: &Expr,
+        span: &Span,
+    ) {
+        if val_info.ty == Some(Type::U8) {
+            st.proven_obligations += 1;
+            return;
+        }
+        if let Some(ref lin) = val_info.lin {
+            if let Some(c) = lin.as_const() {
+                if (0..=255).contains(&c) {
+                    st.proven_obligations += 1;
+                    return;
+                }
+            }
+            let goal = Formula::And(vec![
+                Formula::ge(lin.clone(), LinExpr::constant(0)),
+                Formula::le(lin.clone(), LinExpr::constant(255)),
+            ]);
+            self.check_obligation(
+                f,
+                st,
+                &goal,
+                "E_INT_OVERFLOW",
+                &format!("narrowing `{}` to `u8` requires proof of `0 <= val && val <= 255`", expr.to_source()),
+                Some(format!("0 <= {} && {} <= 255", expr.to_source(), expr.to_source())),
+                span,
+                &format!("guard `0 <= {0} && {0} <= 255` via `req`/`if` or mask with `({0} & 255)`", expr.to_source()),
+            );
+        } else {
+            self.emit_fn_diag(
+                f,
+                "E_INT_OVERFLOW",
+                span,
+                format!("cannot prove non-linear expression `{}` fits in `u8` [0, 255]", expr.to_source()),
+                Some(format!("0 <= {} && {} <= 255", expr.to_source(), expr.to_source())),
+                None,
+                format!("mask with `({} & 255)` or bind a proven `u8` value", expr.to_source()),
+            );
+        }
+    }
+
+    pub(crate) fn types_compatible(expected: &Type, actual: &Type) -> bool {
+        if expected == actual {
+            return true;
+        }
+        matches!(
+            (expected, actual),
+            (Type::I64, Type::U8) | (Type::U8, Type::I64)
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_let_value(
+        &mut self,
+        f: &FnDecl,
+        name: &str,
+        ownership: Ownership,
+        resolved_ty: &Type,
+        refinement: Option<&Expr>,
+        value: &Expr,
+        span: &Span,
+        st: &mut VerifyState,
+        check_explicit_type: bool,
+    ) -> Type {
+        let mut val_info = self.verify_expr_info(f, value, st);
+
+        // String literal passed where Slice<u8> is expected
+        if let (Type::Slice(elem), ExprKind::Str(lit)) = (resolved_ty, &value.kind) {
+            if **elem == Type::U8 {
+                val_info.ty = Some(Type::Slice(Box::new(Type::U8)));
+                val_info.slice_len = Some(LinExpr::constant(lit.len() as i128));
+                val_info.is_view = true;
+            }
+        }
+        // Empty ArrayLit zero-init for Slice<T>
+        if let (Type::Slice(_), ExprKind::ArrayLit(elems)) = (resolved_ty, &value.kind) {
+            if elems.is_empty() {
+                val_info.ty = Some(resolved_ty.clone());
+                val_info.slice_len = Some(LinExpr::constant(0));
+            }
+        }
+
+        // Infer actual type when `let` omits explicit type annotation (parser defaults to Type::I64)
+        let eff_ty = if *resolved_ty == Type::I64 {
+            match &val_info.ty {
+                Some(inferred) if !matches!(inferred, Type::I64 | Type::U8) => inferred.clone(),
+                _ => resolved_ty.clone(),
+            }
+        } else {
+            resolved_ty.clone()
+        };
+
+        if check_explicit_type && *resolved_ty != Type::I64 && !eff_ty.is_linear() {
+            if let Some(ref vty) = val_info.ty {
+                if !Self::types_compatible(&eff_ty, vty) {
+                    self.emit_fn_diag(
+                        f,
+                        "E_TYPE_MISMATCH",
+                        span,
+                        format!(
+                            "value `{}` of type `{}` does not match declared type `{}` for `{}`",
+                            value.to_source(),
+                            vty.display(),
+                            eff_ty.display(),
+                            name
+                        ),
+                        None,
+                        None,
+                        format!("produce a value of type `{}` for `{}`", eff_ty.display(), name),
+                    );
+                }
+            }
+        }
+
+        // Narrowing check for `u8` locals & `[u8; N]` array initializers
+        if eff_ty == Type::U8 {
+            self.check_u8_narrowing(f, st, &val_info, value, span);
+        } else if let Type::Array(ref elem_ty, exp_n) = eff_ty {
+            match &value.kind {
+                ExprKind::ArrayRepeat(val_e, n) => {
+                    if *n != exp_n {
+                        self.emit_fn_diag(
+                            f,
+                            "E_TYPE_MISMATCH",
+                            span,
+                            format!(
+                                "array repeat length {} does not match expected length {}",
+                                n, exp_n
+                            ),
+                            None,
+                            None,
+                            format!("use `[{}; {}]` to match declared length", val_e.to_source(), exp_n),
+                        );
+                    }
+                    if **elem_ty == Type::U8 {
+                        let el_info = self.verify_expr_info_readonly(val_e, st);
+                        self.check_u8_narrowing(f, st, &el_info, val_e, &val_e.span);
+                    }
+                }
+                ExprKind::ArrayRepeatConst(val_e, cname) => {
+                    if let Some(ConstVal::Int(n)) = self.const_env.get(cname) {
+                        if *n >= 0 && (*n as usize) != exp_n {
+                            self.emit_fn_diag(
+                                f,
+                                "E_TYPE_MISMATCH",
+                                span,
+                                format!(
+                                    "array repeat length `{}` ({}) does not match expected length {}",
+                                    cname, n, exp_n
+                                ),
+                                None,
+                                None,
+                                format!("match array repeat length with declared length {}", exp_n),
+                            );
+                        }
+                    }
+                    if **elem_ty == Type::U8 {
+                        let el_info = self.verify_expr_info_readonly(val_e, st);
+                        self.check_u8_narrowing(f, st, &el_info, val_e, &val_e.span);
+                    }
+                }
+                ExprKind::ArrayLit(elems) => {
+                    if **elem_ty == Type::U8 {
+                        for el in elems {
+                            let el_info = self.verify_expr_info_readonly(el, st);
+                            self.check_u8_narrowing(f, st, &el_info, el, &el.span);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let eff_own = if eff_ty.is_linear() && ownership == Ownership::Copy {
+            Ownership::Own
+        } else if matches!(eff_ty, Type::Slice(_)) && val_info.is_view {
+            Ownership::View
+        } else {
+            ownership
+        };
+        let ssa = st.fresh(name);
+        st.var_types.insert(name.to_string(), eff_ty.clone());
+        st.var_ownership.insert(name.to_string(), eff_own);
+        st.ssa_map.insert(name.to_string(), ssa.clone());
+
+        if let Some(ref lin) = val_info.lin {
+            st.path_conds.push(Formula::eq(LinExpr::var(&ssa), lin.clone()));
+        }
+        self.assume_range_for_type(st, &eff_ty, &ssa);
+
+        let mut bound_len_ssa: Option<String> = None;
+        if matches!(eff_ty, Type::Slice(_)) {
+            let len_key = format!("{}.len", name);
+            let len_ssa = st.fresh(&len_key);
+            st.ssa_map.insert(len_key.clone(), len_ssa.clone());
+            st.slice_len_keys.insert(len_key);
+            st.assume_slice_len_range(&len_ssa);
+            if let Some(ref slen) = val_info.slice_len {
+                st.path_conds.push(Formula::eq(LinExpr::var(&len_ssa), slen.clone()));
+            }
+            bound_len_ssa = Some(len_ssa);
+
+            if !val_info.buf_origins.is_empty() {
+                st.slice_buf_origin
+                    .insert(name.to_string(), val_info.buf_origins.clone());
+            } else {
+                st.slice_buf_origin.remove(name);
+            }
+            if val_info.is_freed_slice {
+                st.freed_slices.insert(name.to_string());
+            } else {
+                st.freed_slices.remove(name);
+            }
+            if val_info.is_stack_slice {
+                st.stack_slices.insert(name.to_string());
+            } else {
+                st.stack_slices.remove(name);
+            }
+        } else if matches!(eff_ty, Type::Enum(_)) {
+            if val_info.is_view || ownership == Ownership::View {
+                st.ro_enum_vars.insert(name.to_string());
+            } else {
+                st.ro_enum_vars.remove(name);
+            }
+            if !val_info.buf_origins.is_empty() {
+                st.slice_buf_origin
+                    .insert(name.to_string(), val_info.buf_origins.clone());
+            } else {
+                st.slice_buf_origin.remove(name);
+            }
+            if val_info.is_freed_slice {
+                st.freed_slices.insert(name.to_string());
+            } else {
+                st.freed_slices.remove(name);
+            }
+            if val_info.is_stack_slice {
+                st.stack_slices.insert(name.to_string());
+            } else {
+                st.stack_slices.remove(name);
+            }
+        } else {
+            st.ro_enum_vars.remove(name);
+            st.stack_slices.remove(name);
+        }
+
+        // Track capacity / freed status of buffers allocated via `mem.alloc(cap)`
+        st.buf_caps.remove(name);
+        st.freed_bufs.remove(name);
+        if let ExprKind::Call { callee, args } = &value.kind {
+            if callee == "mem.alloc" && args.len() == 1 {
+                if let Some(cap_lin) = self.expr_to_lin(&args[0], st, &HashMap::new()) {
+                    st.buf_caps.insert(name.to_string(), cap_lin);
+                }
+            } else if callee == "os.argc" && args.is_empty() {
+                st.argc_ssa = Some(ssa.clone());
+            }
+        } else if let ExprKind::Var(src_v) = &value.kind {
+            if st.freed_bufs.contains(src_v) {
+                st.freed_bufs.insert(name.to_string());
+            }
+        }
+
+        // Track per-field SSA, struct copy `view_fields`, and call-return `ens ret.<field>`
+        if let Type::Struct(ref sname) = eff_ty {
+            self.bind_struct_value_ssa(f, st, name, sname, value, &val_info);
+        }
+
+        if let Some(ref_expr) = refinement {
+            let mut subst = HashMap::new();
+            subst.insert("v".to_string(), LinExpr::var(&ssa));
+            subst.insert(name.to_string(), LinExpr::var(&ssa));
+            if let Some(ref lssa) = bound_len_ssa {
+                subst.insert("v.len".to_string(), LinExpr::var(lssa));
+                subst.insert(format!("{}.len", name), LinExpr::var(lssa));
+            }
+            match self.expr_to_formula(ref_expr, st, &subst) {
+                Some(goal) => {
+                    self.check_obligation(
+                        f,
+                        st,
+                        &goal,
+                        "E_REFINEMENT_FAIL",
+                        &format!("refinement `{}` for `{}` not proven", ref_expr.to_source(), name),
+                        Some(ref_expr.to_source()),
+                        span,
+                        &format!("strengthen preconditions or guard value assigned to `{}`", name),
+                    );
+                    st.path_conds.push(goal);
+                }
+                None => self.push_undecidable(f, ref_expr),
+            }
+        }
+
+        if let Type::Enum(ref ename) = eff_ty {
+            if is_builtin_os_result_enum(ename) {
+                if let ExprKind::Var(src_r) = &value.kind {
+                    if let Some((sr, sown, ResourceStatus::Live(_))) =
+                        st.linear_state.get(src_r).cloned()
+                    {
+                        if sown == Ownership::View && eff_own == Ownership::Own {
+                            self.emit_fn_diag(
+                                f,
+                                "E_VIEW_MOVE",
+                                span,
+                                format!("cannot move `view` linear result '{}' into `own` binding '{}'", src_r, name),
+                                Some(format!("own {}", name)),
+                                None,
+                                format!("bind '{}' from an `own` {}", name, ename),
+                            );
+                        }
+                        if eff_own == Ownership::Own {
+                            st.linear_state.insert(
+                                src_r.clone(),
+                                (sr, sown, ResourceStatus::Consumed(span.line)),
+                            );
+                        }
+                    }
+                }
+                if let Some((old_r, Ownership::Own, ResourceStatus::Live(old_s))) =
+                    st.linear_state.get(name).cloned()
+                {
+                    self.emit_fn_diag(
+                        f,
+                        "E_RESOURCE_LEAK",
+                        span,
+                        format!(
+                            "linear resource leak: shadowing unconsumed `{}: {}@{}`",
+                            name, old_r, old_s
+                        ),
+                        Some(format!("linear resource {} consumed before shadowing", name)),
+                        None,
+                        format!("consume `{}` before rebinding `{}`", name, name),
+                    );
+                }
+                st.linear_state.insert(
+                    name.to_string(),
+                    (ename.clone(), eff_own, ResourceStatus::Live("Pending".to_string())),
+                );
+            }
+        }
+        if let Type::Resource { name: rname, state } = &eff_ty {
+            let actual_state = match &value.kind {
+                ExprKind::NewResource { name: nr, state: ns } => {
+                    if nr != rname || ns != state {
+                        self.emit_fn_diag(
+                            f,
+                            "E_STATE_MISMATCH",
+                            span,
+                            format!("expected {}@{}, got {}@{}", rname, state, nr, ns),
+                            Some(format!("{}@{}", rname, state)),
+                            None,
+                            format!("construct `new {}@{}` or update annotation", rname, state),
+                        );
+                    }
+                    ns.clone()
+                }
+                ExprKind::Call { callee, .. } => {
+                    if let Some(sig) = self.resolve_callee_sig(f, callee) {
+                        if let Type::Resource { state: rs, .. } = &sig.ret_ty {
+                            rs.clone()
+                        } else {
+                            state.clone()
+                        }
+                    } else {
+                        state.clone()
+                    }
+                }
+                ExprKind::Var(src_r) => {
+                    if let Some((sr, sown, ResourceStatus::Live(ss))) =
+                        st.linear_state.get(src_r).cloned()
+                    {
+                        if sown == Ownership::View && eff_own == Ownership::Own {
+                            self.emit_fn_diag(
+                                f,
+                                "E_VIEW_MOVE",
+                                span,
+                                format!("cannot move `view` resource '{}' into `own` binding '{}'", src_r, name),
+                                Some(format!("own {}", name)),
+                                None,
+                                format!("bind '{}' as `view` or pass an `own` resource", name),
+                            );
+                        }
+                        if &sr != rname || &ss != state {
+                            self.emit_fn_diag(
+                                f,
+                                "E_STATE_MISMATCH",
+                                span,
+                                format!("expected {}@{}, got {}@{}", rname, state, sr, ss),
+                                Some(format!("{}@{}", rname, state)),
+                                None,
+                                format!("transition `{}` to `{}` first", src_r, state),
+                            );
+                        }
+                        if eff_own == Ownership::Own {
+                            st.linear_state.insert(
+                                src_r.clone(),
+                                (sr, sown, ResourceStatus::Consumed(span.line)),
+                            );
+                        }
+                        ss
+                    } else {
+                        state.clone()
+                    }
+                }
+                _ => state.clone(),
+            };
+            if let Some((old_r, Ownership::Own, ResourceStatus::Live(old_s))) =
+                st.linear_state.get(name).cloned()
+            {
+                self.emit_fn_diag(
+                    f,
+                    "E_RESOURCE_LEAK",
+                    span,
+                    format!(
+                        "linear resource leak: shadowing unconsumed `{}: {}@{}`",
+                        name, old_r, old_s
+                    ),
+                    Some(format!("linear resource {} consumed before shadowing", name)),
+                    None,
+                    format!("consume `{}` before rebinding `{}`", name, name),
+                );
+            }
+            st.linear_state.insert(
+                name.to_string(),
+                (rname.clone(), eff_own, ResourceStatus::Live(actual_state)),
+            );
+        } else if !eff_ty.is_linear() {
+            if let Some((old_r, Ownership::Own, ResourceStatus::Live(old_s))) =
+                st.linear_state.get(name).cloned()
+            {
+                self.emit_fn_diag(
+                    f,
+                    "E_RESOURCE_LEAK",
+                    span,
+                    format!(
+                        "linear resource leak: shadowing unconsumed `{}: {}@{}`",
+                        name, old_r, old_s
+                    ),
+                    Some(format!("linear resource {} consumed before shadowing", name)),
+                    None,
+                    format!("consume `{}` before rebinding `{}`", name, name),
+                );
+                st.linear_state.remove(name);
+            }
+        }
+
+        eff_ty
+    }
+
+    pub(crate) fn verify_stmt(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState, fn_ret_ty: &Type) -> bool {
+        match &stmt.kind {
+            StmtKind::Let {
+                name,
+                ownership,
+                ty,
+                refinement,
+                value,
+            } => {
+                let resolved_ty = self.resolve_type(ty, &f.name, &f.crate_name, &stmt.span);
+                let _ = self.bind_let_value(
+                    f,
+                    name,
+                    *ownership,
+                    &resolved_ty,
+                    refinement.as_ref(),
+                    value,
+                    &stmt.span,
+                    st,
+                    false,
+                );
+                false
+            }
+            StmtKind::LetMatch {
+                name,
+                ownership,
+                ty,
+                refinement,
+                scrutinee,
+                arms,
+            } => {
+                let resolved_ty = self.resolve_type(ty, &f.name, &f.crate_name, &stmt.span);
+                let scr_info = self.verify_expr_info(f, scrutinee, st);
+                let scr_lin = scr_info.lin;
+                let scr_is_view = scr_info.is_view;
+                let scr_buf_origins = scr_info.buf_origins;
+                let scr_is_freed_slice = scr_info.is_freed_slice;
+                let scr_is_linear_enum = matches!(&scr_info.ty, Some(Type::Enum(en)) if is_builtin_os_result_enum(en));
+                if scr_is_linear_enum {
+                    if let ExprKind::Var(vname) = &scrutinee.kind {
+                        if let Some((rname, own, status)) = st.linear_state.get(vname).cloned() {
+                            if own == Ownership::View {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_VIEW_MOVE",
+                                    &scrutinee.span,
+                                    format!("cannot match-consume borrowed `view` linear result '{}'", vname),
+                                    Some(format!("own {}", rname)),
+                                    None,
+                                    format!("match an `own {}` value", rname),
+                                );
+                            }
+                            if let ResourceStatus::Live(_) = status {
+                                st.linear_state.insert(
+                                    vname.clone(),
+                                    (rname, own, ResourceStatus::Consumed(scrutinee.span.line)),
+                                );
+                            }
+                        }
+                    }
+                }
+                let outer_linear_keys: HashSet<String> = st.linear_state.keys().cloned().collect();
+                let mut scoped_exempt = outer_linear_keys.clone();
+                scoped_exempt.insert(name.clone());
+                let pre_breaks = st.break_states.len();
+                let pre_path_len = st.path_conds.len();
+
+                let scr_enum_name: Option<String> = match scr_info.ty {
+                    Some(Type::Enum(en)) => Some(en),
+                    _ => match &scrutinee.kind {
+                        ExprKind::Var(v) => match st.var_types.get(v) {
+                            Some(Type::Enum(en)) => Some(en.clone()),
+                            _ => None,
+                        },
+                        ExprKind::EnumVariant { enum_name, .. } => Some(enum_name.clone()),
+                        ExprKind::Call { callee, .. } => match self.resolve_callee_sig(f, callee).map(|s| &s.ret_ty) {
+                            Some(Type::Enum(en)) => Some(en.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                };
+                let mut covered_variants: HashSet<String> = HashSet::new();
+                let mut all_diverge = !arms.is_empty();
+                let mut has_wildcard = false;
+                let mut neg_pats: Vec<Formula> = Vec::new();
+                let mut surviving_arms: Vec<VerifyState> = Vec::new();
+                let mut new_breaks = Vec::new();
+                let mut inferred_ty: Option<Type> = None;
+
+                for arm in arms {
+                    let mut arm_st = st.clone();
+                    arm_st.path_conds.extend(neg_pats.clone());
+                    if let Some(ref pat) = arm.pattern {
+                        if let ExprKind::EnumVariant { enum_name, variant, .. } = &pat.kind {
+                            if let Some(vdecl) = self.enums.get(enum_name).and_then(|m| m.get(variant)).cloned() {
+                                if scr_enum_name.as_deref() == Some(enum_name.as_str()) {
+                                    covered_variants.insert(variant.clone());
+                                }
+                                if let Some(ref bname) = arm.binding {
+                                    if let Some(ref raw_pty) = vdecl.payload {
+                                        let pty = self.resolve_type(raw_pty, &f.name, &f.crate_name, &pat.span);
+                                        self.bind_match_payload(
+                                            &mut arm_st,
+                                            bname,
+                                            &pty,
+                                            scr_is_view,
+                                            &scr_buf_origins,
+                                            scr_is_freed_slice,
+                                            scr_info.is_stack_slice,
+                                        );
+                                    } else {
+                                        self.emit_fn_diag(
+                                            f,
+                                            "E_TYPE_MISMATCH",
+                                            &pat.span,
+                                            format!(
+                                                "enum variant `{}::{}` has no payload to bind to `{}`",
+                                                enum_name, variant, bname
+                                            ),
+                                            None,
+                                            None,
+                                            format!(
+                                                "remove payload binding `({})` from pattern `{}::{}`",
+                                                bname, enum_name, variant
+                                            ),
+                                        );
+                                    }
+                                } else if let Some(ref raw_pty) = vdecl.payload {
+                                    let pty = self.resolve_type(raw_pty, &f.name, &f.crate_name, &pat.span);
+                                    if pty.is_linear() {
+                                        self.emit_fn_diag(
+                                            f,
+                                            "E_RESOURCE_LEAK",
+                                            &pat.span,
+                                            format!(
+                                                "linear resource leak: discarding linear payload `{}` of `{}::{}`",
+                                                pty.display(),
+                                                enum_name,
+                                                variant
+                                            ),
+                                            Some(format!("bind and consume `{}`", pty.display())),
+                                            None,
+                                            format!("bind `{}::{}(h)` and close/consume `h`", enum_name, variant),
+                                        );
+                                    }
+                                }
+                            } else {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_UNKNOWN_VARIANT",
+                                    &pat.span,
+                                    format!("unknown enum variant `{}::{}` in match pattern", enum_name, variant),
+                                    None,
+                                    None,
+                                    format!("check declared variants of enum `{}`", enum_name),
+                                );
+                            }
+                        } else if let Some(ref bname) = arm.binding {
+                            self.emit_fn_diag(
+                                f,
+                                "E_TYPE_MISMATCH",
+                                &pat.span,
+                                format!(
+                                    "match pattern `{}` cannot bind payload `{}` (not an enum variant)",
+                                    pat.to_source(),
+                                    bname
+                                ),
+                                None,
+                                None,
+                                "bind payloads only on payload-carrying enum variant patterns".to_string(),
+                            );
+                        }
+                        if let (Some(ref sl), Some(pl)) = (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new())) {
+                            let eq_f = Formula::eq(sl.clone(), pl);
+                            arm_st.path_conds.push(eq_f.clone());
+                            neg_pats.push(Formula::not(eq_f));
+                        }
+                    } else {
+                        has_wildcard = true;
+                        if scr_is_linear_enum && !covered_variants.contains("Ok") {
+                            self.emit_fn_diag(
+                                f,
+                                "E_RESOURCE_LEAK",
+                                &stmt.span,
+                                "linear resource leak: wildcard `_` arm would discard an unhandled linear `Ok` handle".to_string(),
+                                Some("explicitly match `Ok(h)` and close `h`".to_string()),
+                                None,
+                                "match `Ok(h)` explicitly before `_` and close `h`".to_string(),
+                            );
+                        }
+                    }
+
+                    let arm_diverged = if arm.body.is_empty() {
+                        self.emit_fn_diag(
+                            f,
+                            "E_TYPE_MISMATCH",
+                            &stmt.span,
+                            format!(
+                                "empty match arm in `let {}: {} = match ...` (expected expression or `ret`/`break`)",
+                                name,
+                                resolved_ty.display()
+                            ),
+                            None,
+                            None,
+                            format!("end every non-diverging match arm with a value of type `{}`", resolved_ty.display()),
+                        );
+                        false
+                    } else {
+                        let (prefix, last_slice) = arm.body.split_at(arm.body.len() - 1);
+                        let last = &last_slice[0];
+                        let prefix_div = self.verify_block(f, prefix, &mut arm_st, fn_ret_ty);
+                        if prefix_div {
+                            true
+                        } else if let StmtKind::Expr(val_expr) = &last.kind {
+                            let arm_ty = self.bind_let_value(
+                                f,
+                                name,
+                                *ownership,
+                                &resolved_ty,
+                                refinement.as_ref(),
+                                val_expr,
+                                &last.span,
+                                &mut arm_st,
+                                true,
+                            );
+                            if inferred_ty.is_none() {
+                                inferred_ty = Some(arm_ty);
+                            }
+                            false
+                        } else {
+                            let last_div = self.verify_stmt(f, last, &mut arm_st, fn_ret_ty);
+                            if !last_div {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_TYPE_MISMATCH",
+                                    &last.span,
+                                    format!(
+                                        "match arm in `let {}: {} = match ...` must end with a value expression or diverge (`ret`/`break`)",
+                                        name,
+                                        resolved_ty.display()
+                                    ),
+                                    None,
+                                    None,
+                                    format!("end the match arm with a `{}` expression or `ret`/`break`", resolved_ty.display()),
+                                );
+                            }
+                            last_div
+                        }
+                    };
+
+                    st.proven_obligations += arm_st.proven_obligations - st.proven_obligations;
+                    st.eliminated_bounds_checks += arm_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
+                    st.eliminated_div_checks += arm_st.eliminated_div_checks - st.eliminated_div_checks;
+                    st.ssa_counter = st.ssa_counter.max(arm_st.ssa_counter);
+                    new_breaks.extend(arm_st.break_states.iter().skip(pre_breaks).cloned());
+
+                    if !arm_diverged {
+                        self.check_scoped_leaks(f, &arm_st, &scoped_exempt, &stmt.span);
+                        if let Some(ref bname) = arm.binding {
+                            if bname != name {
+                                arm_st.restore_shadowed_var(st, bname);
+                            }
+                        }
+                        all_diverge = false;
+                        surviving_arms.push(arm_st);
+                    }
+                }
+
+                // Exhaustiveness check: enum matches must cover all variants or have `_`;
+                // non-enum `let ... = match` must have `_` so `name` is always initialized!
+                let mut is_exhaustive = has_wildcard;
+                if let Some(ref ename) = scr_enum_name {
+                    if !has_wildcard {
+                        if let Some(all_vars) = self.enum_order.get(ename) {
+                            let missing: Vec<String> = all_vars
+                                .iter()
+                                .filter(|v| !covered_variants.contains(*v))
+                                .cloned()
+                                .collect();
+                            if missing.is_empty() {
+                                is_exhaustive = true;
+                            } else {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_NON_EXHAUSTIVE_MATCH",
+                                    &stmt.span,
+                                    format!(
+                                        "non-exhaustive match on enum `{}` in `let {} = match`: missing variant(s) {}",
+                                        ename,
+                                        name,
+                                        missing.join(", ")
+                                    ),
+                                    Some(format!("exhaustive match over {}", ename)),
+                                    None,
+                                    format!("add arms for {} or a wildcard `_ => ...` arm", missing.join(", ")),
+                                );
+                            }
+                        }
+                    }
+                } else if !has_wildcard {
+                    self.emit_fn_diag(
+                        f,
+                        "E_NON_EXHAUSTIVE_MATCH",
+                        &stmt.span,
+                        format!(
+                            "non-exhaustive `let {} = match` requires a wildcard `_ => ...` arm",
+                            name
+                        ),
+                        Some("exhaustive match expression".to_string()),
+                        None,
+                        "add a wildcard `_ => ...` arm to guarantee initialization".to_string(),
+                    );
+                }
+
+                st.break_states.extend(new_breaks);
+
+                if all_diverge && is_exhaustive {
+                    return true;
+                }
+
+                let final_ty = inferred_ty.unwrap_or(resolved_ty);
+                let final_own = if surviving_arms
+                    .iter()
+                    .any(|a| a.var_ownership.get(name) == Some(&Ownership::View))
+                {
+                    Ownership::View
+                } else if final_ty.is_linear() && *ownership == Ownership::Copy {
+                    Ownership::Own
+                } else {
+                    *ownership
+                };
+                st.var_types.insert(name.clone(), final_ty.clone());
+                st.var_ownership.insert(name.clone(), final_own);
+
+                if let Some(first_arm) = surviving_arms.first() {
+                    // Check linear agreement for outer resources and newly bound linear `name`
+                    for other_arm in surviving_arms.iter().skip(1) {
+                        for k in &scoped_exempt {
+                            if let (Some((_, _, s1)), Some((_, _, s2))) =
+                                (first_arm.linear_state.get(k), other_arm.linear_state.get(k))
+                            {
+                                if !s1.same_state(s2) {
+                                    self.emit_fn_diag(
+                                        f,
+                                        "E_LINEAR_BRANCH_DIVERGE",
+                                        &stmt.span,
+                                        format!(
+                                            "linear resource '{}' has inconsistent states across match arms ({:?} vs {:?})",
+                                            k, s1, s2
+                                        ),
+                                        Some(format!("linear state agreement for {}", k)),
+                                        None,
+                                        format!("ensure all non-returning match arms leave '{}' in the same state", k),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Conservative view, view_fields, ro_enum_vars, slice_len_keys propagation
+                    for arm_st in &surviving_arms {
+                        for (k, own) in &arm_st.var_ownership {
+                            if *own == Ownership::View && st.var_types.contains_key(k) {
+                                st.var_ownership.insert(k.clone(), Ownership::View);
+                            }
+                        }
+                        for v in &arm_st.ro_enum_vars {
+                            if st.var_types.contains_key(v) {
+                                st.ro_enum_vars.insert(v.clone());
+                            }
+                        }
+                        st.view_fields.extend(arm_st.view_fields.iter().cloned());
+                        st.slice_len_keys.extend(arm_st.slice_len_keys.iter().cloned());
+                    }
+
+                    // Merge buf_caps, freed_bufs, slice_buf_origin, freed_slices across arms
+                    let arm_refs: Vec<&VerifyState> = surviving_arms.iter().collect();
+                    Self::merge_branch_memory_state(st, &arm_refs);
+
+                    // Collect every modified outer key plus `name` and `name.*`
+                    let name_dot = format!("{}.", name);
+                    let mut to_merge = BTreeSet::new();
+                    to_merge.insert(name.clone());
+                    for arm_st in &surviving_arms {
+                        for (k, v) in &arm_st.ssa_map {
+                            let root = k.split('.').next().unwrap_or(k);
+                            if k == name
+                                || k.starts_with(&name_dot)
+                                || (st.ssa_map.get(k) != Some(v) && st.var_types.contains_key(root))
+                            {
+                                to_merge.insert(k.clone());
+                            }
+                        }
+                    }
+
+                    let mut merged_pairs: Vec<(String, String)> = Vec::with_capacity(to_merge.len());
+                    for var in to_merge {
+                        let merged = st.fresh(&var);
+                        st.ssa_map.insert(var.clone(), merged.clone());
+                        st.buf_caps.remove(&var);
+                        self.assume_range_for_ssa_key(st, &var, &merged);
+                        merged_pairs.push((var, merged));
+                    }
+
+                    if surviving_arms.len() <= 8 && !merged_pairs.is_empty() {
+                        let mut disj = Vec::new();
+                        for arm_st in &surviving_arms {
+                            let mut branch = Vec::new();
+                            for (var, merged) in &merged_pairs {
+                                let a_ssa = arm_st.current_ssa(var);
+                                branch.push(Formula::eq(
+                                    LinExpr::var(merged),
+                                    LinExpr::var(&a_ssa),
+                                ));
+                            }
+                            branch.extend(arm_st.path_conds.iter().skip(pre_path_len).cloned());
+                            disj.push(Formula::And(branch));
+                        }
+                        if !disj.is_empty() {
+                            st.path_conds.push(Formula::Or(disj));
+                        }
+                    }
+
+                    for k in &scoped_exempt {
+                        if let Some(val) = first_arm.linear_state.get(k).cloned() {
+                            st.linear_state.insert(k.clone(), val);
+                        }
+                    }
+                } else {
+                    // Fallback if no arm survived (e.g. non-exhaustive all-diverging match)
+                    let ssa = st.fresh(name);
+                    st.ssa_map.insert(name.clone(), ssa.clone());
+                    self.assume_range_for_type(st, &final_ty, &ssa);
+                }
+                false
+            }
+            StmtKind::Assign { name, value } => {
+                let mut val_info = self.verify_expr_info(f, value, st);
+                let var_ty = st.var_types.get(name).cloned();
+
+                // Linear resource leak / move check on assignment
+                let is_self_assign = matches!(&value.kind, ExprKind::Var(src) if src == name);
+                if !is_self_assign {
+                    if let Some((old_r, Ownership::Own, ResourceStatus::Live(old_s))) =
+                        st.linear_state.get(name).cloned()
+                    {
+                        self.emit_fn_diag(
+                            f,
+                            "E_RESOURCE_LEAK",
+                            &stmt.span,
+                            format!(
+                                "linear resource leak: overwriting unconsumed `{}: {}@{}`",
+                                name, old_r, old_s
+                            ),
+                            Some(format!("linear resource {} consumed before assignment", name)),
+                            None,
+                            format!("consume `{}` before reassigning it", name),
+                        );
+                    }
+                    if let ExprKind::Var(src) = &value.kind {
+                        if let Some((sr, sown, sstat)) = st.linear_state.get(src).cloned() {
+                            let target_own = st
+                                .var_ownership
+                                .get(name)
+                                .copied()
+                                .unwrap_or(Ownership::Own);
+                            if sown == Ownership::View && target_own == Ownership::Own {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_VIEW_MOVE",
+                                    &stmt.span,
+                                    format!(
+                                        "cannot move `view` resource '{}' into `own` variable '{}'",
+                                        src, name
+                                    ),
+                                    Some(format!("own {}", name)),
+                                    None,
+                                    format!("assign an `own` resource to '{}'", name),
+                                );
+                            }
+                            if let ResourceStatus::Live(ss) = sstat {
+                                if target_own == Ownership::Own {
+                                    st.linear_state.insert(
+                                        src.clone(),
+                                        (sr.clone(), sown, ResourceStatus::Consumed(stmt.span.line)),
+                                    );
+                                }
+                                st.linear_state.insert(
+                                    name.clone(),
+                                    (sr, target_own, ResourceStatus::Live(ss)),
+                                );
+                            } else {
+                                st.linear_state.insert(
+                                    name.clone(),
+                                    (sr, target_own, sstat),
+                                );
+                            }
+                        }
+                    } else if let Some(Type::Resource { name: rname, state }) = val_info.ty.as_ref() {
+                        let target_own = st
+                            .var_ownership
+                            .get(name)
+                            .copied()
+                            .unwrap_or(Ownership::Own);
+                        st.linear_state.insert(
+                            name.clone(),
+                            (rname.clone(), target_own, ResourceStatus::Live(state.clone())),
+                        );
+                    }
+                }
+
+                if let (Some(Type::Slice(ref elem)), ExprKind::Str(lit)) = (&var_ty, &value.kind) {
+                    if **elem == Type::U8 {
+                        val_info.ty = Some(Type::Slice(Box::new(Type::U8)));
+                        val_info.slice_len = Some(LinExpr::constant(lit.len() as i128));
+                        val_info.is_view = true;
+                    }
+                }
+
+                if var_ty == Some(Type::U8) {
+                    self.check_u8_narrowing(f, st, &val_info, value, &stmt.span);
+                }
+
+                if matches!(var_ty, Some(Type::Slice(_))) && val_info.is_view {
+                    // Prevent laundering a read-only `view` slice into a mutable slice variable!
+                    st.var_ownership.insert(name.clone(), Ownership::View);
+                }
+
+                let ssa = st.fresh(name);
+                st.ssa_map.insert(name.clone(), ssa.clone());
+                // SOUNDNESS FIX (Mythos v1.0.1): Reassigning a buffer var MUST invalidate its old tracked capacity!
+                st.buf_caps.remove(name);
+                st.freed_bufs.remove(name);
+                if let ExprKind::Call { callee, args } = &value.kind {
+                    if callee == "mem.alloc" && args.len() == 1 {
+                        if let Some(cap_lin) = self.expr_to_lin(&args[0], st, &HashMap::new()) {
+                            st.buf_caps.insert(name.clone(), cap_lin);
+                        }
+                    } else if callee == "os.argc" && args.is_empty() {
+                        st.argc_ssa = Some(ssa.clone());
+                    }
+                } else if let ExprKind::Var(src_v) = &value.kind {
+                    if st.freed_bufs.contains(src_v) {
+                        st.freed_bufs.insert(name.clone());
+                    }
+                }
+                if let Some(ref lin) = val_info.lin {
+                    st.path_conds.push(Formula::eq(LinExpr::var(&ssa), lin.clone()));
+                }
+                match &var_ty {
+                    Some(Type::Slice(_)) => {
+                        let len_key = format!("{}.len", name);
+                        let len_ssa = st.fresh(&len_key);
+                        st.ssa_map.insert(len_key.clone(), len_ssa.clone());
+                        st.slice_len_keys.insert(len_key);
+                        st.assume_slice_len_range(&len_ssa);
+                        if let Some(ref slen) = val_info.slice_len {
+                            st.path_conds.push(Formula::eq(LinExpr::var(&len_ssa), slen.clone()));
+                        }
+                        if !val_info.buf_origins.is_empty() {
+                            st.slice_buf_origin
+                                .insert(name.clone(), val_info.buf_origins.clone());
+                        } else {
+                            st.slice_buf_origin.remove(name);
+                        }
+                        if val_info.is_freed_slice {
+                            st.freed_slices.insert(name.clone());
+                        } else {
+                            st.freed_slices.remove(name);
+                        }
+                        if val_info.is_stack_slice {
+                            st.stack_slices.insert(name.clone());
+                        } else {
+                            st.stack_slices.remove(name);
+                        }
+                    }
+                    Some(Type::Struct(sname)) => {
+                        self.bind_struct_value_ssa(f, st, name, sname, value, &val_info);
+                    }
+                    Some(Type::Enum(ename)) => {
+                        self.assume_enum_range(st, &ssa, ename);
+                        if val_info.is_view {
+                            st.ro_enum_vars.insert(name.clone());
+                        } else {
+                            st.ro_enum_vars.remove(name);
+                        }
+                        if !val_info.buf_origins.is_empty() {
+                            st.slice_buf_origin
+                                .insert(name.clone(), val_info.buf_origins.clone());
+                        } else {
+                            st.slice_buf_origin.remove(name);
+                        }
+                        if val_info.is_freed_slice {
+                            st.freed_slices.insert(name.clone());
+                        } else {
+                            st.freed_slices.remove(name);
+                        }
+                        if val_info.is_stack_slice {
+                            st.stack_slices.insert(name.clone());
+                        } else {
+                            st.stack_slices.remove(name);
+                        }
+                    }
+                    Some(ty) => self.assume_range_for_type(st, ty, &ssa),
+                    None => st.assume_i64_range(&ssa),
+                }
+                false
+            }
+            StmtKind::FieldAssign { target, fields, value } => {
+                let full_path = if fields.is_empty() {
+                    target.clone()
+                } else {
+                    format!("{}.{}", target, fields.join("."))
+                };
+                if st.var_ownership.get(target) == Some(&Ownership::View) {
+                    self.emit_fn_diag(
+                        f,
+                        "E_VIEW_MUTATE",
+                        &stmt.span,
+                        format!("cannot mutate field `{}` through read-only `view` borrow", full_path),
+                        Some(format!("view {}", target)),
+                        None,
+                        format!("remove `view` from parameter `{}` to allow field mutation", target),
+                    );
+                }
+
+                // Resolve nested struct field chain and check existence
+                let resolved_field_ty = if let Some(root_ty) = st.var_types.get(target).cloned() {
+                    let mut cur = root_ty;
+                    let mut ok = true;
+                    for fld in fields {
+                        match cur {
+                            Type::Struct(ref sname) => {
+                                if let Some(decl_fields) = self.structs.get(sname) {
+                                    if let Some((_, fty, _)) = decl_fields.iter().find(|(n, _, _)| n == fld) {
+                                        cur = fty.clone();
+                                    } else {
+                                        self.emit_fn_diag(
+                                            f,
+                                            "E_UNKNOWN_FIELD",
+                                            &stmt.span,
+                                            format!("struct `{}` has no field `{}` in assignment `{}`", sname, fld, full_path),
+                                            None,
+                                            None,
+                                            format!("check declared fields of struct `{}`", sname),
+                                        );
+                                        ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    self.emit_fn_diag(
+                                        f,
+                                        "E_UNKNOWN_STRUCT",
+                                        &stmt.span,
+                                        format!("unknown struct `{}` in field assignment `{}`", sname, full_path),
+                                        None,
+                                        None,
+                                        format!("declare `struct {}` before mutating its fields", sname),
+                                    );
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            ref other => {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_UNKNOWN_FIELD",
+                                    &stmt.span,
+                                    format!("cannot access field `{}` on non-struct type `{}` in `{}`", fld, other.display(), full_path),
+                                    None,
+                                    None,
+                                    format!("ensure `{}` has a struct type with field `{}`", target, fld),
+                                );
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok { Some(cur) } else { None }
+                } else {
+                    None
+                };
+
+                let mut val_info = self.verify_expr_info(f, value, st);
+
+                if let (Some(Type::Slice(ref elem)), ExprKind::Str(lit)) = (&resolved_field_ty, &value.kind) {
+                    if **elem == Type::U8 {
+                        val_info.ty = Some(Type::Slice(Box::new(Type::U8)));
+                        val_info.slice_len = Some(LinExpr::constant(lit.len() as i128));
+                        val_info.is_view = true;
+                    }
+                }
+
+                if let Some(ref fty) = resolved_field_ty {
+                    if *fty == Type::U8 {
+                        self.check_u8_narrowing(f, st, &val_info, value, &stmt.span);
+                    } else if let Some(ref vty) = val_info.ty {
+                        if !Self::types_compatible(fty, vty) {
+                            self.emit_fn_diag(
+                                f,
+                                "E_TYPE_MISMATCH",
+                                &stmt.span,
+                                format!("cannot assign value of type `{}` to field `{}` of type `{}`", vty.display(), full_path, fty.display()),
+                                None,
+                                None,
+                                format!("assign a value of type `{}` to `{}`", fty.display(), full_path),
+                            );
+                        }
+                    }
+                }
+
+                if (val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty())
+                    && f.params.iter().any(|p| p.name == *target)
+                {
+                    self.emit_fn_diag(
+                        f,
+                        "E_STACK_ESCAPE",
+                        &stmt.span,
+                        format!(
+                            "stack escape: cannot store local stack-backed slice into caller parameter field `{}`",
+                            full_path
+                        ),
+                        Some("stack-backed slice does not escape via parameter mutation".to_string()),
+                        None,
+                        "use a caller-provided slice or heap buffer instead of `slice.from_array`".to_string(),
+                    );
+                }
+
+                let ssa = st.fresh(&full_path);
+                st.ssa_map.insert(full_path.clone(), ssa.clone());
+                if let Some(ref lin) = val_info.lin {
+                    st.path_conds.push(Formula::eq(LinExpr::var(&ssa), lin.clone()));
+                }
+                match &resolved_field_ty {
+                    Some(Type::Slice(_)) => {
+                        let len_key = format!("{}.len", full_path);
+                        let len_ssa = st.fresh(&len_key);
+                        st.ssa_map.insert(len_key.clone(), len_ssa.clone());
+                        st.slice_len_keys.insert(len_key);
+                        st.assume_slice_len_range(&len_ssa);
+                        if let Some(ref slen) = val_info.slice_len {
+                            st.path_conds.push(Formula::eq(LinExpr::var(&len_ssa), slen.clone()));
+                        }
+                        if val_info.is_view {
+                            st.view_fields.insert(full_path.clone());
+                        } else {
+                            st.view_fields.remove(&full_path);
+                        }
+                        if !val_info.buf_origins.is_empty() {
+                            st.slice_buf_origin
+                                .insert(full_path.clone(), val_info.buf_origins.clone());
+                        } else {
+                            st.slice_buf_origin.remove(&full_path);
+                        }
+                        if val_info.is_freed_slice {
+                            st.freed_slices.insert(full_path.clone());
+                        } else {
+                            st.freed_slices.remove(&full_path);
+                        }
+                        if val_info.is_stack_slice {
+                            st.stack_slices.insert(full_path.clone());
+                        } else {
+                            st.stack_slices.remove(&full_path);
+                        }
+                    }
+                    Some(Type::Struct(sub_sname)) => {
+                        self.bind_struct_value_ssa(f, st, &full_path, sub_sname, value, &val_info);
+                    }
+                    Some(Type::Enum(ename)) => {
+                        self.assume_enum_range(st, &ssa, ename);
+                        if val_info.is_view {
+                            st.view_fields.insert(full_path.clone());
+                        } else {
+                            st.view_fields.remove(&full_path);
+                        }
+                        if !val_info.buf_origins.is_empty() {
+                            st.slice_buf_origin
+                                .insert(full_path.clone(), val_info.buf_origins.clone());
+                        } else {
+                            st.slice_buf_origin.remove(&full_path);
+                        }
+                        if val_info.is_freed_slice {
+                            st.freed_slices.insert(full_path.clone());
+                        } else {
+                            st.freed_slices.remove(&full_path);
+                        }
+                        if val_info.is_stack_slice {
+                            st.stack_slices.insert(full_path.clone());
+                        } else {
+                            st.stack_slices.remove(&full_path);
+                        }
+                    }
+                    Some(fty) => self.assume_range_for_type(st, fty, &ssa),
+                    None => st.assume_i64_range(&ssa),
+                }
+                false
+            }
+            StmtKind::IndexAssign { array, index, value } => {
+                let idx_info = self.verify_expr_info(f, index, st);
+                let val_info = self.verify_expr_info(f, value, st);
+                let arr_ty = st.var_types.get(array).cloned();
+                if st.var_ownership.get(array) == Some(&Ownership::View) {
+                    self.emit_fn_diag(
+                        f,
+                        "E_VIEW_MUTATE",
+                        &stmt.span,
+                        format!("cannot mutate element `{}[{}]` through read-only `view` borrow", array, index.to_source()),
+                        Some(format!("view {}", array)),
+                        None,
+                        format!("remove `view` from `{}` to allow indexed mutation", array),
+                    );
+                }
+                match arr_ty {
+                    Some(Type::Array(elem_ty, n)) => {
+                        if let Some(idx_e) = idx_info.lin {
+                            let bounds_goal = Formula::And(vec![
+                                Formula::ge(idx_e.clone(), LinExpr::constant(0)),
+                                Formula::lt(idx_e, LinExpr::constant(n as i128)),
+                            ]);
+                            if self.check_obligation(
+                                f,
+                                st,
+                                &bounds_goal,
+                                "E_BOUNDS_UNPROVEN",
+                                &format!("array write `{}[{}]` out-of-bounds (len = {})", array, index.to_source(), n),
+                                Some(format!("0 <= {} < {}", index.to_source(), n)),
+                                &stmt.span,
+                                &format!("prove `0 <= {} && {} < {}` via `req`, `inv`, or `if` guard", index.to_source(), index.to_source(), n),
+                            ) {
+                                st.eliminated_bounds_checks += 1;
+                            }
+                        } else {
+                            self.emit_fn_diag(
+                                f,
+                                "E_BOUNDS_UNPROVEN",
+                                &stmt.span,
+                                format!("non-linear array write index `{}` cannot be proven in bounds [0, {})", index.to_source(), n),
+                                Some(format!("0 <= {} < {}", index.to_source(), n)),
+                                None,
+                                "mask or guard index with a decidable linear bound".to_string(),
+                            );
+                        }
+                        if *elem_ty == Type::U8 {
+                            self.check_u8_narrowing(f, st, &val_info, value, &stmt.span);
+                        }
+                    }
+                    Some(Type::Slice(elem_ty)) => {
+                        if st.is_slice_freed(array) {
+                            self.emit_fn_diag(
+                                f,
+                                "E_USE_AFTER_FREE",
+                                &stmt.span,
+                                format!(
+                                    "use-after-free: slice `{}` derives from a buffer freed via `mem.free`",
+                                    array
+                                ),
+                                Some(format!("backing buffer of `{}` live", array)),
+                                None,
+                                format!("do not write to `{}` after freeing its backing buffer", array),
+                            );
+                        }
+                        self.require_effect(f, "mem", "slice.store", &stmt.span);
+                        let len_e = LinExpr::var(st.current_ssa(&format!("{}.len", array)));
+                        if let Some(idx_e) = idx_info.lin {
+                            let bounds_goal = Formula::And(vec![
+                                Formula::ge(idx_e.clone(), LinExpr::constant(0)),
+                                Formula::lt(idx_e, len_e),
+                            ]);
+                            if self.check_obligation(
+                                f,
+                                st,
+                                &bounds_goal,
+                                "E_SLICE_BOUNDS",
+                                &format!("slice write `{}[{}]` out of bounds (must prove `0 <= idx && idx < {}.len`)", array, index.to_source(), array),
+                                Some(format!("0 <= {} && {} < {}.len", index.to_source(), index.to_source(), array)),
+                                &stmt.span,
+                                &format!("guard `if {0} >= 0 && {0} < {1}.len` or iterate with `for {0} in 0..{1}.len`", index.to_source(), array),
+                            ) {
+                                st.eliminated_bounds_checks += 1;
+                            }
+                        } else {
+                            self.emit_fn_diag(
+                                f,
+                                "E_SLICE_BOUNDS",
+                                &stmt.span,
+                                format!("non-linear slice write index `{}` cannot be proven in [0, {}.len)", index.to_source(), array),
+                                Some(format!("0 <= {} && {} < {}.len", index.to_source(), index.to_source(), array)),
+                                None,
+                                format!("guard index with `0 <= idx && idx < {}.len`", array),
+                            );
+                        }
+                        if *elem_ty == Type::U8 {
+                            self.check_u8_narrowing(f, st, &val_info, value, &stmt.span);
+                        }
+                    }
+                    _ => {}
+                }
+                false
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let _ = self.verify_expr(f, cond, st);
+                // SOUNDNESS FIX (Mythos): NEVER default opaque condition to Formula::True!
+                let cond_form: Option<Formula> = self.expr_to_formula(cond, st, &HashMap::new());
+                let outer_linear_keys: HashSet<String> = st.linear_state.keys().cloned().collect();
+                let pre_breaks = st.break_states.len();
+
+                let mut then_st = st.clone();
+                if let Some(ref cf) = cond_form {
+                    then_st.path_conds.push(cf.clone());
+                } else {
+                    self.extract_then_conjuncts(cond, st, &mut then_st.path_conds);
+                }
+                let then_ret = self.verify_block(f, then_body, &mut then_st, fn_ret_ty);
+                if !then_ret {
+                    self.check_scoped_leaks(f, &then_st, &outer_linear_keys, &stmt.span);
+                }
+
+                // Advance ssa_counter before cloning `else_st` so then/else never collide on fresh SSA names!
+                let mut else_st = st.clone();
+                else_st.ssa_counter = then_st.ssa_counter;
+                if let Some(ref cf) = cond_form {
+                    else_st.path_conds.push(Formula::not(cf.clone()));
+                }
+                let else_ret = self.verify_block(f, else_body, &mut else_st, fn_ret_ty);
+                if !else_ret {
+                    self.check_scoped_leaks(f, &else_st, &outer_linear_keys, &stmt.span);
+                }
+
+                st.proven_obligations += (then_st.proven_obligations - st.proven_obligations)
+                    + (else_st.proven_obligations - st.proven_obligations);
+                st.eliminated_bounds_checks += (then_st.eliminated_bounds_checks - st.eliminated_bounds_checks)
+                    + (else_st.eliminated_bounds_checks - st.eliminated_bounds_checks);
+                st.eliminated_div_checks += (then_st.eliminated_div_checks - st.eliminated_div_checks)
+                    + (else_st.eliminated_div_checks - st.eliminated_div_checks);
+
+                let mut new_breaks = Vec::new();
+                new_breaks.extend(then_st.break_states.iter().skip(pre_breaks).cloned());
+                new_breaks.extend(else_st.break_states.iter().skip(pre_breaks).cloned());
+
+                if then_ret && else_ret {
+                    st.break_states.extend(new_breaks);
+                    return true;
+                } else if then_ret && !else_ret {
+                    let obs = st.proven_obligations;
+                    let bnds = st.eliminated_bounds_checks;
+                    let divs = st.eliminated_div_checks;
+                    *st = else_st;
+                    st.proven_obligations = obs;
+                    st.eliminated_bounds_checks = bnds;
+                    st.eliminated_div_checks = divs;
+                    st.break_states.truncate(pre_breaks);
+                    st.break_states.extend(new_breaks);
+                    return false;
+                } else if !then_ret && else_ret {
+                    let obs = st.proven_obligations;
+                    let bnds = st.eliminated_bounds_checks;
+                    let divs = st.eliminated_div_checks;
+                    *st = then_st;
+                    st.proven_obligations = obs;
+                    st.eliminated_bounds_checks = bnds;
+                    st.eliminated_div_checks = divs;
+                    st.break_states.truncate(pre_breaks);
+                    st.break_states.extend(new_breaks);
+                    return false;
+                } else {
+                    for (k, (_, _, t_stat)) in &then_st.linear_state {
+                        if st.linear_state.contains_key(k) {
+                            if let Some((_, _, e_stat)) = else_st.linear_state.get(k) {
+                                if !t_stat.same_state(e_stat) {
+                                    self.emit_fn_diag(
+                                        f,
+                                        "E_LINEAR_BRANCH_DIVERGE",
+                                        &stmt.span,
+                                        format!(
+                                            "linear resource '{}' has inconsistent states across if/else branches ({:?} vs {:?})",
+                                            k, t_stat, e_stat
+                                        ),
+                                        Some(format!("linear state agreement for {}", k)),
+                                        None,
+                                        format!("ensure both branches leave '{}' in the same state or consumed", k),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Conservative view propagation across branches
+                    for (k, own) in &then_st.var_ownership {
+                        if *own == Ownership::View && st.var_types.contains_key(k) {
+                            st.var_ownership.insert(k.clone(), Ownership::View);
+                        }
+                    }
+                    for (k, own) in &else_st.var_ownership {
+                        if *own == Ownership::View && st.var_types.contains_key(k) {
+                            st.var_ownership.insert(k.clone(), Ownership::View);
+                        }
+                    }
+                    for v in then_st.ro_enum_vars.iter().chain(else_st.ro_enum_vars.iter()) {
+                        if st.var_types.contains_key(v) {
+                            st.ro_enum_vars.insert(v.clone());
+                        }
+                    }
+                    st.view_fields.extend(then_st.view_fields.iter().cloned());
+                    st.view_fields.extend(else_st.view_fields.iter().cloned());
+
+                    // Mythos #2: Intersect buf_caps and union freed_bufs / derived freed_slices!
+                    Self::merge_branch_memory_state(st, &[&then_st, &else_st]);
+
+                    let mut modified = BTreeSet::new();
+                    for (k, v) in &then_st.ssa_map {
+                        if st.ssa_map.get(k) != Some(v) && (st.var_types.contains_key(k) || k.contains('.')) {
+                            modified.insert(k.clone());
+                        }
+                    }
+                    for (k, v) in &else_st.ssa_map {
+                        if st.ssa_map.get(k) != Some(v) && (st.var_types.contains_key(k) || k.contains('.')) {
+                            modified.insert(k.clone());
+                        }
+                    }
+                    st.ssa_counter = then_st.ssa_counter.max(else_st.ssa_counter);
+                    let pre_path_len = st.path_conds.len();
+                    let then_new = then_st.path_conds.len().saturating_sub(pre_path_len);
+                    let else_new = else_st.path_conds.len().saturating_sub(pre_path_len);
+                    let or_count = st.path_conds.iter().filter(|f| matches!(f, Formula::Or(_))).count();
+
+                    let mut merged_pairs: Vec<(String, String, String)> = Vec::with_capacity(modified.len());
+                    for var in modified {
+                        let t_ssa = then_st.current_ssa(&var);
+                        let e_ssa = else_st.current_ssa(&var);
+                        let merged = st.fresh(&var);
+                        st.ssa_map.insert(var.clone(), merged.clone());
+                        st.buf_caps.remove(&var);
+                        self.assume_range_for_ssa_key(st, &var, &merged);
+                        merged_pairs.push((merged, t_ssa, e_ssa));
+                    }
+                    if !merged_pairs.is_empty() && or_count < 8 && then_new <= 64 && else_new <= 64 {
+                        let mut then_branch = Vec::new();
+                        for (merged, t_ssa, _) in &merged_pairs {
+                            then_branch.push(Formula::eq(LinExpr::var(merged), LinExpr::var(t_ssa)));
+                        }
+                        if let Some(ref cf) = cond_form {
+                            then_branch.push(cf.clone());
+                        }
+                        then_branch.extend(
+                            then_st.path_conds.iter().skip(pre_path_len)
+                                .filter(|f| !matches!(f, Formula::Or(_)))
+                                .cloned()
+                        );
+                        let mut else_branch = Vec::new();
+                        for (merged, _, e_ssa) in &merged_pairs {
+                            else_branch.push(Formula::eq(LinExpr::var(merged), LinExpr::var(e_ssa)));
+                        }
+                        if let Some(ref cf) = cond_form {
+                            else_branch.push(Formula::not(cf.clone()));
+                        }
+                        else_branch.extend(
+                            else_st.path_conds.iter().skip(pre_path_len)
+                                .filter(|f| !matches!(f, Formula::Or(_)))
+                                .cloned()
+                        );
+                        st.path_conds.push(Formula::Or(vec![
+                            Formula::And(then_branch),
+                            Formula::And(else_branch),
+                        ]));
+                    }
+                    for (k, val) in then_st.linear_state {
+                        if st.linear_state.contains_key(&k) {
+                            st.linear_state.insert(k, val);
+                        }
+                    }
+                    st.break_states.extend(new_breaks);
+                    false
+                }
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let scr_info = self.verify_expr_info(f, scrutinee, st);
+                let scr_lin = scr_info.lin;
+                let scr_is_view = scr_info.is_view;
+                let scr_buf_origins = scr_info.buf_origins;
+                let scr_is_freed_slice = scr_info.is_freed_slice;
+                let scr_is_linear_enum = matches!(&scr_info.ty, Some(Type::Enum(en)) if is_builtin_os_result_enum(en));
+                if scr_is_linear_enum {
+                    if let ExprKind::Var(vname) = &scrutinee.kind {
+                        if let Some((rname, own, status)) = st.linear_state.get(vname).cloned() {
+                            if own == Ownership::View {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_VIEW_MOVE",
+                                    &scrutinee.span,
+                                    format!("cannot match-consume borrowed `view` linear result '{}'", vname),
+                                    Some(format!("own {}", rname)),
+                                    None,
+                                    format!("match an `own {}` value", rname),
+                                );
+                            }
+                            if let ResourceStatus::Live(_) = status {
+                                st.linear_state.insert(
+                                    vname.clone(),
+                                    (rname, own, ResourceStatus::Consumed(scrutinee.span.line)),
+                                );
+                            }
+                        }
+                    }
+                }
+                let outer_linear_keys: HashSet<String> = st.linear_state.keys().cloned().collect();
+                let pre_breaks = st.break_states.len();
+                let pre_path_len = st.path_conds.len();
+
+                let scr_enum_name: Option<String> = match scr_info.ty {
+                    Some(Type::Enum(en)) => Some(en),
+                    _ => match &scrutinee.kind {
+                        ExprKind::Var(v) => match st.var_types.get(v) {
+                            Some(Type::Enum(en)) => Some(en.clone()),
+                            _ => None,
+                        },
+                        ExprKind::EnumVariant { enum_name, .. } => Some(enum_name.clone()),
+                        ExprKind::Call { callee, .. } => match self.resolve_callee_sig(f, callee).map(|s| &s.ret_ty) {
+                            Some(Type::Enum(en)) => Some(en.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                };
+                let mut covered_variants: HashSet<String> = HashSet::new();
+
+                let mut all_return = !arms.is_empty();
+                let mut has_wildcard = false;
+                let mut neg_pats: Vec<Formula> = Vec::new();
+                let mut surviving_arms: Vec<VerifyState> = Vec::new();
+                let mut new_breaks = Vec::new();
+
+                for arm in arms {
+                    let mut arm_st = st.clone();
+                    arm_st.path_conds.extend(neg_pats.clone());
+                    if let Some(ref pat) = arm.pattern {
+                        if let ExprKind::EnumVariant { enum_name, variant, .. } = &pat.kind {
+                            if let Some(vdecl) = self.enums.get(enum_name).and_then(|m| m.get(variant)).cloned() {
+                                if scr_enum_name.as_deref() == Some(enum_name.as_str()) {
+                                    covered_variants.insert(variant.clone());
+                                }
+                                if let Some(ref bname) = arm.binding {
+                                    if let Some(ref raw_pty) = vdecl.payload {
+                                        let pty = self.resolve_type(raw_pty, &f.name, &f.crate_name, &pat.span);
+                                        self.bind_match_payload(
+                                            &mut arm_st,
+                                            bname,
+                                            &pty,
+                                            scr_is_view,
+                                            &scr_buf_origins,
+                                            scr_is_freed_slice,
+                                            scr_info.is_stack_slice,
+                                        );
+                                    } else {
+                                        self.emit_fn_diag(
+                                            f,
+                                            "E_TYPE_MISMATCH",
+                                            &pat.span,
+                                            format!(
+                                                "enum variant `{}::{}` has no payload to bind to `{}`",
+                                                enum_name, variant, bname
+                                            ),
+                                            None,
+                                            None,
+                                            format!(
+                                                "remove payload binding `({})` from pattern `{}::{}`",
+                                                bname, enum_name, variant
+                                            ),
+                                        );
+                                    }
+                                } else if let Some(ref raw_pty) = vdecl.payload {
+                                    let pty = self.resolve_type(raw_pty, &f.name, &f.crate_name, &pat.span);
+                                    if pty.is_linear() {
+                                        self.emit_fn_diag(
+                                            f,
+                                            "E_RESOURCE_LEAK",
+                                            &pat.span,
+                                            format!(
+                                                "linear resource leak: discarding linear payload `{}` of `{}::{}`",
+                                                pty.display(),
+                                                enum_name,
+                                                variant
+                                            ),
+                                            Some(format!("bind and consume `{}`", pty.display())),
+                                            None,
+                                            format!("bind `{}::{}(h)` and close/consume `h`", enum_name, variant),
+                                        );
+                                    }
+                                }
+                            } else {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_UNKNOWN_VARIANT",
+                                    &pat.span,
+                                    format!("unknown enum variant `{}::{}` in match pattern", enum_name, variant),
+                                    None,
+                                    None,
+                                    format!("check declared variants of enum `{}`", enum_name),
+                                );
+                            }
+                        } else if let Some(ref bname) = arm.binding {
+                            self.emit_fn_diag(
+                                f,
+                                "E_TYPE_MISMATCH",
+                                &pat.span,
+                                format!(
+                                    "match pattern `{}` cannot bind payload `{}` (not an enum variant)",
+                                    pat.to_source(),
+                                    bname
+                                ),
+                                None,
+                                None,
+                                "bind payloads only on payload-carrying enum variant patterns".to_string(),
+                            );
+                        }
+                        if let (Some(ref sl), Some(pl)) = (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new())) {
+                            let eq_f = Formula::eq(sl.clone(), pl);
+                            arm_st.path_conds.push(eq_f.clone());
+                            neg_pats.push(Formula::not(eq_f));
+                        }
+                    } else {
+                        has_wildcard = true;
+                        if scr_is_linear_enum && !covered_variants.contains("Ok") {
+                            self.emit_fn_diag(
+                                f,
+                                "E_RESOURCE_LEAK",
+                                &stmt.span,
+                                "linear resource leak: wildcard `_` arm would discard an unhandled linear `Ok` handle".to_string(),
+                                Some("explicitly match `Ok(h)` and close `h`".to_string()),
+                                None,
+                                "match `Ok(h)` explicitly before `_` and close `h`".to_string(),
+                            );
+                        }
+                    }
+                    let arm_ret = self.verify_block(f, &arm.body, &mut arm_st, fn_ret_ty);
+                    st.proven_obligations += arm_st.proven_obligations - st.proven_obligations;
+                    st.eliminated_bounds_checks += arm_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
+                    st.eliminated_div_checks += arm_st.eliminated_div_checks - st.eliminated_div_checks;
+                    st.ssa_counter = st.ssa_counter.max(arm_st.ssa_counter);
+                    new_breaks.extend(arm_st.break_states.iter().skip(pre_breaks).cloned());
+                    if !arm_ret {
+                        self.check_scoped_leaks(f, &arm_st, &outer_linear_keys, &stmt.span);
+                        if let Some(ref bname) = arm.binding {
+                            arm_st.restore_shadowed_var(st, bname);
+                        }
+                        all_return = false;
+                        surviving_arms.push(arm_st);
+                    }
+                }
+
+                // Exhaustiveness check for enum matches
+                let mut is_exhaustive = has_wildcard;
+                if let Some(ref ename) = scr_enum_name {
+                    if !has_wildcard {
+                        if let Some(all_vars) = self.enum_order.get(ename) {
+                            let missing: Vec<String> = all_vars
+                                .iter()
+                                .filter(|v| !covered_variants.contains(*v))
+                                .cloned()
+                                .collect();
+                            if missing.is_empty() {
+                                is_exhaustive = true;
+                            } else {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_NON_EXHAUSTIVE_MATCH",
+                                    &stmt.span,
+                                    format!(
+                                        "non-exhaustive match on enum `{}`: missing variant(s) {}",
+                                        ename,
+                                        missing.join(", ")
+                                    ),
+                                    Some(format!("exhaustive match over {}", ename)),
+                                    None,
+                                    format!("add arms for {} or a wildcard `_ => ...` arm", missing.join(", ")),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if !is_exhaustive {
+                    let mut fallthrough = st.clone();
+                    fallthrough.path_conds.extend(neg_pats);
+                    surviving_arms.push(fallthrough);
+                    all_return = false;
+                }
+
+                st.break_states.extend(new_breaks);
+
+                if all_return && is_exhaustive {
+                    return true;
+                }
+
+                if let Some(first_arm) = surviving_arms.first() {
+                    for other_arm in surviving_arms.iter().skip(1) {
+                        for k in &outer_linear_keys {
+                            if let (Some((_, _, s1)), Some((_, _, s2))) =
+                                (first_arm.linear_state.get(k), other_arm.linear_state.get(k))
+                            {
+                                if !s1.same_state(s2) {
+                                    self.emit_fn_diag(
+                                        f,
+                                        "E_LINEAR_BRANCH_DIVERGE",
+                                        &stmt.span,
+                                        format!(
+                                            "linear resource '{}' has inconsistent states across match arms ({:?} vs {:?})",
+                                            k, s1, s2
+                                        ),
+                                        Some(format!("linear state agreement for {}", k)),
+                                        None,
+                                        format!("ensure all non-returning match arms leave '{}' in the same state", k),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    for arm_st in &surviving_arms {
+                        for (k, own) in &arm_st.var_ownership {
+                            if *own == Ownership::View && st.var_types.contains_key(k) {
+                                st.var_ownership.insert(k.clone(), Ownership::View);
+                            }
+                        }
+                        for v in &arm_st.ro_enum_vars {
+                            if st.var_types.contains_key(v) {
+                                st.ro_enum_vars.insert(v.clone());
+                            }
+                        }
+                        st.view_fields.extend(arm_st.view_fields.iter().cloned());
+                    }
+
+                    // Mythos #2: Intersect buf_caps and union freed_bufs / derived freed_slices!
+                    let arm_refs: Vec<&VerifyState> = surviving_arms.iter().collect();
+                    Self::merge_branch_memory_state(st, &arm_refs);
+
+                    let mut modified = BTreeSet::new();
+                    for arm_st in &surviving_arms {
+                        for (k, v) in &arm_st.ssa_map {
+                            let root = k.split('.').next().unwrap_or(k);
+                            if st.ssa_map.get(k) != Some(v) && st.var_types.contains_key(root) {
+                                modified.insert(k.clone());
+                            }
+                        }
+                    }
+                    let mut merged_pairs: Vec<(String, String)> = Vec::with_capacity(modified.len());
+                    for var in modified {
+                        let merged = st.fresh(&var);
+                        st.ssa_map.insert(var.clone(), merged.clone());
+                        st.buf_caps.remove(&var);
+                        self.assume_range_for_ssa_key(st, &var, &merged);
+                        merged_pairs.push((var, merged));
+                    }
+                    if surviving_arms.len() <= 8 && !merged_pairs.is_empty() {
+                        let mut disj = Vec::new();
+                        for arm_st in &surviving_arms {
+                            let mut branch = Vec::new();
+                            for (var, merged) in &merged_pairs {
+                                let a_ssa = arm_st.current_ssa(var);
+                                branch.push(Formula::eq(
+                                    LinExpr::var(merged),
+                                    LinExpr::var(&a_ssa),
+                                ));
+                            }
+                            branch.extend(arm_st.path_conds.iter().skip(pre_path_len).cloned());
+                            disj.push(Formula::And(branch));
+                        }
+                        if !disj.is_empty() {
+                            st.path_conds.push(Formula::Or(disj));
+                        }
+                    }
+
+                    for k in &outer_linear_keys {
+                        if let Some(val) = first_arm.linear_state.get(k).cloned() {
+                            st.linear_state.insert(k.clone(), val);
+                        }
+                    }
+                }
+                false
+            }
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                let allows_diverge = f.effects.iter().any(|e| e == "diverge");
+                let mut eff_invs: Vec<Expr> = invariants.clone();
+                let mut eff_dec: Option<Expr> = decreases.clone();
+                if !allows_diverge && eff_invs.is_empty() && eff_dec.is_none() {
+                    if let ExprKind::BinOp(BinOp::Lt, lhs, rhs) = &cond.kind {
+                        if let ExprKind::Var(_) = &lhs.kind {
+                            let sp = stmt.span;
+                            let ge_zero = Expr {
+                                kind: ExprKind::BinOp(
+                                    BinOp::Ge,
+                                    lhs.clone(),
+                                    Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                                ),
+                                span: sp,
+                            };
+                            let le_rhs = Expr {
+                                kind: ExprKind::BinOp(BinOp::Le, lhs.clone(), rhs.clone()),
+                                span: sp,
+                            };
+                            eff_invs.push(Expr {
+                                kind: ExprKind::BinOp(BinOp::And, Box::new(ge_zero), Box::new(le_rhs)),
+                                span: sp,
+                            });
+                            eff_dec = Some(Expr {
+                                kind: ExprKind::BinOp(BinOp::Sub, rhs.clone(), lhs.clone()),
+                                span: sp,
+                            });
+                        }
+                    }
+                }
+                let invariants = &eff_invs;
+                let decreases = &eff_dec;
+
+                // SOUNDNESS FIX (Mythos): Verify `while` condition on entry!
+                let _ = self.verify_expr(f, cond, st);
+
+                for inv in invariants {
+                    match self.expr_to_formula(inv, st, &HashMap::new()) {
+                        Some(inv_form) => {
+                            self.check_obligation(
+                                f,
+                                st,
+                                &inv_form,
+                                "E_LOOP_INV_ENTRY",
+                                &format!("loop invariant `{}` does not hold on entry", inv.to_source()),
+                                Some(inv.to_source()),
+                                &stmt.span,
+                                "initialize loop variables before `while` to satisfy `inv`",
+                            );
+                        }
+                        None => self.push_undecidable(f, inv),
+                    }
+                }
+
+                if decreases.is_none() && !allows_diverge {
+                    self.emit_fn_diag(
+                        f,
+                        "E_LOOP_NON_TOTAL",
+                        &stmt.span,
+                        "while loop missing termination variant `dec <expr>` (totality required)".to_string(),
+                        Some("totality: dec >= 0 && dec' < dec".to_string()),
+                        None,
+                        "add `dec <non-negative decreasing expression>` (e.g. `dec n - i`) or declare `eff { diverge }`".to_string(),
+                    );
+                }
+
+                // Collect every variable, struct/slice field mutated, AND buffer freed in BOTH `cond` and `body`!
+                let mut assigned = BTreeSet::new();
+                self.collect_expr_mutated_structs(f, cond, &mut assigned);
+                self.collect_assigned_vars_deep(f, body, &mut assigned);
+                let mut freed_in_loop = BTreeSet::new();
+                self.collect_expr_freed_bufs(f, cond, &mut freed_in_loop);
+                self.collect_freed_bufs_deep(f, body, &mut freed_in_loop);
+
+                let pre_linear = st.linear_state.clone();
+                let pre_linear_keys: HashSet<String> = pre_linear.keys().cloned().collect();
+
+                let mut body_st = st.clone();
+                body_st.break_states.clear();
+                body_st.active_loop_invs.push(invariants.to_vec());
+                self.havoc_assigned_set(&mut body_st, &assigned);
+                // Mythos #2: Any outer buffer freed anywhere in `cond` or `body` MUST be invalidated
+                // BEFORE checking the loop body (to catch iteration-N UAF/double-free)!
+                for b in &freed_in_loop {
+                    if st.var_types.contains_key(b) || st.buf_caps.contains_key(b) {
+                        body_st.mark_buf_freed(b);
+                    }
+                }
+                // Pre-scan `body` for 2nd-iteration `view`/rodata laundering AND loop-local UAF escape!
+                self.prescan_while_body_taint(f, body, st, &freed_in_loop, &mut body_st);
+
+                for inv in invariants {
+                    if let Some(inv_form) = self.expr_to_formula(inv, &body_st, &HashMap::new()) {
+                        body_st.path_conds.push(inv_form);
+                    }
+                }
+                let _ = self.verify_expr(f, cond, &mut body_st);
+                if let Some(cond_form) = self.expr_to_formula(cond, &body_st, &HashMap::new()) {
+                    body_st.path_conds.push(cond_form);
+                }
+
+                let dec_before = decreases.as_ref().and_then(|d| {
+                    let e = self.expr_to_lin(d, &body_st, &HashMap::new());
+                    if let Some(ref le) = e {
+                        let non_neg = Formula::ge(le.clone(), LinExpr::constant(0));
+                        self.check_obligation(
+                            f,
+                            &mut body_st,
+                            &non_neg,
+                            "E_LOOP_DEC_NEG",
+                            &format!("termination measure `{}` may be negative inside loop", d.to_source()),
+                            Some(format!("{} >= 0", d.to_source())),
+                            &d.span,
+                            "strengthen loop invariant `inv` to prove termination measure >= 0",
+                        );
+                    } else {
+                        self.push_undecidable(f, d);
+                    }
+                    e
+                });
+
+                let body_returns = self.verify_block(f, body, &mut body_st, fn_ret_ty);
+                body_st.active_loop_invs.pop();
+
+                if !body_returns {
+                    self.check_scoped_leaks(f, &body_st, &pre_linear_keys, &stmt.span);
+                    for (k, (_, _, pre_stat)) in &pre_linear {
+                        if let Some((_, _, post_stat)) = body_st.linear_state.get(k) {
+                            if !pre_stat.same_state(post_stat) {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_LINEAR_LOOP_VIOLATION",
+                                    &stmt.span,
+                                    format!(
+                                        "outer linear resource '{}' changed state inside while loop ({:?} -> {:?}); loop may run 0 or N times",
+                                        k, pre_stat, post_stat
+                                    ),
+                                    Some(format!("loop preserves linear state of {}", k)),
+                                    None,
+                                    format!("do not consume/transition outer resource '{}' inside a loop, or create/consume it locally per iteration", k),
+                                );
+                            }
+                        }
+                    }
+
+                    for inv in invariants {
+                        if let Some(inv_form) = self.expr_to_formula(inv, &body_st, &HashMap::new()) {
+                            self.check_obligation(
+                                f,
+                                &mut body_st,
+                                &inv_form,
+                                "E_LOOP_INV_PRESERVE",
+                                &format!("loop invariant `{}` not preserved by loop body", inv.to_source()),
+                                Some(inv.to_source()),
+                                &inv.span,
+                                "adjust loop body updates or strengthen `inv`",
+                            );
+                        }
+                    }
+
+                    if let (Some(d_expr), Some(d_before)) = (decreases, dec_before) {
+                        if let Some(d_after) = self.expr_to_lin(d_expr, &body_st, &HashMap::new()) {
+                            let dec_goal = Formula::And(vec![
+                                Formula::lt(d_after.clone(), d_before),
+                                Formula::ge(d_after, LinExpr::constant(0)),
+                            ]);
+                            self.check_obligation(
+                                f,
+                                &mut body_st,
+                                &dec_goal,
+                                "E_LOOP_NO_PROGRESS",
+                                &format!("termination measure `{}` does not strictly decrease (risk of infinite loop)", d_expr.to_source()),
+                                Some(format!("{0}' < {0} && {0}' >= 0", d_expr.to_source())),
+                                &d_expr.span,
+                                "ensure loop body makes strict progress toward exit condition",
+                            );
+                        }
+                    }
+                }
+
+                for br in &body_st.break_states {
+                    for (var, (rname, own, status)) in &br.linear_state {
+                        if !pre_linear_keys.contains(var) {
+                            if *own == Ownership::Own {
+                                if let ResourceStatus::Live(cur_s) = status {
+                                    self.emit_fn_diag(
+                                        f,
+                                        "E_RESOURCE_LEAK",
+                                        &stmt.span,
+                                        format!("linear resource leak on `break`: `{}: {}@{}` was not consumed before breaking", var, rname, cur_s),
+                                        Some(format!("linear resource {} consumed before break", var)),
+                                        None,
+                                        format!("consume `{}` before `break`", var),
+                                    );
+                                }
+                            }
+                        } else if let Some((_, _, pre_stat)) = pre_linear.get(var) {
+                            if !pre_stat.same_state(status) {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_LINEAR_LOOP_VIOLATION",
+                                    &stmt.span,
+                                    format!("outer linear resource '{}' changed state before `break` ({:?} -> {:?})", var, pre_stat, status),
+                                    Some(format!("loop preserves linear state of {}", var)),
+                                    None,
+                                    format!("preserve outer resource '{}' state across loop breaks", var),
+                                );
+                            }
+                        }
+                    }
+                    // Propagate `view` taint, `freed_bufs`, `freed_slices`, and `slice_buf_origin` from `break` exits!
+                    for v in &br.view_vars {
+                        if st.var_types.contains_key(v) {
+                            st.var_ownership.insert(v.clone(), Ownership::View);
+                        }
+                    }
+                    for v in &br.ro_enum_vars {
+                        if st.var_types.contains_key(v) {
+                            st.ro_enum_vars.insert(v.clone());
+                        }
+                    }
+                    for vf in &br.view_fields {
+                        let root = vf.split('.').next().unwrap_or(vf);
+                        if st.var_types.contains_key(root) {
+                            st.view_fields.insert(vf.clone());
+                        }
+                    }
+                    for (sk, origins) in &br.slice_buf_origin {
+                        let root = sk.split('.').next().unwrap_or(sk);
+                        if st.var_types.contains_key(root) {
+                            st.slice_buf_origin
+                                .entry(sk.clone())
+                                .or_default()
+                                .extend(origins.iter().cloned());
+                        }
+                    }
+                    for fs in &br.freed_slices {
+                        let root = fs.split('.').next().unwrap_or(fs);
+                        if st.var_types.contains_key(root) {
+                            st.freed_slices.insert(fs.clone());
+                        }
+                    }
+                    for ss in &br.stack_slices {
+                        let root = ss.split('.').next().unwrap_or(ss);
+                        if st.var_types.contains_key(root) {
+                            st.stack_slices.insert(ss.clone());
+                        }
+                    }
+                    for fb in &br.freed_bufs {
+                        if st.var_types.contains_key(fb) || st.buf_caps.contains_key(fb) {
+                            st.mark_buf_freed(fb);
+                        }
+                    }
+                }
+
+                // Propagate view ownership, slice origins, and freed buffers from loop body!
+                for (k, own) in &body_st.var_ownership {
+                    if *own == Ownership::View && st.var_types.contains_key(k) {
+                        st.var_ownership.insert(k.clone(), Ownership::View);
+                    }
+                }
+                for v in &body_st.ro_enum_vars {
+                    if st.var_types.contains_key(v) {
+                        st.ro_enum_vars.insert(v.clone());
+                    }
+                }
+                st.view_fields.extend(body_st.view_fields.iter().cloned());
+                for (sk, origins) in &body_st.slice_buf_origin {
+                    if st.var_types.contains_key(sk) || sk.contains('.') {
+                        st.slice_buf_origin
+                            .entry(sk.clone())
+                            .or_default()
+                            .extend(origins.iter().cloned());
+                    }
+                }
+                for fs in &body_st.freed_slices {
+                    if st.var_types.contains_key(fs) || fs.contains('.') {
+                        st.freed_slices.insert(fs.clone());
+                    }
+                }
+                for ss in &body_st.stack_slices {
+                    if st.var_types.contains_key(ss) || ss.contains('.') {
+                        st.stack_slices.insert(ss.clone());
+                    }
+                }
+                for fb in &body_st.freed_bufs {
+                    if st.var_types.contains_key(fb) || st.buf_caps.contains_key(fb) {
+                        st.mark_buf_freed(fb);
+                    }
+                }
+                for b in &freed_in_loop {
+                    if st.var_types.contains_key(b) || st.buf_caps.contains_key(b) {
+                        st.mark_buf_freed(b);
+                    }
+                }
+
+                st.proven_obligations += body_st.proven_obligations - st.proven_obligations;
+                st.eliminated_bounds_checks += body_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
+                st.eliminated_div_checks += body_st.eliminated_div_checks - st.eliminated_div_checks;
+                st.ssa_counter = body_st.ssa_counter;
+
+                self.havoc_assigned_set(st, &assigned);
+                for inv in invariants {
+                    if let Some(inv_form) = self.expr_to_formula(inv, st, &HashMap::new()) {
+                        st.path_conds.push(inv_form);
+                    }
+                }
+                if !stmts_contain_break(body) {
+                    if let Some(c_form) = self.expr_to_formula(cond, st, &HashMap::new()) {
+                        st.path_conds.push(Formula::not(c_form));
+                    }
+                }
+                false
+            }
+            StmtKind::Break => {
+                if let Some(invs) = st.active_loop_invs.last().cloned() {
+                    for inv in &invs {
+                        if let Some(inv_form) = self.expr_to_formula(inv, st, &HashMap::new()) {
+                            self.check_obligation(
+                                f,
+                                st,
+                                &inv_form,
+                                "E_LOOP_INV_BREAK",
+                                &format!("loop invariant `{}` violated on `break` exit path", inv.to_source()),
+                                Some(inv.to_source()),
+                                &stmt.span,
+                                "restore loop invariant before `break` or weaken `inv` to hold on break exits",
+                            );
+                        }
+                    }
+                }
+                st.break_states.push(st.snapshot_break_state());
+                true
+            }
+            StmtKind::Transition { var, new_state } => {
+                if let Some((rname, own, status)) = st.linear_state.get(var).cloned() {
+                    if own == Ownership::View {
+                        self.emit_fn_diag(
+                            f,
+                            "E_VIEW_MUTATE",
+                            &stmt.span,
+                            format!("cannot transition read-only `view` resource '{}'", var),
+                            Some(format!("own {}", var)),
+                            None,
+                            format!("change parameter '{}' from `view` to `own`", var),
+                        );
+                    } else if let ResourceStatus::Consumed(line) = status {
+                        self.emit_fn_diag(
+                            f,
+                            "E_USE_AFTER_CONSUME",
+                            &stmt.span,
+                            format!("use-after-consume: resource '{}' was already consumed at line {}", var, line),
+                            Some(format!("{} live", var)),
+                            None,
+                            format!("remove transition on consumed resource '{}'", var),
+                        );
+                    } else {
+                        if let Some(valid) = self.resource_states.get(&rname) {
+                            if !valid.contains(new_state) {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_STATE_INVALID",
+                                    &stmt.span,
+                                    format!("invalid state '{}' for resource '{}'", new_state, rname),
+                                    None,
+                                    None,
+                                    format!("transition '{}' to a declared state of {}", var, rname),
+                                );
+                            }
+                        }
+                        st.linear_state.insert(
+                            var.clone(),
+                            (rname, own, ResourceStatus::Live(new_state.clone())),
+                        );
+                    }
+                } else {
+                    self.emit_fn_diag(
+                        f,
+                        "E_NOT_RESOURCE",
+                        &stmt.span,
+                        format!("'{}' is not a linear resource", var),
+                        None,
+                        None,
+                        "apply `transition` only to declared resource variables".to_string(),
+                    );
+                }
+                false
+            }
+            StmtKind::Consume { var } => {
+                if let Some((rname, own, status)) = st.linear_state.get(var).cloned() {
+                    if is_builtin_os_resource(&rname) || is_builtin_os_result_enum(&rname) {
+                        self.emit_fn_diag(
+                            f,
+                            "E_HANDLE_RAW_CONSUME",
+                            &stmt.span,
+                            format!(
+                                "cannot manually `consume` OS handle `{}` of type `{}`",
+                                var, rname
+                            ),
+                            Some(format!("{} closed via OS close intrinsic", var)),
+                            None,
+                            "close OS handles with `fs.close(...)` or `net.close(...)` (or `match` a Result enum)".to_string(),
+                        );
+                    } else if own == Ownership::View {
+                        self.emit_fn_diag(
+                            f,
+                            "E_VIEW_CONSUME",
+                            &stmt.span,
+                            format!("cannot consume read-only `view` resource '{}'", var),
+                            Some(format!("own {}", var)),
+                            None,
+                            format!("require `own {}` to consume it", var),
+                        );
+                    } else if let ResourceStatus::Consumed(line) = status {
+                        self.emit_fn_diag(
+                            f,
+                            "E_DOUBLE_CONSUME",
+                            &stmt.span,
+                            format!("double-free/double-consume: resource '{}' already consumed at line {}", var, line),
+                            Some(format!("{} consumed exactly once", var)),
+                            None,
+                            format!("remove duplicate `consume {}`", var),
+                        );
+                    } else {
+                        st.linear_state.insert(
+                            var.clone(),
+                            (rname, own, ResourceStatus::Consumed(stmt.span.line)),
+                        );
+                    }
+                } else {
+                    self.emit_fn_diag(
+                        f,
+                        "E_NOT_RESOURCE",
+                        &stmt.span,
+                        format!("'{}' is not a linear resource", var),
+                        None,
+                        None,
+                        "apply `consume` only to linear resources".to_string(),
+                    );
+                }
+                false
+            }
+            StmtKind::Return(expr) => {
+                let mut ret_info = self.verify_expr_info(f, expr, st);
+
+                if let (Type::Slice(ref elem), ExprKind::Str(lit)) = (fn_ret_ty, &expr.kind) {
+                    if **elem == Type::U8 {
+                        ret_info.ty = Some(Type::Slice(Box::new(Type::U8)));
+                        ret_info.slice_len = Some(LinExpr::constant(lit.len() as i128));
+                        ret_info.is_view = true;
+                    }
+                }
+
+                if *fn_ret_ty == Type::U8 {
+                    self.check_u8_narrowing(f, st, &ret_info, expr, &stmt.span);
+                }
+
+                // Stack escape soundness: reject returning any Slice, Struct, or Enum carrying a
+                // slice derived from a local stack array (`slice.from_array`).
+                if ret_info.is_stack_slice || !ret_info.stack_struct_fields.is_empty() {
+                    self.emit_fn_diag(
+                        f,
+                        "E_STACK_ESCAPE",
+                        &stmt.span,
+                        format!(
+                            "stack escape: return value `{}` references a local stack array (`slice.from_array`)",
+                            expr.to_source()
+                        ),
+                        Some("returned value does not reference local stack memory".to_string()),
+                        None,
+                        "return a fixed array by value, write into a caller-provided slice, or use heap allocation".to_string(),
+                    );
+                }
+
+                let returned_var = if let ExprKind::Var(v) = &expr.kind {
+                    if let Type::Resource { name: exp_r, state: exp_s } = fn_ret_ty {
+                        if let Some((rname, own, status)) = st.linear_state.get(v).cloned() {
+                            if own == Ownership::View {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_RETURN_VIEW",
+                                    &stmt.span,
+                                    format!("cannot transfer ownership of `view` resource '{}'", v),
+                                    Some(format!("own {}@{}", exp_r, exp_s)),
+                                    None,
+                                    format!("change '{}' to `own`", v),
+                                );
+                            }
+                            match status {
+                                ResourceStatus::Live(cur_s) => {
+                                    if &rname != exp_r || &cur_s != exp_s {
+                                        self.emit_fn_diag(
+                                            f,
+                                            "E_RETURN_STATE_MISMATCH",
+                                            &stmt.span,
+                                            format!(
+                                                "return resource '{}' is in state {}@{}, expected {}@{}",
+                                                v, rname, cur_s, exp_r, exp_s
+                                            ),
+                                            Some(format!("ret: {}@{}", exp_r, exp_s)),
+                                            None,
+                                            format!("add `transition {} -> {}` before returning", v, exp_s),
+                                        );
+                                    }
+                                }
+                                ResourceStatus::Consumed(line) => {
+                                    self.emit_fn_diag(
+                                        f,
+                                        "E_USE_AFTER_CONSUME",
+                                        &stmt.span,
+                                        format!("cannot return resource '{}' already consumed at line {}", v, line),
+                                        Some(format!("{} live", v)),
+                                        None,
+                                        format!("do not consume '{}' before returning it", v),
+                                    );
+                                }
+                            }
+                        }
+                        Some(v.as_str())
+                    } else if matches!(fn_ret_ty, Type::Enum(en) if is_builtin_os_result_enum(en)) {
+                        if let Some((rname, own, status)) = st.linear_state.get(v).cloned() {
+                            if own == Ownership::View {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_RETURN_VIEW",
+                                    &stmt.span,
+                                    format!("cannot transfer ownership of `view` linear result '{}'", v),
+                                    Some(format!("own {}", rname)),
+                                    None,
+                                    format!("change '{}' to `own`", v),
+                                );
+                            }
+                            if let ResourceStatus::Consumed(line) = status {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_USE_AFTER_CONSUME",
+                                    &stmt.span,
+                                    format!("cannot return linear result '{}' already consumed at line {}", v, line),
+                                    Some(format!("{} live", v)),
+                                    None,
+                                    format!("do not consume '{}' before returning it", v),
+                                );
+                            }
+                        }
+                        Some(v.as_str())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                self.check_no_leaks(f, st, returned_var, &stmt.span);
+
+                let mut subst = HashMap::new();
+                if let Some(ref ret_e) = ret_info.lin {
+                    subst.insert("ret".to_string(), ret_e.clone());
+                    subst.insert("v".to_string(), ret_e.clone());
+                }
+                if let Some(ref rlen) = ret_info.slice_len {
+                    subst.insert("ret.len".to_string(), rlen.clone());
+                    subst.insert("v.len".to_string(), rlen.clone());
+                }
+                if let Some(path) = field_path(expr) {
+                    if let Some(Type::Struct(sname)) = self.resolve_ssa_key_type(st, &path) {
+                        self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst, 0);
+                        self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst, 0);
+                    }
+                } else if let ExprKind::StructLit { name: sname, fields } = &expr.kind {
+                    self.bind_struct_lit_subst(st, "ret", sname, fields, &mut subst, 0);
+                    self.bind_struct_lit_subst(st, "v", sname, fields, &mut subst, 0);
+                } else if !ret_info.struct_field_ssas.is_empty() {
+                    for (rel_key, fssa) in &ret_info.struct_field_ssas {
+                        subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
+                        subst.insert(format!("v.{}", rel_key), LinExpr::var(fssa));
+                    }
+                }
+
+                let has_verifiable_ret = !subst.is_empty();
+                if has_verifiable_ret {
+                    if let Some(ref_expr) = &f.ret_refinement {
+                        match self.expr_to_formula(ref_expr, st, &subst) {
+                            Some(goal) => {
+                                self.check_obligation(
+                                    f,
+                                    st,
+                                    &goal,
+                                    "E_POSTCOND_FAIL",
+                                    &format!("return refinement `{}` violated", ref_expr.to_source()),
+                                    Some(ref_expr.to_source()),
+                                    &stmt.span,
+                                    "ensure returned expression satisfies return type refinement or strengthen `req`",
+                                );
+                            }
+                            None => self.push_undecidable(f, ref_expr),
+                        }
+                    }
+
+                    for ens in &f.ensures {
+                        match self.expr_to_formula(ens, st, &subst) {
+                            Some(goal) => {
+                                self.check_obligation(
+                                    f,
+                                    st,
+                                    &goal,
+                                    "E_POSTCOND_FAIL",
+                                    &format!("postcondition `ens {}` violated", ens.to_source()),
+                                    Some(format!("ens {}", ens.to_source())),
+                                    &stmt.span,
+                                    "fix implementation logic or add missing precondition `req`",
+                                );
+                            }
+                            None => self.push_undecidable(f, ens),
+                        }
+                    }
+                } else if !f.ensures.is_empty() || f.ret_refinement.is_some() {
+                    self.emit_fn_diag(
+                        f,
+                        "E_POSTCOND_UNPROVEN",
+                        &stmt.span,
+                        "return value is non-linear/opaque and cannot prove declared postconditions".to_string(),
+                        f.ensures.first().map(|e| e.to_source()),
+                        None,
+                        "return a verifiable expression or bind intermediate variable with contract".to_string(),
+                    );
+                }
+                true
+            }
+            StmtKind::Expr(e) => {
+                let info = self.verify_expr_info(f, e, st);
+                if let Some(ref ty) = info.ty {
+                    if ty.is_linear() {
+                        self.emit_fn_diag(
+                            f,
+                            "E_RESOURCE_LEAK",
+                            &stmt.span,
+                            format!(
+                                "linear resource leak: discarding `{}` value from `{}`",
+                                ty.display(),
+                                e.to_source()
+                            ),
+                            Some(format!("linear value `{}` consumed or matched", ty.display())),
+                            None,
+                            "bind with `let` or `match` the Result enum and close the handle".to_string(),
+                        );
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    pub(crate) fn havoc_assigned_set(&self, st: &mut VerifyState, assigned: &BTreeSet<String>) {
+        for v in assigned {
+            let hv = st.fresh(v);
+            st.ssa_map.insert(v.clone(), hv.clone());
+            st.buf_caps.remove(v);
+            self.assume_range_for_ssa_key(st, v, &hv);
+
+            if let Some(ty) = self.resolve_ssa_key_type(st, v) {
+                match ty {
+                    Type::Slice(_) => {
+                        let len_key = format!("{}.len", v);
+                        let lhv = st.fresh(&len_key);
+                        st.ssa_map.insert(len_key.clone(), lhv.clone());
+                        st.slice_len_keys.insert(len_key);
+                        st.assume_slice_len_range(&lhv);
+                    }
+                    Type::Struct(sname) => {
+                        self.havoc_struct_fields(st, v, &sname, 0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(crate) fn check_no_leaks(&mut self, f: &FnDecl, st: &VerifyState, returned_var: Option<&str>, span: &Span) {
+        let mut leaked: Vec<(String, String, String)> = Vec::new();
+        for (var, (rname, own, status)) in &st.linear_state {
+            if Some(var.as_str()) == returned_var {
+                continue;
+            }
+            if *own == Ownership::Own {
+                if let ResourceStatus::Live(cur_s) = status {
+                    leaked.push((var.clone(), rname.clone(), cur_s.clone()));
+                }
+            }
+        }
+        leaked.sort();
+        for (var, rname, cur_s) in leaked {
+            self.emit_fn_diag(
+                f,
+                "E_RESOURCE_LEAK",
+                span,
+                format!("linear resource leak: `{}: {}@{}` was never consumed or returned", var, rname, cur_s),
+                Some(format!("linear resource {} consumed exactly once", var)),
+                None,
+                format!("call a closing/consuming function on `{}` or `consume {}` before returning", var, var),
+            );
+        }
+    }
+
+    pub(crate) fn check_scoped_leaks(
+        &mut self,
+        f: &FnDecl,
+        st: &VerifyState,
+        outer_keys: &HashSet<String>,
+        span: &Span,
+    ) {
+        let mut leaked: Vec<(String, String, String)> = Vec::new();
+        for (var, (rname, own, status)) in &st.linear_state {
+            if outer_keys.contains(var) {
+                continue;
+            }
+            if *own == Ownership::Own {
+                if let ResourceStatus::Live(cur_s) = status {
+                    leaked.push((var.clone(), rname.clone(), cur_s.clone()));
+                }
+            }
+        }
+        leaked.sort();
+        for (var, rname, cur_s) in leaked {
+            self.emit_fn_diag(
+                f,
+                "E_RESOURCE_LEAK",
+                span,
+                format!("scoped linear resource leak: `{}: {}@{}` went out of scope unconsumed", var, rname, cur_s),
+                Some(format!("linear resource {} consumed before scope exit", var)),
+                None,
+                format!("consume `{}` before leaving this block/branch/loop", var),
+            );
+        }
+    }
+
+    /// Proves that a linear arithmetic expression stays strictly within signed 64-bit integer range
+    /// [i64::MIN, i64::MAX], closing the Z vs wrapping-i64 soundness gap!
+    pub(crate) fn check_i64_no_overflow(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        res: Option<LinExpr>,
+        expr: &Expr,
+    ) -> Option<LinExpr> {
+        let e = match res {
+            Some(e) => e,
+            None => {
+                self.emit_fn_diag(
+                    f,
+                    "E_INT_OVERFLOW",
+                    &expr.span,
+                    format!("64-bit signed integer overflow in `{}` (exceeds i128 linear range)", expr.to_source()),
+                    Some(format!("INT64_MIN <= {} <= INT64_MAX", expr.to_source())),
+                    None,
+                    "add range preconditions or use `wrapping_add`/`wrapping_sub`/`wrapping_mul`".to_string(),
+                );
+                return None;
+            }
+        };
+        if let Some(c) = e.as_const() {
+            if c >= i64::MIN as i128 && c <= i64::MAX as i128 {
+                st.proven_obligations += 1;
+                return Some(e);
+            }
+        }
+        let goal = Formula::And(vec![
+            Formula::ge(e.clone(), LinExpr::constant(i64::MIN as i128)),
+            Formula::le(e.clone(), LinExpr::constant(i64::MAX as i128)),
+        ]);
+        self.check_obligation(
+            f,
+            st,
+            &goal,
+            "E_INT_OVERFLOW",
+            &format!("64-bit signed integer overflow possible in `{}`", expr.to_source()),
+            Some(format!("INT64_MIN <= {} <= INT64_MAX", expr.to_source())),
+            &expr.span,
+            "constrain operands via `req`/`inv` or use explicit `wrapping_add`/`wrapping_sub`/`wrapping_mul`",
+        );
+        Some(e)
+    }
+
+}

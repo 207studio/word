@@ -1,7 +1,5 @@
-// WORD v2.2 Verified Loopback HTTP/1.1 Server + Client (ZERO raw_mem, 100% SMT-proven)
-// Demonstrates real POSIX TCP sockets (`net.*`), linear `resource`, and Payload Tagged Unions!
-
-resource Conn [Open, Closed]
+// WORD v3.0-Phase1 Verified Loopback HTTP/1.1 Server + Client (ZERO raw_mem, Real Linear OS Handles!)
+// Demonstrates real POSIX TCP sockets (`net.*`) returning linear `TcpListenerResult` / `TcpStreamResult`!
 
 enum HttpReply {
     Ok200(i64) = 200,
@@ -26,62 +24,52 @@ fn check_http_200(view buf: Slice<u8>, n: i64) -> HttpReply
     ret HttpReply::BadRequest(n);
 }
 
-fn run_http_roundtrip(port: i64) -> HttpReply
-    req port >= 1024 && port <= 65535
+fn exchange_http(view client: TcpStream@Open, view server: TcpStream@Open) -> HttpReply
     eff { mem, net }
 {
-    let lfd: i64 = net.tcp_listen(port);
-    if lfd < 0 { ret HttpReply::NetErr(1); }
-    let lconn: Conn@Open = new Conn@Open;
-
-    let cfd: i64 = net.tcp_connect(2130706433, port);
-    if cfd < 0 {
-        let _ = net.close(lfd);
-        transition lconn -> Closed;
-        consume lconn;
-        ret HttpReply::NetErr(2);
-    }
-    let cconn: Conn@Open = new Conn@Open;
-
-    let sfd: i64 = net.tcp_accept(lfd);
-    if sfd < 0 {
-        let _ = net.close(cfd);
-        let _ = net.close(lfd);
-        transition cconn -> Closed;
-        consume cconn;
-        transition lconn -> Closed;
-        consume lconn;
-        ret HttpReply::NetErr(3);
-    }
-    let sconn: Conn@Open = new Conn@Open;
-
-    // Client sends real HTTP/1.1 GET request
-    let req_sent: i64 = net.send(cfd, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let req_sent: i64 = net.send(client, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
     let req_buf: [u8; 64] = [0; 64];
     let req_slice: Slice<u8> = slice.from_array(req_buf, 0, 64);
-    let req_got: i64 = net.recv(sfd, req_slice);
+    let req_got: i64 = net.recv(server, req_slice);
 
-    // Server sends real HTTP/1.1 200 OK response
-    let resp_sent: i64 = net.send(sfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+    let resp_sent: i64 = net.send(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
     let resp_buf: [u8; 64] = [0; 64];
     let resp_slice: Slice<u8> = slice.from_array(resp_buf, 0, 64);
-    let resp_got: i64 = net.recv(cfd, resp_slice);
-
-    // Linearly close all 3 sockets (SMT proves zero fd leaks!)
-    let _ = net.close(sfd);
-    transition sconn -> Closed;
-    consume sconn;
-    let _ = net.close(cfd);
-    transition cconn -> Closed;
-    consume cconn;
-    let _ = net.close(lfd);
-    transition lconn -> Closed;
-    consume lconn;
+    let resp_got: i64 = net.recv(client, resp_slice);
 
     if req_sent <= 0 || req_got <= 0 || resp_sent <= 0 || resp_got < 0 {
         ret HttpReply::NetErr(4);
     }
     ret check_http_200(resp_slice, resp_got);
+}
+
+fn run_http_roundtrip(port: i64) -> HttpReply
+    req port >= 1024 && port <= 65535
+    eff { mem, net }
+{
+    let out: HttpReply = match net.tcp_listen(port) {
+        TcpListenerResult::Ok(listener) => {
+            let inner: HttpReply = match net.tcp_connect(2130706433, port) {
+                TcpStreamResult::Ok(client) => {
+                    let rep: HttpReply = match net.tcp_accept(listener) {
+                        TcpStreamResult::Ok(server) => {
+                            let r: HttpReply = exchange_http(client, server);
+                            let _ = net.close(server);
+                            r
+                        },
+                        TcpStreamResult::Err(_) => HttpReply::NetErr(3)
+                    };
+                    let _ = net.close(client);
+                    rep
+                },
+                TcpStreamResult::Err(_) => HttpReply::NetErr(2)
+            };
+            let _ = net.close(listener);
+            inner
+        },
+        TcpListenerResult::Err(_) => HttpReply::NetErr(1)
+    };
+    ret out;
 }
 
 fn main() -> i64

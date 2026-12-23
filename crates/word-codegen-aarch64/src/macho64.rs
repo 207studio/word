@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use word_ast::ast::Program;
 
-use crate::aarch64::{compile_to_object_artifact, Arm64Artifact};
+use crate::{compile_to_object_artifact, Arm64Artifact};
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;

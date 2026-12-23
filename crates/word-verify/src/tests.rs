@@ -2162,10 +2162,16 @@ fn test_v21_posix_fs_net_os_exec_sh_verification_and_audit() {
             eff { fs, mem }
             ens ret >= -4095 && ret <= 64
         {
-            let fd: i64 = fs.open(slice.from_str("/tmp/test.txt"), 0, 420)
-            let w: i64 = fs.write(fd, slice.from_str("hello"))
-            let n: i64 = fs.read(fd, out)
-            let _ = fs.close(fd)
+            let res: FileResult = fs.open(slice.from_str("/tmp/test.txt"), 0, 420)
+            let n: i64 = match res {
+                FileResult::Ok(f) => {
+                    let w: i64 = fs.write(f, slice.from_str("hello"))
+                    let r: i64 = fs.read(f, out)
+                    let _ = fs.close(f)
+                    r
+                },
+                FileResult::Err(_) => -1
+            }
             ret n
         }
 
@@ -2175,12 +2181,22 @@ fn test_v21_posix_fs_net_os_exec_sh_verification_and_audit() {
             eff { net, mem }
             ens ret >= -4095 && ret <= 128
         {
-            let lfd: i64 = net.tcp_listen(port)
-            let cfd: i64 = net.tcp_accept(lfd)
-            let n: i64 = net.recv(cfd, out)
-            let s: i64 = net.send(cfd, slice.from_str("ok"))
-            let _ = net.close(cfd)
-            let _ = net.close(lfd)
+            let n: i64 = match net.tcp_listen(port) {
+                TcpListenerResult::Ok(l) => {
+                    let r: i64 = match net.tcp_accept(l) {
+                        TcpStreamResult::Ok(c) => {
+                            let got: i64 = net.recv(c, out)
+                            let s: i64 = net.send(c, slice.from_str("ok"))
+                            let _ = net.close(c)
+                            got
+                        },
+                        TcpStreamResult::Err(_) => -1
+                    }
+                    let _ = net.close(l)
+                    r
+                },
+                TcpListenerResult::Err(_) => -1
+            }
             ret n
         }
 
@@ -2189,10 +2205,15 @@ fn test_v21_posix_fs_net_os_exec_sh_verification_and_audit() {
             eff { net }
             ens ret >= -4095
         {
-            let fd: i64 = net.tcp_connect(ip, port)
-            let _ = net.send(fd, "ping")
-            let _ = net.close(fd)
-            ret fd
+            let rc: i64 = match net.tcp_connect(ip, port) {
+                TcpStreamResult::Ok(s) => {
+                    let n: i64 = net.send(s, "ping")
+                    let _ = net.close(s)
+                    n
+                },
+                TcpStreamResult::Err(_) => -1
+            }
+            ret rc
         }
 
         fn run_cmd(view cmd: Slice<u8>) -> i64
@@ -2286,19 +2307,19 @@ fn test_v21_posix_fs_net_os_exec_sh_verification_and_audit() {
             ret net.recv(3, s)
         }
 
-        fn bad_listen_port_neg() -> i64
+        fn bad_listen_port_neg() -> TcpListenerResult
             eff { net }
         {
             ret net.tcp_listen(-1)
         }
 
-        fn bad_listen_port_high() -> i64
+        fn bad_listen_port_high() -> TcpListenerResult
             eff { net }
         {
             ret net.tcp_listen(65536)
         }
 
-        fn bad_connect_port_zero(ip: i64) -> i64
+        fn bad_connect_port_zero(ip: i64) -> TcpStreamResult
             eff { net }
         {
             ret net.tcp_connect(ip, 0)
@@ -2571,25 +2592,25 @@ fn test_bug_hunt_all_7_soundness_and_cap_fixes() {
     // 4. Linear resource leak (shadowing + assign overwrite) & double-consume via Assign
     let r4 = verify_src(
         r#"
-        resource File [ Open, Closed ]
+        resource Doc [ Open, Closed ]
 
         fn attack_linear_shadow_leak() -> i64 {
-            let own r: File@Open = new File@Open
-            let own r: File@Open = new File@Open
+            let own r: Doc@Open = new Doc@Open
+            let own r: Doc@Open = new Doc@Open
             consume r
             ret 0
         }
 
         fn attack_linear_assign_leak() -> i64 {
-            let own r: File@Open = new File@Open
-            r = new File@Open
+            let own r: Doc@Open = new Doc@Open
+            r = new Doc@Open
             consume r
             ret 0
         }
 
         fn attack_linear_assign_double_consume() -> i64 {
-            let own r1: File@Open = new File@Open
-            let own r2: File@Open = new File@Open
+            let own r1: Doc@Open = new Doc@Open
+            let own r2: Doc@Open = new Doc@Open
             consume r2
             r2 = r1
             consume r1
@@ -2598,8 +2619,8 @@ fn test_bug_hunt_all_7_soundness_and_cap_fixes() {
         }
 
         fn attack_linear_assign_use_after_consume() -> i64 {
-            let own r1: File@Open = new File@Open
-            let own r2: File@Open = new File@Open
+            let own r1: Doc@Open = new Doc@Open
+            let own r2: Doc@Open = new Doc@Open
             consume r1
             consume r2
             r2 = r1
@@ -2789,6 +2810,466 @@ fn test_bug_hunt_all_7_soundness_and_cap_fixes() {
         lm_effs
     );
 }
+
+fn verify(src: &str) -> VerifyReport {
+    let prog = parse(src);
+    let mut v = Verifier::new(&prog);
+    let mut cache = ProofCache::load("");
+    v.verify_program(&mut cache, false)
+}
+
+#[test]
+fn test_phase1_stack_escape_soundness() {
+    // 1. Direct return of `slice.from_array` MUST be rejected
+    let rep_direct = verify(
+        r#"
+        fn bad_direct() -> Slice<u8> {
+            let a: [u8; 4] = [1, 2, 3, 4];
+            let s: Slice<u8> = slice.from_array(a, 0, 4);
+            ret s;
+        }
+        "#,
+    );
+    assert!(
+        rep_direct.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        "direct return of stack slice must fail with E_STACK_ESCAPE, got: {:?}",
+        rep_direct.diagnostics
+    );
+
+    // 2. Return via `slice.sub` MUST be rejected
+    let rep_sub = verify(
+        r#"
+        fn bad_sub() -> Slice<u8> {
+            let a: [u8; 8] = [0; 8];
+            let s: Slice<u8> = slice.from_array(a, 0, 8);
+            let t: Slice<u8> = slice.sub(s, 1, 5);
+            ret t;
+        }
+        "#,
+    );
+    assert!(
+        rep_sub.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        "subslice return of stack slice must fail with E_STACK_ESCAPE, got: {:?}",
+        rep_sub.diagnostics
+    );
+
+    // 3. Return wrapped in Struct MUST be rejected
+    let rep_struct = verify(
+        r#"
+        struct Holder { data: Slice<u8> }
+        fn bad_struct() -> Holder {
+            let a: [u8; 4] = [0; 4];
+            let s: Slice<u8> = slice.from_array(a, 0, 4);
+            ret Holder { data: s };
+        }
+        "#,
+    );
+    assert!(
+        rep_struct.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        "struct return containing stack slice must fail with E_STACK_ESCAPE, got: {:?}",
+        rep_struct.diagnostics
+    );
+
+    // 4. Return wrapped in Payload Enum MUST be rejected
+    let rep_enum = verify(
+        r#"
+        enum Ev { Chunk(Slice<u8>), Done }
+        fn bad_enum() -> Ev {
+            let a: [u8; 4] = [0; 4];
+            let s: Slice<u8> = slice.from_array(a, 0, 4);
+            ret Ev::Chunk(s);
+        }
+        "#,
+    );
+    assert!(
+        rep_enum.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        "enum payload return containing stack slice must fail with E_STACK_ESCAPE, got: {:?}",
+        rep_enum.diagnostics
+    );
+
+    // 5. Return via identity helper function MUST be rejected
+    let rep_id = verify(
+        r#"
+        fn id(s: Slice<u8>) -> Slice<u8> { ret s; }
+        fn bad_through_call() -> Slice<u8> {
+            let a: [u8; 4] = [0; 4];
+            let s: Slice<u8> = slice.from_array(a, 0, 4);
+            ret id(s);
+        }
+        "#,
+    );
+    assert!(
+        rep_id.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        "return of stack slice routed through callee must fail with E_STACK_ESCAPE, got: {:?}",
+        rep_id.diagnostics
+    );
+
+    // 6. Storing stack slice into caller parameter struct field MUST be rejected
+    let rep_param = verify(
+        r#"
+        struct Holder { data: Slice<u8> }
+        fn bad_param_escape(h: Holder) -> i64 {
+            let a: [u8; 4] = [0; 4];
+            let s: Slice<u8> = slice.from_array(a, 0, 4);
+            h.data = s;
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        rep_param.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        "storing stack slice into caller struct param must fail with E_STACK_ESCAPE, got: {:?}",
+        rep_param.diagnostics
+    );
+
+    // 7. SAFE downward use of stack slice MUST pass cleanly
+    let rep_ok = verify(
+        r#"
+        fn sum_first(view s: Slice<u8>) -> i64
+            req s.len >= 1
+        {
+            ret slice.load_u8(s, 0);
+        }
+        fn good_downward() -> i64 {
+            let a: [u8; 4] = [7, 8, 9, 10];
+            let s: Slice<u8> = slice.from_array(a, 0, 4);
+            ret sum_first(s);
+        }
+        "#,
+    );
+    assert!(
+        rep_ok.diagnostics.is_empty(),
+        "downward stack slice call must pass cleanly, got: {:?}",
+        rep_ok.diagnostics
+    );
+}
+
+#[test]
+fn test_phase1_recursion_dec_and_diverge_effect() {
+    // 1. Direct recursion without `dec` or `eff { diverge }` MUST be rejected
+    let rep_missing = verify(
+        r#"
+        fn inf(n: i64) -> i64 {
+            ret inf(n);
+        }
+        "#,
+    );
+    assert!(
+        rep_missing.diagnostics.iter().any(|d| d.code == "E_RECURSION_NON_TOTAL"),
+        "direct recursion without dec must fail with E_RECURSION_NON_TOTAL, got: {:?}",
+        rep_missing.diagnostics
+    );
+
+    // 2. Direct recursion with non-decreasing `dec` MUST be rejected
+    let rep_nondec = verify(
+        r#"
+        fn bad_rec(n: i64) -> i64
+            req n >= 0 && n <= 100
+            dec n
+        {
+            if n == 0 { ret 0; }
+            ret bad_rec(n);
+        }
+        "#,
+    );
+    assert!(
+        rep_nondec.diagnostics.iter().any(|d| d.code == "E_RECURSION_DEC_FAIL"),
+        "non-decreasing recursive call must fail with E_RECURSION_DEC_FAIL, got: {:?}",
+        rep_nondec.diagnostics
+    );
+
+    // 3. Direct recursion with valid `dec n` MUST pass
+    let rep_ok_rec = verify(
+        r#"
+        fn countdown(n: i64) -> i64
+            req n >= 0 && n <= 1000
+            dec n
+            ens ret == 0
+        {
+            if n == 0 { ret 0; }
+            ret countdown(n - 1);
+        }
+        "#,
+    );
+    assert!(
+        rep_ok_rec.diagnostics.is_empty(),
+        "well-founded direct recursion must pass cleanly, got: {:?}",
+        rep_ok_rec.diagnostics
+    );
+
+    // 4. Mutual recursion without `dec` MUST be rejected
+    let rep_mut_missing = verify(
+        r#"
+        fn is_even(n: i64) -> bool
+            req n >= 0 && n <= 100
+        {
+            if n == 0 { ret true; }
+            ret is_odd(n - 1);
+        }
+        fn is_odd(n: i64) -> bool
+            req n >= 0 && n <= 100
+        {
+            if n == 0 { ret false; }
+            ret is_even(n - 1);
+        }
+        "#,
+    );
+    assert!(
+        rep_mut_missing.diagnostics.iter().any(|d| d.code == "E_RECURSION_NON_TOTAL"),
+        "mutual recursion without dec must fail with E_RECURSION_NON_TOTAL, got: {:?}",
+        rep_mut_missing.diagnostics
+    );
+
+    // 5. Mutual recursion WITH valid `dec n` MUST pass
+    let rep_mut_ok = verify(
+        r#"
+        fn is_even(n: i64) -> bool
+            req n >= 0 && n <= 100
+            dec n
+        {
+            if n == 0 { ret true; }
+            ret is_odd(n - 1);
+        }
+        fn is_odd(n: i64) -> bool
+            req n >= 0 && n <= 100
+            dec n
+        {
+            if n == 0 { ret false; }
+            ret is_even(n - 1);
+        }
+        "#,
+    );
+    assert!(
+        rep_mut_ok.diagnostics.is_empty(),
+        "well-founded mutual recursion must pass cleanly, got: {:?}",
+        rep_mut_ok.diagnostics
+    );
+
+    // 6. Explicit `eff { diverge }` allows non-terminating `while` and unbounded recursion
+    let rep_div_ok = verify(
+        r#"
+        fn event_loop(flag: i64) -> i64
+            eff { diverge }
+        {
+            while flag == 1 {
+                ret 0;
+            }
+            ret event_loop(flag);
+        }
+        "#,
+    );
+    assert!(
+        rep_div_ok.diagnostics.is_empty(),
+        "explicit eff {{ diverge }} must permit non-terminating while & recursion, got: {:?}",
+        rep_div_ok.diagnostics
+    );
+
+    // 7. Calling `eff { diverge }` function from pure function MUST fail with E_EFFECT_DENIED
+    let rep_div_denied = verify(
+        r#"
+        fn loop_forever() -> i64
+            eff { diverge }
+        {
+            while true { }
+            ret 0;
+        }
+        fn pure_caller() -> i64 {
+            ret loop_forever();
+        }
+        "#,
+    );
+    assert!(
+        rep_div_denied.diagnostics.iter().any(|d| d.code == "E_EFFECT_DENIED"),
+        "calling eff {{ diverge }} from pure fn must fail with E_EFFECT_DENIED, got: {:?}",
+        rep_div_denied.diagnostics
+    );
+}
+
+#[test]
+fn test_phase1_real_linear_os_handles() {
+    // 1. Forging `new File@Open` MUST be rejected
+    let rep_forge = verify(
+        r#"
+        fn bad_forge() -> i64
+            eff { fs }
+        {
+            let f: File@Open = new File@Open;
+            let _ = fs.close(f);
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        rep_forge.diagnostics.iter().any(|d| d.code == "E_HANDLE_FORGERY"),
+        "forging built-in File@Open must fail with E_HANDLE_FORGERY, got: {:?}",
+        rep_forge.diagnostics
+    );
+
+    // 2. Passing raw i64 to `fs.read` / `net.send` MUST fail with E_TYPE_MISMATCH
+    let rep_raw_int = verify(
+        r#"
+        fn bad_raw_fd(out: Slice<u8>) -> i64
+            eff { fs, mem }
+        {
+            ret fs.read(3, out);
+        }
+        "#,
+    );
+    assert!(
+        rep_raw_int.diagnostics.iter().any(|d| d.code == "E_TYPE_MISMATCH"),
+        "raw i64 fd in fs.read must fail with E_TYPE_MISMATCH, got: {:?}",
+        rep_raw_int.diagnostics
+    );
+
+    // 3. Discarding `fs.open(...)` or unconsumed `FileResult` MUST fail with E_RESOURCE_LEAK
+    let rep_discard = verify(
+        r#"
+        fn bad_discard() -> i64
+            eff { fs }
+        {
+            fs.open("/tmp/a", 0, 0);
+            ret 0;
+        }
+        fn bad_unmatched() -> i64
+            eff { fs }
+        {
+            let r: FileResult = fs.open("/tmp/a", 0, 0);
+            ret 0;
+        }
+        "#,
+    );
+    assert!(diag_codes_for(&rep_discard, "bad_discard").contains(&"E_RESOURCE_LEAK"));
+    assert!(diag_codes_for(&rep_discard, "bad_unmatched").contains(&"E_RESOURCE_LEAK"));
+
+    // 4. Forgetting `fs.close(f)` or discarding `Ok(_)` or manual `consume f` MUST be rejected
+    let rep_leaks = verify(
+        r#"
+        fn bad_forget_close() -> i64
+            eff { fs }
+        {
+            match fs.open("/tmp/a", 0, 0) {
+                FileResult::Ok(f) => {
+                    let _ = fs.write(f, "hi");
+                },
+                FileResult::Err(_) => {}
+            }
+            ret 0;
+        }
+        fn bad_wildcard_ok() -> i64
+            eff { fs }
+        {
+            match fs.open("/tmp/a", 0, 0) {
+                FileResult::Ok(_) => {},
+                FileResult::Err(_) => {}
+            }
+            ret 0;
+        }
+        fn bad_raw_consume() -> i64
+            eff { fs }
+        {
+            match fs.open("/tmp/a", 0, 0) {
+                FileResult::Ok(f) => {
+                    consume f;
+                },
+                FileResult::Err(_) => {}
+            }
+            ret 0;
+        }
+        "#,
+    );
+    assert!(diag_codes_for(&rep_leaks, "bad_forget_close").contains(&"E_RESOURCE_LEAK"));
+    assert!(diag_codes_for(&rep_leaks, "bad_wildcard_ok").contains(&"E_RESOURCE_LEAK"));
+    assert!(diag_codes_for(&rep_leaks, "bad_raw_consume").contains(&"E_HANDLE_RAW_CONSUME"));
+
+    // 5. Double-close and use-after-close MUST fail with E_USE_AFTER_CONSUME
+    let rep_uac = verify(
+        r#"
+        fn bad_double_close() -> i64
+            eff { fs }
+        {
+            match fs.open("/tmp/a", 0, 0) {
+                FileResult::Ok(f) => {
+                    let _ = fs.close(f);
+                    let _ = fs.close(f);
+                },
+                FileResult::Err(_) => {}
+            }
+            ret 0;
+        }
+        fn bad_write_after_close() -> i64
+            eff { fs }
+        {
+            match fs.open("/tmp/a", 0, 0) {
+                FileResult::Ok(f) => {
+                    let _ = fs.close(f);
+                    let _ = fs.write(f, "boom");
+                },
+                FileResult::Err(_) => {}
+            }
+            ret 0;
+        }
+        fn bad_close_view(view f: File@Open) -> i64
+            eff { fs }
+        {
+            ret fs.close(f);
+        }
+        "#,
+    );
+    assert!(diag_codes_for(&rep_uac, "bad_double_close").contains(&"E_USE_AFTER_CONSUME"));
+    assert!(diag_codes_for(&rep_uac, "bad_write_after_close").contains(&"E_USE_AFTER_CONSUME"));
+    assert!(diag_codes_for(&rep_uac, "bad_close_view").contains(&"E_VIEW_MOVE"));
+
+    // 6. Clean full file & TCP handle lifecycle MUST pass with ZERO errors
+    let rep_clean = verify(
+        r#"
+        fn write_borrowed(view f: File@Open) -> i64
+            eff { fs }
+        {
+            ret fs.write(f, "hello");
+        }
+        fn good_handles(port: i64) -> i64
+            req port >= 1024 && port <= 65535
+            eff { fs, net, mem }
+        {
+            let fw: i64 = match fs.open("/tmp/ok.txt", 578, 420) {
+                FileResult::Ok(f) => {
+                    let n: i64 = write_borrowed(f);
+                    let _ = fs.close(f);
+                    n
+                },
+                FileResult::Err(e) => e
+            };
+            let net_rc: i64 = match net.tcp_listen(port) {
+                TcpListenerResult::Ok(listener) => {
+                    let got: i64 = match net.tcp_accept(listener) {
+                        TcpStreamResult::Ok(stream) => {
+                            let buf: [u8; 32] = [0; 32];
+                            let sl: Slice<u8> = slice.from_array(buf, 0, 32);
+                            let r: i64 = net.recv(stream, sl);
+                            let _ = net.close(stream);
+                            r
+                        },
+                        TcpStreamResult::Err(e) => e
+                    };
+                    let _ = net.close(listener);
+                    got
+                },
+                TcpListenerResult::Err(e) => e
+            };
+            if fw >= 0 && net_rc >= 0 {
+                ret 0;
+            }
+            ret 1;
+        }
+        "#,
+    );
+    assert!(
+        rep_clean.diagnostics.is_empty(),
+        "clean linear OS handle lifecycle must verify with 0 errors, got: {:?}",
+        rep_clean.diagnostics
+    );
+}
+
 
 
 

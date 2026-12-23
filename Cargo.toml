@@ -6,6 +6,11 @@ members = [
     "crates/word-hash",
     "crates/word-pkg",
     "crates/word-verify",
+    "crates/word-ir",
+    "crates/word-codegen-x64",
+    "crates/word-codegen-aarch64",
+    "crates/word-codegen-pe64",
+    "crates/word-codegen-wasm",
     "crates/word-codegen",
     "crates/word-cli",
 ]

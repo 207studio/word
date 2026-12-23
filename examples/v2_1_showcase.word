@@ -116,19 +116,27 @@ fn main() -> i64
     let st = build_stats();
     let tx_ok: i64 = run_tx_linear(TxAction::Commit) + run_tx_linear(TxAction::Rollback);
 
-    // Real POSIX File I/O (O_CREAT|O_RDWR|O_TRUNC = 578, mode 0644 = 420)
-    let fd: i64 = fs.open("/tmp/word_v21_showcase.txt", 578, 420);
-    if fd < 0 { ret 11; }
-    let nw: i64 = fs.write(fd, "WORD_V21_FS");
-    let _ = fs.close(fd);
+    // Real POSIX File I/O with Linear `FileResult` / `File@Open` handles
+    let nw: i64 = match fs.open("/tmp/word_v21_showcase.txt", 578, 420) {
+        FileResult::Ok(f) => {
+            let w: i64 = fs.write(f, "WORD_V21_FS");
+            let _ = fs.close(f);
+            w
+        },
+        FileResult::Err(_) => { ret 11; }
+    };
     if nw != 11 { ret 12; }
 
-    let rfd: i64 = fs.open("/tmp/word_v21_showcase.txt", 0, 0);
-    if rfd < 0 { ret 13; }
     let fbuf: [u8; 32] = [0; 32];
     let fslice: Slice<u8> = slice.from_array(fbuf, 0, 32);
-    let nr: i64 = fs.read(rfd, fslice);
-    let _ = fs.close(rfd);
+    let nr: i64 = match fs.open("/tmp/word_v21_showcase.txt", 0, 0) {
+        FileResult::Ok(rf) => {
+            let r: i64 = fs.read(rf, fslice);
+            let _ = fs.close(rf);
+            r
+        },
+        FileResult::Err(_) => { ret 13; }
+    };
     if nr != 11 { ret 14; }
     let f0: i64 = slice.load_u8(fslice, 0);
     if f0 != 87 { ret 15; } // 'W'
@@ -137,22 +145,35 @@ fn main() -> i64
     let sh_rc: i64 = os.exec_sh("exit 7");
     if sh_rc != 7 { ret 16; }
 
-    // Real POSIX Loopback TCP Socket (127.0.0.1 = 2130706433, port 19876)
-    let lfd: i64 = net.tcp_listen(19876);
-    if lfd < 0 { ret 17; }
-    let cfd: i64 = net.tcp_connect(2130706433, 19876);
-    if cfd < 0 { let _ = net.close(lfd); ret 18; }
-    let sfd: i64 = net.tcp_accept(lfd);
-    if sfd < 0 { let _ = net.close(cfd); let _ = net.close(lfd); ret 19; }
-
-    let sent: i64 = net.send(cfd, "PING");
+    // Real POSIX Loopback TCP Socket with Linear `TcpListener@Open` / `TcpStream@Open`
     let nbuf: [u8; 16] = [0; 16];
     let nslice: Slice<u8> = slice.from_array(nbuf, 0, 16);
-    let recvd: i64 = net.recv(sfd, nslice);
-    let _ = net.close(sfd);
-    let _ = net.close(cfd);
-    let _ = net.close(lfd);
-    if sent != 4 || recvd != 4 { ret 20; }
+    let tcp_ok: i64 = match net.tcp_listen(19876) {
+        TcpListenerResult::Ok(listener) => {
+            let r1: i64 = match net.tcp_connect(2130706433, 19876) {
+                TcpStreamResult::Ok(client) => {
+                    let r2: i64 = match net.tcp_accept(listener) {
+                        TcpStreamResult::Ok(server) => {
+                            let sent: i64 = net.send(client, "PING");
+                            let recvd: i64 = net.recv(server, nslice);
+                            let _ = net.close(server);
+                            let ok_flag: i64 = 0;
+                            if sent == 4 && recvd == 4 { ok_flag = 1; }
+                            ok_flag
+                        },
+                        TcpStreamResult::Err(_) => -19
+                    };
+                    let _ = net.close(client);
+                    r2
+                },
+                TcpStreamResult::Err(_) => -18
+            };
+            let _ = net.close(listener);
+            r1
+        },
+        TcpListenerResult::Err(_) => -17
+    };
+    if tcp_ok != 1 { ret 20; }
     let p0: i64 = slice.load_u8(nslice, 0);
     if p0 != 80 { ret 21; } // 'P'
 

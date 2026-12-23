@@ -1,0 +1,1836 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::ir::{
+    BlockId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrRetTy, IrType, IrUnOp, MemWidth,
+    SlotId, Terminator, ValueId,
+};
+
+const MAX_OPT_ITERS: usize = 64;
+
+pub fn optimize_module(module: &mut IrModule) {
+    for func in &mut module.functions {
+        optimize_func(func);
+    }
+    recompute_used_intrinsics(module);
+}
+
+fn optimize_func(func: &mut IrFunc) {
+    if func.blocks.is_empty() {
+        func.leaf_const_ret = None;
+        return;
+    }
+
+    prune_unreachable_blocks(func);
+
+    for _ in 0..MAX_OPT_ITERS {
+        let mut changed = false;
+        changed |= fold_and_simplify_func(func);
+        changed |= forward_local_stores(func);
+        changed |= eliminate_dead_slot_stores(func);
+        changed |= fold_const_branches(func);
+        changed |= prune_unreachable_blocks(func);
+        if merge_single_pred_blocks(func) {
+            changed = true;
+            prune_unreachable_blocks(func);
+        }
+        changed |= eliminate_dead_pure_insts(func);
+        if !changed {
+            break;
+        }
+    }
+
+    func.leaf_const_ret = detect_leaf_const_ret(func);
+}
+
+fn value_type(func: &IrFunc, v: ValueId) -> Option<IrType> {
+    func.value_types.get(v.0 as usize).copied()
+}
+
+fn collect_consts(func: &IrFunc) -> BTreeMap<ValueId, i64> {
+    let mut const_map = BTreeMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::ConstInt { dst, val, .. } = *inst {
+                const_map.insert(dst, val);
+            }
+        }
+    }
+    const_map
+}
+
+fn resolve_alias(alias: &BTreeMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+    let max_steps = alias.len();
+    for _ in 0..max_steps {
+        match alias.get(&v) {
+            Some(&next) if next != v => v = next,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn rewrite_inst_uses(inst: &mut Inst, alias: &BTreeMap<ValueId, ValueId>) -> bool {
+    let mut changed = false;
+    let mut rw = |v: &mut ValueId| {
+        let resolved = resolve_alias(alias, *v);
+        if resolved != *v {
+            *v = resolved;
+            changed = true;
+        }
+    };
+    match inst {
+        Inst::ConstInt { .. }
+        | Inst::StrPtr { .. }
+        | Inst::SlotAddr { .. }
+        | Inst::SRetAddr { .. } => {}
+        Inst::BinOp { lhs, rhs, .. } => {
+            rw(lhs);
+            rw(rhs);
+        }
+        Inst::UnOp { val, .. } | Inst::MaskU8 { val, .. } => {
+            rw(val);
+        }
+        Inst::Load { addr, .. } => {
+            rw(addr);
+        }
+        Inst::Store { addr, val, .. } => {
+            rw(addr);
+            rw(val);
+        }
+        Inst::MemCopy { dst, src, .. } => {
+            rw(dst);
+            rw(src);
+        }
+        Inst::MemZero { dst, .. } => {
+            rw(dst);
+        }
+        Inst::Call { args, sret, .. } => {
+            for arg in args {
+                rw(arg);
+            }
+            if let Some(s) = sret {
+                rw(s);
+            }
+        }
+        Inst::Intrinsic { args, .. } => {
+            for arg in args {
+                rw(arg);
+            }
+        }
+    }
+    changed
+}
+
+fn rewrite_term_uses(term: &mut Terminator, alias: &BTreeMap<ValueId, ValueId>) -> bool {
+    let mut changed = false;
+    let mut rw = |v: &mut ValueId| {
+        let resolved = resolve_alias(alias, *v);
+        if resolved != *v {
+            *v = resolved;
+            changed = true;
+        }
+    };
+    match term {
+        Terminator::Jump { args, .. } => {
+            for arg in args {
+                rw(arg);
+            }
+        }
+        Terminator::Branch {
+            cond,
+            then_args,
+            else_args,
+            ..
+        } => {
+            rw(cond);
+            for arg in then_args {
+                rw(arg);
+            }
+            for arg in else_args {
+                rw(arg);
+            }
+        }
+        Terminator::Return { val, len } => {
+            if let Some(v) = val {
+                rw(v);
+            }
+            if let Some(l) = len {
+                rw(l);
+            }
+        }
+        Terminator::Unreachable => {}
+    }
+    changed
+}
+
+fn rewrite_func_aliases(func: &mut IrFunc, alias: &BTreeMap<ValueId, ValueId>) -> bool {
+    if alias.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for block in &mut func.blocks {
+        for inst in &mut block.insts {
+            changed |= rewrite_inst_uses(inst, alias);
+        }
+        changed |= rewrite_term_uses(&mut block.term, alias);
+    }
+    changed
+}
+
+fn fold_binop(op: IrBinOp, a: i64, b: i64) -> Option<i64> {
+    match op {
+        IrBinOp::Add => a.checked_add(b),
+        IrBinOp::Sub => a.checked_sub(b),
+        IrBinOp::Mul => a.checked_mul(b),
+        IrBinOp::Div => {
+            if b == 0 || (a == i64::MIN && b == -1) {
+                None
+            } else {
+                Some(a / b)
+            }
+        }
+        IrBinOp::Mod => {
+            if b == 0 || (a == i64::MIN && b == -1) {
+                None
+            } else {
+                Some(a % b)
+            }
+        }
+        IrBinOp::BitAnd => Some(a & b),
+        IrBinOp::BitOr => Some(a | b),
+        IrBinOp::BitXor => Some(a ^ b),
+        IrBinOp::Shl => {
+            if (0..64).contains(&b) {
+                a.checked_shl(b as u32)
+            } else {
+                None
+            }
+        }
+        IrBinOp::Shr => {
+            if (0..64).contains(&b) {
+                (a as u64).checked_shr(b as u32).map(|u| u as i64)
+            } else {
+                None
+            }
+        }
+        IrBinOp::Eq => Some(if a == b { 1 } else { 0 }),
+        IrBinOp::Ne => Some(if a != b { 1 } else { 0 }),
+        IrBinOp::Lt => Some(if a < b { 1 } else { 0 }),
+        IrBinOp::Le => Some(if a <= b { 1 } else { 0 }),
+        IrBinOp::Gt => Some(if a > b { 1 } else { 0 }),
+        IrBinOp::Ge => Some(if a >= b { 1 } else { 0 }),
+        IrBinOp::Min => Some(a.min(b)),
+        IrBinOp::Max => Some(a.max(b)),
+        IrBinOp::SatSub => Some(a.saturating_sub(b).max(0)),
+        IrBinOp::WrappingAdd => Some(a.wrapping_add(b)),
+        IrBinOp::WrappingSub => Some(a.wrapping_sub(b)),
+        IrBinOp::WrappingMul => Some(a.wrapping_mul(b)),
+    }
+}
+
+fn fold_unop(op: IrUnOp, v: i64) -> Option<i64> {
+    match op {
+        IrUnOp::Neg => v.checked_neg(),
+        IrUnOp::Not => Some(if v == 0 { 1 } else { 0 }),
+    }
+}
+
+enum AlgebraicSimplification {
+    Alias(ValueId),
+    Const(i64),
+}
+
+fn simplify_binop(
+    op: IrBinOp,
+    lhs: ValueId,
+    rhs: ValueId,
+    lc: Option<i64>,
+    rc: Option<i64>,
+) -> Option<AlgebraicSimplification> {
+    match op {
+        IrBinOp::Add | IrBinOp::WrappingAdd => {
+            if rc == Some(0) {
+                return Some(AlgebraicSimplification::Alias(lhs));
+            }
+            if lc == Some(0) {
+                return Some(AlgebraicSimplification::Alias(rhs));
+            }
+        }
+        IrBinOp::Sub | IrBinOp::WrappingSub => {
+            if rc == Some(0) {
+                return Some(AlgebraicSimplification::Alias(lhs));
+            }
+            if lhs == rhs {
+                return Some(AlgebraicSimplification::Const(0));
+            }
+        }
+        IrBinOp::Mul | IrBinOp::WrappingMul => {
+            if lc == Some(0) || rc == Some(0) {
+                return Some(AlgebraicSimplification::Const(0));
+            }
+            if rc == Some(1) {
+                return Some(AlgebraicSimplification::Alias(lhs));
+            }
+            if lc == Some(1) {
+                return Some(AlgebraicSimplification::Alias(rhs));
+            }
+        }
+        IrBinOp::Div => {
+            if rc == Some(1) {
+                return Some(AlgebraicSimplification::Alias(lhs));
+            }
+        }
+        IrBinOp::Mod => {
+            if rc == Some(1) {
+                return Some(AlgebraicSimplification::Const(0));
+            }
+        }
+        IrBinOp::BitAnd => {
+            if lc == Some(0) || rc == Some(0) {
+                return Some(AlgebraicSimplification::Const(0));
+            }
+            if rc == Some(-1) || lhs == rhs {
+                return Some(AlgebraicSimplification::Alias(lhs));
+            }
+            if lc == Some(-1) {
+                return Some(AlgebraicSimplification::Alias(rhs));
+            }
+        }
+        IrBinOp::BitOr => {
+            if rc == Some(0) || lhs == rhs {
+                return Some(AlgebraicSimplification::Alias(lhs));
+            }
+            if lc == Some(0) {
+                return Some(AlgebraicSimplification::Alias(rhs));
+            }
+        }
+        IrBinOp::BitXor => {
+            if rc == Some(0) {
+                return Some(AlgebraicSimplification::Alias(lhs));
+            }
+            if lc == Some(0) {
+                return Some(AlgebraicSimplification::Alias(rhs));
+            }
+            if lhs == rhs {
+                return Some(AlgebraicSimplification::Const(0));
+            }
+        }
+        IrBinOp::Shl | IrBinOp::Shr => {
+            if rc == Some(0) {
+                return Some(AlgebraicSimplification::Alias(lhs));
+            }
+        }
+        IrBinOp::Eq | IrBinOp::Le | IrBinOp::Ge => {
+            if lhs == rhs {
+                return Some(AlgebraicSimplification::Const(1));
+            }
+        }
+        IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Gt => {
+            if lhs == rhs {
+                return Some(AlgebraicSimplification::Const(0));
+            }
+        }
+        IrBinOp::Min | IrBinOp::Max => {
+            if lhs == rhs {
+                return Some(AlgebraicSimplification::Alias(lhs));
+            }
+        }
+        IrBinOp::SatSub => {
+            if lhs == rhs {
+                return Some(AlgebraicSimplification::Const(0));
+            }
+        }
+    }
+    None
+}
+
+fn fold_and_simplify_func(func: &mut IrFunc) -> bool {
+    let mut const_map = collect_consts(func);
+    let mut alias: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut changed = false;
+
+    for b_idx in 0..func.blocks.len() {
+        let mut new_insts = Vec::with_capacity(func.blocks[b_idx].insts.len());
+        let old_insts = std::mem::take(&mut func.blocks[b_idx].insts);
+
+        for mut inst in old_insts {
+            if !alias.is_empty() {
+                changed |= rewrite_inst_uses(&mut inst, &alias);
+            }
+
+            match inst {
+                Inst::ConstInt { dst, val, .. } => {
+                    const_map.insert(dst, val);
+                    new_insts.push(inst);
+                }
+                Inst::BinOp { dst, op, lhs, rhs } => {
+                    let lc = const_map.get(&lhs).copied();
+                    let rc = const_map.get(&rhs).copied();
+                    if let (Some(a), Some(b), Some(ty)) = (lc, rc, value_type(func, dst)) {
+                        if let Some(val) = fold_binop(op, a, b) {
+                            const_map.insert(dst, val);
+                            new_insts.push(Inst::ConstInt { dst, val, ty });
+                            changed = true;
+                            continue;
+                        }
+                    }
+
+                    if let Some(simp) = simplify_binop(op, lhs, rhs, lc, rc) {
+                        match simp {
+                            AlgebraicSimplification::Alias(target) => {
+                                let target = resolve_alias(&alias, target);
+                                if target != dst
+                                    && value_type(func, dst).is_some()
+                                    && value_type(func, dst) == value_type(func, target)
+                                {
+                                    alias.insert(dst, target);
+                                    if let Some(&c) = const_map.get(&target) {
+                                        const_map.insert(dst, c);
+                                    }
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                            AlgebraicSimplification::Const(val) => {
+                                if let Some(ty) = value_type(func, dst) {
+                                    const_map.insert(dst, val);
+                                    new_insts.push(Inst::ConstInt { dst, val, ty });
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    new_insts.push(Inst::BinOp { dst, op, lhs, rhs });
+                }
+                Inst::UnOp { dst, op, val } => {
+                    if let (Some(&c), Some(ty)) = (const_map.get(&val), value_type(func, dst)) {
+                        if let Some(folded) = fold_unop(op, c) {
+                            const_map.insert(dst, folded);
+                            new_insts.push(Inst::ConstInt {
+                                dst,
+                                val: folded,
+                                ty,
+                            });
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    new_insts.push(Inst::UnOp { dst, op, val });
+                }
+                Inst::MaskU8 { dst, val } => {
+                    if let (Some(&c), Some(ty)) = (const_map.get(&val), value_type(func, dst)) {
+                        let folded = c & 0xFF;
+                        const_map.insert(dst, folded);
+                        new_insts.push(Inst::ConstInt {
+                            dst,
+                            val: folded,
+                            ty,
+                        });
+                        changed = true;
+                        continue;
+                    }
+                    new_insts.push(Inst::MaskU8 { dst, val });
+                }
+                other => {
+                    new_insts.push(other);
+                }
+            }
+        }
+
+        func.blocks[b_idx].insts = new_insts;
+        if !alias.is_empty() {
+            changed |= rewrite_term_uses(&mut func.blocks[b_idx].term, &alias);
+        }
+    }
+
+    changed |= rewrite_func_aliases(func, &alias);
+    changed
+}
+
+struct SlotAnalysis {
+    val_to_slot: BTreeMap<ValueId, SlotId>,
+    escaped: BTreeSet<SlotId>,
+    read: BTreeSet<SlotId>,
+}
+
+fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
+    let mut val_to_slot = BTreeMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::SlotAddr { dst, slot } = *inst {
+                val_to_slot.insert(dst, slot);
+            }
+        }
+    }
+
+    let mut escaped = BTreeSet::new();
+    let mut read = BTreeSet::new();
+
+    if val_to_slot.is_empty() {
+        return SlotAnalysis {
+            val_to_slot,
+            escaped,
+            read,
+        };
+    }
+
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match inst {
+                Inst::Load { addr, .. } => {
+                    if let Some(&slot) = val_to_slot.get(addr) {
+                        read.insert(slot);
+                    }
+                }
+                Inst::Store { val, .. } => {
+                    if let Some(&slot) = val_to_slot.get(val) {
+                        escaped.insert(slot);
+                    }
+                }
+                _ => {
+                    for u in inst.uses() {
+                        if let Some(&slot) = val_to_slot.get(&u) {
+                            escaped.insert(slot);
+                        }
+                    }
+                }
+            }
+        }
+        for u in block.term.uses() {
+            if let Some(&slot) = val_to_slot.get(&u) {
+                escaped.insert(slot);
+            }
+        }
+    }
+
+    SlotAnalysis {
+        val_to_slot,
+        escaped,
+        read,
+    }
+}
+
+fn width_bytes(width: MemWidth) -> i64 {
+    match width {
+        MemWidth::U8 => 1,
+        MemWidth::I64 => 8,
+    }
+}
+
+fn ranges_overlap(a_off: i32, a_width: MemWidth, b_off: i32, b_width: MemWidth) -> bool {
+    let a_start = a_off as i64;
+    let a_end = a_start + width_bytes(a_width);
+    let b_start = b_off as i64;
+    let b_end = b_start + width_bytes(b_width);
+    a_start < b_end && b_start < a_end
+}
+
+fn forward_local_stores(func: &mut IrFunc) -> bool {
+    let analysis = analyze_slots(func);
+    if analysis.val_to_slot.is_empty() {
+        return false;
+    }
+
+    let mut const_map = collect_consts(func);
+    let mut alias: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut changed = false;
+
+    for b_idx in 0..func.blocks.len() {
+        let mut slot_state: BTreeMap<(SlotId, i32), (MemWidth, ValueId)> = BTreeMap::new();
+        let old_insts = std::mem::take(&mut func.blocks[b_idx].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+
+        for mut inst in old_insts {
+            if !alias.is_empty() {
+                changed |= rewrite_inst_uses(&mut inst, &alias);
+            }
+
+            match inst {
+                Inst::Store {
+                    addr,
+                    offset,
+                    val,
+                    width,
+                } => {
+                    if let Some(&slot) = analysis.val_to_slot.get(&addr) {
+                        if !analysis.escaped.contains(&slot) {
+                            slot_state.retain(|&(s, existing_off), &mut (existing_w, _)| {
+                                s != slot || !ranges_overlap(existing_off, existing_w, offset, width)
+                            });
+                            slot_state.insert((slot, offset), (width, val));
+                        } else {
+                            slot_state.clear();
+                        }
+                    } else {
+                        slot_state.clear();
+                    }
+                    new_insts.push(Inst::Store {
+                        addr,
+                        offset,
+                        val,
+                        width,
+                    });
+                }
+                Inst::Load {
+                    dst,
+                    addr,
+                    offset,
+                    width,
+                } => {
+                    if let Some(&slot) = analysis.val_to_slot.get(&addr) {
+                        if !analysis.escaped.contains(&slot) {
+                            if let Some(&(stored_w, stored_val)) = slot_state.get(&(slot, offset)) {
+                                if stored_w == width {
+                                    let resolved = resolve_alias(&alias, stored_val);
+                                    match width {
+                                        MemWidth::I64 => {
+                                            if resolved != dst
+                                                && value_type(func, dst).is_some()
+                                                && value_type(func, dst)
+                                                    == value_type(func, resolved)
+                                            {
+                                                alias.insert(dst, resolved);
+                                                changed = true;
+                                                continue;
+                                            }
+                                        }
+                                        MemWidth::U8 => {
+                                            if let (Some(&c), Some(ty)) =
+                                                (const_map.get(&resolved), value_type(func, dst))
+                                            {
+                                                let masked = c & 0xFF;
+                                                const_map.insert(dst, masked);
+                                                new_insts.push(Inst::ConstInt {
+                                                    dst,
+                                                    val: masked,
+                                                    ty,
+                                                });
+                                                changed = true;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    new_insts.push(Inst::Load {
+                        dst,
+                        addr,
+                        offset,
+                        width,
+                    });
+                }
+                Inst::MemCopy { .. }
+                | Inst::MemZero { .. }
+                | Inst::Call { .. }
+                | Inst::Intrinsic { .. } => {
+                    slot_state.clear();
+                    new_insts.push(inst);
+                }
+                other => {
+                    new_insts.push(other);
+                }
+            }
+        }
+
+        func.blocks[b_idx].insts = new_insts;
+        if !alias.is_empty() {
+            changed |= rewrite_term_uses(&mut func.blocks[b_idx].term, &alias);
+        }
+    }
+
+    changed |= rewrite_func_aliases(func, &alias);
+    changed
+}
+
+fn eliminate_dead_slot_stores(func: &mut IrFunc) -> bool {
+    let analysis = analyze_slots(func);
+    if analysis.val_to_slot.is_empty() {
+        return false;
+    }
+
+    let mut slot_sizes: BTreeMap<SlotId, i32> = BTreeMap::new();
+    for slot in &func.slots {
+        slot_sizes.insert(slot.id, slot.size);
+    }
+
+    let mut changed = false;
+    for block in &mut func.blocks {
+        let orig_len = block.insts.len();
+        block.insts.retain(|inst| {
+            if let Inst::Store {
+                addr,
+                offset,
+                width,
+                ..
+            } = *inst
+            {
+                if let Some(&slot) = analysis.val_to_slot.get(&addr) {
+                    if !analysis.escaped.contains(&slot) && !analysis.read.contains(&slot) {
+                        if let Some(&size) = slot_sizes.get(&slot) {
+                            if offset >= 0 && (offset as i64) + width_bytes(width) <= size as i64 {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        });
+        if block.insts.len() != orig_len {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn fold_const_branches(func: &mut IrFunc) -> bool {
+    let const_map = collect_consts(func);
+    let mut changed = false;
+
+    for block in &mut func.blocks {
+        let replacement = match &block.term {
+            Terminator::Branch {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                if let Some(&c) = const_map.get(cond) {
+                    if c != 0 {
+                        Some(Terminator::Jump {
+                            target: *then_bb,
+                            args: then_args.clone(),
+                        })
+                    } else {
+                        Some(Terminator::Jump {
+                            target: *else_bb,
+                            args: else_args.clone(),
+                        })
+                    }
+                } else if then_bb == else_bb && then_args == else_args {
+                    Some(Terminator::Jump {
+                        target: *then_bb,
+                        args: then_args.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some(term) = replacement {
+            block.term = term;
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+fn prune_unreachable_blocks(func: &mut IrFunc) -> bool {
+    let n = func.blocks.len();
+    if n == 0 {
+        return false;
+    }
+
+    let mut visited = vec![false; n];
+    let mut queue = VecDeque::new();
+    visited[0] = true;
+    queue.push_back(0usize);
+
+    while let Some(idx) = queue.pop_front() {
+        for succ in func.blocks[idx].term.successors() {
+            let s_idx = succ.0 as usize;
+            if s_idx < n && !visited[s_idx] {
+                visited[s_idx] = true;
+                queue.push_back(s_idx);
+            }
+        }
+    }
+
+    if visited.iter().all(|&v| v) {
+        return false;
+    }
+
+    let old_blocks = std::mem::take(&mut func.blocks);
+    let mut remap: BTreeMap<BlockId, BlockId> = BTreeMap::new();
+    let mut new_blocks = Vec::with_capacity(n);
+
+    for (old_idx, mut block) in old_blocks.into_iter().enumerate() {
+        if visited[old_idx] {
+            let new_id = BlockId(new_blocks.len() as u32);
+            remap.insert(block.id, new_id);
+            remap.insert(BlockId(old_idx as u32), new_id);
+            block.id = new_id;
+            new_blocks.push(block);
+        }
+    }
+
+    for block in &mut new_blocks {
+        match &mut block.term {
+            Terminator::Jump { target, .. } => {
+                if let Some(&new_target) = remap.get(target) {
+                    *target = new_target;
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if let Some(&new_then) = remap.get(then_bb) {
+                    *then_bb = new_then;
+                }
+                if let Some(&new_else) = remap.get(else_bb) {
+                    *else_bb = new_else;
+                }
+            }
+            Terminator::Return { .. } | Terminator::Unreachable => {}
+        }
+    }
+
+    func.blocks = new_blocks;
+    true
+}
+
+fn merge_single_pred_blocks(func: &mut IrFunc) -> bool {
+    let n = func.blocks.len();
+    if n <= 1 {
+        return false;
+    }
+
+    let mut pred_count = vec![0usize; n];
+    for block in &func.blocks {
+        for succ in block.term.successors() {
+            let s_idx = succ.0 as usize;
+            if s_idx < n {
+                pred_count[s_idx] += 1;
+            }
+        }
+    }
+
+    let mut alias: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut merged_any = false;
+
+    for a in 0..n {
+        if a != 0 && pred_count[a] == 0 {
+            continue;
+        }
+        loop {
+            let candidate = match &func.blocks[a].term {
+                Terminator::Jump { target, args } => {
+                    let b = target.0 as usize;
+                    if b != 0
+                        && b != a
+                        && b < n
+                        && pred_count[b] == 1
+                        && args.len() == func.blocks[b].params.len()
+                    {
+                        let types_ok = args.iter().zip(func.blocks[b].params.iter()).all(
+                            |(&arg, &(param, param_ty))| {
+                                let resolved = resolve_alias(&alias, arg);
+                                resolved != param
+                                    && value_type(func, resolved) == Some(param_ty)
+                                    && value_type(func, param) == Some(param_ty)
+                            },
+                        );
+                        if types_ok {
+                            Some((b, args.clone()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            let Some((b, args)) = candidate else {
+                break;
+            };
+
+            let b_params = std::mem::take(&mut func.blocks[b].params);
+            for (arg, (param, _)) in args.into_iter().zip(b_params.into_iter()) {
+                let resolved = resolve_alias(&alias, arg);
+                alias.insert(param, resolved);
+            }
+
+            let mut b_insts = std::mem::take(&mut func.blocks[b].insts);
+            let b_term = std::mem::replace(&mut func.blocks[b].term, Terminator::Unreachable);
+            func.blocks[a].insts.append(&mut b_insts);
+            func.blocks[a].term = b_term;
+            pred_count[b] = 0;
+            merged_any = true;
+        }
+    }
+
+    if merged_any {
+        rewrite_func_aliases(func, &alias);
+    }
+    merged_any
+}
+
+fn eliminate_dead_pure_insts(func: &mut IrFunc) -> bool {
+    let mut any_removed = false;
+
+    loop {
+        let mut used: BTreeSet<ValueId> = BTreeSet::new();
+        for block in &func.blocks {
+            for inst in &block.insts {
+                for u in inst.uses() {
+                    used.insert(u);
+                }
+            }
+            for u in block.term.uses() {
+                used.insert(u);
+            }
+        }
+
+        let mut iter_removed = false;
+        for block in &mut func.blocks {
+            let orig_len = block.insts.len();
+            block
+                .insts
+                .retain(|inst| !inst.is_pure() || inst.defs().iter().any(|d| used.contains(d)));
+            if block.insts.len() != orig_len {
+                iter_removed = true;
+            }
+        }
+
+        if !iter_removed {
+            break;
+        }
+        any_removed = true;
+    }
+
+    any_removed
+}
+
+fn detect_leaf_const_ret(func: &IrFunc) -> Option<i64> {
+    if func.blocks.len() != 1
+        || !func.params.is_empty()
+        || !matches!(func.ret_ty, IrRetTy::Scalar(_))
+    {
+        return None;
+    }
+
+    let bb0 = &func.blocks[0];
+    if !bb0.params.is_empty() || !bb0.insts.iter().all(Inst::is_pure) {
+        return None;
+    }
+
+    let Terminator::Return {
+        val: Some(ret_val),
+        len: None,
+    } = bb0.term
+    else {
+        return None;
+    };
+
+    for inst in &bb0.insts {
+        if let Inst::ConstInt { dst, val, .. } = *inst {
+            if dst == ret_val {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn recompute_used_intrinsics(module: &mut IrModule) {
+    let mut used: BTreeSet<IntrinsicKind> = BTreeSet::new();
+    for func in &module.functions {
+        for block in &func.blocks {
+            for inst in &block.insts {
+                if let Inst::Intrinsic { kind, .. } = *inst {
+                    used.insert(kind);
+                }
+            }
+        }
+    }
+    module.used_intrinsics = used;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BasicBlock, FuncId, IrParam, StackSlot};
+    use crate::layout::{ConstEnv, TypeLayouts};
+    use crate::verify::verify_module;
+
+    fn empty_module(funcs: Vec<IrFunc>) -> IrModule {
+        let mut fn_index = BTreeMap::new();
+        for f in &funcs {
+            fn_index.insert(f.name.clone(), f.id);
+        }
+        let mut used_intrinsics = BTreeSet::new();
+        for f in &funcs {
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    if let Inst::Intrinsic { kind, .. } = *inst {
+                        used_intrinsics.insert(kind);
+                    }
+                }
+            }
+        }
+        IrModule {
+            functions: funcs,
+            fn_index,
+            entry: Some(FuncId(0)),
+            strings: Vec::new(),
+            layouts: TypeLayouts::default(),
+            consts: ConstEnv::default(),
+            used_intrinsics,
+        }
+    }
+
+    fn make_func(
+        params: Vec<IrParam>,
+        ret_ty: IrRetTy,
+        slots: Vec<StackSlot>,
+        blocks: Vec<BasicBlock>,
+        value_types: Vec<IrType>,
+    ) -> IrFunc {
+        IrFunc {
+            id: FuncId(0),
+            name: "test".to_string(),
+            is_pub: true,
+            crate_name: "main".to_string(),
+            params,
+            ret_ty,
+            slots,
+            blocks,
+            value_types,
+            leaf_const_ret: None,
+        }
+    }
+
+    fn optimize_and_verify(m: &mut IrModule) {
+        verify_module(m).expect("IR must be valid before optimization");
+        optimize_module(m);
+        verify_module(m).expect("IR must be valid after optimization");
+    }
+
+    #[test]
+    fn folds_arithmetic_and_sets_leaf_const_ret() {
+        let f = make_func(
+            vec![],
+            IrRetTy::Scalar(IrType::I64),
+            vec![],
+            vec![BasicBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    Inst::ConstInt {
+                        dst: ValueId(0),
+                        val: 20,
+                        ty: IrType::I64,
+                    },
+                    Inst::ConstInt {
+                        dst: ValueId(1),
+                        val: 22,
+                        ty: IrType::I64,
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(2),
+                        op: IrBinOp::Add,
+                        lhs: ValueId(0),
+                        rhs: ValueId(1),
+                    },
+                ],
+                term: Terminator::Return {
+                    val: Some(ValueId(2)),
+                    len: None,
+                },
+            }],
+            vec![IrType::I64, IrType::I64, IrType::I64],
+        );
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert_eq!(m.functions[0].leaf_const_ret, Some(42));
+        assert_eq!(
+            m.functions[0].blocks[0].insts,
+            vec![Inst::ConstInt {
+                dst: ValueId(2),
+                val: 42,
+                ty: IrType::I64,
+            }]
+        );
+    }
+
+    #[test]
+    fn preserves_overflow_div_zero_and_oob_shifts() {
+        let f = make_func(
+            vec![],
+            IrRetTy::Scalar(IrType::I64),
+            vec![],
+            vec![BasicBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    Inst::ConstInt {
+                        dst: ValueId(0),
+                        val: i64::MAX,
+                        ty: IrType::I64,
+                    },
+                    Inst::ConstInt {
+                        dst: ValueId(1),
+                        val: 1,
+                        ty: IrType::I64,
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(2),
+                        op: IrBinOp::Add,
+                        lhs: ValueId(0),
+                        rhs: ValueId(1),
+                    },
+                    Inst::ConstInt {
+                        dst: ValueId(3),
+                        val: 0,
+                        ty: IrType::I64,
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(4),
+                        op: IrBinOp::Div,
+                        lhs: ValueId(1),
+                        rhs: ValueId(3),
+                    },
+                    Inst::ConstInt {
+                        dst: ValueId(5),
+                        val: 64,
+                        ty: IrType::I64,
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(6),
+                        op: IrBinOp::Shl,
+                        lhs: ValueId(1),
+                        rhs: ValueId(5),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(7),
+                        op: IrBinOp::BitXor,
+                        lhs: ValueId(2),
+                        rhs: ValueId(4),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(8),
+                        op: IrBinOp::BitXor,
+                        lhs: ValueId(7),
+                        rhs: ValueId(6),
+                    },
+                ],
+                term: Terminator::Return {
+                    val: Some(ValueId(8)),
+                    len: None,
+                },
+            }],
+            vec![IrType::I64; 9],
+        );
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert_eq!(m.functions[0].leaf_const_ret, None);
+        assert!(m.functions[0].blocks[0].insts.iter().any(|i| matches!(
+            i,
+            Inst::BinOp {
+                op: IrBinOp::Add,
+                ..
+            }
+        )));
+        assert!(m.functions[0].blocks[0].insts.iter().any(|i| matches!(
+            i,
+            Inst::BinOp {
+                op: IrBinOp::Div,
+                ..
+            }
+        )));
+        assert!(m.functions[0].blocks[0].insts.iter().any(|i| matches!(
+            i,
+            Inst::BinOp {
+                op: IrBinOp::Shl,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn folds_wrapping_logical_shr_satsub_unop_and_mask() {
+        assert_eq!(fold_binop(IrBinOp::WrappingAdd, i64::MAX, 1), Some(i64::MIN));
+        assert_eq!(fold_binop(IrBinOp::WrappingSub, i64::MIN, 1), Some(i64::MAX));
+        assert_eq!(fold_binop(IrBinOp::WrappingMul, i64::MAX, 2), Some(-2));
+        assert_eq!(fold_binop(IrBinOp::Shr, -1, 1), Some(i64::MAX));
+        assert_eq!(fold_binop(IrBinOp::Shr, 16, -1), None);
+        assert_eq!(fold_binop(IrBinOp::Shr, 16, 64), None);
+        assert_eq!(fold_binop(IrBinOp::Div, i64::MIN, -1), None);
+        assert_eq!(fold_binop(IrBinOp::Mod, i64::MIN, -1), None);
+        assert_eq!(fold_binop(IrBinOp::SatSub, 3, 10), Some(0));
+        assert_eq!(fold_binop(IrBinOp::SatSub, 10, 3), Some(7));
+        assert_eq!(fold_binop(IrBinOp::SatSub, -5, 1), Some(0));
+        assert_eq!(fold_unop(IrUnOp::Neg, i64::MIN), None);
+        assert_eq!(fold_unop(IrUnOp::Neg, 5), Some(-5));
+        assert_eq!(fold_unop(IrUnOp::Not, 0), Some(1));
+        assert_eq!(fold_unop(IrUnOp::Not, 7), Some(0));
+
+        let f = make_func(
+            vec![],
+            IrRetTy::Scalar(IrType::U8),
+            vec![],
+            vec![BasicBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    Inst::ConstInt {
+                        dst: ValueId(0),
+                        val: 300,
+                        ty: IrType::I64,
+                    },
+                    Inst::MaskU8 {
+                        dst: ValueId(1),
+                        val: ValueId(0),
+                    },
+                ],
+                term: Terminator::Return {
+                    val: Some(ValueId(1)),
+                    len: None,
+                },
+            }],
+            vec![IrType::I64, IrType::U8],
+        );
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert_eq!(m.functions[0].leaf_const_ret, Some(44));
+    }
+
+    #[test]
+    fn simplifies_algebraic_identities_and_zero_absorbers() {
+        let f = make_func(
+            vec![IrParam::Scalar {
+                name: "x".to_string(),
+                val: ValueId(0),
+                ty: IrType::I64,
+            }],
+            IrRetTy::Scalar(IrType::I64),
+            vec![],
+            vec![BasicBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    Inst::ConstInt {
+                        dst: ValueId(1),
+                        val: 0,
+                        ty: IrType::I64,
+                    },
+                    Inst::ConstInt {
+                        dst: ValueId(2),
+                        val: 1,
+                        ty: IrType::I64,
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(3),
+                        op: IrBinOp::Add,
+                        lhs: ValueId(0),
+                        rhs: ValueId(1),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(4),
+                        op: IrBinOp::Mul,
+                        lhs: ValueId(3),
+                        rhs: ValueId(2),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(5),
+                        op: IrBinOp::BitOr,
+                        lhs: ValueId(1),
+                        rhs: ValueId(4),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(6),
+                        op: IrBinOp::Shl,
+                        lhs: ValueId(5),
+                        rhs: ValueId(1),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(7),
+                        op: IrBinOp::Shr,
+                        lhs: ValueId(6),
+                        rhs: ValueId(1),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(8),
+                        op: IrBinOp::BitXor,
+                        lhs: ValueId(7),
+                        rhs: ValueId(1),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(9),
+                        op: IrBinOp::Sub,
+                        lhs: ValueId(8),
+                        rhs: ValueId(1),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(10),
+                        op: IrBinOp::Mul,
+                        lhs: ValueId(0),
+                        rhs: ValueId(1),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(11),
+                        op: IrBinOp::BitAnd,
+                        lhs: ValueId(0),
+                        rhs: ValueId(1),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(12),
+                        op: IrBinOp::Add,
+                        lhs: ValueId(9),
+                        rhs: ValueId(10),
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(13),
+                        op: IrBinOp::Add,
+                        lhs: ValueId(11),
+                        rhs: ValueId(12),
+                    },
+                ],
+                term: Terminator::Return {
+                    val: Some(ValueId(13)),
+                    len: None,
+                },
+            }],
+            vec![IrType::I64; 14],
+        );
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert!(m.functions[0].blocks[0].insts.is_empty());
+        assert_eq!(
+            m.functions[0].blocks[0].term,
+            Terminator::Return {
+                val: Some(ValueId(0)),
+                len: None,
+            }
+        );
+        assert_eq!(m.functions[0].leaf_const_ret, None);
+    }
+
+    #[test]
+    fn folds_const_branch_prunes_dead_intrinsic_and_merges() {
+        let f = make_func(
+            vec![],
+            IrRetTy::Scalar(IrType::I64),
+            vec![],
+            vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    params: vec![],
+                    insts: vec![Inst::ConstInt {
+                        dst: ValueId(0),
+                        val: 1,
+                        ty: IrType::Bool,
+                    }],
+                    term: Terminator::Branch {
+                        cond: ValueId(0),
+                        then_bb: BlockId(1),
+                        then_args: vec![],
+                        else_bb: BlockId(2),
+                        else_args: vec![],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    params: vec![],
+                    insts: vec![Inst::ConstInt {
+                        dst: ValueId(1),
+                        val: 77,
+                        ty: IrType::I64,
+                    }],
+                    term: Terminator::Jump {
+                        target: BlockId(3),
+                        args: vec![ValueId(1)],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    params: vec![],
+                    insts: vec![
+                        Inst::ConstInt {
+                            dst: ValueId(2),
+                            val: 99,
+                            ty: IrType::I64,
+                        },
+                        Inst::Intrinsic {
+                            dst: Some(ValueId(3)),
+                            dst_len: None,
+                            kind: IntrinsicKind::IoPrintI64,
+                            args: vec![ValueId(2)],
+                        },
+                    ],
+                    term: Terminator::Jump {
+                        target: BlockId(3),
+                        args: vec![ValueId(2)],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    params: vec![(ValueId(4), IrType::I64)],
+                    insts: vec![],
+                    term: Terminator::Return {
+                        val: Some(ValueId(4)),
+                        len: None,
+                    },
+                },
+            ],
+            vec![
+                IrType::Bool,
+                IrType::I64,
+                IrType::I64,
+                IrType::I64,
+                IrType::I64,
+            ],
+        );
+        let mut m = empty_module(vec![f]);
+        assert!(m.used_intrinsics.contains(&IntrinsicKind::IoPrintI64));
+        optimize_and_verify(&mut m);
+        assert_eq!(m.functions[0].blocks.len(), 1);
+        assert_eq!(m.functions[0].blocks[0].id, BlockId(0));
+        assert_eq!(m.functions[0].leaf_const_ret, Some(77));
+        assert!(!m.used_intrinsics.contains(&IntrinsicKind::IoPrintI64));
+    }
+
+    #[test]
+    fn prunes_unreachable_blocks_and_remaps_ids() {
+        let f = make_func(
+            vec![IrParam::Scalar {
+                name: "cond".to_string(),
+                val: ValueId(0),
+                ty: IrType::Bool,
+            }],
+            IrRetTy::Scalar(IrType::I64),
+            vec![],
+            vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    params: vec![],
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: ValueId(0),
+                        then_bb: BlockId(2),
+                        then_args: vec![],
+                        else_bb: BlockId(4),
+                        else_args: vec![],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    params: vec![],
+                    insts: vec![],
+                    term: Terminator::Unreachable,
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    params: vec![],
+                    insts: vec![Inst::ConstInt {
+                        dst: ValueId(1),
+                        val: 10,
+                        ty: IrType::I64,
+                    }],
+                    term: Terminator::Return {
+                        val: Some(ValueId(1)),
+                        len: None,
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    params: vec![],
+                    insts: vec![],
+                    term: Terminator::Unreachable,
+                },
+                BasicBlock {
+                    id: BlockId(4),
+                    params: vec![],
+                    insts: vec![Inst::ConstInt {
+                        dst: ValueId(2),
+                        val: 20,
+                        ty: IrType::I64,
+                    }],
+                    term: Terminator::Return {
+                        val: Some(ValueId(2)),
+                        len: None,
+                    },
+                },
+            ],
+            vec![IrType::Bool, IrType::I64, IrType::I64],
+        );
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert_eq!(m.functions[0].blocks.len(), 3);
+        for (i, bb) in m.functions[0].blocks.iter().enumerate() {
+            assert_eq!(bb.id, BlockId(i as u32));
+        }
+    }
+
+    #[test]
+    fn forwards_local_slot_store_to_load_and_sets_leaf_const_ret() {
+        let f = make_func(
+            vec![],
+            IrRetTy::Scalar(IrType::I64),
+            vec![
+                StackSlot {
+                    id: SlotId(0),
+                    size: 8,
+                    align: 8,
+                },
+                StackSlot {
+                    id: SlotId(1),
+                    size: 8,
+                    align: 8,
+                },
+            ],
+            vec![BasicBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    Inst::ConstInt {
+                        dst: ValueId(0),
+                        val: 20,
+                        ty: IrType::I64,
+                    },
+                    Inst::SlotAddr {
+                        dst: ValueId(1),
+                        slot: SlotId(0),
+                    },
+                    Inst::Store {
+                        addr: ValueId(1),
+                        offset: 0,
+                        val: ValueId(0),
+                        width: MemWidth::I64,
+                    },
+                    Inst::ConstInt {
+                        dst: ValueId(2),
+                        val: 22,
+                        ty: IrType::I64,
+                    },
+                    Inst::SlotAddr {
+                        dst: ValueId(3),
+                        slot: SlotId(1),
+                    },
+                    Inst::Store {
+                        addr: ValueId(3),
+                        offset: 0,
+                        val: ValueId(2),
+                        width: MemWidth::I64,
+                    },
+                    Inst::Load {
+                        dst: ValueId(4),
+                        addr: ValueId(1),
+                        offset: 0,
+                        width: MemWidth::I64,
+                    },
+                    Inst::Load {
+                        dst: ValueId(5),
+                        addr: ValueId(3),
+                        offset: 0,
+                        width: MemWidth::I64,
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(6),
+                        op: IrBinOp::Add,
+                        lhs: ValueId(4),
+                        rhs: ValueId(5),
+                    },
+                ],
+                term: Terminator::Return {
+                    val: Some(ValueId(6)),
+                    len: None,
+                },
+            }],
+            vec![
+                IrType::I64,
+                IrType::Ptr,
+                IrType::I64,
+                IrType::Ptr,
+                IrType::I64,
+                IrType::I64,
+                IrType::I64,
+            ],
+        );
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert_eq!(m.functions[0].leaf_const_ret, Some(42));
+        assert_eq!(m.functions[0].blocks[0].insts.len(), 1);
+    }
+
+    #[test]
+    fn does_not_forward_across_intrinsic_or_partial_overlap() {
+        let f = make_func(
+            vec![],
+            IrRetTy::Scalar(IrType::I64),
+            vec![
+                StackSlot {
+                    id: SlotId(0),
+                    size: 8,
+                    align: 8,
+                },
+                StackSlot {
+                    id: SlotId(1),
+                    size: 8,
+                    align: 8,
+                },
+            ],
+            vec![BasicBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    Inst::ConstInt {
+                        dst: ValueId(0),
+                        val: 42,
+                        ty: IrType::I64,
+                    },
+                    Inst::SlotAddr {
+                        dst: ValueId(1),
+                        slot: SlotId(0),
+                    },
+                    Inst::Store {
+                        addr: ValueId(1),
+                        offset: 0,
+                        val: ValueId(0),
+                        width: MemWidth::I64,
+                    },
+                    Inst::Intrinsic {
+                        dst: Some(ValueId(2)),
+                        dst_len: None,
+                        kind: IntrinsicKind::IoPrintI64,
+                        args: vec![ValueId(0)],
+                    },
+                    Inst::Load {
+                        dst: ValueId(3),
+                        addr: ValueId(1),
+                        offset: 0,
+                        width: MemWidth::I64,
+                    },
+                    Inst::SlotAddr {
+                        dst: ValueId(4),
+                        slot: SlotId(1),
+                    },
+                    Inst::Store {
+                        addr: ValueId(4),
+                        offset: 0,
+                        val: ValueId(0),
+                        width: MemWidth::I64,
+                    },
+                    Inst::Store {
+                        addr: ValueId(4),
+                        offset: 1,
+                        val: ValueId(0),
+                        width: MemWidth::U8,
+                    },
+                    Inst::Load {
+                        dst: ValueId(5),
+                        addr: ValueId(4),
+                        offset: 0,
+                        width: MemWidth::I64,
+                    },
+                    Inst::BinOp {
+                        dst: ValueId(6),
+                        op: IrBinOp::Add,
+                        lhs: ValueId(3),
+                        rhs: ValueId(5),
+                    },
+                ],
+                term: Terminator::Return {
+                    val: Some(ValueId(6)),
+                    len: None,
+                },
+            }],
+            vec![
+                IrType::I64,
+                IrType::Ptr,
+                IrType::I64,
+                IrType::I64,
+                IrType::Ptr,
+                IrType::I64,
+                IrType::I64,
+            ],
+        );
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert_eq!(m.functions[0].leaf_const_ret, None);
+        let loads = m.functions[0]
+            .blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, Inst::Load { .. }))
+            .count();
+        assert_eq!(loads, 2);
+    }
+
+    #[test]
+    fn preserves_loop_ssa_and_block_params() {
+        let f = make_func(
+            vec![IrParam::Scalar {
+                name: "n".to_string(),
+                val: ValueId(0),
+                ty: IrType::I64,
+            }],
+            IrRetTy::Scalar(IrType::I64),
+            vec![],
+            vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    params: vec![],
+                    insts: vec![Inst::ConstInt {
+                        dst: ValueId(1),
+                        val: 0,
+                        ty: IrType::I64,
+                    }],
+                    term: Terminator::Jump {
+                        target: BlockId(1),
+                        args: vec![ValueId(1)],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    params: vec![(ValueId(2), IrType::I64)],
+                    insts: vec![Inst::BinOp {
+                        dst: ValueId(3),
+                        op: IrBinOp::Lt,
+                        lhs: ValueId(2),
+                        rhs: ValueId(0),
+                    }],
+                    term: Terminator::Branch {
+                        cond: ValueId(3),
+                        then_bb: BlockId(2),
+                        then_args: vec![],
+                        else_bb: BlockId(3),
+                        else_args: vec![],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    params: vec![],
+                    insts: vec![
+                        Inst::ConstInt {
+                            dst: ValueId(4),
+                            val: 1,
+                            ty: IrType::I64,
+                        },
+                        Inst::BinOp {
+                            dst: ValueId(5),
+                            op: IrBinOp::Add,
+                            lhs: ValueId(2),
+                            rhs: ValueId(4),
+                        },
+                    ],
+                    term: Terminator::Jump {
+                        target: BlockId(1),
+                        args: vec![ValueId(5)],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    params: vec![],
+                    insts: vec![],
+                    term: Terminator::Return {
+                        val: Some(ValueId(2)),
+                        len: None,
+                    },
+                },
+            ],
+            vec![
+                IrType::I64,
+                IrType::I64,
+                IrType::I64,
+                IrType::Bool,
+                IrType::I64,
+                IrType::I64,
+            ],
+        );
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert_eq!(m.functions[0].leaf_const_ret, None);
+        assert_eq!(m.functions[0].blocks.len(), 4);
+    }
+
+    #[test]
+    fn folds_non_rpo_blocks_and_clears_stale_leaf_const_ret() {
+        let mut f = make_func(
+            vec![IrParam::Scalar {
+                name: "x".to_string(),
+                val: ValueId(0),
+                ty: IrType::I64,
+            }],
+            IrRetTy::Scalar(IrType::I64),
+            vec![],
+            vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    params: vec![],
+                    insts: vec![],
+                    term: Terminator::Jump {
+                        target: BlockId(2),
+                        args: vec![],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    params: vec![],
+                    insts: vec![
+                        Inst::BinOp {
+                            dst: ValueId(3),
+                            op: IrBinOp::Add,
+                            lhs: ValueId(1),
+                            rhs: ValueId(2),
+                        },
+                        Inst::BinOp {
+                            dst: ValueId(4),
+                            op: IrBinOp::Add,
+                            lhs: ValueId(0),
+                            rhs: ValueId(3),
+                        },
+                    ],
+                    term: Terminator::Return {
+                        val: Some(ValueId(4)),
+                        len: None,
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    params: vec![],
+                    insts: vec![
+                        Inst::ConstInt {
+                            dst: ValueId(1),
+                            val: 3,
+                            ty: IrType::I64,
+                        },
+                        Inst::ConstInt {
+                            dst: ValueId(2),
+                            val: -3,
+                            ty: IrType::I64,
+                        },
+                    ],
+                    term: Terminator::Jump {
+                        target: BlockId(1),
+                        args: vec![],
+                    },
+                },
+            ],
+            vec![IrType::I64; 5],
+        );
+        f.leaf_const_ret = Some(999);
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert_eq!(m.functions[0].leaf_const_ret, None);
+        assert_eq!(m.functions[0].blocks.len(), 1);
+        assert!(m.functions[0].blocks[0].insts.is_empty());
+        assert_eq!(
+            m.functions[0].blocks[0].term,
+            Terminator::Return {
+                val: Some(ValueId(0)),
+                len: None,
+            }
+        );
+    }
+}

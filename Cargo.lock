@@ -13,6 +13,7 @@ dependencies = [
  "word-ast",
  "word-codegen",
  "word-hash",
+ "word-ir",
  "word-pkg",
  "word-verify",
 ]
@@ -22,11 +23,55 @@ name = "word-codegen"
 version = "2.2.0"
 dependencies = [
  "word-ast",
+ "word-codegen-aarch64",
+ "word-codegen-pe64",
+ "word-codegen-wasm",
+ "word-codegen-x64",
+ "word-ir",
+]
+
+[[package]]
+name = "word-codegen-aarch64"
+version = "3.0.0"
+dependencies = [
+ "word-ast",
+ "word-ir",
+]
+
+[[package]]
+name = "word-codegen-pe64"
+version = "3.0.0"
+dependencies = [
+ "word-ast",
+ "word-ir",
+]
+
+[[package]]
+name = "word-codegen-wasm"
+version = "3.0.0"
+dependencies = [
+ "word-ast",
+ "word-ir",
+]
+
+[[package]]
+name = "word-codegen-x64"
+version = "3.0.0"
+dependencies = [
+ "word-ast",
+ "word-ir",
 ]
 
 [[package]]
 name = "word-hash"
 version = "2.2.0"
+dependencies = [
+ "word-ast",
+]
+
+[[package]]
+name = "word-ir"
+version = "3.0.0"
 dependencies = [
  "word-ast",
 ]

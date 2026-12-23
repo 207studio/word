@@ -615,7 +615,9 @@ impl Parser {
                         (base, r)
                     } else if self.struct_names.contains(&full_name) {
                         (Type::Struct(full_name), None)
-                    } else if self.enum_names.contains(&full_name) {
+                    } else if self.enum_names.contains(&full_name)
+                        || is_builtin_os_result_enum(&full_name)
+                    {
                         (Type::Enum(full_name), None)
                     } else {
                         return Err(format!(
@@ -720,6 +722,7 @@ impl Parser {
         let mut effects = Vec::new();
         let mut requires = Vec::new();
         let mut ensures = Vec::new();
+        let mut decreases = None;
 
         loop {
             match self.peek().kind {
@@ -751,6 +754,18 @@ impl Parser {
                     self.advance();
                     ensures.push(self.parse_expr_no_struct()?);
                 }
+                TokenKind::Dec => {
+                    self.advance();
+                    if decreases.is_some() {
+                        return Err(format!(
+                            "line {}, col {}: duplicate `dec` clause on function '{}'",
+                            self.peek().span.line,
+                            self.peek().span.col,
+                            name
+                        ));
+                    }
+                    decreases = Some(self.parse_expr_no_struct()?);
+                }
                 _ => break,
             }
         }
@@ -766,6 +781,7 @@ impl Parser {
             effects,
             requires,
             ensures,
+            decreases,
             body,
             span: fn_tok.span,
         })
@@ -783,7 +799,11 @@ impl Parser {
                         if let Some(after) = self.tokens.get(j + 1) {
                             return matches!(
                                 after.kind,
-                                TokenKind::LBrace | TokenKind::Req | TokenKind::Ens | TokenKind::Eff
+                                TokenKind::LBrace
+                                    | TokenKind::Req
+                                    | TokenKind::Ens
+                                    | TokenKind::Eff
+                                    | TokenKind::Dec
                             );
                         }
                         return false;
@@ -822,6 +842,12 @@ impl Parser {
             ExprKind::NewResource { name: r, state: s } => Type::Resource {
                 name: r.clone(),
                 state: s.clone(),
+            },
+            ExprKind::Call { callee, .. } => match callee.as_str() {
+                "fs.open" => Type::Enum("FileResult".to_string()),
+                "net.tcp_listen" => Type::Enum("TcpListenerResult".to_string()),
+                "net.tcp_accept" | "net.tcp_connect" => Type::Enum("TcpStreamResult".to_string()),
+                _ => Type::I64,
             },
             _ => Type::I64,
         }
