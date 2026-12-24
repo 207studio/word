@@ -84,7 +84,6 @@ impl ResolvedWorkspace {
         // cross-crate references parse cleanly into AST nodes and receive exact diagnostic codes.
         let mut tokenized_crates: BTreeMap<String, Vec<TokenizedFile>> = BTreeMap::new();
         let mut raw_catalogs: BTreeMap<String, RawCatalog> = BTreeMap::new();
-        let mut any_opaque = false;
 
         for cname in &graph.topo_order {
             let spec = &graph.crates[cname];
@@ -107,7 +106,6 @@ impl ResolvedWorkspace {
                     syntax_error(&e, true, &spec.name, &path_str)
                 })?;
 
-                any_opaque |= declares_opaque_struct(&tokens);
                 let raw_uses = scan_top_level_symbols(&tokens, &mut catalog);
                 files.push(TokenizedFile {
                     file_id,
@@ -545,33 +543,25 @@ impl ResolvedWorkspace {
                     const_vis: &global_const_vis,
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
+                    active_tps: &[],
                 };
                 let empty_locals = BTreeSet::new();
                 ctx.resolve_expr(&mut c.value, &empty_locals)?;
                 prelim_consts.push((file_idx, c));
             }
 
-            // Evaluate all local integer consts via memoized checked-arithmetic DFS.
             let local_const_exprs: BTreeMap<String, (ConstDecl, usize)> = prelim_consts
                 .iter()
                 .map(|(fidx, c)| (mangle(&spec.ident, &c.name), (c.clone(), *fidx)))
                 .collect();
-            let mut visiting_consts = BTreeSet::new();
-            for (mangled_name, (c, _)) in &local_const_exprs {
-                if c.ty.is_integer() && !global_const_values.contains_key(mangled_name) {
-                    eval_const_recursive(
-                        mangled_name,
-                        &local_const_exprs,
-                        &mut global_const_values,
-                        &global_const_vis,
-                        &mut visiting_consts,
-                        spec,
-                        &source_map,
-                    )?;
-                }
-            }
+            eval_local_consts_iteratively(
+                &local_const_exprs,
+                &mut global_const_values,
+                &global_const_vis,
+                spec,
+                &source_map,
+            )?;
 
-            // Finalize const decls (resolve type, fold integer value, mangle name).
             let mut resolved_consts = Vec::with_capacity(prelim_consts.len());
             let mut exports = ResolvedExports::default();
 
@@ -590,6 +580,7 @@ impl ResolvedWorkspace {
                     const_vis: &global_const_vis,
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
+                    active_tps: &[],
                 };
                 ctx.resolve_type(&mut c.ty, c.span)?;
                 if let Some(&val) = global_const_values.get(&mangled) {
@@ -660,6 +651,7 @@ impl ResolvedWorkspace {
                     const_vis: &global_const_vis,
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
+                    active_tps: &e.type_params,
                 };
                 for v in &mut e.variants {
                     if let Some(ref mut pty) = v.payload {
@@ -703,6 +695,7 @@ impl ResolvedWorkspace {
                     const_vis: &global_const_vis,
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
+                    active_tps: &s.type_params,
                 };
                 for (_, fty) in &mut s.fields {
                     ctx.resolve_type(fty, s.span)?;
@@ -814,6 +807,7 @@ impl ResolvedWorkspace {
                     const_vis: &global_const_vis,
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
+                    active_tps: &[],
                 };
                 ctx.resolve_type(&mut ta.base, ta.span)?;
                 if ta.is_pub {
@@ -871,6 +865,7 @@ impl ResolvedWorkspace {
                     const_vis: &global_const_vis,
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
+                    active_tps: &imp.type_params,
                 };
                 imp.iface_name = ctx.resolve_iface_name(&imp.iface_name, imp.span)?;
                 ctx.resolve_type(&mut imp.target_ty, imp.span)?;
@@ -932,8 +927,7 @@ impl ResolvedWorkspace {
                 }
                 if let Some(cat) = raw_catalogs.get_mut(cname) {
                     cat.fns.insert(orig_fn.clone(), eff_vis);
-                    cat.symbols
-                        .insert(orig_fn.clone(), (RawSymKind::Fn, eff_vis));
+                    cat.record_symbol(orig_fn.clone(), RawSymKind::Fn, eff_vis);
                 }
             }
 
@@ -945,6 +939,7 @@ impl ResolvedWorkspace {
                     f.is_pub = eff_vis;
                 }
                 let mangled = local_symbols.symbol_name(spec, &orig_name);
+                let active_tps = f.type_params.clone();
                 let ctx = ResolveCtx {
                     spec,
                     scope: &file_scopes[file_idx],
@@ -957,6 +952,7 @@ impl ResolvedWorkspace {
                     const_vis: &global_const_vis,
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
+                    active_tps: &active_tps,
                 };
                 let check_pub_vis = f.is_pub;
 
@@ -1124,6 +1120,7 @@ impl ResolvedWorkspace {
                     const_vis: &global_const_vis,
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
+                    active_tps: &[],
                 };
                 let mut bound_locals = BTreeSet::new();
                 for p in &mut d.params {
@@ -1212,6 +1209,7 @@ impl ResolvedWorkspace {
                         "keep exactly one `drop` per type",
                     ));
                 }
+                let active_tps = d.type_params.clone();
                 let ctx = ResolveCtx {
                     spec,
                     scope: &file_scopes[file_idx],
@@ -1224,6 +1222,7 @@ impl ResolvedWorkspace {
                     const_vis: &global_const_vis,
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
+                    active_tps: &active_tps,
                 };
                 let mut bound_locals = BTreeSet::from([d.self_name.clone()]);
                 ctx.resolve_stmts(&mut d.body, &mut bound_locals)?;
@@ -1236,6 +1235,7 @@ impl ResolvedWorkspace {
             for (file_idx, mut iface) in raw_ifaces {
                 let orig_name = iface.name.clone();
                 let mangled = mangle(&spec.ident, &orig_name);
+                let active_tps = iface.type_params.clone();
                 let ctx = ResolveCtx {
                     spec,
                     scope: &file_scopes[file_idx],
@@ -1248,6 +1248,7 @@ impl ResolvedWorkspace {
                     const_vis: &global_const_vis,
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
+                    active_tps: &active_tps,
                 };
                 for m in &mut iface.methods {
                     let mut m_locals = BTreeSet::new();
@@ -1398,16 +1399,6 @@ impl ResolvedWorkspace {
                 extern_fns: resolved_externs,
             };
 
-            opaque::check_crate(
-                cname,
-                &own_program,
-                &graph,
-                &resolved_crates,
-                &source_map,
-                any_opaque,
-            )?;
-
-            // 2k. Compute direct dep ABI hashes and this crate's Merkle ABI hash.
             let mut dep_abi_hashes = BTreeMap::new();
             for dep in &spec.deps {
                 let dep_hash = resolved_crates[dep].crate_abi_hash.clone();
@@ -1594,7 +1585,7 @@ enum RawSymKind {
 
 #[derive(Debug, Default)]
 struct RawCatalog {
-    symbols: BTreeMap<String, (RawSymKind, bool)>,
+    symbols: BTreeMap<String, Vec<(RawSymKind, bool)>>,
     structs: BTreeMap<String, bool>,
     enums: BTreeMap<String, bool>,
     resources: BTreeMap<String, bool>,
@@ -1605,13 +1596,21 @@ struct RawCatalog {
     raw_fns: BTreeSet<String>,
 }
 
+impl RawCatalog {
+    fn record_symbol(&mut self, name: String, kind: RawSymKind, is_pub: bool) {
+        let entry = self.symbols.entry(name).or_default();
+        if let Some(existing) = entry.iter_mut().find(|(k, _)| *k == kind) {
+            existing.1 |= is_pub;
+        } else {
+            entry.push((kind, is_pub));
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct FileScope {
-    /// Unqualified explicit `use dep::sym` -> (canonical_dep_crate, orig_sym_name, kind)
-    explicit: BTreeMap<String, (String, String, RawSymKind)>,
-    /// Unqualified wildcard `use dep::*` -> list of candidate `(canonical_dep_crate, orig_sym_name, kind)`
+    explicit: BTreeMap<String, Vec<(String, String, RawSymKind)>>,
     wildcard: BTreeMap<String, Vec<(String, String, RawSymKind)>>,
-    /// Crates imported via `use dep::*` (used to emit exact E_VISIBILITY_DENIED if a private symbol is accessed).
     wildcard_crates: BTreeSet<String>,
 }
 
@@ -2185,10 +2184,7 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
 
         if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "iface") {
             if let Some(TokenKind::Ident(iname)) = tokens.get(i + 1).map(|t| &t.kind) {
-                catalog
-                    .symbols
-                    .entry(iname.clone())
-                    .or_insert((RawSymKind::Iface, is_pub));
+                catalog.record_symbol(iname.clone(), RawSymKind::Iface, is_pub);
                 catalog.ifaces.entry(iname.clone()).or_insert(is_pub);
             }
             while i < tokens.len() && tokens[i].kind != TokenKind::LBrace {
@@ -2488,10 +2484,7 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                                 } else {
                                     format!("{}__m_{}", target_base, mname)
                                 };
-                                catalog
-                                    .symbols
-                                    .entry(mangled.clone())
-                                    .or_insert((RawSymKind::Fn, eff_pub));
+                                catalog.record_symbol(mangled.clone(), RawSymKind::Fn, eff_pub);
                                 catalog.fns.entry(mangled).or_insert(eff_pub);
                             }
                             m_pub = false;
@@ -2529,7 +2522,7 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                 ..
             }) = tokens.get(i + 1)
             {
-                catalog.symbols.entry(name.clone()).or_insert((kind, is_pub));
+                catalog.record_symbol(name.clone(), kind, is_pub);
                 match kind {
                     RawSymKind::Fn => {
                         catalog.fns.entry(name.clone()).or_insert(is_pub);
@@ -2572,10 +2565,7 @@ fn scan_raw_fn(name: Option<&Token>, is_pub: bool, catalog: &mut RawCatalog) {
         ..
     }) = name
     {
-        catalog
-            .symbols
-            .entry(name.clone())
-            .or_insert((RawSymKind::Fn, is_pub));
+        catalog.record_symbol(name.clone(), RawSymKind::Fn, is_pub);
         *catalog.fns.entry(name.clone()).or_insert(is_pub) |= is_pub;
         catalog.raw_fns.insert(name.clone());
     }
@@ -2602,13 +2592,15 @@ fn build_file_scope(
 
         if u.symbols.len() == 1 && u.symbols[0] == "*" {
             if scope.wildcard_crates.insert(target_crate.clone()) {
-                for (sym, &(kind, is_pub)) in &catalog.symbols {
-                    if !is_cross_crate || is_pub {
-                        scope
-                            .wildcard
-                            .entry(sym.clone())
-                            .or_default()
-                            .push((target_crate.clone(), sym.clone(), kind));
+                for (sym, entries) in &catalog.symbols {
+                    for &(kind, is_pub) in entries {
+                        if !is_cross_crate || is_pub {
+                            scope
+                                .wildcard
+                                .entry(sym.clone())
+                                .or_default()
+                                .push((target_crate.clone(), sym.clone(), kind));
+                        }
                     }
                 }
             }
@@ -2616,7 +2608,7 @@ fn build_file_scope(
         }
 
         for sym in &u.symbols {
-            let Some(&(kind, is_pub)) = catalog.symbols.get(sym) else {
+            let Some(entries) = catalog.symbols.get(sym) else {
                 return Err(span_error(
                     PkgErrorCode::UnresolvedSymbol,
                     format!(
@@ -2633,7 +2625,13 @@ fn build_file_scope(
                 ));
             };
 
-            if is_cross_crate && !is_pub {
+            let accessible: Vec<RawSymKind> = entries
+                .iter()
+                .filter(|(_, is_pub)| !is_cross_crate || *is_pub)
+                .map(|(k, _)| *k)
+                .collect();
+
+            if accessible.is_empty() {
                 return Err(span_error(
                     PkgErrorCode::VisibilityDenied,
                     format!(
@@ -2647,8 +2645,10 @@ fn build_file_scope(
                 ));
             }
 
-            if let Some((prev_crate, _, _)) = scope.explicit.get(sym) {
-                if prev_crate != &target_crate {
+            if let Some(prev_list) = scope.explicit.get(sym) {
+                if let Some((prev_crate, _, _)) =
+                    prev_list.iter().find(|(pc, _, _)| pc != &target_crate)
+                {
                     return Err(span_error(
                         PkgErrorCode::DuplicateSymbol,
                         format!(
@@ -2661,10 +2661,13 @@ fn build_file_scope(
                         "use qualified paths `crate_name::Symbol` to disambiguate",
                     ));
                 }
-            } else {
-                scope
-                    .explicit
-                    .insert(sym.clone(), (target_crate.clone(), sym.clone(), kind));
+            }
+            let slot = scope.explicit.entry(sym.clone()).or_default();
+            for kind in accessible {
+                let item = (target_crate.clone(), sym.clone(), kind);
+                if !slot.contains(&item) {
+                    slot.push(item);
+                }
             }
         }
     }
@@ -2761,8 +2764,17 @@ fn augment_known_types_for_file(
     }
 
     for (sym, candidates) in &scope.wildcard {
-        if candidates.len() == 1 {
-            let (dep_crate, _, kind) = &candidates[0];
+        let type_cands: Vec<_> = candidates
+            .iter()
+            .filter(|(_, _, k)| {
+                matches!(
+                    k,
+                    RawSymKind::Struct | RawSymKind::Enum | RawSymKind::TypeAlias
+                )
+            })
+            .collect();
+        if type_cands.len() == 1 {
+            let (dep_crate, _, kind) = type_cands[0];
             if !structs.contains(sym) && !enums.contains(sym) && !aliases.contains_key(sym) {
                 register_imported(
                     &mut structs,
@@ -2777,20 +2789,22 @@ fn augment_known_types_for_file(
         }
     }
 
-    for (sym, (dep_crate, _, kind)) in &scope.explicit {
+    for (sym, entries) in &scope.explicit {
         if !base_structs.contains(sym)
             && !base_enums.contains(sym)
             && !crate_local_aliases.contains_key(sym)
         {
-            register_imported(
-                &mut structs,
-                &mut enums,
-                &mut aliases,
-                crate_exports,
-                sym,
-                dep_crate,
-                *kind,
-            );
+            for (dep_crate, _, kind) in entries {
+                register_imported(
+                    &mut structs,
+                    &mut enums,
+                    &mut aliases,
+                    crate_exports,
+                    sym,
+                    dep_crate,
+                    *kind,
+                );
+            }
         }
     }
 
@@ -2958,6 +2972,7 @@ struct ResolveCtx<'a> {
     const_vis: &'a BTreeMap<String, (String, String, bool)>,
     fn_vis: &'a BTreeMap<String, (String, String, bool)>,
     source_map: &'a SourceMap,
+    active_tps: &'a [String],
 }
 
 impl<'a> ResolveCtx<'a> {
@@ -3272,23 +3287,44 @@ impl<'a> ResolveCtx<'a> {
             return Ok(Type::Enum(mangle(&self.spec.ident, raw_name)));
         }
 
-        if let Some((dep_crate, orig_sym, kind)) = self.scope.explicit.get(raw_name) {
-            return self.imported_type(dep_crate, orig_sym, *kind, span);
+        if let Some(entries) = self.scope.explicit.get(raw_name) {
+            if let Some((dep_crate, orig_sym, kind)) = entries.iter().find(|(_, _, k)| {
+                matches!(
+                    k,
+                    RawSymKind::Struct | RawSymKind::Enum | RawSymKind::TypeAlias
+                )
+            }) {
+                return self.imported_type(dep_crate, orig_sym, *kind, span);
+            }
+            if let Some((dep_crate, orig_sym, kind)) = entries.first() {
+                return self.imported_type(dep_crate, orig_sym, *kind, span);
+            }
         }
 
         if let Some(cands) = self.scope.wildcard.get(raw_name) {
-            if cands.len() == 1 {
-                let (dep_crate, orig_sym, kind) = &cands[0];
+            let type_cands: Vec<_> = cands
+                .iter()
+                .filter(|(_, _, k)| {
+                    matches!(
+                        k,
+                        RawSymKind::Struct | RawSymKind::Enum | RawSymKind::TypeAlias
+                    )
+                })
+                .collect();
+            if type_cands.len() == 1 {
+                let (dep_crate, orig_sym, kind) = type_cands[0];
                 return self.imported_type(dep_crate, orig_sym, *kind, span);
             }
-            return Err(span_error(
-                PkgErrorCode::DuplicateSymbol,
-                format!("ambiguous wildcard-imported type '{}'", raw_name),
-                &self.spec.name,
-                span,
-                self.source_map,
-                "qualify the type as `crate_name::TypeName`",
-            ));
+            if type_cands.len() > 1 {
+                return Err(span_error(
+                    PkgErrorCode::DuplicateSymbol,
+                    format!("ambiguous wildcard-imported type '{}'", raw_name),
+                    &self.spec.name,
+                    span,
+                    self.source_map,
+                    "qualify the type as `crate_name::TypeName`",
+                ));
+            }
         }
 
         // Check if it's a private type in a wildcard-imported dep for a helpful E_VISIBILITY_DENIED.
@@ -3405,15 +3441,23 @@ impl<'a> ResolveCtx<'a> {
         if self.local.ifaces.contains_key(raw_name) {
             return Ok(mangle(&self.spec.ident, raw_name));
         }
-        if let Some((dep_crate, orig_sym, RawSymKind::Iface)) = self.scope.explicit.get(raw_name) {
-            if dep_crate == &self.spec.name {
-                return Ok(mangle(&self.spec.ident, orig_sym));
+        if let Some(entries) = self.scope.explicit.get(raw_name) {
+            if let Some((dep_crate, orig_sym, _)) =
+                entries.iter().find(|(_, _, k)| *k == RawSymKind::Iface)
+            {
+                if dep_crate == &self.spec.name {
+                    return Ok(mangle(&self.spec.ident, orig_sym));
+                }
+                return Ok(self.exports[dep_crate].pub_ifaces[orig_sym].clone());
             }
-            return Ok(self.exports[dep_crate].pub_ifaces[orig_sym].clone());
         }
         if let Some(cands) = self.scope.wildcard.get(raw_name) {
-            if cands.len() == 1 && cands[0].2 == RawSymKind::Iface {
-                let (dep_crate, orig_sym, _) = &cands[0];
+            let iface_cands: Vec<_> = cands
+                .iter()
+                .filter(|(_, _, k)| *k == RawSymKind::Iface)
+                .collect();
+            if iface_cands.len() == 1 {
+                let (dep_crate, orig_sym, _) = iface_cands[0];
                 return Ok(self.exports[dep_crate].pub_ifaces[orig_sym].clone());
             }
         }
@@ -3548,18 +3592,25 @@ impl<'a> ResolveCtx<'a> {
         if let Some((_, states)) = self.local.resources.get(raw_name) {
             return Ok((mangle(&self.spec.ident, raw_name), states.clone()));
         }
-        if let Some((dep_crate, orig_sym, RawSymKind::Resource)) = self.scope.explicit.get(raw_name)
-        {
-            if dep_crate == &self.spec.name {
-                let (_, states) = &self.local.resources[orig_sym];
-                return Ok((mangle(&self.spec.ident, orig_sym), states.clone()));
+        if let Some(entries) = self.scope.explicit.get(raw_name) {
+            if let Some((dep_crate, orig_sym, _)) =
+                entries.iter().find(|(_, _, k)| *k == RawSymKind::Resource)
+            {
+                if dep_crate == &self.spec.name {
+                    let (_, states) = &self.local.resources[orig_sym];
+                    return Ok((mangle(&self.spec.ident, orig_sym), states.clone()));
+                }
+                let (mangled, states) = &self.exports[dep_crate].pub_resources[orig_sym];
+                return Ok((mangled.clone(), states.clone()));
             }
-            let (mangled, states) = &self.exports[dep_crate].pub_resources[orig_sym];
-            return Ok((mangled.clone(), states.clone()));
         }
         if let Some(cands) = self.scope.wildcard.get(raw_name) {
-            if cands.len() == 1 && cands[0].2 == RawSymKind::Resource {
-                let (dep_crate, orig_sym, _) = &cands[0];
+            let res_cands: Vec<_> = cands
+                .iter()
+                .filter(|(_, _, k)| *k == RawSymKind::Resource)
+                .collect();
+            if res_cands.len() == 1 {
+                let (dep_crate, orig_sym, _) = res_cands[0];
                 let (mangled, states) = &self.exports[dep_crate].pub_resources[orig_sym];
                 return Ok((mangled.clone(), states.clone()));
             }
@@ -3640,15 +3691,23 @@ impl<'a> ResolveCtx<'a> {
         if self.local.consts.contains_key(raw_name) {
             return Ok(mangle(&self.spec.ident, raw_name));
         }
-        if let Some((dep_crate, orig_sym, RawSymKind::Const)) = self.scope.explicit.get(raw_name) {
-            if dep_crate == &self.spec.name {
-                return Ok(mangle(&self.spec.ident, orig_sym));
+        if let Some(entries) = self.scope.explicit.get(raw_name) {
+            if let Some((dep_crate, orig_sym, _)) =
+                entries.iter().find(|(_, _, k)| *k == RawSymKind::Const)
+            {
+                if dep_crate == &self.spec.name {
+                    return Ok(mangle(&self.spec.ident, orig_sym));
+                }
+                return Ok(self.exports[dep_crate].pub_consts[orig_sym].clone());
             }
-            return Ok(self.exports[dep_crate].pub_consts[orig_sym].clone());
         }
         if let Some(cands) = self.scope.wildcard.get(raw_name) {
-            if cands.len() == 1 && cands[0].2 == RawSymKind::Const {
-                let (dep_crate, orig_sym, _) = &cands[0];
+            let const_cands: Vec<_> = cands
+                .iter()
+                .filter(|(_, _, k)| *k == RawSymKind::Const)
+                .collect();
+            if const_cands.len() == 1 {
+                let (dep_crate, orig_sym, _) = const_cands[0];
                 return Ok(self.exports[dep_crate].pub_consts[orig_sym].clone());
             }
         }
@@ -3886,23 +3945,29 @@ impl<'a> ResolveCtx<'a> {
                     *name = mangle(&self.spec.ident, name);
                     return Ok(());
                 }
-                if let Some((dep_crate, orig_sym, RawSymKind::Const)) =
-                    self.scope.explicit.get(name.as_str())
-                {
-                    *name = if dep_crate == &self.spec.name {
-                        mangle(&self.spec.ident, orig_sym)
-                    } else {
-                        self.exports[dep_crate].pub_consts[orig_sym].clone()
-                    };
-                    return Ok(());
+                if let Some(entries) = self.scope.explicit.get(name.as_str()) {
+                    if let Some((dep_crate, orig_sym, _)) =
+                        entries.iter().find(|(_, _, k)| *k == RawSymKind::Const)
+                    {
+                        *name = if dep_crate == &self.spec.name {
+                            mangle(&self.spec.ident, orig_sym)
+                        } else {
+                            self.exports[dep_crate].pub_consts[orig_sym].clone()
+                        };
+                        return Ok(());
+                    }
                 }
                 if let Some(cands) = self.scope.wildcard.get(name.as_str()) {
-                    if cands.len() == 1 && cands[0].2 == RawSymKind::Const {
-                        let (dep_crate, orig_sym, _) = &cands[0];
+                    let const_cands: Vec<_> = cands
+                        .iter()
+                        .filter(|(_, _, k)| *k == RawSymKind::Const)
+                        .collect();
+                    if const_cands.len() == 1 {
+                        let (dep_crate, orig_sym, _) = const_cands[0];
                         *name = self.exports[dep_crate].pub_consts[orig_sym].clone();
                         return Ok(());
                     }
-                    if cands.len() > 1 {
+                    if const_cands.len() > 1 {
                         return Err(span_error(
                             PkgErrorCode::DuplicateSymbol,
                             format!("ambiguous wildcard-imported constant '{}'", name),
@@ -3947,9 +4012,19 @@ impl<'a> ResolveCtx<'a> {
                 }
                 Ok(())
             }
-            ExprKind::BinOp(_, l, r) => {
-                self.resolve_expr_inner(l, bound_locals, allow_expanded_mangled)?;
-                self.resolve_expr_inner(r, bound_locals, allow_expanded_mangled)
+            ExprKind::BinOp(_, _, _) => {
+                let mut stack: Vec<&mut Expr> = vec![expr];
+                while let Some(cur) = stack.pop() {
+                    if matches!(&cur.kind, ExprKind::BinOp(_, _, _)) {
+                        if let ExprKind::BinOp(_, l, r) = &mut cur.kind {
+                            stack.push(r.as_mut());
+                            stack.push(l.as_mut());
+                        }
+                    } else {
+                        self.resolve_expr_inner(cur, bound_locals, allow_expanded_mangled)?;
+                    }
+                }
+                Ok(())
             }
             ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) => {
                 self.resolve_expr_inner(x, bound_locals, allow_expanded_mangled)
@@ -4146,12 +4221,26 @@ impl<'a> ResolveCtx<'a> {
                     return Ok(());
                 }
 
-                // Case 2b: Imported enum via `use dep::EnumName`
-                if let Some((dep_crate, orig_enum, RawSymKind::Enum)) =
-                    self.scope.explicit.get(enum_name.as_str())
-                {
-                    if dep_crate == &self.spec.name {
-                        let (_, variants) = &self.local.enums[orig_enum];
+                if let Some(entries) = self.scope.explicit.get(enum_name.as_str()) {
+                    if let Some((dep_crate, orig_enum, _)) =
+                        entries.iter().find(|(_, _, k)| *k == RawSymKind::Enum)
+                    {
+                        if dep_crate == &self.spec.name {
+                            let (_, variants) = &self.local.enums[orig_enum];
+                            if !variants.contains(variant.as_str()) {
+                                return Err(span_error(
+                                    PkgErrorCode::UnresolvedSymbol,
+                                    format!("enum '{}' has no variant '{}'", orig_enum, variant),
+                                    &self.spec.name,
+                                    span,
+                                    self.source_map,
+                                    "check the enum variant spelling",
+                                ));
+                            }
+                            *enum_name = mangle(&self.spec.ident, orig_enum);
+                            return Ok(());
+                        }
+                        let (mangled, variants) = &self.exports[dep_crate].pub_enums[orig_enum];
                         if !variants.contains(variant.as_str()) {
                             return Err(span_error(
                                 PkgErrorCode::UnresolvedSymbol,
@@ -4162,26 +4251,17 @@ impl<'a> ResolveCtx<'a> {
                                 "check the enum variant spelling",
                             ));
                         }
-                        *enum_name = mangle(&self.spec.ident, orig_enum);
+                        *enum_name = mangled.clone();
                         return Ok(());
                     }
-                    let (mangled, variants) = &self.exports[dep_crate].pub_enums[orig_enum];
-                    if !variants.contains(variant.as_str()) {
-                        return Err(span_error(
-                            PkgErrorCode::UnresolvedSymbol,
-                            format!("enum '{}' has no variant '{}'", orig_enum, variant),
-                            &self.spec.name,
-                            span,
-                            self.source_map,
-                            "check the enum variant spelling",
-                        ));
-                    }
-                    *enum_name = mangled.clone();
-                    return Ok(());
                 }
                 if let Some(cands) = self.scope.wildcard.get(enum_name.as_str()) {
-                    if cands.len() == 1 && cands[0].2 == RawSymKind::Enum {
-                        let (dep_crate, orig_enum, _) = &cands[0];
+                    let enum_cands: Vec<_> = cands
+                        .iter()
+                        .filter(|(_, _, k)| *k == RawSymKind::Enum)
+                        .collect();
+                    if enum_cands.len() == 1 {
+                        let (dep_crate, orig_enum, _) = enum_cands[0];
                         let (mangled, variants) = &self.exports[dep_crate].pub_enums[orig_enum];
                         if !variants.contains(variant.as_str()) {
                             return Err(span_error(
@@ -4374,6 +4454,9 @@ impl<'a> ResolveCtx<'a> {
         allow_expanded_mangled: bool,
     ) -> Result<(), PkgError> {
         if let Some((type_part, method_name)) = callee.rsplit_once("::") {
+            if self.active_tps.iter().any(|tp| tp == type_part) {
+                return Ok(());
+            }
             if let Ok(Type::Struct(mangled_ty) | Type::Enum(mangled_ty)) =
                 self.resolve_type_name(type_part, span)
             {
@@ -4467,31 +4550,37 @@ impl<'a> ResolveCtx<'a> {
                     *callee = self.local.symbol_name(self.spec, callee);
                     return Ok(());
                 }
-                if let Some((dep_crate, orig_sym, RawSymKind::Fn)) =
-                    self.scope.explicit.get(callee.as_str())
-                {
-                    *callee = if dep_crate == &self.spec.name {
-                        self.local.symbol_name(self.spec, orig_sym)
-                    } else if let Some(mangled) = self.exports[dep_crate].pub_fns.get(orig_sym) {
-                        mangled.clone()
-                    } else {
-                        return Err(span_error(
-                            PkgErrorCode::UnresolvedSymbol,
-                            format!(
-                                "function '{}' is not exported by crate '{}'",
-                                orig_sym, dep_crate
-                            ),
-                            &self.spec.name,
-                            span,
-                            self.source_map,
-                            "check the imported function name",
-                        ));
-                    };
-                    return Ok(());
+                if let Some(entries) = self.scope.explicit.get(callee.as_str()) {
+                    if let Some((dep_crate, orig_sym, _)) =
+                        entries.iter().find(|(_, _, k)| *k == RawSymKind::Fn)
+                    {
+                        *callee = if dep_crate == &self.spec.name {
+                            self.local.symbol_name(self.spec, orig_sym)
+                        } else if let Some(mangled) = self.exports[dep_crate].pub_fns.get(orig_sym) {
+                            mangled.clone()
+                        } else {
+                            return Err(span_error(
+                                PkgErrorCode::UnresolvedSymbol,
+                                format!(
+                                    "function '{}' is not exported by crate '{}'",
+                                    orig_sym, dep_crate
+                                ),
+                                &self.spec.name,
+                                span,
+                                self.source_map,
+                                "check the imported function name",
+                            ));
+                        };
+                        return Ok(());
+                    }
                 }
                 if let Some(cands) = self.scope.wildcard.get(callee.as_str()) {
-                    if cands.len() == 1 && cands[0].2 == RawSymKind::Fn {
-                        let (dep_crate, orig_sym, _) = &cands[0];
+                    let fn_cands: Vec<_> = cands
+                        .iter()
+                        .filter(|(_, _, k)| *k == RawSymKind::Fn)
+                        .collect();
+                    if fn_cands.len() == 1 {
+                        let (dep_crate, orig_sym, _) = fn_cands[0];
                         if let Some(mangled) = self.exports[dep_crate].pub_fns.get(orig_sym) {
                             *callee = mangled.clone();
                             return Ok(());
@@ -4508,7 +4597,7 @@ impl<'a> ResolveCtx<'a> {
                             "check the imported function name",
                         ));
                     }
-                    if cands.len() > 1 {
+                    if fn_cands.len() > 1 {
                         return Err(span_error(
                             PkgErrorCode::DuplicateSymbol,
                             format!("ambiguous wildcard-imported function '{}'", callee),
@@ -4613,12 +4702,6 @@ fn spawn_target_name(arg: &Expr) -> Option<String> {
         } => Some(format!("{}::{}", enum_name, variant)),
         _ => None,
     }
-}
-
-fn declares_opaque_struct(tokens: &[Token]) -> bool {
-    tokens.windows(2).any(|w| {
-        matches!(&w[0].kind, TokenKind::Ident(s) if s == "opaque") && w[1].kind == TokenKind::Struct
-    })
 }
 
 fn single_file_graph(
@@ -4773,254 +4856,307 @@ fn is_intrinsic_callee(callee: &str) -> bool {
         || callee.starts_with("net.")
 }
 
-fn eval_const_recursive(
-    mangled_name: &str,
-    local_consts: &BTreeMap<String, (ConstDecl, usize)>,
-    values: &mut BTreeMap<String, i64>,
-    const_vis: &BTreeMap<String, (String, String, bool)>,
-    visiting: &mut BTreeSet<String>,
-    spec: &CrateSpec,
-    source_map: &SourceMap,
-) -> Result<i64, PkgError> {
-    if let Some(&v) = values.get(mangled_name) {
-        return Ok(v);
-    }
-    let Some((decl, _)) = local_consts.get(mangled_name) else {
-        return Err(PkgError::new(
-            PkgErrorCode::ConstEval,
-            format!("unresolved constant '{}' during evaluation", mangled_name),
-        )
-        .with_crate(&spec.name));
-    };
-
-    if !visiting.insert(mangled_name.to_string()) {
-        return Err(span_error(
-            PkgErrorCode::ConstEval,
-            format!("cyclic constant definition involving '{}'", decl.name),
-            &spec.name,
-            decl.span,
-            source_map,
-            "break the circular constant reference",
-        ));
-    }
-
-    let val = eval_const_expr(
-        &decl.value,
-        local_consts,
-        values,
-        const_vis,
-        visiting,
-        spec,
-        source_map,
-    )?;
-
-    visiting.remove(mangled_name);
-    if let Some((lo, hi)) = decl.ty.int_bounds() {
-        if !(lo..=hi).contains(&i128::from(val)) {
-            return Err(span_error(
-                PkgErrorCode::ConstEval,
-                format!(
-                    "{} const '{}' value {} out of range {}..={}",
-                    decl.ty.display(),
-                    decl.name,
-                    val,
-                    lo,
-                    hi
-                ),
-                &spec.name,
-                decl.span,
-                source_map,
-                "ensure the constant fits its declared type",
-            ));
+fn collect_const_expr_deps(expr: &Expr, out: &mut Vec<String>) {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            ExprKind::Var(name) => out.push(name.clone()),
+            ExprKind::BinOp(_, l, r) => {
+                stack.push(r);
+                stack.push(l);
+            }
+            ExprKind::UnOp(_, inner) | ExprKind::Cast(inner, _) => stack.push(inner),
+            _ => {}
         }
     }
-    values.insert(mangled_name.to_string(), val);
-    Ok(val)
 }
 
-fn eval_const_expr(
-    expr: &Expr,
+fn eval_local_consts_iteratively(
     local_consts: &BTreeMap<String, (ConstDecl, usize)>,
     values: &mut BTreeMap<String, i64>,
     const_vis: &BTreeMap<String, (String, String, bool)>,
-    visiting: &mut BTreeSet<String>,
+    spec: &CrateSpec,
+    source_map: &SourceMap,
+) -> Result<(), PkgError> {
+    let mut state: BTreeMap<String, u8> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::with_capacity(local_consts.len());
+
+    for (root_name, (root_decl, _)) in local_consts {
+        if !root_decl.ty.is_integer() || values.contains_key(root_name) || state.contains_key(root_name) {
+            continue;
+        }
+        let mut stack: Vec<(String, bool)> = vec![(root_name.clone(), false)];
+        while let Some((name, expanded)) = stack.pop() {
+            if expanded {
+                if state.get(&name).copied() == Some(1) {
+                    state.insert(name.clone(), 2);
+                    order.push(name);
+                }
+                continue;
+            }
+            match state.get(&name).copied() {
+                Some(2) => continue,
+                Some(1) => {
+                    let decl = &local_consts[&name].0;
+                    return Err(span_error(
+                        PkgErrorCode::ConstEval,
+                        format!("cyclic constant definition involving '{}'", decl.name),
+                        &spec.name,
+                        decl.span,
+                        source_map,
+                        "break the circular constant reference",
+                    ));
+                }
+                _ => {}
+            }
+            if values.contains_key(&name) {
+                state.insert(name, 2);
+                continue;
+            }
+            let Some((decl, _)) = local_consts.get(&name) else {
+                continue;
+            };
+            state.insert(name.clone(), 1);
+            stack.push((name.clone(), true));
+            let mut deps = Vec::new();
+            collect_const_expr_deps(&decl.value, &mut deps);
+            for dep in deps.into_iter().rev() {
+                if local_consts.contains_key(&dep) {
+                    match state.get(&dep).copied() {
+                        Some(2) => {}
+                        Some(1) => {
+                            let ddecl = &local_consts[&dep].0;
+                            return Err(span_error(
+                                PkgErrorCode::ConstEval,
+                                format!("cyclic constant definition involving '{}'", ddecl.name),
+                                &spec.name,
+                                ddecl.span,
+                                source_map,
+                                "break the circular constant reference",
+                            ));
+                        }
+                        _ => stack.push((dep, false)),
+                    }
+                }
+            }
+        }
+    }
+
+    for mangled_name in order {
+        if values.contains_key(&mangled_name) {
+            continue;
+        }
+        let (decl, _) = &local_consts[&mangled_name];
+        let val = eval_const_expr_iter(&decl.value, values, const_vis, spec, source_map)?;
+        if let Some((lo, hi)) = decl.ty.int_bounds() {
+            if !(lo..=hi).contains(&i128::from(val)) {
+                return Err(span_error(
+                    PkgErrorCode::ConstEval,
+                    format!(
+                        "{} const '{}' value {} out of range {}..={}",
+                        decl.ty.display(),
+                        decl.name,
+                        val,
+                        lo,
+                        hi
+                    ),
+                    &spec.name,
+                    decl.span,
+                    source_map,
+                    "ensure the constant fits its declared type",
+                ));
+            }
+        }
+        values.insert(mangled_name, val);
+    }
+    Ok(())
+}
+
+fn eval_const_expr_iter(
+    root: &Expr,
+    values: &BTreeMap<String, i64>,
+    const_vis: &BTreeMap<String, (String, String, bool)>,
     spec: &CrateSpec,
     source_map: &SourceMap,
 ) -> Result<i64, PkgError> {
-    match &expr.kind {
-        ExprKind::Int(n) => Ok(*n),
-        ExprKind::Var(name) => {
-            if local_consts.contains_key(name) {
-                return eval_const_recursive(
-                    name,
-                    local_consts,
-                    values,
-                    const_vis,
-                    visiting,
-                    spec,
-                    source_map,
-                );
-            }
-            // Enforce crate boundary & visibility BEFORE ever reading `global_const_values`!
-            if let Some((owner_crate, orig_name, is_pub)) = const_vis.get(name) {
-                if owner_crate != &spec.name {
-                    if !spec.deps.contains(owner_crate) {
-                        return Err(span_error(
-                            PkgErrorCode::DepMissing,
-                            format!(
-                                "crate '{}' references constant '{}' from '{}' which is not declared in its dependencies",
-                                spec.name, orig_name, owner_crate
-                            ),
-                            &spec.name,
-                            expr.span,
-                            source_map,
-                            &format!(
-                                "add \"{}\" to `deps` or `[dependencies]` in {}",
-                                owner_crate,
-                                spec.manifest_path.display()
-                            ),
-                        ));
-                    }
-                    if !*is_pub {
-                        return Err(span_error(
-                            PkgErrorCode::VisibilityDenied,
-                            format!("symbol '{}' in crate '{}' is private", orig_name, owner_crate),
-                            &spec.name,
-                            expr.span,
-                            source_map,
-                            &format!("mark '{}' as `pub` in crate '{}'", orig_name, owner_crate),
-                        ));
-                    }
-                }
-                if let Some(&v) = values.get(name) {
-                    return Ok(v);
-                }
-            }
-            Err(span_error(
-                PkgErrorCode::ConstEval,
-                format!("unknown constant '{}' in const expression", name),
-                &spec.name,
-                expr.span,
-                source_map,
-                "const expressions may only reference compile-time integer constants",
-            ))
-        }
-        ExprKind::UnOp(UnOp::Neg, inner) => {
-            let v = eval_const_expr(
-                inner,
-                local_consts,
-                values,
-                const_vis,
-                visiting,
-                spec,
-                source_map,
-            )?;
-            v.checked_neg().ok_or_else(|| {
-                span_error(
-                    PkgErrorCode::ConstEval,
-                    "signed 64-bit overflow in const negation",
-                    &spec.name,
-                    expr.span,
-                    source_map,
-                    "avoid negating i64::MIN",
-                )
-            })
-        }
-        ExprKind::Cast(x, ty) => {
-            let v = eval_const_expr(
-                x,
-                local_consts,
-                values,
-                const_vis,
-                visiting,
-                spec,
-                source_map,
-            )?;
-            match ty.int_bounds() {
-                Some((lo, hi)) if (lo..=hi).contains(&i128::from(v)) => Ok(v),
-                _ => Err(span_error(
-                    PkgErrorCode::ConstEval,
-                    format!("cast of constant {} to {} is not value-preserving", v, ty.display()),
-                    &spec.name,
-                    expr.span,
-                    source_map,
-                    "cast only to an integer type that holds the value",
-                )),
-            }
-        }
-        ExprKind::BinOp(op, l, r) => {
-            let lv = eval_const_expr(
-                l,
-                local_consts,
-                values,
-                const_vis,
-                visiting,
-                spec,
-                source_map,
-            )?;
-            let rv = eval_const_expr(
-                r,
-                local_consts,
-                values,
-                const_vis,
-                visiting,
-                spec,
-                source_map,
-            )?;
-            let res = match op {
-                BinOp::Add => lv.checked_add(rv),
-                BinOp::Sub => lv.checked_sub(rv),
-                BinOp::Mul => lv.checked_mul(rv),
-                BinOp::Div => {
-                    if rv == 0 {
-                        None
-                    } else {
-                        lv.checked_div(rv)
-                    }
-                }
-                BinOp::Mod => {
-                    if rv == 0 {
-                        None
-                    } else {
-                        lv.checked_rem(rv)
-                    }
-                }
-                BinOp::BitAnd => Some(lv & rv),
-                BinOp::BitOr => Some(lv | rv),
-                BinOp::BitXor => Some(lv ^ rv),
-                BinOp::Shl => u32::try_from(rv)
-                    .ok()
-                    .and_then(|s| if s < 64 { lv.checked_shl(s) } else { None }),
-                BinOp::Shr => u32::try_from(rv)
-                    .ok()
-                    .and_then(|s| if s < 64 { lv.checked_shr(s) } else { None }),
-                _ => None,
-            };
-            res.ok_or_else(|| {
-                span_error(
-                    PkgErrorCode::ConstEval,
-                    format!(
-                        "checked arithmetic failure in const expression ({} {} {})",
-                        lv,
-                        op.sym(),
-                        rv
-                    ),
-                    &spec.name,
-                    expr.span,
-                    source_map,
-                    "avoid overflow, division by zero, or invalid shifts in const expressions",
-                )
-            })
-        }
-        _ => Err(span_error(
-            PkgErrorCode::ConstEval,
-            format!("unsupported expression '{}' in integer const", expr.to_source()),
-            &spec.name,
-            expr.span,
-            source_map,
-            "use integer literals, other integer consts, and checked arithmetic operators",
-        )),
+    enum Work<'a> {
+        Eval(&'a Expr),
+        ApplyNeg(Span),
+        ApplyCast(&'a Type, Span),
+        ApplyBin(BinOp, Span),
     }
+
+    let mut work = vec![Work::Eval(root)];
+    let mut vals: Vec<i64> = Vec::new();
+
+    while let Some(step) = work.pop() {
+        match step {
+            Work::Eval(expr) => match &expr.kind {
+                ExprKind::Int(n) => vals.push(*n),
+                ExprKind::Var(name) => {
+                    if let Some((owner_crate, orig_name, is_pub)) = const_vis.get(name) {
+                        if owner_crate != &spec.name {
+                            if !spec.deps.contains(owner_crate) {
+                                return Err(span_error(
+                                    PkgErrorCode::DepMissing,
+                                    format!(
+                                        "crate '{}' references constant '{}' from '{}' which is not declared in its dependencies",
+                                        spec.name, orig_name, owner_crate
+                                    ),
+                                    &spec.name,
+                                    expr.span,
+                                    source_map,
+                                    &format!(
+                                        "add \"{}\" to `deps` or `[dependencies]` in {}",
+                                        owner_crate,
+                                        spec.manifest_path.display()
+                                    ),
+                                ));
+                            }
+                            if !*is_pub {
+                                return Err(span_error(
+                                    PkgErrorCode::VisibilityDenied,
+                                    format!(
+                                        "symbol '{}' in crate '{}' is private",
+                                        orig_name, owner_crate
+                                    ),
+                                    &spec.name,
+                                    expr.span,
+                                    source_map,
+                                    &format!(
+                                        "mark '{}' as `pub` in crate '{}'",
+                                        orig_name, owner_crate
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(&v) = values.get(name) {
+                        vals.push(v);
+                    } else {
+                        return Err(span_error(
+                            PkgErrorCode::ConstEval,
+                            format!("unknown constant '{}' in const expression", name),
+                            &spec.name,
+                            expr.span,
+                            source_map,
+                            "const expressions may only reference compile-time integer constants",
+                        ));
+                    }
+                }
+                ExprKind::UnOp(UnOp::Neg, inner) => {
+                    work.push(Work::ApplyNeg(expr.span));
+                    work.push(Work::Eval(inner));
+                }
+                ExprKind::Cast(x, ty) => {
+                    work.push(Work::ApplyCast(ty, expr.span));
+                    work.push(Work::Eval(x));
+                }
+                ExprKind::BinOp(op, l, r) => {
+                    work.push(Work::ApplyBin(*op, expr.span));
+                    work.push(Work::Eval(r));
+                    work.push(Work::Eval(l));
+                }
+                _ => {
+                    return Err(span_error(
+                        PkgErrorCode::ConstEval,
+                        format!(
+                            "unsupported expression '{}' in integer const",
+                            expr.to_source()
+                        ),
+                        &spec.name,
+                        expr.span,
+                        source_map,
+                        "use integer literals, other integer consts, and checked arithmetic operators",
+                    ));
+                }
+            },
+            Work::ApplyNeg(span) => {
+                let v = vals.pop().unwrap_or(0);
+                let res = v.checked_neg().ok_or_else(|| {
+                    span_error(
+                        PkgErrorCode::ConstEval,
+                        "signed 64-bit overflow in const negation",
+                        &spec.name,
+                        span,
+                        source_map,
+                        "avoid negating i64::MIN",
+                    )
+                })?;
+                vals.push(res);
+            }
+            Work::ApplyCast(ty, span) => {
+                let v = vals.pop().unwrap_or(0);
+                match ty.int_bounds() {
+                    Some((lo, hi)) if (lo..=hi).contains(&i128::from(v)) => vals.push(v),
+                    _ => {
+                        return Err(span_error(
+                            PkgErrorCode::ConstEval,
+                            format!(
+                                "cast of constant {} to {} is not value-preserving",
+                                v,
+                                ty.display()
+                            ),
+                            &spec.name,
+                            span,
+                            source_map,
+                            "cast only to an integer type that holds the value",
+                        ));
+                    }
+                }
+            }
+            Work::ApplyBin(op, span) => {
+                let rv = vals.pop().unwrap_or(0);
+                let lv = vals.pop().unwrap_or(0);
+                let res = match op {
+                    BinOp::Add => lv.checked_add(rv),
+                    BinOp::Sub => lv.checked_sub(rv),
+                    BinOp::Mul => lv.checked_mul(rv),
+                    BinOp::Div => {
+                        if rv == 0 {
+                            None
+                        } else {
+                            lv.checked_div(rv)
+                        }
+                    }
+                    BinOp::Mod => {
+                        if rv == 0 {
+                            None
+                        } else {
+                            lv.checked_rem(rv)
+                        }
+                    }
+                    BinOp::BitAnd => Some(lv & rv),
+                    BinOp::BitOr => Some(lv | rv),
+                    BinOp::BitXor => Some(lv ^ rv),
+                    BinOp::Shl => u32::try_from(rv)
+                        .ok()
+                        .and_then(|s| if s < 64 { lv.checked_shl(s) } else { None }),
+                    BinOp::Shr => u32::try_from(rv)
+                        .ok()
+                        .and_then(|s| if s < 64 { lv.checked_shr(s) } else { None }),
+                    _ => None,
+                };
+                let val = res.ok_or_else(|| {
+                    span_error(
+                        PkgErrorCode::ConstEval,
+                        format!(
+                            "checked arithmetic failure in const expression ({} {} {})",
+                            lv,
+                            op.sym(),
+                            rv
+                        ),
+                        &spec.name,
+                        span,
+                        source_map,
+                        "avoid overflow, division by zero, or invalid shifts in const expressions",
+                    )
+                })?;
+                vals.push(val);
+            }
+        }
+    }
+    Ok(vals.pop().unwrap_or(0))
 }
 
 fn check_type_visibility_for_pub(
@@ -5171,33 +5307,29 @@ fn check_expr_visibility_for_pub(
             }
             Ok(())
         }
-        ExprKind::BinOp(_, l, r) => {
-            check_expr_visibility_for_pub(
-                l,
-                bound_locals,
-                pub_item_name,
-                pub_item_kind,
-                err_span,
-                spec,
-                local,
-                type_vis,
-                const_vis,
-                fn_vis,
-                source_map,
-            )?;
-            check_expr_visibility_for_pub(
-                r,
-                bound_locals,
-                pub_item_name,
-                pub_item_kind,
-                err_span,
-                spec,
-                local,
-                type_vis,
-                const_vis,
-                fn_vis,
-                source_map,
-            )
+        ExprKind::BinOp(_, _, _) => {
+            let mut stack = vec![expr];
+            while let Some(cur) = stack.pop() {
+                if let ExprKind::BinOp(_, l, r) = &cur.kind {
+                    stack.push(r);
+                    stack.push(l);
+                } else {
+                    check_expr_visibility_for_pub(
+                        cur,
+                        bound_locals,
+                        pub_item_name,
+                        pub_item_kind,
+                        err_span,
+                        spec,
+                        local,
+                        type_vis,
+                        const_vis,
+                        fn_vis,
+                        source_map,
+                    )?;
+                }
+            }
+            Ok(())
         }
         ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) => check_expr_visibility_for_pub(
             x,
@@ -6058,6 +6190,7 @@ fn build_verify_program(
     word_ast::resolve_surface(&mut prog).map_err(|msg| {
         PkgError::new(PkgErrorCode::UnresolvedSymbol, msg).with_crate(target_crate)
     })?;
+    opaque::check_resolved_program(&prog, &own_program.extern_fns, target_crate, source_map)?;
     check_resolved_pub_contract_calls(&prog, target_crate, source_map)?;
 
     Ok(prog)
@@ -6178,7 +6311,26 @@ fn check_resolved_expr_pub_calls(
             }
             Ok(())
         }
-        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+        ExprKind::BinOp(_, _, _) => {
+            let mut stack = vec![expr];
+            while let Some(cur) = stack.pop() {
+                if let ExprKind::BinOp(_, l, r) = &cur.kind {
+                    stack.push(r);
+                    stack.push(l);
+                } else {
+                    check_resolved_expr_pub_calls(
+                        cur,
+                        crate_name,
+                        item_kind,
+                        item_name,
+                        fn_vis,
+                        source_map,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        ExprKind::Index(l, r) => {
             check_resolved_expr_pub_calls(l, crate_name, item_kind, item_name, fn_vis, source_map)?;
             check_resolved_expr_pub_calls(r, crate_name, item_kind, item_name, fn_vis, source_map)
         }
@@ -6331,9 +6483,18 @@ fn rename_callee_in_expr(expr: &mut Expr, old_name: &str, new_name: &str) {
                 rename_callee_in_expr(a, old_name, new_name);
             }
         }
-        ExprKind::BinOp(_, l, r) => {
-            rename_callee_in_expr(l, old_name, new_name);
-            rename_callee_in_expr(r, old_name, new_name);
+        ExprKind::BinOp(_, _, _) => {
+            let mut stack: Vec<&mut Expr> = vec![expr];
+            while let Some(cur) = stack.pop() {
+                if matches!(&cur.kind, ExprKind::BinOp(_, _, _)) {
+                    if let ExprKind::BinOp(_, l, r) = &mut cur.kind {
+                        stack.push(r.as_mut());
+                        stack.push(l.as_mut());
+                    }
+                } else {
+                    rename_callee_in_expr(cur, old_name, new_name);
+                }
+            }
         }
         ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) | ExprKind::Cast(x, _) => {
             rename_callee_in_expr(x, old_name, new_name);

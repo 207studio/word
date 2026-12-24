@@ -5,19 +5,27 @@ use std::process;
 use std::time::Instant;
 
 use word_ast::ast;
-use word_hash::{contract_hash, proof_unit_hash, ProofCache};
+use word_hash::{contract_hash, proof_unit_hash};
 use word_pkg::graph::WorkspaceGraph;
 use word_pkg::resolve::ResolvedWorkspace;
-use word_verify::Verifier;
 
 use crate::json::{
     diag_to_json, emit_error, emit_human_diag, emit_pkg_error, extract_line_col, json_str,
     json_str_array,
 };
-use crate::pipeline;
-use crate::ws::{default_jobs, verify_workspace_crates, ALL_TARGETS, ALL_TARGETS_LIST};
+use crate::link;
 use crate::load;
+use crate::single;
+use crate::ws::{default_jobs, verify_workspace_crates, ALL_TARGETS, ALL_TARGETS_LIST};
 use crate::{load_program_with_imports, LoadError};
+
+fn next_char_offset(src: &str, i: usize) -> usize {
+    if i >= src.len() {
+        src.len()
+    } else {
+        i + src[i..].chars().next().map_or(1, char::len_utf8)
+    }
+}
 
 /// Advances past `//` line comments, `/* ... */` block comments, `"""..."""` multiline strings,
 /// `"..."` strings, and `'...'` char literals.
@@ -133,16 +141,78 @@ fn parse_ident(s: &str) -> String {
         .collect()
 }
 
-fn scan_statement_end(bytes: &[u8], start: usize) -> usize {
-    let mut j = start;
+fn is_top_level_decl_start(src: &str, pos: usize) -> bool {
+    if pos >= src.len() || !src.is_char_boundary(pos) {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let rem = &src[pos..];
+    if starts_with_word_kw(rem, "pub") {
+        let next = skip_ws_and_comments(bytes, pos + 3);
+        return next > pos + 3 && is_top_level_decl_start_after_pub(src, next);
+    }
+    is_top_level_decl_start_after_pub(src, pos)
+}
+
+fn is_top_level_decl_start_after_pub(src: &str, pos: usize) -> bool {
+    if pos >= src.len() || !src.is_char_boundary(pos) {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let rem = &src[pos..];
+    if starts_with_word_kw(rem, "opaque") {
+        let next = skip_ws_and_comments(bytes, pos + 6);
+        return next > pos + 6
+            && next < src.len()
+            && starts_with_word_kw(&src[next..], "struct");
+    }
+    if starts_with_word_kw(rem, "extern") {
+        let next = skip_ws_and_comments(bytes, pos + 6);
+        return next > pos + 6
+            && next < src.len()
+            && (bytes[next] == b'"' || starts_with_word_kw(&src[next..], "fn"));
+    }
+    starts_with_word_kw(rem, "fn")
+        || starts_with_word_kw(rem, "struct")
+        || starts_with_word_kw(rem, "enum")
+        || starts_with_word_kw(rem, "iface")
+        || starts_with_word_kw(rem, "impl")
+        || starts_with_word_kw(rem, "drop")
+        || starts_with_word_kw(rem, "const")
+        || starts_with_word_kw(rem, "resource")
+        || starts_with_word_kw(rem, "type")
+        || starts_with_word_kw(rem, "use")
+        || starts_with_word_kw(rem, "import")
+}
+
+fn scan_statement_end(src: &str, start: usize, kw_len: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut j = (start + kw_len).min(bytes.len());
     let mut paren = 0i32;
     let mut bracket = 0i32;
     let mut brace = 0i32;
+    let mut last_code = j;
     while j < bytes.len() {
         let sk = skip_non_code(bytes, j);
         if sk != j {
+            let is_lit = matches!(bytes[j], b'"' | b'\'');
             j = sk;
+            if is_lit {
+                last_code = j;
+            }
             continue;
+        }
+        if bytes[j].is_ascii_whitespace() {
+            j += 1;
+            continue;
+        }
+        if paren <= 0 && bracket <= 0 && brace <= 0 {
+            if bytes[j] == b';' {
+                return j + 1;
+            }
+            if is_top_level_decl_start(src, j) {
+                return last_code;
+            }
         }
         match bytes[j] {
             b'(' => paren += 1,
@@ -151,13 +221,12 @@ fn scan_statement_end(bytes: &[u8], start: usize) -> usize {
             b']' => bracket -= 1,
             b'{' => brace += 1,
             b'}' => brace -= 1,
-            b';' if paren <= 0 && bracket <= 0 && brace <= 0 => return j + 1,
-            b'\n' if paren <= 0 && bracket <= 0 && brace <= 0 => return j,
             _ => {}
         }
-        j += 1;
+        j = next_char_offset(src, j);
+        last_code = j;
     }
-    bytes.len()
+    last_code
 }
 
 fn scan_item_end(src: &str, start: usize) -> usize {
@@ -183,11 +252,13 @@ fn scan_item_end(src: &str, start: usize) -> usize {
             b'}' => {
                 depth -= 1;
                 if seen_body && depth == 0 {
-                    let after = &src[skip_ws_and_comments(bytes, j + 1)..];
+                    let after_pos = skip_ws_and_comments(bytes, j + 1);
+                    let after = &src[after_pos..];
                     if after.starts_with('{')
                         || starts_with_word_kw(after, "req")
                         || starts_with_word_kw(after, "ens")
                         || starts_with_word_kw(after, "eff")
+                        || starts_with_word_kw(after, "dec")
                         || starts_with_word_kw(after, "decreases")
                         || starts_with_word_kw(after, "where")
                         || after.starts_with(',')
@@ -204,18 +275,61 @@ fn scan_item_end(src: &str, start: usize) -> usize {
             }
             _ => {}
         }
-        j += 1;
+        j = next_char_offset(src, j);
     }
     bytes.len()
 }
 
-/// Keys an `extern "C"` item: a definition shares the `fn:` namespace, a single
-/// declaration is `extern:<name>`, and a block is one unit keyed by its ordinal.
-fn extern_decl_unit(src: &str, start: usize, item: &str, blocks: &mut usize) -> (String, usize) {
+fn extract_impl_method_names(src: &str, open_brace: usize, end: usize) -> Vec<String> {
     let bytes = src.as_bytes();
-    let item_start = start + src[start..].find(item).unwrap_or(0);
-    let abi_start = skip_ws_and_comments(bytes, item_start + "extern".len());
-    let after_abi = skip_ws_and_comments(bytes, skip_non_code(bytes, abi_start));
+    let limit = end.min(bytes.len());
+    let mut j = open_brace;
+    let mut depth = 0i32;
+    let mut methods = BTreeSet::new();
+    while j < limit {
+        let sk = skip_non_code(bytes, j);
+        if sk != j {
+            j = sk;
+            continue;
+        }
+        if bytes[j].is_ascii_whitespace() {
+            j += 1;
+            continue;
+        }
+        if bytes[j] == b'{' {
+            depth += 1;
+            j += 1;
+            continue;
+        }
+        if bytes[j] == b'}' {
+            depth -= 1;
+            j += 1;
+            continue;
+        }
+        if depth == 1 && starts_with_word_kw(&src[j..limit], "fn") {
+            let name_pos = skip_ws_and_comments(bytes, j + 2);
+            if name_pos < limit {
+                let name = parse_ident(&src[name_pos..limit]);
+                if !name.is_empty() {
+                    methods.insert(name);
+                }
+            }
+            j += 2;
+            continue;
+        }
+        j = next_char_offset(src, j);
+    }
+    methods.into_iter().collect()
+}
+
+fn extern_decl_unit(src: &str, start: usize, extern_pos: usize, blocks: &mut usize) -> (String, usize) {
+    let bytes = src.as_bytes();
+    let abi_start = skip_ws_and_comments(bytes, extern_pos + "extern".len());
+    let after_abi = if abi_start < bytes.len() && bytes[abi_start] == b'"' {
+        skip_ws_and_comments(bytes, skip_non_code(bytes, abi_start))
+    } else {
+        abi_start
+    };
     let rest = &src[after_abi..];
     if rest.starts_with('{') {
         let mut j = after_abi;
@@ -235,13 +349,18 @@ fn extern_decl_unit(src: &str, start: usize, item: &str, blocks: &mut usize) -> 
                     break;
                 }
             }
-            j += 1;
+            j = next_char_offset(src, j);
         }
         let key = format!("extern:block#{}", *blocks);
         *blocks += 1;
         return (key, j);
     }
-    let name = parse_ident(rest.strip_prefix("fn").unwrap_or(rest).trim_start());
+    let name_pos = if starts_with_word_kw(rest, "fn") {
+        skip_ws_and_comments(bytes, after_abi + 2)
+    } else {
+        after_abi
+    };
+    let name = parse_ident(&src[name_pos..]);
     let end = scan_item_end(src, start);
     let is_definition = src[..end].ends_with('}');
     let kind = if is_definition { "fn" } else { "extern" };
@@ -250,15 +369,24 @@ fn extern_decl_unit(src: &str, start: usize, item: &str, blocks: &mut usize) -> 
 
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDecls {
-    /// Deterministic map of declaration key -> exact source block.
-    /// Keys: `fn:<name>`, `struct:<name>`, `enum:<name>`, `resource:<name>`, `const:<name>`,
-    /// `type:<name>`, `drop:<type>`, `extern:<name>`, `extern:block#<n>`
     pub decls: BTreeMap<String, String>,
-    /// Ordered unique `use` / `import` header lines.
+    pub spans: BTreeMap<String, (usize, usize)>,
     pub headers: BTreeSet<String>,
+    pub header_spans: Vec<(String, usize, usize)>,
 }
 
-/// Extracts all top-level WORD declarations (including `pub` items) deterministically.
+fn decl_start_with_indent(bytes: &[u8], k: usize) -> usize {
+    let mut s = k;
+    while s > 0 && (bytes[s - 1] == b' ' || bytes[s - 1] == b'\t') {
+        s -= 1;
+    }
+    if s == 0 || bytes[s - 1] == b'\n' {
+        s
+    } else {
+        k
+    }
+}
+
 pub fn extract_all_decls(src: &str) -> ExtractedDecls {
     let mut out = ExtractedDecls::default();
     let bytes = src.as_bytes();
@@ -266,86 +394,81 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
     let mut extern_blocks = 0usize;
 
     while i < bytes.len() {
+        i = skip_ws_and_comments(bytes, i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b';' {
+            i += 1;
+            continue;
+        }
         let sk = skip_non_code(bytes, i);
         if sk != i {
             i = sk;
             continue;
         }
 
-        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
-        if !at_line_start {
-            i += 1;
-            continue;
-        }
-
-        // Allow leading spaces/tabs on top-level lines
-        let line_start = i;
-        let mut k = i;
-        while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-            k += 1;
-        }
-        if k >= bytes.len() {
-            break;
-        }
-        let sk2 = skip_non_code(bytes, k);
-        if sk2 != k {
-            i = sk2;
-            continue;
-        }
-
+        let k = i;
+        let item_start = decl_start_with_indent(bytes, k);
         let slice = &src[k..];
+
         if starts_with_word_kw(slice, "use") || starts_with_word_kw(slice, "import") {
-            let end = scan_statement_end(bytes, k);
-            let line = src[line_start..end].trim().to_string();
+            let kw_len = if starts_with_word_kw(slice, "use") { 3 } else { 6 };
+            let end = scan_statement_end(src, k, kw_len);
+            let line = src[item_start..end].trim().to_string();
             if !line.is_empty() {
-                out.headers.insert(line);
+                out.headers.insert(line.clone());
+                out.header_spans.push((line, item_start, end));
             }
-            i = end;
+            i = end.max(k + kw_len);
             continue;
         }
 
-        let after_pub = if let Some(rest) = slice.strip_prefix("pub") {
-            let trimmed = rest.trim_start_matches([' ', '\t']);
-            if trimmed.len() < rest.len() {
-                trimmed
+        let after_pub_pos = if starts_with_word_kw(slice, "pub") {
+            let p = skip_ws_and_comments(bytes, k + 3);
+            if p > k + 3 && p < bytes.len() {
+                p
             } else {
-                slice
+                k
             }
         } else {
-            slice
+            k
         };
+        let after_pub = &src[after_pub_pos..];
 
         if starts_with_word_kw(after_pub, "extern") {
-            let (key, end) = extern_decl_unit(src, k, after_pub, &mut extern_blocks);
-            out.decls.insert(key, src[line_start..end].to_string());
-            i = end;
+            let (key, end) = extern_decl_unit(src, k, after_pub_pos, &mut extern_blocks);
+            out.decls.insert(key.clone(), src[item_start..end].to_string());
+            out.spans.insert(key, (item_start, end));
+            i = end.max(after_pub_pos + 6);
             continue;
         }
 
         if starts_with_word_kw(after_pub, "drop") {
-            let mut rest = after_pub[4..].trim_start();
-            if rest.starts_with('<') {
+            let mut p = skip_ws_and_comments(bytes, after_pub_pos + 4);
+            if p < bytes.len() && bytes[p] == b'<' {
                 let mut d = 0usize;
-                let mut pos = 0usize;
-                for (idx, ch) in rest.char_indices() {
-                    if ch == '<' {
+                while p < bytes.len() {
+                    if bytes[p] == b'<' {
                         d += 1;
-                    } else if ch == '>' {
+                    } else if bytes[p] == b'>' {
                         d -= 1;
                         if d == 0 {
-                            pos = idx + 1;
+                            p += 1;
                             break;
                         }
                     }
+                    p = next_char_offset(src, p);
                 }
-                rest = rest[pos..].trim_start();
+                p = skip_ws_and_comments(bytes, p);
             }
-            let name = parse_ident(rest);
+            let name = parse_ident(&src[p..]);
             if !name.is_empty() {
                 let end = scan_item_end(src, k);
-                out.decls
-                    .insert(format!("drop:{}", name), src[line_start..end].to_string());
-                i = end;
+                let key = format!("drop:{}", name);
+                out.decls.insert(key.clone(), src[item_start..end].to_string());
+                out.spans.insert(key, (item_start, end));
+                i = end.max(p + name.len());
                 continue;
             }
         }
@@ -375,13 +498,23 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
                         break;
                     }
                 }
-                j += 1;
+                j = next_char_offset(src, j);
             }
             let norm_header = src[k..header_end]
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let mut key = format!("impl:{}", norm_header);
+            let methods = if started {
+                extract_impl_method_names(src, header_end, end)
+            } else {
+                Vec::new()
+            };
+            let base_key = if methods.is_empty() {
+                format!("impl:{}", norm_header)
+            } else {
+                format!("impl:{}::{}", norm_header, methods.join(","))
+            };
+            let mut key = base_key;
             if out.decls.contains_key(&key) {
                 let mut n = 2usize;
                 while out.decls.contains_key(&format!("{}#{}", key, n)) {
@@ -389,38 +522,55 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
                 }
                 key = format!("{}#{}", key, n);
             }
-            out.decls.insert(key, src[line_start..end].to_string());
-            i = end;
+            out.decls.insert(key.clone(), src[item_start..end].to_string());
+            out.spans.insert(key, (item_start, end));
+            i = end.max(after_pub_pos + 4);
             continue;
         }
 
-        let after_opaque = if let Some(rest) = after_pub.strip_prefix("opaque") {
-            let trimmed = rest.trim_start_matches([' ', '\t']);
-            if trimmed.len() < rest.len() {
-                trimmed
+        let after_opaque_pos = if starts_with_word_kw(after_pub, "opaque") {
+            let p = skip_ws_and_comments(bytes, after_pub_pos + 6);
+            if p > after_pub_pos + 6 && p < bytes.len() && starts_with_word_kw(&src[p..], "struct")
+            {
+                p
             } else {
-                after_pub
+                after_pub_pos
             }
         } else {
-            after_pub
+            after_pub_pos
         };
+        let after_opaque = &src[after_opaque_pos..];
 
-        if let Some(rest) = after_pub.strip_prefix("fn ") {
-            let name = parse_ident(rest.trim_start());
+        if starts_with_word_kw(after_pub, "fn") {
+            let name_pos = skip_ws_and_comments(bytes, after_pub_pos + 2);
+            let name = if name_pos > after_pub_pos + 2 && name_pos < bytes.len() {
+                parse_ident(&src[name_pos..])
+            } else {
+                String::new()
+            };
             if !name.is_empty() {
                 let end = scan_item_end(src, k);
-                out.decls
-                    .insert(format!("fn:{}", name), src[line_start..end].to_string());
-                i = end;
+                let key = format!("fn:{}", name);
+                out.decls.insert(key.clone(), src[item_start..end].to_string());
+                out.spans.insert(key, (item_start, end));
+                i = end.max(name_pos + name.len());
                 continue;
             }
-        } else if let Some((kind_tag, rest)) = after_opaque
-            .strip_prefix("struct ")
-            .map(|r| ("struct", r))
-            .or_else(|| after_pub.strip_prefix("enum ").map(|r| ("enum", r)))
-            .or_else(|| after_pub.strip_prefix("iface ").map(|r| ("iface", r)))
-        {
-            let name = parse_ident(rest.trim_start());
+        } else if let Some((kind_tag, kw_pos, kw_len)) = if starts_with_word_kw(after_opaque, "struct") {
+            Some(("struct", after_opaque_pos, 6usize))
+        } else if starts_with_word_kw(after_pub, "enum") {
+            Some(("enum", after_pub_pos, 4usize))
+        } else if starts_with_word_kw(after_pub, "iface") {
+            Some(("iface", after_pub_pos, 5usize))
+        } else {
+            None
+        } {
+            let name_pos = skip_ws_and_comments(bytes, kw_pos + kw_len);
+            let name = if name_pos > kw_pos + kw_len && name_pos < bytes.len() {
+                parse_ident(&src[name_pos..])
+            } else {
+                String::new()
+            };
             if !name.is_empty() {
                 let mut j = k;
                 let mut depth = 0i32;
@@ -442,7 +592,7 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
                             break;
                         }
                     }
-                    j += 1;
+                    j = next_char_offset(src, j);
                 }
                 if kind_tag == "struct" {
                     let mut p = skip_ws_and_comments(bytes, end);
@@ -450,19 +600,23 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
                         && (starts_with_word_kw(&src[p..], "inv")
                             || starts_with_word_kw(&src[p..], "model"))
                     {
-                        let kw_len = if starts_with_word_kw(&src[p..], "inv") {
+                        let kw_len2 = if starts_with_word_kw(&src[p..], "inv") {
                             3
                         } else {
                             5
                         };
-                        let mut q = p + kw_len;
+                        let mut q = p + kw_len2;
                         let mut d_paren = 0i32;
                         let mut d_brace = 0i32;
                         let mut last_code = q;
                         while q < bytes.len() {
                             let sk3 = skip_non_code(bytes, q);
                             if sk3 != q {
+                                let is_lit = matches!(bytes[q], b'"' | b'\'');
                                 q = sk3;
+                                if is_lit {
+                                    last_code = q;
+                                }
                                 continue;
                             }
                             if bytes[q].is_ascii_whitespace() {
@@ -473,21 +627,7 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
                                 let rem = &src[q..];
                                 let is_next_clause = starts_with_word_kw(rem, "inv")
                                     || starts_with_word_kw(rem, "model");
-                                let is_top_decl = starts_with_word_kw(rem, "pub")
-                                    || starts_with_word_kw(rem, "opaque")
-                                    || starts_with_word_kw(rem, "fn")
-                                    || starts_with_word_kw(rem, "struct")
-                                    || starts_with_word_kw(rem, "enum")
-                                    || starts_with_word_kw(rem, "iface")
-                                    || starts_with_word_kw(rem, "impl")
-                                    || starts_with_word_kw(rem, "drop")
-                                    || starts_with_word_kw(rem, "const")
-                                    || starts_with_word_kw(rem, "resource")
-                                    || starts_with_word_kw(rem, "type")
-                                    || starts_with_word_kw(rem, "extern")
-                                    || starts_with_word_kw(rem, "use")
-                                    || starts_with_word_kw(rem, "import");
-                                if is_next_clause || is_top_decl {
+                                if is_next_clause || is_top_level_decl_start(src, q) {
                                     break;
                                 }
                             }
@@ -498,39 +638,45 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
                                 b'}' => d_brace = (d_brace - 1).max(0),
                                 _ => {}
                             }
-                            q += 1;
+                            q = next_char_offset(src, q);
                             last_code = q;
                         }
                         end = last_code;
                         p = skip_ws_and_comments(bytes, end);
                     }
                 }
-                out.decls.insert(
-                    format!("{}:{}", kind_tag, name),
-                    src[line_start..end].to_string(),
-                );
-                i = end;
+                let key = format!("{}:{}", kind_tag, name);
+                out.decls.insert(key.clone(), src[item_start..end].to_string());
+                out.spans.insert(key, (item_start, end));
+                i = end.max(name_pos + name.len());
                 continue;
             }
-        } else if let Some((kind_tag, rest)) = after_pub
-            .strip_prefix("const ")
-            .map(|r| ("const", r))
-            .or_else(|| after_pub.strip_prefix("resource ").map(|r| ("resource", r)))
-            .or_else(|| after_pub.strip_prefix("type ").map(|r| ("type", r)))
-        {
-            let name = parse_ident(rest.trim_start());
+        } else if let Some((kind_tag, kw_len)) = if starts_with_word_kw(after_pub, "const") {
+            Some(("const", 5usize))
+        } else if starts_with_word_kw(after_pub, "resource") {
+            Some(("resource", 8usize))
+        } else if starts_with_word_kw(after_pub, "type") {
+            Some(("type", 4usize))
+        } else {
+            None
+        } {
+            let name_pos = skip_ws_and_comments(bytes, after_pub_pos + kw_len);
+            let name = if name_pos > after_pub_pos + kw_len && name_pos < bytes.len() {
+                parse_ident(&src[name_pos..])
+            } else {
+                String::new()
+            };
             if !name.is_empty() {
-                let end = scan_statement_end(bytes, k);
-                out.decls.insert(
-                    format!("{}:{}", kind_tag, name),
-                    src[line_start..end].to_string(),
-                );
-                i = end;
+                let end = scan_statement_end(src, after_pub_pos, kw_len);
+                let key = format!("{}:{}", kind_tag, name);
+                out.decls.insert(key.clone(), src[item_start..end].to_string());
+                out.spans.insert(key, (item_start, end));
+                i = end.max(name_pos + name.len());
                 continue;
             }
         }
 
-        i += 1;
+        i = next_char_offset(src, i);
     }
 
     out
@@ -549,7 +695,6 @@ pub struct WordSourceMergeResult {
     pub conflicts: Vec<String>,
 }
 
-/// Deterministic declaration-level 3-way merge on raw WORD source text.
 pub fn three_way_merge_word_source(
     base_src: &str,
     a_src: &str,
@@ -591,7 +736,6 @@ pub fn three_way_merge_word_source(
     let mut merged_src = base_src.to_string();
 
     if conflicts.is_empty() {
-        // Merge `use` / `import` header additions & deletions cleanly.
         let mut added_headers: BTreeSet<String> = BTreeSet::new();
         let mut removed_headers: BTreeSet<String> = BTreeSet::new();
         for h in ext_a.headers.difference(&ext_base.headers) {
@@ -610,22 +754,56 @@ pub fn three_way_merge_word_source(
                 removed_headers.insert(h.clone());
             }
         }
+
+        let mut span_edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut new_fn_decls: Vec<String> = Vec::new();
+        let mut new_other_decls: Vec<String> = Vec::new();
+
         if !removed_headers.is_empty() {
-            let mut removed_set: BTreeSet<&str> =
-                removed_headers.iter().map(|h| h.trim()).collect();
-            let trailing_nl = merged_src.ends_with('\n');
-            let mut kept_lines: Vec<&str> = Vec::new();
-            for line in merged_src.lines() {
-                if removed_set.remove(line.trim()) {
-                    continue;
+            let mut rem_left = removed_headers.clone();
+            let base_bytes = base_src.as_bytes();
+            for (h_text, hs, he) in &ext_base.header_spans {
+                if rem_left.remove(h_text) {
+                    let mut del_end = *he;
+                    if del_end < base_bytes.len() && base_bytes[del_end] == b'\r' {
+                        del_end += 1;
+                    }
+                    if del_end < base_bytes.len() && base_bytes[del_end] == b'\n' {
+                        del_end += 1;
+                    }
+                    span_edits.push((*hs, del_end, String::new()));
                 }
-                kept_lines.push(line);
-            }
-            merged_src = kept_lines.join("\n");
-            if trailing_nl && !merged_src.is_empty() {
-                merged_src.push('\n');
             }
         }
+
+        let mut collect_branch = |keys: &[String], source_map: &BTreeMap<String, String>| {
+            for key in keys {
+                if let Some(&(bs, be)) = ext_base.spans.get(key) {
+                    if let Some(new_block) = source_map.get(key) {
+                        span_edits.push((bs, be, new_block.clone()));
+                    } else {
+                        span_edits.push((bs, be, String::new()));
+                    }
+                } else if let Some(new_block) = source_map.get(key) {
+                    if key.starts_with("fn:") {
+                        new_fn_decls.push(new_block.clone());
+                    } else {
+                        new_other_decls.push(new_block.clone());
+                    }
+                }
+            }
+        };
+
+        collect_branch(&a_changed, &ext_a.decls);
+        collect_branch(&b_changed, &ext_b.decls);
+
+        span_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (s, e, repl) in span_edits {
+            if s <= e && e <= merged_src.len() {
+                merged_src.replace_range(s..e, &repl);
+            }
+        }
+
         if !added_headers.is_empty() {
             let prefix = added_headers.into_iter().collect::<Vec<_>>().join("\n");
             if merged_src.trim().is_empty() {
@@ -635,46 +813,32 @@ pub fn three_way_merge_word_source(
             }
         }
 
-        // Apply non-overlapping changes from A and B in deterministic key order.
-        let apply_changes = |src: &mut String, keys: &[String], source_map: &BTreeMap<String, String>| {
-            for key in keys {
-                let current = extract_all_decls(src);
-                if let Some(new_block) = source_map.get(key) {
-                    if let Some(old_block) = current.decls.get(key) {
-                        *src = src.replacen(old_block, new_block, 1);
-                    } else if key.starts_with("fn:") {
-                        if src.trim().is_empty() {
-                            *src = format!("{}\n", new_block);
-                        } else {
-                            *src = format!("{}\n\n{}\n", src.trim_end(), new_block);
-                        }
-                    } else {
-                        // Place new const/type/struct/enum/resource declarations right after headers!
-                        if src.trim().is_empty() {
-                            *src = format!("{}\n", new_block);
-                        } else {
-                            let insert_pos = find_after_headers_offset(src);
-                            let (head, tail) = src.split_at(insert_pos);
-                            if head.trim().is_empty() {
-                                *src = format!("{}\n\n{}\n", new_block, tail.trim_start());
-                            } else {
-                                *src = format!(
-                                    "{}\n\n{}\n\n{}\n",
-                                    head.trim_end(),
-                                    new_block,
-                                    tail.trim_start()
-                                );
-                            }
-                        }
-                    }
-                } else if let Some(old_block) = current.decls.get(key) {
-                    *src = src.replacen(old_block, "", 1);
+        for new_block in new_other_decls {
+            if merged_src.trim().is_empty() {
+                merged_src = format!("{}\n", new_block);
+            } else {
+                let insert_pos = find_after_headers_offset(&merged_src);
+                let (head, tail) = merged_src.split_at(insert_pos);
+                if head.trim().is_empty() {
+                    merged_src = format!("{}\n\n{}\n", new_block, tail.trim_start());
+                } else {
+                    merged_src = format!(
+                        "{}\n\n{}\n\n{}\n",
+                        head.trim_end(),
+                        new_block,
+                        tail.trim_start()
+                    );
                 }
             }
-        };
+        }
 
-        apply_changes(&mut merged_src, &a_changed, &ext_a.decls);
-        apply_changes(&mut merged_src, &b_changed, &ext_b.decls);
+        for new_block in new_fn_decls {
+            if merged_src.trim().is_empty() {
+                merged_src = format!("{}\n", new_block);
+            } else {
+                merged_src = format!("{}\n\n{}\n", merged_src.trim_end(), new_block);
+            }
+        }
     }
 
     WordSourceMergeResult {
@@ -684,34 +848,8 @@ pub fn three_way_merge_word_source(
 }
 
 fn find_after_headers_offset(src: &str) -> usize {
-    let bytes = src.as_bytes();
-    let mut i = 0usize;
-    let mut last_header_end = 0usize;
-    while i < bytes.len() {
-        let sk = skip_non_code(bytes, i);
-        if sk != i {
-            i = sk;
-            continue;
-        }
-        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
-        if at_line_start {
-            let mut k = i;
-            while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
-                k += 1;
-            }
-            if k < bytes.len() {
-                let sl = &src[k..];
-                if starts_with_word_kw(sl, "use") || starts_with_word_kw(sl, "import") {
-                    let end = scan_statement_end(bytes, k);
-                    last_header_end = end;
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    last_header_end
+    let ext = extract_all_decls(src);
+    ext.header_spans.iter().map(|(_, _, e)| *e).max().unwrap_or(0)
 }
 
 fn map_program_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
@@ -760,7 +898,20 @@ fn handle_load_error(err: LoadError, file: &str, agent_fmt: bool) -> ! {
     }
 }
 
-/// Single-file `wordc parallel-check` and `wordc parallel-merge` (100% v1 backward compatible + v2 soundness).
+fn load_single_for_parallel(file: &str, target: &str, agent_fmt: bool) -> ast::Program {
+    match load::single_file(file, target, None) {
+        Ok(Some(loaded)) => loaded.ws.crates["root"].own_program.clone(),
+        Ok(None) => match load_program_with_imports(file) {
+            Ok((p, _)) => p,
+            Err(e) => handle_load_error(e, file, agent_fmt),
+        },
+        Err(e) => {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        }
+    }
+}
+
 pub fn run_parallel_op(
     base_p: &str,
     a_p: &str,
@@ -769,18 +920,10 @@ pub fn run_parallel_op(
     agent_fmt: bool,
 ) {
     let t0 = Instant::now();
-    let (base, _) = match load_program_with_imports(base_p) {
-        Ok(p) => p,
-        Err(e) => handle_load_error(e, base_p, agent_fmt),
-    };
-    let (prog_a, _) = match load_program_with_imports(a_p) {
-        Ok(p) => p,
-        Err(e) => handle_load_error(e, a_p, agent_fmt),
-    };
-    let (prog_b, _) = match load_program_with_imports(b_p) {
-        Ok(p) => p,
-        Err(e) => handle_load_error(e, b_p, agent_fmt),
-    };
+    let target = link::host_target().unwrap_or("linux-x64");
+    let base = load_single_for_parallel(base_p, target, agent_fmt);
+    let prog_a = load_single_for_parallel(a_p, target, agent_fmt);
+    let prog_b = load_single_for_parallel(b_p, target, agent_fmt);
 
     let (base_c, base_p_h) = map_program_hashes(&base);
     let (a_c, a_p_h) = map_program_hashes(&prog_a);
@@ -895,81 +1038,49 @@ pub fn run_parallel_op(
             process::exit(4);
         }
 
-        // Immediately re-verify the merged file with WORD's SMT verifier!
-        match load_program_with_imports(out_file) {
-            Ok((mp, sm)) => {
-                let mut cache = ProofCache::load(".wordcache");
-                if mp.functions.iter().any(|f| !f.type_params.is_empty())
-                    || mp.structs.iter().any(|s| !s.type_params.is_empty())
-                    || mp.enums.iter().any(|e| !e.type_params.is_empty())
-                    || mp.drops.iter().any(|d| !d.type_params.is_empty())
-                    || !mp.iface_impls.is_empty()
-                    || !mp.ifaces.is_empty()
-                {
-                    let mut raw_resolved = mp.clone();
-                    if word_ast::resolve_surface(&mut raw_resolved).is_ok() {
-                        let (_, mod_rep) = Verifier::new(&raw_resolved)
-                            .with_sourcemap(&sm)
-                            .verify_modular_generics(&mut cache, false);
-                        if !mod_rep.diagnostics.is_empty() {
-                            if agent_fmt {
-                                let diags: Vec<String> =
-                                    mod_rep.diagnostics.iter().map(diag_to_json).collect();
-                                println!(
-                                    "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"diagnostics\": [{}]}}",
-                                    diags.join(", ")
-                                );
-                            } else {
-                                for d in &mod_rep.diagnostics {
-                                    emit_human_diag(d);
-                                }
-                            }
-                            process::exit(1);
-                        }
-                    }
-                }
-                let mp = match pipeline::monomorphize(&mp, pipeline::diag_file(&mp, out_file), "") {
-                    Ok(p) => p,
-                    Err(d) => {
-                        if agent_fmt {
-                            println!(
-                                "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"diagnostics\": [{}]}}",
-                                diag_to_json(&d)
-                            );
-                        } else {
-                            emit_human_diag(&d);
-                        }
-                        process::exit(1);
-                    }
-                };
-                let mut v = Verifier::new(&mp).with_sourcemap(&sm);
-                let rep = v.verify_program(&mut cache, false);
-                if !rep.diagnostics.is_empty() {
-                    let has_cap = rep
-                        .diagnostics
-                        .iter()
-                        .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
-                    if agent_fmt {
-                        let diags: Vec<String> = rep.diagnostics.iter().map(diag_to_json).collect();
-                        println!(
-                            "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"diagnostics\": [{}]}}",
-                            diags.join(", ")
-                        );
-                    } else {
-                        eprintln!(
-                            "MERGE VERIFICATION FAILED ({} error(s)):",
-                            rep.diagnostics.len()
-                        );
-                        for d in &rep.diagnostics {
-                            emit_human_diag(d);
-                        }
-                    }
-                    process::exit(if has_cap { 3 } else { 1 });
-                }
-                let _ = cache.save();
+        let req = single::Request {
+            file: out_file,
+            target,
+            std_dir: None,
+            use_cache: true,
+            link: false,
+            export_pub: false,
+        };
+        match single::check(&req) {
+            Ok(_) => {
                 merged_written = true;
             }
-            Err(e) => handle_load_error(e, out_file, agent_fmt),
+            Err(single::Failure::Parse(msg)) => {
+                handle_load_error(LoadError::Parse(msg), out_file, agent_fmt);
+            }
+            Err(single::Failure::Io(msg)) => {
+                handle_load_error(LoadError::Io(msg), out_file, agent_fmt);
+            }
+            Err(single::Failure::Pkg(e)) => {
+                emit_pkg_error(&e, agent_fmt);
+                process::exit(2);
+            }
+            Err(single::Failure::Rejected { diagnostics, .. }) => {
+                let has_cap = diagnostics
+                    .iter()
+                    .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
+                if agent_fmt {
+                    let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
+                    println!(
+                        "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"diagnostics\": [{}]}}",
+                        diags.join(", ")
+                    );
+                } else {
+                    eprintln!(
+                        "MERGE VERIFICATION FAILED ({} error(s)):",
+                        diagnostics.len()
+                    );
+                    for d in &diagnostics {
+                        emit_human_diag(d);
+                    }
+                }
+                process::exit(if has_cap { 3 } else { 1 });
+            }
         }
     }
 

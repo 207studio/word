@@ -196,6 +196,18 @@ impl<'a> TypeTable<'a> {
             .any(|m| self.contains_slice_or_tp(crate_name, m, depth + 1))
     }
 
+    pub(crate) fn contains_slice_of_slice(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
+        if depth > DEPTH_LIMIT {
+            return true;
+        }
+        if let Type::Slice(inner) = ty {
+            return self.contains_slice_or_tp(crate_name, inner, depth + 1);
+        }
+        self.members(crate_name, ty)
+            .iter()
+            .any(|m| self.contains_slice_of_slice(crate_name, m, depth + 1))
+    }
+
     pub(crate) fn has_linear_field(&self, crate_name: &str, name: &str) -> bool {
         self.struct_decl(crate_name, name)
             .is_some_and(|s| s.fields.iter().any(|(_, t)| t.is_linear()))
@@ -640,21 +652,30 @@ impl<'t, 'a> Pass<'t, 'a> {
                 let derived = av.from_drop && ty.as_ref().is_some_and(|t| self.contains_slice(Some(t)));
                 Val { ty, from_drop: av.from_drop, derived }
             }
-            ExprKind::BinOp(op, l, r) => {
-                let lv = self.value(l, Use::Read);
-                if matches!(op, BinOp::And | BinOp::Or) {
-                    let before = self.scopes.clone();
-                    self.value(r, Use::Read);
-                    merge_scopes(&mut self.scopes, &before);
-                } else {
-                    self.value(r, Use::Read);
+            ExprKind::BinOp(_, _, _) => {
+                let mut cur = e;
+                let mut chain = Vec::new();
+                while let ExprKind::BinOp(op, l, r) = &cur.kind {
+                    chain.push((*op, r.as_ref()));
+                    cur = l;
                 }
-                let ty = match op {
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                    | BinOp::And | BinOp::Or => Some(Type::Bool),
-                    _ => lv.ty,
-                };
-                Val::of(ty)
+                let mut lv = self.value(cur, Use::Read);
+                for (op, r) in chain.into_iter().rev() {
+                    if matches!(op, BinOp::And | BinOp::Or) {
+                        let before = self.scopes.clone();
+                        self.value(r, Use::Read);
+                        merge_scopes(&mut self.scopes, &before);
+                    } else {
+                        self.value(r, Use::Read);
+                    }
+                    let ty = match op {
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                        | BinOp::And | BinOp::Or => Some(Type::Bool),
+                        _ => lv.ty,
+                    };
+                    lv = Val::of(ty);
+                }
+                lv
             }
             ExprKind::UnOp(_, x) => {
                 let v = self.value(x, Use::Read);

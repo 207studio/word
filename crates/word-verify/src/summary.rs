@@ -24,6 +24,69 @@ pub(crate) fn place_root_var(e: &Expr) -> Option<&str> {
     }
 }
 
+pub(crate) fn collect_embedded_array_aliases(
+    e: &Expr,
+    aliases: &BTreeMap<String, BTreeSet<String>>,
+    out: &mut BTreeSet<String>,
+) {
+    let mut stack: Vec<&Expr> = vec![e];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            ExprKind::Var(v) => {
+                if aliases.contains_key(v) {
+                    out.insert(v.clone());
+                }
+            }
+            ExprKind::Call { callee, args, .. } => {
+                if callee == "slice.from_array" {
+                    if let Some(arg0) = args.first() {
+                        if let Some(fp) = field_path(arg0) {
+                            out.insert(fp);
+                        } else if let Some(root) = place_root_var(arg0) {
+                            out.insert(root.to_string());
+                        }
+                    }
+                } else if matches!(callee.as_str(), "slice.sub" | "slice.subslice" | "slice.get") {
+                    if let Some(a0) = args.first() {
+                        stack.push(a0);
+                    }
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    stack.push(v);
+                }
+            }
+            ExprKind::ArrayLit(xs) => {
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::Index(x, _)
+            | ExprKind::Try(x) => stack.push(x),
+            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
+            ExprKind::IfExpr { then_body, else_body, .. } => {
+                for body in [then_body, else_body] {
+                    if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = body.last() {
+                        stack.push(ve);
+                    }
+                }
+            }
+            ExprKind::MatchExpr { arms, .. } => {
+                for a in arms {
+                    if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = a.body.last() {
+                        stack.push(ve);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
     a == b
         || (a.len() < b.len() && b.as_bytes().get(a.len()) == Some(&b'.') && b.starts_with(a))
@@ -362,6 +425,7 @@ pub(crate) struct RoSummaryCtx<'a> {
     pub(crate) caller_crate: &'a str,
     pub(crate) structs: &'a HashMap<String, Vec<(String, Type, Option<Expr>)>>,
     pub(crate) enums: &'a HashMap<String, HashMap<String, EnumVariantDecl>>,
+    pub(crate) var_types: &'a HashMap<String, Type>,
     pub(crate) name_to_key: &'a BTreeMap<String, String>,
     pub(crate) hir_summaries: &'a word_hir::SummaryStore,
     pub(crate) fn_returns_ro_slice: &'a BTreeMap<String, bool>,
@@ -370,6 +434,59 @@ pub(crate) struct RoSummaryCtx<'a> {
 }
 
 impl<'a> RoSummaryCtx<'a> {
+    fn infer_ty(&self, e: &Expr) -> Option<Type> {
+        match &e.kind {
+            ExprKind::Int(_) => Some(Type::I64),
+            ExprKind::Float(_) => Some(Type::F64),
+            ExprKind::Bool(_) => Some(Type::Bool),
+            ExprKind::Str(_) => Some(Type::Slice(Box::new(Type::U8))),
+            ExprKind::Unit => Some(Type::Unit),
+            ExprKind::Cast(_, t) => Some(t.clone()),
+            ExprKind::Var(v) => self.var_types.get(v).cloned(),
+            ExprKind::FieldAccess(b, field) => {
+                let bt = self.infer_ty(b)?;
+                if matches!(bt, Type::Slice(_)) && field == "len" {
+                    return Some(Type::I64);
+                }
+                let sn = match &bt {
+                    Type::Struct(n) | Type::Generic { name: n, .. } => n.as_str(),
+                    _ => return None,
+                };
+                self.structs
+                    .get(sn)
+                    .and_then(|fs| fs.iter().find(|(k, _, _)| k == field).map(|(_, t, _)| t.clone()))
+            }
+            ExprKind::Index(b, _) => match self.infer_ty(b)? {
+                Type::Slice(el) | Type::Array(el, _) | Type::NamedArray(el, _) => Some(*el),
+                _ => None,
+            },
+            ExprKind::Call { callee, args, .. } => match callee.as_str() {
+                "slice.len" => Some(Type::I64),
+                "slice.load_u8" => Some(Type::U8),
+                "slice.from_str" => Some(Type::Slice(Box::new(Type::U8))),
+                "slice.get" => match self.infer_ty(args.first()?)? {
+                    Type::Slice(el) | Type::Array(el, _) | Type::NamedArray(el, _) => Some(*el),
+                    _ => None,
+                },
+                "slice.from_array" => match self.infer_ty(args.first()?)? {
+                    Type::Array(el, _) | Type::NamedArray(el, _) | Type::Slice(el) => Some(Type::Slice(el)),
+                    _ => None,
+                },
+                "slice.sub" | "slice.subslice" => self.infer_ty(args.first()?),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn expr_is_scalar(&self, e: &Expr) -> bool {
+        if let Some(ty) = self.infer_ty(e) {
+            if !matches!(ty, Type::Infer | Type::TypeParam(_)) {
+                return !ty_may_contain_slice(&ty, self.structs, &mut Vec::new());
+            }
+        }
+        false
+    }
     pub(crate) fn scan_expr_call_ro_writes(
         &self,
         e: &Expr,
@@ -381,9 +498,10 @@ impl<'a> RoSummaryCtx<'a> {
                 for a in args {
                     self.scan_expr_call_ro_writes(a, ro_vars, ro_struct_fields);
                 }
-                if matches!(callee.as_str(), "slice.set" | "slice.store_u8") && args.len() == 3 {
-                    if self.expr_is_ro_slice(&args[2], ro_vars, ro_struct_fields)
-                        || !self.expr_ro_struct_fields(&args[2], ro_vars, ro_struct_fields).is_empty()
+                if callee == "slice.set" && args.len() == 3 {
+                    if !self.expr_is_scalar(&args[2])
+                        && (self.expr_is_ro_slice(&args[2], ro_vars, ro_struct_fields)
+                            || !self.expr_ro_struct_fields(&args[2], ro_vars, ro_struct_fields).is_empty())
                     {
                         if let Some(root) = place_root_var(&args[0]) {
                             ro_vars.insert(root.to_string());
@@ -463,6 +581,9 @@ impl<'a> RoSummaryCtx<'a> {
         ro_vars: &BTreeSet<String>,
         ro_struct_fields: &BTreeMap<String, BTreeSet<String>>,
     ) -> bool {
+        if self.expr_is_scalar(e) {
+            return false;
+        }
         match &e.kind {
             ExprKind::Str(_) => true,
             ExprKind::Var(v) => ro_vars.contains(v),
@@ -705,8 +826,17 @@ impl<'a> RoSummaryCtx<'a> {
                 StmtKind::IndexAssign { array, index, value } => {
                     self.scan_expr_call_ro_writes(index, ro_vars, ro_struct_fields);
                     self.scan_expr_call_ro_writes(value, ro_vars, ro_struct_fields);
-                    if self.expr_is_ro_slice(value, ro_vars, ro_struct_fields)
-                        || !self.expr_ro_struct_fields(value, ro_vars, ro_struct_fields).is_empty()
+                    let arr_scalar = self.var_types.get(array).is_some_and(|t| match t {
+                        Type::Slice(el) | Type::Array(el, _) | Type::NamedArray(el, _)
+                            if !matches!(el.as_ref(), Type::Infer | Type::TypeParam(_)) =>
+                        {
+                            !ty_may_contain_slice(el, self.structs, &mut Vec::new())
+                        }
+                        _ => false,
+                    });
+                    if !arr_scalar
+                        && (self.expr_is_ro_slice(value, ro_vars, ro_struct_fields)
+                            || !self.expr_ro_struct_fields(value, ro_vars, ro_struct_fields).is_empty())
                     {
                         ro_vars.insert(array.clone());
                     }
@@ -1049,14 +1179,6 @@ pub(crate) fn field_root(e: &Expr) -> Option<&str> {
         ExprKind::Var(v) => Some(v.as_str()),
         ExprKind::FieldAccess(base, _) => field_root(base),
         _ => None,
-    }
-}
-
-pub(crate) fn op_kind_of(e: &Expr) -> Option<BinOp> {
-    if let ExprKind::BinOp(op, _, _) = &e.kind {
-        Some(*op)
-    } else {
-        None
     }
 }
 

@@ -21,6 +21,65 @@ impl<'a> Verifier<'a> {
         }
 
         let mut marks: BTreeMap<String, ConstEvalMark> = BTreeMap::new();
+        let mut deps_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for c in &self.program.consts {
+            let mut deps = Vec::new();
+            let mut stack: Vec<&Expr> = vec![&c.value];
+            while let Some(cur) = stack.pop() {
+                match &cur.kind {
+                    ExprKind::Var(n) => {
+                        if decl_map.contains_key(n) {
+                            deps.push(n.clone());
+                        }
+                    }
+                    ExprKind::UnOp(_, x)
+                    | ExprKind::Cast(x, _)
+                    | ExprKind::FieldAccess(x, _)
+                    | ExprKind::Try(x)
+                    | ExprKind::ArrayRepeat(x, _)
+                    | ExprKind::ArrayRepeatConst(x, _) => stack.push(x),
+                    ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+                        stack.push(r);
+                        stack.push(l);
+                    }
+                    ExprKind::ArrayLit(xs) => stack.extend(xs.iter()),
+                    ExprKind::StructLit { fields, .. } => stack.extend(fields.iter().map(|(_, v)| v)),
+                    ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
+                    ExprKind::Call { args, .. } => stack.extend(args.iter()),
+                    _ => {}
+                }
+            }
+            deps_map.insert(c.name.clone(), deps);
+        }
+        let mut topo_state: BTreeMap<String, u8> = BTreeMap::new();
+        let mut order: Vec<String> = Vec::with_capacity(self.program.consts.len());
+        for c in &self.program.consts {
+            if topo_state.contains_key(&c.name) {
+                continue;
+            }
+            let mut stack: Vec<(String, usize)> = vec![(c.name.clone(), 0)];
+            topo_state.insert(c.name.clone(), 1);
+            while let Some((cur, idx)) = stack.last_mut() {
+                let next_dep = deps_map.get(cur).and_then(|ds| ds.get(*idx)).cloned();
+                if let Some(dep) = next_dep {
+                    *idx += 1;
+                    if !topo_state.contains_key(&dep) {
+                        topo_state.insert(dep.clone(), 1);
+                        stack.push((dep, 0));
+                    }
+                } else {
+                    let done = cur.clone();
+                    stack.pop();
+                    topo_state.insert(done.clone(), 2);
+                    order.push(done);
+                }
+            }
+        }
+        for cname in order {
+            if let Some(&c) = decl_map.get(&cname) {
+                let _ = self.eval_const_decl(c, &decl_map, &mut marks);
+            }
+        }
         for c in &self.program.consts {
             let _ = self.eval_const_decl(c, &decl_map, &mut marks);
         }
@@ -316,10 +375,50 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
-            ExprKind::BinOp(op, l, r) => {
-                let lv = self.eval_const_expr(l, want, owner, decl_map, marks)?;
-                let rv = self.eval_const_expr(r, want, owner, decl_map, marks)?;
-                match (lv, rv) {
+            ExprKind::BinOp(_, _, _) => {
+                let mut cur = expr;
+                let mut chain: Vec<(&BinOp, &Expr, &Expr, &Expr)> = Vec::new();
+                while let ExprKind::BinOp(op, l, r) = &cur.kind {
+                    chain.push((op, cur, l, r));
+                    cur = l;
+                }
+                let mut lv = self.eval_const_expr(cur, want, owner, decl_map, marks)?;
+                for (op, node, l, r) in chain.into_iter().rev() {
+                    let rv = self.eval_const_expr(r, want, owner, decl_map, marks)?;
+                    lv = self.eval_const_binop_vals(op, node, l, r, lv, rv, want, owner)?;
+                }
+                Some(lv)
+            }
+            _ => {
+                self.emit_diag(
+                    "E_CONST_INVALID",
+                    &ctx_fn,
+                    &owner.crate_name,
+                    &expr.span,
+                    format!("non-constant expression `{}` in `const {}`", expr.to_source(), owner.name),
+                    None,
+                    None,
+                    "const initializers may only use literals, enum variants, other consts, and checked operators".to_string(),
+                );
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_const_binop_vals(
+        &mut self,
+        op: &BinOp,
+        expr: &Expr,
+        l: &Expr,
+        r: &Expr,
+        lv: ConstVal,
+        rv: ConstVal,
+        want: &Type,
+        owner: &'a ConstDecl,
+    ) -> Option<ConstVal> {
+        let ctx_fn = format!("const {}", owner.name);
+        match (lv, rv) {
                     (ConstVal::Float(a), ConstVal::Float(b)) => {
                         let (a, b) = (f64::from_bits(a), f64::from_bits(b));
                         let mixed = matches!(
@@ -557,21 +656,6 @@ impl<'a> Verifier<'a> {
                         None
                     }
                 }
-            }
-            _ => {
-                self.emit_diag(
-                    "E_CONST_INVALID",
-                    &ctx_fn,
-                    &owner.crate_name,
-                    &expr.span,
-                    format!("non-constant expression `{}` in `const {}`", expr.to_source(), owner.name),
-                    None,
-                    None,
-                    "const initializers may only use literals, enum variants, other consts, and checked operators".to_string(),
-                );
-                None
-            }
-        }
     }
 
     fn const_float_ty(&self, e: &Expr) -> Option<Type> {

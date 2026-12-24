@@ -111,9 +111,72 @@ fn root_var(e: &Expr) -> Option<&str> {
     }
 }
 
+fn collect_from_array_roots(
+    e: &Expr,
+    aliases: &BTreeMap<String, BTreeSet<String>>,
+    out: &mut BTreeSet<String>,
+) {
+    let mut stack: Vec<&Expr> = vec![e];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            ExprKind::Var(v) => {
+                if aliases.contains_key(v) {
+                    out.insert(v.clone());
+                }
+            }
+            ExprKind::Call { callee, args, .. } => {
+                if callee == "slice.from_array" {
+                    if let Some(r) = args.first().and_then(root_var) {
+                        out.insert(r.to_string());
+                    }
+                } else if matches!(callee.as_str(), "slice.sub" | "slice.subslice" | "slice.get") {
+                    if let Some(a0) = args.first() {
+                        stack.push(a0);
+                    }
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    stack.push(v);
+                }
+            }
+            ExprKind::ArrayLit(xs) => {
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::Index(x, _)
+            | ExprKind::Try(x) => stack.push(x),
+            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
+            ExprKind::IfExpr { then_body, else_body, .. } => {
+                for body in [then_body, else_body] {
+                    if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = body.last() {
+                        stack.push(ve);
+                    }
+                }
+            }
+            ExprKind::MatchExpr { arms, .. } => {
+                for a in arms {
+                    if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = a.body.last() {
+                        stack.push(ve);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl<'t, 'a> Flow<'t, 'a> {
     fn contains_slice(&self, ty: &Type) -> bool {
         self.table.contains_slice(&self.crate_name, ty, 0)
+    }
+
+    fn contains_slice_of_slice(&self, ty: &Type) -> bool {
+        self.table.contains_slice_of_slice(&self.crate_name, ty, 0)
     }
 
     fn diag(&mut self, span: Span, message: String) {
@@ -191,12 +254,20 @@ impl<'t, 'a> Flow<'t, 'a> {
             ExprKind::Float(_) => Val::of(Some(Type::F64)),
             ExprKind::Bool(_) => Val::of(Some(Type::Bool)),
             ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Index(..) => self.place(e),
-            ExprKind::BinOp(_, l, r) => {
-                let a = self.eval(l);
-                let b = self.eval(r);
+            ExprKind::BinOp(_, _, _) => {
+                let mut cur = e;
+                let mut rights = Vec::new();
+                while let ExprKind::BinOp(_, l, r) = &cur.kind {
+                    rights.push(r.as_ref());
+                    cur = l;
+                }
                 let mut out = Val::default();
+                let a = self.eval(cur);
                 out.ptr.extend(a.ptr);
-                out.ptr.extend(b.ptr);
+                for r in rights.into_iter().rev() {
+                    let b = self.eval(r);
+                    out.ptr.extend(b.ptr);
+                }
                 out
             }
             ExprKind::UnOp(_, x) => {
@@ -314,18 +385,26 @@ impl<'t, 'a> Flow<'t, 'a> {
                 if p.ownership == Ownership::View {
                     continue;
                 }
-                let Some(i) = root_var(a).and_then(|n| self.st.find(n)) else {
-                    if matches!(&p.ty, Type::Slice(t) if self.contains_slice(t)) {
-                        self.st.escaped.extend(all.borrow.iter().copied());
+                let carries_sos = self.contains_slice_of_slice(&p.ty);
+                if carries_sos {
+                    self.st.escaped.extend(all.borrow.iter().copied());
+                    let mut embedded = BTreeSet::new();
+                    collect_from_array_roots(a, &self.st.aliases, &mut embedded);
+                    for r in embedded {
+                        if let Some(idx) = self.st.find(&r) {
+                            self.st.vars[idx].1.absorb(&all);
+                        }
+                        self.st.propagate_aliases(&r, &all);
                     }
+                }
+                let Some(i) = root_var(a).and_then(|n| self.st.find(n)) else {
                     continue;
                 };
                 let root_name = self.st.vars[i].0.clone();
                 match &p.ty {
-                    Type::Slice(t) if self.contains_slice(t) => {
+                    _ if carries_sos => {
                         self.st.vars[i].1.absorb(&all);
                         self.st.propagate_aliases(&root_name, &all);
-                        self.st.escaped.extend(all.borrow.iter().copied());
                     }
                     Type::Slice(_) => {}
                     t if self.contains_slice(t) => {
@@ -563,11 +642,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let mut v = self.eval(value);
                 v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if callee == "mem.alloc");
                 self.bind(name, ty, v);
-                if let ExprKind::Call { callee, args, .. } = &value.kind {
-                    if callee == "slice.from_array" {
-                        if let Some(root) = args.first().and_then(root_var) {
-                            self.st.add_alias(root, name);
-                        }
+                let mut roots = BTreeSet::new();
+                collect_from_array_roots(value, &self.st.aliases, &mut roots);
+                for root in roots {
+                    if root != *name {
+                        self.st.add_alias(&root, name);
                     }
                 }
                 false
@@ -590,11 +669,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                     self.st.vars[i].1 = v.clone();
                     self.st.propagate_aliases(name, &v);
                 }
-                if let ExprKind::Call { callee, args, .. } = &value.kind {
-                    if callee == "slice.from_array" {
-                        if let Some(root) = args.first().and_then(root_var) {
-                            self.st.add_alias(root, name);
-                        }
+                let mut roots = BTreeSet::new();
+                collect_from_array_roots(value, &self.st.aliases, &mut roots);
+                for root in roots {
+                    if root != *name {
+                        self.st.add_alias(&root, name);
                     }
                 }
                 false

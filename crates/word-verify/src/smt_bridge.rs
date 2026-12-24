@@ -274,12 +274,24 @@ impl<'a> Verifier<'a> {
             ExprKind::UnOp(UnOp::Neg, inner) => {
                 self.expr_to_lin_depth(inner, st, subst, depth + 1)?.checked_scale(-1)
             }
-            ExprKind::BinOp(BinOp::Add, l, r) => self
-                .expr_to_lin_depth(l, st, subst, depth + 1)?
-                .checked_add(&self.expr_to_lin_depth(r, st, subst, depth + 1)?),
-            ExprKind::BinOp(BinOp::Sub, l, r) => self
-                .expr_to_lin_depth(l, st, subst, depth + 1)?
-                .checked_sub(&self.expr_to_lin_depth(r, st, subst, depth + 1)?),
+            ExprKind::BinOp(BinOp::Add | BinOp::Sub, _, _) => {
+                let mut cur = e;
+                let mut steps = Vec::new();
+                while let ExprKind::BinOp(op @ (BinOp::Add | BinOp::Sub), l, r) = &cur.kind {
+                    steps.push((*op, r.as_ref()));
+                    cur = l;
+                }
+                let mut acc = self.expr_to_lin_depth(cur, st, subst, depth + 1)?;
+                for (op, r) in steps.into_iter().rev() {
+                    let rv = self.expr_to_lin_depth(r, st, subst, depth + 1)?;
+                    acc = if op == BinOp::Add {
+                        acc.checked_add(&rv)?
+                    } else {
+                        acc.checked_sub(&rv)?
+                    };
+                }
+                Some(acc)
+            }
             ExprKind::BinOp(BinOp::Mul, l, r) => {
                 let a = self.expr_to_lin_depth(l, st, subst, depth + 1)?;
                 let b = self.expr_to_lin_depth(r, st, subst, depth + 1)?;
@@ -338,14 +350,25 @@ impl<'a> Verifier<'a> {
                 let (yes, no) = self.bool_meaning_of(inner, st, subst)?;
                 Some((no, yes))
             }
-            ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), l, r) => {
-                let (ly, ln) = self.bool_meaning_of(l, st, subst)?;
-                let (ry, rn) = self.bool_meaning_of(r, st, subst)?;
-                Some(if *op == BinOp::And {
-                    (Formula::And(vec![ly, ry]), Formula::Or(vec![ln, rn]))
-                } else {
-                    (Formula::Or(vec![ly, ry]), Formula::And(vec![ln, rn]))
-                })
+            ExprKind::BinOp(BinOp::And | BinOp::Or, _, _) => {
+                let mut cur = e;
+                let mut steps = Vec::new();
+                while let ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), l, r) = &cur.kind {
+                    steps.push((*op, r.as_ref()));
+                    cur = l;
+                }
+                let (mut yes, mut no) = self.bool_meaning_of(cur, st, subst)?;
+                for (op, r) in steps.into_iter().rev() {
+                    let (ry, rn) = self.bool_meaning_of(r, st, subst)?;
+                    if op == BinOp::And {
+                        yes = Formula::And(vec![yes, ry]);
+                        no = Formula::Or(vec![no, rn]);
+                    } else {
+                        yes = Formula::Or(vec![yes, ry]);
+                        no = Formula::And(vec![no, rn]);
+                    }
+                }
+                Some((yes, no))
             }
             ExprKind::BinOp(op, l, r) if self.is_float_expr(l, st, subst) || self.is_float_expr(r, st, subst) => {
                 self.float_atom(*op, l, r, st, subst).map(negated)
@@ -376,11 +399,14 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn extract_then_conjuncts(&self, e: &Expr, st: &VerifyState, out: &mut Vec<Formula>) {
-        if let ExprKind::BinOp(BinOp::And, l, r) = &e.kind {
-            self.extract_then_conjuncts(l, st, out);
-            self.extract_then_conjuncts(r, st, out);
-        } else if let Some(f) = self.expr_to_formula(e, st, &HashMap::new()) {
-            out.push(f);
+        let mut stack = vec![e];
+        while let Some(cur) = stack.pop() {
+            if let ExprKind::BinOp(BinOp::And, l, r) = &cur.kind {
+                stack.push(r);
+                stack.push(l);
+            } else if let Some(f) = self.expr_to_formula(cur, st, &HashMap::new()) {
+                out.push(f);
+            }
         }
     }
 
@@ -548,6 +574,7 @@ impl<'a> Verifier<'a> {
             caller_crate: &f.crate_name,
             structs: &self.structs,
             enums: &self.enums,
+            var_types: &outer_st.var_types,
             name_to_key: &self.fn_name_to_key,
             hir_summaries: &self.hir_summaries,
             fn_returns_ro_slice: &self.fn_returns_ro_slice,

@@ -70,12 +70,19 @@ pub(crate) struct Goal<'e> {
 }
 
 fn is_literal(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Int(_) | ExprKind::Float(_) => true,
-        ExprKind::UnOp(_, inner) => is_literal(inner),
-        ExprKind::BinOp(_, l, r) => is_literal(l) && is_literal(r),
-        _ => false,
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            ExprKind::Int(_) | ExprKind::Float(_) => {}
+            ExprKind::UnOp(_, inner) => stack.push(inner),
+            ExprKind::BinOp(_, l, r) => {
+                stack.push(r);
+                stack.push(l);
+            }
+            _ => return false,
+        }
     }
+    true
 }
 
 impl Mono<'_> {

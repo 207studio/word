@@ -26,7 +26,18 @@ impl Refs {
             | ExprKind::Unit
             | ExprKind::Var(_)
             | ExprKind::NewResource { .. } => {}
-            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+            ExprKind::BinOp(_, _, _) => {
+                let mut stack = vec![e];
+                while let Some(cur) = stack.pop() {
+                    if let ExprKind::BinOp(_, l, r) = &cur.kind {
+                        stack.push(r);
+                        stack.push(l);
+                    } else {
+                        self.expr(cur);
+                    }
+                }
+            }
+            ExprKind::Index(l, r) => {
                 self.expr(l);
                 self.expr(r);
             }

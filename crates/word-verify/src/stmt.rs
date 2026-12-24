@@ -435,6 +435,15 @@ impl<'a> Verifier<'a> {
             st.ro_enum_vars.remove(name);
             st.stack_slices.remove(name);
         }
+        {
+            let mut embedded = BTreeSet::new();
+            crate::summary::collect_embedded_array_aliases(value, &st.array_slice_aliases, &mut embedded);
+            for r in embedded {
+                if r != name {
+                    st.record_array_slice_alias(&r, name);
+                }
+            }
+        }
 
         // Track capacity / freed status of buffers allocated via `mem.alloc(cap)`
         st.buf_caps.remove(name);
@@ -1282,9 +1291,23 @@ impl<'a> Verifier<'a> {
                     }
                     Some(Type::Struct(sname)) => {
                         self.bind_struct_value_ssa(f, st, name, sname, value, &val_info);
+                        let mut embedded = BTreeSet::new();
+                        crate::summary::collect_embedded_array_aliases(value, &st.array_slice_aliases, &mut embedded);
+                        for r in embedded {
+                            if r != *name {
+                                st.record_array_slice_alias(&r, name);
+                            }
+                        }
                     }
                     Some(Type::Generic { name: sname, args }) if self.structs.contains_key(sname) => {
                         self.bind_struct_value_ssa_generic(f, st, name, sname, args, value, &val_info);
+                        let mut embedded = BTreeSet::new();
+                        crate::summary::collect_embedded_array_aliases(value, &st.array_slice_aliases, &mut embedded);
+                        for r in embedded {
+                            if r != *name {
+                                st.record_array_slice_alias(&r, name);
+                            }
+                        }
                     }
                     Some(Type::Enum(ename)) => {
                         self.assume_enum_range(st, &ssa, ename);

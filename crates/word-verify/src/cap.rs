@@ -223,6 +223,7 @@ struct CapCollectCtx<'a> {
     enum_slice_variants: &'a BTreeSet<(String, String)>,
     enum_struct_variants: &'a BTreeMap<(String, String), String>,
     struct_fields: &'a BTreeMap<String, BTreeMap<String, Type>>,
+    struct_defaults: &'a BTreeMap<String, Vec<(String, Expr)>>,
     slice_vars: BTreeSet<String>,
     var_structs: BTreeMap<String, String>,
     alloc_vars: BTreeSet<String>,
@@ -479,6 +480,7 @@ fn collect_stmt_direct_calls_and_effects(
                     enum_slice_variants: ctx.enum_slice_variants,
                     enum_struct_variants: ctx.enum_struct_variants,
                     struct_fields: ctx.struct_fields,
+                    struct_defaults: ctx.struct_defaults,
                     slice_vars: base_slices.clone(),
                     var_structs: base_structs.clone(),
                     alloc_vars: base_allocs.clone(),
@@ -590,6 +592,7 @@ fn collect_stmt_direct_calls_and_effects(
                 enum_slice_variants: ctx.enum_slice_variants,
                 enum_struct_variants: ctx.enum_struct_variants,
                 struct_fields: ctx.struct_fields,
+                struct_defaults: ctx.struct_defaults,
                 slice_vars: base_slices.clone(),
                 var_structs: base_structs.clone(),
                 alloc_vars: base_allocs.clone(),
@@ -607,6 +610,7 @@ fn collect_stmt_direct_calls_and_effects(
                 enum_slice_variants: ctx.enum_slice_variants,
                 enum_struct_variants: ctx.enum_struct_variants,
                 struct_fields: ctx.struct_fields,
+                struct_defaults: ctx.struct_defaults,
                 slice_vars: base_slices,
                 var_structs: base_structs,
                 alloc_vars: base_allocs,
@@ -648,6 +652,7 @@ fn collect_stmt_direct_calls_and_effects(
                     enum_slice_variants: ctx.enum_slice_variants,
                     enum_struct_variants: ctx.enum_struct_variants,
                     struct_fields: ctx.struct_fields,
+                    struct_defaults: ctx.struct_defaults,
                     slice_vars: base_slices.clone(),
                     var_structs: base_structs.clone(),
                     alloc_vars: base_allocs.clone(),
@@ -721,6 +726,57 @@ fn collect_stmt_direct_calls_and_effects(
     }
 }
 
+fn collect_default_expr_effects(
+    expr: &Expr,
+    ctx: &mut CapCollectCtx<'_>,
+    callees: &mut BTreeSet<String>,
+    intrinsic_effs: &mut BTreeSet<String>,
+    seen: &mut BTreeSet<String>,
+) {
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            ExprKind::StructLit { name, fields, .. } => {
+                let mut provided = BTreeSet::new();
+                for (fname, v) in fields {
+                    provided.insert(fname.as_str());
+                    stack.push(v);
+                }
+                if seen.insert(name.clone()) {
+                    let qual = if !ctx.fn_crate.is_empty() && !name.contains("::") {
+                        Some(format!("{}::{}", ctx.fn_crate, name))
+                    } else {
+                        None
+                    };
+                    let defs = qual
+                        .as_deref()
+                        .and_then(|q| ctx.struct_defaults.get(q))
+                        .or_else(|| ctx.struct_defaults.get(name.as_str()));
+                    if let Some(defs) = defs {
+                        for (fname, def_expr) in defs {
+                            if !provided.contains(fname.as_str()) {
+                                stack.push(def_expr);
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+                stack.push(r);
+                stack.push(l);
+            }
+            ExprKind::UnOp(_, x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _) => stack.push(x),
+            ExprKind::ArrayLit(xs) => stack.extend(xs.iter().rev()),
+            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
+            _ => collect_expr_direct_calls_and_effects(cur, ctx, callees, intrinsic_effs),
+        }
+    }
+}
+
 fn collect_expr_direct_calls_and_effects(
     expr: &Expr,
     ctx: &mut CapCollectCtx<'_>,
@@ -770,9 +826,16 @@ fn collect_expr_direct_calls_and_effects(
                 }
             }
         }
-        ExprKind::BinOp(_, l, r) => {
-            collect_expr_direct_calls_and_effects(l, ctx, callees, intrinsic_effs);
-            collect_expr_direct_calls_and_effects(r, ctx, callees, intrinsic_effs);
+        ExprKind::BinOp(_, _, _) => {
+            let mut stack = vec![expr];
+            while let Some(cur) = stack.pop() {
+                if let ExprKind::BinOp(_, l, r) = &cur.kind {
+                    stack.push(r);
+                    stack.push(l);
+                } else {
+                    collect_expr_direct_calls_and_effects(cur, ctx, callees, intrinsic_effs);
+                }
+            }
         }
         ExprKind::UnOp(_, x)
         | ExprKind::Cast(x, _)
@@ -786,9 +849,35 @@ fn collect_expr_direct_calls_and_effects(
                 collect_expr_direct_calls_and_effects(x, ctx, callees, intrinsic_effs);
             }
         }
-        ExprKind::StructLit { fields, .. } => {
-            for (_, v) in fields {
+        ExprKind::StructLit { name, fields, .. } => {
+            let mut provided = BTreeSet::new();
+            for (fname, v) in fields {
+                provided.insert(fname.as_str());
                 collect_expr_direct_calls_and_effects(v, ctx, callees, intrinsic_effs);
+            }
+            let qual = if !ctx.fn_crate.is_empty() && !name.contains("::") {
+                Some(format!("{}::{}", ctx.fn_crate, name))
+            } else {
+                None
+            };
+            let defs = qual
+                .as_deref()
+                .and_then(|q| ctx.struct_defaults.get(q))
+                .or_else(|| ctx.struct_defaults.get(name.as_str()));
+            if let Some(defs) = defs {
+                let mut seen = BTreeSet::new();
+                seen.insert(name.clone());
+                for (fname, def_expr) in defs {
+                    if !provided.contains(fname.as_str()) {
+                        collect_default_expr_effects(
+                            def_expr,
+                            ctx,
+                            callees,
+                            intrinsic_effs,
+                            &mut seen,
+                        );
+                    }
+                }
             }
         }
         ExprKind::Index(a, i) => {
@@ -839,6 +928,7 @@ pub(crate) fn compute_transitive_effects(
     }
 
     let mut struct_fields: BTreeMap<String, BTreeMap<String, Type>> = BTreeMap::new();
+    let mut struct_defaults: BTreeMap<String, Vec<(String, Expr)>> = BTreeMap::new();
     for s in &prog.structs {
         let mut fmap = BTreeMap::new();
         for (fname, fty) in &s.fields {
@@ -847,6 +937,20 @@ pub(crate) fn compute_transitive_effects(
         struct_fields.insert(s.name.clone(), fmap.clone());
         if !s.crate_name.is_empty() {
             struct_fields.insert(format!("{}::{}", s.crate_name, s.name), fmap);
+        }
+        let defs: Vec<(String, Expr)> = s
+            .fields
+            .iter()
+            .zip(s.defaults.iter())
+            .filter_map(|((fname, _), def_opt)| {
+                def_opt.as_ref().map(|e| (fname.clone(), e.clone()))
+            })
+            .collect();
+        if !defs.is_empty() {
+            struct_defaults.insert(s.name.clone(), defs.clone());
+            if !s.crate_name.is_empty() {
+                struct_defaults.insert(format!("{}::{}", s.crate_name, s.name), defs);
+            }
         }
     }
 
@@ -896,6 +1000,7 @@ pub(crate) fn compute_transitive_effects(
             enum_slice_variants: &enum_slice_variants,
             enum_struct_variants: &enum_struct_variants,
             struct_fields: &struct_fields,
+            struct_defaults: &struct_defaults,
             slice_vars,
             var_structs,
             alloc_vars: BTreeSet::new(),

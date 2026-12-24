@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use word_ast::ast::{builtin_os_result_enums, BinOp, ConstDecl, Expr, ExprKind, Program, Type, UnOp};
 
 const MAX_EXPR_DEPTH: usize = 128;
-const MAX_CONST_HOPS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstVal {
@@ -68,8 +67,43 @@ struct EvalCtx<'a> {
     enums: HashMap<String, HashMap<String, i64>>,
     enum_discs: HashMap<String, Vec<i64>>,
     table: ConstTable,
-    visiting: HashSet<String>,
     failed: HashSet<String>,
+}
+
+fn collect_const_deps(expr: &Expr, out: &mut Vec<String>) {
+    let mut stack: Vec<&Expr> = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            ExprKind::Var(name) => out.push(name.clone()),
+            ExprKind::UnOp(_, x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _) => stack.push(x),
+            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+                stack.push(r);
+                stack.push(l);
+            }
+            ExprKind::ArrayLit(xs) => {
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    stack.push(v);
+                }
+            }
+            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
+            ExprKind::Call { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub fn eval_program_consts(program: &Program) -> ConstTable {
@@ -105,11 +139,55 @@ pub fn eval_program_consts(program: &Program) -> ConstTable {
         enums,
         enum_discs,
         table: ConstTable::default(),
-        visiting: HashSet::new(),
         failed: HashSet::new(),
     };
-    for key in keys {
-        let _ = ctx.eval_named(&key, 0);
+    let mut deps_map: HashMap<String, Vec<String>> = HashMap::with_capacity(keys.len());
+    for key in &keys {
+        if let Some(&decl) = ctx.by_key.get(key) {
+            let mut raw = Vec::new();
+            collect_const_deps(&decl.value, &mut raw);
+            let mut resolved = Vec::new();
+            for name in raw {
+                if let Some((dk, _)) = ctx.lookup_decl(&decl.crate_name, &name) {
+                    resolved.push(dk);
+                }
+            }
+            deps_map.insert(key.clone(), resolved);
+        }
+    }
+    let mut state: HashMap<String, u8> = HashMap::with_capacity(keys.len());
+    let mut order: Vec<String> = Vec::with_capacity(keys.len());
+    for root in &keys {
+        if state.contains_key(root) {
+            continue;
+        }
+        let mut stack: Vec<(String, usize)> = vec![(root.clone(), 0)];
+        state.insert(root.clone(), 1);
+        while let Some((cur, idx)) = stack.last_mut() {
+            let next_dep = deps_map.get(cur).and_then(|ds| ds.get(*idx)).cloned();
+            if let Some(dep) = next_dep {
+                *idx += 1;
+                match state.get(&dep).copied() {
+                    None => {
+                        state.insert(dep.clone(), 1);
+                        stack.push((dep, 0));
+                    }
+                    Some(1) => {
+                        ctx.failed.insert(dep);
+                        ctx.failed.insert(cur.clone());
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                let done = cur.clone();
+                stack.pop();
+                state.insert(done.clone(), 2);
+                order.push(done);
+            }
+        }
+    }
+    for key in order {
+        let _ = ctx.eval_named_topo(&key);
     }
     for c in &program.consts {
         let key = const_key(&c.crate_name, &c.name);
@@ -172,16 +250,15 @@ impl<'a> EvalCtx<'a> {
         None
     }
 
-    fn eval_named(&mut self, key: &str, hops: usize) -> Option<ConstVal> {
+    fn eval_named_topo(&mut self, key: &str) -> Option<ConstVal> {
         if let Some(&v) = self.table.values.get(key) {
             return Some(v);
         }
-        if self.failed.contains(key) || hops > MAX_CONST_HOPS || !self.visiting.insert(key.to_string()) {
+        if self.failed.contains(key) {
             return None;
         }
         let decl = *self.by_key.get(key)?;
-        let raw = self.eval_expr(&decl.crate_name, &decl.value, &decl.ty, &decl.ty, 0, hops);
-        self.visiting.remove(key);
+        let raw = self.eval_expr(&decl.crate_name, &decl.value, &decl.ty, &decl.ty, 0);
         let checked = raw.and_then(|v| match (&decl.ty, v) {
             (Type::Bool, ConstVal::Bool(_)) => Some(v),
             (ty, ConstVal::Float(bits)) if ty.is_float() => {
@@ -206,6 +283,69 @@ impl<'a> EvalCtx<'a> {
         checked
     }
 
+    fn eval_binop_vals(
+        op: &BinOp,
+        lv: ConstVal,
+        rv: ConstVal,
+        owner_ty: &Type,
+        want: &Type,
+    ) -> Option<ConstVal> {
+        match (op, lv, rv) {
+            (BinOp::Add, ConstVal::Float(a), ConstVal::Float(b)) => {
+                Some(ConstVal::Float(round_float(want, f64::from_bits(a) + f64::from_bits(b))))
+            }
+            (BinOp::Sub, ConstVal::Float(a), ConstVal::Float(b)) => {
+                Some(ConstVal::Float(round_float(want, f64::from_bits(a) - f64::from_bits(b))))
+            }
+            (BinOp::Mul, ConstVal::Float(a), ConstVal::Float(b)) => {
+                Some(ConstVal::Float(round_float(want, f64::from_bits(a) * f64::from_bits(b))))
+            }
+            (BinOp::Div, ConstVal::Float(a), ConstVal::Float(b)) => {
+                Some(ConstVal::Float(round_float(want, f64::from_bits(a) / f64::from_bits(b))))
+            }
+            (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => {
+                a.checked_add(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
+            }
+            (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => {
+                a.checked_sub(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
+            }
+            (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => {
+                a.checked_mul(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
+            }
+            (BinOp::Div, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => {
+                a.checked_div(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
+            }
+            (BinOp::Mod, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => {
+                a.checked_rem(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
+            }
+            (BinOp::BitAnd, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a & b)),
+            (BinOp::BitOr, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a | b)),
+            (BinOp::BitXor, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a ^ b)),
+            (BinOp::Shl, ConstVal::Int(a), ConstVal::Int(b)) if (0..64).contains(&b) => {
+                let res = if owner_ty.int_bounds().is_some_and(|(_, hi)| hi > i64::MAX as i128) {
+                    (a as u64).wrapping_shl(b as u32) as i128
+                } else {
+                    (a as i64).wrapping_shl(b as u32) as i128
+                };
+                Some(ConstVal::Int(res))
+            }
+            (BinOp::Shr, ConstVal::Int(a), ConstVal::Int(b)) if (0..64).contains(&b) => {
+                Some(ConstVal::Int(a >> (b as u32)))
+            }
+            (BinOp::Eq, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a == b)),
+            (BinOp::Ne, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a != b)),
+            (BinOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a < b)),
+            (BinOp::Le, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a <= b)),
+            (BinOp::Gt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a > b)),
+            (BinOp::Ge, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a >= b)),
+            (BinOp::Eq, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a == b)),
+            (BinOp::Ne, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a != b)),
+            (BinOp::And, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a && b)),
+            (BinOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a || b)),
+            _ => None,
+        }
+    }
+
     fn eval_expr(
         &mut self,
         crate_name: &str,
@@ -213,7 +353,6 @@ impl<'a> EvalCtx<'a> {
         owner_ty: &Type,
         want: &Type,
         depth: usize,
-        hops: usize,
     ) -> Option<ConstVal> {
         if depth > MAX_EXPR_DEPTH {
             return None;
@@ -236,23 +375,23 @@ impl<'a> EvalCtx<'a> {
             }
             ExprKind::Var(name) => {
                 let (k, _) = self.lookup_decl(crate_name, name)?;
-                self.eval_named(&k, hops + 1)
+                self.table.values.get(&k).copied()
             }
             ExprKind::UnOp(UnOp::Neg, x) => {
-                match self.eval_expr(crate_name, x, owner_ty, want, depth + 1, hops)? {
+                match self.eval_expr(crate_name, x, owner_ty, want, depth + 1)? {
                     ConstVal::Float(bits) => Some(ConstVal::Float((-f64::from_bits(bits)).to_bits())),
                     ConstVal::Int(n) => n.checked_neg().filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int),
                     _ => None,
                 }
             }
             ExprKind::UnOp(UnOp::Not, x) => {
-                match self.eval_expr(crate_name, x, owner_ty, want, depth + 1, hops)? {
+                match self.eval_expr(crate_name, x, owner_ty, want, depth + 1)? {
                     ConstVal::Bool(b) => Some(ConstVal::Bool(!b)),
                     _ => None,
                 }
             }
             ExprKind::Cast(x, to) => {
-                let v = self.eval_expr(crate_name, x, owner_ty, to, depth + 1, hops)?;
+                let v = self.eval_expr(crate_name, x, owner_ty, to, depth + 1)?;
                 if to.is_float() {
                     let f = match v {
                         ConstVal::Int(n) => n as f64,
@@ -274,63 +413,19 @@ impl<'a> EvalCtx<'a> {
                     None
                 }
             }
-            ExprKind::BinOp(op, l, r) => {
-                let lv = self.eval_expr(crate_name, l, owner_ty, want, depth + 1, hops)?;
-                let rv = self.eval_expr(crate_name, r, owner_ty, want, depth + 1, hops)?;
-                match (op, lv, rv) {
-                    (BinOp::Add, ConstVal::Float(a), ConstVal::Float(b)) => {
-                        Some(ConstVal::Float(round_float(want, f64::from_bits(a) + f64::from_bits(b))))
-                    }
-                    (BinOp::Sub, ConstVal::Float(a), ConstVal::Float(b)) => {
-                        Some(ConstVal::Float(round_float(want, f64::from_bits(a) - f64::from_bits(b))))
-                    }
-                    (BinOp::Mul, ConstVal::Float(a), ConstVal::Float(b)) => {
-                        Some(ConstVal::Float(round_float(want, f64::from_bits(a) * f64::from_bits(b))))
-                    }
-                    (BinOp::Div, ConstVal::Float(a), ConstVal::Float(b)) => {
-                        Some(ConstVal::Float(round_float(want, f64::from_bits(a) / f64::from_bits(b))))
-                    }
-                    (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => {
-                        a.checked_add(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
-                    }
-                    (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => {
-                        a.checked_sub(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
-                    }
-                    (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => {
-                        a.checked_mul(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
-                    }
-                    (BinOp::Div, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => {
-                        a.checked_div(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
-                    }
-                    (BinOp::Mod, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => {
-                        a.checked_rem(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
-                    }
-                    (BinOp::BitAnd, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a & b)),
-                    (BinOp::BitOr, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a | b)),
-                    (BinOp::BitXor, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a ^ b)),
-                    (BinOp::Shl, ConstVal::Int(a), ConstVal::Int(b)) if (0..64).contains(&b) => {
-                        let res = if owner_ty.int_bounds().is_some_and(|(_, hi)| hi > i64::MAX as i128) {
-                            (a as u64).wrapping_shl(b as u32) as i128
-                        } else {
-                            (a as i64).wrapping_shl(b as u32) as i128
-                        };
-                        Some(ConstVal::Int(res))
-                    }
-                    (BinOp::Shr, ConstVal::Int(a), ConstVal::Int(b)) if (0..64).contains(&b) => {
-                        Some(ConstVal::Int(a >> (b as u32)))
-                    }
-                    (BinOp::Eq, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a == b)),
-                    (BinOp::Ne, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a != b)),
-                    (BinOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a < b)),
-                    (BinOp::Le, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a <= b)),
-                    (BinOp::Gt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a > b)),
-                    (BinOp::Ge, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a >= b)),
-                    (BinOp::Eq, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a == b)),
-                    (BinOp::Ne, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a != b)),
-                    (BinOp::And, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a && b)),
-                    (BinOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a || b)),
-                    _ => None,
+            ExprKind::BinOp(_, _, _) => {
+                let mut cur = expr;
+                let mut chain: Vec<(&BinOp, &Expr)> = Vec::new();
+                while let ExprKind::BinOp(op, l, r) = &cur.kind {
+                    chain.push((op, r));
+                    cur = l;
                 }
+                let mut acc = self.eval_expr(crate_name, cur, owner_ty, want, depth + 1)?;
+                for (op, r) in chain.into_iter().rev() {
+                    let rv = self.eval_expr(crate_name, r, owner_ty, want, depth + 1)?;
+                    acc = Self::eval_binop_vals(op, acc, rv, owner_ty, want)?;
+                }
+                Some(acc)
             }
             _ => None,
         }

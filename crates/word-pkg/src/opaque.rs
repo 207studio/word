@@ -3,8 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
 use word_ast::sourcemap::SourceMap;
 
-use crate::graph::WorkspaceGraph;
-use crate::resolve::ResolvedCrate;
 use crate::{PkgError, PkgErrorCode};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,9 +24,7 @@ struct Env<'a> {
     enums: BTreeMap<&'a str, &'a EnumDecl>,
     aliases: BTreeMap<&'a str, &'a Type>,
     consts: BTreeMap<&'a str, &'a Type>,
-    fns: BTreeMap<&'a str, Sig>,
-    methods: BTreeMap<(String, String), Vec<Ownership>>,
-    iface_methods: BTreeMap<String, Vec<Vec<Ownership>>>,
+    fns: BTreeMap<String, Sig>,
     drops: DropInfo,
     any_opaque: bool,
 }
@@ -40,28 +36,21 @@ struct Violation {
     span: Span,
 }
 
-/// Rejects every construction or mutation of an opaque struct outside its defining crate.
-/// Anything whose type cannot be established is treated as possibly opaque.
-pub(crate) fn check_crate(
+pub(crate) fn check_resolved_program(
+    prog: &Program,
+    own_extern_fns: &[ExternFnDecl],
     crate_name: &str,
-    own: &Program,
-    graph: &WorkspaceGraph,
-    resolved: &BTreeMap<String, ResolvedCrate>,
     source_map: &SourceMap,
-    any_opaque: bool,
 ) -> Result<(), PkgError> {
+    let any_opaque = prog
+        .structs
+        .iter()
+        .any(|s| s.is_opaque && s.crate_name != crate_name);
     if !any_opaque {
         return Ok(());
     }
-    let mut programs: Vec<&Program> = graph
-        .transitive_closure(crate_name)?
-        .iter()
-        .filter(|c| c.as_str() != crate_name)
-        .filter_map(|c| resolved.get(c).map(|r| &r.own_program))
-        .collect();
-    programs.push(own);
-    let env = Env::new(crate_name, &programs, any_opaque);
-    env.check_program(own).map_err(|v| {
+    let env = Env::from_program(crate_name, prog, any_opaque);
+    env.check_resolved(prog, own_extern_fns).map_err(|v| {
         let mut err = PkgError::new(PkgErrorCode::OpaqueViolation, v.message)
             .with_crate(crate_name)
             .with_hint("use the functions exported by the crate that defines the opaque struct");
@@ -133,76 +122,67 @@ fn bind(params: &[String], args: &[Type]) -> BTreeMap<String, Type> {
 }
 
 impl<'a> Env<'a> {
-    fn new(crate_name: &'a str, programs: &[&'a Program], any_opaque: bool) -> Self {
-        let mut all = Program::default();
-        for p in programs {
-            all.structs.extend(p.structs.iter().cloned());
-            all.enums.extend(p.enums.iter().cloned());
-            all.drops.extend(p.drops.iter().cloned());
-        }
+    fn from_program(crate_name: &'a str, prog: &'a Program, any_opaque: bool) -> Self {
         let mut env = Env {
             crate_name,
-            structs: BTreeMap::new(),
-            enums: BTreeMap::new(),
-            aliases: BTreeMap::new(),
-            consts: BTreeMap::new(),
+            structs: prog.structs.iter().map(|s| (s.name.as_str(), s)).collect(),
+            enums: prog.enums.iter().map(|e| (e.name.as_str(), e)).collect(),
+            aliases: prog
+                .type_aliases
+                .iter()
+                .map(|a| (a.name.as_str(), &a.base))
+                .collect(),
+            consts: prog.consts.iter().map(|c| (c.name.as_str(), &c.ty)).collect(),
             fns: BTreeMap::new(),
-            methods: BTreeMap::new(),
-            iface_methods: BTreeMap::new(),
-            drops: DropInfo::new(&all),
+            drops: DropInfo::new(prog),
             any_opaque,
         };
-        for &p in programs {
-            env.structs
-                .extend(p.structs.iter().map(|s| (s.name.as_str(), s)));
-            env.enums
-                .extend(p.enums.iter().map(|e| (e.name.as_str(), e)));
-            env.aliases
-                .extend(p.type_aliases.iter().map(|a| (a.name.as_str(), &a.base)));
-            env.consts
-                .extend(p.consts.iter().map(|c| (c.name.as_str(), &c.ty)));
-            for iface in &p.ifaces {
-                for m in &iface.methods {
-                    let owns: Vec<Ownership> = m.params.iter().map(|p| p.ownership).collect();
-                    env.iface_methods
-                        .entry(m.name.clone())
-                        .or_default()
-                        .push(owns);
-                }
-            }
-            for f in &p.functions {
-                let owns: Vec<Ownership> = f.params.iter().map(|p| p.ownership).collect();
-                if let (Some(ref owner), Some(ref mname)) = (&f.method_of, &f.method_name) {
-                    env.methods
-                        .insert((owner.clone(), mname.clone()), owns);
-                }
+        for iface in &prog.ifaces {
+            for m in &iface.methods {
+                let mut type_params = Vec::with_capacity(1 + iface.type_params.len());
+                type_params.push("Self".to_string());
+                type_params.extend(iface.type_params.iter().cloned());
                 env.fns.insert(
-                    &f.name,
+                    format!("__iface::{}::{}", iface.name, m.name),
                     Sig {
-                        type_params: f.type_params.clone(),
-                        params: f
+                        type_params,
+                        params: m
                             .params
                             .iter()
                             .map(|p| (p.ty.clone(), p.ownership))
                             .collect(),
-                        ret: f.ret_ty.clone(),
+                        ret: m.ret_ty.clone(),
                     },
                 );
             }
-            for f in &p.extern_fns {
-                env.fns.insert(
-                    &f.name,
-                    Sig {
-                        type_params: Vec::new(),
-                        params: f
-                            .params
-                            .iter()
-                            .map(|p| (p.ty.clone(), p.ownership))
-                            .collect(),
-                        ret: f.ret_ty.clone(),
-                    },
-                );
-            }
+        }
+        for f in &prog.functions {
+            env.fns.insert(
+                f.name.clone(),
+                Sig {
+                    type_params: f.type_params.clone(),
+                    params: f
+                        .params
+                        .iter()
+                        .map(|p| (p.ty.clone(), p.ownership))
+                        .collect(),
+                    ret: f.ret_ty.clone(),
+                },
+            );
+        }
+        for f in &prog.extern_fns {
+            env.fns.insert(
+                f.name.clone(),
+                Sig {
+                    type_params: Vec::new(),
+                    params: f
+                        .params
+                        .iter()
+                        .map(|p| (p.ty.clone(), p.ownership))
+                        .collect(),
+                    ret: f.ret_ty.clone(),
+                },
+            );
         }
         env
     }
@@ -686,9 +666,17 @@ impl<'a> Env<'a> {
             ExprKind::ArrayRepeat(e, _) | ExprKind::ArrayRepeatConst(e, _) => {
                 self.expr(e, Mode::Move, locals)
             }
-            ExprKind::BinOp(_, l, r) => {
-                self.expr(l, Mode::Read, locals)?;
-                self.expr(r, Mode::Read, locals)
+            ExprKind::BinOp(_, _, _) => {
+                let mut stack = vec![expr];
+                while let Some(cur) = stack.pop() {
+                    if let ExprKind::BinOp(_, l, r) = &cur.kind {
+                        stack.push(r);
+                        stack.push(l);
+                    } else {
+                        self.expr(cur, Mode::Read, locals)?;
+                    }
+                }
+                Ok(())
             }
             ExprKind::UnOp(_, x) | ExprKind::Cast(x, _) => self.expr(x, Mode::Read, locals),
             ExprKind::Int(_)
@@ -709,41 +697,9 @@ impl<'a> Env<'a> {
                     self.expr(receiver, Mode::Read, locals)?;
                     return args.iter().try_for_each(|a| self.expr(a, Mode::Read, locals));
                 }
-                let owner_key = match &rty {
-                    Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.clone()),
-                    Type::Infer => None,
-                    other => Some(other.display()),
-                };
-                let own_to_mode = |o: Ownership| match o {
-                    Ownership::View => Mode::Read,
-                    Ownership::Inout => Mode::Inout,
-                    Ownership::Copy | Ownership::Own => Mode::Move,
-                };
-                let stricter = |a: Mode, b: Mode| match (a, b) {
-                    (Mode::Inout, _) | (_, Mode::Inout) => Mode::Inout,
-                    (Mode::Move, _) | (_, Mode::Move) => Mode::Move,
-                    _ => Mode::Read,
-                };
-                let mode_at = |idx: usize| -> Mode {
-                    if let Some(ref ok) = owner_key {
-                        if let Some(owns) = self.methods.get(&(ok.clone(), method.clone())) {
-                            return owns.get(idx).copied().map(own_to_mode).unwrap_or(Mode::Inout);
-                        }
-                    }
-                    let mut found: Option<Mode> = None;
-                    if let Some(list) = self.iface_methods.get(method) {
-                        for owns in list {
-                            if owns.len() == args.len() + 1 {
-                                let m = own_to_mode(owns[idx]);
-                                found = Some(found.map_or(m, |prev| stricter(prev, m)));
-                            }
-                        }
-                    }
-                    found.unwrap_or(Mode::Inout)
-                };
-                self.expr(receiver, mode_at(0), locals)?;
-                for (i, a) in args.iter().enumerate() {
-                    self.expr(a, mode_at(i + 1), locals)?;
+                self.expr(receiver, Mode::Inout, locals)?;
+                for a in args {
+                    self.expr(a, Mode::Inout, locals)?;
                 }
                 Ok(())
             }
@@ -826,7 +782,31 @@ impl<'a> Env<'a> {
                     ..
                 } => {
                     self.arms(scrutinee, arms, ret_mode, locals)?;
-                    let bound = if *ty == Type::I64 {
+                    let bound = if *ty == Type::Infer {
+                        let scr_ty = self.type_of(scrutinee, locals);
+                        let mut arm_ty: Option<Type> = None;
+                        for arm in arms {
+                            let mut a_local = locals.clone();
+                            if let (Some(bind), Some(pat)) = (&arm.binding, &arm.pattern) {
+                                if let ExprKind::EnumVariant { variant, .. } = &pat.kind {
+                                    let pty = self.variant_payload_type(&scr_ty, variant);
+                                    a_local.insert(bind.clone(), pty);
+                                }
+                            }
+                            let bt = self.block_tail_type(&arm.body, &a_local);
+                            if bt != Type::Infer {
+                                match &arm_ty {
+                                    None => arm_ty = Some(bt),
+                                    Some(prev) if *prev != bt => {
+                                        arm_ty = Some(Type::Infer);
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        arm_ty.unwrap_or(Type::Infer)
+                    } else if *ty == Type::I64 {
                         Type::Infer
                     } else {
                         ty.clone()
@@ -879,8 +859,15 @@ impl<'a> Env<'a> {
         Ok(())
     }
 
-    fn check_program(&self, own: &Program) -> Result<(), Violation> {
-        for f in &own.functions {
+    fn check_resolved(
+        &self,
+        prog: &Program,
+        own_extern_fns: &[ExternFnDecl],
+    ) -> Result<(), Violation> {
+        for f in &prog.functions {
+            if f.crate_name != self.crate_name {
+                continue;
+            }
             let mut locals: Locals = f
                 .params
                 .iter()
@@ -893,7 +880,10 @@ impl<'a> Env<'a> {
             };
             self.stmts(&f.body, ret_mode, &mut locals)?;
         }
-        for d in &own.drops {
+        for d in &prog.drops {
+            if d.crate_name != self.crate_name {
+                continue;
+            }
             let params: BTreeSet<&String> = d.type_params.iter().collect();
             let ty = if params.is_empty() {
                 Type::Struct(d.type_name.clone())
@@ -906,12 +896,15 @@ impl<'a> Env<'a> {
             let mut locals = Locals::from([(d.self_name.clone(), ty)]);
             self.stmts(&d.body, Mode::Move, &mut locals)?;
         }
-        for s in &own.structs {
+        for s in &prog.structs {
+            if s.crate_name != self.crate_name {
+                continue;
+            }
             for value in s.defaults.iter().flatten() {
                 self.expr(value, Mode::Move, &Locals::new())?;
             }
         }
-        for d in &own.extern_fns {
+        for d in own_extern_fns {
             let escaping = d
                 .params
                 .iter()

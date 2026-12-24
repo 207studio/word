@@ -526,12 +526,17 @@ impl Parser {
     }
 
     fn predeclare_types(&mut self) {
+        let mut const_positions = Vec::new();
         let mut aliases = Vec::new();
         let mut declared = HashSet::new();
         for (at, w) in self.tokens.windows(2).enumerate() {
             let TokenKind::Ident(name) = &w[1].kind else {
                 continue;
             };
+            if w[0].kind == TokenKind::Const {
+                const_positions.push(at);
+                continue;
+            }
             if !matches!(w[0].kind, TokenKind::Struct | TokenKind::Enum | TokenKind::Type)
                 || !declared.insert(name.clone())
                 || self.aliases.contains_key(name)
@@ -552,10 +557,50 @@ impl Parser {
                 _ => aliases.push(at),
             }
         }
-        self.predeclare_aliases(aliases);
+        let pre_consts = self.scan_predeclared_consts(const_positions);
+        self.predeclare_aliases(aliases, &pre_consts);
     }
 
-    fn predeclare_aliases(&mut self, mut pending: Vec<usize>) {
+    fn scan_predeclared_consts(&mut self, mut pending: Vec<usize>) -> BTreeMap<String, i64> {
+        let mut out = BTreeMap::new();
+        if pending.is_empty() {
+            return out;
+        }
+        let tokens = self.tokens.clone();
+        let saved_consts = self.local_consts.clone();
+        let (pos, counter, allow) = (self.pos, self.desugar_counter, self.allow_struct_lit);
+        for _ in 0..8 {
+            let before = pending.len();
+            pending.retain(|&at| {
+                self.pos = at;
+                let parsed = self.parse_const(false);
+                if self.tokens.len() != tokens.len() {
+                    self.tokens.clone_from(&tokens);
+                }
+                match parsed {
+                    Ok(c) => {
+                        if let Some(v) = self.eval_const_i64(&c.value) {
+                            self.local_consts.insert(c.name.clone(), v);
+                            out.insert(c.name, v);
+                            return false;
+                        }
+                        true
+                    }
+                    Err(_) => true,
+                }
+            });
+            if pending.len() == before || pending.is_empty() {
+                break;
+            }
+        }
+        self.local_consts = saved_consts;
+        self.pos = pos;
+        self.desugar_counter = counter;
+        self.allow_struct_lit = allow;
+        out
+    }
+
+    fn predeclare_aliases(&mut self, mut pending: Vec<usize>, pre_consts: &BTreeMap<String, i64>) {
         if pending.is_empty() {
             return;
         }
@@ -570,7 +615,10 @@ impl Parser {
                     self.tokens.clone_from(&tokens);
                 }
                 match parsed {
-                    Ok(a) if !has_named_array(&a.base) => {
+                    Ok(mut a) if !has_named_array(&a.base) => {
+                        if let Some(ref mut ref_expr) = a.refinement {
+                            subst_local_consts_in_expr(ref_expr, pre_consts);
+                        }
                         self.aliases.insert(a.name, (a.base, a.refinement));
                         false
                     }
@@ -588,7 +636,12 @@ impl Parser {
 
     pub fn parse_program(&mut self) -> Result<Program, String> {
         let mut program = self.parse_program_raw()?;
-        if crate::surface::program_has_control_exprs(&program) {
+        let has_const_defaults = !program.consts.is_empty()
+            && program
+                .structs
+                .iter()
+                .any(|s| s.defaults.iter().any(Option::is_some));
+        if crate::surface::program_has_control_exprs(&program) || has_const_defaults {
             crate::surface::resolve_surface(&mut program)?;
         }
         Ok(program)
@@ -692,8 +745,12 @@ impl Parser {
                 }
                 TokenKind::Type => {
                     let alias = self.parse_type_alias(is_pub)?;
+                    let mut expanded_ref = alias.refinement.clone();
+                    if let Some(ref mut ref_expr) = expanded_ref {
+                        subst_local_consts_in_expr(ref_expr, &self.local_consts);
+                    }
                     self.aliases
-                        .insert(alias.name.clone(), (alias.base.clone(), alias.refinement.clone()));
+                        .insert(alias.name.clone(), (alias.base.clone(), expanded_ref));
                     type_aliases.push(alias);
                 }
                 TokenKind::Fn => functions.push(self.parse_fn(is_pub)?),
@@ -2220,7 +2277,7 @@ impl Parser {
 
                 let let_i = Stmt {
                     kind: StmtKind::Let {
-                        name: var_name,
+                        name: var_name.clone(),
                         ownership: Ownership::Copy,
                         ty: Type::I64,
                         refinement: None,
@@ -2340,15 +2397,23 @@ impl Parser {
                                 span,
                             };
                             for inv in peel_invs {
-                                let inv_span = inv.span;
-                                peel_while_invs.push(Expr {
-                                    kind: ExprKind::BinOp(
-                                        BinOp::Or,
-                                        Box::new(peel_is_zero.clone()),
-                                        Box::new(inv),
-                                    ),
-                                    span: inv_span,
-                                });
+                                let mut conjuncts = Vec::new();
+                                split_and_conjuncts(inv, &mut conjuncts);
+                                for c in conjuncts {
+                                    if expr_mentions_ident(&c, &var_name) {
+                                        let c_span = c.span;
+                                        peel_while_invs.push(Expr {
+                                            kind: ExprKind::BinOp(
+                                                BinOp::Or,
+                                                Box::new(peel_is_zero.clone()),
+                                                Box::new(c),
+                                            ),
+                                            span: c_span,
+                                        });
+                                    } else {
+                                        peel_while_invs.push(c);
+                                    }
+                                }
                             }
                             vec![
                                 Stmt {
@@ -2595,6 +2660,7 @@ impl Parser {
     }
 
     pub fn parse_expr(&mut self) -> Result<Expr, String> {
+        let top = self.depth == 0;
         let mut left = self.parse_binop_prec(1)?;
         if self.allow_implies {
             if self.peek().kind == TokenKind::FatArrow {
@@ -2619,6 +2685,9 @@ impl Parser {
                     span,
                 };
             }
+        }
+        if top {
+            check_non_binop_height(&left, MAX_PARSE_DEPTH)?;
         }
         Ok(left)
     }
@@ -4106,4 +4175,147 @@ fn mangle_impl_iface(iface_name: &str, iface_args: &[Type], impl_tps: &[String])
         })
         .collect();
     format!("{}__a_{}", base, parts.join("_"))
+}
+
+fn subst_local_consts_in_expr(expr: &mut Expr, consts: &BTreeMap<String, i64>) {
+    if consts.is_empty() {
+        return;
+    }
+    let mut stack: Vec<&mut Expr> = vec![expr];
+    while let Some(cur) = stack.pop() {
+        if let ExprKind::Var(n) = &cur.kind {
+            if n != "v" {
+                if let Some(&val) = consts.get(n) {
+                    cur.kind = ExprKind::Int(val);
+                    continue;
+                }
+            }
+        }
+        match &mut cur.kind {
+            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+                stack.push(r.as_mut());
+                stack.push(l.as_mut());
+            }
+            ExprKind::UnOp(_, x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _) => stack.push(x.as_mut()),
+            ExprKind::Call { args, .. } => {
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                stack.push(receiver.as_mut());
+                for a in args {
+                    stack.push(a);
+                }
+            }
+            ExprKind::ArrayLit(xs) => {
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    stack.push(v);
+                }
+            }
+            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p.as_mut()),
+            _ => {}
+        }
+    }
+}
+
+fn split_and_conjuncts(e: Expr, out: &mut Vec<Expr>) {
+    match e.kind {
+        ExprKind::BinOp(BinOp::And, l, r) => {
+            split_and_conjuncts(*l, out);
+            split_and_conjuncts(*r, out);
+        }
+        _ => out.push(e),
+    }
+}
+
+fn expr_mentions_ident(e: &Expr, name: &str) -> bool {
+    let mut stack: Vec<&Expr> = vec![e];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            ExprKind::Var(v) if v == name => return true,
+            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+                stack.push(r);
+                stack.push(l);
+            }
+            ExprKind::UnOp(_, x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _) => stack.push(x),
+            ExprKind::Call { args, .. } => stack.extend(args.iter()),
+            ExprKind::MethodCall { receiver, args, .. } => {
+                stack.push(receiver);
+                stack.extend(args.iter());
+            }
+            ExprKind::ArrayLit(xs) => stack.extend(xs.iter()),
+            ExprKind::StructLit { fields, .. } => stack.extend(fields.iter().map(|(_, v)| v)),
+            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn check_non_binop_height(e: &Expr, limit: usize) -> Result<(), String> {
+    let mut stack: Vec<(&Expr, usize)> = vec![(e, 0)];
+    while let Some((cur, d)) = stack.pop() {
+        if d > limit {
+            return Err(format!(
+                "line {}:{}: expression nesting depth exceeds maximum limit ({})",
+                cur.span.line, cur.span.col, limit
+            ));
+        }
+        match &cur.kind {
+            ExprKind::BinOp(_, l, r) => {
+                stack.push((r, d + 1));
+                stack.push((l, d));
+            }
+            ExprKind::Cast(x, _)
+            | ExprKind::UnOp(_, x)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _) => stack.push((x, d + 1)),
+            ExprKind::Index(l, r) => {
+                stack.push((r, d + 1));
+                stack.push((l, d + 1));
+            }
+            ExprKind::Call { args, .. } => {
+                for a in args {
+                    stack.push((a, d + 1));
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                stack.push((receiver, d + 1));
+                for a in args {
+                    stack.push((a, d + 1));
+                }
+            }
+            ExprKind::ArrayLit(xs) => {
+                for x in xs {
+                    stack.push((x, d + 1));
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    stack.push((v, d + 1));
+                }
+            }
+            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push((p, d + 1)),
+            _ => {}
+        }
+    }
+    Ok(())
 }

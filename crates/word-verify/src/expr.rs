@@ -6,7 +6,7 @@ use crate::old::{bind_old, rewrite_old};
 use crate::cap::fn_canonical_key;
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{
-    enum_may_contain_slice, field_path, field_root, op_kind_of, paths_overlap, place_root_var,
+    enum_may_contain_slice, field_path, field_root, paths_overlap, place_root_var,
 };
 use crate::{Verifier, MAX_SLICE_LEN};
 
@@ -887,67 +887,72 @@ impl<'a> Verifier<'a> {
                 let lin = st.fresh_bool(meaning);
                 ExprInfo::with_lin(lin, Type::Bool)
             }
-            ExprKind::BinOp(BinOp::And, l, r) | ExprKind::BinOp(BinOp::Or, l, r) => {
-                let is_and = matches!(op_kind_of(expr), Some(BinOp::And));
-                let left = self.eval_condition(f, l, st);
-                let mut rhs_st = st.clone();
-                if let Some((yes, no)) = &left {
-                    rhs_st.path_conds.push(if is_and { yes.clone() } else { no.clone() });
+            ExprKind::BinOp(BinOp::And, _, _) | ExprKind::BinOp(BinOp::Or, _, _) => {
+                let mut cur = expr;
+                let mut steps: Vec<(bool, Span, &Expr)> = Vec::new();
+                while let ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), l, r) = &cur.kind {
+                    steps.push((*op == BinOp::And, cur.span, r.as_ref()));
+                    cur = l;
                 }
-                let mark = rhs_st.path_conds.len();
-                let right = self.eval_condition(f, r, &mut rhs_st);
-                // Facts learned while evaluating the right operand hold only if it was evaluated.
-                if let (Some((ly, ln)), true) = (&left, crate::stmt::has_call(r)) {
-                    let skipped = if is_and { ln.clone() } else { ly.clone() };
-                    let facts = Formula::And(rhs_st.path_conds[mark..].to_vec());
-                    st.path_conds.push(Formula::Or(vec![skipped, facts]));
-                }
-                let meaning = left.zip(right).map(|((ly, ln), (ry, rn))| {
-                    if is_and {
-                        let failed = Formula::And(vec![ly.clone(), rn]);
-                        (Formula::And(vec![ly, ry]), Formula::Or(vec![ln, failed]))
-                    } else {
-                        let passed = Formula::And(vec![ln.clone(), ry]);
-                        (Formula::Or(vec![ly, passed]), Formula::And(vec![ln, rn]))
+                let mut left = self.eval_condition(f, cur, st);
+                for (is_and, step_span, r) in steps.into_iter().rev() {
+                    let mut rhs_st = st.clone();
+                    if let Some((yes, no)) = &left {
+                        rhs_st.path_conds.push(if is_and { yes.clone() } else { no.clone() });
                     }
-                });
-                for (k, (_, _, pre_s)) in &st.linear_state {
-                    if let Some((_, _, post_s)) = rhs_st.linear_state.get(k) {
-                        if !pre_s.same_state(post_s) {
-                            self.emit_fn_diag(
-                                f,
-                                "E_LINEAR_BRANCH_DIVERGE",
-                                &expr.span,
-                                format!("linear resource '{}' conditionally mutated/consumed on RHS of short-circuit boolean operator", k),
-                                Some(format!("linear state agreement for {}", k)),
-                                None,
-                                format!("avoid consuming/transitioning '{}' inside `&&`/`||` RHS", k),
-                            );
+                    let mark = rhs_st.path_conds.len();
+                    let right = self.eval_condition(f, r, &mut rhs_st);
+                    if let (Some((ly, ln)), true) = (&left, crate::stmt::has_call(r)) {
+                        let skipped = if is_and { ln.clone() } else { ly.clone() };
+                        let facts = Formula::And(rhs_st.path_conds[mark..].to_vec());
+                        st.path_conds.push(Formula::Or(vec![skipped, facts]));
+                    }
+                    left = left.zip(right).map(|((ly, ln), (ry, rn))| {
+                        if is_and {
+                            let failed = Formula::And(vec![ly.clone(), rn]);
+                            (Formula::And(vec![ly, ry]), Formula::Or(vec![ln, failed]))
+                        } else {
+                            let passed = Formula::And(vec![ln.clone(), ry]);
+                            (Formula::Or(vec![ly, passed]), Formula::And(vec![ln, rn]))
+                        }
+                    });
+                    for (k, (_, _, pre_s)) in &st.linear_state {
+                        if let Some((_, _, post_s)) = rhs_st.linear_state.get(k) {
+                            if !pre_s.same_state(post_s) {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_LINEAR_BRANCH_DIVERGE",
+                                    &step_span,
+                                    format!("linear resource '{}' conditionally mutated/consumed on RHS of short-circuit boolean operator", k),
+                                    Some(format!("linear state agreement for {}", k)),
+                                    None,
+                                    format!("avoid consuming/transitioning '{}' inside `&&`/`||` RHS", k),
+                                );
+                            }
                         }
                     }
-                }
-                let mut mutated_keys = Vec::new();
-                for (k, v) in &rhs_st.ssa_map {
-                    if st.ssa_map.get(k) != Some(v) {
-                        mutated_keys.push(k.clone());
+                    let mut mutated_keys = Vec::new();
+                    for (k, v) in &rhs_st.ssa_map {
+                        if st.ssa_map.get(k) != Some(v) {
+                            mutated_keys.push(k.clone());
+                        }
                     }
-                }
-                st.ssa_counter = st.ssa_counter.max(rhs_st.ssa_counter);
-                for k in mutated_keys {
-                    let hv = st.fresh(&k);
-                    st.ssa_map.insert(k.clone(), hv.clone());
-                    self.assume_range_for_ssa_key(st, &k, &hv);
-                }
-                // Propagate any buffer freed on RHS of `&&`/`||`
-                for fb in &rhs_st.freed_bufs {
-                    if st.var_types.contains_key(fb) || st.buf_caps.contains_key(fb) {
-                        st.mark_buf_freed(fb);
+                    st.ssa_counter = st.ssa_counter.max(rhs_st.ssa_counter);
+                    for k in mutated_keys {
+                        let hv = st.fresh(&k);
+                        st.ssa_map.insert(k.clone(), hv.clone());
+                        self.assume_range_for_ssa_key(st, &k, &hv);
                     }
+                    for fb in &rhs_st.freed_bufs {
+                        if st.var_types.contains_key(fb) || st.buf_caps.contains_key(fb) {
+                            st.mark_buf_freed(fb);
+                        }
+                    }
+                    st.proven_obligations += rhs_st.proven_obligations - st.proven_obligations;
+                    st.eliminated_bounds_checks += rhs_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
+                    st.eliminated_div_checks += rhs_st.eliminated_div_checks - st.eliminated_div_checks;
                 }
-                st.proven_obligations += rhs_st.proven_obligations - st.proven_obligations;
-                st.eliminated_bounds_checks += rhs_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
-                st.eliminated_div_checks += rhs_st.eliminated_div_checks - st.eliminated_div_checks;
-                let lin = st.fresh_bool(meaning);
+                let lin = st.fresh_bool(left);
                 ExprInfo::with_lin(lin, Type::Bool)
             }
             ExprKind::BinOp(op, l, r) => self.verify_binop_chain(f, st, *op, expr, l, r),
@@ -2311,10 +2316,12 @@ impl<'a> Verifier<'a> {
                             } else if let ExprKind::StructLit { name: lit_name, fields: lit_fields, type_args: lit_targs } = &arg.kind {
                                 let eff_args = if lit_targs.is_empty() { sargs.as_slice() } else { lit_targs.as_slice() };
                                 self.bind_struct_lit_subst_generic(st, &param.name, lit_name, eff_args, lit_fields, &mut subst, 0);
-                            } else if is_mut_param {
-                                if let Some(root) = place_root_var(arg) {
-                                    mutated_container_args.push((Some(root.to_string()), i, p_ty.clone(), arg.span, true));
+                                if is_mut_param {
+                                    mutated_container_args.push((None, i, p_ty.clone(), arg.span, false));
                                 }
+                            } else if is_mut_param {
+                                let key = place_root_var(arg).map(str::to_string);
+                                mutated_container_args.push((key, i, p_ty.clone(), arg.span, true));
                             }
                         } else if matches!(&p_ty, Type::TypeParam(_)) {
                             let is_mut_param = param.ownership != Ownership::View;
@@ -2406,7 +2413,21 @@ impl<'a> Verifier<'a> {
                                 let mut p_subst = subst.clone();
                                 p_subst.insert(param.name.clone(), le.clone());
                                 p_subst.insert("v".to_string(), le.clone());
-                                match self.expr_to_formula(p_ref, st, &p_subst) {
+                                let mut pref_st_view = st.clone();
+                                pref_st_view.crate_name = sig.crate_name.clone();
+                                pref_st_view.ssa_map.clear();
+                                pref_st_view.var_types = sig
+                                    .params
+                                    .iter()
+                                    .map(|p| {
+                                        (
+                                            p.name.clone(),
+                                            self.resolve_type(&p.ty, &sig.name, &sig.crate_name, &sig.span),
+                                        )
+                                    })
+                                    .collect();
+                                pref_st_view.var_types.insert("v".to_string(), p_ty.clone());
+                                match self.expr_to_formula(p_ref, &pref_st_view, &p_subst) {
                                     Some(goal) => {
                                         self.check_obligation(
                                             f,
@@ -2510,6 +2531,7 @@ impl<'a> Verifier<'a> {
 
                     let mut req_st_view = st.clone();
                     req_st_view.crate_name = sig.crate_name.clone();
+                    req_st_view.ssa_map.clear();
                     req_st_view.var_types = sig
                         .params
                         .iter()
@@ -2705,6 +2727,7 @@ impl<'a> Verifier<'a> {
                                 }
                                 st.propagate_alias_taint(&full, false, false, &all_arg_buf_origins, any_freed_arg);
                             }
+                            st.propagate_alias_taint(&av, false, false, &all_arg_buf_origins, any_freed_arg);
                         }
                         let has_compat_stack = self.has_compatible_stack_arg(Some(param_idx), &struct_ty, &arg_infos);
                         if has_compat_stack && !all_slices.is_empty() {
@@ -2713,8 +2736,11 @@ impl<'a> Verifier<'a> {
                                 st.stack_slices.insert(full.clone());
                                 st.propagate_alias_taint(&full, false, true, &BTreeSet::new(), false);
                             }
+                            st.propagate_alias_taint(&av, false, true, &BTreeSet::new(), false);
                             let root = av.split('.').next().unwrap_or(&av);
-                            if f.params.iter().any(|p| p.name == root) {
+                            if f.params.iter().any(|p| p.name == root)
+                                || self.ty_contains_slice_of_slice(&struct_ty)
+                            {
                                 self.emit_fn_diag(
                                     f,
                                     "E_STACK_ESCAPE",
@@ -2765,10 +2791,25 @@ impl<'a> Verifier<'a> {
                                 }
                                 st.propagate_alias_taint(av, false, false, &all_arg_buf_origins, any_freed_arg);
                             }
+                            if let Some(aexpr) = args.get(param_idx) {
+                                let mut embedded = BTreeSet::new();
+                                crate::summary::collect_embedded_array_aliases(aexpr, &st.array_slice_aliases, &mut embedded);
+                                for r in embedded {
+                                    st.slice_buf_origin
+                                        .entry(r.clone())
+                                        .or_default()
+                                        .extend(all_arg_buf_origins.iter().cloned());
+                                    if any_freed_arg {
+                                        st.freed_slices.insert(r.clone());
+                                    }
+                                    st.propagate_alias_taint(&r, false, false, &all_arg_buf_origins, any_freed_arg);
+                                }
+                            }
                         }
                         let has_compat_stack = self.has_compatible_stack_arg(Some(param_idx), &p_ty, &arg_infos);
                         if has_compat_stack && can_store_slice {
-                            let mut must_reject_escape = matches!(p_ty, Type::Slice(_));
+                            let mut must_reject_escape =
+                                matches!(p_ty, Type::Slice(_)) || self.ty_contains_slice_of_slice(&p_ty);
                             if let Some(ref av) = av_opt {
                                 st.stack_slices.insert(av.clone());
                                 st.propagate_alias_taint(av, false, true, &BTreeSet::new(), false);
@@ -2778,6 +2819,14 @@ impl<'a> Verifier<'a> {
                                 }
                                 if is_indexed && matches!(st.var_types.get(root), Some(Type::Slice(_))) {
                                     must_reject_escape = true;
+                                }
+                            }
+                            if let Some(aexpr) = args.get(param_idx) {
+                                let mut embedded = BTreeSet::new();
+                                crate::summary::collect_embedded_array_aliases(aexpr, &st.array_slice_aliases, &mut embedded);
+                                for r in embedded {
+                                    st.stack_slices.insert(r.clone());
+                                    st.propagate_alias_taint(&r, false, true, &BTreeSet::new(), false);
                                 }
                             }
                             if must_reject_escape {
@@ -2879,6 +2928,7 @@ impl<'a> Verifier<'a> {
                     }
                     let mut callee_st_view = st.clone();
                     callee_st_view.crate_name = sig.crate_name.clone();
+                    callee_st_view.ssa_map.clear();
                     callee_st_view.var_types = sig_param_tys;
                     if let Some(ref rref) = sig.ret_refinement.as_ref().filter(|_| !is_projection) {
                         let mut rr_st_view = callee_st_view.clone();
@@ -3367,6 +3417,61 @@ impl<'a> Verifier<'a> {
     pub(crate) fn ty_can_carry_slice(&self, ty: &Type) -> bool {
         let mut visiting = BTreeSet::new();
         self.ty_can_carry_slice_rec(ty, &mut visiting)
+    }
+
+    pub(crate) fn ty_contains_slice_of_slice(&self, ty: &Type) -> bool {
+        let mut visiting = BTreeSet::new();
+        self.ty_contains_slice_of_slice_rec(ty, &mut visiting)
+    }
+
+    fn ty_contains_slice_of_slice_rec(&self, ty: &Type, visiting: &mut BTreeSet<String>) -> bool {
+        match ty {
+            Type::Slice(inner) => self.ty_can_carry_slice(inner),
+            Type::Array(e, _) | Type::NamedArray(e, _) => self.ty_contains_slice_of_slice_rec(e, visiting),
+            Type::Struct(name) => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                self.structs.get(name).is_some_and(|fs| {
+                    fs.iter()
+                        .any(|(_, ft, _)| self.ty_contains_slice_of_slice_rec(ft, visiting))
+                })
+            }
+            Type::Enum(name) => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                self.enums.get(name).is_some_and(|vs| {
+                    vs.values().any(|v| {
+                        v.payload
+                            .as_ref()
+                            .is_some_and(|pt| self.ty_contains_slice_of_slice_rec(pt, visiting))
+                    })
+                })
+            }
+            Type::Generic { name, args } => {
+                if args.iter().any(|a| self.ty_contains_slice_of_slice_rec(a, visiting)) {
+                    return true;
+                }
+                if !visiting.insert(ty.display()) {
+                    return false;
+                }
+                if let Some(fs) = self.structs.get(name) {
+                    return fs
+                        .iter()
+                        .any(|(_, ft, _)| self.ty_contains_slice_of_slice_rec(ft, visiting));
+                }
+                if let Some(vs) = self.enums.get(name) {
+                    return vs.values().any(|v| {
+                        v.payload
+                            .as_ref()
+                            .is_some_and(|pt| self.ty_contains_slice_of_slice_rec(pt, visiting))
+                    });
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     fn ty_can_carry_slice_rec(&self, ty: &Type, visiting: &mut BTreeSet<String>) -> bool {
