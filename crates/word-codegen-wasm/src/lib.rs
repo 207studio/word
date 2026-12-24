@@ -226,6 +226,10 @@ impl CodegenWasm {
         compile_ir_module(&module)
     }
 
+    pub fn compile_ir_to_wasm_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
+        compile_ir_module(module)
+    }
+
     pub fn compile_to_wasm(program: &Program, out_path: &str) -> Result<usize, String> {
         let wasm = Self::compile_to_wasm_bytes(program)?;
         fs::write(out_path, &wasm).map_err(|e| format!("failed to write {}: {}", out_path, e))?;

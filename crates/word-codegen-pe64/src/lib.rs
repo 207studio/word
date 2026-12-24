@@ -118,6 +118,10 @@ pub fn compile_to_pe64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
     CodegenPe64::compile_module(&module)
 }
 
+pub fn compile_ir_to_pe64_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
+    CodegenPe64::compile_module(module)
+}
+
 pub fn compile_to_pe64(prog: &Program, path: &str) -> Result<(), String> {
     let bytes = compile_to_pe64_bytes(prog)?;
     fs::write(path, &bytes).map_err(|e| format!("failed to write {}: {}", path, e))

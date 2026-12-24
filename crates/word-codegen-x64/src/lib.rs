@@ -409,13 +409,22 @@ impl CodegenX64 {
 
     pub fn compile_to_baremetal_bytes(
         program: &Program,
-        _load_addr: u64,
+        load_addr: u64,
     ) -> Result<Vec<u8>, String> {
-        let module = compile_to_ir(
+        Self::compile_to_baremetal_bytes_with_opt(program, load_addr, word_ir_lower::OptLevel::Release)
+    }
+
+    pub fn compile_to_baremetal_bytes_with_opt(
+        program: &Program,
+        _load_addr: u64,
+        opt: word_ir_lower::OptLevel,
+    ) -> Result<Vec<u8>, String> {
+        let module = word_ir_lower::compile_to_ir_with_opt(
             program,
             LowerOptions {
                 keep_pub_exports: false,
             },
+            opt,
         )?;
         if module.uses_intrinsic(IntrinsicKind::ClockNowNs)
             && program_calls_clock_now_ns(program, &module)

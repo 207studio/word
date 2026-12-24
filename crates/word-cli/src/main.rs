@@ -200,11 +200,10 @@ fn report_rejection(
     if format_agent {
         let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
         println!(
-            "{{{}\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"errors\": [{}], \"diagnostics\": [{}]}}",
+            "{{{}\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"diagnostics\": [{}]}}",
             ws::std_root_field(std_used),
             parse_us,
             verify_us,
-            diags.join(", "),
             diags.join(", "),
         );
     } else {
@@ -888,7 +887,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let mut target = String::from("linux-x64");
     let mut target_explicit = false;
     let mut emit_obj = false;
-    let mut _release = false;
+    let mut release = false;
     let mut interp = false;
     let mut leak_check = false;
     let mut steps: Option<u64> = None;
@@ -956,7 +955,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 }
             }
         } else if cmd == "build" && arg == "--release" {
-            _release = true;
+            release = true;
         } else if cmd == "build" && arg == "--emit=obj" {
             emit_obj = true;
         } else if cmd == "build" && arg == "--emit" {
@@ -1281,10 +1280,20 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         };
 
     let t_cg = Instant::now();
-    let compiled_bytes = if elf_object {
-        word_codegen::x64::CodegenX64::compile_to_elf_object_bytes(&program)
+    let opt = if cmd == "run" || release {
+        word_ir_lower::OptLevel::Release
     } else {
-        ws::compile_target_bytes(&program, &target)
+        word_ir_lower::OptLevel::Fast
+    };
+    let compiled_bytes = if elf_object {
+        word_ir_lower::compile_to_ir_with_opt(
+            &program,
+            word_ir_lower::LowerOptions { keep_pub_exports: true },
+            opt,
+        )
+        .and_then(|m| word_codegen::x64::CodegenX64::compile_ir_to_elf_object_bytes(&m))
+    } else {
+        ws::compile_target_bytes_with_opt(&program, &target, opt)
     };
     let mut compiled_bytes = match compiled_bytes {
         Ok(b) => b,
@@ -1414,8 +1423,9 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     if cmd == "build" {
         if format_agent {
             println!(
-                "{{{}\"ok\": true, \"status\": \"built\", \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}}}",
+                "{{{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}}}",
                 ws::std_root_field(std_used.as_deref()),
+                release,
                 json_str(&target),
                 json_str(&target_bin),
                 out_bytes,

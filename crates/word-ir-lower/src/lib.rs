@@ -10,13 +10,31 @@ use word_ir::{verify_module, IrModule};
 use word_ir_opt::optimize_module;
 use word_ast::ast::Program;
 
-/// Full canonical front-end pipeline: AST -> SSA/CFG IR -> Verify -> Optimize -> Verify.
-pub fn compile_to_ir(program: &Program, opts: LowerOptions) -> Result<IrModule, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptLevel {
+    Fast,
+    #[default]
+    Release,
+}
+
+/// Full canonical front-end pipeline: AST -> SSA/CFG IR -> Verify -> [Optimize -> Verify].
+pub fn compile_to_ir_with_opt(
+    program: &Program,
+    opts: LowerOptions,
+    opt_level: OptLevel,
+) -> Result<IrModule, String> {
     let mut module = lower_program(program, opts)?;
     verify_module(&module).map_err(|errs| format!("word-ir pre-opt verify failed:\n{}", errs.join("\n")))?;
-    optimize_module(&mut module);
-    verify_module(&module).map_err(|errs| format!("word-ir post-opt verify failed:\n{}", errs.join("\n")))?;
+    if opt_level == OptLevel::Release {
+        optimize_module(&mut module);
+        verify_module(&module).map_err(|errs| format!("word-ir post-opt verify failed:\n{}", errs.join("\n")))?;
+    }
     Ok(module)
+}
+
+/// Full canonical front-end pipeline with default (`Release`) optimization.
+pub fn compile_to_ir(program: &Program, opts: LowerOptions) -> Result<IrModule, String> {
+    compile_to_ir_with_opt(program, opts, OptLevel::Release)
 }
 
 #[cfg(test)]

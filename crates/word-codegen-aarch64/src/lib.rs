@@ -750,6 +750,10 @@ pub fn compile_to_elf_arm64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
     elf_from_module(&module)
 }
 
+pub fn compile_ir_to_elf_arm64_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
+    elf_from_module(module)
+}
+
 fn intrinsics_of(module: &IrModule) -> BTreeSet<IntrinsicKind> {
     module
         .functions

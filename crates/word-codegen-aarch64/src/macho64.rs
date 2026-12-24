@@ -84,7 +84,14 @@ pub fn compile_to_macho_arm64_bytes(
             keep_pub_exports: true,
         },
     )?;
-    let artifact = apple_artifact(&module, platform)?;
+    compile_ir_to_macho_arm64_bytes(&module, platform)
+}
+
+pub fn compile_ir_to_macho_arm64_bytes(
+    module: &word_ir::IrModule,
+    platform: ApplePlatform,
+) -> Result<Vec<u8>, String> {
+    let artifact = apple_artifact(module, platform)?;
     wrap_macho64_arm64_object(&artifact, platform)
 }
 

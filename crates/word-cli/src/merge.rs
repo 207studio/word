@@ -787,8 +787,7 @@ pub fn run_parallel_op(
                     if agent_fmt {
                         let diags: Vec<String> = rep.diagnostics.iter().map(diag_to_json).collect();
                         println!(
-                            "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"errors\": [{}], \"diagnostics\": [{}]}}",
-                            diags.join(", "),
+                            "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"diagnostics\": [{}]}}",
                             diags.join(", ")
                         );
                     } else {
@@ -1333,9 +1332,8 @@ pub fn run_ws_parallel_merge(
         if agent_fmt {
             let diags: Vec<String> = all_diagnostics.iter().map(diag_to_json).collect();
             println!(
-                "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"output_dir\": {}, \"errors\": [{}], \"diagnostics\": [{}]}}",
+                "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"output_dir\": {}, \"diagnostics\": [{}]}}",
                 json_str(&out_dir.display().to_string()),
-                diags.join(", "),
                 diags.join(", "),
             );
         } else {

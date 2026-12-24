@@ -72,14 +72,64 @@ pub fn is_apple_object_target(target: &str) -> bool {
 }
 
 pub fn compile_target_bytes(prog: &ast::Program, target: &str) -> Result<Vec<u8>, String> {
+    compile_target_bytes_with_opt(prog, target, word_ir_lower::OptLevel::Release)
+}
+
+pub fn compile_target_bytes_with_opt(
+    prog: &ast::Program,
+    target: &str,
+    opt: word_ir_lower::OptLevel,
+) -> Result<Vec<u8>, String> {
     match target {
-        "linux-x64" => CodegenX64::compile_to_elf_bytes(prog),
-        "baremetal-x64" => CodegenX64::compile_to_baremetal_bytes(prog, 0x100000),
-        "wasm32" => CodegenWasm::compile_to_wasm_bytes(prog),
-        "windows-x64" => pe64::compile_to_pe64_bytes(prog),
-        "linux-arm64" | "android-arm64" => aarch64::compile_to_elf_arm64_bytes(prog),
-        "macos-arm64" => macho64::compile_to_macho_arm64_bytes(prog, ApplePlatform::MacOS),
-        "ios-arm64" => macho64::compile_to_macho_arm64_bytes(prog, ApplePlatform::IOS),
+        "linux-x64" => {
+            let module = word_ir_lower::compile_to_ir_with_opt(
+                prog,
+                word_ir_lower::LowerOptions { keep_pub_exports: false },
+                opt,
+            )?;
+            CodegenX64::compile_ir_to_elf_bytes(&module)
+        }
+        "baremetal-x64" => CodegenX64::compile_to_baremetal_bytes_with_opt(prog, 0x100000, opt),
+        "wasm32" => {
+            let module = word_ir_lower::compile_to_ir_with_opt(
+                prog,
+                word_ir_lower::LowerOptions { keep_pub_exports: true },
+                opt,
+            )?;
+            CodegenWasm::compile_ir_to_wasm_bytes(&module)
+        }
+        "windows-x64" => {
+            let module = word_ir_lower::compile_to_ir_with_opt(
+                prog,
+                word_ir_lower::LowerOptions { keep_pub_exports: false },
+                opt,
+            )?;
+            pe64::compile_ir_to_pe64_bytes(&module)
+        }
+        "linux-arm64" | "android-arm64" => {
+            let module = word_ir_lower::compile_to_ir_with_opt(
+                prog,
+                word_ir_lower::LowerOptions { keep_pub_exports: false },
+                opt,
+            )?;
+            aarch64::compile_ir_to_elf_arm64_bytes(&module)
+        }
+        "macos-arm64" => {
+            let module = word_ir_lower::compile_to_ir_with_opt(
+                prog,
+                word_ir_lower::LowerOptions { keep_pub_exports: true },
+                opt,
+            )?;
+            macho64::compile_ir_to_macho_arm64_bytes(&module, ApplePlatform::MacOS)
+        }
+        "ios-arm64" => {
+            let module = word_ir_lower::compile_to_ir_with_opt(
+                prog,
+                word_ir_lower::LowerOptions { keep_pub_exports: true },
+                opt,
+            )?;
+            macho64::compile_ir_to_macho_arm64_bytes(&module, ApplePlatform::IOS)
+        }
         other => Err(format!("unknown target '{}'", other)),
     }
 }
@@ -1275,7 +1325,12 @@ fn cmd_ws_build(args: &[String]) {
             && is_apple_object_target(target)
             && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
 
-        let bytes = compile_target_bytes(&linked, target);
+        let opt = if release {
+            word_ir_lower::OptLevel::Release
+        } else {
+            word_ir_lower::OptLevel::Fast
+        };
+        let bytes = compile_target_bytes_with_opt(&linked, target, opt);
         let bytes = match bytes {
             Ok(b) => b,
             Err(e) => {
