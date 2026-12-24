@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use word_ast::ast::*;
 use word_smt::{prove_implication, Formula, LinExpr};
 
-use crate::typecheck::{assignable, known_type};
+use crate::typecheck::known_type;
 use crate::smt_bridge::{bool_equality, comparison};
 use crate::interval::extract_lin_bounds;
 use crate::state::{ConstVal, ExprInfo, VerifyState};
@@ -135,7 +135,10 @@ impl<'a> Verifier<'a> {
         let src = info.ty.as_ref();
         let payload_as_number = target.is_numeric()
             && matches!(src, Some(Type::Enum(n)) if self.enums.get(n).is_some_and(|v| v.values().any(|d| d.payload.is_some())));
-        if payload_as_number || known_type(info, expr).is_some_and(|v| *target != Type::Infer && !assignable(target, &v)) {
+        if payload_as_number
+            || known_type(info, expr)
+                .is_some_and(|v| *target != Type::Infer && !self.assignable_in_crate(&f.crate_name, target, &v))
+        {
             let message = match src {
                 Some(Type::Unit) => format!("`{}` has no value", expr.to_source()),
                 _ => format!("`{}` cannot be used as `{}`", expr.to_source(), target.display()),

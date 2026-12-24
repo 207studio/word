@@ -46,7 +46,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m1b";
+const RULES_VERSION: &str = "m1c";
 
 pub struct Verifier<'a> {
     program: &'a Program,
@@ -581,8 +581,7 @@ impl<'a> Verifier<'a> {
     ) {
         let owning = self.owning_crate_for(f).to_string();
         if let Some(allowed) = self.cap_policy.budget_for_crate(&owning) {
-            let sealed_diverge = eff == "diverge" && self.cap_policy.seals(&owning, eff);
-            if !effect_permitted_by_budget(allowed, eff) && !sealed_diverge {
+            if !effect_permitted_by_budget(allowed, eff) {
                 let crate_display = if owning.is_empty() { "root" } else { &owning };
                 let (msg, hint) = match via_callee {
                     Some(callee) => (

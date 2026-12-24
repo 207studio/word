@@ -70,7 +70,7 @@ pub fn mutex_clone<T>(view m: Mutex<T>) -> Mutex<T>
 
 pub fn mutex_lock<T>(view m: Mutex<T>) -> MutexGuard<T>
     ens ret.locked.ptr == m.shared.ptr
-    eff { mem, sync }
+    eff { mem, sync, diverge }
 {
     let locked = shared_lock(m.shared);
     ret MutexGuard { locked: locked };
@@ -88,7 +88,7 @@ pub fn guard_at_mut<T>(inout g: MutexGuard<T>) -> inout T
     ret locked_at_mut(g.locked);
 }
 
-fn verify_instances() eff { mem, sync } {
+fn verify_instances() eff { mem, sync, diverge } {
     let a = atomic_new(0);
     let b = atomic_clone(a);
     atomic_store(b, 1);

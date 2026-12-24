@@ -3,5 +3,5 @@ name = "std-sync"
 kind = "lib"
 entry = "src/lib.word"
 deps = ["std-alloc"]
-allowed_effects = ["mem", "sync"]
+allowed_effects = ["mem", "sync", "diverge"]
 targets = ["linux-x64", "windows-x64", "linux-arm64", "android-arm64", "macos-arm64", "ios-arm64"]

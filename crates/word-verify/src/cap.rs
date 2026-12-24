@@ -20,10 +20,6 @@ impl CrateCapPolicy {
         sealed_across(&self.sealed, &named(caller_crate), &named(callee_crate), eff)
     }
 
-    pub(crate) fn seals(&self, crate_name: &str, eff: &str) -> bool {
-        self.sealed.get(crate_name).is_some_and(|s| s.contains(eff))
-    }
-
     pub fn unrestricted() -> Self {
         Self::default()
     }
@@ -75,6 +71,9 @@ fn sealed_across(
     callee_crate: &str,
     eff: &str,
 ) -> bool {
+    if matches!(eff, "diverge" | "block") {
+        return false;
+    }
     caller_crate != callee_crate && sealed.get(callee_crate).is_some_and(|s| s.contains(eff))
 }
 
@@ -1066,9 +1065,7 @@ pub fn audit_program_effects_sealed(
         if let Some(allowed) = budget {
             if let Some(prov) = provenance.get(&key) {
                 for (eff, via_callee) in prov {
-                    let sealed_diverge = eff == "diverge"
-                        && sealed.get(&crate_label).is_some_and(|s| s.contains(eff));
-                    if !effect_permitted_by_budget(allowed, eff) && !sealed_diverge {
+                    if !effect_permitted_by_budget(allowed, eff) {
                         let fix_hint = match via_callee {
                             Some(callee) => format!(
                                 "remove call to `{}` from `{}` or add \"{}\" to crate `{}` allowed_effects in word.toml",

@@ -123,3 +123,99 @@ fn m1b_structured_diag_includes_cause_known_and_missing() {
     assert!(json.contains("\"known\": ["), "json: {json}");
     assert!(json.contains("\"missing\": \""), "json: {json}");
 }
+
+#[test]
+fn m1c_positive_nominal_rejects_cross_crate_homonym_and_slice_mismatch() {
+    use std::collections::{HashMap, HashSet};
+
+    let mut p_a = Parser::new(tokenize("pub struct Token { id: i64 }").unwrap())
+        .parse_program()
+        .unwrap();
+    for s in &mut p_a.structs {
+        s.crate_name = "crate_a".to_string();
+    }
+    let mut p_b = Parser::new(tokenize("pub struct Token { id: i64 }").unwrap())
+        .parse_program()
+        .unwrap();
+    for s in &mut p_b.structs {
+        s.crate_name = "crate_b".to_string();
+    }
+    let known_structs = HashSet::from([
+        "Token".to_string(),
+        "crate_a::Token".to_string(),
+        "crate_b::Token".to_string(),
+    ]);
+    let mut p_app = Parser::with_known_types(
+        tokenize(
+            r#"
+            fn mix(a: crate_a::Token) -> crate_b::Token {
+                ret a;
+            }
+            fn bad_slice(view xs: Slice<u8>) -> Slice<i64> {
+                ret xs;
+            }
+        "#,
+        )
+        .unwrap(),
+        HashMap::new(),
+        known_structs,
+        HashSet::new(),
+    )
+    .parse_program()
+    .unwrap();
+    for f in &mut p_app.functions {
+        f.crate_name = "app".to_string();
+    }
+    p_app.structs.extend(p_a.structs);
+    p_app.structs.extend(p_b.structs);
+    let mut cache = ProofCache::load("/tmp/word_m1c_unused_cache");
+    let diags = Verifier::new(&p_app).verify_program(&mut cache, false).diagnostics;
+    assert!(
+        diags.iter().any(|d| d.function == "mix" && d.code == "E_TYPE_MISMATCH"),
+        "expected cross-crate nominal mismatch, got {:?}",
+        diags
+    );
+    assert!(
+        diags.iter().any(|d| d.function == "bad_slice" && d.code == "E_TYPE_MISMATCH"),
+        "expected slice mismatch, got {:?}",
+        diags
+    );
+}
+
+#[test]
+fn m1c_diverge_cannot_be_sealed_across_crates() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use crate::CrateCapPolicy;
+
+    let mut lib = Parser::new(
+        tokenize("pub fn spin() eff { diverge } { while true inv true {} }").unwrap(),
+    )
+    .parse_program()
+    .unwrap();
+    for f in &mut lib.functions {
+        f.crate_name = "alloc".to_string();
+    }
+    let mut app = Parser::new(tokenize("pub fn caller() { spin(); }").unwrap())
+        .parse_program()
+        .unwrap();
+    for f in &mut app.functions {
+        f.crate_name = "app".to_string();
+    }
+    app.functions.extend(lib.functions);
+    let mut policy = CrateCapPolicy::default();
+    policy.sealed.insert(
+        "alloc".to_string(),
+        BTreeSet::from(["raw_mem".to_string(), "diverge".to_string()]),
+    );
+    let mut cache = ProofCache::load("/tmp/word_m1c_div_cache");
+    let diags = Verifier::new(&app)
+        .with_cap_policy(policy)
+        .verify_program(&mut cache, false)
+        .diagnostics;
+    assert!(
+        diags.iter().any(|d| d.function == "caller" && d.code == "E_EFFECT_DENIED"),
+        "expected diverge to leak out of seal, got {:?}",
+        diags
+    );
+    let _ = BTreeMap::<String, String>::new();
+}

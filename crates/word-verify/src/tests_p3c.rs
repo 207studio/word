@@ -56,7 +56,7 @@ pub fn poke() eff { mem, raw_mem } { mem.store_i64(4096, 0, 1); }
 "#;
 
 fn sealed() -> BTreeMap<String, BTreeSet<String>> {
-    BTreeMap::from([("alloc".to_string(), set(&["raw_mem", "diverge"]))])
+    BTreeMap::from([("alloc".to_string(), set(&["raw_mem"]))])
 }
 
 fn run(crates: &[(&str, &str)], app_budget: Option<&[&str]>) -> Vec<Diagnostic> {

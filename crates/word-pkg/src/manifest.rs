@@ -29,7 +29,7 @@ pub const TARGET_NAMES: [&str; 8] = [
     "baremetal-x64",
 ];
 
-const SEALABLE_EFFECTS: [&str; 4] = ["raw_mem", "ffi", "diverge", "sync"];
+const SEALABLE_EFFECTS: [&str; 3] = ["raw_mem", "ffi", "sync"];
 
 /// Dependency specification declared via `deps = [...]` or `[dependencies]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -780,11 +780,10 @@ fn build_package_manifest(
                         file_str,
                         Some(*line),
                         &format!("effect '{}' cannot be sealed", effect),
-                        "`sealed_effects` accepts raw_mem, ffi, diverge and sync",
+                        "`sealed_effects` accepts raw_mem, ffi and sync (diverge/block cannot be sealed)",
                     ));
                 }
-                let budgeted = effect == "diverge"
-                    || allowed_effects.as_ref().is_some_and(|a| a.contains(effect));
+                let budgeted = allowed_effects.as_ref().is_some_and(|a| a.contains(effect));
                 if !budgeted {
                     return Err(make_parse_err(
                         file_str,

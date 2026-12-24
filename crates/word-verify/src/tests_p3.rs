@@ -257,7 +257,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
 const LIB: &str = "
 pub struct Buf { p: i64 }
 drop Buf(self) eff { mem, raw_mem } { mem.free(self.p, 8) }
-pub fn make() -> Buf eff { mem, raw_mem, diverge } { ret Buf { p: mem.alloc(8) } }
+pub fn make() -> Buf eff { mem, raw_mem } { ret Buf { p: mem.alloc(8) } }
 pub fn peek(view b: Buf) -> i64 eff { mem, raw_mem } { ret mem.copy::<i64>(b.p, 0) }
 ";
 
@@ -280,7 +280,7 @@ fn run_workspace(lib: &str, app: &str, sealed: &[&str]) -> Vec<Diagnostic> {
 
 #[test]
 fn sealed_effects_stop_at_the_crate_boundary() {
-    let sealed = run_workspace(LIB, APP, &["raw_mem", "diverge"]);
+    let sealed = run_workspace(LIB, APP, &["raw_mem"]);
     assert!(sealed.is_empty(), "{:?}", summary(&sealed));
     let open = run_workspace(LIB, APP, &[]);
     assert!(open.iter().any(|d| d.code == "E_EFFECT_DENIED" && d.function == "run"), "{:?}", summary(&open));
@@ -295,10 +295,10 @@ fn sealed_effects_stop_at_the_crate_boundary() {
 
 #[test]
 fn sealing_never_makes_effectful_code_look_pure() {
-    let lib = "pub fn spin() eff { diverge } { while true {} }";
-    let d = run_workspace(lib, "pub fn run() {}", &["diverge"]);
+    let lib = "pub fn poke() -> i64 eff { raw_mem } { ret 0 }";
+    let d = run_workspace(lib, "pub fn run() {}", &["raw_mem"]);
     assert!(d.iter().any(|x| x.code == "E_SEAL_PURE"), "{:?}", summary(&d));
-    let private = run_workspace("fn spin() eff { diverge } { while true {} }", "pub fn run() {}", &["diverge"]);
+    let private = run_workspace("fn poke() -> i64 eff { raw_mem } { ret 0 }", "pub fn run() {}", &["raw_mem"]);
     assert!(private.is_empty(), "{:?}", summary(&private));
 }
 
@@ -306,11 +306,11 @@ fn sealing_never_makes_effectful_code_look_pure() {
 fn audit_reports_seals_and_direct_raw_mem_crates() {
     let program = workspace(&[("lib", LIB), ("app", APP)]);
     let budgets = BTreeMap::from([("app".to_string(), set(&["mem"]))]);
-    let sealed = BTreeMap::from([("lib".to_string(), set(&["raw_mem", "diverge"]))]);
+    let sealed = BTreeMap::from([("lib".to_string(), set(&["raw_mem"]))]);
     let report = audit_program_effects_sealed(&program, &budgets, &sealed);
     assert!(report.is_clean(), "{:?}", report.violations);
     assert_eq!(report.raw_mem_crates, set(&["lib"]));
-    assert_eq!(report.crates["lib"].sealed, set(&["raw_mem", "diverge"]));
+    assert_eq!(report.crates["lib"].sealed, set(&["raw_mem"]));
     assert!(!report.crates["app"].transitive_effects.contains("raw_mem"));
     let open = audit_program_effects(&program, &budgets);
     assert!(open.violations.iter().any(|v| v.effect == "raw_mem"));

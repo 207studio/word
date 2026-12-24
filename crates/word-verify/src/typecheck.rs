@@ -15,20 +15,109 @@ pub(crate) fn known_type(info: &ExprInfo, expr: &Expr) -> Option<Type> {
     }
 }
 
-/// False when a value of type `value` can never be stored in a `target`.
-pub(crate) fn assignable(target: &Type, value: &Type) -> bool {
-    match (target, value) {
-        (Type::Unit, v) => *v == Type::Unit,
-        (Type::Bool, v) => *v == Type::Bool,
-        (t, v) if t.is_numeric() => !matches!(v, Type::Bool | Type::Unit | Type::Struct(_) | Type::Slice(_) | Type::Array(..)),
-        (Type::Struct(a), Type::Struct(b)) | (Type::Enum(a), Type::Enum(b)) => base(a) == base(b),
-        (Type::Struct(_) | Type::Enum(_), v) => !(v.is_numeric() || matches!(v, Type::Bool | Type::Unit | Type::Slice(_) | Type::Array(..))),
-        (Type::Slice(_), v) => !(v.is_numeric() || matches!(v, Type::Bool | Type::Unit | Type::Struct(_) | Type::Enum(_))),
-        _ => *value != Type::Unit,
-    }
-}
-
 impl<'a> Verifier<'a> {
+    fn canonical_struct_id(&self, crate_name: &str, name: &str) -> (String, String) {
+        if let Some((c, b)) = name.rsplit_once("::") {
+            return (c.to_string(), b.to_string());
+        }
+        if !crate_name.is_empty()
+            && self
+                .program
+                .structs
+                .iter()
+                .any(|s| s.crate_name == crate_name && s.name == name)
+        {
+            return (crate_name.to_string(), name.to_string());
+        }
+        let mut matches = self
+            .program
+            .structs
+            .iter()
+            .filter(|s| s.name == name);
+        if let Some(first) = matches.next() {
+            if matches.next().is_none() {
+                return (first.crate_name.clone(), first.name.clone());
+            }
+        }
+        (String::new(), base(name).to_string())
+    }
+
+    fn canonical_enum_id(&self, crate_name: &str, name: &str) -> (String, String) {
+        if let Some((c, b)) = name.rsplit_once("::") {
+            return (c.to_string(), b.to_string());
+        }
+        if !crate_name.is_empty()
+            && self
+                .program
+                .enums
+                .iter()
+                .any(|e| e.crate_name == crate_name && e.name == name)
+        {
+            return (crate_name.to_string(), name.to_string());
+        }
+        let mut matches = self.program.enums.iter().filter(|e| e.name == name);
+        if let Some(first) = matches.next() {
+            if matches.next().is_none() {
+                return (first.crate_name.clone(), first.name.clone());
+            }
+        }
+        (String::new(), base(name).to_string())
+    }
+
+    fn canonical_resource_id(&self, crate_name: &str, name: &str) -> (String, String) {
+        if let Some((c, b)) = name.rsplit_once("::") {
+            return (c.to_string(), b.to_string());
+        }
+        if !crate_name.is_empty()
+            && self
+                .program
+                .resources
+                .iter()
+                .any(|r| r.crate_name == crate_name && r.name == name)
+        {
+            return (crate_name.to_string(), name.to_string());
+        }
+        (String::new(), base(name).to_string())
+    }
+
+    /// Positive, crate-qualified nominal type compatibility check.
+    /// Rejects unknown/mismatched pairs by default instead of relying on negative exclusions.
+    pub(crate) fn assignable_in_crate(&self, crate_name: &str, target: &Type, value: &Type) -> bool {
+        match (target, value) {
+            (Type::Unit, Type::Unit) => true,
+            (Type::Bool, Type::Bool) => true,
+            (t, v) if t.is_numeric() && v.is_numeric() => true,
+            (t, v) if t.is_numeric() && self.is_scalar(v) => true,
+            (Type::Struct(a), Type::Struct(b)) => {
+                self.canonical_struct_id(crate_name, a) == self.canonical_struct_id(crate_name, b)
+            }
+            (Type::Enum(a), Type::Enum(b)) => {
+                self.canonical_enum_id(crate_name, a) == self.canonical_enum_id(crate_name, b)
+            }
+            (Type::Slice(a), Type::Slice(b)) => self.assignable_in_crate(crate_name, a, b),
+            (Type::Array(a, n), Type::Array(b, m)) => {
+                n == m && self.assignable_in_crate(crate_name, a, b)
+            }
+            (Type::NamedArray(a, n), Type::NamedArray(b, m)) => {
+                n == m && self.assignable_in_crate(crate_name, a, b)
+            }
+            (
+                Type::Resource { name: n1, state: s1 },
+                Type::Resource { name: n2, state: s2 },
+            ) => self.canonical_resource_id(crate_name, n1) == self.canonical_resource_id(crate_name, n2) && s1 == s2,
+            (Type::TypeParam(a), Type::TypeParam(b)) => a == b,
+            (Type::Generic { name: n1, args: a1 }, Type::Generic { name: n2, args: a2 }) => {
+                base(n1) == base(n2)
+                    && a1.len() == a2.len()
+                    && a1
+                        .iter()
+                        .zip(a2.iter())
+                        .all(|(x, y)| self.assignable_in_crate(crate_name, x, y))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn unknown_field(&mut self, f: &FnDecl, expr: &Expr, field: &str) {
         self.emit_fn_diag(
             f,
@@ -73,7 +162,9 @@ impl<'a> Verifier<'a> {
         let same_kind = match (&a, &b) {
             (Some(a), Some(b)) => {
                 let mixed = self.is_scalar(a) && b.is_numeric() || a.is_numeric() && self.is_scalar(b);
-                mixed || assignable(a, b) && assignable(b, a)
+                mixed
+                    || (self.assignable_in_crate(&f.crate_name, a, b)
+                        && self.assignable_in_crate(&f.crate_name, b, a))
             }
             _ => true,
         };
@@ -85,7 +176,10 @@ impl<'a> Verifier<'a> {
     pub(crate) fn check_pattern(&mut self, f: &FnDecl, scrutinee: Option<&Type>, pattern: &Expr) {
         let ExprKind::EnumVariant { enum_name, .. } = &pattern.kind else { return };
         let wrong = match scrutinee {
-            Some(Type::Enum(name)) => base(name) != base(enum_name),
+            Some(Type::Enum(name)) => {
+                self.canonical_enum_id(&f.crate_name, name)
+                    != self.canonical_enum_id(&f.crate_name, enum_name)
+            }
             Some(Type::Infer) | None => false,
             Some(_) => true,
         };

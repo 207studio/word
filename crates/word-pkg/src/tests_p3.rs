@@ -116,7 +116,7 @@ fn write_std(td: &TempDir) {
         "std/word-std/crates/std-alloc/Word.toml",
         &package(
             "std-alloc",
-            "deps = [\"std-core\"]\nallowed_effects = [\"mem\", \"raw_mem\"]\nsealed_effects = [\"raw_mem\", \"diverge\"]\n",
+            "deps = [\"std-core\"]\nallowed_effects = [\"mem\", \"raw_mem\"]\nsealed_effects = [\"raw_mem\"]\n",
         ),
     );
     td.write(
@@ -192,6 +192,8 @@ fn workspace_seals_require_the_root_manifest_to_trust_them() {
 fn invalid_seal_lists_are_manifest_errors() {
     for (label, extra) in [
         ("seal_io", "allowed_effects = [\"io\"]\nsealed_effects = [\"io\"]\n"),
+        ("seal_diverge", "allowed_effects = [\"diverge\"]\nsealed_effects = [\"diverge\"]\n"),
+        ("seal_block", "allowed_effects = [\"block\"]\nsealed_effects = [\"block\"]\n"),
         ("seal_unbudgeted", "allowed_effects = []\nsealed_effects = [\"ffi\"]\n"),
         ("seal_no_budget", "sealed_effects = [\"sync\"]\n"),
     ] {
