@@ -1,0 +1,213 @@
+use std_core::*;
+use std_collections::*;
+
+pub const PATH_MAX: i64 = 4095;
+const CHUNK: i64 = 4096;
+const TEXT_MAX: i64 = 268435456;
+
+pub opaque struct File {
+    h: File@Open
+}
+
+drop File(self) eff { fs } {
+    let status = fs.close(self.h);
+}
+
+fn errno(raw: i64) -> i64
+    ens ret > 0
+    ens !(raw < 0 && raw >= -2147483647) || ret == 0 - raw
+{
+    if raw < 0 && raw >= -2147483647 {
+        ret 0 - raw;
+    }
+    ret ERR_IO;
+}
+
+fn open_with(view path: Slice<u8>, flags: i64) -> Result<File, i64>
+    ens path.len >= 1 || ret == Result::Err(ERR_NOT_FOUND)
+    ens path.len <= PATH_MAX || ret == Result::Err(ERR_NAME_TOO_LONG)
+    eff { fs }
+{
+    if path.len < 1 {
+        ret Result::Err(ERR_NOT_FOUND);
+    }
+    if path.len > PATH_MAX {
+        ret Result::Err(ERR_NAME_TOO_LONG);
+    }
+    let nul = bytes_find(path, 0);
+    if nul >= 0 {
+        ret Result::Err(ERR_INVALID);
+    }
+    match fs.open(path, flags, 420) {
+        FileResult::Ok(h) => {
+            ret Result::Ok(File { h: h });
+        }
+        FileResult::Err(raw) => {
+            ret Result::Err(errno(raw));
+        }
+    }
+}
+
+pub fn file_open_read(view path: Slice<u8>) -> Result<File, i64>
+    ens path.len >= 1 || ret == Result::Err(ERR_NOT_FOUND)
+    ens path.len <= PATH_MAX || ret == Result::Err(ERR_NAME_TOO_LONG)
+    eff { fs }
+{
+    ret open_with(path, FLAGS_READ);
+}
+
+pub fn file_create(view path: Slice<u8>) -> Result<File, i64>
+    ens path.len >= 1 || ret == Result::Err(ERR_NOT_FOUND)
+    ens path.len <= PATH_MAX || ret == Result::Err(ERR_NAME_TOO_LONG)
+    eff { fs }
+{
+    ret open_with(path, FLAGS_CREATE);
+}
+
+pub fn file_append(view path: Slice<u8>) -> Result<File, i64>
+    ens path.len >= 1 || ret == Result::Err(ERR_NOT_FOUND)
+    ens path.len <= PATH_MAX || ret == Result::Err(ERR_NAME_TOO_LONG)
+    eff { fs }
+{
+    ret open_with(path, FLAGS_APPEND);
+}
+
+fn read_chunk(view f: File, inout out: Vec<u8>, limit: i64) -> i64
+    req limit >= 1 && limit <= CHUNK
+    ens ret <= limit
+    ens (ret >= 0 && out.buf.init == old(out.buf.init) + ret) || (ret < 0 && out.buf.init == old(out.buf.init))
+    eff { fs, mem }
+{
+    let buf: [u8; 4096] = [0; 4096];
+    let n = fs.read(f.h, slice.from_array(buf, 0, limit));
+    if n < 0 {
+        ret n;
+    }
+    vec_extend_bytes(out, slice.from_array(buf, 0, n));
+    ret n;
+}
+
+pub fn file_read(view f: File, inout out: Vec<u8>, max: i64) -> Result<i64, i64>
+    ens max > 0 || (ret == Result::Ok(0) && out.buf.init == old(out.buf.init))
+    ens out.buf.init >= old(out.buf.init)
+    ens max <= 0 || out.buf.init <= old(out.buf.init) + max
+    eff { fs, mem }
+{
+    let total: i64 = 0;
+    let start: i64 = out.buf.init;
+    let live: i64 = 0;
+    if max > 0 {
+        live = 1;
+    }
+    while live == 1
+        inv total >= 0 && live >= 0 && live <= 1 && (max > 0 || (total == 0 && live == 0)) && (max <= 0 || total <= max) && (live == 0 || total < max)
+        inv out.buf.init == start + total
+        dec max - total + live
+    {
+        let want: i64 = max - total;
+        if want > CHUNK {
+            want = CHUNK;
+        }
+        let n = read_chunk(f, out, want);
+        if n < 0 {
+            ret Result::Err(errno(n));
+        }
+        total = total + n;
+        if n != want || total >= max {
+            live = 0;
+        }
+    }
+    ret Result::Ok(total);
+}
+
+pub fn file_write(view f: File, view data: Slice<u8>) -> Result<i64, i64>
+    ens data.len != 0 || ret == Result::Ok(0)
+    eff { fs }
+{
+    if data.len == 0 {
+        ret Result::Ok(0);
+    }
+    let n = fs.write(f.h, data);
+    if n < 0 {
+        ret Result::Err(errno(n));
+    }
+    ret Result::Ok(n);
+}
+
+pub fn file_write_all(view f: File, view data: Slice<u8>) -> Result<i64, i64>
+    ens data.len != 0 || ret == Result::Ok(0)
+    eff { fs }
+{
+    let size: i64 = data.len;
+    let done: i64 = 0;
+    while done < size
+        inv done >= 0 && done <= size && size == data.len
+        dec size - done
+    {
+        let n = fs.write(f.h, slice.sub(data, done, size));
+        if n < 0 {
+            ret Result::Err(errno(n));
+        }
+        if n == 0 {
+            ret Result::Err(ERR_IO);
+        }
+        done = done + n;
+    }
+    ret Result::Ok(done);
+}
+
+pub fn file_close(own f: File)
+    eff { fs }
+{
+}
+
+pub fn read_to_string(view path: Slice<u8>) -> Result<String, i64>
+    ens path.len >= 1 || ret == Result::Err(ERR_NOT_FOUND)
+    ens path.len <= PATH_MAX || ret == Result::Err(ERR_NAME_TOO_LONG)
+    eff { fs, mem }
+{
+    match open_with(path, FLAGS_READ) {
+        Result::Ok(f) => {
+            let text = string_new();
+            let buf: [u8; 4096] = [0; 4096];
+            let total: i64 = 0;
+            let live: i64 = 1;
+            while live == 1
+                inv total >= 0 && total <= TEXT_MAX && live >= 0 && live <= 1 && text.bytes.buf.init == total
+                dec TEXT_MAX - total + live
+            {
+                let n = fs.read(f.h, slice.from_array(buf, 0, CHUNK));
+                if n < 0 {
+                    ret Result::Err(errno(n));
+                }
+                if n > TEXT_MAX - total {
+                    ret Result::Err(ERR_TOO_LARGE);
+                }
+                string_push_str(text, slice.from_array(buf, 0, n));
+                total = total + n;
+                if n <= 0 {
+                    live = 0;
+                }
+            }
+            ret Result::Ok(text);
+        }
+        Result::Err(e) => {
+            ret Result::Err(e);
+        }
+    }
+}
+
+pub fn write_all(view path: Slice<u8>, view data: Slice<u8>) -> Result<i64, i64>
+    ens path.len >= 1 || ret == Result::Err(ERR_NOT_FOUND)
+    ens path.len <= PATH_MAX || ret == Result::Err(ERR_NAME_TOO_LONG)
+    eff { fs }
+{
+    match open_with(path, FLAGS_CREATE) {
+        Result::Ok(f) => {
+            ret file_write_all(f, data);
+        }
+        Result::Err(e) => {
+            ret Result::Err(e);
+        }
+    }
+}

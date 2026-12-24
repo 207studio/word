@@ -1,0 +1,137 @@
+use std_core::*;
+use std_collections::*;
+
+pub opaque struct TcpListener {
+    h: TcpListener@Open
+}
+
+pub opaque struct TcpStream {
+    h: TcpStream@Open
+}
+
+drop TcpListener(self) eff { net, mem } {
+    let closed = net.close(self.h);
+}
+
+drop TcpStream(self) eff { net, mem } {
+    let closed = net.close(self.h);
+}
+
+fn errno_of(raw: i64) -> i64
+    ens ret > 0 && ret <= 2147483647
+{
+    if raw < 0 && raw >= -2147483647 {
+        ret 0 - raw;
+    }
+    ret 5;
+}
+
+pub fn ipv4(a: u8, b: u8, c: u8, d: u8) -> i64
+    ens ret == a * 16777216 + b * 65536 + c * 256 + d
+    ens ret >= 0 && ret <= 4294967295
+{
+    ret (a as i64) * 16777216 + (b as i64) * 65536 + (c as i64) * 256 + (d as i64);
+}
+
+pub fn listener_bind(port: i64) -> Result<TcpListener, i64>
+    eff { net, mem }
+{
+    if port < 1 || port > 65535 {
+        ret Result::Err(22);
+    }
+    match net.tcp_listen(port) {
+        TcpListenerResult::Ok(h) => {
+            let listener = TcpListener { h: h };
+            ret Result::Ok(listener);
+        },
+        TcpListenerResult::Err(e) => {
+            ret Result::Err(errno_of(e));
+        }
+    }
+}
+
+pub fn listener_accept(view l: TcpListener) -> Result<TcpStream, i64>
+    eff { net, mem }
+{
+    match net.tcp_accept(l.h) {
+        TcpStreamResult::Ok(h) => {
+            let stream = TcpStream { h: h };
+            ret Result::Ok(stream);
+        },
+        TcpStreamResult::Err(e) => {
+            ret Result::Err(errno_of(e));
+        }
+    }
+}
+
+pub fn stream_connect(ip: i64, port: i64) -> Result<TcpStream, i64>
+    eff { net, mem }
+{
+    if ip < 0 || ip > 4294967295 || port < 1 || port > 65535 {
+        ret Result::Err(22);
+    }
+    match net.tcp_connect(ip, port) {
+        TcpStreamResult::Ok(h) => {
+            let stream = TcpStream { h: h };
+            ret Result::Ok(stream);
+        },
+        TcpStreamResult::Err(e) => {
+            ret Result::Err(errno_of(e));
+        }
+    }
+}
+
+pub fn stream_read(view s: TcpStream, inout out: Vec<u8>, max: i64) -> Result<i64, i64>
+    ens (max >= 1 && max <= 268435456) || out.buf.init == old(out.buf.init)
+    ens out.buf.init >= old(out.buf.init)
+    ens out.buf.init == old(out.buf.init) || out.buf.init - old(out.buf.init) <= max
+    eff { net, mem }
+{
+    if max < 1 || max > 268435456 {
+        ret Result::Err(22);
+    }
+    let used = vec_len(out);
+    if used >= 268435456 {
+        ret Result::Err(12);
+    }
+    let want = max;
+    if want > 65536 {
+        want = 65536;
+    }
+    if want > 268435456 - used {
+        want = 268435456 - used;
+    }
+    let p = mem.alloc(want);
+    let chunk = slice.from_buf(p, 0, want);
+    let got = net.recv(s.h, chunk);
+    if got < 0 {
+        mem.free(p, want);
+        ret Result::Err(errno_of(got));
+    }
+    if got > 0 {
+        vec_extend_bytes(out, slice.sub(chunk, 0, got));
+    }
+    mem.free(p, want);
+    ret Result::Ok(got);
+}
+
+pub fn stream_write_all(view s: TcpStream, view data: Slice<u8>) -> Result<i64, i64>
+    eff { net, mem }
+{
+    let total = data.len;
+    let off = 0;
+    while off < total
+        inv off >= 0 && off <= total
+        dec total - off
+    {
+        let sent = net.send(s.h, slice.sub(data, off, total));
+        if sent < 0 {
+            ret Result::Err(errno_of(sent));
+        }
+        if sent == 0 {
+            ret Result::Err(5);
+        }
+        off = off + sent;
+    }
+    ret Result::Ok(off);
+}

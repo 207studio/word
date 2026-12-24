@@ -255,7 +255,9 @@ impl<'a> Verifier<'a> {
         let ty = (type_arity == 1).then(|| self.mem_type_arg(f, callee, type_args, span));
 
         for (i, (info, arg)) in infos.iter().zip(args).enumerate() {
-            let is_value = (callee == "mem.put" && i == 2) || matches!(callee, "os.env" | "os.env_len");
+            // A byte slice passed to a raw syscall is its address.
+            let address = callee == "os.syscall6" && info.ty == Some(Type::Slice(Box::new(Type::U8)));
+            let is_value = address || (callee == "mem.put" && i == 2) || matches!(callee, "os.env" | "os.env_len");
             if !is_value && info.ty.as_ref().is_some_and(|t| !t.is_integer()) {
                 self.type_mismatch(f, &arg.span, format!("`{}` argument `{}` must be an integer", callee, arg.to_source()));
             }

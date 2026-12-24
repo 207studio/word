@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{prove_implication, Formula, LinExpr};
+use crate::typecheck::known_type;
 use crate::old::{bind_old, rewrite_old};
 use crate::cap::fn_canonical_key;
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
@@ -15,10 +16,30 @@ impl<'a> Verifier<'a> {
         self.verify_expr_info(f, expr, st).lin
     }
 
+    /// Evaluates a boolean expression: (holds when it is true, holds when it is false).
+    pub(crate) fn eval_condition(&mut self, f: &FnDecl, cond: &Expr, st: &mut VerifyState) -> Option<(Formula, Formula)> {
+        let info = self.verify_expr_info(f, cond, st);
+        self.require_bool(f, &info, cond);
+        match info.lin {
+            Some(lin) if info.ty == Some(Type::Bool) => Some(st.bool_meaning(&lin)),
+            _ => self.bool_meaning_of(cond, st, &HashMap::new()),
+        }
+    }
+
     pub(crate) fn verify_expr_info(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState) -> ExprInfo {
         let mut info = self.verify_expr_kind(f, expr, st);
         if info.ty.as_ref().is_some_and(Type::is_float) {
             info.lin = None;
+        }
+        // Every `bool` value is a named 0/1 variable, so contracts can tell it from an integer.
+        if info.ty == Some(Type::Bool) && info.lin.as_ref().is_none_or(|l| l.as_const().is_some()) {
+            let value = info.lin.as_ref().and_then(LinExpr::as_const);
+            let meaning = value.map(|c| st.bool_meaning(&LinExpr::constant(c)));
+            let lin = st.fresh_bool(meaning);
+            if let Some(c) = value {
+                st.path_conds.push(Formula::eq(lin.clone(), LinExpr::constant(c)));
+            }
+            info.lin = Some(lin);
         }
         info
     }
@@ -444,6 +465,7 @@ impl<'a> Verifier<'a> {
                             };
                         }
                         None => {
+                            self.unknown_field(f, expr, field);
                             return ExprInfo {
                                 lin: Some(LinExpr::var(st.current_ssa(&full_path))),
                                 ty: Some(Type::I64),
@@ -550,6 +572,7 @@ impl<'a> Verifier<'a> {
                         }
                     }
                 }
+                self.unknown_field(f, expr, field);
                 let tmp = st.fresh("field");
                 st.assume_i64_range(&tmp);
                 ExprInfo::with_lin(LinExpr::var(tmp), Type::I64)
@@ -652,6 +675,7 @@ impl<'a> Verifier<'a> {
                 if info.ty.as_ref().is_some_and(Type::is_float) {
                     return ExprInfo { lin: None, ..info };
                 }
+                self.require_numeric(f, &info, inner);
                 let ty = info.ty.filter(|t| t.is_integer() && *t != Type::U8).unwrap_or(Type::I64);
                 let Some(inner_e) = info.lin else {
                     return ExprInfo::none();
@@ -665,20 +689,34 @@ impl<'a> Verifier<'a> {
                 }
             }
             ExprKind::UnOp(UnOp::Not, inner) => {
-                let _ = self.verify_expr(f, inner, st);
-                ExprInfo::with_ty(Type::Bool)
+                let meaning = self.eval_condition(f, inner, st).map(|(yes, no)| (no, yes));
+                let lin = st.fresh_bool(meaning);
+                ExprInfo::with_lin(lin, Type::Bool)
             }
             ExprKind::BinOp(BinOp::And, l, r) | ExprKind::BinOp(BinOp::Or, l, r) => {
-                let _ = self.verify_expr(f, l, st);
+                let is_and = matches!(op_kind_of(expr), Some(BinOp::And));
+                let left = self.eval_condition(f, l, st);
                 let mut rhs_st = st.clone();
-                if let Some(lf) = self.expr_to_formula(l, st, &HashMap::new()) {
-                    if matches!(op_kind_of(expr), Some(BinOp::And)) {
-                        rhs_st.path_conds.push(lf);
-                    } else {
-                        rhs_st.path_conds.push(Formula::not(lf));
-                    }
+                if let Some((yes, no)) = &left {
+                    rhs_st.path_conds.push(if is_and { yes.clone() } else { no.clone() });
                 }
-                let _ = self.verify_expr(f, r, &mut rhs_st);
+                let mark = rhs_st.path_conds.len();
+                let right = self.eval_condition(f, r, &mut rhs_st);
+                // Facts learned while evaluating the right operand hold only if it was evaluated.
+                if let (Some((ly, ln)), true) = (&left, crate::stmt::has_call(r)) {
+                    let skipped = if is_and { ln.clone() } else { ly.clone() };
+                    let facts = Formula::And(rhs_st.path_conds[mark..].to_vec());
+                    st.path_conds.push(Formula::Or(vec![skipped, facts]));
+                }
+                let meaning = left.zip(right).map(|((ly, ln), (ry, rn))| {
+                    if is_and {
+                        let failed = Formula::And(vec![ly.clone(), rn]);
+                        (Formula::And(vec![ly, ry]), Formula::Or(vec![ln, failed]))
+                    } else {
+                        let passed = Formula::And(vec![ln.clone(), ry]);
+                        (Formula::Or(vec![ly, passed]), Formula::And(vec![ln, rn]))
+                    }
+                });
                 for (k, (_, _, pre_s)) in &st.linear_state {
                     if let Some((_, _, post_s)) = rhs_st.linear_state.get(k) {
                         if !pre_s.same_state(post_s) {
@@ -715,7 +753,8 @@ impl<'a> Verifier<'a> {
                 st.proven_obligations += rhs_st.proven_obligations - st.proven_obligations;
                 st.eliminated_bounds_checks += rhs_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
                 st.eliminated_div_checks += rhs_st.eliminated_div_checks - st.eliminated_div_checks;
-                ExprInfo::with_ty(Type::Bool)
+                let lin = st.fresh_bool(meaning);
+                ExprInfo::with_lin(lin, Type::Bool)
             }
             ExprKind::BinOp(op, l, r) => self.verify_binop(f, st, *op, expr, l, r),
             ExprKind::ArrayLit(elems) => {
@@ -773,6 +812,7 @@ impl<'a> Verifier<'a> {
             ExprKind::Index(arr_expr, idx_expr) => {
                 let arr_info = self.verify_expr_info(f, arr_expr, st);
                 let idx_info = self.verify_expr_info(f, idx_expr, st);
+                self.require_numeric(f, &idx_info, idx_expr);
                 match arr_info.ty {
                     Some(Type::Array(elem_ty, n)) => {
                         if let Some(idx_e) = idx_info.lin {
@@ -868,6 +908,7 @@ impl<'a> Verifier<'a> {
                         }
                     }
                     _ => {
+                        self.type_mismatch(f, &expr.span, format!("`{}` cannot be indexed", arr_expr.to_source()));
                         let elem = st.fresh("elem");
                         st.assume_i64_range(&elem);
                         ExprInfo::with_lin(LinExpr::var(elem), Type::I64)
@@ -976,6 +1017,13 @@ impl<'a> Verifier<'a> {
                         }
                     }
                     return ExprInfo::with_lin(result, ty);
+                }
+                if callee == "io.print_i64" {
+                    for (info, a) in arg_infos.iter().zip(args) {
+                        if known_type(info, a).is_some_and(|t| matches!(t, Type::Slice(_) | Type::Struct(_))) {
+                            self.type_mismatch(f, &a.span, format!("`{}` is not a number", a.to_source()));
+                        }
+                    }
                 }
                 if callee == "str.ptr" || callee == "str.len" {
                     if callee == "str.len" {
@@ -1790,6 +1838,16 @@ impl<'a> Verifier<'a> {
                             );
                         }
                     }
+                    if callee == "os.argv" {
+                        let len = st.fresh("argv.len");
+                        st.assume_slice_len_range(&len);
+                        return ExprInfo {
+                            ty: Some(Type::Slice(Box::new(Type::U8))),
+                            slice_len: Some(LinExpr::var(len)),
+                            is_view: true,
+                            ..ExprInfo::none()
+                        };
+                    }
                     let r = st.fresh("os");
                     st.assume_i64_range(&r);
                     if callee == "os.argc" {
@@ -1842,11 +1900,12 @@ impl<'a> Verifier<'a> {
                         );
                     }
 
-                    // Direct effect check
-                    for req_eff in &sig.effects {
-                        if self.cap_policy.hides(&f.crate_name, &sig.crate_name, req_eff) {
-                            continue;
-                        }
+                    let callee_key = fn_canonical_key(&sig);
+                    let required = self.required_from(f, &callee_key).unwrap_or_else(|| {
+                        let declared = sig.effects.iter();
+                        declared.filter(|e| !self.cap_policy.hides(&f.crate_name, &sig.crate_name, e)).cloned().collect()
+                    });
+                    for req_eff in &required {
                         if !f.effects.iter().any(|e| e == req_eff || (req_eff == "io" && e == "io.out")) {
                             self.emit_fn_diag(
                                 f,
@@ -1858,17 +1917,7 @@ impl<'a> Verifier<'a> {
                                 format!("declare `eff {{ {} }}` on `{}` or inject a pure handler", req_eff, f.name),
                             );
                         }
-                    }
-
-                    // Per-crate capability budget check for EVERY direct + transitive effect of callee!
-                    let callee_key = fn_canonical_key(&sig);
-                    let mut all_callee_effs: BTreeSet<String> = sig.effects.iter().cloned().collect();
-                    if let Some(trans) = self.fn_trans_effects.get(&callee_key) {
-                        all_callee_effs.extend(trans.iter().cloned());
-                    }
-                    all_callee_effs.retain(|e| !self.cap_policy.hides(&f.crate_name, &sig.crate_name, e));
-                    for req_eff in all_callee_effs {
-                        self.check_crate_cap_budget(f, &req_eff, Some(callee), &expr.span);
+                        self.check_crate_cap_budget(f, req_eff, Some(callee), &expr.span);
                     }
 
                     if args.len() != sig.params.len() {
@@ -2233,8 +2282,17 @@ impl<'a> Verifier<'a> {
 
                     // Invalidate any buffer argument that the callee frees via `mem.free`.
                     if let Some(freed_idxs) = self.fn_frees_params.get(&callee_key).cloned() {
+                        let explicit = self.fn_explicit_frees.get(&callee_key).cloned();
                         for idx in freed_idxs {
                             if let Some(Expr { kind: ExprKind::Var(bname), span: aspan }) = args.get(idx) {
+                                // A plain number that is not a tracked buffer is only released by an
+                                // explicit `mem.free`; keeping it in a droppable struct is not one.
+                                let plain = st.var_types.get(bname).is_some_and(Type::is_numeric)
+                                    && !st.buf_caps.contains_key(bname)
+                                    && !st.freed_bufs.contains(bname);
+                                if plain && !explicit.as_ref().is_some_and(|e| e.contains(&idx)) {
+                                    continue;
+                                }
                                 if st.freed_bufs.contains(bname) {
                                     self.emit_fn_diag(
                                         f,
@@ -2372,16 +2430,18 @@ impl<'a> Verifier<'a> {
                     // Mythos #1: Mark returned Slice as immutable `Ownership::View` if callee may return
                     // `.rodata` or a `view` slice (regardless of whether `eff { mem }` is declared!),
                     // OR if any argument was a `view` slice or struct containing `view` fields!
-                    let ret_borrows_view = self.types.contains_slice(&sig.crate_name, &callee_ret_ty, 0)
+                    // Only a result that can hold a `Slice` can borrow from an argument.
+                    let ret_may_borrow = self.types.contains_slice(&sig.crate_name, &callee_ret_ty, 0);
+                    let ret_borrows_view = ret_may_borrow
                         && sig.params.iter().any(|p| p.ownership == Ownership::View && self.drop_info.needs_drop(&p.ty));
                     let ret_is_view = sig.ret_ownership == Ownership::View
                         || ret_borrows_view
-                        || (matches!(callee_ret_ty, Type::Slice(_))
+                        || (ret_may_borrow && matches!(callee_ret_ty, Type::Slice(_))
                         && (self.fn_returns_ro_slice.get(&callee_key) == Some(&true)
                             || any_view_slice_arg
                             || any_view_struct_arg
                             || any_view_enum_arg))
-                        || (matches!(callee_ret_ty, Type::Enum(_))
+                        || (ret_may_borrow && matches!(callee_ret_ty, Type::Enum(_))
                             && (self.fn_returns_ro_enum.get(&callee_key) == Some(&true)
                                 || any_view_slice_arg
                                 || any_view_struct_arg
@@ -2399,6 +2459,7 @@ impl<'a> Verifier<'a> {
                     } else {
                         BTreeSet::new()
                     };
+                    let ret_ro_struct_fields = if ret_may_borrow { ret_ro_struct_fields } else { BTreeSet::new() };
 
                     let ret_is_stack_slice = any_stack_arg
                         && match &callee_ret_ty {
@@ -2409,7 +2470,7 @@ impl<'a> Verifier<'a> {
                             _ => false,
                         };
                     let mut ret_stack_struct_fields = BTreeSet::new();
-                    if any_stack_arg {
+                    if any_stack_arg && ret_may_borrow {
                         if let Type::Struct(ref ret_sname) = callee_ret_ty {
                             collect_all_struct_slice_fields(
                                 ret_sname,
@@ -2668,7 +2729,7 @@ impl<'a> Verifier<'a> {
                 if st.freed_bufs.contains(name) {
                     names.push(name.clone());
                 }
-                if st.buf_caps.contains_key(name) || st.var_types.get(name) == Some(&Type::I64) {
+                if st.buf_caps.contains_key(name) {
                     absorbed.insert(name.clone());
                 }
             }

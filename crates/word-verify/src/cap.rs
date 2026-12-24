@@ -124,6 +124,59 @@ impl EffectAuditReport {
     }
 }
 
+/// One capability a function needs: where it originates and, when it only enters through the drop
+/// of a generic type argument, that argument's type.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct EffectSource {
+    pub(crate) effect: String,
+    pub(crate) origin: String,
+    pub(crate) via_type: Option<String>,
+}
+
+/// Effect sources of one function, each with the first callee that introduced it.
+pub(crate) type FnEffects = BTreeMap<EffectSource, Option<String>>;
+
+/// Which functions are monomorphic instances, and which are drop glue.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Generics {
+    /// Function key -> mangled instance name (generic function or drop of a generic type).
+    pub(crate) instances: BTreeMap<String, String>,
+    /// Drop glue function key -> dropped type key.
+    pub(crate) drop_types: BTreeMap<String, String>,
+}
+
+impl Generics {
+    /// True when `type_key` is (part of) a type argument of the instance `fn_key`.
+    pub(crate) fn is_type_argument(&self, fn_key: &str, type_key: &str) -> bool {
+        let Some(instance) = self.instances.get(fn_key) else { return false };
+        let instance = instance.rsplit_once("::").map_or(instance.as_str(), |(_, n)| n);
+        let Some(start) = instance.find("__") else { return false };
+        let arguments = &instance[start..];
+        let short = type_key.rsplit_once("::").map_or(type_key, |(_, n)| n);
+        [short.to_string(), type_key.replace("::", "__")].iter().any(|name| {
+            arguments.match_indices(name.as_str()).any(|(at, _)| {
+                let before = &arguments[..at];
+                let after = &arguments[at + name.len()..];
+                (before.ends_with("__") || before.ends_with("arr_"))
+                    && (after.is_empty()
+                        || after.starts_with("__")
+                        || after.strip_prefix('_').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())))
+            })
+        })
+    }
+
+    /// The dropped type when `caller -> callee` drops a value of one of `caller`'s type arguments.
+    fn dropped_argument(&self, caller: &str, callee: &str) -> Option<&str> {
+        let dropped = self.drop_types.get(callee)?;
+        self.is_type_argument(caller, dropped).then_some(dropped.as_str())
+    }
+
+    /// True when `source` is charged to the users of the instance `fn_key` rather than to it.
+    pub(crate) fn inherited(&self, fn_key: &str, source: &EffectSource) -> bool {
+        source.via_type.as_deref().is_some_and(|t| self.is_type_argument(fn_key, t))
+    }
+}
+
 /// Canonical unique key for a function inside a (possibly multi-crate) `Program`.
 pub(crate) fn fn_canonical_key(f: &FnDecl) -> String {
     if f.crate_name.is_empty() {
@@ -765,11 +818,8 @@ pub(crate) fn compute_transitive_effects(
     prog: &Program,
     sealed: &BTreeMap<String, BTreeSet<String>>,
     root_crate: &str,
-) -> (
-    BTreeMap<String, BTreeSet<String>>,
-    BTreeMap<String, BTreeSet<String>>,
-    BTreeMap<String, BTreeMap<String, Option<String>>>,
-) {
+    generics: &Generics,
+) -> (BTreeMap<String, BTreeSet<String>>, BTreeMap<String, FnEffects>) {
     // Map lookup names (both `crate::name` and unqualified `name`) -> canonical key.
     let mut name_to_key: BTreeMap<String, String> = BTreeMap::new();
     let mut fn_ret_is_slice: BTreeSet<String> = BTreeSet::new();
@@ -868,17 +918,6 @@ pub(crate) fn compute_transitive_effects(
         direct_callees.insert(key, resolved);
     }
 
-    // Track provenance: for each fn key -> (effect -> Option<first direct callee introducing it>)
-    // `None` means direct effect on the function itself.
-    let mut trans_provenance: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
-    for (k, effs) in &direct_effs {
-        let mut prov = BTreeMap::new();
-        for e in effs {
-            prov.insert(e.clone(), None);
-        }
-        trans_provenance.insert(k.clone(), prov);
-    }
-
     let crate_of: BTreeMap<String, &str> = prog
         .functions
         .iter()
@@ -888,40 +927,42 @@ pub(crate) fn compute_transitive_effects(
         })
         .collect();
 
+    let mut effects: BTreeMap<String, FnEffects> = BTreeMap::new();
+    for (k, effs) in &direct_effs {
+        let origin = crate_of.get(k).copied().unwrap_or(root_crate);
+        let own = effs
+            .iter()
+            .map(|e| (EffectSource { effect: e.clone(), origin: origin.to_string(), via_type: None }, None))
+            .collect();
+        effects.insert(k.clone(), own);
+    }
+
     // Fixed-point propagation in deterministic BTreeMap order.
     loop {
         let mut changed = false;
-        let keys: Vec<String> = direct_callees.keys().cloned().collect();
-        for k in keys {
-            let callees = match direct_callees.get(&k) {
-                Some(cs) => cs.clone(),
-                None => continue,
-            };
-            let mut additions: Vec<(String, String)> = Vec::new();
+        for (k, callees) in &direct_callees {
+            let caller = crate_of.get(k).copied().unwrap_or(root_crate);
+            let mut additions: Vec<(EffectSource, String)> = Vec::new();
             for callee_key in callees {
-                if let Some(callee_prov) = trans_provenance.get(&callee_key) {
-                    let my_prov = trans_provenance.get(&k);
-                    let caller = crate_of.get(&k).copied().unwrap_or(root_crate);
-                    let callee = crate_of.get(&callee_key).copied().unwrap_or(root_crate);
-                    for eff in callee_prov.keys() {
-                        if sealed_across(sealed, caller, callee, eff) {
-                            continue;
-                        }
-                        let already = my_prov.map(|m| m.contains_key(eff)).unwrap_or(false);
-                        if !already {
-                            additions.push((eff.clone(), callee_key.clone()));
-                        }
+                let Some(callee_effects) = effects.get(callee_key) else { continue };
+                let argument = generics.dropped_argument(k, callee_key);
+                for source in callee_effects.keys() {
+                    if sealed_across(sealed, caller, &source.origin, &source.effect) {
+                        continue;
                     }
+                    let mut source = source.clone();
+                    if let Some(dropped) = argument {
+                        source.via_type = Some(dropped.to_string());
+                    }
+                    additions.push((source, callee_key.clone()));
                 }
             }
-            if !additions.is_empty() {
-                let entry = trans_provenance.entry(k).or_default();
-                for (eff, via) in additions {
-                    if !entry.contains_key(&eff) {
-                        entry.insert(eff, Some(via));
-                        changed = true;
-                    }
-                }
+            let mine = effects.entry(k.clone()).or_default();
+            for (source, via) in additions {
+                mine.entry(source).or_insert_with(|| {
+                    changed = true;
+                    Some(via)
+                });
             }
         }
         if !changed {
@@ -929,12 +970,7 @@ pub(crate) fn compute_transitive_effects(
         }
     }
 
-    let mut trans_effs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (k, prov) in &trans_provenance {
-        trans_effs.insert(k.clone(), prov.keys().cloned().collect());
-    }
-
-    (direct_effs, trans_effs, trans_provenance)
+    (direct_effs, effects)
 }
 
 /// Audits direct & transitive effects per crate across a program and flags every capability budget violation.
@@ -954,8 +990,23 @@ pub fn audit_program_effects_sealed(
     sealed: &BTreeMap<String, BTreeSet<String>>,
 ) -> EffectAuditReport {
     let (items, _) = crate::items::build(prog);
-    let (fn_direct_effects, fn_transitive_effects, provenance) =
-        compute_transitive_effects(&items.shadow, sealed, "");
+    let (fn_direct_effects, fn_effects) =
+        compute_transitive_effects(&items.shadow, sealed, "", &items.generics);
+    let mut fn_transitive_effects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut provenance: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
+    for (key, sources) in &fn_effects {
+        let effects = fn_transitive_effects.entry(key.clone()).or_default();
+        let prov = provenance.entry(key.clone()).or_default();
+        for (source, via) in sources {
+            if !items.generics.inherited(key, source) {
+                effects.insert(source.effect.clone());
+                let first = prov.entry(source.effect.clone()).or_insert_with(|| via.clone());
+                if via.is_none() {
+                    *first = None;
+                }
+            }
+        }
+    }
     let mut crates: BTreeMap<String, CrateEffectAudit> = BTreeMap::new();
     let mut all_violations: Vec<EffectBudgetViolation> = Vec::new();
 

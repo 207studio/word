@@ -1,0 +1,22 @@
+use std_core::*;
+
+pub fn exec(view cmd: Slice<u8>) -> Result<i64, i64>
+    ens (cmd.len >= 0 && cmd.len <= 4095) || ret != Result::Ok(0)
+    eff { os }
+{
+    if cmd.len > 4095 {
+        ret Result::Err(7);
+    }
+    let nul = bytes_find(cmd, 0);
+    if nul != -1 {
+        ret Result::Err(22);
+    }
+    let status = os.exec_sh(cmd);
+    if status >= 0 {
+        ret Result::Ok(status);
+    }
+    if status < -4095 {
+        ret Result::Err(5);
+    }
+    ret Result::Err(0 - status);
+}

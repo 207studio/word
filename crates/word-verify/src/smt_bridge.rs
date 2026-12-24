@@ -2,9 +2,34 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{prove_implication, Formula, LinExpr, ProveErr};
 use crate::cap::fn_canonical_key;
-use crate::state::{ConstVal, VerifyState};
+use crate::state::{single_var, ConstVal, VerifyState};
 use crate::summary::{field_path, scan_stmts_loop_uaf_escape, RoSummaryCtx};
 use crate::Verifier;
+
+pub(crate) fn comparison(op: BinOp, a: LinExpr, b: LinExpr) -> Option<Formula> {
+    match op {
+        BinOp::Eq => Some(Formula::eq(a, b)),
+        BinOp::Ne => Some(Formula::ne(a, b)),
+        BinOp::Lt => Some(Formula::lt(a, b)),
+        BinOp::Le => Some(Formula::le(a, b)),
+        BinOp::Gt => Some(Formula::gt(a, b)),
+        BinOp::Ge => Some(Formula::ge(a, b)),
+        _ => None,
+    }
+}
+
+pub(crate) fn bool_equality(op: BinOp, a: (Formula, Formula), b: (Formula, Formula)) -> (Formula, Formula) {
+    let same = Formula::Or(vec![
+        Formula::And(vec![a.0.clone(), b.0.clone()]),
+        Formula::And(vec![a.1.clone(), b.1.clone()]),
+    ]);
+    let differ = Formula::Or(vec![Formula::And(vec![a.0, b.1]), Formula::And(vec![a.1, b.0])]);
+    if op == BinOp::Eq {
+        (same, differ)
+    } else {
+        (differ, same)
+    }
+}
 
 impl<'a> Verifier<'a> {
     pub(crate) fn require_effect(&mut self, f: &FnDecl, eff: &str, callee: &str, span: &Span) {
@@ -205,52 +230,81 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// True when `e` is syntactically or by type a boolean expression.
+    fn is_bool_expr(&self, e: &Expr, st: &VerifyState, subst: &HashMap<String, LinExpr>) -> bool {
+        match &e.kind {
+            ExprKind::Bool(_) | ExprKind::UnOp(UnOp::Not, _) => true,
+            ExprKind::BinOp(op, ..) => {
+                matches!(op, BinOp::And | BinOp::Or | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+            }
+            ExprKind::Var(name) if !subst.contains_key(name) && !st.var_types.contains_key(name) => {
+                matches!(self.const_env.get(name), Some(ConstVal::Bool(_)))
+                    || st.bool_ssas.contains(&st.current_ssa(name))
+            }
+            ExprKind::Var(name) if !subst.contains_key(name) => st.var_types.get(name) == Some(&Type::Bool),
+            ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Call { .. } => self
+                .expr_to_lin(e, st, subst)
+                .is_some_and(|l| single_var(&l).is_some_and(|v| st.bool_ssas.contains(v))),
+            _ => false,
+        }
+    }
+
+    /// (holds when `e` is true, holds when `e` is false).
+    pub(crate) fn bool_meaning_of(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<(Formula, Formula)> {
+        let negated = |f: Formula| (f.clone(), Formula::not(f));
+        match &e.kind {
+            ExprKind::Bool(true) => Some((Formula::True, Formula::False)),
+            ExprKind::Bool(false) => Some((Formula::False, Formula::True)),
+            ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Call { .. } => {
+                if !self.is_bool_expr(e, st, subst) {
+                    return None;
+                }
+                self.expr_to_lin(e, st, subst).map(|l| st.bool_meaning(&l))
+            }
+            ExprKind::UnOp(UnOp::Not, inner) => {
+                let (yes, no) = self.bool_meaning_of(inner, st, subst)?;
+                Some((no, yes))
+            }
+            ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), l, r) => {
+                let (ly, ln) = self.bool_meaning_of(l, st, subst)?;
+                let (ry, rn) = self.bool_meaning_of(r, st, subst)?;
+                Some(if *op == BinOp::And {
+                    (Formula::And(vec![ly, ry]), Formula::Or(vec![ln, rn]))
+                } else {
+                    (Formula::Or(vec![ly, ry]), Formula::And(vec![ln, rn]))
+                })
+            }
+            ExprKind::BinOp(op, l, r) if self.is_float_expr(l, st, subst) || self.is_float_expr(r, st, subst) => {
+                self.float_atom(*op, l, r, st, subst).map(negated)
+            }
+            ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), l, r)
+                if self.is_bool_expr(l, st, subst) || self.is_bool_expr(r, st, subst) =>
+            {
+                let a = self.bool_meaning_of(l, st, subst)?;
+                let b = self.bool_meaning_of(r, st, subst)?;
+                Some(bool_equality(*op, a, b))
+            }
+            ExprKind::BinOp(op, l, r) => {
+                let a = self.expr_to_lin(l, st, subst)?;
+                let b = self.expr_to_lin(r, st, subst)?;
+                comparison(*op, a, b).map(negated)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn expr_to_formula(
         &self,
         e: &Expr,
         st: &VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Formula> {
-        match &e.kind {
-            ExprKind::Bool(true) => Some(Formula::True),
-            ExprKind::Bool(false) => Some(Formula::False),
-            ExprKind::Var(name) => {
-                if !subst.contains_key(name) && !st.var_types.contains_key(name) {
-                    if let Some(ConstVal::Bool(b)) = self.const_env.get(name) {
-                        return Some(if *b { Formula::True } else { Formula::False });
-                    }
-                }
-                None
-            }
-            ExprKind::UnOp(UnOp::Not, inner) => {
-                Some(Formula::not(self.expr_to_formula(inner, st, subst)?))
-            }
-            ExprKind::BinOp(BinOp::And, l, r) => Some(Formula::And(vec![
-                self.expr_to_formula(l, st, subst)?,
-                self.expr_to_formula(r, st, subst)?,
-            ])),
-            ExprKind::BinOp(BinOp::Or, l, r) => Some(Formula::Or(vec![
-                self.expr_to_formula(l, st, subst)?,
-                self.expr_to_formula(r, st, subst)?,
-            ])),
-            ExprKind::BinOp(op, l, r) if self.is_float_expr(l, st, subst) || self.is_float_expr(r, st, subst) => {
-                self.float_atom(*op, l, r, st, subst)
-            }
-            ExprKind::BinOp(op, l, r) => {
-                let a = self.expr_to_lin(l, st, subst)?;
-                let b = self.expr_to_lin(r, st, subst)?;
-                match op {
-                    BinOp::Eq => Some(Formula::eq(a, b)),
-                    BinOp::Ne => Some(Formula::ne(a, b)),
-                    BinOp::Lt => Some(Formula::lt(a, b)),
-                    BinOp::Le => Some(Formula::le(a, b)),
-                    BinOp::Gt => Some(Formula::gt(a, b)),
-                    BinOp::Ge => Some(Formula::ge(a, b)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
+        self.bool_meaning_of(e, st, subst).map(|(yes, _)| yes)
     }
 
     pub(crate) fn extract_then_conjuncts(&self, e: &Expr, st: &VerifyState, out: &mut Vec<Formula>) {

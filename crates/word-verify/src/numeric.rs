@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use word_ast::ast::*;
 use word_smt::{prove_implication, Formula, LinExpr};
 
+use crate::typecheck::{assignable, known_type};
+use crate::smt_bridge::{bool_equality, comparison};
 use crate::interval::extract_lin_bounds;
 use crate::state::{ConstVal, ExprInfo, VerifyState};
 use crate::summary::field_path;
@@ -131,6 +133,27 @@ impl<'a> Verifier<'a> {
         span: &Span,
     ) {
         let src = info.ty.as_ref();
+        let payload_as_number = target.is_numeric()
+            && matches!(src, Some(Type::Enum(n)) if self.enums.get(n).is_some_and(|v| v.values().any(|d| d.payload.is_some())));
+        if payload_as_number || known_type(info, expr).is_some_and(|v| *target != Type::Infer && !assignable(target, &v)) {
+            let message = match src {
+                Some(Type::Unit) => format!("`{}` has no value", expr.to_source()),
+                _ => format!("`{}` cannot be used as `{}`", expr.to_source(), target.display()),
+            };
+            self.type_mismatch(f, span, message);
+            return;
+        }
+        if matches!(target, Type::Slice(_))
+            && matches!(src, Some(Type::Array(..)))
+            && !matches!(&expr.kind, ExprKind::ArrayLit(es) if es.is_empty())
+        {
+            self.type_mismatch(
+                f,
+                span,
+                format!("array `{}` is not a `{}`; take a slice with `slice.from_array`", expr.to_source(), target.display()),
+            );
+            return;
+        }
         if let (Type::Array(a, _) | Type::Slice(a), Some(Type::Array(b, _) | Type::Slice(b))) = (target, src) {
             if a != b && a.is_numeric() && b.is_numeric() {
                 self.type_mismatch(
@@ -405,11 +428,22 @@ impl<'a> Verifier<'a> {
         if li.ty.as_ref().is_some_and(Type::is_float) || ri.ty.as_ref().is_some_and(Type::is_float) {
             return self.float_binop(f, st, op, expr, (&li, l), (&ri, r));
         }
+        self.check_operands(f, op, expr, (&li, l), (&ri, r));
         if is_comparison(op) {
             if li.ty.as_ref().is_some_and(Type::is_integer) && ri.ty.as_ref().is_some_and(Type::is_integer) {
                 self.common_int_type(f, (&li, l), (&ri, r), &expr.span);
             }
-            return ExprInfo::with_ty(Type::Bool);
+            let meaning = match (&li.lin, &ri.lin) {
+                (Some(a), Some(b)) if li.ty == Some(Type::Bool) && ri.ty == Some(Type::Bool) => {
+                    matches!(op, BinOp::Eq | BinOp::Ne)
+                        .then(|| bool_equality(op, st.bool_meaning(a), st.bool_meaning(b)))
+                }
+                (Some(a), Some(b)) => comparison(op, a.clone(), b.clone()).map(|yes| (yes.clone(), Formula::not(yes))),
+                _ => self
+                    .expr_to_formula(expr, st, &HashMap::new())
+                    .map(|yes| (yes.clone(), Formula::not(yes))),
+            };
+            return ExprInfo::with_lin(st.fresh_bool(meaning), Type::Bool);
         }
         let ty = if matches!(op, BinOp::Shl | BinOp::Shr) {
             li.ty

@@ -1,0 +1,8 @@
+use std_core::*;
+
+pub fn exec(view cmd: Slice<u8>) -> Result<i64, i64>
+    ens ret != Result::Ok(0)
+    eff { os }
+{
+    ret Result::Err(78);
+}

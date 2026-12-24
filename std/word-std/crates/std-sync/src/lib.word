@@ -1,0 +1,127 @@
+use std_alloc::*;
+
+pub opaque struct AtomicI64 {
+    cell: AtomicCell
+}
+
+pub opaque struct Mutex<T> {
+    shared: Shared<T>
+}
+
+pub opaque struct MutexGuard<T> {
+    locked: Locked<T>
+}
+
+pub fn atomic_new(v: i64) -> AtomicI64
+    ens ret.cell.ptr > 0
+    eff { mem, sync }
+{
+    let cell = atomic_cell_new(v);
+    ret AtomicI64 { cell: cell };
+}
+
+pub fn atomic_clone(view a: AtomicI64) -> AtomicI64
+    ens ret.cell.ptr == a.cell.ptr
+    eff { mem, sync }
+{
+    let cell = atomic_cell_clone(a.cell);
+    ret AtomicI64 { cell: cell };
+}
+
+pub fn atomic_load(view a: AtomicI64) -> i64
+    eff { mem, sync }
+{
+    ret atomic_cell_load(a.cell);
+}
+
+pub fn atomic_store(view a: AtomicI64, v: i64)
+    eff { mem, sync }
+{
+    atomic_cell_store(a.cell, v);
+}
+
+pub fn atomic_fetch_add(view a: AtomicI64, d: i64) -> i64
+    eff { mem, sync }
+{
+    ret atomic_cell_fetch_add(a.cell, d);
+}
+
+pub fn atomic_cas(view a: AtomicI64, expected: i64, desired: i64) -> i64
+    eff { mem, sync }
+{
+    ret atomic_cell_cas(a.cell, expected, desired);
+}
+
+pub fn mutex_new<T>(own v: T) -> Mutex<T>
+    ens ret.shared.ptr > 0
+    eff { mem, sync }
+{
+    let shared = shared_new(v);
+    ret Mutex { shared: shared };
+}
+
+pub fn mutex_clone<T>(view m: Mutex<T>) -> Mutex<T>
+    ens ret.shared.ptr == m.shared.ptr
+    eff { mem, sync }
+{
+    let shared = shared_clone(m.shared);
+    ret Mutex { shared: shared };
+}
+
+pub fn mutex_lock<T>(view m: Mutex<T>) -> MutexGuard<T>
+    ens ret.locked.ptr == m.shared.ptr
+    eff { mem, sync }
+{
+    let locked = shared_lock(m.shared);
+    ret MutexGuard { locked: locked };
+}
+
+pub fn guard_at<T>(view g: MutexGuard<T>) -> view T
+    eff { mem }
+{
+    ret locked_at(g.locked);
+}
+
+pub fn guard_at_mut<T>(inout g: MutexGuard<T>) -> inout T
+    eff { mem }
+{
+    ret locked_at_mut(g.locked);
+}
+
+fn verify_instances() eff { mem, sync } {
+    let a = atomic_new(0);
+    let b = atomic_clone(a);
+    atomic_store(b, 1);
+    let added = atomic_fetch_add(b, 1);
+    let swapped = atomic_cas(b, 2, 3);
+    let loaded = atomic_load(a);
+
+    let words: Mutex<i64> = mutex_new(0);
+    let words_again = mutex_clone(words);
+    let word_guard = mutex_lock(words_again);
+    let seen = verify_word(guard_at(word_guard));
+    verify_word_mut(guard_at_mut(word_guard));
+
+    let buf: RawBuf<i64> = rawbuf_new();
+    let owned: Mutex<RawBuf<i64>> = mutex_new(buf);
+    let owned_again = mutex_clone(owned);
+    let buf_guard = mutex_lock(owned_again);
+    let len = verify_len(guard_at(buf_guard));
+    rawbuf_reserve(guard_at_mut(buf_guard), 1);
+}
+
+fn verify_word(view x: i64) -> i64
+    ens ret == x
+{
+    ret x;
+}
+
+fn verify_word_mut(inout x: i64) {
+    x = 1;
+}
+
+fn verify_len(view b: RawBuf<i64>) -> i64
+    ens ret == b.init
+{
+    ret b.init;
+}

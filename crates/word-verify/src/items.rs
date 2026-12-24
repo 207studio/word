@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
 
+use crate::cap::{fn_canonical_key, Generics};
 use crate::own::{analyze, children, drop_node_name, OwnReport, TypeTable};
 
 pub(crate) struct ItemDiag {
@@ -25,6 +26,7 @@ pub(crate) struct Items {
     pub(crate) own: BTreeMap<String, OwnReport>,
     pub(crate) shadow: Program,
     pub(crate) frees_shadow: Program,
+    pub(crate) generics: Generics,
 }
 
 pub(crate) fn type_key(crate_name: &str, name: &str) -> String {
@@ -419,6 +421,27 @@ fn check_foreign_invariants(program: &Program, table: &TypeTable<'_>, diags: &mu
     }
 }
 
+fn contains_itself(table: &TypeTable<'_>, crate_name: &str, ty: &Type, target: &str) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut pending = table.members(crate_name, ty);
+    while let Some(member) = pending.pop() {
+        match &member {
+            Type::Struct(n) | Type::Enum(n) => {
+                let key = table.type_key(crate_name, n);
+                if key == target {
+                    return true;
+                }
+                if seen.insert(key.clone()) {
+                    pending.extend(table.members(crate_name, &member));
+                }
+            }
+            Type::Array(e, _) | Type::NamedArray(e, _) => pending.push((**e).clone()),
+            _ => {}
+        }
+    }
+    false
+}
+
 fn check_types(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag>) {
     let mut push = |code, item: String, crate_name: &str, span: Span, message: String, hint| {
         diags.push(ItemDiag {
@@ -430,6 +453,23 @@ fn check_types(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDia
             hint,
         });
     };
+    let nominal = program
+        .structs
+        .iter()
+        .map(|s| (&s.crate_name, &s.name, Type::Struct(s.name.clone()), s.span))
+        .chain(program.enums.iter().map(|e| (&e.crate_name, &e.name, Type::Enum(e.name.clone()), e.span)));
+    for (crate_name, name, ty, span) in nominal {
+        if contains_itself(table, crate_name, &ty, &type_key(crate_name, name)) {
+            push(
+                "E_RECURSIVE_TYPE",
+                name.clone(),
+                crate_name,
+                span,
+                format!("type `{}` contains itself by value, so it has no finite size", name),
+                "hold the inner value behind a container such as a box or a vector",
+            );
+        }
+    }
     for s in &program.structs {
         let has_drop = table.info.decl(&type_key(&s.crate_name, &s.name)).is_some()
             || table.info.decl(&s.name).is_some();
@@ -501,6 +541,31 @@ fn check_types(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDia
     }
 }
 
+fn generics(program: &Program, units: &[DropUnit]) -> Generics {
+    let mut out = Generics::default();
+    for f in program.functions.iter().filter(|f| f.mono_origin.is_some()) {
+        out.instances.insert(fn_canonical_key(f), f.name.clone());
+    }
+    for u in units {
+        let crate_name = &u.function.crate_name;
+        let name = &u.type_name;
+        let instance = program
+            .structs
+            .iter()
+            .any(|s| s.mono_origin.is_some() && &s.name == name && &s.crate_name == crate_name)
+            || program
+                .enums
+                .iter()
+                .any(|e| e.mono_origin.is_some() && &e.name == name && &e.crate_name == crate_name);
+        let key = fn_canonical_key(&u.function);
+        if instance {
+            out.instances.insert(key.clone(), name.clone());
+        }
+        out.drop_types.insert(key, u.key.clone());
+    }
+    out
+}
+
 pub(crate) fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
     let table = TypeTable::new(program);
     let mut diags = Vec::new();
@@ -568,11 +633,12 @@ pub(crate) fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
         functions.push(stub);
     }
     functions.extend(externs.iter().cloned());
+    let generics = generics(program, &units);
     let mut frees_shadow = shadow.clone();
     shadow.functions = functions;
     frees_shadow.functions = freeing;
     (
-        Items { units, externs, own, shadow, frees_shadow },
+        Items { units, externs, own, shadow, frees_shadow, generics },
         diags,
     )
 }

@@ -34,6 +34,13 @@ impl ResourceStatus {
     }
 }
 
+pub(crate) fn single_var(value: &LinExpr) -> Option<&str> {
+    match (value.constant, value.coeffs.len(), value.coeffs.iter().next()) {
+        (0, 1, Some((name, 1))) => Some(name),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ExprInfo {
     pub(crate) lin: Option<LinExpr>,
@@ -105,6 +112,10 @@ impl ExprInfo {
 pub(crate) struct VerifyState {
     pub(crate) crate_name: String,
     pub(crate) float_ssas: BTreeSet<String>,
+    /// SSA names holding a `bool` (0 or 1).
+    pub(crate) bool_ssas: BTreeSet<String>,
+    /// What a `bool` SSA means: (holds when it is true, holds when it is false).
+    pub(crate) bool_defs: BTreeMap<String, (Formula, Formula)>,
     pub(crate) ssa_map: HashMap<String, String>,
     pub(crate) var_types: HashMap<String, Type>,
     pub(crate) var_ownership: HashMap<String, Ownership>,
@@ -156,6 +167,8 @@ impl VerifyState {
         Self {
             crate_name: String::new(),
             float_ssas: BTreeSet::new(),
+            bool_ssas: BTreeSet::new(),
+            bool_defs: BTreeMap::new(),
             ssa_map: HashMap::new(),
             var_types: HashMap::new(),
             var_ownership: HashMap::new(),
@@ -178,6 +191,42 @@ impl VerifyState {
             eliminated_bounds_checks: 0,
             eliminated_div_checks: 0,
         }
+    }
+
+    pub(crate) fn fresh_bool(&mut self, meaning: Option<(Formula, Formula)>) -> LinExpr {
+        let name = self.fresh("cond");
+        self.assume_bool_range(&name);
+        if let Some(meaning) = meaning {
+            self.bool_defs.insert(name.clone(), meaning);
+        }
+        LinExpr::var(name)
+    }
+
+    pub(crate) fn assume_bool_range(&mut self, var: &str) {
+        self.bool_ssas.insert(var.to_string());
+        self.path_conds.push(Formula::ge(LinExpr::var(var), LinExpr::constant(0)));
+        self.path_conds.push(Formula::le(LinExpr::var(var), LinExpr::constant(1)));
+    }
+
+    /// Records `ssa == value`, carrying over what a boolean `value` means.
+    pub(crate) fn bind_value(&mut self, ssa: &str, value: &LinExpr) {
+        if let Some(meaning) = single_var(value).and_then(|v| self.bool_defs.get(v)).cloned() {
+            self.bool_defs.insert(ssa.to_string(), meaning);
+        }
+        self.path_conds.push(Formula::eq(LinExpr::var(ssa), value.clone()));
+    }
+
+    pub(crate) fn bool_meaning(&self, value: &LinExpr) -> (Formula, Formula) {
+        if let Some(c) = value.as_const() {
+            return if c == 0 { (Formula::False, Formula::True) } else { (Formula::True, Formula::False) };
+        }
+        if let Some(meaning) = single_var(value).and_then(|v| self.bool_defs.get(v)) {
+            return meaning.clone();
+        }
+        (
+            Formula::eq(value.clone(), LinExpr::constant(1)),
+            Formula::eq(value.clone(), LinExpr::constant(0)),
+        )
     }
 
     pub(crate) fn fresh(&mut self, base: &str) -> String {

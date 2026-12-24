@@ -5,7 +5,6 @@ use crate::borrow;
 use crate::old::{bind_old, rewrite_old};
 use crate::cap::fn_canonical_key;
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
-use crate::own::drop_node_name;
 use crate::summary::{field_path, stmts_contain_break};
 use crate::Verifier;
 
@@ -27,6 +26,7 @@ impl<'a> Verifier<'a> {
         if self.report_generic(f) {
             return (0, 0, 0);
         }
+        self.report_undefined_names(f);
         self.report_seal_purity(f);
         self.report_ownership(f);
         self.report_borrows(f);
@@ -257,11 +257,14 @@ impl<'a> Verifier<'a> {
             }
         }
 
+        if val_info.ty == Some(Type::Unit) && *resolved_ty != Type::Unit {
+            self.type_mismatch(f, span, format!("`{}` has no value to bind to `{}`", value.to_source(), name));
+        }
+
         let eff_ty = match (resolved_ty, &val_info.ty) {
             (Type::Infer, Some(Type::U8)) => Type::I64,
             (Type::Infer, Some(inferred)) => inferred.clone(),
             (Type::Infer, None) => Type::I64,
-            (Type::I64, Some(inferred)) if !inferred.is_numeric() => inferred.clone(),
             _ => resolved_ty.clone(),
         };
 
@@ -321,7 +324,7 @@ impl<'a> Verifier<'a> {
         st.ssa_map.insert(name.to_string(), ssa.clone());
 
         if let Some(ref lin) = val_info.lin {
-            st.path_conds.push(Formula::eq(LinExpr::var(&ssa), lin.clone()));
+            st.bind_value(&ssa, lin);
         }
         self.assume_range_for_type(st, &eff_ty, &ssa);
 
@@ -616,6 +619,7 @@ impl<'a> Verifier<'a> {
             } => {
                 let resolved_ty = self.resolve_type(ty, &f.name, &f.crate_name, &stmt.span);
                 let scr_info = self.verify_expr_info(f, scrutinee, st);
+                let match_ty = scr_info.ty.clone();
                 let scr_lin = scr_info.lin;
                 let scr_is_view = scr_info.is_view;
                 let scr_buf_origins = scr_info.buf_origins;
@@ -677,6 +681,7 @@ impl<'a> Verifier<'a> {
                     let mut arm_st = st.clone();
                     arm_st.path_conds.extend(neg_pats.clone());
                     if let Some(ref pat) = arm.pattern {
+                        self.check_pattern(f, match_ty.as_ref(), pat);
                         if let ExprKind::EnumVariant { enum_name, variant, .. } = &pat.kind {
                             if let Some(vdecl) = self.enums.get(enum_name).and_then(|m| m.get(variant)).cloned() {
                                 if scr_enum_name.as_deref() == Some(enum_name.as_str()) {
@@ -1139,7 +1144,7 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 if let Some(ref lin) = val_info.lin {
-                    st.path_conds.push(Formula::eq(LinExpr::var(&ssa), lin.clone()));
+                    st.bind_value(&ssa, lin);
                 }
                 match &var_ty {
                     Some(Type::Slice(_)) => {
@@ -1324,7 +1329,7 @@ impl<'a> Verifier<'a> {
                 let ssa = st.fresh(&full_path);
                 st.ssa_map.insert(full_path.clone(), ssa.clone());
                 if let Some(ref lin) = val_info.lin {
-                    st.path_conds.push(Formula::eq(LinExpr::var(&ssa), lin.clone()));
+                    st.bind_value(&ssa, lin);
                 }
                 match &resolved_field_ty {
                     Some(Type::Slice(_)) => {
@@ -1394,6 +1399,7 @@ impl<'a> Verifier<'a> {
             }
             StmtKind::IndexAssign { array, index, value } => {
                 let idx_info = self.verify_expr_info(f, index, st);
+                self.require_numeric(f, &idx_info, index);
                 let val_info = self.verify_expr_info(f, value, st);
                 let arr_ty = st.var_types.get(array).cloned();
                 if st.var_ownership.get(array) == Some(&Ownership::View) {
@@ -1486,7 +1492,8 @@ impl<'a> Verifier<'a> {
                         }
                         self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
                     }
-                    _ => {}
+                    Some(_) => self.type_mismatch(f, &stmt.span, format!("`{}` cannot be indexed", array)),
+                    None => {}
                 }
                 false
             }
@@ -1495,9 +1502,9 @@ impl<'a> Verifier<'a> {
                 then_body,
                 else_body,
             } => {
-                let _ = self.verify_expr(f, cond, st);
                 // SOUNDNESS FIX (Mythos): NEVER default opaque condition to Formula::True!
-                let cond_form: Option<Formula> = self.expr_to_formula(cond, st, &HashMap::new());
+                let meaning = self.eval_condition(f, cond, st);
+                let (cond_form, else_form) = meaning.map_or((None, None), |(y, n)| (Some(y), Some(n)));
                 let outer_linear_keys: HashSet<String> = st.linear_state.keys().cloned().collect();
                 let pre_breaks = st.break_states.len();
 
@@ -1515,8 +1522,8 @@ impl<'a> Verifier<'a> {
                 // Advance ssa_counter before cloning `else_st` so then/else never collide on fresh SSA names!
                 let mut else_st = st.clone();
                 else_st.ssa_counter = then_st.ssa_counter;
-                if let Some(ref cf) = cond_form {
-                    else_st.path_conds.push(Formula::not(cf.clone()));
+                if let Some(ref ef) = else_form {
+                    else_st.path_conds.push(ef.clone());
                 }
                 let else_ret = self.verify_block(f, else_body, &mut else_st, fn_ret_ty);
                 if !else_ret {
@@ -1647,8 +1654,8 @@ impl<'a> Verifier<'a> {
                         for (merged, _, e_ssa) in &merged_pairs {
                             else_branch.push(Formula::eq(LinExpr::var(merged), LinExpr::var(e_ssa)));
                         }
-                        if let Some(ref cf) = cond_form {
-                            else_branch.push(Formula::not(cf.clone()));
+                        if let Some(ref ef) = else_form {
+                            else_branch.push(ef.clone());
                         }
                         else_branch.extend(
                             else_st.path_conds.iter().skip(pre_path_len)
@@ -1674,6 +1681,7 @@ impl<'a> Verifier<'a> {
             }
             StmtKind::Match { scrutinee, arms } => {
                 let scr_info = self.verify_expr_info(f, scrutinee, st);
+                let match_ty = scr_info.ty.clone();
                 let scr_lin = scr_info.lin;
                 let scr_is_view = scr_info.is_view;
                 let scr_buf_origins = scr_info.buf_origins;
@@ -1733,6 +1741,7 @@ impl<'a> Verifier<'a> {
                     let mut arm_st = st.clone();
                     arm_st.path_conds.extend(neg_pats.clone());
                     if let Some(ref pat) = arm.pattern {
+                        self.check_pattern(f, match_ty.as_ref(), pat);
                         if let ExprKind::EnumVariant { enum_name, variant, .. } = &pat.kind {
                             if let Some(vdecl) = self.enums.get(enum_name).and_then(|m| m.get(variant)).cloned() {
                                 if scr_enum_name.as_deref() == Some(enum_name.as_str()) {
@@ -2082,8 +2091,7 @@ impl<'a> Verifier<'a> {
                         body_st.path_conds.push(inv_form);
                     }
                 }
-                let _ = self.verify_expr(f, cond, &mut body_st);
-                if let Some(cond_form) = self.expr_to_formula(cond, &body_st, &HashMap::new()) {
+                if let Some((cond_form, _)) = self.eval_condition(f, cond, &mut body_st) {
                     body_st.path_conds.push(cond_form);
                 }
 
@@ -2294,8 +2302,8 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 if !stmts_contain_break(body) {
-                    if let Some(c_form) = self.expr_to_formula(cond, st, &HashMap::new()) {
-                        st.path_conds.push(Formula::not(c_form));
+                    if let Some(exited) = self.loop_exit_fact(f, cond, st) {
+                        st.path_conds.push(exited);
                     }
                 }
                 false
@@ -2675,6 +2683,22 @@ impl<'a> Verifier<'a> {
         generic
     }
 
+    /// What holds after `cond` evaluated to false. A condition with calls is evaluated once more
+    /// on the exit state so their postconditions apply; its checks were already made in the body.
+    fn loop_exit_fact(&mut self, f: &FnDecl, cond: &Expr, st: &mut VerifyState) -> Option<Formula> {
+        if !has_call(cond) {
+            return self.bool_meaning_of(cond, st, &HashMap::new()).map(|(_, no)| no);
+        }
+        let reported = self.diagnostics.len();
+        let linear = st.linear_state.clone();
+        let counters = (st.proven_obligations, st.eliminated_bounds_checks, st.eliminated_div_checks);
+        let meaning = self.eval_condition(f, cond, st);
+        self.diagnostics.truncate(reported);
+        st.linear_state = linear;
+        (st.proven_obligations, st.eliminated_bounds_checks, st.eliminated_div_checks) = counters;
+        meaning.map(|(_, no)| no)
+    }
+
     fn report_ownership(&mut self, f: &FnDecl) {
         let key = fn_canonical_key(f);
         let Some(report) = self.items.own.get(&key) else { return };
@@ -2692,23 +2716,16 @@ impl<'a> Verifier<'a> {
             if !seen.insert(type_key.clone()) {
                 continue;
             }
-            let node = drop_node_name(&type_key);
-            let owner = self
+            if self.items.generics.is_type_argument(&key, &type_key) {
+                continue;
+            }
+            let effects = self
                 .items
                 .units
                 .iter()
                 .find(|u| u.key == type_key)
-                .map(|u| u.function.crate_name.clone())
+                .and_then(|u| self.required_from(f, &fn_canonical_key(&u.function)))
                 .unwrap_or_default();
-            let mut effects = self
-                .fn_name_to_key
-                .get(&node)
-                .cloned()
-                .into_iter()
-                .chain(self.items.units.iter().filter(|u| u.key == type_key).map(|u| fn_canonical_key(&u.function)))
-                .find_map(|k| self.fn_trans_effects.get(&k).cloned())
-                .unwrap_or_default();
-            effects.retain(|e| !self.cap_policy.hides(&f.crate_name, &owner, e));
             let label = format!("drop of `{}`", type_key);
             for effect in effects {
                 self.require_effect(f, &effect, &label, &span);
@@ -2739,15 +2756,50 @@ impl<'a> Verifier<'a> {
         if !f.is_pub {
             return;
         }
-        let Some(sealed) = self.cap_policy.sealed.get(self.owning_crate_for(f)) else { return };
+        let owner = self.owning_crate_for(f).to_string();
+        let Some(sealed) = self.cap_policy.sealed.get(&owner) else { return };
+        let key = fn_canonical_key(f);
+        let sources = self.fn_effects.get(&key);
         let hidden = f
             .effects
             .iter()
-            .chain(self.fn_trans_effects.get(&fn_canonical_key(f)).into_iter().flatten())
+            .chain(
+                sources
+                    .into_iter()
+                    .flatten()
+                    .filter(|(s, _)| s.origin == owner && !self.items.generics.inherited(&key, s))
+                    .map(|(s, _)| &s.effect),
+            )
             .find(|e| sealed.contains(*e))
             .cloned();
-        let Some(hidden) = hidden else { return };
-        if f.effects.iter().all(|e| sealed.contains(e)) {
+        // Dependents see only the signature of a non-generic item, so foreign effects under a
+        // sealed name would be hidden along with the crate's own.
+        let foreign = if f.mono_origin.is_some() || self.items.generics.instances.contains_key(&key) {
+            None
+        } else {
+            sources
+                .into_iter()
+                .flatten()
+                .map(|(s, _)| s)
+                .find(|s| s.origin != owner && sealed.contains(&s.effect))
+                .cloned()
+        };
+        let pure = hidden.is_some() && f.effects.iter().all(|e| sealed.contains(e));
+        if let Some(source) = foreign {
+            self.emit_fn_diag(
+                f,
+                "E_SEAL_FOREIGN",
+                &f.span,
+                format!(
+                    "`{}` reaches effect `{}` of crate `{}`, which the seal of crate `{}` must not hide",
+                    f.name, source.effect, source.origin, owner
+                ),
+                Some("a seal hides only the sealing crate's own effects".to_string()),
+                None,
+                format!("remove the use of `{}` from `{}`, make it generic over the type, or stop sealing `{}`", source.origin, f.name, source.effect),
+            );
+        }
+        if let (true, Some(hidden)) = (pure, hidden) {
             self.emit_fn_diag(
                 f,
                 "E_SEAL_PURE",
@@ -2924,4 +2976,8 @@ fn merge_buf_cap(st: &mut VerifyState, branches: &[&VerifyState], var: &str) {
             st.buf_caps.remove(var);
         }
     }
+}
+
+pub(crate) fn has_call(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Call { .. }) || crate::own::children(e).into_iter().any(has_call)
 }

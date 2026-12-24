@@ -66,12 +66,7 @@ impl<'a> Verifier<'a> {
                 st.float_ssas.insert(ssa.to_string());
             }
             Type::Enum(ename) => self.assume_enum_range(st, ssa, ename),
-            Type::Bool => {
-                st.path_conds
-                    .push(Formula::ge(LinExpr::var(ssa), LinExpr::constant(0)));
-                st.path_conds
-                    .push(Formula::le(LinExpr::var(ssa), LinExpr::constant(1)));
-            }
+            Type::Bool => st.assume_bool_range(ssa),
             _ => {}
         }
     }

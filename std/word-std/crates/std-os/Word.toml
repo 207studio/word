@@ -1,0 +1,22 @@
+[package]
+name = "std-os"
+kind = "lib"
+entry = "src/lib.word"
+deps = ["std-core", "std-collections"]
+allowed_effects = ["os", "mem"]
+targets = ["linux-x64", "linux-arm64", "android-arm64", "macos-arm64", "ios-arm64"]
+
+[target.linux-x64]
+entry = "src/exec_sh.word"
+
+[target.linux-arm64]
+entry = "src/exec_sh.word"
+
+[target.android-arm64]
+entry = "src/exec_sh.word"
+
+[target.macos-arm64]
+entry = "src/exec_sh.word"
+
+[target.ios-arm64]
+entry = "src/exec_ios.word"

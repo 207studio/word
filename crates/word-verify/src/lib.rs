@@ -7,8 +7,10 @@ mod interval;
 mod intrinsics;
 mod invariant;
 mod projection;
+mod scope;
 mod shadow;
 mod thread;
+mod typecheck;
 mod items;
 mod numeric;
 mod old;
@@ -44,7 +46,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "p3b";
+const RULES_VERSION: &str = "p3c";
 
 pub struct Verifier<'a> {
     program: &'a Program,
@@ -56,7 +58,7 @@ pub struct Verifier<'a> {
     items: items::Items,
     item_diags: Vec<items::ItemDiag>,
     drop_info: DropInfo,
-    fn_trans_effects: BTreeMap<String, BTreeSet<String>>,
+    fn_effects: BTreeMap<String, cap::FnEffects>,
     /// Conservative fixed-point summary: true if a `Slice`-returning function may return `.rodata`
     /// or a read-only `view` slice (prevents mutability laundering across function calls).
     fn_returns_ro_slice: BTreeMap<String, bool>,
@@ -73,6 +75,8 @@ pub struct Verifier<'a> {
     fn_name_to_key: BTreeMap<String, String>,
     /// Conservative fixed-point summary: parameter indices freed via `mem.free` inside a function.
     fn_frees_params: BTreeMap<String, BTreeSet<usize>>,
+    /// The subset of `fn_frees_params` that reaches a written `mem.free`.
+    fn_explicit_frees: BTreeMap<String, BTreeSet<usize>>,
     call_graph: CallGraph,
     resource_states: HashMap<String, HashSet<String>>,
     structs: HashMap<String, Vec<(String, Type, Option<Expr>)>>,
@@ -186,7 +190,8 @@ impl<'a> Verifier<'a> {
                 enum_discs.insert(qual, discs);
             }
         }
-        let (_, fn_trans_effects, _) = compute_transitive_effects(&items.shadow, &BTreeMap::new(), "");
+        let (_, fn_effects) =
+            compute_transitive_effects(&items.shadow, &BTreeMap::new(), "", &items.generics);
         let (
             fn_returns_ro_slice,
             fn_returns_ro_struct_fields,
@@ -200,6 +205,7 @@ impl<'a> Verifier<'a> {
             fn_name_to_key.entry(f.name.clone()).or_insert(key);
         }
         let fn_frees_params = compute_fn_frees_params(&items.frees_shadow);
+        let fn_explicit_frees = compute_fn_frees_params(&items.shadow);
         let call_graph = CallGraph::build(&items.shadow);
         Self {
             program,
@@ -211,13 +217,14 @@ impl<'a> Verifier<'a> {
             items,
             item_diags,
             drop_info: DropInfo::new(program),
-            fn_trans_effects,
+            fn_effects,
             fn_returns_ro_slice,
             fn_returns_ro_struct_fields,
             fn_returns_ro_enum,
             fn_writes_ro_to_param_fields,
             fn_name_to_key,
             fn_frees_params,
+            fn_explicit_frees,
             call_graph,
             resource_states,
             structs,
@@ -243,12 +250,13 @@ impl<'a> Verifier<'a> {
 
     pub fn with_cap_policy(mut self, policy: CrateCapPolicy) -> Self {
         self.cap_policy = policy;
-        let (_, transitive, _) = compute_transitive_effects(
+        let (_, effects) = compute_transitive_effects(
             &self.items.shadow,
             &self.cap_policy.sealed,
             &self.cap_policy.crate_name,
+            &self.items.generics,
         );
-        self.fn_trans_effects = transitive;
+        self.fn_effects = effects;
         self
     }
 
@@ -516,6 +524,20 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Effects `f` must itself declare because it calls (or drops through) `callee_key`.
+    pub(crate) fn required_from(&self, f: &FnDecl, callee_key: &str) -> Option<BTreeSet<String>> {
+        let sources = self.fn_effects.get(callee_key)?;
+        let caller_key = fn_canonical_key(f);
+        Some(
+            sources
+                .keys()
+                .filter(|s| !self.cap_policy.hides(&f.crate_name, &s.origin, &s.effect))
+                .filter(|s| !self.items.generics.inherited(&caller_key, s))
+                .map(|s| s.effect.clone())
+                .collect(),
+        )
+    }
+
     pub(crate) fn check_crate_cap_budget(
         &mut self,
         f: &FnDecl,
@@ -582,3 +604,6 @@ mod tests_p3;
 
 #[cfg(test)]
 mod tests_p3b;
+
+#[cfg(test)]
+mod tests_p3c;

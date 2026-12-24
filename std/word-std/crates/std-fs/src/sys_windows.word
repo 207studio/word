@@ -1,0 +1,8 @@
+const FLAGS_READ: i64 = 0;
+const FLAGS_CREATE: i64 = 577;
+const FLAGS_APPEND: i64 = 1089;
+pub const ERR_NOT_FOUND: i64 = 2;
+const ERR_INVALID: i64 = 87;
+pub const ERR_NAME_TOO_LONG: i64 = 206;
+const ERR_IO: i64 = 29;
+const ERR_TOO_LARGE: i64 = 223;

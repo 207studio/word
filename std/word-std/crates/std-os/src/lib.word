@@ -1,0 +1,42 @@
+use std_core::*;
+use std_collections::*;
+
+pub fn args() -> Vec<String>
+    ens ret.buf.init >= 0
+    eff { os, mem }
+{
+    let out: Vec<String> = vec_new();
+    let argc = os.argc();
+    let i: i64 = 0;
+    while i < argc
+        inv i >= 0 && i <= argc && out.buf.init == i
+        dec argc - i
+    {
+        let raw = os.argv(i);
+        vec_push(out, string_from_str(raw));
+        i = i + 1;
+    }
+    ret out;
+}
+
+pub fn env(view key: Slice<u8>) -> Option<String>
+    ens (key.len >= 1 && key.len <= 255) || ret == Option::None
+    eff { os, mem }
+{
+    if key.len < 1 || key.len > 255 {
+        ret Option::None;
+    }
+    let n = os.env_len(key);
+    if n < 0 {
+        ret Option::None;
+    }
+    let value = os.env(key);
+    ret Option::Some(string_from_str(value));
+}
+
+pub fn exit(code: i64)
+    ens false
+    eff { os }
+{
+    os.exit(code);
+}
