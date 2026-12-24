@@ -2630,3 +2630,115 @@ fn main() -> i64 { ret wrap(1, Pt { x: 7 }); }
         "pub generic body calling private method of its own crate must survive DCE for consumers"
     );
 }
+
+#[test]
+fn gate_v8_pkg_regressions() {
+    let td_opaque_arr = TempDir::new("gate_v8_opaque_from_array");
+    two_crate_ws(
+        &td_opaque_arr,
+        r#"
+pub opaque struct Tok { a: [i64; 3] } inv a[0] >= 0
+pub fn mk() -> Tok { ret Tok { a: [1, 2, 3] }; }
+"#,
+        r#"
+use dep::{Tok, mk}
+fn main() -> i64 eff { mem } {
+    let t = mk();
+    let s = slice.from_array(t.a, 0, 3);
+    s[0] = 99;
+    ret s[0];
+}
+"#,
+    );
+    let err = ResolvedWorkspace::load(td_opaque_arr.path()).unwrap_err();
+    assert_eq!(err.code, PkgErrorCode::OpaqueViolation, "got: {err:?}");
+
+    let td_opaque_get = TempDir::new("gate_v8_opaque_slice_get_ok");
+    two_crate_ws(
+        &td_opaque_get,
+        r#"
+pub opaque struct Tok { v: i64 } inv v >= 0
+pub fn get_val(view t: Tok) -> i64 { ret t.v; }
+"#,
+        r#"
+use dep::{Tok, get_val}
+fn read_first(view s: Slice<Tok>) -> i64 req s.len >= 1 {
+    let t = slice.get(s, 0);
+    ret get_val(t);
+}
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    assert!(
+        ResolvedWorkspace::load(td_opaque_get.path()).is_ok(),
+        "slice.get on view Slice<Opaque> must be allowed as Read"
+    );
+
+    let td_iface_dup = TempDir::new("gate_v8_struct_iface_collision");
+    two_crate_ws(
+        &td_iface_dup,
+        r#"
+pub struct T { x: i64 }
+pub iface T { fn f(view self) -> i64; }
+"#,
+        "fn main() -> i64 { ret 0; }\n",
+    );
+    let err = ResolvedWorkspace::load(td_iface_dup.path()).unwrap_err();
+    assert_eq!(err.code, PkgErrorCode::DuplicateSymbol, "got: {err:?}");
+
+    let td_enum_dce = TempDir::new("gate_v8_enum_drop_dce");
+    two_crate_ws(
+        &td_enum_dce,
+        r#"
+pub enum Wrap<T> { One(T), None }
+impl<T> Wrap<T> { fn hid(view self) -> i64 { ret 1; } }
+drop Wrap<T>(own self) { let n = self.hid(); }
+"#,
+        r#"
+use dep::Wrap
+fn main() -> i64 { let w: Wrap<i64> = Wrap::One(1); match w { Wrap::One(v) => { ret v; } Wrap::None => { ret 0; } } }
+"#,
+    );
+    assert!(
+        ResolvedWorkspace::load(td_enum_dce.path()).is_ok(),
+        "generic enum drop calling private method of its own crate must survive DCE"
+    );
+
+    let td_static_iface = TempDir::new("gate_v8_static_iface_call");
+    two_crate_ws(
+        &td_static_iface,
+        r#"
+pub iface Make { fn make() -> Self; }
+pub struct P { x: i64 }
+impl Make for P { fn make() -> P { ret P { x: 42 }; } }
+"#,
+        r#"
+use dep::{Make, P}
+fn main() -> i64 { let p = P::make(); ret p.x; }
+"#,
+    );
+    assert!(
+        ResolvedWorkspace::load(td_static_iface.path()).is_ok(),
+        "cross-crate static iface method call must resolve"
+    );
+
+    let td_pub_collide = TempDir::new("gate_v8_pub_contract_method_collision");
+    two_crate_ws(
+        &td_pub_collide,
+        r#"
+pub struct A { x: i64 }
+struct B { y: i64 }
+impl A { pub fn val(view self) -> i64 { ret self.x; } }
+impl B { fn val(view self) -> i64 { ret self.y; } }
+pub fn f(view a: A) -> i64 ens ret == a.val() { ret a.val(); }
+"#,
+        r#"
+use dep::{A, f}
+fn main() -> i64 { ret f(A { x: 3 }); }
+"#,
+    );
+    assert!(
+        ResolvedWorkspace::load(td_pub_collide.path()).is_ok(),
+        "pub contract calling A.val (pub) must not false-fail because unrelated B.val is private"
+    );
+}

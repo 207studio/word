@@ -343,6 +343,7 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                     let empty = BTreeSet::new();
                     for &idx in indices {
                         let c = &prog.consts[idx];
+                        state.current_crate = c.crate_name.clone();
                         state.visit_type(&c.ty);
                         state.visit_expr(&c.value, &empty);
                     }
@@ -354,6 +355,7 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                     locals.insert("v".to_string());
                     for &idx in indices {
                         let ta = &prog.type_aliases[idx];
+                        state.current_crate = ta.crate_name.clone();
                         state.visit_type(&ta.base);
                         if let Some(r) = &ta.refinement {
                             state.visit_expr(r, &locals);
@@ -365,6 +367,7 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                 if let Some(indices) = enum_index.get(&name) {
                     for &idx in indices {
                         let e = &prog.enums[idx];
+                        state.current_crate = e.crate_name.clone();
                         for v in &e.variants {
                             if let Some(pty) = &v.payload {
                                 state.visit_type(pty);
@@ -378,6 +381,7 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                 if let Some(indices) = drop_index.get(&name) {
                     for &idx in indices {
                         let d = &prog.drops[idx];
+                        state.current_crate = d.crate_name.clone();
                         let mut locals = BTreeSet::from([d.self_name.clone()]);
                         state.visit_stmts(&d.body, &mut locals);
                     }
@@ -387,6 +391,7 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                 if let Some(indices) = iface_index.get(&name) {
                     for &idx in indices {
                         let iface = &prog.ifaces[idx];
+                        state.current_crate = iface.crate_name.clone();
                         for m in &iface.methods {
                             let mut locals = BTreeSet::new();
                             for p in &m.params {

@@ -2279,3 +2279,77 @@ fn test_gate_v7_verify_taint_and_scalar_index_regressions() {
         scalar_stack_ok
     );
 }
+
+#[test]
+fn test_gate_v8_verify_alias_uaf_ens_and_binop_regressions() {
+    let assert_rejected_with = |src: &str, want: &str| {
+        let diags = verify_src(src);
+        assert!(
+            diags.iter().any(|d| d.code == want),
+            "expected {want}, got: {:#?}",
+            diags
+        );
+    };
+    assert_rejected_with(
+        r#"
+        fn bad() -> i64 eff { mem } {
+            let b: [u8; 4] = [0; 4];
+            let a: [Slice<u8>; 1] = [slice.from_array(b, 0, 4)];
+            let s = slice.from_array(a, 0, 1);
+            s[0] = "ro";
+            let t = a[0];
+            if t.len > 0 { t[0] = 65; }
+            ret 0;
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_rejected_with(
+        r#"
+        fn bad() -> i64 eff { mem } {
+            let b: [u8; 4] = [0; 4];
+            let a: [Slice<u8>; 1] = [slice.from_array(b, 0, 4)];
+            let d = slice.from_array(a, 0, 1);
+            let p = mem.alloc(16);
+            let s0 = slice.from_buf(p, 0, 16);
+            s0[0] = 7;
+            a[0] = s0;
+            mem.free(p, 16);
+            let s = d[0];
+            if s.len > 0 { ret s[0] as i64; }
+            ret 0;
+        }
+        "#,
+        "E_USE_AFTER_FREE",
+    );
+
+    assert_rejected_with(
+        r#"
+        fn f(v: i64) -> i64 ens ret == v { ret 0; }
+        "#,
+        "E_POSTCOND_FAIL",
+    );
+
+    let d1_ok = verify_src(
+        r#"
+        fn ok(n: i64) -> i64 req n >= 0 && n <= 10 ens ret >= 0 {
+            let acc: i64 = 0;
+            for i in 0..=n inv acc >= 0 && acc <= i * 2 {
+                if i == 5 { break; }
+                acc = acc + 2;
+            }
+            ret acc;
+        }
+        "#,
+    );
+    assert!(d1_ok.is_empty(), "inclusive loop with inv + break inside if must verify: {:#?}", d1_ok);
+
+    let mut sum = String::from("fn big() -> i64 { ret 1");
+    for _ in 0..80 {
+        sum.push_str(" + 1");
+    }
+    sum.push_str("; }");
+    let big_ok = verify_src(&sum);
+    assert!(big_ok.is_empty(), "80-term left-associative sum must verify without stack overflow: {:#?}", big_ok);
+}

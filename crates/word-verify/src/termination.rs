@@ -35,20 +35,100 @@ impl CallGraph {
         let mut next_scc = 0usize;
 
         let nodes: Vec<String> = adj.keys().cloned().collect();
-        for v in nodes {
-            if !indices.contains_key(&v) {
-                strongconnect(
-                    &v,
-                    &adj,
-                    &mut index,
-                    &mut indices,
-                    &mut lowlink,
-                    &mut on_stack,
-                    &mut stack,
-                    &mut fn_scc_id,
-                    &mut recursive_sccs,
-                    &mut next_scc,
-                );
+        struct Frame {
+            v: String,
+            neighbors: Vec<String>,
+            pos: usize,
+        }
+        for start in nodes {
+            if indices.contains_key(&start) {
+                continue;
+            }
+            let mut call_stack: Vec<Frame> = Vec::new();
+            let enter = |v: String,
+                         adj: &BTreeMap<String, BTreeSet<String>>,
+                         index: &mut usize,
+                         indices: &mut BTreeMap<String, usize>,
+                         lowlink: &mut BTreeMap<String, usize>,
+                         on_stack: &mut BTreeSet<String>,
+                         stack: &mut Vec<String>,
+                         call_stack: &mut Vec<Frame>| {
+                let vi = *index;
+                *index += 1;
+                indices.insert(v.clone(), vi);
+                lowlink.insert(v.clone(), vi);
+                stack.push(v.clone());
+                on_stack.insert(v.clone());
+                let neighbors = adj
+                    .get(&v)
+                    .map(|ns| ns.iter().cloned().collect())
+                    .unwrap_or_default();
+                call_stack.push(Frame { v, neighbors, pos: 0 });
+            };
+            enter(
+                start,
+                &adj,
+                &mut index,
+                &mut indices,
+                &mut lowlink,
+                &mut on_stack,
+                &mut stack,
+                &mut call_stack,
+            );
+            while let Some(frame) = call_stack.last_mut() {
+                if frame.pos < frame.neighbors.len() {
+                    let w = frame.neighbors[frame.pos].clone();
+                    frame.pos += 1;
+                    if !indices.contains_key(&w) {
+                        enter(
+                            w,
+                            &adj,
+                            &mut index,
+                            &mut indices,
+                            &mut lowlink,
+                            &mut on_stack,
+                            &mut stack,
+                            &mut call_stack,
+                        );
+                    } else if on_stack.contains(&w) {
+                        let iw = indices[&w];
+                        let lv = lowlink[&frame.v];
+                        if iw < lv {
+                            lowlink.insert(frame.v.clone(), iw);
+                        }
+                    }
+                } else {
+                    let done = call_stack.pop().unwrap();
+                    let lv = lowlink[&done.v];
+                    if lv == indices[&done.v] {
+                        let scc_id = next_scc;
+                        next_scc += 1;
+                        let mut members = Vec::new();
+                        while let Some(w) = stack.pop() {
+                            on_stack.remove(&w);
+                            fn_scc_id.insert(w.clone(), scc_id);
+                            members.push(w.clone());
+                            if w == done.v {
+                                break;
+                            }
+                        }
+                        let is_rec = members.len() > 1
+                            || (members.len() == 1
+                                && adj
+                                    .get(&members[0])
+                                    .map(|ns| ns.contains(&members[0]))
+                                    .unwrap_or(false));
+                        if is_rec {
+                            recursive_sccs.insert(scc_id);
+                        }
+                    }
+                    if let Some(parent) = call_stack.last() {
+                        let plv = lowlink[&parent.v];
+                        if lv < plv {
+                            lowlink.insert(parent.v.clone(), lv);
+                        }
+                    }
+                }
             }
         }
 
@@ -69,80 +149,6 @@ impl CallGraph {
         match (self.fn_scc_id.get(caller_key), self.fn_scc_id.get(callee_key)) {
             (Some(a), Some(b)) if a == b => self.recursive_sccs.contains(a),
             _ => false,
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn strongconnect(
-    v: &str,
-    adj: &BTreeMap<String, BTreeSet<String>>,
-    index: &mut usize,
-    indices: &mut BTreeMap<String, usize>,
-    lowlink: &mut BTreeMap<String, usize>,
-    on_stack: &mut BTreeSet<String>,
-    stack: &mut Vec<String>,
-    fn_scc_id: &mut BTreeMap<String, usize>,
-    recursive_sccs: &mut BTreeSet<usize>,
-    next_scc: &mut usize,
-) {
-    let v_idx = *index;
-    *index += 1;
-    indices.insert(v.to_string(), v_idx);
-    lowlink.insert(v.to_string(), v_idx);
-    stack.push(v.to_string());
-    on_stack.insert(v.to_string());
-
-    if let Some(neighbors) = adj.get(v) {
-        for w in neighbors {
-            if !indices.contains_key(w) {
-                strongconnect(
-                    w,
-                    adj,
-                    index,
-                    indices,
-                    lowlink,
-                    on_stack,
-                    stack,
-                    fn_scc_id,
-                    recursive_sccs,
-                    next_scc,
-                );
-                let lw = lowlink[w];
-                let lv = lowlink[v];
-                if lw < lv {
-                    lowlink.insert(v.to_string(), lw);
-                }
-            } else if on_stack.contains(w) {
-                let iw = indices[w];
-                let lv = lowlink[v];
-                if iw < lv {
-                    lowlink.insert(v.to_string(), iw);
-                }
-            }
-        }
-    }
-
-    if lowlink[v] == indices[v] {
-        let scc_id = *next_scc;
-        *next_scc += 1;
-        let mut members = Vec::new();
-        while let Some(w) = stack.pop() {
-            on_stack.remove(&w);
-            fn_scc_id.insert(w.clone(), scc_id);
-            members.push(w.clone());
-            if w == v {
-                break;
-            }
-        }
-        let is_rec = members.len() > 1
-            || (members.len() == 1
-                && adj
-                    .get(&members[0])
-                    .map(|ns| ns.contains(&members[0]))
-                    .unwrap_or(false));
-        if is_rec {
-            recursive_sccs.insert(scc_id);
         }
     }
 }

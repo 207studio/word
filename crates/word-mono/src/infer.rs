@@ -255,7 +255,7 @@ impl Mono<'_> {
             let want = self.concretize(pattern, &subst, &goal.crate_name)?;
             let want = Some(want).filter(|t| *t != Type::Infer);
             let typed = match probes[i].take() {
-                Some(t) if t.ty == want => t,
+                Some(t) if t.ty == want || (!t.weak && !self.needs_context(arg)) => t,
                 _ => self.expr(arg, want.as_ref())?,
             };
             let float_literal = typed.weak && typed.ty.as_ref().is_some_and(Type::is_float);

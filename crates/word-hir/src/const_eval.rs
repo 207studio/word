@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use word_ast::ast::{BinOp, ConstDecl, Expr, ExprKind, Program, Type, UnOp};
+use word_ast::ast::{builtin_os_result_enums, BinOp, ConstDecl, Expr, ExprKind, Program, Type, UnOp};
+
+const MAX_EXPR_DEPTH: usize = 128;
+const MAX_CONST_HOPS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstVal {
@@ -60,6 +63,15 @@ impl ConstTable {
     }
 }
 
+struct EvalCtx<'a> {
+    by_key: HashMap<String, &'a ConstDecl>,
+    enums: HashMap<String, HashMap<String, i64>>,
+    enum_discs: HashMap<String, Vec<i64>>,
+    table: ConstTable,
+    visiting: HashSet<String>,
+    failed: HashSet<String>,
+}
+
 pub fn eval_program_consts(program: &Program) -> ConstTable {
     let mut by_key: HashMap<String, &ConstDecl> = HashMap::new();
     let mut keys: Vec<String> = Vec::with_capacity(program.consts.len());
@@ -69,22 +81,47 @@ pub fn eval_program_consts(program: &Program) -> ConstTable {
         by_key.entry(c.name.clone()).or_insert(c);
         keys.push(key);
     }
-    let mut table = ConstTable::default();
-    let mut visiting = HashSet::new();
+    let mut enums: HashMap<String, HashMap<String, i64>> = HashMap::new();
+    let mut enum_discs: HashMap<String, Vec<i64>> = HashMap::new();
+    for e in builtin_os_result_enums().into_iter().chain(program.enums.iter().cloned()) {
+        let mut vmap = HashMap::new();
+        let mut discs = Vec::with_capacity(e.variants.len());
+        for v in &e.variants {
+            if v.payload.is_none() {
+                vmap.insert(v.name.clone(), v.discriminant);
+            }
+            discs.push(v.discriminant);
+        }
+        enums.insert(e.name.clone(), vmap.clone());
+        enum_discs.insert(e.name.clone(), discs.clone());
+        if !e.crate_name.is_empty() && !e.name.contains("::") {
+            let qual = format!("{}::{}", e.crate_name, e.name);
+            enums.insert(qual.clone(), vmap);
+            enum_discs.insert(qual, discs);
+        }
+    }
+    let mut ctx = EvalCtx {
+        by_key,
+        enums,
+        enum_discs,
+        table: ConstTable::default(),
+        visiting: HashSet::new(),
+        failed: HashSet::new(),
+    };
     for key in keys {
-        let _ = eval_named(&key, &by_key, &mut table, &mut visiting, 0);
+        let _ = ctx.eval_named(&key, 0);
     }
     for c in &program.consts {
         let key = const_key(&c.crate_name, &c.name);
-        if let Some(&val) = table.values.get(&key) {
-            table.values.entry(c.name.clone()).or_insert(val);
+        if let Some(&val) = ctx.table.values.get(&key) {
+            ctx.table.values.entry(c.name.clone()).or_insert(val);
             if !c.crate_name.is_empty() && !c.name.contains("::") {
                 let mangled = format!("{}__{}", c.crate_name.replace('-', "_"), c.name);
-                table.values.entry(mangled).or_insert(val);
+                ctx.table.values.entry(mangled).or_insert(val);
             }
         }
     }
-    table
+    ctx.table
 }
 
 fn const_key(crate_name: &str, name: &str) -> String {
@@ -95,120 +132,208 @@ fn const_key(crate_name: &str, name: &str) -> String {
     }
 }
 
-fn lookup_decl<'a>(
-    crate_name: &str,
-    name: &str,
-    by_key: &HashMap<String, &'a ConstDecl>,
-) -> Option<(String, &'a ConstDecl)> {
-    if !crate_name.is_empty() && !name.contains("::") {
-        let qual = format!("{}::{}", crate_name, name);
-        if let Some(&d) = by_key.get(&qual) {
-            return Some((qual, d));
-        }
-        let mangled = format!("{}__{}", crate_name.replace('-', "_"), name);
-        if let Some(&d) = by_key.get(&mangled) {
-            return Some((const_key(&d.crate_name, &d.name), d));
-        }
+fn round_float(ty: &Type, val: f64) -> u64 {
+    if matches!(ty, Type::F32) {
+        ((val as f32) as f64).to_bits()
+    } else {
+        val.to_bits()
     }
-    if let Some(&d) = by_key.get(name) {
-        return Some((const_key(&d.crate_name, &d.name), d));
-    }
-    if name.contains("::") {
-        let mangled = name.replace("::", "__");
-        if let Some(&d) = by_key.get(&mangled) {
-            return Some((const_key(&d.crate_name, &d.name), d));
-        }
-    }
-    None
 }
 
-fn eval_named(
-    key: &str,
-    by_key: &HashMap<String, &ConstDecl>,
-    table: &mut ConstTable,
-    visiting: &mut HashSet<String>,
-    depth: usize,
-) -> Option<ConstVal> {
-    if let Some(&v) = table.values.get(key) {
-        return Some(v);
+fn const_fits(n: i128, ty: &Type) -> bool {
+    if ty.is_integer() {
+        ty.int_bounds().is_some_and(|(lo, hi)| (lo..=hi).contains(&n))
+    } else {
+        (i64::MIN as i128..=i64::MAX as i128).contains(&n)
     }
-    if depth > 64 || !visiting.insert(key.to_string()) {
-        return None;
-    }
-    let decl = *by_key.get(key)?;
-    let val = eval_expr(&decl.crate_name, &decl.value, by_key, table, visiting, depth + 1);
-    visiting.remove(key);
-    if let Some(v) = val {
-        table.values.insert(key.to_string(), v);
-    }
-    val
 }
 
-fn eval_expr(
-    crate_name: &str,
-    expr: &Expr,
-    by_key: &HashMap<String, &ConstDecl>,
-    table: &mut ConstTable,
-    visiting: &mut HashSet<String>,
-    depth: usize,
-) -> Option<ConstVal> {
-    if depth > 64 {
-        return None;
-    }
-    match &expr.kind {
-        ExprKind::Int(n) => Some(ConstVal::Int(*n as i128)),
-        ExprKind::Bool(b) => Some(ConstVal::Bool(*b)),
-        ExprKind::Float(bits) => Some(ConstVal::Float(*bits)),
-        ExprKind::Var(name) => {
-            let (k, _) = lookup_decl(crate_name, name, by_key)?;
-            eval_named(&k, by_key, table, visiting, depth + 1)
+impl<'a> EvalCtx<'a> {
+    fn lookup_decl(&self, crate_name: &str, name: &str) -> Option<(String, &'a ConstDecl)> {
+        if !crate_name.is_empty() && !name.contains("::") {
+            let qual = format!("{}::{}", crate_name, name);
+            if let Some(&d) = self.by_key.get(&qual) {
+                return Some((qual, d));
+            }
+            let mangled = format!("{}__{}", crate_name.replace('-', "_"), name);
+            if let Some(&d) = self.by_key.get(&mangled) {
+                return Some((const_key(&d.crate_name, &d.name), d));
+            }
         }
-        ExprKind::UnOp(UnOp::Neg, x) => match eval_expr(crate_name, x, by_key, table, visiting, depth + 1)? {
-            ConstVal::Int(n) => n.checked_neg().map(ConstVal::Int),
+        if let Some(&d) = self.by_key.get(name) {
+            return Some((const_key(&d.crate_name, &d.name), d));
+        }
+        if name.contains("::") {
+            let mangled = name.replace("::", "__");
+            if let Some(&d) = self.by_key.get(&mangled) {
+                return Some((const_key(&d.crate_name, &d.name), d));
+            }
+        }
+        None
+    }
+
+    fn eval_named(&mut self, key: &str, hops: usize) -> Option<ConstVal> {
+        if let Some(&v) = self.table.values.get(key) {
+            return Some(v);
+        }
+        if self.failed.contains(key) || hops > MAX_CONST_HOPS || !self.visiting.insert(key.to_string()) {
+            return None;
+        }
+        let decl = *self.by_key.get(key)?;
+        let raw = self.eval_expr(&decl.crate_name, &decl.value, &decl.ty, &decl.ty, 0, hops);
+        self.visiting.remove(key);
+        let checked = raw.and_then(|v| match (&decl.ty, v) {
+            (Type::Bool, ConstVal::Bool(_)) => Some(v),
+            (ty, ConstVal::Float(bits)) if ty.is_float() => {
+                Some(ConstVal::Float(round_float(ty, f64::from_bits(bits))))
+            }
+            (ty, ConstVal::Int(n)) if ty.is_integer() => {
+                let (lo, hi) = ty.int_bounds()?;
+                (lo..=hi).contains(&n).then_some(v)
+            }
+            (Type::Enum(ename), ConstVal::Int(n)) => {
+                let qual = const_key(&decl.crate_name, ename);
+                let discs = self.enum_discs.get(&qual).or_else(|| self.enum_discs.get(ename))?;
+                discs.iter().any(|d| *d as i128 == n).then_some(v)
+            }
             _ => None,
-        },
-        ExprKind::UnOp(UnOp::Not, x) => match eval_expr(crate_name, x, by_key, table, visiting, depth + 1)? {
-            ConstVal::Bool(b) => Some(ConstVal::Bool(!b)),
-            _ => None,
-        },
-        ExprKind::Cast(x, to) => match eval_expr(crate_name, x, by_key, table, visiting, depth + 1)? {
-            ConstVal::Int(n) if to.is_integer() => {
+        });
+        if let Some(v) = checked {
+            self.table.values.insert(key.to_string(), v);
+        } else {
+            self.failed.insert(key.to_string());
+        }
+        checked
+    }
+
+    fn eval_expr(
+        &mut self,
+        crate_name: &str,
+        expr: &Expr,
+        owner_ty: &Type,
+        want: &Type,
+        depth: usize,
+        hops: usize,
+    ) -> Option<ConstVal> {
+        if depth > MAX_EXPR_DEPTH {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Int(n) => Some(ConstVal::Int(*n as i128)),
+            ExprKind::Bool(b) => Some(ConstVal::Bool(*b)),
+            ExprKind::Float(bits) => Some(ConstVal::Float(round_float(want, f64::from_bits(*bits)))),
+            ExprKind::EnumVariant { enum_name, variant, payload, .. } => {
+                if payload.is_some() {
+                    return None;
+                }
+                let qual = const_key(crate_name, enum_name);
+                let disc = self
+                    .enums
+                    .get(&qual)
+                    .or_else(|| self.enums.get(enum_name))
+                    .and_then(|m| m.get(variant))?;
+                Some(ConstVal::Int(*disc as i128))
+            }
+            ExprKind::Var(name) => {
+                let (k, _) = self.lookup_decl(crate_name, name)?;
+                self.eval_named(&k, hops + 1)
+            }
+            ExprKind::UnOp(UnOp::Neg, x) => {
+                match self.eval_expr(crate_name, x, owner_ty, want, depth + 1, hops)? {
+                    ConstVal::Float(bits) => Some(ConstVal::Float((-f64::from_bits(bits)).to_bits())),
+                    ConstVal::Int(n) => n.checked_neg().filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int),
+                    _ => None,
+                }
+            }
+            ExprKind::UnOp(UnOp::Not, x) => {
+                match self.eval_expr(crate_name, x, owner_ty, want, depth + 1, hops)? {
+                    ConstVal::Bool(b) => Some(ConstVal::Bool(!b)),
+                    _ => None,
+                }
+            }
+            ExprKind::Cast(x, to) => {
+                let v = self.eval_expr(crate_name, x, owner_ty, to, depth + 1, hops)?;
+                if to.is_float() {
+                    let f = match v {
+                        ConstVal::Int(n) => n as f64,
+                        ConstVal::Float(bits) => f64::from_bits(bits),
+                        ConstVal::Bool(_) => return None,
+                    };
+                    return Some(ConstVal::Float(round_float(to, f)));
+                }
                 let (lo, hi) = to.int_bounds()?;
-                (n >= lo && n <= hi).then_some(ConstVal::Int(n))
+                let from_float = matches!(v, ConstVal::Float(_));
+                let n = match v {
+                    ConstVal::Int(n) => n,
+                    ConstVal::Bool(b) => i128::from(b),
+                    ConstVal::Float(bits) => (f64::from_bits(bits) as i128).clamp(lo, hi),
+                };
+                if (lo..=hi).contains(&n) && !(from_float && n > i64::MAX as i128) {
+                    Some(ConstVal::Int(n))
+                } else {
+                    None
+                }
             }
-            ConstVal::Bool(b) if to.is_integer() => Some(ConstVal::Int(if b { 1 } else { 0 })),
+            ExprKind::BinOp(op, l, r) => {
+                let lv = self.eval_expr(crate_name, l, owner_ty, want, depth + 1, hops)?;
+                let rv = self.eval_expr(crate_name, r, owner_ty, want, depth + 1, hops)?;
+                match (op, lv, rv) {
+                    (BinOp::Add, ConstVal::Float(a), ConstVal::Float(b)) => {
+                        Some(ConstVal::Float(round_float(want, f64::from_bits(a) + f64::from_bits(b))))
+                    }
+                    (BinOp::Sub, ConstVal::Float(a), ConstVal::Float(b)) => {
+                        Some(ConstVal::Float(round_float(want, f64::from_bits(a) - f64::from_bits(b))))
+                    }
+                    (BinOp::Mul, ConstVal::Float(a), ConstVal::Float(b)) => {
+                        Some(ConstVal::Float(round_float(want, f64::from_bits(a) * f64::from_bits(b))))
+                    }
+                    (BinOp::Div, ConstVal::Float(a), ConstVal::Float(b)) => {
+                        Some(ConstVal::Float(round_float(want, f64::from_bits(a) / f64::from_bits(b))))
+                    }
+                    (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => {
+                        a.checked_add(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
+                    }
+                    (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => {
+                        a.checked_sub(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
+                    }
+                    (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => {
+                        a.checked_mul(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
+                    }
+                    (BinOp::Div, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => {
+                        a.checked_div(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
+                    }
+                    (BinOp::Mod, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => {
+                        a.checked_rem(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
+                    }
+                    (BinOp::BitAnd, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a & b)),
+                    (BinOp::BitOr, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a | b)),
+                    (BinOp::BitXor, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a ^ b)),
+                    (BinOp::Shl, ConstVal::Int(a), ConstVal::Int(b)) if (0..64).contains(&b) => {
+                        let res = if owner_ty.int_bounds().is_some_and(|(_, hi)| hi > i64::MAX as i128) {
+                            (a as u64).wrapping_shl(b as u32) as i128
+                        } else {
+                            (a as i64).wrapping_shl(b as u32) as i128
+                        };
+                        Some(ConstVal::Int(res))
+                    }
+                    (BinOp::Shr, ConstVal::Int(a), ConstVal::Int(b)) if (0..64).contains(&b) => {
+                        Some(ConstVal::Int(a >> (b as u32)))
+                    }
+                    (BinOp::Eq, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a == b)),
+                    (BinOp::Ne, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a != b)),
+                    (BinOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a < b)),
+                    (BinOp::Le, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a <= b)),
+                    (BinOp::Gt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a > b)),
+                    (BinOp::Ge, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a >= b)),
+                    (BinOp::Eq, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a == b)),
+                    (BinOp::Ne, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a != b)),
+                    (BinOp::And, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a && b)),
+                    (BinOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a || b)),
+                    _ => None,
+                }
+            }
             _ => None,
-        },
-        ExprKind::BinOp(op, l, r) => {
-            let lv = eval_expr(crate_name, l, by_key, table, visiting, depth + 1)?;
-            let rv = eval_expr(crate_name, r, by_key, table, visiting, depth + 1)?;
-            match (op, lv, rv) {
-                (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => a.checked_add(b).map(ConstVal::Int),
-                (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => a.checked_sub(b).map(ConstVal::Int),
-                (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => a.checked_mul(b).map(ConstVal::Int),
-                (BinOp::Div, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => a.checked_div(b).map(ConstVal::Int),
-                (BinOp::Mod, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => a.checked_rem(b).map(ConstVal::Int),
-                (BinOp::BitAnd, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a & b)),
-                (BinOp::BitOr, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a | b)),
-                (BinOp::BitXor, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a ^ b)),
-                (BinOp::Shl, ConstVal::Int(a), ConstVal::Int(b)) if (0..64).contains(&b) => {
-                    Some(ConstVal::Int((a as i64).wrapping_shl(b as u32) as i128))
-                }
-                (BinOp::Shr, ConstVal::Int(a), ConstVal::Int(b)) if (0..64).contains(&b) => {
-                    Some(ConstVal::Int((a as i64).wrapping_shr(b as u32) as i128))
-                }
-                (BinOp::Eq, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a == b)),
-                (BinOp::Ne, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a != b)),
-                (BinOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a < b)),
-                (BinOp::Le, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a <= b)),
-                (BinOp::Gt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a > b)),
-                (BinOp::Ge, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a >= b)),
-                (BinOp::And, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a && b)),
-                (BinOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a || b)),
-                _ => None,
-            }
         }
-        _ => None,
     }
 }
 

@@ -1517,57 +1517,39 @@ mod tests {
         let StmtKind::If { then_body: peeled, .. } = &then_body[3].kind else {
             panic!("expected peeled If for first inclusive for");
         };
-        assert_eq!(peeled.len(), 1);
-        match &peeled[0].kind {
-            StmtKind::Match { arms, .. } => {
-                assert_eq!(arms.len(), 2);
-                // Break arm sets __for_broke_0 = true and does NOT execute trailing `sum = sum + x`
-                assert_eq!(arms[0].body.len(), 1);
+        assert_eq!(peeled.len(), 2);
+        assert!(matches!(
+            &peeled[0].kind,
+            StmtKind::Let { name, value, .. }
+                if name == "__for_peel_0" && matches!(value.kind, ExprKind::Int(1))
+        ));
+        match &peeled[1].kind {
+            StmtKind::While { body, .. } => {
+                assert_eq!(body.len(), 3);
                 assert!(matches!(
-                    &arms[0].body[0].kind,
+                    &body[0].kind,
                     StmtKind::Assign { name, value }
-                        if name == "__for_broke_0" && matches!(value.kind, ExprKind::Bool(true))
+                        if name == "__for_peel_0" && matches!(value.kind, ExprKind::Int(0))
                 ));
-                // Value arm binds `let x = 1` and executes `sum = sum + x`
-                assert_eq!(arms[1].body.len(), 2);
-                assert!(matches!(
-                    &arms[1].body[0].kind,
-                    StmtKind::Let { name, value, .. }
-                        if name == "x" && matches!(value.kind, ExprKind::Int(1))
-                ));
-                assert!(matches!(
-                    &arms[1].body[1].kind,
-                    StmtKind::Assign { name, .. } if name == "sum"
-                ));
+                assert!(matches!(&body[1].kind, StmtKind::LetMatch { name, .. } if name == "x"));
+                assert!(matches!(&body[2].kind, StmtKind::Assign { name, .. } if name == "sum"));
             }
-            other => panic!("expected peeled LetMatch lowered to Match, got {:?}", other),
+            other => panic!("expected one-shot peel while loop, got {:?}", other),
         }
 
-        // Second loop (no trailing statement after LetMatch):
-        // body[4] = __for_start_1, body[5] = __for_end_1, body[6] = guard If
         let StmtKind::If { then_body: then2, .. } = &prog.functions[0].body[6].kind else {
             panic!("expected guard If for second inclusive for");
         };
         let StmtKind::If { then_body: peeled2, .. } = &then2[3].kind else {
             panic!("expected peeled If for second inclusive for");
         };
-        assert_eq!(peeled2.len(), 1);
-        match &peeled2[0].kind {
-            StmtKind::Match { arms, .. } => {
-                assert_eq!(arms.len(), 2);
-                assert_eq!(arms[0].body.len(), 1);
-                assert!(matches!(
-                    &arms[0].body[0].kind,
-                    StmtKind::Assign { name, .. } if name == "__for_broke_1"
-                ));
-                assert_eq!(arms[1].body.len(), 1);
-                assert!(matches!(
-                    &arms[1].body[0].kind,
-                    StmtKind::Let { name, value, .. }
-                        if name == "y" && matches!(value.kind, ExprKind::Int(1))
-                ));
+        assert_eq!(peeled2.len(), 2);
+        match &peeled2[1].kind {
+            StmtKind::While { body, .. } => {
+                assert_eq!(body.len(), 2);
+                assert!(matches!(&body[1].kind, StmtKind::LetMatch { name, .. } if name == "y"));
             }
-            other => panic!("expected peeled LetMatch lowered to Match, got {:?}", other),
+            other => panic!("expected one-shot peel while loop, got {:?}", other),
         }
     }
 }
@@ -2243,5 +2225,77 @@ mod forward_decl_tests {
         .expect("for ..= with break in if-expr must parse");
         let body_src = format!("{:?}", break_in_ifexpr.functions[0].body);
         assert!(body_src.contains("__for_broke_0"), "must use break-aware peeled loop: {body_src}");
+    }
+
+    #[test]
+    fn gate_v8_ast_regressions() {
+        let mut c3 = parse(
+            "enum Option<T> { Some(T), None }\n\
+             struct Bx<T> { v: Option<T>, k: T }\n\
+             fn main() -> i64 { let b = Bx { v: .Some(4), k: 1 }; match b.v { .Some(q) => { ret q; } .None => { ret 0; } } }",
+        )
+        .expect("c3 must parse");
+        crate::resolve_surface(&mut c3).expect("c3 contextual variant on bare generic struct must resolve");
+        let c3_src = format!("{:?}", c3.functions[0].body);
+        assert!(c3_src.contains("Option") && !c3_src.contains("TypeParam(\"T\")"), "got: {c3_src}");
+
+        let mut c_def = parse(
+            "enum Color { Red, Green }\n\
+             const C: Color = .Green;\n\
+             struct S { m: Color = .Green, n: i64 = if true { 1 } else { 2 } }\n\
+             fn main() -> i64 { let s = S {}; ret s.n; }",
+        )
+        .expect("contextual const and struct defaults must parse");
+        crate::resolve_surface(&mut c_def).expect("const and struct defaults must resolve");
+        assert!(c_def.consts[0].value.to_source().contains("Color::Green"));
+        assert!(c_def.structs[0].defaults[0].as_ref().unwrap().to_source().contains("Color::Green"));
+
+        let mut m8 = parse(
+            "struct P { x: i64 }\n\
+             iface Two<T> { fn two(view self, a: T, b: i64) -> T; }\n\
+             impl<T> Two<T> for P { fn two(view self, a: T, b: i64) -> T { ret a; } }\n\
+             fn g2<U, A: Two<U>>(view t: A, x: U, y: U) -> U { let z = x; ret t.two(z, if true { z = y; 1 } else { 2 }); }",
+        )
+        .expect("m8 must parse");
+        crate::resolve_surface(&mut m8).expect("m8 must resolve");
+        let g2_fn = m8.functions.iter().find(|f| f.name == "g2").unwrap();
+        let g2_dbg = format!("{:?}", g2_fn.body);
+        assert!(g2_dbg.contains("__eval_"), "unbounded generic non-mutated owned arg must hoist LTR: {g2_dbg}");
+
+        let h1 = parse(
+            "enum Maybe { Just(i64), Nothing }\n\
+             fn mk(x: i64) -> Maybe { ret Maybe::Just(x); }\n\
+             fn f() -> i64 {\n\
+                 let last: i64 = 0;\n\
+                 for i in 0..=2 inv last >= 0 {\n\
+                     let v = match mk(i) { Maybe::Just(i) => i, Maybe::Nothing => { break } };\n\
+                     last = i + v;\n\
+                 }\n\
+                 ret last;\n\
+             }",
+        )
+        .expect("h1 peeled for ..= with LetMatch break must parse");
+        let h1_dbg = format!("{:?}", h1.functions[1].body);
+        assert!(h1_dbg.contains("__for_peel_"), "must use guarded one-shot while without arm splice: {h1_dbg}");
+
+        let t1 = parse(
+            "fn f(z: bool, a: bool, b: bool) -> i64 {\n\
+                 let r = if z { if a { if b { ret 1; } else { ret 2; } } else { 5 } } else { 6 };\n\
+                 ret r;\n\
+             }",
+        )
+        .expect("nested diverging if tail promotion must parse");
+        assert!(matches!(t1.functions[0].body[0].kind, StmtKind::LetMatch { .. }));
+
+        let mut deep_match = String::from("fn f() -> i64 {\n");
+        for _ in 0..160 {
+            deep_match.push_str("match 1 { _ => ");
+        }
+        deep_match.push_str("ret 0;");
+        for _ in 0..160 {
+            deep_match.push_str(" }");
+        }
+        deep_match.push_str("\n}");
+        assert!(parse(&deep_match).is_err(), "deep non-braced match arms must hit depth cap cleanly");
     }
 }

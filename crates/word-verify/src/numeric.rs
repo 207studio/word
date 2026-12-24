@@ -450,6 +450,18 @@ impl<'a> Verifier<'a> {
     ) -> ExprInfo {
         let li = self.verify_expr_info(f, l, st);
         let ri = self.verify_expr_info(f, r, st);
+        self.verify_binop_evaluated(f, st, op, expr, (li, l), (ri, r))
+    }
+
+    pub(crate) fn verify_binop_evaluated(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        op: BinOp,
+        expr: &Expr,
+        (li, l): (ExprInfo, &Expr),
+        (ri, r): (ExprInfo, &Expr),
+    ) -> ExprInfo {
         if li.ty.as_ref().is_some_and(Type::is_float) || ri.ty.as_ref().is_some_and(Type::is_float) {
             return self.float_binop(f, st, op, expr, (&li, l), (&ri, r));
         }

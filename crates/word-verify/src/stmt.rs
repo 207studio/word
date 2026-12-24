@@ -5,7 +5,7 @@ use crate::borrow;
 use crate::old::{bind_old, rewrite_old};
 use crate::cap::fn_canonical_key;
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
-use crate::summary::{field_path, stmts_contain_break};
+use crate::summary::{field_path, place_root_var, stmts_contain_break};
 use crate::Verifier;
 
 impl<'a> Verifier<'a> {
@@ -395,6 +395,17 @@ impl<'a> Verifier<'a> {
                 st.stack_slices.insert(name.to_string());
             } else {
                 st.stack_slices.remove(name);
+            }
+            if let ExprKind::Call { callee, args, .. } = &value.kind {
+                if callee == "slice.from_array" {
+                    if let Some(arg0) = args.first() {
+                        if let Some(fp) = field_path(arg0) {
+                            st.record_array_slice_alias(&fp, name);
+                        } else if let Some(root) = place_root_var(arg0) {
+                            st.record_array_slice_alias(root, name);
+                        }
+                    }
+                }
             }
         } else if matches!(eff_ty, Type::Enum(_) | Type::Array(_, _) | Type::NamedArray(_, _))
             || self.is_generic_enum(&eff_ty)
@@ -1257,6 +1268,17 @@ impl<'a> Verifier<'a> {
                         } else {
                             st.stack_slices.remove(name);
                         }
+                        if let ExprKind::Call { callee, args, .. } = &value.kind {
+                            if callee == "slice.from_array" {
+                                if let Some(arg0) = args.first() {
+                                    if let Some(fp) = field_path(arg0) {
+                                        st.record_array_slice_alias(&fp, name);
+                                    } else if let Some(root) = place_root_var(arg0) {
+                                        st.record_array_slice_alias(root, name);
+                                    }
+                                }
+                            }
+                        }
                     }
                     Some(Type::Struct(sname)) => {
                         self.bind_struct_value_ssa(f, st, name, sname, value, &val_info);
@@ -1334,6 +1356,13 @@ impl<'a> Verifier<'a> {
                         } else {
                             st.stack_slices.remove(name);
                         }
+                        st.propagate_alias_taint(
+                            name,
+                            val_info.is_view || !val_info.ro_struct_fields.is_empty(),
+                            val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty(),
+                            &val_info.buf_origins,
+                            val_info.is_freed_slice,
+                        );
                     }
                     Some(ty) => self.assume_range_for_type(st, ty, &ssa),
                     None => st.assume_i64_range(&ssa),
@@ -1596,6 +1625,13 @@ impl<'a> Verifier<'a> {
                         } else {
                             st.stack_slices.remove(&full_path);
                         }
+                        st.propagate_alias_taint(
+                            &full_path,
+                            val_info.is_view || !val_info.ro_struct_fields.is_empty(),
+                            val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty(),
+                            &val_info.buf_origins,
+                            val_info.is_freed_slice,
+                        );
                     }
                     Some(fty) => self.assume_range_for_type(st, fty, &ssa),
                     None => st.assume_i64_range(&ssa),
@@ -1651,7 +1687,9 @@ impl<'a> Verifier<'a> {
                             );
                         }
                         self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
-                        if val_info.is_view || !val_info.ro_struct_fields.is_empty() {
+                        let writes_ro = val_info.is_view || !val_info.ro_struct_fields.is_empty();
+                        let writes_stack = val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty();
+                        if writes_ro {
                             st.ro_enum_vars.insert(array.clone());
                         }
                         if !val_info.buf_origins.is_empty() {
@@ -1663,7 +1701,7 @@ impl<'a> Verifier<'a> {
                         if val_info.is_freed_slice {
                             st.freed_slices.insert(array.clone());
                         }
-                        if val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty() {
+                        if writes_stack {
                             st.stack_slices.insert(array.clone());
                             if f.params.iter().any(|p| p.name == *array) {
                                 self.emit_fn_diag(
@@ -1680,6 +1718,13 @@ impl<'a> Verifier<'a> {
                                 );
                             }
                         }
+                        st.propagate_alias_taint(
+                            array,
+                            writes_ro,
+                            writes_stack,
+                            &val_info.buf_origins,
+                            val_info.is_freed_slice,
+                        );
                     }
                     Some(Type::Slice(elem_ty)) => {
                         if st.is_slice_freed(array) {
@@ -1882,9 +1927,10 @@ impl<'a> Verifier<'a> {
                         if let Some(ref cf) = cond_form {
                             then_branch.push(cf.clone());
                         }
+                        let keep_inner_or = or_count < 4;
                         then_branch.extend(
                             then_st.path_conds.iter().skip(pre_path_len)
-                                .filter(|f| !matches!(f, Formula::Or(_)))
+                                .filter(|f| keep_inner_or || !matches!(f, Formula::Or(_)))
                                 .cloned()
                         );
                         let mut else_branch = Vec::new();
@@ -1896,7 +1942,7 @@ impl<'a> Verifier<'a> {
                         }
                         else_branch.extend(
                             else_st.path_conds.iter().skip(pre_path_len)
-                                .filter(|f| !matches!(f, Formula::Or(_)))
+                                .filter(|f| keep_inner_or || !matches!(f, Formula::Or(_)))
                                 .cloned()
                         );
                         st.path_conds.push(Formula::Or(vec![
@@ -2525,6 +2571,12 @@ impl<'a> Verifier<'a> {
                             st.mark_buf_freed(fb);
                         }
                     }
+                    for (ak, peers) in &br.array_slice_aliases {
+                        st.array_slice_aliases
+                            .entry(ak.clone())
+                            .or_default()
+                            .extend(peers.iter().cloned());
+                    }
                 }
 
                 // Propagate view ownership, slice origins, and freed buffers from loop body!
@@ -2566,6 +2618,12 @@ impl<'a> Verifier<'a> {
                     if st.var_types.contains_key(b) || st.buf_caps.contains_key(b) {
                         st.mark_buf_freed(b);
                     }
+                }
+                for (ak, peers) in &body_st.array_slice_aliases {
+                    st.array_slice_aliases
+                        .entry(ak.clone())
+                        .or_default()
+                        .extend(peers.iter().cloned());
                 }
 
                 st.proven_obligations += body_st.proven_obligations - st.proven_obligations;
@@ -3252,6 +3310,7 @@ impl<'a> Verifier<'a> {
                     }
 
                     st.var_types.insert("ret".to_string(), fn_ret_ty.clone());
+                    let has_v_param = f.params.iter().any(|p| p.name == "v");
                     let entry_subst: HashMap<String, LinExpr> = self
                         .entry_ssa
                         .iter()
@@ -3261,6 +3320,21 @@ impl<'a> Verifier<'a> {
                         let mut old_paths = Vec::new();
                         let rewritten = rewrite_old(ens, &mut old_paths);
                         let mut ens_subst = subst.clone();
+                        if has_v_param {
+                            ens_subst.remove("v");
+                            ens_subst.remove("v.len");
+                            ens_subst.retain(|k, _| !k.starts_with("v."));
+                            if let Some(vp) = f.params.iter().find(|p| p.name == "v") {
+                                if vp.ownership != Ownership::Inout
+                                    && !matches!(vp.ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_))
+                                {
+                                    ens_subst.insert("v".to_string(), LinExpr::var("v"));
+                                    if matches!(vp.ty, Type::Slice(_)) {
+                                        ens_subst.insert("v.len".to_string(), LinExpr::var("v.len"));
+                                    }
+                                }
+                            }
+                        }
                         for path in &old_paths {
                             let val = if let Some((_, expanded)) =
                                 self.resolve_model_path(st, Some(&fn_ret_ty), path, *span)

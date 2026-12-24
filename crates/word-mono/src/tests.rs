@@ -705,3 +705,50 @@ fn gate_v7_mono_regressions() {
     );
     let _ = check(&trans_branch);
 }
+
+#[test]
+fn gate_v8_mono_regressions() {
+    let dead_branch_res = parse(
+        "resource Lock[Open, Closed]\n\
+         fn id<T>(x: T) -> T { ret x; }\n\
+         fn f(c: bool) -> i64 {\n\
+             let own l: Lock@Open = new Lock@Open;\n\
+             if c { transition l -> Closed; consume l; ret 0; } else { let _ = id(1); }\n\
+             transition l -> Closed;\n\
+             consume l;\n\
+             ret 1;\n\
+         }",
+    );
+    let _ = check(&dead_branch_res);
+
+    let u8_let_in_generic = parse(
+        "fn first<T>(x: T) -> T { let y = x; ret y; }\n\
+         fn main() -> i64 { let a: [u8; 2] = [3, 4]; let v: u8 = first(a[0]); ret v as i64; }",
+    );
+    let mono = check(&u8_let_in_generic);
+    let f = mono.functions.iter().find(|f| f.name == "first__u8").unwrap();
+    assert!(
+        matches!(&f.body[0].kind, word_ast::ast::StmtKind::Let { ty: word_ast::ast::Type::U8, .. }),
+        "inferred let in generic body must emit concrete u8: {:?}",
+        f.body[0].kind
+    );
+
+    let mut nested = String::from(
+        "enum E { A, B }\nfn id<T>(x: T) -> T { ret x; }\nfn main() -> i64 {\nlet e = E::A;\n",
+    );
+    for i in 0..16 {
+        nested.push_str(&format!("let x{i} = match e {{ E::A => {{ "));
+    }
+    nested.push_str("id(0)");
+    for i in (0..16).rev() {
+        nested.push_str(&format!(" }} E::B => {{ 0 }} }}; x{i} "));
+    }
+    nested.push_str(";\nret 0;\n}");
+    let t0 = std::time::Instant::now();
+    let _ = check(&parse(&nested));
+    assert!(
+        t0.elapsed().as_secs() < 2,
+        "nested let-match weak inference must not blow up exponentially (took {:?})",
+        t0.elapsed()
+    );
+}

@@ -2321,7 +2321,17 @@ fn cmd_ws_audit(args: &[String]) {
             .extern_fns
             .extend(rc.own_program.extern_fns.clone());
     }
-    let _ = word_ast::resolve_surface(&mut combined);
+    if let Err(e) = word_ast::resolve_surface(&mut combined) {
+        if agent_fmt {
+            println!(
+                "{{\"command\": \"ws audit\", \"ok\": false, \"diagnostics\": [{{\"code\": \"E_PARSE\", \"message\": {}}}]}}",
+                json_str(&e)
+            );
+        } else {
+            eprintln!("[E_PARSE] {}", e);
+        }
+        process::exit(2);
+    }
 
     let report = audit_program_effects_sealed(&combined, &budgets, &sealed_sets(&ws));
     let raw_mem_crates: Vec<&str> = report.raw_mem_crates.iter().map(String::as_str).collect();

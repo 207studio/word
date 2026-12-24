@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::ast::*;
 use crate::lexer::{Token, TokenKind};
 
-const MAX_PARSE_DEPTH: usize = 64;
+const MAX_PARSE_DEPTH: usize = 48;
+const MAX_STMT_DEPTH: usize = 32;
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -21,6 +22,7 @@ pub struct Parser {
     allow_implies: bool,
     self_ty: Option<Type>,
     depth: usize,
+    stmt_depth: usize,
 }
 
 impl Parser {
@@ -50,6 +52,7 @@ impl Parser {
             allow_implies: true,
             self_ty: None,
             depth: 0,
+            stmt_depth: 0,
         }
     }
 
@@ -89,6 +92,7 @@ impl Parser {
             allow_implies: true,
             self_ty: None,
             depth: 0,
+            stmt_depth: 0,
         }
     }
 
@@ -287,6 +291,23 @@ impl Parser {
     }
 
     fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn enter_stmt_depth(&mut self, span: Span) -> Result<(), String> {
+        if self.stmt_depth >= MAX_STMT_DEPTH || self.depth >= MAX_PARSE_DEPTH {
+            return Err(format!(
+                "line {}:{}: nesting depth exceeds maximum limit ({})",
+                span.line, span.col, MAX_STMT_DEPTH
+            ));
+        }
+        self.stmt_depth += 1;
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_stmt_depth(&mut self) {
+        self.stmt_depth = self.stmt_depth.saturating_sub(1);
         self.depth = self.depth.saturating_sub(1);
     }
 
@@ -1703,7 +1724,7 @@ impl Parser {
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
         let lbrace = self.expect(TokenKind::LBrace)?;
-        self.enter_depth(lbrace.span)?;
+        self.enter_stmt_depth(lbrace.span)?;
         let res = (|| {
             let mut stmts = Vec::new();
             while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
@@ -1715,7 +1736,7 @@ impl Parser {
             self.expect(TokenKind::RBrace)?;
             Ok(stmts)
         })();
-        self.leave_depth();
+        self.leave_stmt_depth();
         res
     }
 
@@ -2049,7 +2070,10 @@ impl Parser {
                     let body = if self.peek().kind == TokenKind::LBrace {
                         self.parse_block()?
                     } else {
-                        let stmts = self.parse_stmts()?;
+                        self.enter_stmt_depth(span)?;
+                        let res = self.parse_stmts();
+                        self.leave_stmt_depth();
+                        let stmts = res?;
                         self.eat_optional_semi();
                         stmts
                     };
@@ -2250,6 +2274,7 @@ impl Parser {
                         };
                         let mut loop_body = rewrite_loop_break(&body, &broke_var);
                         loop_body.push(inc_stmt);
+                        let peel_invs = invariants.clone();
                         let while_stmt = Stmt {
                             kind: StmtKind::While {
                                 cond: while_cond,
@@ -2259,7 +2284,9 @@ impl Parser {
                             },
                             span,
                         };
-                        let peeled_body = if contains_direct_break_in_expr(&body) {
+                        let peeled_body = if contains_direct_break_in_expr(&body)
+                            || contains_let_match_break(&body)
+                        {
                             let peel_var = format!("__for_peel_{}", idx);
                             let peel_ref = Expr {
                                 kind: ExprKind::Var(peel_var.clone()),
@@ -2277,6 +2304,52 @@ impl Parser {
                                 span,
                             });
                             wbody.extend(body.clone());
+                            let mut peel_while_invs = vec![
+                                Expr {
+                                    kind: ExprKind::BinOp(
+                                        BinOp::Ge,
+                                        Box::new(peel_ref.clone()),
+                                        Box::new(Expr {
+                                            kind: ExprKind::Int(0),
+                                            span,
+                                        }),
+                                    ),
+                                    span,
+                                },
+                                Expr {
+                                    kind: ExprKind::BinOp(
+                                        BinOp::Le,
+                                        Box::new(peel_ref.clone()),
+                                        Box::new(Expr {
+                                            kind: ExprKind::Int(1),
+                                            span,
+                                        }),
+                                    ),
+                                    span,
+                                },
+                            ];
+                            let peel_is_zero = Expr {
+                                kind: ExprKind::BinOp(
+                                    BinOp::Eq,
+                                    Box::new(peel_ref.clone()),
+                                    Box::new(Expr {
+                                        kind: ExprKind::Int(0),
+                                        span,
+                                    }),
+                                ),
+                                span,
+                            };
+                            for inv in peel_invs {
+                                let inv_span = inv.span;
+                                peel_while_invs.push(Expr {
+                                    kind: ExprKind::BinOp(
+                                        BinOp::Or,
+                                        Box::new(peel_is_zero.clone()),
+                                        Box::new(inv),
+                                    ),
+                                    span: inv_span,
+                                });
+                            }
                             vec![
                                 Stmt {
                                     kind: StmtKind::Let {
@@ -2304,30 +2377,7 @@ impl Parser {
                                             ),
                                             span,
                                         },
-                                        invariants: vec![
-                                            Expr {
-                                                kind: ExprKind::BinOp(
-                                                    BinOp::Ge,
-                                                    Box::new(peel_ref.clone()),
-                                                    Box::new(Expr {
-                                                        kind: ExprKind::Int(0),
-                                                        span,
-                                                    }),
-                                                ),
-                                                span,
-                                            },
-                                            Expr {
-                                                kind: ExprKind::BinOp(
-                                                    BinOp::Le,
-                                                    Box::new(peel_ref.clone()),
-                                                    Box::new(Expr {
-                                                        kind: ExprKind::Int(1),
-                                                        span,
-                                                    }),
-                                                ),
-                                                span,
-                                            },
-                                        ],
+                                        invariants: peel_while_invs,
                                         decreases: Some(peel_ref),
                                         body: wbody,
                                     },
@@ -2599,11 +2649,19 @@ impl Parser {
 
     fn parse_binop_prec(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut left = self.parse_cast()?;
+        let mut count = 0usize;
         while let Some((op, prec)) = self.peek_binop() {
             if prec < min_prec {
                 break;
             }
             let span = self.advance().span;
+            count += 1;
+            if count > 2048 {
+                return Err(format!(
+                    "line {}:{}: binary expression chain exceeds maximum length (2048)",
+                    span.line, span.col
+                ));
+            }
             let right = self.parse_binop_prec(prec + 1)?;
             left = Expr {
                 kind: ExprKind::BinOp(op, Box::new(left), Box::new(right)),
@@ -2615,6 +2673,7 @@ impl Parser {
 
     fn parse_cast(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_unary()?;
+        let mut count = 0usize;
         while self.peek_contextual("as")
             && matches!(
                 self.peek_next().map(|t| &t.kind),
@@ -2622,6 +2681,13 @@ impl Parser {
             )
         {
             let span = self.advance().span;
+            count += 1;
+            if self.depth + count > MAX_PARSE_DEPTH {
+                return Err(format!(
+                    "line {}:{}: cast chain depth exceeds maximum limit ({})",
+                    span.line, span.col, MAX_PARSE_DEPTH
+                ));
+            }
             let (ty, refinement) = self.parse_type_with_refinement()?;
             if refinement.is_some() || !(ty.is_numeric() || matches!(ty, Type::TypeParam(_))) {
                 return Err(format!(
@@ -2659,7 +2725,7 @@ impl Parser {
                         }
                         return Ok(expr);
                     }
-                    if ops.len() >= MAX_PARSE_DEPTH {
+                    if self.depth + ops.len() >= MAX_PARSE_DEPTH {
                         return Err(format!(
                             "line {}:{}: unary operator nesting depth exceeds maximum limit ({})",
                             span.line, span.col, MAX_PARSE_DEPTH
@@ -2669,7 +2735,7 @@ impl Parser {
                 }
                 TokenKind::Bang => {
                     let span = self.advance().span;
-                    if ops.len() >= MAX_PARSE_DEPTH {
+                    if self.depth + ops.len() >= MAX_PARSE_DEPTH {
                         return Err(format!(
                             "line {}:{}: unary operator nesting depth exceeds maximum limit ({})",
                             span.line, span.col, MAX_PARSE_DEPTH
@@ -2680,7 +2746,11 @@ impl Parser {
                 _ => break,
             }
         }
-        let mut expr = self.parse_postfix()?;
+        let added = ops.len();
+        self.depth += added;
+        let res = self.parse_postfix();
+        self.depth -= added;
+        let mut expr = res?;
         for (op, op_span) in ops.into_iter().rev() {
             expr = Expr {
                 kind: ExprKind::UnOp(op, Box::new(expr)),
@@ -2692,10 +2762,21 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_primary()?;
+        let mut count = 0usize;
         loop {
             if self.peek().kind == TokenKind::LBracket {
                 let span = self.advance().span;
-                let idx = self.parse_expr_allow_struct()?;
+                count += 1;
+                if self.depth + count > MAX_PARSE_DEPTH {
+                    return Err(format!(
+                        "line {}:{}: postfix expression depth exceeds maximum limit ({})",
+                        span.line, span.col, MAX_PARSE_DEPTH
+                    ));
+                }
+                self.enter_depth(span)?;
+                let idx_res = self.parse_expr_allow_struct();
+                self.leave_depth();
+                let idx = idx_res?;
                 self.expect(TokenKind::RBracket)?;
                 expr = Expr {
                     kind: ExprKind::Index(Box::new(expr), Box::new(idx)),
@@ -2703,6 +2784,13 @@ impl Parser {
                 };
             } else if self.peek().kind == TokenKind::Dot {
                 let span = self.advance().span;
+                count += 1;
+                if self.depth + count > MAX_PARSE_DEPTH {
+                    return Err(format!(
+                        "line {}:{}: postfix expression depth exceeds maximum limit ({})",
+                        span.line, span.col, MAX_PARSE_DEPTH
+                    ));
+                }
                 let (field, _) = self.expect_member_ident()?;
                 let mut type_args = Vec::new();
                 if self.peek().kind == TokenKind::ColonColon
@@ -2712,7 +2800,10 @@ impl Parser {
                     type_args = self.parse_type_args()?;
                 }
                 if self.peek().kind == TokenKind::LParen {
-                    let args = self.parse_call_args()?;
+                    self.enter_depth(span)?;
+                    let args_res = self.parse_call_args();
+                    self.leave_depth();
+                    let args = args_res?;
                     expr = Expr {
                         kind: ExprKind::MethodCall {
                             receiver: Box::new(expr),
@@ -2730,6 +2821,13 @@ impl Parser {
                 }
             } else if self.peek().kind == TokenKind::Question {
                 let span = self.advance().span;
+                count += 1;
+                if self.depth + count > MAX_PARSE_DEPTH {
+                    return Err(format!(
+                        "line {}:{}: postfix expression depth exceeds maximum limit ({})",
+                        span.line, span.col, MAX_PARSE_DEPTH
+                    ));
+                }
                 expr = Expr {
                     kind: ExprKind::Try(Box::new(expr)),
                     span,
@@ -3220,6 +3318,37 @@ impl Parser {
     }
 }
 
+fn block_always_diverges(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Return(_) | StmtKind::Break => return true,
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } if !else_body.is_empty() => {
+                if block_always_diverges(then_body) && block_always_diverges(else_body) {
+                    return true;
+                }
+            }
+            StmtKind::Match { arms, .. } if !arms.is_empty() => {
+                if arms.iter().all(|a| block_always_diverges(&a.body)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn block_produces_value_or_diverges(stmts: &[Stmt]) -> bool {
+    if block_always_diverges(stmts) {
+        return true;
+    }
+    matches!(stmts.last().map(|s| &s.kind), Some(StmtKind::Expr(_)))
+}
+
 fn promote_tail_value_stmt(stmts: &mut [Stmt]) {
     let Some(last) = stmts.last_mut() else {
         return;
@@ -3233,15 +3362,9 @@ fn promote_tail_value_stmt(stmts: &mut [Stmt]) {
         } if !else_body.is_empty() => {
             promote_tail_value_stmt(then_body);
             promote_tail_value_stmt(else_body);
-            let is_val_or_div = |b: &[Stmt]| {
-                matches!(
-                    b.last().map(|s| &s.kind),
-                    Some(StmtKind::Expr(_) | StmtKind::Return(_) | StmtKind::Break)
-                )
-            };
             let has_val = |b: &[Stmt]| matches!(b.last().map(|s| &s.kind), Some(StmtKind::Expr(_)));
-            if is_val_or_div(then_body)
-                && is_val_or_div(else_body)
+            if block_produces_value_or_diverges(then_body)
+                && block_produces_value_or_diverges(else_body)
                 && (has_val(then_body) || has_val(else_body))
             {
                 let c = cond.clone();
@@ -3261,15 +3384,9 @@ fn promote_tail_value_stmt(stmts: &mut [Stmt]) {
             for a in arms.iter_mut() {
                 promote_tail_value_stmt(&mut a.body);
             }
-            let is_val_or_div = |b: &[Stmt]| {
-                matches!(
-                    b.last().map(|s| &s.kind),
-                    Some(StmtKind::Expr(_) | StmtKind::Return(_) | StmtKind::Break)
-                )
-            };
             let has_val = |b: &[Stmt]| matches!(b.last().map(|s| &s.kind), Some(StmtKind::Expr(_)));
             if !arms.is_empty()
-                && arms.iter().all(|a| is_val_or_div(&a.body))
+                && arms.iter().all(|a| block_produces_value_or_diverges(&a.body))
                 && arms.iter().any(|a| has_val(&a.body))
             {
                 let s = scrutinee.clone();
@@ -3285,6 +3402,34 @@ fn promote_tail_value_stmt(stmts: &mut [Stmt]) {
         }
         _ => {}
     }
+}
+
+fn contains_let_match_break(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::LetMatch { arms, .. } => {
+                if arms.iter().any(|a| contains_direct_break(&a.body)) {
+                    return true;
+                }
+            }
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if contains_let_match_break(then_body) || contains_let_match_break(else_body) {
+                    return true;
+                }
+            }
+            StmtKind::Match { arms, .. } => {
+                if arms.iter().any(|a| contains_let_match_break(&a.body)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn contains_direct_break_expr(e: &Expr) -> bool {

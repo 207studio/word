@@ -884,14 +884,16 @@ impl<'a> Mono<'a> {
         if depth > MAX_DEPTH || *budget == 0 {
             return false;
         }
-        *budget -= 1;
         match ty {
             Type::Resource { .. } => false,
+            Type::Slice(_) | Type::Bool | Type::Unit | Type::Infer => true,
+            t if t.is_numeric() => true,
             Type::Array(e, _) | Type::NamedArray(e, _) => {
+                *budget -= 1;
                 self.is_concrete_copy(e, context_crate, visiting, depth + 1, budget)
             }
-            Type::Slice(_) => true,
             Type::Struct(n) | Type::Enum(n) => {
+                *budget -= 1;
                 if !visiting.insert(n.clone()) {
                     return true;
                 }

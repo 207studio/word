@@ -88,4 +88,61 @@ mod tests {
         assert_eq!(hir::iface_impl_effective_visibility(false, &pub_s, &[], &hir.defs), Visibility::Private);
         assert_eq!(hir::iface_impl_effective_visibility(true, &pub_s, &[priv_s], &hir.defs), Visibility::Private);
     }
+
+    #[test]
+    fn gate_v8_hir_const_eval_and_summary_regressions() {
+        let mut chain = String::new();
+        for i in 0..70 {
+            chain.push_str(&format!("const C{i}: i64 = C{} + 1;\n", i + 1));
+        }
+        chain.push_str("const C70: i64 = 1;\nfn main() -> i64 { ret C0; }\n");
+        let hc = build_hir(&parse(&chain));
+        assert_eq!(hc.consts.get_i64("", "C0"), Some(71));
+
+        let p_ops = parse(
+            "enum E { A = 1, B = 5 }\n\
+             const S: u64 = 1 << 63;\n\
+             const U: u64 = S >> 63;\n\
+             const F: i64 = (1.5 + 2.5) as i64;\n\
+             const EV: i64 = E::B as i64;\n\
+             fn main() -> i64 { ret F; }\n",
+        );
+        let hops = build_hir(&p_ops);
+        assert_eq!(hops.consts.get_i64("", "U"), Some(1));
+        assert_eq!(hops.consts.get_i64("", "F"), Some(4));
+        assert_eq!(hops.consts.get_i64("", "EV"), Some(5));
+
+        let p_ro = parse(
+            "struct Pair { x: Slice<u8>, y: Slice<u8> }\n\
+             fn touch(p: Pair) -> i64 { ret 0; }\n\
+             fn poison_x(p: Pair) -> i64 { p.x = \"ro\"; ret 0; }\n\
+             fn poison_y(p: Pair) -> i64 { p.y = \"ro\"; ret 0; }\n\
+             fn via_let(p: Pair) -> i64 { let r = poison_x(p); ret r; }\n\
+             fn via_if(p: Pair) -> i64 { if poison_y(p) == 0 { ret 1; } ret 0; }\n",
+        );
+        let hro = build_hir(&p_ro);
+        let sx = hro.summaries.get_for_callee("", "via_let").unwrap();
+        let sy = hro.summaries.get_for_callee("", "via_if").unwrap();
+        assert_ne!(sx.canonical_bytes(), sy.canonical_bytes());
+        assert_eq!(sx.param_ro_writes.get(&0), Some(&RoWrite::StructFields(std::collections::BTreeSet::from(["x".to_string()]))));
+        assert_eq!(sy.param_ro_writes.get(&0), Some(&RoWrite::StructFields(std::collections::BTreeSet::from(["y".to_string()]))));
+
+        let p_drop = parse(
+            "struct Buf { ptr: Slice<u8> }\n\
+             drop Buf(b) eff { mem } { mem.free(b.ptr); }\n\
+             fn f(p: Slice<u8>) -> i64 eff { mem } { let b = Buf { ptr: p }; ret 0; }\n",
+        );
+        let hd = build_hir(&p_drop);
+        let sf = hd.summaries.get_for_callee("", "f").unwrap();
+        assert!(sf.frees_params.contains(&0));
+        assert!(!sf.explicit_frees.contains(&0));
+
+        let mut deep = String::new();
+        for i in 0..2500 {
+            deep.push_str(&format!("fn f{i}() -> i64 {{ ret f{}(); }}\n", i + 1));
+        }
+        deep.push_str("fn f2500() -> i64 { ret 0; }\n");
+        let hdeep = build_hir(&parse(&deep));
+        assert!(!hdeep.summaries.get_for_callee("", "f0").unwrap().in_recursive_scc);
+    }
 }

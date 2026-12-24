@@ -2696,3 +2696,80 @@ fn main() -> i64 {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_gate_v8_parallel_merge_impl_and_opaque_struct_regressions() {
+    let dir = temp_dir("gate_v8_pm");
+    let base = dir.join("base.word");
+    let a = dir.join("a.word");
+    let b = dir.join("b.word");
+    let out_f = dir.join("merged.word");
+    fs::write(
+        &base,
+        "opaque struct Box { x: i64 } inv x >= 0 && x <= 100\n\
+         iface I { fn f(view self) -> i64 ens ret >= 0 && ret <= 200; }\n\
+         impl I for Box { fn f(view self) -> i64 ens ret >= 0 && ret <= 200 { ret self.x; } }\n\
+         fn helper() -> i64 ens ret >= 0 && ret <= 10 { ret 1; }\n\
+         fn main() -> i64 { let b = Box { x: 1 }; ret b.f() + helper(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        &a,
+        "opaque struct Box { x: i64 } inv x >= 0 && x <= 100\n\
+         iface I { fn f(view self) -> i64 ens ret >= 0 && ret <= 200; }\n\
+         impl I for Box { fn f(view self) -> i64 ens ret >= 0 && ret <= 200 { ret self.x + 1; } }\n\
+         fn helper() -> i64 ens ret >= 0 && ret <= 10 { ret 1; }\n\
+         fn main() -> i64 { let b = Box { x: 1 }; ret b.f() + helper(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        &b,
+        "opaque struct Box { x: i64 } inv x >= 0 && x <= 100\n\
+         iface I { fn f(view self) -> i64 ens ret >= 0 && ret <= 200; }\n\
+         impl I for Box { fn f(view self) -> i64 ens ret >= 0 && ret <= 200 { ret self.x; } }\n\
+         fn helper() -> i64 ens ret >= 0 && ret <= 10 { ret 2; }\n\
+         fn main() -> i64 { let b = Box { x: 1 }; ret b.f() + helper(); }\n",
+    )
+    .unwrap();
+    let (code, out, err) = wordc_in(
+        &dir,
+        &[
+            "parallel-merge",
+            base.to_str().unwrap(),
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            "-o",
+            out_f.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, Some(0), "clean impl+fn merge must succeed: {}{}", out, err);
+    let merged = fs::read_to_string(&out_f).unwrap();
+    assert!(merged.contains("self.x + 1") && merged.contains("ret 2;"), "got:\n{merged}");
+
+    let obase = dir.join("obase.word");
+    let oa = dir.join("oa.word");
+    let ob = dir.join("ob.word");
+    let om = dir.join("om.word");
+    fs::write(&obase, "opaque struct Box { x: i64 } inv x >= 0\nfn main() -> i64 { ret 0; }\n").unwrap();
+    fs::write(&oa, "opaque struct Box { x: i64 } inv x >= 7\nfn main() -> i64 { ret 0; }\n").unwrap();
+    fs::write(&ob, "opaque struct Box { x: i64 } inv x >= 9\nfn main() -> i64 { ret 0; }\n").unwrap();
+    let (code2, out2, err2) = wordc_in(
+        &dir,
+        &[
+            "parallel-merge",
+            obase.to_str().unwrap(),
+            oa.to_str().unwrap(),
+            ob.to_str().unwrap(),
+            "-o",
+            om.to_str().unwrap(),
+        ],
+    );
+    assert_ne!(code2, Some(0), "conflicting opaque struct inv edits must fail closed: {}{}", out2, err2);
+    assert!(
+        out2.contains("E_MERGE_CONFLICT") || err2.contains("E_MERGE_CONFLICT"),
+        "expected E_MERGE_CONFLICT, got: {}{}",
+        out2,
+        err2
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

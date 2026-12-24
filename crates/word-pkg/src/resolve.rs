@@ -317,16 +317,20 @@ impl ResolvedWorkspace {
                 raw_drops.extend(prog.drops.into_iter().map(|d| (file_idx, d)));
                 for mut iface in prog.ifaces {
                     iface.crate_name = spec.name.clone();
-                    if local_symbols.ifaces.insert(iface.name.clone(), iface.is_pub).is_some() {
+                    if local_symbols.has_type_name(&iface.name) {
                         return Err(span_error(
                             PkgErrorCode::DuplicateSymbol,
-                            format!("duplicate interface '{}' in crate '{}'", iface.name, spec.name),
+                            format!(
+                                "duplicate type/interface '{}' in crate '{}'",
+                                iface.name, spec.name
+                            ),
                             &spec.name,
                             iface.span,
                             &source_map,
-                            "rename or remove the duplicate interface declaration",
+                            "give each struct, enum, resource, type alias, and interface a unique name within the crate",
                         ));
                     }
+                    local_symbols.ifaces.insert(iface.name.clone(), iface.is_pub);
                     raw_ifaces.push((file_idx, iface));
                 }
                 for mut imp in prog.iface_impls {
@@ -1418,7 +1422,8 @@ impl ResolvedWorkspace {
 
             // 2l. Construct modular `verify_program`: transitive upstream `pub` types & `pub fn`
             // contract stubs (empty bodies) + this crate's full AST with bodies.
-            let verify_program = build_verify_program(cname, &own_program, &graph, &resolved_crates)?;
+            let verify_program =
+                build_verify_program(cname, &own_program, &graph, &resolved_crates, &source_map)?;
 
             crate_exports.insert(cname.clone(), exports);
             resolved_crates.insert(
@@ -1636,6 +1641,7 @@ impl LocalCrateSymbols {
             || self.enums.contains_key(name)
             || self.resources.contains_key(name)
             || self.type_aliases.contains_key(name)
+            || self.ifaces.contains_key(name)
     }
 }
 
@@ -1745,8 +1751,8 @@ fn insert_type_vis(
     is_pub: bool,
     kind: RawSymKind,
 ) -> Result<(), PkgError> {
-    if let Some((prev_crate, prev_orig, _, _)) = table.get(&key) {
-        if prev_crate != &owner_crate {
+    if let Some((prev_crate, prev_orig, _, prev_kind)) = table.get(&key) {
+        if prev_crate != &owner_crate || prev_kind != &kind {
             return Err(PkgError::new(
                 PkgErrorCode::DuplicateSymbol,
                 format!(
@@ -4381,6 +4387,22 @@ impl<'a> ResolveCtx<'a> {
                     *callee = cand;
                     return Ok(());
                 }
+                let iface_prefix = format!("{}__i_", mangled_ty);
+                let iface_suffix = format!("__m_{}", method_name);
+                let mut iface_hits: Vec<(&String, &String, &String, bool)> = Vec::new();
+                for (fn_key, (owner_crate, orig_name, is_pub)) in self.fn_vis {
+                    if fn_key.starts_with(&iface_prefix) && fn_key.ends_with(&iface_suffix) {
+                        if *is_pub || owner_crate == &self.spec.name {
+                            iface_hits.push((fn_key, owner_crate, orig_name, *is_pub));
+                        }
+                    }
+                }
+                if iface_hits.len() == 1 {
+                    let (fn_key, owner_crate, orig_name, is_pub) = iface_hits[0];
+                    self.verify_mangled_crate_access(owner_crate, orig_name, is_pub, span)?;
+                    *callee = fn_key.clone();
+                    return Ok(());
+                }
             }
         }
         if let Some((crate_part, fn_name)) = callee.split_once("::") {
@@ -5452,7 +5474,7 @@ fn check_expr_visibility_for_pub(
         }
         ExprKind::MethodCall {
             receiver,
-            method,
+            method: _,
             args,
             ..
         } => {
@@ -5483,38 +5505,6 @@ fn check_expr_visibility_for_pub(
                     fn_vis,
                     source_map,
                 )?;
-            }
-            if !matches!(method.as_str(), "len" | "is_empty") {
-                let suffix = format!("__m_{}", method);
-                let mut any_pub = false;
-                let mut priv_match: Option<(&str, &str)> = None;
-                for (owner_crate, orig_name, is_pub) in fn_vis.values() {
-                    if orig_name.ends_with(&suffix) {
-                        if *is_pub {
-                            any_pub = true;
-                        } else if priv_match.is_none() {
-                            priv_match = Some((owner_crate.as_str(), orig_name.as_str()));
-                        }
-                    }
-                }
-                if !any_pub {
-                    if let Some((owner_crate, orig_name)) = priv_match {
-                        return Err(span_error(
-                            PkgErrorCode::PrivateInPublic,
-                            format!(
-                                "public {} '{}' references private method '{}' ({}) from crate '{}'",
-                                pub_item_kind, pub_item_name, method, orig_name, owner_crate
-                            ),
-                            &spec.name,
-                            err_span,
-                            source_map,
-                            &format!(
-                                "mark method '{}' as `pub` in crate '{}' or make '{}' private",
-                                method, owner_crate, pub_item_name
-                            ),
-                        ));
-                    }
-                }
             }
             Ok(())
         }
@@ -5995,6 +5985,7 @@ fn build_verify_program(
     own_program: &Program,
     graph: &WorkspaceGraph,
     resolved_crates: &BTreeMap<String, ResolvedCrate>,
+    source_map: &SourceMap,
 ) -> Result<Program, PkgError> {
     let closure = graph.transitive_closure(target_crate)?;
     let mut upstream = Program::default();
@@ -6064,10 +6055,158 @@ fn build_verify_program(
         .map(|f| f.name.clone())
         .collect();
     unify_foreign_symbols(&mut prog, &own_imports)?;
-    word_ast::resolve_surface(&mut prog)
-        .map_err(|msg| PkgError::new(PkgErrorCode::UnresolvedSymbol, msg))?;
+    word_ast::resolve_surface(&mut prog).map_err(|msg| {
+        PkgError::new(PkgErrorCode::UnresolvedSymbol, msg).with_crate(target_crate)
+    })?;
+    check_resolved_pub_contract_calls(&prog, target_crate, source_map)?;
 
     Ok(prog)
+}
+
+fn check_resolved_pub_contract_calls(
+    prog: &Program,
+    crate_name: &str,
+    source_map: &SourceMap,
+) -> Result<(), PkgError> {
+    let mut fn_vis: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    for f in &prog.functions {
+        fn_vis.insert(f.name.as_str(), (f.crate_name.as_str(), f.is_pub));
+    }
+    for f in &prog.extern_fns {
+        fn_vis.insert(f.name.as_str(), (f.crate_name.as_str(), f.is_pub));
+    }
+    let check_expr = |e: &Expr, item_kind: &str, item_name: &str| -> Result<(), PkgError> {
+        check_resolved_expr_pub_calls(e, crate_name, item_kind, item_name, &fn_vis, source_map)
+    };
+    for s in &prog.structs {
+        if s.crate_name == crate_name && s.is_pub {
+            for inv in &s.invariants {
+                check_expr(inv, "struct", &s.name)?;
+            }
+            for m in &s.models {
+                check_expr(&m.expr, "struct", &s.name)?;
+            }
+            for def in s.defaults.iter().flatten() {
+                check_expr(def, "struct", &s.name)?;
+            }
+        }
+    }
+    for iface in &prog.ifaces {
+        if iface.crate_name == crate_name && iface.is_pub {
+            for m in &iface.methods {
+                for p in &m.params {
+                    if let Some(ref r) = p.refinement {
+                        check_expr(r, "iface", &iface.name)?;
+                    }
+                }
+                if let Some(ref r) = m.ret_refinement {
+                    check_expr(r, "iface", &iface.name)?;
+                }
+                for r in &m.requires {
+                    check_expr(r, "iface", &iface.name)?;
+                }
+                for e in &m.ensures {
+                    check_expr(e, "iface", &iface.name)?;
+                }
+                if let Some(ref d) = m.decreases {
+                    check_expr(d, "iface", &iface.name)?;
+                }
+            }
+        }
+    }
+    for f in &prog.functions {
+        if f.crate_name == crate_name && f.is_pub {
+            for p in &f.params {
+                if let Some(ref r) = p.refinement {
+                    check_expr(r, "fn", &f.name)?;
+                }
+            }
+            if let Some(ref r) = f.ret_refinement {
+                check_expr(r, "fn", &f.name)?;
+            }
+            for r in &f.requires {
+                check_expr(r, "fn", &f.name)?;
+            }
+            for e in &f.ensures {
+                check_expr(e, "fn", &f.name)?;
+            }
+            if let Some(ref d) = f.decreases {
+                check_expr(d, "fn", &f.name)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_resolved_expr_pub_calls(
+    expr: &Expr,
+    crate_name: &str,
+    item_kind: &str,
+    item_name: &str,
+    fn_vis: &BTreeMap<&str, (&str, bool)>,
+    source_map: &SourceMap,
+) -> Result<(), PkgError> {
+    match &expr.kind {
+        ExprKind::Call { callee, args, .. } => {
+            if let Some(&(owner_crate, is_pub)) = fn_vis.get(callee.as_str()) {
+                if !is_pub {
+                    return Err(span_error(
+                        PkgErrorCode::PrivateInPublic,
+                        format!(
+                            "public {} '{}' references private function/method '{}' from crate '{}'",
+                            item_kind, item_name, callee, owner_crate
+                        ),
+                        crate_name,
+                        expr.span,
+                        source_map,
+                        &format!(
+                            "mark '{}' as `pub` in crate '{}' or make '{}' private",
+                            callee, owner_crate, item_name
+                        ),
+                    ));
+                }
+            }
+            for a in args {
+                check_resolved_expr_pub_calls(a, crate_name, item_kind, item_name, fn_vis, source_map)?;
+            }
+            Ok(())
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            check_resolved_expr_pub_calls(receiver, crate_name, item_kind, item_name, fn_vis, source_map)?;
+            for a in args {
+                check_resolved_expr_pub_calls(a, crate_name, item_kind, item_name, fn_vis, source_map)?;
+            }
+            Ok(())
+        }
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+            check_resolved_expr_pub_calls(l, crate_name, item_kind, item_name, fn_vis, source_map)?;
+            check_resolved_expr_pub_calls(r, crate_name, item_kind, item_name, fn_vis, source_map)
+        }
+        ExprKind::UnOp(_, x)
+        | ExprKind::Cast(x, _)
+        | ExprKind::FieldAccess(x, _)
+        | ExprKind::Try(x)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatConst(x, _) => {
+            check_resolved_expr_pub_calls(x, crate_name, item_kind, item_name, fn_vis, source_map)
+        }
+        ExprKind::ArrayLit(xs) => {
+            for x in xs {
+                check_resolved_expr_pub_calls(x, crate_name, item_kind, item_name, fn_vis, source_map)?;
+            }
+            Ok(())
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                check_resolved_expr_pub_calls(v, crate_name, item_kind, item_name, fn_vis, source_map)?;
+            }
+            Ok(())
+        }
+        ExprKind::EnumVariant { payload: Some(p), .. } => {
+            check_resolved_expr_pub_calls(p, crate_name, item_kind, item_name, fn_vis, source_map)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn rename_fn_in_program(prog: &mut Program, old_name: &str, new_name: &str) {

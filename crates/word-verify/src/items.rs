@@ -25,7 +25,6 @@ pub(crate) struct Items {
     pub(crate) externs: Vec<FnDecl>,
     pub(crate) own: BTreeMap<String, OwnReport>,
     pub(crate) shadow: Program,
-    pub(crate) frees_shadow: Program,
     pub(crate) generics: Generics,
 }
 
@@ -630,7 +629,6 @@ pub(crate) fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
     let mut own = BTreeMap::new();
     let mut shadow = program.clone();
     let mut functions = Vec::new();
-    let mut freeing = Vec::new();
     let all = program
         .functions
         .iter()
@@ -655,22 +653,14 @@ pub(crate) fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
         let mut spawned = Vec::new();
         spawn_calls(&f.body, &mut spawned);
         stub.body.extend(spawned);
-        let mut frees = stub.clone();
-        for v in &report.freed_vars {
-            let args = vec![Expr { kind: ExprKind::Var(v.clone()), span: f.span }];
-            frees.body.push(call_stmt("mem.free".to_string(), args, f.span));
-        }
         own.insert(crate::cap::fn_canonical_key(f), report);
-        freeing.push(frees);
         functions.push(stub);
     }
     functions.extend(externs.iter().cloned());
     let generics = generics(program, &units);
-    let mut frees_shadow = shadow.clone();
     shadow.functions = functions;
-    frees_shadow.functions = freeing;
     (
-        Items { units, externs, own, shadow, frees_shadow, generics },
+        Items { units, externs, own, shadow, generics },
         diags,
     )
 }

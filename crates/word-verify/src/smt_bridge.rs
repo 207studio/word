@@ -3,7 +3,7 @@ use word_ast::ast::*;
 use word_smt::{prove_implication, Formula, LinExpr, ProveErr};
 use crate::cap::fn_canonical_key;
 use crate::state::{single_var, ConstVal, VerifyState};
-use crate::summary::{field_path, scan_stmts_loop_uaf_escape, RoSummaryCtx};
+use crate::summary::{field_path, scan_stmts_loop_stack_taint, scan_stmts_loop_uaf_escape, RoSummaryCtx};
 use crate::Verifier;
 
 pub(crate) fn comparison(op: BinOp, a: LinExpr, b: LinExpr) -> Option<Formula> {
@@ -549,10 +549,10 @@ impl<'a> Verifier<'a> {
             structs: &self.structs,
             enums: &self.enums,
             name_to_key: &self.fn_name_to_key,
+            hir_summaries: &self.hir_summaries,
             fn_returns_ro_slice: &self.fn_returns_ro_slice,
             fn_returns_ro_struct_fields: &self.fn_returns_ro_struct_fields,
             fn_returns_ro_enum: &self.fn_returns_ro_enum,
-            fn_writes_ro_to_param_fields: &self.fn_writes_ro_to_param_fields,
         };
         let mut dummy_s = false;
         let mut dummy_f = BTreeSet::new();
@@ -579,9 +579,15 @@ impl<'a> Verifier<'a> {
                 match vty {
                     Type::Slice(_) | Type::Struct(_) => {
                         body_st.var_ownership.insert(v.clone(), Ownership::View);
+                        body_st.propagate_alias_taint(v, true, false, &BTreeSet::new(), false);
                     }
-                    Type::Enum(_) => {
+                    Type::Enum(_)
+                    | Type::Array(_, _)
+                    | Type::NamedArray(_, _)
+                    | Type::Generic { .. }
+                    | Type::TypeParam(_) => {
                         body_st.ro_enum_vars.insert(v.clone());
+                        body_st.propagate_alias_taint(v, true, false, &BTreeSet::new(), false);
                     }
                     _ => {}
                 }
@@ -590,7 +596,9 @@ impl<'a> Verifier<'a> {
         for (root, rels) in &ro_struct_fields {
             if outer_st.var_types.contains_key(root) {
                 for rel in rels {
-                    body_st.view_fields.insert(format!("{}.{}", root, rel));
+                    let full = format!("{}.{}", root, rel);
+                    body_st.view_fields.insert(full.clone());
+                    body_st.propagate_alias_taint(&full, true, false, &BTreeSet::new(), false);
                 }
             }
         }
@@ -617,6 +625,45 @@ impl<'a> Verifier<'a> {
                 let root = tk.split('.').next().unwrap_or(tk);
                 if outer_st.var_types.contains_key(root) {
                     body_st.freed_slices.insert(tk.clone());
+                    body_st.propagate_alias_taint(tk, false, false, &BTreeSet::new(), true);
+                }
+            }
+        }
+
+        // Pass 3: Loop-carried stack-slice taint for all outer variables and fields
+        let mut stack_vars: BTreeSet<String> = BTreeSet::new();
+        let mut stack_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for sk in &outer_st.stack_slices {
+            if let Some((root, rel)) = sk.split_once('.') {
+                stack_fields
+                    .entry(root.to_string())
+                    .or_default()
+                    .insert(rel.to_string());
+            } else {
+                stack_vars.insert(sk.clone());
+            }
+        }
+        loop {
+            let prev_v = stack_vars.len();
+            let prev_f: usize = stack_fields.values().map(|s| s.len()).sum();
+            scan_stmts_loop_stack_taint(body, &mut stack_vars, &mut stack_fields);
+            let cur_f: usize = stack_fields.values().map(|s| s.len()).sum();
+            if stack_vars.len() == prev_v && cur_f == prev_f {
+                break;
+            }
+        }
+        for v in &stack_vars {
+            if outer_st.var_types.contains_key(v) {
+                body_st.stack_slices.insert(v.clone());
+                body_st.propagate_alias_taint(v, false, true, &BTreeSet::new(), false);
+            }
+        }
+        for (root, rels) in &stack_fields {
+            if outer_st.var_types.contains_key(root) {
+                for rel in rels {
+                    let full = format!("{}.{}", root, rel);
+                    body_st.stack_slices.insert(full.clone());
+                    body_st.propagate_alias_taint(&full, false, true, &BTreeSet::new(), false);
                 }
             }
         }

@@ -830,12 +830,14 @@ impl Mono<'_> {
             return Ok((t.clone(), Some(t)));
         }
         if *written == Type::Infer {
-            let inferred = if self.subst.is_empty() {
-                legacy_let(value)
-            } else {
-                value
+            if self.subst.is_empty() {
+                return Ok((Type::Infer, legacy_let(value)));
+            }
+            let emitted = match &value {
+                Some(Type::U8) => Type::U8,
+                _ => Type::Infer,
             };
-            return Ok((Type::Infer, inferred));
+            return Ok((emitted, value));
         }
         let want_name = match written {
             Type::Struct(n) | Type::Enum(n) => Some(n.as_str()),
@@ -1000,8 +1002,18 @@ impl Mono<'_> {
                 let cond = self.contract(cond)?;
                 let saved = self.scopes.clone();
                 let then_body = self.block(then_body, None)?;
-                self.scopes = saved;
+                let then_scopes = self.scopes.clone();
+                let then_term = stmts_terminate(&then_body);
+                self.scopes = saved.clone();
                 let else_body = self.block(else_body, None)?;
+                let else_scopes = self.scopes.clone();
+                let else_term = stmts_terminate(&else_body);
+                self.scopes = match (then_term, else_term) {
+                    (false, true) => then_scopes,
+                    (true, false) => else_scopes,
+                    (false, false) => then_scopes,
+                    (true, true) => saved,
+                };
                 StmtKind::If {
                     cond,
                     then_body,
@@ -1067,11 +1079,16 @@ impl Mono<'_> {
     ) -> Result<Vec<MatchArm>, String> {
         let saved = self.scopes.clone();
         let mut out = Vec::with_capacity(arms.len());
+        let mut surviving: Option<Vec<HashMap<String, Option<Type>>>> = None;
         for arm in arms {
             self.scopes = saved.clone();
-            out.push(self.arm(arm, scrutinee, tail)?.0);
+            let rewritten = self.arm(arm, scrutinee, tail)?.0;
+            if !stmts_terminate(&rewritten.body) && surviving.is_none() {
+                surviving = Some(self.scopes.clone());
+            }
+            out.push(rewritten);
         }
-        self.scopes = saved;
+        self.scopes = surviving.unwrap_or(saved);
         Ok(out)
     }
 
@@ -1088,45 +1105,139 @@ impl Mono<'_> {
         let saved = self.scopes.clone();
         let mut strong_ty: Option<Type> = None;
         let mut fallback: Option<Type> = None;
-        let mut results: Vec<Option<(MatchArm, bool)>> = Vec::with_capacity(arms.len());
+        struct ArmPass {
+            pattern: Option<Expr>,
+            binding: Option<String>,
+            prefix: Vec<Stmt>,
+            after_prefix_scopes: Vec<HashMap<String, Option<Type>>>,
+            tail_done: Option<(Stmt, Option<Typed>, Vec<HashMap<String, Option<Type>>>)>,
+        }
+        let mut passes: Vec<ArmPass> = Vec::with_capacity(arms.len());
         for arm in arms {
             self.scopes = saved.clone();
-            let hint = strong_ty.as_ref();
-            match self.arm(arm, scrutinee, hint) {
-                Ok((rewritten, typed)) => {
-                    let mut is_weak = false;
-                    if let Some(t) = typed {
-                        is_weak = t.weak;
-                        if strong_ty.is_none() && !t.weak && t.ty.is_some() {
-                            strong_ty = t.ty;
-                        } else if fallback.is_none() {
-                            fallback = t.ty;
+            self.scopes.push(HashMap::new());
+            let pattern = match &arm.pattern {
+                Some(p) => Some(self.pattern(p, arm.binding.as_deref(), scrutinee)?),
+                None => None,
+            };
+            let prefix_len = match arm.body.last().map(|s| &s.kind) {
+                Some(StmtKind::Expr(_)) => arm.body.len() - 1,
+                _ => arm.body.len(),
+            };
+            let mut prefix = Vec::with_capacity(prefix_len);
+            for s in &arm.body[..prefix_len] {
+                prefix.push(self.stmt(s, None)?);
+            }
+            let after_prefix_scopes = self.scopes.clone();
+            let tail_done = if prefix_len < arm.body.len() {
+                let last = &arm.body[prefix_len];
+                if let StmtKind::Expr(value) = &last.kind {
+                    let hint = strong_ty.as_ref();
+                    match self.expr(value, hint) {
+                        Ok(t) => {
+                            if strong_ty.is_none() && !t.weak && t.ty.is_some() {
+                                strong_ty = t.ty.clone();
+                            } else if fallback.is_none() && t.ty.is_some() {
+                                fallback = t.ty.clone();
+                            }
+                            let tail_stmt = Stmt {
+                                kind: StmtKind::Expr(t.expr.clone()),
+                                span: last.span,
+                            };
+                            self.scopes.pop();
+                            Some((tail_stmt, Some(t), self.scopes.clone()))
+                        }
+                        Err(e) if e.contains("E_MONO_INFER") => {
+                            self.scopes.pop();
+                            None
+                        }
+                        Err(e) => {
+                            self.scopes = saved;
+                            return Err(e);
                         }
                     }
-                    results.push(Some((rewritten, is_weak)));
+                } else {
+                    self.scopes.pop();
+                    None
                 }
-                Err(e) if e.contains("E_MONO_INFER") => {
-                    results.push(None);
-                }
-                Err(e) => {
-                    self.scopes = saved;
-                    return Err(e);
-                }
-            }
+            } else {
+                self.scopes.pop();
+                Some((
+                    Stmt {
+                        kind: StmtKind::Break,
+                        span: Span::new(0, 0),
+                    },
+                    None,
+                    self.scopes.clone(),
+                ))
+            };
+            passes.push(ArmPass {
+                pattern,
+                binding: arm.binding.clone(),
+                prefix,
+                after_prefix_scopes,
+                tail_done,
+            });
         }
         let expected = strong_ty.or(fallback);
         let mut out = Vec::with_capacity(arms.len());
-        for (arm, prev) in arms.iter().zip(results) {
-            match prev {
-                Some((rewritten, false)) => out.push(rewritten),
-                Some((rewritten, true)) if expected.is_none() => out.push(rewritten),
-                _ => {
-                    self.scopes = saved.clone();
-                    out.push(self.arm(arm, scrutinee, expected.as_ref())?.0);
+        let mut surviving: Option<Vec<HashMap<String, Option<Type>>>> = None;
+        for (arm, pass) in arms.iter().zip(passes) {
+            let has_tail_expr = matches!(arm.body.last().map(|s| &s.kind), Some(StmtKind::Expr(_)));
+            if !has_tail_expr {
+                let end_scopes = pass.tail_done.map(|(_, _, sc)| sc).unwrap_or_else(|| saved.clone());
+                if !stmts_terminate(&pass.prefix) && surviving.is_none() {
+                    surviving = Some(end_scopes);
                 }
+                out.push(MatchArm {
+                    pattern: pass.pattern,
+                    binding: pass.binding,
+                    body: pass.prefix,
+                });
+                continue;
+            }
+            let need_retry = match &pass.tail_done {
+                Some((_, Some(t), _)) if !t.weak => false,
+                Some((_, Some(t), _)) if expected.is_none() || t.ty == expected => false,
+                _ => true,
+            };
+            if !need_retry {
+                let (tail_stmt, _, end_scopes) = pass.tail_done.unwrap();
+                let mut body = pass.prefix;
+                body.push(tail_stmt);
+                if !stmts_terminate(&body) && surviving.is_none() {
+                    surviving = Some(end_scopes);
+                }
+                out.push(MatchArm {
+                    pattern: pass.pattern,
+                    binding: pass.binding,
+                    body,
+                });
+            } else {
+                let last = arm.body.last().unwrap();
+                let value = match &last.kind {
+                    StmtKind::Expr(v) => v,
+                    _ => unreachable!(),
+                };
+                self.scopes = pass.after_prefix_scopes;
+                let t = self.expr(value, expected.as_ref())?;
+                self.scopes.pop();
+                let mut body = pass.prefix;
+                body.push(Stmt {
+                    kind: StmtKind::Expr(t.expr),
+                    span: last.span,
+                });
+                if !stmts_terminate(&body) && surviving.is_none() {
+                    surviving = Some(self.scopes.clone());
+                }
+                out.push(MatchArm {
+                    pattern: pass.pattern,
+                    binding: pass.binding,
+                    body,
+                });
             }
         }
-        self.scopes = saved;
+        self.scopes = surviving.unwrap_or(saved);
         Ok((out, expected))
     }
 
@@ -1257,4 +1368,33 @@ impl Mono<'_> {
             span: pattern.span,
         })
     }
+}
+
+fn stmts_terminate(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Return(_) | StmtKind::Break => return true,
+            StmtKind::Expr(e) => {
+                if matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit") {
+                    return true;
+                }
+            }
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } if !else_body.is_empty() => {
+                if stmts_terminate(then_body) && stmts_terminate(else_body) {
+                    return true;
+                }
+            }
+            StmtKind::Match { arms, .. } if !arms.is_empty() => {
+                if arms.iter().all(|a| stmts_terminate(&a.body)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }

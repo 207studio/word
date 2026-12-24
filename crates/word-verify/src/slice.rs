@@ -268,6 +268,8 @@ impl<'a> Verifier<'a> {
                     ty: Some(Type::Slice(Box::new(elem_ty))),
                     slice_len: Some(res_len),
                     is_view: arg_infos[0].is_view,
+                    buf_origins: arg_infos[0].buf_origins.clone(),
+                    is_freed_slice: arg_infos[0].is_freed_slice,
                     is_stack_slice: true,
                     ..ExprInfo::none()
                 }

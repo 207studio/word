@@ -137,6 +137,7 @@ pub(crate) struct VerifyState {
     pub(crate) freed_slices: BTreeSet<String>,
     /// Slice/enum variables & struct field paths backed by a local stack array (`slice.from_array`).
     pub(crate) stack_slices: BTreeSet<String>,
+    pub(crate) array_slice_aliases: BTreeMap<String, BTreeSet<String>>,
     /// Entry termination measure `dec` for the current function (for recursive call verification).
     pub(crate) fn_dec_entry: Option<LinExpr>,
     pub(crate) argc_ssa: Option<String>,
@@ -161,6 +162,7 @@ pub(crate) struct BreakExitState {
     pub(crate) freed_slices: BTreeSet<String>,
     pub(crate) stack_slices: BTreeSet<String>,
     pub(crate) slice_buf_origin: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) array_slice_aliases: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl VerifyState {
@@ -181,6 +183,7 @@ impl VerifyState {
             freed_bufs: BTreeSet::new(),
             freed_slices: BTreeSet::new(),
             stack_slices: BTreeSet::new(),
+            array_slice_aliases: BTreeMap::new(),
             fn_dec_entry: None,
             argc_ssa: None,
             linear_state: HashMap::new(),
@@ -258,7 +261,77 @@ impl VerifyState {
             })
             .collect();
         for sk in derived {
-            self.freed_slices.insert(sk);
+            self.freed_slices.insert(sk.clone());
+            self.propagate_alias_taint(&sk, false, false, &BTreeSet::new(), true);
+        }
+    }
+
+    pub(crate) fn record_array_slice_alias(&mut self, arr_key: &str, slice_var: &str) {
+        self.array_slice_aliases
+            .entry(arr_key.to_string())
+            .or_default()
+            .insert(slice_var.to_string());
+        self.array_slice_aliases
+            .entry(slice_var.to_string())
+            .or_default()
+            .insert(arr_key.to_string());
+    }
+
+    pub(crate) fn propagate_alias_taint(
+        &mut self,
+        key: &str,
+        ro: bool,
+        stack: bool,
+        origins: &BTreeSet<String>,
+        freed: bool,
+    ) {
+        if !ro && !stack && origins.is_empty() && !freed {
+            return;
+        }
+        let dot = format!("{}.", key);
+        let mut queue: Vec<String> = Vec::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        for (k, peers) in &self.array_slice_aliases {
+            if k == key
+                || k.starts_with(&dot)
+                || (key.len() > k.len() && key.as_bytes().get(k.len()) == Some(&b'.') && key.starts_with(k))
+            {
+                for p in peers {
+                    if visited.insert(p.clone()) {
+                        queue.push(p.clone());
+                    }
+                }
+            }
+        }
+        while let Some(peer) = queue.pop() {
+            if ro {
+                if peer.contains('.') {
+                    self.view_fields.insert(peer.clone());
+                } else if matches!(self.var_types.get(&peer), Some(Type::Slice(_))) {
+                    self.var_ownership.insert(peer.clone(), Ownership::View);
+                } else {
+                    self.ro_enum_vars.insert(peer.clone());
+                }
+            }
+            if stack {
+                self.stack_slices.insert(peer.clone());
+            }
+            if !origins.is_empty() {
+                self.slice_buf_origin
+                    .entry(peer.clone())
+                    .or_default()
+                    .extend(origins.iter().cloned());
+            }
+            if freed || origins.iter().any(|b| self.freed_bufs.contains(b)) {
+                self.freed_slices.insert(peer.clone());
+            }
+            if let Some(next_peers) = self.array_slice_aliases.get(&peer).cloned() {
+                for np in next_peers {
+                    if visited.insert(np.clone()) {
+                        queue.push(np);
+                    }
+                }
+            }
         }
     }
 
@@ -345,6 +418,7 @@ impl VerifyState {
             freed_slices: self.freed_slices.clone(),
             stack_slices: self.stack_slices.clone(),
             slice_buf_origin: self.slice_buf_origin.clone(),
+            array_slice_aliases: self.array_slice_aliases.clone(),
         }
     }
 

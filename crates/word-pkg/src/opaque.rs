@@ -27,6 +27,8 @@ struct Env<'a> {
     aliases: BTreeMap<&'a str, &'a Type>,
     consts: BTreeMap<&'a str, &'a Type>,
     fns: BTreeMap<&'a str, Sig>,
+    methods: BTreeMap<(String, String), Vec<Ownership>>,
+    iface_methods: BTreeMap<String, Vec<Vec<Ownership>>>,
     drops: DropInfo,
     any_opaque: bool,
 }
@@ -145,6 +147,8 @@ impl<'a> Env<'a> {
             aliases: BTreeMap::new(),
             consts: BTreeMap::new(),
             fns: BTreeMap::new(),
+            methods: BTreeMap::new(),
+            iface_methods: BTreeMap::new(),
             drops: DropInfo::new(&all),
             any_opaque,
         };
@@ -157,7 +161,21 @@ impl<'a> Env<'a> {
                 .extend(p.type_aliases.iter().map(|a| (a.name.as_str(), &a.base)));
             env.consts
                 .extend(p.consts.iter().map(|c| (c.name.as_str(), &c.ty)));
+            for iface in &p.ifaces {
+                for m in &iface.methods {
+                    let owns: Vec<Ownership> = m.params.iter().map(|p| p.ownership).collect();
+                    env.iface_methods
+                        .entry(m.name.clone())
+                        .or_default()
+                        .push(owns);
+                }
+            }
             for f in &p.functions {
+                let owns: Vec<Ownership> = f.params.iter().map(|p| p.ownership).collect();
+                if let (Some(ref owner), Some(ref mname)) = (&f.method_of, &f.method_name) {
+                    env.methods
+                        .insert((owner.clone(), mname.clone()), owns);
+                }
                 env.fns.insert(
                     &f.name,
                     Sig {
@@ -630,7 +648,12 @@ impl<'a> Env<'a> {
                     let arg_mode = match sig.and_then(|s| s.params.get(i)) {
                         Some((_, Ownership::View)) => Mode::Read,
                         Some((_, Ownership::Inout)) => Mode::Inout,
-                        _ if matches!(callee.as_str(), "old" | "slice.len") => Mode::Read,
+                        _ if matches!(callee.as_str(), "slice.from_array" | "mem.place") && i == 0 => Mode::Inout,
+                        _ if matches!(callee.as_str(), "slice.set" | "slice.store_u8" | "slice.store_i64") && i == 0 => Mode::Inout,
+                        _ if matches!(
+                            callee.as_str(),
+                            "old" | "slice.len" | "slice.get" | "slice.sub" | "slice.subslice" | "slice.load_u8"
+                        ) => Mode::Read,
                         _ => Mode::Move,
                     };
                     self.expr(arg, arg_mode, locals)?;
@@ -682,15 +705,47 @@ impl<'a> Env<'a> {
                 ..
             } => {
                 let rty = self.expand(&self.type_of(receiver, locals));
-                let recv_mode = if matches!(rty, Type::Slice(_))
-                    && matches!(method.as_str(), "len" | "is_empty")
-                {
-                    Mode::Read
-                } else {
-                    Mode::Inout
+                if matches!(rty, Type::Slice(_)) && matches!(method.as_str(), "len" | "is_empty") {
+                    self.expr(receiver, Mode::Read, locals)?;
+                    return args.iter().try_for_each(|a| self.expr(a, Mode::Read, locals));
+                }
+                let owner_key = match &rty {
+                    Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.clone()),
+                    Type::Infer => None,
+                    other => Some(other.display()),
                 };
-                self.expr(receiver, recv_mode, locals)?;
-                args.iter().try_for_each(|a| self.expr(a, Mode::Inout, locals))
+                let own_to_mode = |o: Ownership| match o {
+                    Ownership::View => Mode::Read,
+                    Ownership::Inout => Mode::Inout,
+                    Ownership::Copy | Ownership::Own => Mode::Move,
+                };
+                let stricter = |a: Mode, b: Mode| match (a, b) {
+                    (Mode::Inout, _) | (_, Mode::Inout) => Mode::Inout,
+                    (Mode::Move, _) | (_, Mode::Move) => Mode::Move,
+                    _ => Mode::Read,
+                };
+                let mode_at = |idx: usize| -> Mode {
+                    if let Some(ref ok) = owner_key {
+                        if let Some(owns) = self.methods.get(&(ok.clone(), method.clone())) {
+                            return owns.get(idx).copied().map(own_to_mode).unwrap_or(Mode::Inout);
+                        }
+                    }
+                    let mut found: Option<Mode> = None;
+                    if let Some(list) = self.iface_methods.get(method) {
+                        for owns in list {
+                            if owns.len() == args.len() + 1 {
+                                let m = own_to_mode(owns[idx]);
+                                found = Some(found.map_or(m, |prev| stricter(prev, m)));
+                            }
+                        }
+                    }
+                    found.unwrap_or(Mode::Inout)
+                };
+                self.expr(receiver, mode_at(0), locals)?;
+                for (i, a) in args.iter().enumerate() {
+                    self.expr(a, mode_at(i + 1), locals)?;
+                }
+                Ok(())
             }
             ExprKind::Try(x) => self.expr(x, Mode::Move, locals),
             ExprKind::IfExpr {

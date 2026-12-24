@@ -188,6 +188,8 @@ fn scan_item_end(src: &str, start: usize) -> usize {
                         || starts_with_word_kw(after, "req")
                         || starts_with_word_kw(after, "ens")
                         || starts_with_word_kw(after, "eff")
+                        || starts_with_word_kw(after, "decreases")
+                        || starts_with_word_kw(after, "where")
                         || after.starts_with(',')
                         || after.starts_with(')')
                         || after.starts_with("->")
@@ -320,8 +322,25 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
             continue;
         }
 
-        if let Some(rest) = after_pub.strip_prefix("drop ") {
-            let name = parse_ident(rest.trim_start());
+        if starts_with_word_kw(after_pub, "drop") {
+            let mut rest = after_pub[4..].trim_start();
+            if rest.starts_with('<') {
+                let mut d = 0usize;
+                let mut pos = 0usize;
+                for (idx, ch) in rest.char_indices() {
+                    if ch == '<' {
+                        d += 1;
+                    } else if ch == '>' {
+                        d -= 1;
+                        if d == 0 {
+                            pos = idx + 1;
+                            break;
+                        }
+                    }
+                }
+                rest = rest[pos..].trim_start();
+            }
+            let name = parse_ident(rest);
             if !name.is_empty() {
                 let end = scan_item_end(src, k);
                 out.decls
@@ -330,6 +349,61 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
                 continue;
             }
         }
+
+        if starts_with_word_kw(after_pub, "impl") {
+            let mut j = k;
+            let mut depth = 0i32;
+            let mut started = false;
+            let mut header_end = k;
+            let mut end = bytes.len();
+            while j < bytes.len() {
+                let sk3 = skip_non_code(bytes, j);
+                if sk3 != j {
+                    j = sk3;
+                    continue;
+                }
+                if bytes[j] == b'{' {
+                    if !started {
+                        header_end = j;
+                    }
+                    depth += 1;
+                    started = true;
+                } else if bytes[j] == b'}' {
+                    depth -= 1;
+                    if started && depth == 0 {
+                        end = j + 1;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            let norm_header = src[k..header_end]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut key = format!("impl:{}", norm_header);
+            if out.decls.contains_key(&key) {
+                let mut n = 2usize;
+                while out.decls.contains_key(&format!("{}#{}", key, n)) {
+                    n += 1;
+                }
+                key = format!("{}#{}", key, n);
+            }
+            out.decls.insert(key, src[line_start..end].to_string());
+            i = end;
+            continue;
+        }
+
+        let after_opaque = if let Some(rest) = after_pub.strip_prefix("opaque") {
+            let trimmed = rest.trim_start_matches([' ', '\t']);
+            if trimmed.len() < rest.len() {
+                trimmed
+            } else {
+                after_pub
+            }
+        } else {
+            after_pub
+        };
 
         if let Some(rest) = after_pub.strip_prefix("fn ") {
             let name = parse_ident(rest.trim_start());
@@ -340,10 +414,11 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
                 i = end;
                 continue;
             }
-        } else if let Some((kind_tag, rest)) = after_pub
+        } else if let Some((kind_tag, rest)) = after_opaque
             .strip_prefix("struct ")
             .map(|r| ("struct", r))
             .or_else(|| after_pub.strip_prefix("enum ").map(|r| ("enum", r)))
+            .or_else(|| after_pub.strip_prefix("iface ").map(|r| ("iface", r)))
         {
             let name = parse_ident(rest.trim_start());
             if !name.is_empty() {
@@ -368,6 +443,67 @@ pub fn extract_all_decls(src: &str) -> ExtractedDecls {
                         }
                     }
                     j += 1;
+                }
+                if kind_tag == "struct" {
+                    let mut p = skip_ws_and_comments(bytes, end);
+                    while p < bytes.len()
+                        && (starts_with_word_kw(&src[p..], "inv")
+                            || starts_with_word_kw(&src[p..], "model"))
+                    {
+                        let kw_len = if starts_with_word_kw(&src[p..], "inv") {
+                            3
+                        } else {
+                            5
+                        };
+                        let mut q = p + kw_len;
+                        let mut d_paren = 0i32;
+                        let mut d_brace = 0i32;
+                        let mut last_code = q;
+                        while q < bytes.len() {
+                            let sk3 = skip_non_code(bytes, q);
+                            if sk3 != q {
+                                q = sk3;
+                                continue;
+                            }
+                            if bytes[q].is_ascii_whitespace() {
+                                q += 1;
+                                continue;
+                            }
+                            if d_paren == 0 && d_brace == 0 {
+                                let rem = &src[q..];
+                                let is_next_clause = starts_with_word_kw(rem, "inv")
+                                    || starts_with_word_kw(rem, "model");
+                                let is_top_decl = starts_with_word_kw(rem, "pub")
+                                    || starts_with_word_kw(rem, "opaque")
+                                    || starts_with_word_kw(rem, "fn")
+                                    || starts_with_word_kw(rem, "struct")
+                                    || starts_with_word_kw(rem, "enum")
+                                    || starts_with_word_kw(rem, "iface")
+                                    || starts_with_word_kw(rem, "impl")
+                                    || starts_with_word_kw(rem, "drop")
+                                    || starts_with_word_kw(rem, "const")
+                                    || starts_with_word_kw(rem, "resource")
+                                    || starts_with_word_kw(rem, "type")
+                                    || starts_with_word_kw(rem, "extern")
+                                    || starts_with_word_kw(rem, "use")
+                                    || starts_with_word_kw(rem, "import");
+                                if is_next_clause || is_top_decl {
+                                    break;
+                                }
+                            }
+                            match bytes[q] {
+                                b'(' | b'[' => d_paren += 1,
+                                b')' | b']' => d_paren = (d_paren - 1).max(0),
+                                b'{' => d_brace += 1,
+                                b'}' => d_brace = (d_brace - 1).max(0),
+                                _ => {}
+                            }
+                            q += 1;
+                            last_code = q;
+                        }
+                        end = last_code;
+                        p = skip_ws_and_comments(bytes, end);
+                    }
                 }
                 out.decls.insert(
                     format!("{}:{}", kind_tag, name),

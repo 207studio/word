@@ -975,6 +975,12 @@ impl<'a> Verifier<'a> {
                     st.stack_slices.insert(ss.clone());
                 }
             }
+            for (ak, peers) in &br.array_slice_aliases {
+                st.array_slice_aliases
+                    .entry(ak.clone())
+                    .or_default()
+                    .extend(peers.iter().cloned());
+            }
         }
         // Sweep: every freed buffer invalidates its cap and all derived slices!
         let all_freed: Vec<String> = st.freed_bufs.iter().cloned().collect();

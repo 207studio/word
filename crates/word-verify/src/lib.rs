@@ -40,14 +40,14 @@ use crate::cap::{compute_transitive_effects, fn_canonical_key};
 use crate::own::TypeTable;
 use word_ir::layout::TypeLayouts;
 use crate::state::ConstVal;
-use crate::summary::{compute_fn_frees_params, compute_ro_return_summaries};
+use crate::summary::collect_all_struct_slice_fields;
 use crate::termination::CallGraph;
 
 /// Maximum statically allowed slice/allocation length (256 MiB).
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m2b-hir-v4";
+const RULES_VERSION: &str = "m2b-hir-v5";
 
 pub struct Verifier<'a> {
     program: &'a Program,
@@ -296,22 +296,57 @@ impl<'a> Verifier<'a> {
         }
         let (_, fn_effects) =
             compute_transitive_effects(&items.shadow, &BTreeMap::new(), "", &items.generics);
-        let (
-            fn_returns_ro_slice,
-            fn_returns_ro_struct_fields,
-            fn_returns_ro_enum,
-            fn_writes_ro_to_param_fields,
-        ) = compute_ro_return_summaries(program, &structs, &enums);
+        let hir_summaries = word_hir::compute_summaries(program);
+        let mut fn_returns_ro_slice: BTreeMap<String, bool> = BTreeMap::new();
+        let mut fn_returns_ro_struct_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut fn_returns_ro_enum: BTreeMap<String, bool> = BTreeMap::new();
+        let mut fn_writes_ro_to_param_fields: BTreeMap<String, BTreeMap<usize, BTreeSet<String>>> =
+            BTreeMap::new();
+        let mut fn_frees_params: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        let mut fn_explicit_frees: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        for f in &program.functions {
+            let key = fn_canonical_key(f);
+            if let Some(s) = hir_summaries.by_key.get(&key) {
+                let whole_ro = matches!(s.ret_ro, word_hir::RoReturn::Whole);
+                fn_returns_ro_slice.insert(key.clone(), whole_ro);
+                fn_returns_ro_enum.insert(key.clone(), whole_ro);
+                let ro_fields = match &s.ret_ro {
+                    word_hir::RoReturn::StructFields(fs) => fs.clone(),
+                    _ => BTreeSet::new(),
+                };
+                fn_returns_ro_struct_fields.insert(key.clone(), ro_fields);
+                let mut pw_map: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+                for (&pidx, pw) in &s.param_ro_writes {
+                    match pw {
+                        word_hir::RoWrite::StructFields(fs) if !fs.is_empty() => {
+                            pw_map.insert(pidx, fs.clone());
+                        }
+                        word_hir::RoWrite::Whole => {
+                            if let Some(p) = f.params.get(pidx) {
+                                if let Type::Struct(ref sn) | Type::Generic { name: ref sn, .. } = p.ty {
+                                    let mut sf = BTreeSet::new();
+                                    collect_all_struct_slice_fields(sn, "", &structs, &mut sf, 0);
+                                    if !sf.is_empty() {
+                                        pw_map.insert(pidx, sf);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                fn_writes_ro_to_param_fields.insert(key.clone(), pw_map);
+                fn_frees_params.insert(key.clone(), s.frees_params.clone());
+                fn_explicit_frees.insert(key.clone(), s.explicit_frees.clone());
+            }
+        }
         let mut fn_name_to_key: BTreeMap<String, String> = BTreeMap::new();
         for f in items.externs.iter().chain(&program.functions) {
             let key = fn_canonical_key(f);
             fn_name_to_key.insert(key.clone(), key.clone());
             fn_name_to_key.entry(f.name.clone()).or_insert(key);
         }
-        let fn_frees_params = compute_fn_frees_params(&items.frees_shadow);
-        let fn_explicit_frees = compute_fn_frees_params(&items.shadow);
         let call_graph = CallGraph::build(&items.shadow);
-        let hir_summaries = word_hir::compute_summaries(program);
         Self {
             program,
             program_index: ProgramIndex::new(program),

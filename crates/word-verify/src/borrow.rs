@@ -30,6 +30,7 @@ struct State {
     vars: Vec<(String, Val)>,
     freed: Origins,
     escaped: Origins,
+    aliases: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl State {
@@ -43,11 +44,36 @@ impl State {
         }
         self.freed.extend(other.freed);
         self.escaped.extend(other.escaped);
+        for (k, vs) in other.aliases {
+            self.aliases.entry(k).or_default().extend(vs);
+        }
         self
     }
 
     fn find(&self, name: &str) -> Option<usize> {
         self.vars.iter().rposition(|(n, _)| n == name)
+    }
+
+    fn add_alias(&mut self, a: &str, b: &str) {
+        self.aliases.entry(a.to_string()).or_default().insert(b.to_string());
+        self.aliases.entry(b.to_string()).or_default().insert(a.to_string());
+    }
+
+    fn propagate_aliases(&mut self, name: &str, val: &Val) {
+        let mut queue = vec![name.to_string()];
+        let mut seen = BTreeSet::from([name.to_string()]);
+        while let Some(cur) = queue.pop() {
+            if let Some(peers) = self.aliases.get(&cur).cloned() {
+                for p in peers {
+                    if seen.insert(p.clone()) {
+                        if let Some(i) = self.find(&p) {
+                            self.vars[i].1.absorb(val);
+                        }
+                        queue.push(p);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -142,6 +168,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             ExprKind::Index(base, index) => {
                 self.eval(index);
                 let mut v = self.place(base);
+                self.check(&v, base);
                 v.ty = match v.ty {
                     Some(Type::Slice(t)) | Some(Type::Array(t, _)) | Some(Type::NamedArray(t, _)) => Some(*t),
                     _ => None,
@@ -293,13 +320,18 @@ impl<'t, 'a> Flow<'t, 'a> {
                     }
                     continue;
                 };
+                let root_name = self.st.vars[i].0.clone();
                 match &p.ty {
                     Type::Slice(t) if self.contains_slice(t) => {
                         self.st.vars[i].1.absorb(&all);
+                        self.st.propagate_aliases(&root_name, &all);
                         self.st.escaped.extend(all.borrow.iter().copied());
                     }
                     Type::Slice(_) => {}
-                    t if self.contains_slice(t) => self.st.vars[i].1.absorb(&all),
+                    t if self.contains_slice(t) => {
+                        self.st.vars[i].1.absorb(&all);
+                        self.st.propagate_aliases(&root_name, &all);
+                    }
                     _ if p.ownership == Ownership::Inout => {
                         let ptr = all.ptr.clone();
                         let v = &mut self.st.vars[i].1;
@@ -359,6 +391,25 @@ impl<'t, 'a> Flow<'t, 'a> {
                     }
                 }
                 out
+            }
+            "slice.from_array" => {
+                let mut out = Val::default();
+                for (i, a) in args.iter().enumerate() {
+                    let v = self.eval(a);
+                    if i == 0 {
+                        let elem = match v.ty {
+                            Some(Type::Array(t, _)) | Some(Type::NamedArray(t, _)) => Some(Type::Slice(t)),
+                            other => other,
+                        };
+                        out = Val {
+                            ptr: v.ptr,
+                            borrow: v.borrow,
+                            owner: false,
+                            ty: elem,
+                        };
+                    }
+                }
+                self.filtered(out)
             }
             "slice.sub" | "slice.subslice" | "slice.get" => {
                 let mut out = Val::default();
@@ -512,6 +563,13 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let mut v = self.eval(value);
                 v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if callee == "mem.alloc");
                 self.bind(name, ty, v);
+                if let ExprKind::Call { callee, args, .. } = &value.kind {
+                    if callee == "slice.from_array" {
+                        if let Some(root) = args.first().and_then(root_var) {
+                            self.st.add_alias(root, name);
+                        }
+                    }
+                }
                 false
             }
             StmtKind::LetMatch { name, ty, scrutinee, arms, .. } => {
@@ -529,7 +587,15 @@ impl<'t, 'a> Flow<'t, 'a> {
                         v.ty = self.st.vars[i].1.ty.clone();
                     }
                     let v = self.filtered(v);
-                    self.st.vars[i].1 = v;
+                    self.st.vars[i].1 = v.clone();
+                    self.st.propagate_aliases(name, &v);
+                }
+                if let ExprKind::Call { callee, args, .. } = &value.kind {
+                    if callee == "slice.from_array" {
+                        if let Some(root) = args.first().and_then(root_var) {
+                            self.st.add_alias(root, name);
+                        }
+                    }
                 }
                 false
             }
@@ -537,6 +603,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let v = self.eval(value);
                 if let Some(i) = self.st.find(target) {
                     self.st.vars[i].1.absorb(&v);
+                    self.st.propagate_aliases(target, &v);
                 }
                 false
             }
@@ -544,10 +611,13 @@ impl<'t, 'a> Flow<'t, 'a> {
                 self.eval(index);
                 let v = self.eval(value);
                 if let Some(i) = self.st.find(array) {
+                    let base_v = self.st.vars[i].1.clone();
+                    self.check(&base_v, &Expr { kind: ExprKind::Var(array.clone()), span: s.span });
                     if matches!(self.st.vars[i].1.ty, Some(Type::Slice(_)) | None) {
                         self.st.escaped.extend(v.borrow.iter().copied());
                     }
                     self.st.vars[i].1.absorb(&v);
+                    self.st.propagate_aliases(array, &v);
                 }
                 false
             }

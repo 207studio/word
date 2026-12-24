@@ -10,7 +10,7 @@ use word_ast::ast::*;
 
 /// Schema / verifier version baked into every v2 Merkle digest so soundness upgrades
 /// cleanly invalidate stale proof certificates.
-pub const SCHEMA_VERSION: &str = "word-v4.0";
+pub const SCHEMA_VERSION: &str = "word-v4.1";
 /// Domain separation tag for public ABI / contract digests.
 pub const DOMAIN_ABI_V2: &str = "WORD_ABI_V2";
 /// Domain separation tag for full proof-unit digests.
@@ -4514,6 +4514,45 @@ mod phase2_tests {
             proof_unit_hash(&p_if1.functions[0], &p_if1),
             proof_unit_hash(&p_if2.functions[0], &p_if2),
             "IfExpr inner local must not collide with outer local $l0"
+        );
+    }
+
+    #[test]
+    fn gate_v8_hir_summary_cache_invalidation() {
+        let p_drop1 = parse(
+            "struct Buf { ptr: Slice<u8> }\n\
+             drop Buf(b) eff { mem } { mem.free(b.ptr); }\n\
+             fn mid(p: Slice<u8>) -> i64 eff { mem } { ret p.len; }\n\
+             fn caller(p: Slice<u8>) -> i64 eff { mem } { let _ = mid(p); ret p.len; }",
+        );
+        let p_drop2 = parse(
+            "struct Buf { ptr: Slice<u8> }\n\
+             drop Buf(b) eff { mem } { mem.free(b.ptr); }\n\
+             fn mid(p: Slice<u8>) -> i64 eff { mem } { let b = Buf { ptr: p }; ret 0; }\n\
+             fn caller(p: Slice<u8>) -> i64 eff { mem } { let _ = mid(p); ret p.len; }",
+        );
+        assert_ne!(
+            proof_unit_hash(&p_drop1.functions[1], &p_drop1),
+            proof_unit_hash(&p_drop2.functions[1], &p_drop2),
+            "callee freeing param via Drop must invalidate caller proof hash"
+        );
+
+        let p_ro1 = parse(
+            "struct Pair { x: Slice<u8>, y: Slice<u8> }\n\
+             fn poison(p: Pair) -> i64 { p.x = \"ro\"; ret 0; }\n\
+             fn mid(p: Pair) -> i64 { let r = poison(p); ret r; }\n\
+             fn caller(p: Pair) -> i64 { let _ = mid(p); ret 0; }",
+        );
+        let p_ro2 = parse(
+            "struct Pair { x: Slice<u8>, y: Slice<u8> }\n\
+             fn poison(p: Pair) -> i64 { p.y = \"ro\"; ret 0; }\n\
+             fn mid(p: Pair) -> i64 { let r = poison(p); ret r; }\n\
+             fn caller(p: Pair) -> i64 { let _ = mid(p); ret 0; }",
+        );
+        assert_ne!(
+            proof_unit_hash(&p_ro1.functions[2], &p_ro1),
+            proof_unit_hash(&p_ro2.functions[2], &p_ro2),
+            "callee writing RO slice to d.x vs d.y via let-call must produce distinct caller hash"
         );
     }
 }
