@@ -296,6 +296,8 @@ impl ResolvedWorkspace {
             let mut raw_structs: Vec<(usize, StructDecl)> = Vec::new();
             let mut raw_enums: Vec<(usize, EnumDecl)> = Vec::new();
             let mut raw_aliases: Vec<(usize, TypeAlias)> = Vec::new();
+            let mut raw_ifaces: Vec<(usize, IfaceDecl)> = Vec::new();
+            let mut raw_iface_impls: Vec<(usize, IfaceImplDecl)> = Vec::new();
             let mut raw_fns: Vec<(usize, FnDecl)> = Vec::new();
             let mut raw_externs: Vec<(usize, ExternFnDecl)> = Vec::new();
             let mut raw_drops: Vec<(usize, DropDecl)> = Vec::new();
@@ -303,6 +305,14 @@ impl ResolvedWorkspace {
             for (file_idx, prog) in parsed_files {
                 raw_externs.extend(prog.extern_fns.into_iter().map(|d| (file_idx, d)));
                 raw_drops.extend(prog.drops.into_iter().map(|d| (file_idx, d)));
+                for mut iface in prog.ifaces {
+                    iface.crate_name = spec.name.clone();
+                    raw_ifaces.push((file_idx, iface));
+                }
+                for mut imp in prog.iface_impls {
+                    imp.crate_name = spec.name.clone();
+                    raw_iface_impls.push((file_idx, imp));
+                }
                 for mut c in prog.consts {
                     c.crate_name = spec.name.clone();
                     if local_symbols.consts.insert(c.name.clone(), c.is_pub).is_some() {
@@ -1073,6 +1083,61 @@ impl ResolvedWorkspace {
                 resolved_drops.push(d);
             }
 
+            let mut resolved_ifaces = Vec::with_capacity(raw_ifaces.len());
+            for (file_idx, mut iface) in raw_ifaces {
+                let ctx = ResolveCtx {
+                    spec,
+                    scope: &file_scopes[file_idx],
+                    local: &local_symbols,
+                    graph: &graph,
+                    raw_catalogs: &raw_catalogs,
+                    exports: &crate_exports,
+                    const_values: &global_const_values,
+                    type_vis: &global_type_vis,
+                    const_vis: &global_const_vis,
+                    fn_vis: &global_fn_vis,
+                    source_map: &source_map,
+                };
+                for m in &mut iface.methods {
+                    for p in &mut m.params {
+                        ctx.resolve_type(&mut p.ty, p.span)?;
+                    }
+                    ctx.resolve_type(&mut m.ret_ty, m.span)?;
+                }
+                iface.name = mangle(&spec.ident, &iface.name);
+                resolved_ifaces.push(iface);
+            }
+
+            let mut resolved_iface_impls = Vec::with_capacity(raw_iface_impls.len());
+            for (file_idx, mut imp) in raw_iface_impls {
+                let ctx = ResolveCtx {
+                    spec,
+                    scope: &file_scopes[file_idx],
+                    local: &local_symbols,
+                    graph: &graph,
+                    raw_catalogs: &raw_catalogs,
+                    exports: &crate_exports,
+                    const_values: &global_const_values,
+                    type_vis: &global_type_vis,
+                    const_vis: &global_const_vis,
+                    fn_vis: &global_fn_vis,
+                    source_map: &source_map,
+                };
+                ctx.resolve_type(&mut imp.target_ty, imp.span)?;
+                if let Type::Struct(ref m) | Type::Enum(ref m) | Type::Generic { name: ref m, .. } =
+                    imp.target_ty
+                {
+                    imp.target_base = m.clone();
+                }
+                for a in &mut imp.iface_args {
+                    ctx.resolve_type(a, imp.span)?;
+                }
+                for (_, fname) in &mut imp.method_fns {
+                    *fname = mangle(&spec.ident, fname);
+                }
+                resolved_iface_impls.push(imp);
+            }
+
             let own_program = Program {
                 imports: Vec::new(),
                 uses: Vec::new(),
@@ -1081,6 +1146,8 @@ impl ResolvedWorkspace {
                 structs: resolved_structs,
                 enums: resolved_enums,
                 type_aliases: resolved_aliases,
+                ifaces: resolved_ifaces,
+                iface_impls: resolved_iface_impls,
                 functions: resolved_fns,
                 drops: resolved_drops,
                 extern_fns: resolved_externs,
@@ -1232,6 +1299,8 @@ impl ResolvedWorkspace {
             merged.structs.extend(prog.structs);
             merged.enums.extend(prog.enums);
             merged.type_aliases.extend(prog.type_aliases);
+            merged.ifaces.extend(prog.ifaces);
+            merged.iface_impls.extend(prog.iface_impls);
             merged.functions.extend(prog.functions);
             merged.drops.extend(prog.drops);
             merged.extern_fns.extend(prog.extern_fns);
@@ -1788,6 +1857,29 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
             continue;
         }
 
+        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "iface") {
+            while i < tokens.len() && tokens[i].kind != TokenKind::LBrace {
+                i += 1;
+            }
+            if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::LBrace) {
+                let mut depth = 0usize;
+                i += 1;
+                while i < tokens.len() {
+                    match tokens[i].kind {
+                        TokenKind::LBrace => depth += 1,
+                        TokenKind::RBrace if depth == 0 => {
+                            i += 1;
+                            break;
+                        }
+                        TokenKind::RBrace => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
         if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "impl") {
             i += 1;
             if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::Lt) {
@@ -1808,10 +1900,19 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                     i += 1;
                 }
             }
-            let target_base = match tokens.get(i).map(|t| &t.kind) {
+            let first_name = match tokens.get(i).map(|t| &t.kind) {
                 Some(TokenKind::Ident(name)) => {
                     i += 1;
-                    name.clone()
+                    let mut full = name.clone();
+                    while tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::ColonColon) {
+                        i += 1;
+                        if let Some(TokenKind::Ident(seg)) = tokens.get(i).map(|t| &t.kind) {
+                            full.push_str("__");
+                            full.push_str(seg);
+                            i += 1;
+                        }
+                    }
+                    full
                 }
                 Some(TokenKind::I64) => {
                     i += 1;
@@ -1822,6 +1923,45 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                     "bool".to_string()
                 }
                 _ => String::new(),
+            };
+            if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::Lt) {
+                let mut angle = 0usize;
+                while i < tokens.len() {
+                    match tokens[i].kind {
+                        TokenKind::Lt => angle += 1,
+                        TokenKind::Gt => {
+                            angle -= 1;
+                            i += 1;
+                            if angle == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            let (iface_name, target_base) = if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::For) {
+                i += 1;
+                let tbase = match tokens.get(i).map(|t| &t.kind) {
+                    Some(TokenKind::Ident(name)) => {
+                        i += 1;
+                        name.clone()
+                    }
+                    Some(TokenKind::I64) => {
+                        i += 1;
+                        "i64".to_string()
+                    }
+                    Some(TokenKind::Bool) => {
+                        i += 1;
+                        "bool".to_string()
+                    }
+                    _ => String::new(),
+                };
+                (Some(first_name), tbase)
+            } else {
+                (None, first_name)
             };
             while i < tokens.len() && tokens[i].kind != TokenKind::LBrace {
                 i += 1;
@@ -1855,12 +1995,17 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                                 _ => None,
                             };
                             if let Some(mname) = mname {
-                                let mangled = format!("{}__m_{}", target_base, mname);
+                                let eff_pub = m_pub || iface_name.is_some();
+                                let mangled = if let Some(ref iname) = iface_name {
+                                    format!("{}__i_{}__m_{}", target_base, iname, mname)
+                                } else {
+                                    format!("{}__m_{}", target_base, mname)
+                                };
                                 catalog
                                     .symbols
                                     .entry(mangled.clone())
-                                    .or_insert((RawSymKind::Fn, m_pub));
-                                catalog.fns.entry(mangled).or_insert(m_pub);
+                                    .or_insert((RawSymKind::Fn, eff_pub));
+                                catalog.fns.entry(mangled).or_insert(eff_pub);
                             }
                             m_pub = false;
                         }
@@ -4756,6 +4901,8 @@ fn build_verify_program(
     prog.structs.extend(own_program.structs.clone());
     prog.enums.extend(own_program.enums.clone());
     prog.type_aliases.extend(own_program.type_aliases.clone());
+    prog.ifaces.extend(own_program.ifaces.clone());
+    prog.iface_impls.extend(own_program.iface_impls.clone());
     prog.functions.extend(own_program.functions.clone());
     prog.drops.extend(own_program.drops.clone());
     prog.extern_fns.extend(own_program.extern_fns.clone());

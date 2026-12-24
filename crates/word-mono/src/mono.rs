@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use word_ast::ast::{
-    builtin_os_result_enums, DropDecl, EnumDecl, ExprKind, ExternFnDecl, FnDecl, Param, Program,
-    Span, StructDecl, Type,
+    builtin_os_result_enums, DropDecl, DropInfo, EnumDecl, ExprKind, ExternFnDecl, FnDecl,
+    IfaceImplDecl, Param, Program, Span, StructDecl, Type, TypeBound,
 };
 
 use crate::mangle::mangle_instance;
@@ -549,9 +549,11 @@ impl<'a> Mono<'a> {
             return Ok(());
         };
         let subst = zip_subst(&f.type_params, &inst.args);
+        self.check_type_bounds(&f.type_bounds, &subst, f.span)?;
         self.enter(&f.crate_name, f.span, inst.depth, subst);
         let mut out = self.function(f)?;
         out.name = name.to_string();
+        out.type_bounds.clear();
         out.mono_origin = Some(f.name.clone());
         let mut refs = Refs::default();
         refs.function(&out);
@@ -563,12 +565,96 @@ impl<'a> Mono<'a> {
         Ok(())
     }
 
+    pub(crate) fn find_iface_impl<'b>(
+        &'b self,
+        iface_name: &str,
+        concrete_ty: &Type,
+    ) -> Option<&'b IfaceImplDecl> {
+        let want_iface = iface_name.rsplit("::").next().unwrap_or(iface_name);
+        let want_iface_short = want_iface.rsplit_once("__").map_or(want_iface, |(_, t)| t);
+        let target_key = self.concrete_target_base(concrete_ty);
+        let target_short = target_key.rsplit_once("__").map_or(target_key.as_str(), |(_, t)| t);
+        self.program.iface_impls.iter().find(|imp| {
+            let imp_iface = imp.iface_name.rsplit("::").next().unwrap_or(&imp.iface_name);
+            let imp_iface_short = imp_iface.rsplit_once("__").map_or(imp_iface, |(_, t)| t);
+            let iface_ok = imp.iface_name == iface_name || imp_iface_short == want_iface_short;
+            let imp_short = imp
+                .target_base
+                .rsplit_once("__")
+                .map_or(imp.target_base.as_str(), |(_, t)| t);
+            iface_ok && (imp.target_base == target_key || imp_short == target_short)
+        })
+    }
+
+    fn concrete_target_base(&self, ty: &Type) -> String {
+        match ty {
+            Type::Struct(n) | Type::Enum(n) => {
+                if let Some(inst) = self.instances.get(n) {
+                    self.types.items[inst.template].name.clone()
+                } else {
+                    n.clone()
+                }
+            }
+            Type::Generic { name, .. } => name.clone(),
+            Type::Resource { name, .. } => name.clone(),
+            other => other.display(),
+        }
+    }
+
+    fn check_type_bounds(
+        &self,
+        bounds: &[(String, Vec<TypeBound>)],
+        subst: &Subst,
+        span: Span,
+    ) -> Result<(), String> {
+        if bounds.is_empty() {
+            return Ok(());
+        }
+        let drops = DropInfo::new(self.program);
+        for (tp, bs) in bounds {
+            let Some(concrete) = subst.get(tp) else {
+                continue;
+            };
+            for b in bs {
+                if b.iface == "Copy" {
+                    if concrete.is_linear() || drops.needs_drop(concrete) {
+                        return Err(Self::error(
+                            span,
+                            "E_IFACE_NOT_IMPLEMENTED",
+                            &format!(
+                                "type `{}` does not satisfy `Copy` bound required for `{}`",
+                                concrete.display(),
+                                tp
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+                if self.find_iface_impl(&b.iface, concrete).is_none() {
+                    return Err(Self::error(
+                        span,
+                        "E_IFACE_NOT_IMPLEMENTED",
+                        &format!(
+                            "type `{}` does not implement interface `{}` required for `{}`",
+                            concrete.display(),
+                            b.iface,
+                            tp
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn run(mut self) -> Result<Program, String> {
         let program = self.program;
         let mut out = Program {
             imports: program.imports.clone(),
             uses: program.uses.clone(),
             resources: program.resources.clone(),
+            ifaces: program.ifaces.clone(),
+            iface_impls: program.iface_impls.clone(),
             ..Program::default()
         };
         for f in &program.functions {

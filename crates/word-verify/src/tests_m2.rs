@@ -280,3 +280,249 @@ fn m2a_impl_methods_generics_self_and_ufcs() {
         "#,
     );
 }
+
+fn verify_modular_src(src: &str) -> Vec<crate::Diagnostic> {
+    let tokens = tokenize(src).expect("tokenize");
+    let mut prog = Parser::new(tokens)
+        .parse_program()
+        .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+    word_ast::resolve_surface(&mut prog)
+        .unwrap_or_else(|e| panic!("surface failed: {e}\n{src}"));
+    let dir = std::env::temp_dir().join(format!("word_m2b_mod_{}", std::process::id()));
+    let mut cache = ProofCache::load(&dir.to_string_lossy());
+    Verifier::new(&prog).verify_program(&mut cache, false).diagnostics
+}
+
+#[test]
+fn m2b_iface_liskov_contracts_accept_valid_and_reject_violations() {
+    assert_ok(
+        r#"
+        pub iface Ord {
+            fn cmp(view self, view other: Self) -> i64
+                ens ret >= -1 && ret <= 1;
+        }
+
+        impl Ord for i64 {
+            fn cmp(view self, view rhs: i64) -> i64
+                ens ret >= -1 && ret <= 1
+            {
+                if self < rhs { ret -1; }
+                if self > rhs { ret 1; }
+                ret 0;
+            }
+        }
+
+        fn cmp_pair(a: i64, b: i64) -> i64
+            ens ret >= 0 && ret <= 2
+        {
+            ret a.cmp(b) + 1;
+        }
+        "#,
+    );
+
+    assert_rejects(
+        r#"
+        pub iface PosEval {
+            fn eval(view self, x: i64) -> i64
+                req x >= 0
+                ens ret >= 0;
+        }
+
+        impl PosEval for i64 {
+            fn eval(view self, x: i64) -> i64
+                req x >= 10
+                ens ret >= 0
+            {
+                ret x;
+            }
+        }
+        "#,
+        "E_IFACE_LISKOV_REQ",
+    );
+
+    assert_rejects(
+        r#"
+        pub iface Ord {
+            fn cmp(view self, view other: Self) -> i64
+                ens ret >= -1 && ret <= 1;
+        }
+
+        impl Ord for i64 {
+            fn cmp(view self, view other: i64) -> i64
+                ens ret >= -2 && ret <= 2
+            {
+                if self < other { ret -2; }
+                ret 0;
+            }
+        }
+        "#,
+        "E_IFACE_LISKOV_ENS",
+    );
+
+    assert_rejects(
+        r#"
+        pub iface Pure {
+            fn score(view self) -> i64;
+        }
+
+        impl Pure for i64 {
+            fn score(view self) -> i64
+                eff { io }
+            {
+                io.println(self);
+                ret self;
+            }
+        }
+        "#,
+        "E_IFACE_EFFECT_VIOLATION",
+    );
+
+    assert_rejects(
+        r#"
+        pub iface PairOps {
+            fn first(view self) -> i64;
+            fn second(view self) -> i64;
+        }
+
+        impl PairOps for i64 {
+            fn first(view self) -> i64 { ret self; }
+        }
+        "#,
+        "E_IFACE_MISSING_METHOD",
+    );
+}
+
+#[test]
+fn m2b_modular_generic_verification_proves_once_without_instantiation() {
+    let ok_diags = verify_modular_src(
+        r#"
+        pub iface Ord {
+            fn cmp(view self, view other: Self) -> i64
+                ens ret >= -1 && ret <= 1;
+        }
+
+        pub fn clamped_cmp<T: Ord>(view a: T, view b: T) -> i64
+            ens ret >= 0 && ret <= 2
+        {
+            ret a.cmp(b) + 1;
+        }
+
+        pub fn use_copy<T: Copy>(x: T) -> i64 {
+            let a = x;
+            let b = x;
+            ret 1;
+        }
+        "#,
+    );
+    assert!(ok_diags.is_empty(), "expected modular proof OK, got:\n{:#?}", ok_diags);
+
+    let bad_post = verify_modular_src(
+        r#"
+        pub iface Ord {
+            fn cmp(view self, view other: Self) -> i64
+                ens ret >= -1 && ret <= 1;
+        }
+
+        pub fn broken_cmp<T: Ord>(view a: T, view b: T) -> i64
+            ens ret >= 0 && ret <= 2
+        {
+            ret a.cmp(b) + 2;
+        }
+        "#,
+    );
+    assert!(
+        bad_post.iter().any(|d| d.code == "E_POSTCOND_FAIL"),
+        "expected modular E_POSTCOND_FAIL, got:\n{:#?}",
+        bad_post
+    );
+
+    let bad_move = verify_modular_src(
+        r#"
+        pub fn double_move<T>(own x: T) -> i64 {
+            let a = x;
+            let b = x;
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        bad_move.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+        "expected default generic move-only E_USE_AFTER_MOVE, got:\n{:#?}",
+        bad_move
+    );
+}
+
+#[test]
+fn m2b_generic_iface_dispatch_monomorphizes_and_checks_bounds() {
+    assert_ok(
+        r#"
+        pub iface Ord {
+            fn cmp(view self, view other: Self) -> i64
+                ens ret >= -1 && ret <= 1;
+        }
+
+        struct Score {
+            v: i64,
+        }
+
+        impl Ord for i64 {
+            fn cmp(view self, view other: i64) -> i64
+                ens ret >= -1 && ret <= 1
+            {
+                if self < other { ret -1; }
+                if self > other { ret 1; }
+                ret 0;
+            }
+        }
+
+        impl Ord for Score {
+            fn cmp(view self, view other: Score) -> i64
+                ens ret >= -1 && ret <= 1
+            {
+                if self.v < other.v { ret -1; }
+                if self.v > other.v { ret 1; }
+                ret 0;
+            }
+        }
+
+        pub fn pick_min<T: Ord>(own a: T, own b: T) -> T {
+            if a.cmp(b) <= 0 {
+                ret a;
+            }
+            ret b;
+        }
+
+        fn main() -> i64 {
+            let x = pick_min(10, 3);
+            let s = pick_min(Score { v: 7 }, Score { v: 2 });
+            if x >= 0 && x <= 100 && s.v >= 0 && s.v <= 100 {
+                ret x + s.v;
+            }
+            ret 0;
+        }
+        "#,
+    );
+
+    let missing_bound_src = r#"
+        pub iface Ord {
+            fn cmp(view self, view other: Self) -> i64;
+        }
+        struct Unordered { x: i64 }
+        pub fn pick_min<T: Ord>(own a: T, own b: T) -> T {
+            if a.cmp(b) <= 0 { ret a; }
+            ret b;
+        }
+        fn main() -> i64 {
+            let u = pick_min(Unordered { x: 1 }, Unordered { x: 2 });
+            ret u.x;
+        }
+    "#;
+    let prog = Parser::new(tokenize(missing_bound_src).unwrap())
+        .parse_program()
+        .unwrap();
+    let err = word_mono::monomorphize_program(&prog).unwrap_err();
+    assert!(
+        err.contains("E_IFACE_NOT_IMPLEMENTED"),
+        "expected E_IFACE_NOT_IMPLEMENTED, got: {err}"
+    );
+}

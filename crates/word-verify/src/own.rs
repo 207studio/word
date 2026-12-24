@@ -72,6 +72,19 @@ impl<'a> TypeTable<'a> {
             t.sigs.insert(qualified(&f.crate_name, &f.name), sig);
             t.sigs.insert(f.name.clone(), Sig { params: &f.params, ret_ty: &f.ret_ty, projection });
         }
+        for iface in &p.ifaces {
+            for m in &iface.methods {
+                let key = format!("__iface::{}::{}", iface.name, m.name);
+                t.sigs.insert(
+                    key,
+                    Sig {
+                        params: &m.params,
+                        ret_ty: &m.ret_ty,
+                        projection: m.ret_ownership,
+                    },
+                );
+            }
+        }
         for c in &p.consts {
             t.consts.insert(c.name.clone(), c.ty.clone());
         }
@@ -197,6 +210,7 @@ struct LoopCtx {
 struct Pass<'t, 'a> {
     table: &'t TypeTable<'a>,
     crate_name: String,
+    copy_params: BTreeSet<String>,
     scopes: Scopes,
     loops: Vec<LoopCtx>,
     self_name: Option<String>,
@@ -294,7 +308,10 @@ impl<'t, 'a> Pass<'t, 'a> {
     }
 
     fn move_only(&self, ty: Option<&Type>) -> bool {
-        ty.is_some_and(|t| self.table.info.is_move_only(t))
+        ty.is_some_and(|t| match t {
+            Type::TypeParam(p) => !self.copy_params.contains(p),
+            _ => self.table.info.is_move_only(t),
+        })
     }
 
     fn contains_slice(&self, ty: Option<&Type>) -> bool {
@@ -422,7 +439,9 @@ impl<'t, 'a> Pass<'t, 'a> {
 
     fn move_var(&mut self, name: &str, span: &Span) {
         let Some((i, j)) = self.find(name) else { return };
-        if !self.needs_drop(self.scopes[i][j].ty.as_ref()) {
+        let ty = self.scopes[i][j].ty.as_ref();
+        let is_noncopy_tp = matches!(ty, Some(Type::TypeParam(p)) if !self.copy_params.contains(p));
+        if !self.needs_drop(ty) && !is_noncopy_tp {
             return;
         }
         if self.self_name.as_deref() == Some(name) {
@@ -1210,9 +1229,16 @@ impl<'t, 'a> Pass<'t, 'a> {
 }
 
 pub(crate) fn analyze<'a>(table: &TypeTable<'a>, f: &FnDecl, self_name: Option<&str>) -> OwnReport {
+    let copy_params: BTreeSet<String> = f
+        .type_bounds
+        .iter()
+        .filter(|(_, bs)| bs.iter().any(|b| b.iface == "Copy"))
+        .map(|(tp, _)| tp.clone())
+        .collect();
     let mut pass = Pass {
         table,
         crate_name: f.crate_name.clone(),
+        copy_params,
         scopes: vec![Vec::new()],
         loops: Vec::new(),
         self_name: self_name.map(str::to_string),

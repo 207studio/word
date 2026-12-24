@@ -1852,15 +1852,33 @@ fn test_ffi_effect_denied_and_use_after_move_diagnostics() {
 fn test_mono_errors_and_uninstantiated_templates_are_reported() {
     let dir = temp_dir("v3_mono");
     write_file(
-        &dir.join("unused.word"),
+        &dir.join("unused_modular.word"),
         "fn id<T>(x: T) -> T {\n  ret x;\n}\nfn main() -> i64 {\n  ret 0;\n}\n",
+    );
+    let (code, out, _) =
+        wordc_in(&dir, &["verify", "unused_modular.word", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(0), "{}", out);
+    assert!(out.contains("\"warnings\": []"), "modular generic fn should verify without W_UNVERIFIED_GENERIC: {}", out);
+
+    write_file(
+        &dir.join("unused_buggy.word"),
+        "fn dup_move<T>(own x: T) -> i64 {\n  let a = x;\n  let b = x;\n  ret 0;\n}\nfn main() -> i64 {\n  ret 0;\n}\n",
+    );
+    let (code, out, _) =
+        wordc_in(&dir, &["verify", "unused_buggy.word", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "buggy uninstantiated generic must fail modular verification: {}", out);
+    assert!(out.contains("E_USE_AFTER_MOVE"), "{}", out);
+
+    write_file(
+        &dir.join("unused.word"),
+        "struct UnusedBox<T> {\n  v: T\n}\nfn main() -> i64 {\n  ret 0;\n}\n",
     );
     let (code, out, _) = wordc_in(&dir, &["verify", "unused.word", "--format=agent", "--no-cache"]);
     assert_eq!(code, Some(0), "{}", out);
-    assert!(out.contains("W_UNVERIFIED_GENERIC") && out.contains("\"fn id\""), "{}", out);
+    assert!(out.contains("W_UNVERIFIED_GENERIC") && out.contains("\"struct UnusedBox\""), "{}", out);
     let (code, _, err) = wordc_in(&dir, &["verify", "unused.word", "--no-cache"]);
     assert_eq!(code, Some(0));
-    assert!(err.contains("W_UNVERIFIED_GENERIC") && err.contains("fn id"), "{}", err);
+    assert!(err.contains("W_UNVERIFIED_GENERIC") && err.contains("struct UnusedBox"), "{}", err);
 
     write_file(
         &dir.join("arity.word"),

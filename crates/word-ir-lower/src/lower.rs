@@ -157,6 +157,7 @@ fn extern_signature(e: &ExternFnDecl) -> FnDecl {
         decreases: None,
         body: Vec::new(),
         type_params: Vec::new(),
+        type_bounds: Vec::new(),
         mono_origin: None,
         method_of: None,
         method_name: None,

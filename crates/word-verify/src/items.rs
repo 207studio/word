@@ -52,6 +52,7 @@ fn synthetic(crate_name: &str, name: String, params: Vec<Param>, ret_ty: Type, e
         decreases: None,
         body,
         type_params: Vec::new(),
+        type_bounds: Vec::new(),
         mono_origin: None,
         method_of: None,
         method_name: None,

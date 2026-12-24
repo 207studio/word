@@ -2720,6 +2720,9 @@ impl<'a> Verifier<'a> {
     }
 
     fn report_generic(&mut self, f: &FnDecl) -> bool {
+        if self.can_verify_generic_modular(f) {
+            return false;
+        }
         let generic = Program {
             functions: vec![f.clone()],
             ..Program::default()

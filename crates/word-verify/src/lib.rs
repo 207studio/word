@@ -3,6 +3,7 @@ mod borrow;
 mod consts;
 pub mod diag;
 mod expr;
+mod iface;
 mod interval;
 mod intrinsics;
 mod invariant;
@@ -46,7 +47,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m1d";
+const RULES_VERSION: &str = "m2b";
 
 pub struct Verifier<'a> {
     program: &'a Program,
@@ -100,9 +101,62 @@ fn contract_digest(program: &Program) -> String {
     let mut text = String::new();
     for s in program.structs.iter().filter(|s| s.is_opaque) {
         let invariants: Vec<String> = s.invariants.iter().map(Expr::to_source).collect();
-        text.push_str(&format!("{}::{}[{}];", s.crate_name, s.name, invariants.join("&&")));
+        let models: Vec<String> = s
+            .models
+            .iter()
+            .map(|m| format!("{}:{}={}", m.name, m.ty.display(), m.expr.to_source()))
+            .collect();
+        text.push_str(&format!(
+            "{}::{}[{}][{}];",
+            s.crate_name,
+            s.name,
+            invariants.join("&&"),
+            models.join(",")
+        ));
+    }
+    for iface in &program.ifaces {
+        text.push_str(&format!("iface {}::{}<", iface.crate_name, iface.name));
+        text.push_str(&iface.type_params.join(","));
+        text.push_str(">{");
+        for m in &iface.methods {
+            let ps: Vec<String> = m
+                .params
+                .iter()
+                .map(|p| format!("{:?}:{}:{}", p.ownership, p.name, p.ty.display()))
+                .collect();
+            let reqs: Vec<String> = m.requires.iter().map(Expr::to_source).collect();
+            let enss: Vec<String> = m.ensures.iter().map(Expr::to_source).collect();
+            text.push_str(&format!(
+                "fn {}({})->{:?} {} eff[{}] req[{}] ens[{}];",
+                m.name,
+                ps.join(","),
+                m.ret_ownership,
+                m.ret_ty.display(),
+                m.effects.join(","),
+                reqs.join("&&"),
+                enss.join("&&")
+            ));
+        }
+        text.push_str("};");
+    }
+    for imp in &program.iface_impls {
+        text.push_str(&format!(
+            "impl {}::{} for {};",
+            imp.crate_name, imp.iface_name, imp.target_base
+        ));
     }
     for f in &program.functions {
+        if !f.type_bounds.is_empty() {
+            let bs: Vec<String> = f
+                .type_bounds
+                .iter()
+                .map(|(tp, list)| {
+                    let names: Vec<&str> = list.iter().map(|b| b.iface.as_str()).collect();
+                    format!("{}:{}", tp, names.join("+"))
+                })
+                .collect();
+            text.push_str(&format!("bounds {}::{}[{}];", f.crate_name, f.name, bs.join(",")));
+        }
         if f.ret_ownership != Ownership::Copy {
             text.push_str(&format!("{}::{} {:?};", f.crate_name, f.name, f.ret_ownership));
         } else if f.effects.is_empty() && f.requires.is_empty() && !f.ensures.is_empty() {
@@ -434,6 +488,7 @@ impl<'a> Verifier<'a> {
         self.ensure_consts_evaluated();
 
         self.emit_item_diags("");
+        self.verify_iface_impls("");
 
         let mut cached_hits = 0usize;
         let mut total_obligations = 0usize;
@@ -495,6 +550,7 @@ impl<'a> Verifier<'a> {
 
         let crate_name = cache.crate_name();
         self.emit_item_diags(crate_name);
+        self.verify_iface_impls(crate_name);
         let mut total_functions = 0usize;
         let mut cached_hits = 0usize;
         let mut total_obligations = 0usize;

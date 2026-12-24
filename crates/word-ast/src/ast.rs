@@ -353,6 +353,50 @@ pub struct TypeAlias {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeBound {
+    pub iface: String,
+    pub args: Vec<Type>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct IfaceMethodDecl {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: Type,
+    pub ret_ownership: Ownership,
+    pub ret_refinement: Option<Expr>,
+    pub effects: Vec<String>,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
+    pub decreases: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct IfaceDecl {
+    pub is_pub: bool,
+    pub crate_name: String,
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub methods: Vec<IfaceMethodDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct IfaceImplDecl {
+    pub crate_name: String,
+    pub type_params: Vec<String>,
+    pub type_bounds: Vec<(String, Vec<TypeBound>)>,
+    pub iface_name: String,
+    pub iface_args: Vec<Type>,
+    pub target_ty: Type,
+    pub target_base: String,
+    pub method_fns: Vec<(String, String)>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct FnDecl {
     pub is_pub: bool,
@@ -368,6 +412,7 @@ pub struct FnDecl {
     pub decreases: Option<Expr>,
     pub body: Vec<Stmt>,
     pub type_params: Vec<String>,
+    pub type_bounds: Vec<(String, Vec<TypeBound>)>,
     pub mono_origin: Option<String>,
     pub method_of: Option<String>,
     pub method_name: Option<String>,
@@ -408,6 +453,8 @@ pub struct Program {
     pub enums: Vec<EnumDecl>,
     #[allow(dead_code)]
     pub type_aliases: Vec<TypeAlias>,
+    pub ifaces: Vec<IfaceDecl>,
+    pub iface_impls: Vec<IfaceImplDecl>,
     pub functions: Vec<FnDecl>,
     pub drops: Vec<DropDecl>,
     pub extern_fns: Vec<ExternFnDecl>,

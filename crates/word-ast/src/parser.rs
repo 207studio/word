@@ -282,9 +282,17 @@ impl Parser {
     }
 
     fn parse_type_params(&mut self) -> Result<Vec<String>, String> {
+        let (params, _) = self.parse_type_params_with_bounds()?;
+        Ok(params)
+    }
+
+    fn parse_type_params_with_bounds(
+        &mut self,
+    ) -> Result<(Vec<String>, Vec<(String, Vec<TypeBound>)>), String> {
         let mut params: Vec<String> = Vec::new();
+        let mut bounds: Vec<(String, Vec<TypeBound>)> = Vec::new();
         if self.peek().kind != TokenKind::Lt {
-            return Ok(params);
+            return Ok((params, bounds));
         }
         self.advance();
         loop {
@@ -301,14 +309,42 @@ impl Parser {
                     span.line, span.col, name
                 ));
             }
-            params.push(name);
+            params.push(name.clone());
+            if self.peek().kind == TokenKind::Colon {
+                self.advance();
+                let mut param_bounds = Vec::new();
+                loop {
+                    let bspan = self.peek().span;
+                    let (first, _) = self.expect_ident()?;
+                    let iface = self.finish_qualified_ident(first)?;
+                    let args = if self.peek().kind == TokenKind::Lt {
+                        let saved = std::mem::replace(&mut self.type_params, params.clone());
+                        let res = self.parse_type_args();
+                        self.type_params = saved;
+                        res?
+                    } else {
+                        Vec::new()
+                    };
+                    param_bounds.push(TypeBound {
+                        iface,
+                        args,
+                        span: bspan,
+                    });
+                    if self.peek().kind == TokenKind::Plus {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                bounds.push((name, param_bounds));
+            }
             if self.peek().kind != TokenKind::Comma {
                 break;
             }
             self.advance();
         }
         self.expect_type_gt()?;
-        Ok(params)
+        Ok((params, bounds))
     }
 
     fn parse_effect_clause(&mut self, effects: &mut Vec<String>) -> Result<(), String> {
@@ -503,6 +539,8 @@ impl Parser {
         let mut structs = Vec::new();
         let mut enums = Vec::new();
         let mut type_aliases = Vec::new();
+        let mut ifaces = Vec::new();
+        let mut iface_impls = Vec::new();
         let mut functions = Vec::new();
         let mut drops: Vec<DropDecl> = Vec::new();
         let mut extern_fns = Vec::new();
@@ -554,8 +592,12 @@ impl Parser {
                 drops.push(d);
                 continue;
             }
+            if self.peek_contextual("iface") {
+                ifaces.push(self.parse_iface(is_pub)?);
+                continue;
+            }
             if !is_pub && self.peek_contextual("impl") {
-                self.parse_impl(&mut functions)?;
+                self.parse_impl(&mut functions, &mut iface_impls)?;
                 continue;
             }
 
@@ -616,6 +658,8 @@ impl Parser {
             structs,
             enums,
             type_aliases,
+            ifaces,
+            iface_impls,
             functions,
             drops,
             extern_fns,
@@ -1067,7 +1111,7 @@ impl Parser {
     fn parse_fn(&mut self, is_pub: bool) -> Result<FnDecl, String> {
         let fn_tok = self.expect(TokenKind::Fn)?;
         let (name, _) = self.expect_ident()?;
-        let type_params = self.parse_type_params()?;
+        let (type_params, type_bounds) = self.parse_type_params_with_bounds()?;
         self.type_params = type_params.clone();
         let params = self.parse_params()?;
         let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type()?;
@@ -1081,6 +1125,7 @@ impl Parser {
             ret_refinement,
         )?;
         f.ret_ownership = ret_ownership;
+        f.type_bounds = type_bounds;
         Ok(f)
     }
 
@@ -1245,6 +1290,7 @@ impl Parser {
             decreases,
             body,
             type_params,
+            type_bounds: Vec::new(),
             mono_origin: None,
             method_of: None,
             method_name: None,
@@ -1253,10 +1299,97 @@ impl Parser {
         })
     }
 
-    fn parse_impl(&mut self, functions: &mut Vec<FnDecl>) -> Result<(), String> {
-        let _impl_tok = self.advance();
-        let impl_type_params = self.parse_type_params()?;
+    fn parse_iface(&mut self, is_pub: bool) -> Result<IfaceDecl, String> {
+        let span = self.advance().span;
+        let (name, _) = self.expect_ident()?;
+        let type_params = self.parse_type_params()?;
+        let mut scoped_tps = type_params.clone();
+        scoped_tps.push("Self".to_string());
+        let saved_tps = std::mem::replace(&mut self.type_params, scoped_tps);
+        let saved_self = self.self_ty.replace(Type::TypeParam("Self".to_string()));
+        self.expect(TokenKind::LBrace)?;
+        let mut methods = Vec::new();
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            let mspan = self.expect(TokenKind::Fn)?.span;
+            let (mname, _) = self.expect_member_ident()?;
+            let params = self.parse_params()?;
+            let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type()?;
+            let mut effects = Vec::new();
+            let mut requires = Vec::new();
+            let mut ensures = Vec::new();
+            let mut decreases = None;
+            loop {
+                match self.peek().kind {
+                    TokenKind::Eff => self.parse_effect_clause(&mut effects)?,
+                    TokenKind::Req => {
+                        self.advance();
+                        requires.push(self.parse_expr_no_struct()?);
+                    }
+                    TokenKind::Ens => {
+                        self.advance();
+                        ensures.push(self.parse_expr_no_struct()?);
+                    }
+                    TokenKind::Dec => {
+                        self.advance();
+                        decreases = Some(self.parse_expr_no_struct()?);
+                    }
+                    _ => break,
+                }
+            }
+            self.eat_optional_semi();
+            methods.push(IfaceMethodDecl {
+                name: mname,
+                params,
+                ret_ty,
+                ret_ownership,
+                ret_refinement,
+                effects,
+                requires,
+                ensures,
+                decreases,
+                span: mspan,
+            });
+        }
+        self.expect(TokenKind::RBrace)?;
+        self.self_ty = saved_self;
+        self.type_params = saved_tps;
+        Ok(IfaceDecl {
+            is_pub,
+            crate_name: String::new(),
+            name,
+            type_params,
+            methods,
+            span,
+        })
+    }
+
+    fn parse_impl(
+        &mut self,
+        functions: &mut Vec<FnDecl>,
+        iface_impls: &mut Vec<IfaceImplDecl>,
+    ) -> Result<(), String> {
+        let impl_span = self.advance().span;
+        let (impl_type_params, impl_type_bounds) = self.parse_type_params_with_bounds()?;
         let saved_tps = std::mem::replace(&mut self.type_params, impl_type_params.clone());
+
+        let header_pos = self.pos;
+        let mut iface_header: Option<(String, Vec<Type>)> = None;
+        if let TokenKind::Ident(first) = self.peek().kind.clone() {
+            self.advance();
+            let candidate_name = self.finish_qualified_ident(first)?;
+            let candidate_args = if self.peek().kind == TokenKind::Lt {
+                self.parse_type_args()?
+            } else {
+                Vec::new()
+            };
+            if self.peek().kind == TokenKind::For {
+                self.advance();
+                iface_header = Some((candidate_name, candidate_args));
+            } else {
+                self.pos = header_pos;
+            }
+        }
+
         let (target_ty, _) = self.parse_type_with_refinement()?;
         let target_base = match &target_ty {
             Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => n.clone(),
@@ -1265,42 +1398,71 @@ impl Parser {
         };
         let saved_self = self.self_ty.replace(target_ty.clone());
         self.expect(TokenKind::LBrace)?;
+        let mut method_fns = Vec::new();
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
             let is_pub = if self.peek().kind == TokenKind::Pub {
                 self.advance();
                 true
             } else {
-                false
+                iface_header.is_some()
             };
             let fn_tok = self.expect(TokenKind::Fn)?;
             let (mname, _) = self.expect_member_ident()?;
-            let fn_type_params = self.parse_type_params()?;
+            let (fn_type_params, fn_type_bounds) = self.parse_type_params_with_bounds()?;
             let mut combined_tps = impl_type_params.clone();
             for tp in fn_type_params {
                 if !combined_tps.contains(&tp) {
                     combined_tps.push(tp);
                 }
             }
+            let mut combined_bounds = impl_type_bounds.clone();
+            combined_bounds.extend(fn_type_bounds);
             self.type_params = combined_tps.clone();
             let params = self.parse_params()?;
             let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type()?;
-            let mangled = format!("{}__m_{}", target_base.replace("::", "__"), mname);
+            let mangled = if let Some((ref iname, _)) = iface_header {
+                format!(
+                    "{}__i_{}__m_{}",
+                    target_base.replace("::", "__"),
+                    iname.replace("::", "__"),
+                    mname
+                )
+            } else {
+                format!("{}__m_{}", target_base.replace("::", "__"), mname)
+            };
             let mut f = self.parse_fn_tail(
                 is_pub,
                 fn_tok.span,
-                mangled,
+                mangled.clone(),
                 combined_tps,
                 params,
                 ret_ty,
                 ret_refinement,
             )?;
             f.ret_ownership = ret_ownership;
+            f.type_bounds = combined_bounds;
             f.method_of = Some(target_base.clone());
-            f.method_name = Some(mname);
+            f.method_name = Some(mname.clone());
+            if iface_header.is_some() {
+                method_fns.push((mname, mangled));
+            }
             functions.push(f);
             self.type_params = impl_type_params.clone();
         }
         self.expect(TokenKind::RBrace)?;
+        if let Some((iface_name, iface_args)) = iface_header {
+            iface_impls.push(IfaceImplDecl {
+                crate_name: String::new(),
+                type_params: impl_type_params,
+                type_bounds: impl_type_bounds,
+                iface_name,
+                iface_args,
+                target_ty,
+                target_base,
+                method_fns,
+                span: impl_span,
+            });
+        }
         self.self_ty = saved_self;
         self.type_params = saved_tps;
         Ok(())

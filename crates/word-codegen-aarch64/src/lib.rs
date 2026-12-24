@@ -2673,6 +2673,7 @@ mod tests {
         FnDecl {
             ret_ownership: Ownership::Copy,
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
             method_of: None,
             method_name: None,

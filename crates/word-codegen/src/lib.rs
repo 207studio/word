@@ -95,6 +95,7 @@ mod tests {
     fn func(name: &str, params: Vec<Param>, ret_ty: Type, body: Vec<Stmt>) -> FnDecl {
         FnDecl {
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
             method_of: None,
             method_name: None,
@@ -847,6 +848,7 @@ mod tests {
 
         prog.enums.push(EnumDecl {
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
             is_pub: true,
             crate_name: "main".to_string(),

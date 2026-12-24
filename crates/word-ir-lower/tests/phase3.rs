@@ -565,3 +565,56 @@ fn m2a_methods_try_if_match_contextual_variants_execute() {
     );
     assert_eq!(r, 42);
 }
+
+#[test]
+fn m2b_iface_generic_dispatch_executes_statically() {
+    let (r, _) = run(
+        r#"
+        pub iface Ord {
+            fn cmp(view self, view other: Self) -> i64
+                ens ret >= -1 && ret <= 1;
+        }
+
+        struct Score {
+            v: i64,
+        }
+
+        impl Ord for i64 {
+            fn cmp(view self, view other: i64) -> i64
+                ens ret >= -1 && ret <= 1
+            {
+                if self < other { ret -1; }
+                if self > other { ret 1; }
+                ret 0;
+            }
+        }
+
+        impl Ord for Score {
+            fn cmp(view self, view other: Score) -> i64
+                ens ret >= -1 && ret <= 1
+            {
+                if self.v < other.v { ret -1; }
+                if self.v > other.v { ret 1; }
+                ret 0;
+            }
+        }
+
+        pub fn pick_min<T: Ord>(own a: T, own b: T) -> T {
+            if a.cmp(b) <= 0 {
+                ret a;
+            }
+            ret b;
+        }
+
+        fn main() -> i64 {
+            let x = pick_min(40, 30);
+            let s = pick_min(Score { v: 12 }, Score { v: 99 });
+            if x >= 0 && x <= 100 && s.v >= 0 && s.v <= 100 {
+                ret x + s.v;
+            }
+            ret 0;
+        }
+        "#,
+    );
+    assert_eq!(r, 42);
+}

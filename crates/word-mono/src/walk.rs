@@ -525,6 +525,50 @@ impl Mono<'_> {
         expected: Option<&Type>,
         span: Span,
     ) -> Result<Walked, String> {
+        if let Some(rest) = callee.strip_prefix("__iface::") {
+            if let Some((iface_name, method_name)) = rest.rsplit_once("::") {
+                let Some(self_ty_raw) = type_args.first() else {
+                    return Err(Self::error(
+                        span,
+                        "E_IFACE_NOT_IMPLEMENTED",
+                        &format!("interface dispatch `{}` missing Self type argument", callee),
+                    ));
+                };
+                self.span = span;
+                let concrete_self = self.concrete_here(self_ty_raw)?;
+                let imp = self
+                    .find_iface_impl(iface_name, &concrete_self)
+                    .ok_or_else(|| {
+                        Self::error(
+                            span,
+                            "E_IFACE_NOT_IMPLEMENTED",
+                            &format!(
+                                "type `{}` does not implement interface `{}`",
+                                concrete_self.display(),
+                                iface_name
+                            ),
+                        )
+                    })?;
+                let impl_fn = imp
+                    .method_fns
+                    .iter()
+                    .find(|(m, _)| m == method_name)
+                    .map(|(_, fname)| fname.clone())
+                    .ok_or_else(|| {
+                        Self::error(
+                            span,
+                            "E_IFACE_MISSING_METHOD",
+                            &format!(
+                                "impl `{}` for `{}` is missing method `{}`",
+                                iface_name,
+                                concrete_self.display(),
+                                method_name
+                            ),
+                        )
+                    })?;
+                return self.call(&impl_fn, args, &[], expected, span);
+            }
+        }
         let build = |callee: String, args: Vec<Expr>| ExprKind::Call {
             callee,
             args,

@@ -921,7 +921,10 @@ impl<'a> Verifier<'a> {
                     "thread.join" => return self.verify_join(f, expr, args, st),
                     _ => {}
                 }
-                let mut expected: Vec<Type> = match self.resolve_callee_sig(f, callee) {
+                let mut expected: Vec<Type> = match self
+                    .resolve_callee_sig(f, callee)
+                    .or_else(|| self.iface_method_sig(callee, type_args))
+                {
                     Some(sig) => sig
                         .params
                         .iter()
@@ -1877,7 +1880,9 @@ impl<'a> Verifier<'a> {
                 }
 
                 // Resolve user function callee (prefer same-crate match when unqualified)
-                let resolved_sig = self.resolve_callee_sig(f, callee);
+                let resolved_sig = self
+                    .resolve_callee_sig(f, callee)
+                    .or_else(|| self.iface_method_sig(callee, type_args));
 
                 if let Some(sig) = resolved_sig {
                     // Cross-crate visibility check (only when both caller & callee belong to named crates)

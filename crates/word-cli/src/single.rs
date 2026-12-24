@@ -75,14 +75,29 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
         std_used: None,
     };
     let templates = pipeline::generic_templates(&program);
+    let mut cache = ProofCache::load(".wordcache");
+    let mut modular_verified = std::collections::BTreeSet::new();
+    if program.functions.iter().any(|f| !f.type_params.is_empty()) {
+        let mut raw_resolved = program.clone();
+        if word_ast::resolve_surface(&mut raw_resolved).is_ok() {
+            let (verified_fns, mod_report) = Verifier::new_for_target(&raw_resolved, req.target)
+                .with_sourcemap(&source_map)
+                .verify_modular_generics(&mut cache, req.use_cache);
+            if !mod_report.diagnostics.is_empty() {
+                return Err(rejected(mod_report.diagnostics));
+            }
+            for name in verified_fns {
+                let bare = name.rsplit("::").next().unwrap_or(&name);
+                modular_verified.insert(format!("fn {}", bare));
+            }
+        }
+    }
     let program =
         pipeline::monomorphize(&program, pipeline::diag_file(&program, req.file), "")
             .map_err(|d| rejected(vec![*d]))?;
-    let unverified = templates
-        .difference(&pipeline::instantiated_templates(&program))
-        .cloned()
-        .collect();
-    let mut cache = ProofCache::load(".wordcache");
+    let mut covered = pipeline::instantiated_templates(&program);
+    covered.extend(modular_verified);
+    let unverified = templates.difference(&covered).cloned().collect();
     let report = Verifier::new_for_target(&program, req.target)
         .with_sourcemap(&source_map)
         .verify_program(&mut cache, req.use_cache);

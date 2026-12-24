@@ -2348,6 +2348,7 @@ mod tests {
             decreases: None,
             body,
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
             method_of: None,
             method_name: None,
@@ -2450,6 +2451,7 @@ mod tests {
             defaults: vec![Some(int_expr(0)), None],
             span: sp(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
         });
         prog.enums.push(EnumDecl {
@@ -2470,6 +2472,7 @@ mod tests {
             ],
             span: sp(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
         });
         prog.resources.push(ResourceDecl {
@@ -2613,6 +2616,7 @@ mod tests {
             ],
             span: sp(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
         });
         prog.structs.push(StructDecl {
@@ -2632,6 +2636,7 @@ mod tests {
             defaults: vec![None, None],
             span: sp(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
         });
 
@@ -2724,6 +2729,7 @@ mod tests {
                 },
             ],
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
             method_of: None,
             method_name: None,
@@ -2915,6 +2921,7 @@ mod tests {
             defaults: vec![None],
             span: sp(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
         });
         prog.structs.push(StructDecl {
@@ -2928,6 +2935,7 @@ mod tests {
             defaults: vec![None],
             span: sp(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
         });
 
@@ -3132,6 +3140,7 @@ mod tests {
             })],
             span: sp(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
         });
 
@@ -3202,6 +3211,7 @@ mod tests {
             ],
             span: sp(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
         });
         let helper = sample_fn(
@@ -3232,6 +3242,7 @@ mod tests {
             })],
             span: sp(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
         });
         let mut pub_fn = sample_fn(
@@ -3306,6 +3317,7 @@ mod tests {
             defaults: vec![Some(int_expr(0))],
             span: sp(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
         });
         prog.enums.push(EnumDecl {
@@ -3326,6 +3338,7 @@ mod tests {
             ],
             span: sp(),
             type_params: Vec::new(),
+            type_bounds: Vec::new(),
             mono_origin: None,
         });
 

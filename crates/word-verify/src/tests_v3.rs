@@ -129,7 +129,8 @@ fn wide_constants_are_exact() {
 
 #[test]
 fn generic_functions_are_rejected_not_panicked() {
-    rejects("fn id<T>(x: T) -> T { ret x }", "E_TYPE_MISMATCH");
+    ok("fn id<T>(x: T) -> T { ret x }");
+    rejects("struct Box<T> { v: T } fn unbox<T>(b: Box<T>) -> T { ret b.v }", "E_TYPE_MISMATCH");
 }
 
 #[test]

@@ -2019,6 +2019,7 @@ mod tests {
             type_aliases: Vec::new(),
             functions: vec![FnDecl {
                 type_params: Vec::new(),
+                type_bounds: Vec::new(),
                 mono_origin: None,
                 method_of: None,
                 method_name: None,

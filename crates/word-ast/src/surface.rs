@@ -739,6 +739,7 @@ fn stmts_have_control(stmts: &[Stmt]) -> bool {
 struct SurfaceResolver {
     structs: HashMap<String, StructDecl>,
     enums: HashMap<String, EnumDecl>,
+    ifaces: HashMap<String, IfaceDecl>,
     fn_sigs: HashMap<String, FnSigInfo>,
     methods: HashMap<(String, String), String>,
     free_fns: HashMap<String, Vec<String>>,
@@ -761,6 +762,14 @@ impl SurfaceResolver {
         let mut enums = HashMap::new();
         for e in &program.enums {
             enums.insert(e.name.clone(), e.clone());
+        }
+        let mut ifaces = HashMap::new();
+        for iface in &program.ifaces {
+            ifaces.insert(iface.name.clone(), iface.clone());
+            let short = strip_qualifier(&iface.name).to_string();
+            if short != iface.name {
+                ifaces.entry(short).or_insert_with(|| iface.clone());
+            }
         }
         let mut fn_sigs = HashMap::new();
         let mut methods = HashMap::new();
@@ -802,6 +811,7 @@ impl SurfaceResolver {
         Self {
             structs,
             enums,
+            ifaces,
             fn_sigs,
             methods,
             free_fns,
@@ -810,16 +820,17 @@ impl SurfaceResolver {
     }
 
     fn resolve_program(&self, program: &mut Program) -> Result<(), String> {
+        let no_bounds: HashMap<String, Vec<TypeBound>> = HashMap::new();
         for s in &mut program.structs {
             let mut env = self.consts.clone();
             for (fname, fty) in &s.fields {
                 env.insert(fname.clone(), fty.clone());
             }
             for inv in &mut s.invariants {
-                self.resolve_expr(inv, Some(&Type::Bool), &env, &s.crate_name)?;
+                self.resolve_expr(inv, Some(&Type::Bool), &env, &no_bounds, &s.crate_name)?;
             }
             for m in &mut s.models {
-                self.resolve_expr(&mut m.expr, Some(&m.ty), &env, &s.crate_name)?;
+                self.resolve_expr(&mut m.expr, Some(&m.ty), &env, &no_bounds, &s.crate_name)?;
             }
         }
         for f in &mut program.functions {
@@ -827,22 +838,23 @@ impl SurfaceResolver {
             for p in &f.params {
                 env.insert(p.name.clone(), p.ty.clone());
             }
+            let bounds_map: HashMap<String, Vec<TypeBound>> = f.type_bounds.iter().cloned().collect();
             for r in &mut f.requires {
-                self.resolve_expr(r, Some(&Type::Bool), &env, &f.crate_name)?;
+                self.resolve_expr(r, Some(&Type::Bool), &env, &bounds_map, &f.crate_name)?;
             }
             let mut ens_env = env.clone();
             ens_env.insert("ret".to_string(), f.ret_ty.clone());
             ens_env.insert("v".to_string(), f.ret_ty.clone());
             for e in &mut f.ensures {
-                self.resolve_expr(e, Some(&Type::Bool), &ens_env, &f.crate_name)?;
+                self.resolve_expr(e, Some(&Type::Bool), &ens_env, &bounds_map, &f.crate_name)?;
             }
             if let Some(ref mut rr) = f.ret_refinement {
-                self.resolve_expr(rr, Some(&Type::Bool), &ens_env, &f.crate_name)?;
+                self.resolve_expr(rr, Some(&Type::Bool), &ens_env, &bounds_map, &f.crate_name)?;
             }
             if let Some(ref mut dec) = f.decreases {
-                self.resolve_expr(dec, None, &env, &f.crate_name)?;
+                self.resolve_expr(dec, None, &env, &bounds_map, &f.crate_name)?;
             }
-            self.resolve_stmts(&mut f.body, &mut env, &f.ret_ty, &f.crate_name)?;
+            self.resolve_stmts(&mut f.body, &mut env, &bounds_map, &f.ret_ty, &f.crate_name)?;
         }
         for d in &mut program.drops {
             let mut env = self.consts.clone();
@@ -855,7 +867,7 @@ impl SurfaceResolver {
                 }
             };
             env.insert(d.self_name.clone(), self_ty);
-            self.resolve_stmts(&mut d.body, &mut env, &Type::Unit, &d.crate_name)?;
+            self.resolve_stmts(&mut d.body, &mut env, &no_bounds, &Type::Unit, &d.crate_name)?;
         }
         Ok(())
     }
@@ -864,11 +876,12 @@ impl SurfaceResolver {
         &self,
         stmts: &mut [Stmt],
         env: &mut HashMap<String, Type>,
+        bounds: &HashMap<String, Vec<TypeBound>>,
         ret_ty: &Type,
         crate_name: &str,
     ) -> Result<(), String> {
         for stmt in stmts {
-            self.resolve_stmt(stmt, env, ret_ty, crate_name)?;
+            self.resolve_stmt(stmt, env, bounds, ret_ty, crate_name)?;
         }
         Ok(())
     }
@@ -877,6 +890,7 @@ impl SurfaceResolver {
         &self,
         stmt: &mut Stmt,
         env: &mut HashMap<String, Type>,
+        bounds: &HashMap<String, Vec<TypeBound>>,
         ret_ty: &Type,
         crate_name: &str,
     ) -> Result<(), String> {
@@ -889,7 +903,7 @@ impl SurfaceResolver {
                 ..
             } => {
                 let expected = if *ty == Type::Infer { None } else { Some(&*ty) };
-                self.resolve_expr(value, expected, env, crate_name)?;
+                self.resolve_expr(value, expected, env, bounds, crate_name)?;
                 let resolved_ty = if *ty == Type::Infer {
                     self.infer_expr_ty(value, env).unwrap_or(Type::Infer)
                 } else {
@@ -897,7 +911,7 @@ impl SurfaceResolver {
                 };
                 env.insert(name.clone(), resolved_ty);
                 if let Some(ref mut r) = refinement {
-                    self.resolve_expr(r, Some(&Type::Bool), env, crate_name)?;
+                    self.resolve_expr(r, Some(&Type::Bool), env, bounds, crate_name)?;
                 }
             }
             StmtKind::LetMatch {
@@ -908,14 +922,14 @@ impl SurfaceResolver {
                 arms,
                 ..
             } => {
-                self.resolve_expr(scrutinee, None, env, crate_name)?;
+                self.resolve_expr(scrutinee, None, env, bounds, crate_name)?;
                 let scr_ty = self.infer_expr_ty(scrutinee, env);
                 let expected_arm = if *ty == Type::Infer { None } else { Some(ty.clone()) };
                 let mut inferred_arm_ty: Option<Type> = None;
                 for arm in arms {
                     let mut arm_env = env.clone();
                     if let Some(ref mut pat) = arm.pattern {
-                        self.resolve_expr(pat, scr_ty.as_ref(), &arm_env, crate_name)?;
+                        self.resolve_expr(pat, scr_ty.as_ref(), &arm_env, bounds, crate_name)?;
                         if let Some(ref bname) = arm.binding {
                             if let Some(pty) = self.pattern_payload_ty(pat, scr_ty.as_ref()) {
                                 arm_env.insert(bname.clone(), pty);
@@ -925,6 +939,7 @@ impl SurfaceResolver {
                     self.resolve_match_arm_body(
                         &mut arm.body,
                         &mut arm_env,
+                        bounds,
                         expected_arm.as_ref(),
                         ret_ty,
                         crate_name,
@@ -944,12 +959,12 @@ impl SurfaceResolver {
                 };
                 env.insert(name.clone(), final_ty);
                 if let Some(ref mut r) = refinement {
-                    self.resolve_expr(r, Some(&Type::Bool), env, crate_name)?;
+                    self.resolve_expr(r, Some(&Type::Bool), env, bounds, crate_name)?;
                 }
             }
             StmtKind::Assign { name, value } => {
                 let expected = env.get(name).cloned();
-                self.resolve_expr(value, expected.as_ref(), env, crate_name)?;
+                self.resolve_expr(value, expected.as_ref(), env, bounds, crate_name)?;
             }
             StmtKind::FieldAssign {
                 target,
@@ -957,42 +972,42 @@ impl SurfaceResolver {
                 value,
             } => {
                 let expected = self.lookup_field_chain_ty(env.get(target), fields);
-                self.resolve_expr(value, expected.as_ref(), env, crate_name)?;
+                self.resolve_expr(value, expected.as_ref(), env, bounds, crate_name)?;
             }
             StmtKind::IndexAssign {
                 array,
                 index,
                 value,
             } => {
-                self.resolve_expr(index, None, env, crate_name)?;
+                self.resolve_expr(index, None, env, bounds, crate_name)?;
                 let expected = env.get(array).and_then(elem_ty);
-                self.resolve_expr(value, expected.as_ref(), env, crate_name)?;
+                self.resolve_expr(value, expected.as_ref(), env, bounds, crate_name)?;
             }
             StmtKind::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                self.resolve_expr(cond, Some(&Type::Bool), env, crate_name)?;
+                self.resolve_expr(cond, Some(&Type::Bool), env, bounds, crate_name)?;
                 let mut t_env = env.clone();
-                self.resolve_stmts(then_body, &mut t_env, ret_ty, crate_name)?;
+                self.resolve_stmts(then_body, &mut t_env, bounds, ret_ty, crate_name)?;
                 let mut e_env = env.clone();
-                self.resolve_stmts(else_body, &mut e_env, ret_ty, crate_name)?;
+                self.resolve_stmts(else_body, &mut e_env, bounds, ret_ty, crate_name)?;
             }
             StmtKind::Match { scrutinee, arms } => {
-                self.resolve_expr(scrutinee, None, env, crate_name)?;
+                self.resolve_expr(scrutinee, None, env, bounds, crate_name)?;
                 let scr_ty = self.infer_expr_ty(scrutinee, env);
                 for arm in arms {
                     let mut arm_env = env.clone();
                     if let Some(ref mut pat) = arm.pattern {
-                        self.resolve_expr(pat, scr_ty.as_ref(), &arm_env, crate_name)?;
+                        self.resolve_expr(pat, scr_ty.as_ref(), &arm_env, bounds, crate_name)?;
                         if let Some(ref bname) = arm.binding {
                             if let Some(pty) = self.pattern_payload_ty(pat, scr_ty.as_ref()) {
                                 arm_env.insert(bname.clone(), pty);
                             }
                         }
                     }
-                    self.resolve_stmts(&mut arm.body, &mut arm_env, ret_ty, crate_name)?;
+                    self.resolve_stmts(&mut arm.body, &mut arm_env, bounds, ret_ty, crate_name)?;
                 }
             }
             StmtKind::While {
@@ -1001,21 +1016,21 @@ impl SurfaceResolver {
                 decreases,
                 body,
             } => {
-                self.resolve_expr(cond, Some(&Type::Bool), env, crate_name)?;
+                self.resolve_expr(cond, Some(&Type::Bool), env, bounds, crate_name)?;
                 for inv in invariants {
-                    self.resolve_expr(inv, Some(&Type::Bool), env, crate_name)?;
+                    self.resolve_expr(inv, Some(&Type::Bool), env, bounds, crate_name)?;
                 }
                 if let Some(ref mut dec) = decreases {
-                    self.resolve_expr(dec, None, env, crate_name)?;
+                    self.resolve_expr(dec, None, env, bounds, crate_name)?;
                 }
                 let mut b_env = env.clone();
-                self.resolve_stmts(body, &mut b_env, ret_ty, crate_name)?;
+                self.resolve_stmts(body, &mut b_env, bounds, ret_ty, crate_name)?;
             }
             StmtKind::Return(expr) => {
-                self.resolve_expr(expr, Some(ret_ty), env, crate_name)?;
+                self.resolve_expr(expr, Some(ret_ty), env, bounds, crate_name)?;
             }
             StmtKind::Expr(expr) => {
-                self.resolve_expr(expr, None, env, crate_name)?;
+                self.resolve_expr(expr, None, env, bounds, crate_name)?;
             }
             StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
         }
@@ -1026,6 +1041,7 @@ impl SurfaceResolver {
         &self,
         body: &mut [Stmt],
         env: &mut HashMap<String, Type>,
+        bounds: &HashMap<String, Vec<TypeBound>>,
         expected_val: Option<&Type>,
         ret_ty: &Type,
         crate_name: &str,
@@ -1034,11 +1050,11 @@ impl SurfaceResolver {
         for (i, stmt) in body.iter_mut().enumerate() {
             if i + 1 == len {
                 if let StmtKind::Expr(e) = &mut stmt.kind {
-                    self.resolve_expr(e, expected_val, env, crate_name)?;
+                    self.resolve_expr(e, expected_val, env, bounds, crate_name)?;
                     continue;
                 }
             }
-            self.resolve_stmt(stmt, env, ret_ty, crate_name)?;
+            self.resolve_stmt(stmt, env, bounds, ret_ty, crate_name)?;
         }
         Ok(())
     }
@@ -1048,6 +1064,7 @@ impl SurfaceResolver {
         expr: &mut Expr,
         expected: Option<&Type>,
         env: &HashMap<String, Type>,
+        bounds: &HashMap<String, Vec<TypeBound>>,
         crate_name: &str,
     ) -> Result<(), String> {
         let span = expr.span;
@@ -1058,8 +1075,44 @@ impl SurfaceResolver {
                 args,
                 type_args,
             } => {
-                self.resolve_expr(receiver, None, env, crate_name)?;
+                self.resolve_expr(receiver, None, env, bounds, crate_name)?;
                 let recv_ty = self.infer_expr_ty(receiver, env);
+                if let Some(Type::TypeParam(ref tp_name)) = recv_ty {
+                    if let Some((iface_decl, iface_args, method_decl)) =
+                        self.lookup_bound_method(tp_name, method, bounds)
+                    {
+                        let mut subst = HashMap::new();
+                        subst.insert("Self".to_string(), Type::TypeParam(tp_name.clone()));
+                        for (tp, ta) in iface_decl.type_params.iter().zip(iface_args.iter()) {
+                            subst.insert(tp.clone(), ta.clone());
+                        }
+                        for (i, a) in args.iter_mut().enumerate() {
+                            let exp = method_decl
+                                .params
+                                .get(i + 1)
+                                .map(|p| substitute_type(&p.ty, &subst));
+                            self.resolve_expr(a, exp.as_ref(), env, bounds, crate_name)?;
+                        }
+                        let r = std::mem::replace(
+                            receiver.as_mut(),
+                            Expr {
+                                kind: ExprKind::Unit,
+                                span,
+                            },
+                        );
+                        let mut call_args = Vec::with_capacity(args.len() + 1);
+                        call_args.push(r);
+                        call_args.append(args);
+                        let mut call_targs = vec![Type::TypeParam(tp_name.clone())];
+                        call_targs.extend(iface_args);
+                        expr.kind = ExprKind::Call {
+                            callee: format!("__iface::{}::{}", iface_decl.name, method),
+                            args: call_args,
+                            type_args: call_targs,
+                        };
+                        return Ok(());
+                    }
+                }
                 if matches!(recv_ty, Some(Type::Slice(_))) && method == "len" && args.is_empty() {
                     let r = std::mem::replace(
                         receiver.as_mut(),
@@ -1122,7 +1175,7 @@ impl SurfaceResolver {
                         .as_ref()
                         .and_then(|ps| ps.get(i + 1))
                         .map(|t| substitute_type(t, &subst));
-                    self.resolve_expr(a, exp.as_ref(), env, crate_name)?;
+                    self.resolve_expr(a, exp.as_ref(), env, bounds, crate_name)?;
                 }
                 let r = std::mem::replace(
                     receiver.as_mut(),
@@ -1174,7 +1227,7 @@ impl SurfaceResolver {
                             substitute_type(t, &subst)
                         }
                     });
-                    self.resolve_expr(a, exp.as_ref(), env, crate_name)?;
+                    self.resolve_expr(a, exp.as_ref(), env, bounds, crate_name)?;
                 }
             }
             ExprKind::EnumVariant {
@@ -1206,44 +1259,44 @@ impl SurfaceResolver {
                 }
                 if let Some(p) = payload {
                     let p_exp = self.variant_payload_ty(enum_name, variant, type_args, expected);
-                    self.resolve_expr(p, p_exp.as_ref(), env, crate_name)?;
+                    self.resolve_expr(p, p_exp.as_ref(), env, bounds, crate_name)?;
                 }
             }
             ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), l, r) => {
                 let l_contextual = matches!(&l.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
                 let r_contextual = matches!(&r.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
                 if l_contextual && !r_contextual {
-                    self.resolve_expr(r, None, env, crate_name)?;
+                    self.resolve_expr(r, None, env, bounds, crate_name)?;
                     let r_ty = self.infer_expr_ty(r, env);
-                    self.resolve_expr(l, r_ty.as_ref(), env, crate_name)?;
+                    self.resolve_expr(l, r_ty.as_ref(), env, bounds, crate_name)?;
                 } else if r_contextual && !l_contextual {
-                    self.resolve_expr(l, None, env, crate_name)?;
+                    self.resolve_expr(l, None, env, bounds, crate_name)?;
                     let l_ty = self.infer_expr_ty(l, env);
-                    self.resolve_expr(r, l_ty.as_ref(), env, crate_name)?;
+                    self.resolve_expr(r, l_ty.as_ref(), env, bounds, crate_name)?;
                 } else {
                     let _ = op;
-                    self.resolve_expr(l, None, env, crate_name)?;
-                    self.resolve_expr(r, None, env, crate_name)?;
+                    self.resolve_expr(l, None, env, bounds, crate_name)?;
+                    self.resolve_expr(r, None, env, bounds, crate_name)?;
                 }
             }
             ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
-                self.resolve_expr(l, None, env, crate_name)?;
-                self.resolve_expr(r, None, env, crate_name)?;
+                self.resolve_expr(l, None, env, bounds, crate_name)?;
+                self.resolve_expr(r, None, env, bounds, crate_name)?;
             }
             ExprKind::UnOp(_, inner)
             | ExprKind::Cast(inner, _)
             | ExprKind::FieldAccess(inner, _) => {
-                self.resolve_expr(inner, None, env, crate_name)?;
+                self.resolve_expr(inner, None, env, bounds, crate_name)?;
             }
             ExprKind::ArrayLit(elems) => {
                 let el_exp = expected.and_then(elem_ty);
                 for e in elems {
-                    self.resolve_expr(e, el_exp.as_ref(), env, crate_name)?;
+                    self.resolve_expr(e, el_exp.as_ref(), env, bounds, crate_name)?;
                 }
             }
             ExprKind::ArrayRepeat(v, _) | ExprKind::ArrayRepeatConst(v, _) => {
                 let el_exp = expected.and_then(elem_ty);
-                self.resolve_expr(v, el_exp.as_ref(), env, crate_name)?;
+                self.resolve_expr(v, el_exp.as_ref(), env, bounds, crate_name)?;
             }
             ExprKind::StructLit {
                 name,
@@ -1271,7 +1324,7 @@ impl SurfaceResolver {
                             .find(|(k, _)| k == fname)
                             .map(|(_, t)| substitute_type(t, &subst))
                     });
-                    self.resolve_expr(val, fexp.as_ref(), env, crate_name)?;
+                    self.resolve_expr(val, fexp.as_ref(), env, bounds, crate_name)?;
                 }
             }
             ExprKind::Int(_)
@@ -1289,6 +1342,25 @@ impl SurfaceResolver {
             }
         }
         Ok(())
+    }
+
+    fn lookup_bound_method(
+        &self,
+        tp_name: &str,
+        method: &str,
+        bounds: &HashMap<String, Vec<TypeBound>>,
+    ) -> Option<(&IfaceDecl, Vec<Type>, &IfaceMethodDecl)> {
+        let bs = bounds.get(tp_name)?;
+        for b in bs {
+            let iface = self
+                .ifaces
+                .get(&b.iface)
+                .or_else(|| self.ifaces.get(strip_qualifier(&b.iface)))?;
+            if let Some(m) = iface.methods.iter().find(|m| m.name == method) {
+                return Some((iface, b.args.clone(), m));
+            }
+        }
+        None
     }
 
     fn lookup_associated(&self, type_part: &str, method_part: &str) -> Option<String> {
@@ -1512,6 +1584,23 @@ impl SurfaceResolver {
                 }
                 if callee == "slice.len" {
                     return Some(Type::I64);
+                }
+                if let Some(rest) = callee.strip_prefix("__iface::") {
+                    if let Some((iname, mname)) = rest.rsplit_once("::") {
+                        let iface = self
+                            .ifaces
+                            .get(iname)
+                            .or_else(|| self.ifaces.get(strip_qualifier(iname)))?;
+                        let m = iface.methods.iter().find(|m| m.name == mname)?;
+                        let mut subst = HashMap::new();
+                        if let Some(self_ty) = type_args.first() {
+                            subst.insert("Self".to_string(), self_ty.clone());
+                        }
+                        for (tp, ta) in iface.type_params.iter().zip(type_args.iter().skip(1)) {
+                            subst.insert(tp.clone(), ta.clone());
+                        }
+                        return Some(substitute_type(&m.ret_ty, &subst));
+                    }
                 }
                 let sig = self.fn_sigs.get(callee)?;
                 let mut subst = HashMap::new();
