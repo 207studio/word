@@ -97,21 +97,6 @@ fn int_op(op: BinOp) -> Result<IrBinOp, String> {
     })
 }
 
-/// The parser peels the last iteration of an inclusive `for` into statements after
-/// its loop, recognisable by repeating the body's spans. They form their own scope.
-fn peeled_iteration_len(stmt: &Stmt, tail: &[Stmt]) -> usize {
-    let StmtKind::While { body, .. } = &stmt.kind else {
-        return 0;
-    };
-    let len = body.len().saturating_sub(1);
-    let repeats = len <= tail.len() && body.iter().zip(&tail[..len]).all(|(a, b)| a.span == b.span);
-    if repeats {
-        len
-    } else {
-        0
-    }
-}
-
 fn ends_in_value_if(body: &[Stmt]) -> bool {
     matches!(
         body.last().map(|s| &s.kind),
@@ -220,7 +205,216 @@ impl<'a> FnLowerCtx<'a> {
         }
     }
 
+    pub(crate) fn aggregate_type_of(&self, expr: &Expr) -> Option<Type> {
+        let ty = match &expr.kind {
+            ExprKind::Var(name) => match self.vars.get(name) {
+                Some(b) => b.ty.clone(),
+                None => {
+                    self.mod_ctx.consts.get_str(name)?;
+                    Type::Slice(Box::new(Type::U8))
+                }
+            },
+            ExprKind::Str(_) => Type::Slice(Box::new(Type::U8)),
+            ExprKind::StructLit { name, .. } => Type::Struct(name.clone()),
+            ExprKind::ArrayLit(_)
+            | ExprKind::ArrayRepeat(_, _)
+            | ExprKind::ArrayRepeatConst(_, _) => Type::Array(Box::new(Type::Infer), 0),
+            ExprKind::EnumVariant { enum_name, .. } => Type::Enum(enum_name.clone()),
+            ExprKind::Call { callee, .. } => self
+                .intrinsic_result_type(expr)
+                .or_else(|| self.mod_ctx.fn_sigs.get(callee).map(|f| f.ret_ty.clone()))
+                .or_else(|| self.infer_expr_type(expr))?,
+            ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _) => self.infer_expr_type(expr)?,
+            _ => return None,
+        };
+        let aggregate = match &ty {
+            Type::Slice(_) | Type::Array(_, _) => true,
+            Type::Struct(name) => {
+                self.mod_ctx.layouts.structs.contains_key(name)
+                    || self.mod_ctx.layouts.is_payload_enum(name)
+            }
+            other => self.mod_ctx.layouts.is_aggregate_type(other),
+        };
+        aggregate.then_some(ty)
+    }
+
+    fn payload_enum_of(&self, expr: &Expr) -> Option<String> {
+        match self.aggregate_type_of(expr)? {
+            Type::Enum(name) | Type::Struct(name)
+                if self.mod_ctx.layouts.is_payload_enum(&name) =>
+            {
+                Some(name)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_unit_only_enum(&self, ty: &Type) -> bool {
+        matches!(
+            ty,
+            Type::Enum(name) | Type::Struct(name)
+                if self.mod_ctx.enums.contains_key(name)
+                    && !self.mod_ctx.layouts.is_payload_enum(name)
+                    && !self.mod_ctx.layouts.structs.contains_key(name)
+        )
+    }
+
+    fn lower_enum_operand(&mut self, expr: &Expr, ty: &Type) -> Result<(ValueId, bool), String> {
+        let size = self.mod_ctx.layouts.type_size(ty)?;
+        let borrowed = match self.lower_place(expr)? {
+            Some((addr, _)) => Some(addr),
+            None if matches!(&expr.kind, ExprKind::Call { callee, .. } if callee == "slice.get") => {
+                Some(self.lower_agg_addr(expr)?)
+            }
+            None => None,
+        };
+        let Some(src) = borrowed else {
+            let addr = self.lower_agg_addr(expr)?;
+            return Ok((addr, self.mod_ctx.drops.needs_drop(ty)));
+        };
+        let slot = self.alloc_slot_for_type(ty)?;
+        let dst = self.emit_slot_addr(slot);
+        self.emit(Inst::MemCopy { dst, src, size });
+        Ok((dst, false))
+    }
+
+    fn lower_enum_compare(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+    ) -> Result<Option<ValueId>, String> {
+        let (left, right) = (self.payload_enum_of(lhs), self.payload_enum_of(rhs));
+        let Some(name) = left.as_ref().or(right.as_ref()).cloned() else {
+            return Ok(None);
+        };
+        if !matches!(op, BinOp::Eq | BinOp::Ne) {
+            return Err(format!(
+                "lower: E_TYPE_MISMATCH: '{}' is not defined on enum '{}', which carries payloads",
+                op.sym(),
+                name
+            ));
+        }
+        let constructor = |e: &Expr| matches!(e.kind, ExprKind::EnumVariant { .. });
+        let pattern_on_right = constructor(rhs);
+        let (value, pattern) = if pattern_on_right {
+            (lhs, rhs)
+        } else {
+            (rhs, lhs)
+        };
+        let ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+            ..
+        } = &pattern.kind
+        else {
+            return Err(format!(
+                "lower: E_TYPE_MISMATCH: cannot compare two values of enum '{}'; use `match`",
+                name
+            ));
+        };
+        if left.as_ref() != Some(enum_name) || right.as_ref() != Some(enum_name) {
+            return Err(format!(
+                "lower: E_TYPE_MISMATCH: both sides of '{}' must be enum '{}'",
+                op.sym(),
+                enum_name
+            ));
+        }
+        let layout = self.enum_layout(enum_name)?;
+        let (disc, payload_ty) = layout
+            .variants
+            .get(variant)
+            .cloned()
+            .ok_or_else(|| format!("lower: unknown enum variant {}::{}", enum_name, variant))?;
+        let field = match (payload.as_deref(), payload_ty) {
+            (None, None) => None,
+            (Some(arg), Some(ty)) => {
+                let integer_or_bool =
+                    ty == Type::Bool || ty.is_numeric() && !ir_type_of(&ty).is_float();
+                if !integer_or_bool && !self.is_unit_only_enum(&ty) {
+                    return Err(format!(
+                        "lower: E_TYPE_MISMATCH: cannot compare the `{}` payload of {}::{}; use `match`",
+                        ty.display(),
+                        enum_name,
+                        variant
+                    ));
+                }
+                Some((arg, ty))
+            }
+            _ => {
+                return Err(format!(
+                    "lower: E_TYPE_MISMATCH: wrong payload for {}::{} in comparison",
+                    enum_name, variant
+                ))
+            }
+        };
+        let ty = Type::Enum(enum_name.clone());
+        let ((addr, temporary), field) = if pattern_on_right {
+            let operand = self.lower_enum_operand(value, &ty)?;
+            let field = match field {
+                Some((arg, fty)) => Some((self.lower_coerced(arg, &fty)?, fty)),
+                None => None,
+            };
+            (operand, field)
+        } else {
+            let field = match field {
+                Some((arg, fty)) => Some((self.lower_coerced(arg, &fty)?, fty)),
+                None => None,
+            };
+            (self.lower_enum_operand(value, &ty)?, field)
+        };
+        let tag = self.load_enum_tag(addr);
+        let want = self.emit_const_int(disc, IrType::I64);
+        let mut equal = self.emit_binop(IrBinOp::Eq, tag, want, IrType::Bool);
+        if let Some((expected, fty)) = field {
+            let payload_bb = self.new_block();
+            let (merge_bb, params) = self.new_block_with_params(&[IrType::Bool]);
+            let mismatch = self.emit_const_int(0, IrType::Bool);
+            self.terminate(Terminator::Branch {
+                cond: equal,
+                then_bb: payload_bb,
+                then_args: Vec::new(),
+                else_bb: merge_bb,
+                else_args: vec![mismatch],
+            });
+            self.switch_to(payload_bb);
+            let field_addr = self.enum_payload_addr(addr, &layout);
+            let actual = self.load_element(field_addr, &fty);
+            let same = self.emit_binop(IrBinOp::Eq, actual, expected, IrType::Bool);
+            self.terminate(Terminator::Jump {
+                target: merge_bb,
+                args: vec![same],
+            });
+            self.switch_to(merge_bb);
+            equal = params[0];
+        }
+        if temporary {
+            self.emit_drop(addr, &ty)?;
+        }
+        Ok(Some(if op == BinOp::Ne {
+            self.emit_unop(IrUnOp::Not, equal, IrType::Bool)
+        } else {
+            equal
+        }))
+    }
+
     pub(crate) fn lower_typed(
+        &mut self,
+        expr: &Expr,
+        hint: Option<IrType>,
+    ) -> Result<ValueId, String> {
+        if let Some(ty) = self.aggregate_type_of(expr) {
+            return Err(format!(
+                "lower: E_TYPE_MISMATCH: '{}' is `{}`, which has no scalar value",
+                expr.to_source(),
+                ty.display()
+            ));
+        }
+        self.lower_value(expr, hint)
+    }
+
+    pub(crate) fn lower_value(
         &mut self,
         expr: &Expr,
         hint: Option<IrType>,
@@ -431,6 +625,11 @@ impl<'a> FnLowerCtx<'a> {
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
         );
         let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+        if compare {
+            if let Some(result) = self.lower_enum_compare(op, lhs, rhs)? {
+                return Ok(result);
+            }
+        }
         let hint = if compare { None } else { hint };
         let (mut lv, mut rv) = self.lower_operands(lhs, rhs, hint, shift)?;
         self.reject_unit(lv)?;
@@ -575,20 +774,11 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     pub(crate) fn lower_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
-        let mut rest = stmts;
-        while let Some((stmt, tail)) = rest.split_first() {
+        for stmt in stmts {
             if self.cur_terminated {
                 break;
             }
             self.lower_stmt(stmt)?;
-            rest = tail;
-            let peeled = peeled_iteration_len(stmt, tail);
-            if peeled > 0 && !self.cur_terminated {
-                let saved_vars = self.vars.clone();
-                self.lower_block(&tail[..peeled])?;
-                self.vars = saved_vars;
-                rest = &tail[peeled..];
-            }
         }
         Ok(())
     }

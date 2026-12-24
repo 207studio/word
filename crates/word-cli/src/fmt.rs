@@ -1,8 +1,12 @@
+use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
 use word_parse::{lexer, parser};
+
+use crate::source;
 
 pub fn cmd_fmt(args: &[String]) {
     let mut check_only = false;
@@ -25,17 +29,17 @@ pub fn cmd_fmt(args: &[String]) {
         process::exit(2);
     }
 
-    let mut files = Vec::new();
+    let mut walk = Walk::default();
     for p in &paths {
-        collect_word_files(Path::new(p), &mut files);
+        walk.argument(Path::new(p));
     }
+    let Walk { mut files, mut failed, .. } = walk;
     files.sort();
     files.dedup();
 
     let mut unformatted = 0usize;
-    let mut failed = 0usize;
     for file in &files {
-        let src = match fs::read_to_string(file) {
+        let src = match source::read(file) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("wordc fmt: cannot read {}: {}", file.display(), e);
@@ -51,14 +55,13 @@ pub fn cmd_fmt(args: &[String]) {
                 continue;
             }
         };
-        if formatted != src {
+        if *formatted != *src {
             if check_only {
                 eprintln!("would reformat {}", file.display());
                 unformatted += 1;
             } else {
                 let tmp = file.with_extension("word.fmt.tmp");
-                if let Err(e) = fs::write(&tmp, &formatted).and_then(|()| fs::rename(&tmp, file)) {
-                    let _ = fs::remove_file(&tmp);
+                if let Err(e) = write_new(&tmp, &formatted).and_then(|()| fs::rename(&tmp, file)) {
                     eprintln!("wordc fmt: failed to write {}: {}", file.display(), e);
                     failed += 1;
                 }
@@ -74,22 +77,65 @@ pub fn cmd_fmt(args: &[String]) {
     }
 }
 
-fn collect_word_files(path: &Path, out: &mut Vec<PathBuf>) {
-    if path.is_file() {
-        if path.extension().and_then(|e| e.to_str()) == Some("word") {
-            out.push(path.to_path_buf());
+fn write_new(path: &Path, content: &str) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let written = file.write_all(content.as_bytes());
+    if written.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+#[derive(Default)]
+struct Walk {
+    files: Vec<PathBuf>,
+    visited: BTreeSet<PathBuf>,
+    failed: usize,
+}
+
+impl Walk {
+    fn report(&mut self, path: &Path, error: &io::Error) {
+        eprintln!("wordc fmt: cannot read {}: {}", path.display(), error);
+        self.failed += 1;
+    }
+
+    fn argument(&mut self, path: &Path) {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => self.directory(path),
+            Ok(_) => self.file(path),
+            Err(e) => self.report(path, &e),
         }
-    } else if path.is_dir() {
-        if let Ok(entries) = fs::read_dir(path) {
-            let mut children: Vec<PathBuf> =
-                entries.filter_map(Result::ok).map(|e| e.path()).collect();
-            children.sort();
-            for child in children {
-                let name = child.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if name.starts_with('.') || name == "target" {
-                    continue;
-                }
-                collect_word_files(&child, out);
+    }
+
+    fn file(&mut self, path: &Path) {
+        if path.extension().and_then(|e| e.to_str()) == Some("word") {
+            self.files.push(path.to_path_buf());
+        }
+    }
+
+    fn directory(&mut self, path: &Path) {
+        match fs::canonicalize(path) {
+            Ok(canonical) if !self.visited.insert(canonical.clone()) => return,
+            Ok(_) => {}
+            Err(e) => return self.report(path, &e),
+        }
+        let listed = fs::read_dir(path)
+            .and_then(|entries| entries.map(|e| e.map(|e| e.path())).collect::<io::Result<Vec<_>>>());
+        let mut children = match listed {
+            Ok(children) => children,
+            Err(e) => return self.report(path, &e),
+        };
+        children.sort();
+        for child in children {
+            let name = child.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with('.') || name == "target" {
+                continue;
+            }
+            match fs::symlink_metadata(&child) {
+                Ok(meta) if meta.is_dir() => self.directory(&child),
+                Ok(meta) if meta.is_file() => self.file(&child),
+                Ok(_) => {}
+                Err(e) => self.report(&child, &e),
             }
         }
     }

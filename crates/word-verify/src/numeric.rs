@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use word_ast::ast::*;
-use word_smt::{prove_implication, Formula, LinExpr};
+use word_smt::{Formula, LinExpr};
 
+use crate::enum_eq::PayloadValue;
 use crate::typecheck::known_type;
 use crate::smt_bridge::{bool_equality, comparison, formula_size};
 use crate::interval::extract_lin_bounds;
@@ -470,11 +471,34 @@ impl<'a> Verifier<'a> {
             if li.ty.as_ref().is_some_and(Type::is_integer) && ri.ty.as_ref().is_some_and(Type::is_integer) {
                 self.common_int_type(f, (&li, l), (&ri, r), &expr.span);
             }
+            let (lc, rc) = (self.payload_enum_ctor(l), self.payload_enum_ctor(r));
             let meaning = match (&li.lin, &ri.lin) {
+                (Some(a), Some(b)) if lc.is_some() || rc.is_some() => {
+                    let has_args = [lc, rc].iter().any(|c| matches!(c, Some((_, _, Some(_), _))));
+                    let side = |ctor: Option<(&str, &str, Option<&Expr>, &[Type])>, lin: &LinExpr| {
+                        let tag = ctor
+                            .and_then(|(e, v, _, _)| self.enums.get(e).and_then(|m| m.get(v)))
+                            .map_or_else(|| lin.clone(), |v| LinExpr::constant(v.discriminant as i128));
+                        let payload = if has_args {
+                            crate::enum_eq::payload_var(lin).map_or(PayloadValue::Unknown, PayloadValue::Int)
+                        } else {
+                            PayloadValue::Unused
+                        };
+                        (tag, payload)
+                    };
+                    matches!(op, BinOp::Eq | BinOp::Ne).then(|| {
+                        let (same, differ) = self.enum_equality(side(lc, a), side(rc, b));
+                        if op == BinOp::Eq { (same, differ) } else { (differ, same) }
+                    })
+                }
                 (Some(a), Some(b)) if li.ty == Some(Type::Bool) && ri.ty == Some(Type::Bool) => {
                     matches!(op, BinOp::Eq | BinOp::Ne).then(|| {
                         let ma = st.bool_meaning(a);
                         let mb = st.bool_meaning(b);
+                        if crate::prove::same_meaning(&ma, &mb) {
+                            let always = (Formula::True, Formula::False);
+                            return if op == BinOp::Eq { always } else { (always.1, always.0) };
+                        }
                         if formula_size(&ma.0) + formula_size(&mb.0) > 64 {
                             let same = Formula::eq(a.clone(), b.clone());
                             let differ = Formula::not(same.clone());
@@ -489,7 +513,7 @@ impl<'a> Verifier<'a> {
                     .expr_to_formula(expr, st, &HashMap::new())
                     .map(|yes| (yes.clone(), Formula::not(yes))),
             };
-            return ExprInfo::with_lin(st.fresh_bool(meaning), Type::Bool);
+            return ExprInfo::with_lin(self.fresh_bool(st, meaning), Type::Bool);
         }
         let ty = if matches!(op, BinOp::Shl | BinOp::Shr) {
             li.ty
@@ -538,8 +562,8 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 if let (Some(a), Some(b)) = (&le, &re) {
-                    let a_nn = prove_implication(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
-                    let b_nn = prove_implication(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
+                    let a_nn = self.prove(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
+                    let b_nn = self.prove(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
                     if a_nn && b_nn {
                         st.path_conds.push(Formula::ge(LinExpr::var(&tmp), zero));
                         st.path_conds.push(Formula::le(LinExpr::var(&tmp), a.clone()));
@@ -580,7 +604,7 @@ impl<'a> Verifier<'a> {
                 self.assume_range_for_type(st, &ty, &tmp);
                 if op == BinOp::Shr {
                     if let Some(ref a) = le {
-                        let a_nn = prove_implication(&st.path_conds, &Formula::ge(a.clone(), LinExpr::constant(0))).is_ok();
+                        let a_nn = self.prove(&st.path_conds, &Formula::ge(a.clone(), LinExpr::constant(0))).is_ok();
                         if a_nn {
                             st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)));
                             st.path_conds.push(Formula::le(LinExpr::var(&tmp), a.clone()));
@@ -596,7 +620,7 @@ impl<'a> Verifier<'a> {
                                 Formula::ge(scaled.clone(), LinExpr::constant(lo)),
                                 Formula::le(scaled.clone(), LinExpr::constant(hi)),
                             ]);
-                            if prove_implication(&st.path_conds, &fits).is_ok() {
+                            if self.prove(&st.path_conds, &fits).is_ok() {
                                 st.path_conds.push(Formula::eq(LinExpr::var(&tmp), scaled));
                             }
                         }
@@ -609,8 +633,8 @@ impl<'a> Verifier<'a> {
                 self.assume_range_for_type(st, &ty, &tmp);
                 if let (Some(a), Some(b)) = (&le, &re) {
                     let zero = LinExpr::constant(0);
-                    let a_nn = prove_implication(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
-                    let b_nn = prove_implication(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
+                    let a_nn = self.prove(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
+                    let b_nn = self.prove(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
                     if a_nn && b_nn {
                         st.path_conds.push(Formula::ge(LinExpr::var(&tmp), zero));
                         if op == BinOp::BitOr {
@@ -619,7 +643,7 @@ impl<'a> Verifier<'a> {
                         }
                         if let Some(sum) = a.checked_add(b) {
                             let (_, hi) = bounds_of(&ty);
-                            if prove_implication(&st.path_conds, &Formula::le(sum.clone(), LinExpr::constant(hi))).is_ok() {
+                            if self.prove(&st.path_conds, &Formula::le(sum.clone(), LinExpr::constant(hi))).is_ok() {
                                 st.path_conds.push(Formula::le(LinExpr::var(&tmp), sum));
                             }
                         }
@@ -647,8 +671,8 @@ impl<'a> Verifier<'a> {
         let tv = LinExpr::var(&tmp);
         let zero = LinExpr::constant(0);
 
-        let a_nn = prove_implication(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
-        let b_nn = prove_implication(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
+        let a_nn = self.prove(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
+        let b_nn = self.prove(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
         if a_nn && b_nn {
             st.path_conds.push(Formula::ge(tv.clone(), zero.clone()));
         }
@@ -689,29 +713,29 @@ impl<'a> Verifier<'a> {
                 if common1 != common2 {
                     continue;
                 }
-                if prove_implication(&st.path_conds, &Formula::ge(common1.clone(), zero.clone())).is_err() {
+                if self.prove(&st.path_conds, &Formula::ge(common1.clone(), zero.clone())).is_err() {
                     continue;
                 }
                 if let Some(o1_plus_1) = other1.checked_add(&LinExpr::constant(1)) {
-                    if prove_implication(&st.path_conds, &Formula::le(o1_plus_1, other2.clone())).is_ok() {
+                    if self.prove(&st.path_conds, &Formula::le(o1_plus_1, other2.clone())).is_ok() {
                         if let Some(lhs) = tv.checked_add(common1) {
                             st.path_conds.push(Formula::le(lhs, tv2.clone()));
                         }
                         continue;
                     }
                 }
-                if prove_implication(&st.path_conds, &Formula::le(other1.clone(), other2.clone())).is_ok() {
+                if self.prove(&st.path_conds, &Formula::le(other1.clone(), other2.clone())).is_ok() {
                     st.path_conds.push(Formula::le(tv.clone(), tv2.clone()));
                 }
                 if let Some(o2_plus_1) = other2.checked_add(&LinExpr::constant(1)) {
-                    if prove_implication(&st.path_conds, &Formula::le(o2_plus_1, other1.clone())).is_ok() {
+                    if self.prove(&st.path_conds, &Formula::le(o2_plus_1, other1.clone())).is_ok() {
                         if let Some(lhs) = tv2.checked_add(common1) {
                             st.path_conds.push(Formula::le(lhs, tv.clone()));
                         }
                         continue;
                     }
                 }
-                if prove_implication(&st.path_conds, &Formula::le(other2.clone(), other1.clone())).is_ok() {
+                if self.prove(&st.path_conds, &Formula::le(other2.clone(), other1.clone())).is_ok() {
                     st.path_conds.push(Formula::le(tv2.clone(), tv.clone()));
                 }
             }
@@ -725,7 +749,7 @@ impl<'a> Verifier<'a> {
         }
         let safe_max = isqrt(hi);
         let bounded = |x: &LinExpr| {
-            prove_implication(
+            self.prove(
                 &st.path_conds,
                 &Formula::And(vec![
                     Formula::ge(x.clone(), LinExpr::constant(0)),
@@ -809,7 +833,7 @@ impl<'a> Verifier<'a> {
             return LinExpr::var(tmp);
         };
         let zero = || LinExpr::constant(0);
-        let holds = |st: &VerifyState, goal: Formula| prove_implication(&st.path_conds, &goal).is_ok();
+        let holds = |st: &VerifyState, goal: Formula| self.prove(&st.path_conds, &goal).is_ok();
         let q = LinExpr::var(&tmp);
         if op == BinOp::Mod {
             let num_nn = holds(st, Formula::ge(num.clone(), zero()));

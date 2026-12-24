@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
-use word_smt::{prove_implication, Formula, LinExpr};
+use word_smt::{Formula, LinExpr};
 use crate::typecheck::known_type;
 use crate::old::{bind_old, rewrite_old};
 use crate::cap::fn_canonical_key;
@@ -34,7 +34,7 @@ impl<'a> Verifier<'a> {
         if info.ty == Some(Type::Bool) && info.lin.as_ref().is_none_or(|l| l.as_const().is_some()) {
             let value = info.lin.as_ref().and_then(LinExpr::as_const);
             let meaning = value.map(|c| st.bool_meaning(&LinExpr::constant(c)));
-            let lin = st.fresh_bool(meaning);
+            let lin = self.fresh_bool(st, meaning);
             if let Some(c) = value {
                 st.path_conds.push(Formula::eq(lin.clone(), LinExpr::constant(c)));
             }
@@ -205,8 +205,20 @@ impl<'a> Verifier<'a> {
                             let payload_is_ro = pinfo.is_view || !pinfo.ro_struct_fields.is_empty();
                             let payload_is_stack =
                                 pinfo.is_stack_slice || !pinfo.stack_struct_fields.is_empty();
+                            let disc = LinExpr::constant(vdecl.discriminant as i128);
+                            let resolved = if matches!(pty, Type::TypeParam(_)) { pinfo.ty.clone().unwrap_or(pty.clone()) } else { pty.clone() };
+                            let value = if self.is_comparable_payload(&resolved) {
+                                let handle = st.fresh("en");
+                                st.path_conds.push(Formula::eq(LinExpr::var(&handle), disc));
+                                if let Some(ref lin) = pinfo.lin {
+                                    st.bind_value(&format!("{}!p", handle), lin);
+                                }
+                                LinExpr::var(handle)
+                            } else {
+                                disc
+                            };
                             return ExprInfo {
-                                lin: Some(LinExpr::constant(vdecl.discriminant as i128)),
+                                lin: Some(value),
                                 ty: Some(ret_enum_ty(&eff_targs)),
                                 is_view: payload_is_ro,
                                 buf_origins: pinfo.buf_origins,
@@ -889,7 +901,7 @@ impl<'a> Verifier<'a> {
             }
             ExprKind::UnOp(UnOp::Not, inner) => {
                 let meaning = self.eval_condition(f, inner, st).map(|(yes, no)| (no, yes));
-                let lin = st.fresh_bool(meaning);
+                let lin = self.fresh_bool(st, meaning);
                 ExprInfo::with_lin(lin, Type::Bool)
             }
             ExprKind::BinOp(BinOp::And, _, _) | ExprKind::BinOp(BinOp::Or, _, _) => {
@@ -913,7 +925,9 @@ impl<'a> Verifier<'a> {
                         st.path_conds.push(Formula::Or(vec![skipped, facts]));
                     }
                     left = left.zip(right).map(|((ly, ln), (ry, rn))| {
-                        if is_and {
+                        if crate::prove::same_formula(&ly, &ry) && crate::prove::same_formula(&ln, &rn) {
+                            (ly, ln)
+                        } else if is_and {
                             let failed = Formula::And(vec![ly.clone(), rn]);
                             (Formula::And(vec![ly, ry]), Formula::Or(vec![ln, failed]))
                         } else {
@@ -945,7 +959,7 @@ impl<'a> Verifier<'a> {
                     st.ssa_counter = st.ssa_counter.max(rhs_st.ssa_counter);
                     for k in mutated_keys {
                         let hv = st.fresh(&k);
-                        st.ssa_map.insert(k.clone(), hv.clone());
+                        st.bind_ssa(k.clone(), hv.clone());
                         self.assume_range_for_ssa_key(st, &k, &hv);
                     }
                     for fb in &rhs_st.freed_bufs {
@@ -957,7 +971,7 @@ impl<'a> Verifier<'a> {
                     st.eliminated_bounds_checks += rhs_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
                     st.eliminated_div_checks += rhs_st.eliminated_div_checks - st.eliminated_div_checks;
                 }
-                let lin = st.fresh_bool(left);
+                let lin = self.fresh_bool(st, left);
                 ExprInfo::with_lin(lin, Type::Bool)
             }
             ExprKind::BinOp(op, l, r) => self.verify_binop_chain(f, st, *op, expr, l, r),
@@ -2737,7 +2751,7 @@ impl<'a> Verifier<'a> {
                     }
                     for (av, param_name) in mutated_tp_args {
                         let fresh = st.fresh(&av);
-                        st.ssa_map.insert(av, fresh.clone());
+                        st.bind_ssa(av, fresh.clone());
                         ens_subst.insert(param_name, LinExpr::var(&fresh));
                     }
                     let mut mutated_paths = Vec::new();
@@ -2904,6 +2918,18 @@ impl<'a> Verifier<'a> {
                             Some(path) => mutated_paths.push(path),
                             None => self.reject_opaque_element_mutation(f, &args[i]),
                         }
+                    }
+
+                    for i in self.reassigned_enum_params(&sig, type_args) {
+                        let Some(path) = args.get(i).and_then(field_path) else { continue };
+                        let fresh = st.fresh(&path);
+                        if let Some(ty) = arg_infos[i].ty.clone() {
+                            self.assume_range_for_type(st, &ty, &fresh);
+                        }
+                        st.bind_ssa(path.clone(), fresh);
+                        let unknown = st.fresh(&sig.params[i].name);
+                        ens_subst.insert(sig.params[i].name.clone(), LinExpr::var(unknown));
+                        mutated_paths.push(path);
                     }
 
                     let sig_has_v_param = sig.params.iter().any(|p| p.name == "v");
@@ -3279,7 +3305,7 @@ impl<'a> Verifier<'a> {
         };
         let Some(cap) = st.buf_caps.get(name) else { return false };
         !self.untracked.contains(span)
-            && prove_implication(&st.path_conds, &Formula::eq(size.clone(), cap.clone())).is_ok()
+            && self.prove(&st.path_conds, &Formula::eq(size.clone(), cap.clone())).is_ok()
     }
 
     fn bind_unbound_params(
@@ -3333,6 +3359,10 @@ impl<'a> Verifier<'a> {
                 if visiting.iter().any(|k| k == sname) {
                     return;
                 }
+                if !visiting.is_empty() && !self.expands_into(st, sname, &[]) {
+                    Self::mark_unexpanded(subst, key);
+                    return;
+                }
                 visiting.push(sname.clone());
                 for (fname, fty, _) in self.struct_fields_substituted(sname, &[]).unwrap_or_default() {
                     self.bind_unbound_inner(st, &format!("{}.{}", key, fname), &fty, subst, visiting);
@@ -3342,6 +3372,10 @@ impl<'a> Verifier<'a> {
             Type::Generic { name: sname, args } if self.structs.contains_key(sname) => {
                 let tkey = ty.display();
                 if visiting.iter().any(|k| k == &tkey) {
+                    return;
+                }
+                if !visiting.is_empty() && !self.expands_into(st, sname, args) {
+                    Self::mark_unexpanded(subst, key);
                     return;
                 }
                 visiting.push(tkey);
@@ -3368,7 +3402,7 @@ impl<'a> Verifier<'a> {
         let fresh = match field_path(arg) {
             Some(path) => {
                 let ssa = st.fresh(&path);
-                st.ssa_map.insert(path.clone(), ssa.clone());
+                st.bind_ssa(path.clone(), ssa.clone());
                 st.buf_caps.remove(&path);
                 ssa
             }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
-use word_smt::{prove_implication, Formula, LinExpr, ProveErr};
+use word_smt::{Formula, LinExpr, ProveErr};
 use crate::cap::fn_canonical_key;
 use crate::state::{single_var, ConstVal, VerifyState};
 use crate::summary::{field_path, scan_stmts_loop_stack_taint, scan_stmts_loop_uaf_escape, RoSummaryCtx};
@@ -117,8 +117,8 @@ impl<'a> Verifier<'a> {
         span: &Span,
         hint: &str,
     ) -> bool {
-        let outcome = match prove_implication(&st.path_conds, goal) {
-            Err(ProveErr::Counterexample(_)) if format!("{:?}", goal).contains(crate::numeric::FLOAT_ATOM) => {
+        let outcome = match self.prove(&st.path_conds, goal) {
+            Err(ProveErr::Counterexample(_)) if self.mentions_float_atom(&st.path_conds, goal) => {
                 Err(ProveErr::Unknown("float comparisons are only provable from identical assumptions".to_string()))
             }
             other => other,
@@ -229,6 +229,9 @@ impl<'a> Verifier<'a> {
                     if let Some(s) = subst.get(&key) {
                         return Some(s.clone());
                     }
+                    if crate::shapes::hidden_by_truncation(subst, &key) {
+                        return None;
+                    }
                     if let Some((_, expanded)) =
                         self.resolve_model_path(st, st.var_types.get("ret"), &key, e.span)
                     {
@@ -269,6 +272,9 @@ impl<'a> Verifier<'a> {
                         let key = format!("{}.len", path);
                         if let Some(s) = subst.get(&key) {
                             return Some(s.clone());
+                        }
+                        if crate::shapes::hidden_by_truncation(subst, &key) {
+                            return None;
                         }
                         return Some(LinExpr::var(st.current_ssa(&key)));
                     }
@@ -391,6 +397,9 @@ impl<'a> Verifier<'a> {
                 let (mut yes, mut no) = self.bool_meaning_of(cur, st, subst)?;
                 for (op, r) in steps.into_iter().rev() {
                     let (ry, rn) = self.bool_meaning_of(r, st, subst)?;
+                    if crate::prove::same_formula(&ry, &yes) && crate::prove::same_formula(&rn, &no) {
+                        continue;
+                    }
                     if op == BinOp::And {
                         yes = Formula::And(vec![yes, ry]);
                         no = Formula::Or(vec![no, rn]);
@@ -400,6 +409,9 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 Some((yes, no))
+            }
+            ExprKind::BinOp(op, l, r) if self.enum_comparison_meaning(*op, l, r, st, subst).is_some() => {
+                self.enum_comparison_meaning(*op, l, r, st, subst).flatten()
             }
             ExprKind::BinOp(op, l, r) if self.is_float_expr(l, st, subst) || self.is_float_expr(r, st, subst) => {
                 self.float_atom(*op, l, r, st, subst).map(negated)
@@ -548,6 +560,11 @@ impl<'a> Verifier<'a> {
                         .cloned()
                         .zip(type_args.iter().cloned())
                         .collect();
+                    out.extend(
+                        self.reassigned_enum_params(&sig, type_args)
+                            .into_iter()
+                            .filter_map(|i| args.get(i).and_then(field_path)),
+                    );
                     for (param, arg) in sig.params.iter().zip(args.iter()) {
                         if param.ownership == Ownership::Inout {
                             if let Some(arg_path) = field_path(arg) {

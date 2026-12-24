@@ -1030,13 +1030,13 @@ impl<'a> Verifier<'a> {
             let p_ty = self.normalize_liskov_ty(&p_res);
             st.var_types.insert(p.name.clone(), p_ty.clone());
             st.var_ownership.insert(p.name.clone(), p.ownership);
-            st.ssa_map.insert(p.name.clone(), p.name.clone());
+            st.bind_ssa(p.name.clone(), p.name.clone());
             pre_subst.insert(p.name.clone(), LinExpr::var(&p.name));
             if p_ty.is_numeric() || p_ty == Type::Bool {
                 self.assume_range_for_type(&mut st, &p_ty, &p.name);
             } else if matches!(p_ty, Type::Slice(_)) {
                 let len_key = format!("{}.len", p.name);
-                st.ssa_map.insert(len_key.clone(), len_key.clone());
+                st.bind_ssa(len_key.clone(), len_key.clone());
                 st.slice_len_keys.insert(len_key.clone());
                 st.assume_slice_len_range(&len_key);
                 pre_subst.insert(len_key.clone(), LinExpr::var(&len_key));
@@ -1191,14 +1191,14 @@ impl<'a> Verifier<'a> {
                 && matches!(p_ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_));
             if *own == Ownership::Inout || is_mutable_non_view {
                 let post_ssa = st.fresh(&format!("{}_post", pname));
-                st.ssa_map.insert(pname.clone(), post_ssa.clone());
+                st.bind_ssa(pname.clone(), post_ssa.clone());
                 if *own == Ownership::Inout {
                     if p_ty.is_numeric() || *p_ty == Type::Bool {
                         self.assume_range_for_type(&mut st, p_ty, &post_ssa);
                     } else if matches!(p_ty, Type::Slice(_)) {
                         let len_key = format!("{}.len", pname);
                         let post_len = st.fresh(&format!("{}_post.len", pname));
-                        st.ssa_map.insert(len_key, post_len.clone());
+                        st.bind_ssa(len_key, post_len.clone());
                         st.assume_slice_len_range(&post_len);
                     }
                 }
@@ -1213,11 +1213,11 @@ impl<'a> Verifier<'a> {
         }
 
         st.var_types.insert("ret".to_string(), actual_ret.clone());
-        st.ssa_map.insert("ret".to_string(), "ret".to_string());
+        st.bind_ssa("ret".to_string(), "ret".to_string());
         if actual_ret.is_numeric() || actual_ret == Type::Bool {
             self.assume_range_for_type(&mut st, &actual_ret, "ret");
         } else if matches!(actual_ret, Type::Slice(_)) {
-            st.ssa_map.insert("ret.len".to_string(), "ret.len".to_string());
+            st.bind_ssa("ret.len".to_string(), "ret.len".to_string());
             st.slice_len_keys.insert("ret.len".to_string());
             st.assume_slice_len_range("ret.len");
         } else if let Type::Struct(ref sname) = actual_ret {

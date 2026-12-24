@@ -158,6 +158,18 @@ impl<'a> Verifier<'a> {
             self.require_numeric(f, ri, r);
             return;
         }
+        if let Some((why, hint)) = self.enum_comparison_error(&f.crate_name, op, (a.as_ref(), l), (b.as_ref(), r)) {
+            self.enum_comparison_mismatch(f, whole, &why, hint);
+            return;
+        }
+        if self.payload_enum_ctor(l).is_some() || self.payload_enum_ctor(r).is_some() {
+            if let (Some(a), Some(b)) = (&a, &b) {
+                if !self.same_enum(&f.crate_name, a, b) {
+                    self.type_mismatch(f, &whole.span, format!("operands of `{}` cannot be compared", whole.to_source()));
+                }
+            }
+            return;
+        }
         let comparable = |t: &Type| t.is_numeric() || matches!(t, Type::Enum(_)) || equality && *t == Type::Bool;
         let same_kind = match (&a, &b) {
             (Some(a), Some(b)) => {
@@ -171,6 +183,26 @@ impl<'a> Verifier<'a> {
         if !same_kind || [&a, &b].into_iter().flatten().any(|t| !comparable(t)) {
             self.type_mismatch(f, &whole.span, format!("operands of `{}` cannot be compared", whole.to_source()));
         }
+    }
+
+    fn same_enum(&self, crate_name: &str, a: &Type, b: &Type) -> bool {
+        let id = |t: &Type| match t {
+            Type::Enum(n) | Type::Generic { name: n, .. } => Some(self.canonical_enum_id(crate_name, n)),
+            _ => None,
+        };
+        id(a).is_some() && id(a) == id(b)
+    }
+
+    pub(crate) fn enum_comparison_mismatch(&mut self, f: &FnDecl, whole: &Expr, why: &str, hint: &str) {
+        self.emit_fn_diag(
+            f,
+            "E_TYPE_MISMATCH",
+            &whole.span,
+            format!("`{}`: {}", whole.to_source(), why),
+            None,
+            None,
+            hint.to_string(),
+        );
     }
 
     pub(crate) fn check_pattern(&mut self, f: &FnDecl, scrutinee: Option<&Type>, pattern: &Expr) {

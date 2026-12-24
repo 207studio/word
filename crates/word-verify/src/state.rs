@@ -117,6 +117,7 @@ pub(crate) struct VerifyState {
     /// What a `bool` SSA means: (holds when it is true, holds when it is false).
     pub(crate) bool_defs: BTreeMap<String, (Formula, Formula)>,
     pub(crate) ssa_map: HashMap<String, String>,
+    pub(crate) derived_paths: bool,
     pub(crate) var_types: HashMap<String, Type>,
     pub(crate) var_ownership: HashMap<String, Ownership>,
     /// Tracks keys in `ssa_map` that represent `Slice<T>` lengths (`*.len`) so merges/havocs
@@ -173,6 +174,7 @@ impl VerifyState {
             bool_ssas: BTreeSet::new(),
             bool_defs: BTreeMap::new(),
             ssa_map: HashMap::new(),
+            derived_paths: false,
             var_types: HashMap::new(),
             var_ownership: HashMap::new(),
             slice_len_keys: HashSet::new(),
@@ -196,15 +198,6 @@ impl VerifyState {
             eliminated_bounds_checks: 0,
             eliminated_div_checks: 0,
         }
-    }
-
-    pub(crate) fn fresh_bool(&mut self, meaning: Option<(Formula, Formula)>) -> LinExpr {
-        let name = self.fresh("cond");
-        self.assume_bool_range(&name);
-        if let Some(meaning) = meaning {
-            self.bool_defs.insert(name.clone(), meaning);
-        }
-        LinExpr::var(name)
     }
 
     pub(crate) fn assume_bool_range(&mut self, var: &str) {
@@ -240,10 +233,26 @@ impl VerifyState {
     }
 
     pub(crate) fn current_ssa(&self, var: &str) -> String {
-        self.ssa_map
-            .get(var)
-            .cloned()
-            .unwrap_or_else(|| var.to_string())
+        if let Some(ssa) = self.ssa_map.get(var) {
+            return ssa.clone();
+        }
+        if self.derived_paths {
+            for (at, _) in var.rmatch_indices('.') {
+                let (parent, rest) = var.split_at(at);
+                if let Some(ssa) = self.ssa_map.get(parent).filter(|ssa| *ssa != parent) {
+                    return format!("{}{}", ssa, rest);
+                }
+            }
+        }
+        var.to_string()
+    }
+
+    pub(crate) fn bind_ssa(&mut self, key: String, ssa: String) {
+        if self.derived_paths {
+            let below = format!("{}.", key);
+            self.ssa_map.retain(|k, _| !k.starts_with(&below));
+        }
+        self.ssa_map.insert(key, ssa);
     }
 
     pub(crate) fn scoped_for_contract(&self, allowed_roots: &HashSet<String>) -> VerifyState {

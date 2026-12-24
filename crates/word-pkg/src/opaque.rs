@@ -891,19 +891,24 @@ impl<'a> Env<'a> {
                 self.expr(value, Mode::Move, &Locals::new())?;
             }
         }
-        for d in own_extern_fns {
-            let escaping = d
-                .params
+        let imports = own_extern_fns
+            .iter()
+            .map(|d| ("extern declaration", &d.name, &d.params, &d.ret_ty, d.span));
+        let exports = prog
+            .functions
+            .iter()
+            .filter(|f| f.is_extern_c && f.crate_name == self.crate_name)
+            .map(|f| ("exported C function", &f.name, &f.params, &f.ret_ty, f.span));
+        for (kind, name, params, ret, span) in imports.chain(exports) {
+            let crossing = params
                 .iter()
-                .filter(|p| p.ownership == Ownership::Inout)
                 .map(|p| (&p.ty, p.span))
-                .chain([(&d.ret_ty, d.span)]);
-            for (ty, span) in escaping {
-                if let Some(name) = self.mentions_foreign_opaque(ty) {
+                .chain([(ret, span)]);
+            for (ty, span) in crossing {
+                if let Some(opaque) = self.mentions_foreign_opaque(ty) {
                     return Err(Violation {
                         message: format!(
-                            "extern declaration '{}' would let foreign code construct opaque struct `{}`",
-                            d.name, name
+                            "{kind} '{name}' would let foreign code construct opaque struct `{opaque}`"
                         ),
                         span,
                     });

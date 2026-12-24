@@ -1,3 +1,4 @@
+use crate::shapes::{ShapeSource, Shapes, SLICE_PATH_LIMIT};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 
@@ -93,55 +94,36 @@ pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
         || (b.len() < a.len() && a.as_bytes().get(b.len()) == Some(&b'.') && a.starts_with(b))
 }
 
+fn ty_may_contain_slice(
+    ty: &Type,
+    structs: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
+    _visiting: &mut Vec<String>,
+) -> bool {
+    match ty {
+        Type::Slice(_) | Type::Enum(_) | Type::TypeParam(_) => true,
+        Type::Array(e, _) | Type::NamedArray(e, _) => ty_may_contain_slice(e, structs, _visiting),
+        Type::Struct(sub) => {
+            let fields = |n: &str, _: &[Type]| structs.get(n).map(|fs| fs.iter().map(|(_, t, _)| t.clone()).collect());
+            let invariants = |_: &str| false;
+            let source = ShapeSource { fields: &fields, invariants: &invariants };
+            Shapes::default().of(sub, &[], &source).slice_paths > 0
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn collect_all_struct_slice_fields(
     sname: &str,
     prefix: &str,
     structs: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
     out: &mut BTreeSet<String>,
-    _depth: usize,
+    shapes: &Shapes,
 ) {
+    let fields = |n: &str, _: &[Type]| structs.get(n).map(|fs| fs.iter().map(|(_, t, _)| t.clone()).collect());
+    let invariants = |_: &str| false;
+    let source = ShapeSource { fields: &fields, invariants: &invariants };
     let mut visiting = Vec::new();
-    collect_all_struct_slice_fields_inner(sname, prefix, structs, out, &mut visiting);
-}
-
-fn ty_may_contain_slice(
-    ty: &Type,
-    structs: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
-    visiting: &mut Vec<String>,
-) -> bool {
-    match ty {
-        Type::Slice(_) | Type::Enum(_) | Type::TypeParam(_) => true,
-        Type::Array(e, _) | Type::NamedArray(e, _) => ty_may_contain_slice(e, structs, visiting),
-        Type::Struct(sub) => {
-            if visiting.iter().any(|s| s == sub) {
-                return false;
-            }
-            visiting.push(sub.clone());
-            let hit = structs
-                .get(sub)
-                .is_some_and(|fs| fs.iter().any(|(_, ft, _)| ty_may_contain_slice(ft, structs, visiting)));
-            visiting.pop();
-            hit
-        }
-        Type::Generic { name: sub, args } => {
-            if !structs.contains_key(sub) {
-                return true;
-            }
-            if args.iter().any(|a| ty_may_contain_slice(a, structs, visiting)) {
-                return true;
-            }
-            if visiting.iter().any(|s| s == sub) {
-                return false;
-            }
-            visiting.push(sub.clone());
-            let hit = structs
-                .get(sub)
-                .is_some_and(|fs| fs.iter().any(|(_, ft, _)| ty_may_contain_slice(ft, structs, visiting)));
-            visiting.pop();
-            hit
-        }
-        _ => false,
-    }
+    collect_all_struct_slice_fields_inner(sname, prefix, structs, out, &mut visiting, (shapes, &source));
 }
 
 fn collect_all_struct_slice_fields_inner(
@@ -150,9 +132,20 @@ fn collect_all_struct_slice_fields_inner(
     structs: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
     out: &mut BTreeSet<String>,
     visiting: &mut Vec<String>,
+    shapes: (&Shapes, &ShapeSource<'_>),
 ) {
     if visiting.iter().any(|s| s == sname) {
         return;
+    }
+    if !visiting.is_empty() {
+        let shape = shapes.0.of(sname, &[], shapes.1);
+        if shape.slice_paths == 0 {
+            return;
+        }
+        if shape.slice_paths > SLICE_PATH_LIMIT {
+            out.insert(prefix.to_string());
+            return;
+        }
     }
     visiting.push(sname.to_string());
     if let Some(fields) = structs.get(sname) {
@@ -172,11 +165,11 @@ fn collect_all_struct_slice_fields_inner(
                     }
                 }
                 Type::Struct(sub) => {
-                    collect_all_struct_slice_fields_inner(sub, &rel, structs, out, visiting);
+                    collect_all_struct_slice_fields_inner(sub, &rel, structs, out, visiting, shapes);
                 }
                 Type::Generic { name: sub, .. } => {
                     if structs.contains_key(sub) {
-                        collect_all_struct_slice_fields_inner(sub, &rel, structs, out, visiting);
+                        collect_all_struct_slice_fields_inner(sub, &rel, structs, out, visiting, shapes);
                     } else {
                         out.insert(rel);
                     }
@@ -210,7 +203,7 @@ pub(crate) fn enum_may_contain_slice(
                     }
                     Type::Struct(sname) => {
                         let mut sf = BTreeSet::new();
-                        collect_all_struct_slice_fields(sname, "", structs, &mut sf, 0);
+                        collect_all_struct_slice_fields(sname, "", structs, &mut sf, &Shapes::default());
                         if !sf.is_empty() {
                             return true;
                         }
@@ -227,7 +220,7 @@ pub(crate) fn enum_may_contain_slice(
                             }
                         } else if structs.contains_key(sub) {
                             let mut sf = BTreeSet::new();
-                            collect_all_struct_slice_fields(sub, "", structs, &mut sf, 0);
+                            collect_all_struct_slice_fields(sub, "", structs, &mut sf, &Shapes::default());
                             if !sf.is_empty() {
                                 return true;
                             }
@@ -781,7 +774,7 @@ impl<'a> RoSummaryCtx<'a> {
                                         .and_then(|v| v.payload.as_ref())
                                     {
                                         let mut sf = BTreeSet::new();
-                                        collect_all_struct_slice_fields(sname, "", self.structs, &mut sf, 0);
+                                        collect_all_struct_slice_fields(sname, "", self.structs, &mut sf, &Shapes::default());
                                         for p in sf {
                                             push_loop_field(ro_vars, ro_struct_fields, bname, p);
                                         }
@@ -865,7 +858,7 @@ impl<'a> RoSummaryCtx<'a> {
                                         .and_then(|v| v.payload.as_ref())
                                     {
                                         let mut sf = BTreeSet::new();
-                                        collect_all_struct_slice_fields(sname, "", self.structs, &mut sf, 0);
+                                        collect_all_struct_slice_fields(sname, "", self.structs, &mut sf, &Shapes::default());
                                         for p in sf {
                                             push_loop_field(ro_vars, ro_struct_fields, bname, p);
                                         }
@@ -894,7 +887,7 @@ impl<'a> RoSummaryCtx<'a> {
                         ret_ro_fields.extend(rf);
                         if self.expr_is_ro_slice(expr, ro_vars, ro_struct_fields) {
                             if let Type::Struct(sname) | Type::Generic { name: sname, .. } = ret_ty {
-                                collect_all_struct_slice_fields(sname, "", self.structs, ret_ro_fields, 0);
+                                collect_all_struct_slice_fields(sname, "", self.structs, ret_ro_fields, &Shapes::default());
                             }
                         }
                     }

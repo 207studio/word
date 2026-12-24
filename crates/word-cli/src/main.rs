@@ -6,6 +6,8 @@ mod merge;
 mod pipeline;
 mod run;
 mod single;
+mod source;
+mod units;
 mod ws;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -61,6 +63,7 @@ pub fn load_program_with_imports(entry: &str) -> Result<(ast::Program, SourceMap
     let mut aliases: BTreeMap<String, (ast::Type, Option<ast::Expr>)> = BTreeMap::new();
     let mut struct_names: BTreeSet<String> = BTreeSet::new();
     let mut enum_names: BTreeSet<String> = BTreeSet::new();
+    let mut consts: BTreeMap<String, ast::ExprKind> = BTreeMap::new();
     let mut source_map = SourceMap::new();
     let mut merged = ast::Program::default();
     load_recursive(
@@ -69,6 +72,7 @@ pub fn load_program_with_imports(entry: &str) -> Result<(ast::Program, SourceMap
         &mut aliases,
         &mut struct_names,
         &mut enum_names,
+        &mut consts,
         &mut source_map,
         &mut merged,
     )?;
@@ -81,6 +85,7 @@ fn load_recursive(
     aliases: &mut BTreeMap<String, (ast::Type, Option<ast::Expr>)>,
     struct_names: &mut BTreeSet<String>,
     enum_names: &mut BTreeSet<String>,
+    consts: &mut BTreeMap<String, ast::ExprKind>,
     source_map: &mut SourceMap,
     merged: &mut ast::Program,
 ) -> Result<(), LoadError> {
@@ -88,7 +93,7 @@ fn load_recursive(
     if !visited.insert(canon) {
         return Ok(());
     }
-    let src = fs::read_to_string(path)
+    let src = source::read(path)
         .map_err(|e| LoadError::Io(format!("cannot read '{}': {}", path.display(), e)))?;
     let file_id = source_map.add_file("", path.display().to_string());
 
@@ -114,6 +119,7 @@ fn load_recursive(
             aliases,
             struct_names,
             enum_names,
+            consts,
             source_map,
             merged,
         )?;
@@ -133,6 +139,7 @@ fn load_recursive(
         parser_enums,
         file_id,
     );
+    parser.bind_module_consts(consts.clone());
     let prog = parser.parse_program_raw().map_err(LoadError::Parse)?;
 
     for s in &prog.structs {
@@ -142,7 +149,18 @@ fn load_recursive(
         enum_names.insert(e.name.clone());
     }
     for a in &prog.type_aliases {
-        aliases.insert(a.name.clone(), (a.base.clone(), a.refinement.clone()));
+        let bound = parser.bound_alias(&a.name).ok_or_else(|| {
+            LoadError::Parse(format!(
+                "line {}:{}: type alias '{}' could not be bound in its defining file",
+                a.span.line, a.span.col, a.name
+            ))
+        })?;
+        aliases.insert(a.name.clone(), bound.clone());
+    }
+    for c in &prog.consts {
+        if let Some(value) = parser.bound_const(&c.name) {
+            consts.insert(c.name.clone(), value.clone());
+        }
     }
 
     merged.imports.extend(prog.imports);
@@ -227,7 +245,23 @@ fn report_rejection(
     }
 }
 
+#[cfg(unix)]
+fn restore_default_sigpipe() {
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_default_sigpipe() {}
+
 fn main() {
+    restore_default_sigpipe();
     let args: Vec<String> = env::args().collect();
     let agent_fmt_any = wants_agent_format(&args, false);
 

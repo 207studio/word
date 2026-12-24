@@ -64,10 +64,77 @@ pub struct ManifestFile {
     pub package: Option<PackageManifest>,
 }
 
+pub(crate) fn canonical_in_workspace(
+    path: &Path,
+    canon_root: &Path,
+    kind: &str,
+    manifest: &Path,
+) -> Result<PathBuf, PkgError> {
+    let canonical = fs::canonicalize(path).map_err(|e| {
+        PkgError::new(
+            PkgErrorCode::ManifestIo,
+            format!("failed to canonicalize {kind} {}: {e}", path.display()),
+        )
+        .with_file(manifest.display().to_string())
+    })?;
+    if !canonical.starts_with(canon_root) {
+        return Err(PkgError::new(
+            PkgErrorCode::ManifestIo,
+            format!(
+                "{kind} '{}' resolves outside workspace root {}",
+                path.display(),
+                canon_root.display()
+            ),
+        )
+        .with_file(manifest.display().to_string()));
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn manifest_is_file(path: &Path) -> Result<bool, PkgError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => Err(PkgError::new(
+            PkgErrorCode::ManifestIo,
+            "Word.toml must not be a symlink",
+        )
+        .with_file(path.display().to_string())),
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(PkgError::new(
+            PkgErrorCode::ManifestIo,
+            format!("failed to inspect manifest: {e}"),
+        )
+        .with_file(path.display().to_string())),
+    }
+}
+
 impl ManifestFile {
     /// Loads and parses a `Word.toml` file from disk.
     pub fn load(manifest_path: &Path) -> Result<Self, PkgError> {
-        let src = fs::read_to_string(manifest_path).map_err(|e| {
+        let dir = manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let root = fs::canonicalize(dir).map_err(|e| {
+            PkgError::new(
+                PkgErrorCode::ManifestIo,
+                format!("failed to open manifest directory: {e}"),
+            )
+            .with_file(manifest_path.display().to_string())
+        })?;
+        Self::load_in(manifest_path, &root)
+    }
+
+    pub(crate) fn load_in(manifest_path: &Path, canon_root: &Path) -> Result<Self, PkgError> {
+        if !manifest_is_file(manifest_path)? {
+            return Err(PkgError::new(
+                PkgErrorCode::ManifestIo,
+                "expected a regular Word.toml file",
+            )
+            .with_file(manifest_path.display().to_string()));
+        }
+        let path = canonical_in_workspace(manifest_path, canon_root, "manifest", manifest_path)?;
+        let src = fs::read_to_string(path).map_err(|e| {
             PkgError::new(
                 PkgErrorCode::ManifestIo,
                 format!("failed to read manifest: {}", e),
@@ -79,6 +146,70 @@ impl ManifestFile {
     }
 }
 
+const WORKSPACE_KEYS: &[&str] = &["members", "trusted_seals"];
+const PACKAGE_KEYS: &[&str] = &[
+    "name",
+    "kind",
+    "entry",
+    "targets",
+    "allowed_effects",
+    "sealed_effects",
+    "deps",
+    "version",
+    "edition",
+];
+const TARGET_KEYS: &[&str] = &["entry"];
+const DEPENDENCY_KEYS: &[&str] = &["path"];
+
+fn validate_keys<'a>(
+    section: &str,
+    keys: impl Iterator<Item = (&'a str, usize)>,
+    allowed: &[&str],
+    file: Option<&str>,
+) -> Result<(), PkgError> {
+    for (key, line) in keys {
+        if !allowed.contains(&key) {
+            return Err(make_parse_err(
+                file,
+                Some(line),
+                &format!("unknown key `{key}` in `[{section}]`"),
+                &format!("allowed keys are `{}`", allowed.join("`, `")),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_manifest_keys(doc: &TomlDoc, file: Option<&str>) -> Result<(), PkgError> {
+    let sections = doc
+        .sections
+        .iter()
+        .map(|(name, table)| (name.as_str(), table));
+    for (section, table) in sections.chain([("package", &doc.root)]) {
+        let allowed = match section {
+            "workspace" => WORKSPACE_KEYS,
+            "package" | "crate" => PACKAGE_KEYS,
+            "dependencies" => continue,
+            name if name.starts_with("target.") => TARGET_KEYS,
+            _ => {
+                return Err(make_parse_err(
+                    file,
+                    None,
+                    &format!("unknown manifest section `[{section}]`"),
+                    "supported sections are `[workspace]`, `[package]`, `[crate]`, `[dependencies]`, `[target.*]`",
+                ));
+            }
+        };
+        validate_keys(
+            section,
+            table.iter().map(|(k, (_, line))| (k.as_str(), *line)),
+            allowed,
+            file,
+        )?;
+    }
+    Ok(())
+}
+
 /// Parses a `Word.toml` string (supports `[workspace]`, `[package]`, `[crate]`, `[dependencies]`,
 /// and compact headerless 3-line package manifests).
 pub fn parse_manifest(
@@ -88,6 +219,7 @@ pub fn parse_manifest(
 ) -> Result<ManifestFile, PkgError> {
     let file_str = manifest_path.map(|p| p.display().to_string());
     let doc = parse_toml_doc(src, file_str.as_deref())?;
+    validate_manifest_keys(&doc, file_str.as_deref())?;
 
     let mut workspace: Option<WorkspaceManifest> = None;
     if let Some(ws_tbl) = doc.sections.get("workspace") {
@@ -221,20 +353,6 @@ pub fn parse_manifest(
         None
     };
 
-    // Reject unknown sections (fail-closed)
-    for sec in doc.sections.keys() {
-        if !matches!(sec.as_str(), "workspace" | "package" | "crate" | "dependencies")
-            && !sec.starts_with("target.")
-        {
-            return Err(make_parse_err(
-                file_str.as_deref(),
-                None,
-                &format!("unknown manifest section `[{}]`", sec),
-                "supported sections are `[workspace]`, `[package]`, `[crate]`, `[dependencies]`",
-            ));
-        }
-    }
-
     if workspace.is_none() && package.is_none() {
         return Err(make_parse_err(
             file_str.as_deref(),
@@ -258,14 +376,6 @@ fn parse_target_section(
             None,
             &format!("unknown target in section `[target.{}]`", target),
             &format!("supported targets are {}", TARGET_NAMES.join(", ")),
-        ));
-    }
-    if let Some((key, (_, line))) = table.iter().find(|(k, _)| k.as_str() != "entry") {
-        return Err(make_parse_err(
-            file_str,
-            Some(*line),
-            &format!("unknown key `{}` in `[target.{}]`", key, target),
-            "only `entry` is allowed in a target section",
         ));
     }
     match table.get("entry") {
@@ -312,7 +422,8 @@ pub fn expand_workspace_members(
     workspace_root: &Path,
     members: &[String],
 ) -> Result<Vec<PathBuf>, PkgError> {
-    let ws_manifest_str = workspace_root.join("Word.toml").display().to_string();
+    let ws_manifest = workspace_root.join("Word.toml");
+    let ws_manifest_str = ws_manifest.display().to_string();
     let canon_root = fs::canonicalize(workspace_root).map_err(|e| {
         PkgError::new(
             PkgErrorCode::ManifestIo,
@@ -357,7 +468,7 @@ pub fn expand_workspace_members(
         } else {
             let member_dir = workspace_root.join(trimmed);
             let manifest_file = member_dir.join("Word.toml");
-            if !manifest_file.is_file() {
+            if !manifest_is_file(&manifest_file)? {
                 return Err(PkgError::new(
                     PkgErrorCode::ManifestIo,
                     format!(
@@ -373,29 +484,7 @@ pub fn expand_workspace_members(
                     trimmed
                 )));
             }
-            let canon_member = fs::canonicalize(&member_dir).map_err(|e| {
-                PkgError::new(
-                    PkgErrorCode::ManifestIo,
-                    format!(
-                        "failed to canonicalize workspace member {}: {}",
-                        member_dir.display(),
-                        e
-                    ),
-                )
-                .with_file(&ws_manifest_str)
-            })?;
-            if !canon_member.starts_with(&canon_root) {
-                return Err(PkgError::new(
-                    PkgErrorCode::ManifestIo,
-                    format!(
-                        "workspace member '{}' resolves outside workspace root {}",
-                        trimmed,
-                        canon_root.display()
-                    ),
-                )
-                .with_file(&ws_manifest_str)
-                .with_hint("keep all workspace members inside the workspace root directory"));
-            }
+            canonical_in_workspace(&member_dir, &canon_root, "workspace member", &ws_manifest)?;
             dirs.insert(member_dir);
         }
     }
@@ -408,7 +497,8 @@ fn expand_glob_pattern(
     canon_root: &Path,
     pattern: &str,
 ) -> Result<Vec<PathBuf>, PkgError> {
-    let ws_manifest_str = workspace_root.join("Word.toml").display().to_string();
+    let ws_manifest = workspace_root.join("Word.toml");
+    let ws_manifest_str = ws_manifest.display().to_string();
     // Split into parent directory (must not contain '*') and final component containing '*'.
     let (parent_rel, leaf_pat) = match pattern.rfind('/') {
         Some(idx) => (&pattern[..idx], &pattern[idx + 1..]),
@@ -445,25 +535,7 @@ fn expand_glob_pattern(
         .with_hint(format!("create directory {}", search_dir.display())));
     }
 
-    let canon_search = fs::canonicalize(&search_dir).map_err(|e| {
-        PkgError::new(
-            PkgErrorCode::ManifestIo,
-            format!("failed to canonicalize directory {}: {}", search_dir.display(), e),
-        )
-        .with_file(&ws_manifest_str)
-    })?;
-    if !canon_search.starts_with(canon_root) {
-        return Err(PkgError::new(
-            PkgErrorCode::ManifestIo,
-            format!(
-                "workspace member glob '{}' resolves outside workspace root {}",
-                pattern,
-                canon_root.display()
-            ),
-        )
-        .with_file(&ws_manifest_str)
-        .with_hint("keep all workspace members inside the workspace root directory"));
-    }
+    canonical_in_workspace(&search_dir, canon_root, "workspace member glob", &ws_manifest)?;
 
     let mut matched = Vec::new();
     let entries = fs::read_dir(&search_dir).map_err(|e| {
@@ -490,30 +562,8 @@ fn expand_glob_pattern(
         if fname.starts_with('.') {
             continue;
         }
-        if glob_match_component(leaf_pat, &fname) && path.join("Word.toml").is_file() {
-            let canon_member = fs::canonicalize(&path).map_err(|e| {
-                PkgError::new(
-                    PkgErrorCode::ManifestIo,
-                    format!(
-                        "failed to canonicalize workspace member {}: {}",
-                        path.display(),
-                        e
-                    ),
-                )
-                .with_file(&ws_manifest_str)
-            })?;
-            if !canon_member.starts_with(canon_root) {
-                return Err(PkgError::new(
-                    PkgErrorCode::ManifestIo,
-                    format!(
-                        "workspace member '{}' resolves outside workspace root {}",
-                        path.display(),
-                        canon_root.display()
-                    ),
-                )
-                .with_file(&ws_manifest_str)
-                .with_hint("keep all workspace members inside the workspace root directory"));
-            }
+        if glob_match_component(leaf_pat, &fname) && manifest_is_file(&path.join("Word.toml"))? {
+            canonical_in_workspace(&path, canon_root, "workspace member", &ws_manifest)?;
             matched.push(path);
         }
     }
@@ -562,25 +612,13 @@ fn build_package_manifest(
     crate_dir: Option<&Path>,
     file_str: Option<&str>,
 ) -> Result<PackageManifest, PkgError> {
-    // Validate allowed keys (fail-closed on typos like `allow_effects`)
-    for (key, (_, line)) in pkg_tbl {
-        if !matches!(
-            key.as_str(),
-            "name"
-                | "kind"
-                | "entry"
-                | "targets"
-                | "allowed_effects"
-                | "sealed_effects"
-                | "deps"
-                | "version"
-                | "edition"
-        ) {
+    for key in ["version", "edition"] {
+        if let Some((TomlValue::Array(_) | TomlValue::InlineTable(_), line)) = pkg_tbl.get(key) {
             return Err(make_parse_err(
                 file_str,
                 Some(*line),
-                &format!("unknown key `{}` in package manifest", key),
-                "allowed keys are `name`, `kind`, `entry`, `targets`, `allowed_effects`, `sealed_effects`, `deps`",
+                &format!("package `{key}` cannot be an array or table"),
+                "use a scalar package metadata value",
             ));
         }
     }
@@ -726,16 +764,12 @@ fn build_package_manifest(
             let dep_path = match val {
                 TomlValue::Str(s) => Some(PathBuf::from(s)),
                 TomlValue::InlineTable(tbl) => {
-                    for k in tbl.keys() {
-                        if k != "path" {
-                            return Err(make_parse_err(
-                                file_str,
-                                Some(*line),
-                                &format!("unsupported key `{}` in dependency `{}`", k, dep_name),
-                                "only `{ path = \"...\" }` is supported in `[dependencies]`",
-                            ));
-                        }
-                    }
+                    validate_keys(
+                        &format!("dependencies.{dep_name}"),
+                        tbl.keys().map(|k| (k.as_str(), *line)),
+                        DEPENDENCY_KEYS,
+                        file_str,
+                    )?;
                     match tbl.get("path") {
                         Some(TomlValue::Str(p)) => Some(PathBuf::from(p)),
                         Some(_) => {
@@ -1292,4 +1326,137 @@ impl<'a> TomlParser<'a> {
 fn parse_toml_doc(src: &str, file: Option<&str>) -> Result<TomlDoc, PkgError> {
     let mut parser = TomlParser::new(src, file);
     parser.parse_doc()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WorkspaceGraph;
+
+    #[test]
+    fn workspace_rejects_unknown_keys_at_their_source() {
+        for key in [
+            "allowed_effects",
+            "sealed_effects",
+            "bogus_key",
+            "trusted_seal",
+        ] {
+            let src = format!("[workspace]\nmembers = []\n{key} = []\n");
+            let err = parse_manifest(&src, None, Some(Path::new("Word.toml"))).unwrap_err();
+            assert_eq!(err.code, PkgErrorCode::ManifestParse);
+            assert_eq!(err.file.as_deref(), Some("Word.toml"));
+            assert_eq!(err.line, Some(3));
+            assert_eq!(err.message, format!("unknown key `{key}` in `[workspace]`"));
+        }
+    }
+
+    #[test]
+    fn package_metadata_cannot_hide_policy_tables() {
+        for key in ["version", "edition"] {
+            let src = format!("[crate]\nname = 'p'\n{key} = {{ allowed_effects = [] }}");
+            let err = parse_manifest(&src, None, None).unwrap_err();
+            assert_eq!(err.code, PkgErrorCode::ManifestParse);
+            assert!(err.message.contains(key));
+        }
+    }
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new(label: &str) -> Self {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!(".test-{label}-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_root_can_grant_trust_to_known_members() {
+        let dir = Fixture::new("trust");
+        let member = dir.0.join("member");
+        fs::create_dir(&member).unwrap();
+        fs::write(
+            member.join("Word.toml"),
+            "[workspace]\nmembers = []\ntrusted_seals = ['a']\n[package]\nname = 'a'",
+        )
+        .unwrap();
+        let root = dir.0.join("Word.toml");
+        let workspace = "[workspace]\nmembers = ['member']\n";
+        fs::write(&root, workspace).unwrap();
+        let err = WorkspaceGraph::load(&dir.0).unwrap_err();
+        assert_eq!(err.code, PkgErrorCode::SealUntrusted);
+        fs::write(
+            &root,
+            format!("{workspace}trusted_seals = ['a', 'missing']"),
+        )
+        .unwrap();
+        let err = WorkspaceGraph::load(&dir.0).unwrap_err();
+        assert_eq!(err.code, PkgErrorCode::ManifestParse);
+        assert!(err.message.contains("trusted_seals"));
+        fs::write(&root, format!("{workspace}trusted_seals = ['a']")).unwrap();
+        assert_eq!(WorkspaceGraph::load(&dir.0).unwrap().topo_order, ["a"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_root_and_member_manifest_symlinks_even_inside_root() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new("links");
+        let root = fixture.0.join("ws");
+        let member = root.join("member");
+        fs::create_dir_all(&member).unwrap();
+        let outside = fixture.0.join("policy");
+        let inside = root.join("policy");
+        let root_file = root.join("Word.toml");
+        let member_file = member.join("Word.toml");
+        for target in [outside, inside] {
+            fs::write(&target, "[package]\nname = 'a'\nallowed_effects = ['io']").unwrap();
+            symlink(&target, &root_file).unwrap();
+            let err = ManifestFile::load(&root_file).unwrap_err();
+            assert_eq!(err.code, PkgErrorCode::ManifestIo);
+            assert!(err.message.contains("symlink"));
+            assert_eq!(WorkspaceGraph::load(&root).unwrap_err().code, err.code);
+            fs::remove_file(&root_file).unwrap();
+            symlink(&target, &member_file).unwrap();
+            for pattern in ["member", "*"] {
+                fs::write(&root_file, format!("[workspace]\nmembers = ['{pattern}']")).unwrap();
+                let err = WorkspaceGraph::load(&root).unwrap_err();
+                assert_eq!(err.code, PkgErrorCode::ManifestIo);
+                assert!(err.message.contains("symlink"));
+                assert_eq!(err.file, Some(member_file.display().to_string()));
+            }
+            fs::remove_file(&member_file).unwrap();
+            fs::remove_file(&root_file).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_escaped_std_manifest_before_parsing() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new("std");
+        let root = &fixture.0;
+        let std_root = root.join("std");
+        fs::create_dir_all(std_root.join("crates")).unwrap();
+        fs::write(
+            root.join("Word.toml"),
+            "[package]\nname = 'a'\ndeps = ['b']",
+        )
+        .unwrap();
+        fs::create_dir(root.join("b")).unwrap();
+        fs::write(root.join("b/Word.toml"), "invalid").unwrap();
+        symlink(root.join("b"), std_root.join("crates/b")).unwrap();
+        let err = WorkspaceGraph::load_for_target(root, "linux-x64", Some(&std_root)).unwrap_err();
+        assert_eq!(err.code, PkgErrorCode::ManifestIo);
+        assert!(err.message.contains("outside workspace root"));
+    }
 }

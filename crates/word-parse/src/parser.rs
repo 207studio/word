@@ -1,9 +1,135 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 use crate::lexer::{Token, TokenKind};
 
-const MAX_PARSE_DEPTH: usize = 48;
+pub const MAX_PARSE_DEPTH: usize = 48;
 const MAX_STMT_DEPTH: usize = 32;
+const MAX_EXPR_HEIGHT: usize = 2048;
+
+#[derive(Clone, Copy, Default)]
+struct ExprHeight {
+    has_child: bool,
+    total: usize,
+    nested: usize,
+}
+
+impl ExprHeight {
+    fn merge(&mut self, other: Self) {
+        self.has_child |= other.has_child;
+        self.total = self.total.max(other.total);
+        self.nested = self.nested.max(other.nested);
+    }
+
+    fn extend(&mut self, total: usize, nested: usize, span: Span) -> Result<(), String> {
+        self.total += total;
+        self.nested += nested;
+        if self.total > MAX_EXPR_HEIGHT || self.nested > MAX_PARSE_DEPTH {
+            let limit = if self.total > MAX_EXPR_HEIGHT {
+                MAX_EXPR_HEIGHT
+            } else {
+                MAX_PARSE_DEPTH
+            };
+            return Err(format!(
+                "line {}:{}: expression nesting depth exceeds maximum limit ({})",
+                span.line, span.col, limit
+            ));
+        }
+        Ok(())
+    }
+
+    fn binary(&mut self, left: Self, span: Span) -> Result<(), String> {
+        self.nested += 1;
+        self.merge(left);
+        self.extend(1, 0, span)
+    }
+}
+
+#[derive(Default)]
+struct Declarations {
+    consts: Vec<(usize, usize)>,
+    aliases: Vec<(usize, usize)>,
+    const_names: BTreeSet<String>,
+}
+
+pub fn fold_module_consts(
+    files: &[&[Token]],
+    known: &BTreeMap<String, ExprKind>,
+) -> BTreeMap<String, ExprKind> {
+    let mut units: Vec<Parser> = files
+        .iter()
+        .filter_map(|file| {
+            let mut tokens = file.to_vec();
+            let span = tokens.last()?.span;
+            if tokens.last()?.kind != TokenKind::Eof {
+                tokens.push(Token { kind: TokenKind::Eof, span });
+            }
+            Some(Parser::new_with_file(tokens, span.file_id))
+        })
+        .collect();
+    let mut declarations = Declarations::default();
+    for (unit, parser) in units.iter_mut().enumerate() {
+        parser.scan_declarations(unit, &mut declarations);
+    }
+    let Some(shared) = units.first_mut() else {
+        return BTreeMap::new();
+    };
+    shared.bind_module_consts(known.clone());
+    shared.shadow_bound_consts(&declarations.const_names);
+    let const_names = std::mem::take(&mut declarations.const_names);
+    fold_declarations(&mut units, declarations);
+    let mut folded = std::mem::take(&mut units[0].local_const_exprs);
+    folded.retain(|name, _| const_names.contains(name));
+    folded
+}
+
+fn swap_declarations(units: &mut [Parser], unit: usize) {
+    if let Some((first, rest)) = units.split_first_mut() {
+        if let Some(other) = unit.checked_sub(1).and_then(|i| rest.get_mut(i)) {
+            std::mem::swap(&mut first.aliases, &mut other.aliases);
+            std::mem::swap(&mut first.local_const_exprs, &mut other.local_const_exprs);
+        }
+    }
+}
+
+fn fold_declarations(units: &mut [Parser], mut pending: Declarations) -> Option<String> {
+    if pending.consts.is_empty() && pending.aliases.is_empty() {
+        return None;
+    }
+    let originals: Vec<_> = units
+        .iter()
+        .map(|p| (p.tokens.clone(), p.pos, p.desugar_counter, p.allow_struct_lit))
+        .collect();
+    let mut binding_error;
+    loop {
+        let before = pending.consts.len() + pending.aliases.len();
+        pending.consts.retain(|&(unit, at)| {
+            swap_declarations(units, unit);
+            let folded = units[unit].try_fold_const(at, &originals[unit].0);
+            swap_declarations(units, unit);
+            !folded
+        });
+        binding_error = None;
+        pending.aliases.retain(|&(unit, at)| {
+            swap_declarations(units, unit);
+            let resolved = units[unit].try_resolve_alias(at, &originals[unit].0);
+            swap_declarations(units, unit);
+            resolved.unwrap_or_else(|e| {
+                binding_error = Some(e);
+                true
+            })
+        });
+        if pending.consts.len() + pending.aliases.len() == before {
+            break;
+        }
+    }
+    for (parser, (_, pos, counter, allow)) in units.iter_mut().zip(originals) {
+        parser.pos = pos;
+        parser.desugar_counter = counter;
+        parser.allow_struct_lit = allow;
+    }
+    binding_error
+}
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -24,6 +150,7 @@ pub struct Parser {
     self_ty: Option<Type>,
     depth: usize,
     stmt_depth: usize,
+    expr_height: ExprHeight,
 }
 
 impl Parser {
@@ -55,6 +182,7 @@ impl Parser {
             self_ty: None,
             depth: 0,
             stmt_depth: 0,
+            expr_height: ExprHeight::default(),
         }
     }
 
@@ -96,6 +224,7 @@ impl Parser {
             self_ty: None,
             depth: 0,
             stmt_depth: 0,
+            expr_height: ExprHeight::default(),
         }
     }
 
@@ -481,63 +610,47 @@ impl Parser {
         res
     }
 
-    fn eval_const_i64(&self, expr: &Expr) -> Option<i64> {
-        match &expr.kind {
-            ExprKind::Int(n) => Some(*n),
-            ExprKind::Var(name) => self.local_consts.get(name).copied(),
-            ExprKind::UnOp(UnOp::Neg, e) => self.eval_const_i64(e)?.checked_neg(),
-            ExprKind::Cast(e, ty) => {
-                let v = self.eval_const_i64(e)?;
-                let (lo, hi) = ty.int_bounds()?;
-                (lo..=hi).contains(&i128::from(v)).then_some(v)
-            }
-            ExprKind::BinOp(op, l, r) => {
-                let lv = self.eval_const_i64(l)?;
-                let rv = self.eval_const_i64(r)?;
-                match op {
-                    BinOp::Add => lv.checked_add(rv),
-                    BinOp::Sub => lv.checked_sub(rv),
-                    BinOp::Mul => lv.checked_mul(rv),
-                    BinOp::Div => {
-                        if rv == 0 {
-                            None
-                        } else {
-                            lv.checked_div(rv)
-                        }
-                    }
-                    BinOp::Mod => {
-                        if rv == 0 {
-                            None
-                        } else {
-                            lv.checked_rem(rv)
-                        }
-                    }
-                    BinOp::BitAnd => Some(lv & rv),
-                    BinOp::BitOr => Some(lv | rv),
-                    BinOp::BitXor => Some(lv ^ rv),
-                    BinOp::Shl => u32::try_from(rv)
-                        .ok()
-                        .and_then(|s| if s < 64 { Some(lv.wrapping_shl(s)) } else { None }),
-                    BinOp::Shr => u32::try_from(rv)
-                        .ok()
-                        .and_then(|s| if s < 64 { Some(lv.wrapping_shr(s)) } else { None }),
-                    _ => None,
-                }
-            }
-            _ => None,
+    pub fn bound_alias(&self, name: &str) -> Option<&(Type, Option<Expr>)> {
+        self.aliases.get(name)
+    }
+
+    pub fn bind_module_consts<I: IntoIterator<Item = (String, ExprKind)>>(&mut self, consts: I) {
+        for (name, value) in consts {
+            self.record_length_const(&name, &value);
+            self.local_const_exprs.insert(name, value);
         }
     }
 
-    fn predeclare_types(&mut self) {
-        let mut const_positions = Vec::new();
-        let mut aliases = Vec::new();
+    pub fn bound_const(&self, name: &str) -> Option<&ExprKind> {
+        self.local_const_exprs.get(name)
+    }
+
+    fn record_length_const(&mut self, name: &str, value: &ExprKind) {
+        let value = match value {
+            ExprKind::Cast(inner, _) => &inner.kind,
+            other => other,
+        };
+        if let ExprKind::Int(n) = value {
+            self.local_consts.insert(name.to_string(), *n);
+        }
+    }
+
+    fn shadow_bound_consts(&mut self, declared: &BTreeSet<String>) {
+        for name in declared {
+            self.local_consts.remove(name);
+            self.local_const_exprs.remove(name);
+        }
+    }
+
+    fn scan_declarations(&mut self, unit: usize, found: &mut Declarations) {
         let mut declared = HashSet::new();
         for (at, w) in self.tokens.windows(2).enumerate() {
             let TokenKind::Ident(name) = &w[1].kind else {
                 continue;
             };
             if w[0].kind == TokenKind::Const {
-                const_positions.push(at);
+                found.consts.push((unit, at));
+                found.const_names.insert(name.clone());
                 continue;
             }
             if !matches!(w[0].kind, TokenKind::Struct | TokenKind::Enum | TokenKind::Type)
@@ -557,15 +670,57 @@ impl Parser {
                 TokenKind::Enum => {
                     self.enum_names.insert(name.clone());
                 }
-                _ => aliases.push(at),
+                _ => found.aliases.push((unit, at)),
             }
         }
-        let pre_consts = self.scan_predeclared_consts(const_positions);
-        self.predeclare_aliases(aliases, &pre_consts);
+    }
+
+    fn try_fold_const(&mut self, at: usize, original: &[Token]) -> bool {
+        self.pos = at;
+        let parsed = self.parse_const(false);
+        if self.tokens.len() != original.len() {
+            self.tokens = original.to_vec();
+        }
+        let Ok(c) = parsed else { return false };
+        let Some(value) = self.eval_const_expr_kind(&c.value, &c.ty) else { return false };
+        self.local_const_exprs.insert(c.name, value);
+        true
+    }
+
+    fn try_resolve_alias(&mut self, at: usize, original: &[Token]) -> Result<bool, String> {
+        self.pos = at;
+        let parsed = self.parse_type_alias(false);
+        if self.tokens.len() != original.len() {
+            self.tokens = original.to_vec();
+        }
+        let Ok(mut alias) = parsed else { return Ok(true) };
+        if has_named_array(&alias.base) {
+            return Ok(true);
+        }
+        if let Some(pred) = &mut alias.refinement {
+            check_refinement(pred, Some(&self.local_const_exprs))?;
+        }
+        self.aliases.insert(alias.name, (alias.base, alias.refinement));
+        Ok(false)
+    }
+
+    fn predeclare_types(&mut self) -> Result<(), String> {
+        let mut declarations = Declarations::default();
+        self.scan_declarations(0, &mut declarations);
+        self.shadow_bound_consts(&declarations.const_names);
+        for (_, refinement) in self.aliases.values_mut() {
+            if let Some(pred) = refinement {
+                check_refinement(pred, Some(&self.local_const_exprs))?;
+            }
+        }
+        match fold_declarations(std::slice::from_mut(self), declarations) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn eval_const_expr_kind(&self, expr: &Expr, target_ty: &Type) -> Option<ExprKind> {
-        let raw = self.eval_const_raw(expr)?;
+        let raw = self.eval_const_raw(expr, target_ty)?;
         Some(match (target_ty, raw) {
             (ty, ExprKind::Int(n)) if ty.is_integer() => {
                 if *ty == Type::I64 {
@@ -582,7 +737,7 @@ impl Parser {
             }
             (ty, ExprKind::Float(bits)) if ty.is_float() => ExprKind::Cast(
                 Box::new(Expr {
-                    kind: ExprKind::Float(bits),
+                    kind: folded_float(f64::from_bits(bits), ty)?,
                     span: expr.span,
                 }),
                 ty.clone(),
@@ -591,172 +746,72 @@ impl Parser {
         })
     }
 
-    fn eval_const_raw(&self, expr: &Expr) -> Option<ExprKind> {
-        match &expr.kind {
-            ExprKind::Int(n) => Some(ExprKind::Int(*n)),
-            ExprKind::Bool(b) => Some(ExprKind::Bool(*b)),
-            ExprKind::Float(bits) => Some(ExprKind::Float(*bits)),
-            ExprKind::Var(name) => match self.local_const_exprs.get(name)? {
-                ExprKind::Cast(inner, _) => Some(inner.kind.clone()),
-                other => Some(other.clone()),
-            },
-            ExprKind::UnOp(UnOp::Neg, e) => match self.eval_const_raw(e)? {
-                ExprKind::Int(n) => n.checked_neg().map(ExprKind::Int),
-                ExprKind::Float(bits) => {
-                    let v = -f64::from_bits(bits);
-                    v.is_finite().then(|| ExprKind::Float(v.to_bits()))
-                }
-                _ => None,
-            },
-            ExprKind::UnOp(UnOp::Not, e) => match self.eval_const_raw(e)? {
-                ExprKind::Bool(b) => Some(ExprKind::Bool(!b)),
-                _ => None,
-            },
-            ExprKind::Cast(e, ty) => match self.eval_const_raw(e)? {
-                ExprKind::Int(v) if ty.is_integer() => {
-                    let (lo, hi) = ty.int_bounds()?;
-                    (lo..=hi).contains(&i128::from(v)).then_some(ExprKind::Int(v))
-                }
-                ExprKind::Int(v) if ty.is_float() => {
-                    let fv = if *ty == Type::F32 { (v as f32) as f64 } else { v as f64 };
-                    fv.is_finite().then(|| ExprKind::Float(fv.to_bits()))
-                }
-                ExprKind::Float(bits) if ty.is_float() => {
-                    let v = f64::from_bits(bits);
-                    let fv = if *ty == Type::F32 { (v as f32) as f64 } else { v };
-                    fv.is_finite().then(|| ExprKind::Float(fv.to_bits()))
-                }
-                _ => None,
-            },
-            ExprKind::BinOp(op, l, r) => match (self.eval_const_raw(l)?, self.eval_const_raw(r)?) {
-                (ExprKind::Int(lv), ExprKind::Int(rv)) => match op {
-                    BinOp::Add => lv.checked_add(rv).map(ExprKind::Int),
-                    BinOp::Sub => lv.checked_sub(rv).map(ExprKind::Int),
-                    BinOp::Mul => lv.checked_mul(rv).map(ExprKind::Int),
-                    BinOp::Div if rv != 0 => lv.checked_div(rv).map(ExprKind::Int),
-                    BinOp::Mod if rv != 0 => lv.checked_rem(rv).map(ExprKind::Int),
-                    BinOp::BitAnd => Some(ExprKind::Int(lv & rv)),
-                    BinOp::BitOr => Some(ExprKind::Int(lv | rv)),
-                    BinOp::BitXor => Some(ExprKind::Int(lv ^ rv)),
-                    BinOp::Shl => u32::try_from(rv)
-                        .ok()
-                        .and_then(|s| (s < 64).then(|| ExprKind::Int(lv.wrapping_shl(s)))),
-                    BinOp::Shr => u32::try_from(rv)
-                        .ok()
-                        .and_then(|s| (s < 64).then(|| ExprKind::Int(lv.wrapping_shr(s)))),
-                    BinOp::Eq => Some(ExprKind::Bool(lv == rv)),
-                    BinOp::Ne => Some(ExprKind::Bool(lv != rv)),
-                    BinOp::Lt => Some(ExprKind::Bool(lv < rv)),
-                    BinOp::Le => Some(ExprKind::Bool(lv <= rv)),
-                    BinOp::Gt => Some(ExprKind::Bool(lv > rv)),
-                    BinOp::Ge => Some(ExprKind::Bool(lv >= rv)),
-                    _ => None,
+    fn eval_const_raw(&self, expr: &Expr, target: &Type) -> Option<ExprKind> {
+        enum Task<'a> {
+            Visit(&'a Expr, &'a Type),
+            Unary(UnOp),
+            Cast(&'a Type),
+            Binary(BinOp, &'a Type),
+        }
+        let mut tasks = vec![Task::Visit(expr, target)];
+        let mut values = Vec::new();
+        while let Some(task) = tasks.pop() {
+            let value = match task {
+                Task::Visit(e, want) => match &e.kind {
+                    ExprKind::Int(_) | ExprKind::Bool(_) => e.kind.clone(),
+                    ExprKind::Float(bits) => folded_float(f64::from_bits(*bits), want)?,
+                    ExprKind::Var(_) | ExprKind::EnumVariant { payload: None, .. } => {
+                        match self.local_const_exprs.get(const_ref_name(&e.kind)?.as_ref())? {
+                            ExprKind::Cast(inner, _) => inner.kind.clone(),
+                            other => other.clone(),
+                        }
+                    }
+                    ExprKind::UnOp(op, inner) => {
+                        tasks.push(Task::Unary(*op));
+                        tasks.push(Task::Visit(inner, want));
+                        continue;
+                    }
+                    ExprKind::Cast(inner, ty) => {
+                        tasks.push(Task::Cast(ty));
+                        tasks.push(Task::Visit(inner, ty));
+                        continue;
+                    }
+                    ExprKind::BinOp(op, l, r) => {
+                        tasks.push(Task::Binary(*op, want));
+                        tasks.push(Task::Visit(r, want));
+                        tasks.push(Task::Visit(l, want));
+                        continue;
+                    }
+                    _ => return None,
                 },
-                (ExprKind::Bool(a), ExprKind::Bool(b)) => match op {
-                    BinOp::And => Some(ExprKind::Bool(a && b)),
-                    BinOp::Or => Some(ExprKind::Bool(a || b)),
-                    BinOp::Eq => Some(ExprKind::Bool(a == b)),
-                    BinOp::Ne => Some(ExprKind::Bool(a != b)),
-                    _ => None,
+                Task::Unary(op) => match (op, values.pop()?) {
+                    (UnOp::Neg, ExprKind::Int(n)) => ExprKind::Int(n.checked_neg()?),
+                    (UnOp::Neg, ExprKind::Float(bits)) => ExprKind::Float((-f64::from_bits(bits)).to_bits()),
+                    (UnOp::Not, ExprKind::Bool(b)) => ExprKind::Bool(!b),
+                    _ => return None,
                 },
-                (ExprKind::Float(ab), ExprKind::Float(bb)) => {
-                    let (a, b) = (f64::from_bits(ab), f64::from_bits(bb));
-                    match op {
-                        BinOp::Add => { let v = a + b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
-                        BinOp::Sub => { let v = a - b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
-                        BinOp::Mul => { let v = a * b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
-                        BinOp::Div if b != 0.0 => { let v = a / b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
-                        BinOp::Eq => Some(ExprKind::Bool(a == b)),
-                        BinOp::Ne => Some(ExprKind::Bool(a != b)),
-                        BinOp::Lt => Some(ExprKind::Bool(a < b)),
-                        BinOp::Le => Some(ExprKind::Bool(a <= b)),
-                        BinOp::Gt => Some(ExprKind::Bool(a > b)),
-                        BinOp::Ge => Some(ExprKind::Bool(a >= b)),
-                        _ => None,
+                Task::Cast(ty) => match values.pop()? {
+                    ExprKind::Int(v) if ty.is_integer() => {
+                        let (lo, hi) = ty.int_bounds()?;
+                        (lo..=hi).contains(&i128::from(v)).then_some(ExprKind::Int(v))?
                     }
-                }
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn scan_predeclared_consts(&mut self, mut pending: Vec<usize>) -> BTreeMap<String, ExprKind> {
-        let mut out = BTreeMap::new();
-        if pending.is_empty() {
-            return out;
-        }
-        let tokens = self.tokens.clone();
-        let saved_consts = self.local_consts.clone();
-        let saved_exprs = self.local_const_exprs.clone();
-        let (pos, counter, allow) = (self.pos, self.desugar_counter, self.allow_struct_lit);
-        for _ in 0..8 {
-            let before = pending.len();
-            pending.retain(|&at| {
-                self.pos = at;
-                let parsed = self.parse_const(false);
-                if self.tokens.len() != tokens.len() {
-                    self.tokens.clone_from(&tokens);
-                }
-                match parsed {
-                    Ok(c) => {
-                        if let Some(v) = self.eval_const_i64(&c.value) {
-                            self.local_consts.insert(c.name.clone(), v);
-                        }
-                        if let Some(ek) = self.eval_const_expr_kind(&c.value, &c.ty) {
-                            self.local_const_exprs.insert(c.name.clone(), ek.clone());
-                            out.insert(c.name, ek);
-                            return false;
-                        }
-                        true
+                    ExprKind::Int(v) if ty.is_float() => folded_float(v as f64, ty)?,
+                    ExprKind::Float(bits) if ty.is_float() => folded_float(f64::from_bits(bits), ty)?,
+                    ExprKind::Float(bits) if ty.is_integer() => {
+                        let (lo, hi) = ty.int_bounds()?;
+                        let n = (f64::from_bits(bits) as i128).clamp(lo, hi);
+                        ExprKind::Int(i64::try_from(n).ok()?)
                     }
-                    Err(_) => true,
+                    _ => return None,
+                },
+                Task::Binary(op, want) => {
+                    let right = values.pop()?;
+                    eval_const_binary(op, values.pop()?, right, want)?
                 }
-            });
-            if pending.len() == before || pending.is_empty() {
-                break;
-            }
+            };
+            values.push(value);
         }
-        self.local_consts = saved_consts;
-        self.local_const_exprs = saved_exprs;
-        self.pos = pos;
-        self.desugar_counter = counter;
-        self.allow_struct_lit = allow;
-        out
-    }
-
-    fn predeclare_aliases(&mut self, mut pending: Vec<usize>, pre_consts: &BTreeMap<String, ExprKind>) {
-        if pending.is_empty() {
-            return;
-        }
-        let tokens = self.tokens.clone();
-        let (pos, counter, allow) = (self.pos, self.desugar_counter, self.allow_struct_lit);
-        loop {
-            let before = pending.len();
-            pending.retain(|&at| {
-                self.pos = at;
-                let parsed = self.parse_type_alias(false);
-                if self.tokens.len() != tokens.len() {
-                    self.tokens.clone_from(&tokens);
-                }
-                match parsed {
-                    Ok(mut a) if !has_named_array(&a.base) => {
-                        if let Some(ref mut ref_expr) = a.refinement {
-                            subst_local_consts_in_expr(ref_expr, pre_consts);
-                        }
-                        self.aliases.insert(a.name, (a.base, a.refinement));
-                        false
-                    }
-                    _ => true,
-                }
-            });
-            if pending.len() == before {
-                break;
-            }
-        }
-        self.pos = pos;
-        self.desugar_counter = counter;
-        self.allow_struct_lit = allow;
+        values.pop()
     }
 
     pub fn parse_program(&mut self) -> Result<Program, String> {
@@ -786,7 +841,7 @@ impl Parser {
         let mut drops: Vec<DropDecl> = Vec::new();
         let mut extern_fns = Vec::new();
 
-        self.predeclare_types();
+        self.predeclare_types()?;
 
         while self.peek().kind != TokenKind::Eof {
             if self.peek().kind == TokenKind::Import {
@@ -855,6 +910,9 @@ impl Parser {
             match self.peek().kind {
                 TokenKind::Const => {
                     let c = self.parse_const(is_pub)?;
+                    if let Some(value) = self.local_const_exprs.get(&c.name).cloned() {
+                        self.record_length_const(&c.name, &value);
+                    }
                     consts.push(c);
                 }
                 TokenKind::Resource => resources.push(self.parse_resource(is_pub)?),
@@ -870,12 +928,13 @@ impl Parser {
                 }
                 TokenKind::Type => {
                     let alias = self.parse_type_alias(is_pub)?;
-                    let mut expanded_ref = alias.refinement.clone();
-                    if let Some(ref mut ref_expr) = expanded_ref {
-                        subst_local_consts_in_expr(ref_expr, &self.local_const_exprs);
+                    if !self.aliases.contains_key(&alias.name) {
+                        let mut refinement = alias.refinement.clone();
+                        if let Some(pred) = &mut refinement {
+                            check_refinement(pred, Some(&self.local_const_exprs))?;
+                        }
+                        self.aliases.insert(alias.name.clone(), (alias.base.clone(), refinement));
                     }
-                    self.aliases
-                        .insert(alias.name.clone(), (alias.base.clone(), expanded_ref));
                     type_aliases.push(alias);
                 }
                 TokenKind::Fn => functions.push(self.parse_fn(is_pub)?),
@@ -965,12 +1024,6 @@ impl Parser {
         self.expect(TokenKind::Eq)?;
         let value = self.parse_expr()?;
         self.eat_optional_semi();
-        if let Some(v) = self.eval_const_i64(&value) {
-            self.local_consts.insert(name.clone(), v);
-        }
-        if let Some(ek) = self.eval_const_expr_kind(&value, &ty) {
-            self.local_const_exprs.insert(name.clone(), ek);
-        }
         Ok(ConstDecl {
             is_pub,
             crate_name: String::new(),
@@ -1365,13 +1418,7 @@ impl Parser {
             self.advance();
             let pred = self.parse_expr()?;
             self.expect(TokenKind::RBrace)?;
-            ref_expr = match ref_expr {
-                Some(prev) => Some(Expr {
-                    span: pred.span,
-                    kind: ExprKind::BinOp(BinOp::And, Box::new(prev), Box::new(pred)),
-                }),
-                None => Some(pred),
-            };
+            ref_expr = Some(combine_refinement(ref_expr, pred)?);
         }
         Ok((ty, ref_expr))
     }
@@ -1487,13 +1534,7 @@ impl Parser {
                 self.advance();
                 let pred = self.parse_expr()?;
                 self.expect(TokenKind::RBrace)?;
-                r = match r {
-                    Some(prev) => Some(Expr {
-                        span: pred.span,
-                        kind: ExprKind::BinOp(BinOp::And, Box::new(prev), Box::new(pred)),
-                    }),
-                    None => Some(pred),
-                };
+                r = Some(combine_refinement(r, pred)?);
             }
             (t, r)
         } else {
@@ -2414,37 +2455,27 @@ impl Parser {
                     span: var_span,
                 };
 
-                let while_cond = Expr {
-                    kind: ExprKind::BinOp(
-                        BinOp::Lt,
-                        Box::new(var_expr),
-                        Box::new(hi_ref.clone()),
-                    ),
-                    span,
-                };
-
                 let guard_cmp = if inclusive { BinOp::Le } else { BinOp::Lt };
                 let then_body = if inclusive {
-                    if !contains_direct_break(&body) {
-                        let peeled_body = body.clone();
-                        body.push(inc_stmt);
-                        let while_stmt = Stmt {
-                            kind: StmtKind::While {
-                                cond: while_cond,
-                                invariants,
-                                decreases,
-                                body,
-                            },
-                            span,
-                        };
-                        let mut stmts = Vec::with_capacity(2 + peeled_body.len());
-                        stmts.push(let_i);
-                        stmts.push(while_stmt);
-                        stmts.extend(peeled_body);
-                        stmts
+                    let mut prelude = Vec::with_capacity(3);
+                    let mut exit_cond = Expr {
+                        kind: ExprKind::BinOp(
+                            BinOp::Ge,
+                            Box::new(var_expr.clone()),
+                            Box::new(hi_ref.clone()),
+                        ),
+                        span,
+                    };
+                    let mut loop_invariants = invariants.clone();
+                    let mut loop_body = if !contains_direct_break(&body) {
+                        body
                     } else {
                         let broke_var = format!("__for_broke_{}", idx);
-                        let let_broke = Stmt {
+                        let broke_ref = Expr {
+                            kind: ExprKind::Var(broke_var.clone()),
+                            span,
+                        };
+                        prelude.push(Stmt {
                             kind: StmtKind::Let {
                                 name: broke_var.clone(),
                                 ownership: Ownership::Copy,
@@ -2456,154 +2487,72 @@ impl Parser {
                                 },
                             },
                             span,
+                        });
+                        exit_cond = Expr {
+                            kind: ExprKind::BinOp(
+                                BinOp::Or,
+                                Box::new(broke_ref.clone()),
+                                Box::new(exit_cond),
+                            ),
+                            span,
                         };
-                        let mut loop_body = rewrite_loop_break(&body, &broke_var);
-                        loop_body.push(inc_stmt);
-                        let peel_invs = invariants.clone();
-                        let while_stmt = Stmt {
-                            kind: StmtKind::While {
-                                cond: while_cond,
+                        loop_invariants.insert(
+                            2,
+                            Expr {
+                                kind: ExprKind::UnOp(UnOp::Not, Box::new(broke_ref)),
+                                span,
+                            },
+                        );
+                        if contains_direct_break_in_expr(&body) || contains_let_match_break(&body) {
+                            one_shot_wrapper(
+                                rewrite_loop_break(&body, &broke_var),
                                 invariants,
-                                decreases,
-                                body: loop_body,
-                            },
-                            span,
-                        };
-                        let peeled_body = if contains_direct_break_in_expr(&body)
-                            || contains_let_match_break(&body)
-                        {
-                            let peel_var = format!("__for_peel_{}", idx);
-                            let peel_ref = Expr {
-                                kind: ExprKind::Var(peel_var.clone()),
+                                &var_name,
+                                idx,
                                 span,
-                            };
-                            let mut wbody = Vec::with_capacity(1 + body.len());
-                            wbody.push(Stmt {
-                                kind: StmtKind::Assign {
-                                    name: peel_var.clone(),
-                                    value: Expr {
-                                        kind: ExprKind::Int(0),
-                                        span,
-                                    },
-                                },
-                                span,
-                            });
-                            wbody.extend(body.clone());
-                            let mut peel_while_invs = vec![
-                                Expr {
-                                    kind: ExprKind::BinOp(
-                                        BinOp::Ge,
-                                        Box::new(peel_ref.clone()),
-                                        Box::new(Expr {
-                                            kind: ExprKind::Int(0),
-                                            span,
-                                        }),
-                                    ),
-                                    span,
-                                },
-                                Expr {
-                                    kind: ExprKind::BinOp(
-                                        BinOp::Le,
-                                        Box::new(peel_ref.clone()),
-                                        Box::new(Expr {
-                                            kind: ExprKind::Int(1),
-                                            span,
-                                        }),
-                                    ),
-                                    span,
-                                },
-                            ];
-                            let peel_is_zero = Expr {
-                                kind: ExprKind::BinOp(
-                                    BinOp::Eq,
-                                    Box::new(peel_ref.clone()),
-                                    Box::new(Expr {
-                                        kind: ExprKind::Int(0),
-                                        span,
-                                    }),
-                                ),
-                                span,
-                            };
-                            for inv in peel_invs {
-                                let mut conjuncts = Vec::new();
-                                split_and_conjuncts(inv, &mut conjuncts);
-                                for c in conjuncts {
-                                    if expr_mentions_ident(&c, &var_name) {
-                                        let c_span = c.span;
-                                        peel_while_invs.push(Expr {
-                                            kind: ExprKind::BinOp(
-                                                BinOp::Or,
-                                                Box::new(peel_is_zero.clone()),
-                                                Box::new(c),
-                                            ),
-                                            span: c_span,
-                                        });
-                                    } else {
-                                        peel_while_invs.push(c);
-                                    }
-                                }
-                            }
-                            vec![
-                                Stmt {
-                                    kind: StmtKind::Let {
-                                        name: peel_var,
-                                        ownership: Ownership::Copy,
-                                        ty: Type::I64,
-                                        refinement: None,
-                                        value: Expr {
-                                            kind: ExprKind::Int(1),
-                                            span,
-                                        },
-                                    },
-                                    span,
-                                },
-                                Stmt {
-                                    kind: StmtKind::While {
-                                        cond: Expr {
-                                            kind: ExprKind::BinOp(
-                                                BinOp::Gt,
-                                                Box::new(peel_ref.clone()),
-                                                Box::new(Expr {
-                                                    kind: ExprKind::Int(0),
-                                                    span,
-                                                }),
-                                            ),
-                                            span,
-                                        },
-                                        invariants: peel_while_invs,
-                                        decreases: Some(peel_ref),
-                                        body: wbody,
-                                    },
-                                    span,
-                                },
-                            ]
+                            )
                         } else {
-                            rewrite_peeled_break(&body, &broke_var)
-                        };
-                        let peeled_if = Stmt {
-                            kind: StmtKind::If {
-                                cond: Expr {
-                                    kind: ExprKind::UnOp(
-                                        UnOp::Not,
-                                        Box::new(Expr {
-                                            kind: ExprKind::Var(broke_var),
-                                            span,
-                                        }),
-                                    ),
-                                    span,
-                                },
-                                then_body: peeled_body,
-                                else_body: Vec::new(),
+                            rewrite_statement_break(&body, &broke_var)
+                        }
+                    };
+                    loop_body.push(Stmt {
+                        kind: StmtKind::If {
+                            cond: exit_cond,
+                            then_body: vec![Stmt {
+                                kind: StmtKind::Break,
+                                span,
+                            }],
+                            else_body: Vec::new(),
+                        },
+                        span,
+                    });
+                    loop_body.push(inc_stmt);
+                    prelude.push(let_i);
+                    prelude.push(Stmt {
+                        kind: StmtKind::While {
+                            cond: Expr {
+                                kind: ExprKind::Bool(true),
+                                span,
                             },
-                            span,
-                        };
-                        vec![let_broke, let_i, while_stmt, peeled_if]
-                    }
+                            invariants: loop_invariants,
+                            decreases,
+                            body: loop_body,
+                        },
+                        span,
+                    });
+                    prelude
                 } else {
                     body.push(inc_stmt);
                     let while_stmt = Stmt {
                         kind: StmtKind::While {
-                            cond: while_cond,
+                            cond: Expr {
+                                kind: ExprKind::BinOp(
+                                    BinOp::Lt,
+                                    Box::new(var_expr),
+                                    Box::new(hi_ref.clone()),
+                                ),
+                                span,
+                            },
                             invariants,
                             decreases,
                             body,
@@ -2788,15 +2737,28 @@ impl Parser {
     }
 
     pub fn parse_expr(&mut self) -> Result<Expr, String> {
-        let top = self.depth == 0;
+        let siblings = std::mem::take(&mut self.expr_height);
+        let result = self.parse_expr_inner();
+        if result.is_err() {
+            self.expr_height = siblings;
+        } else {
+            self.expr_height.merge(siblings);
+        }
+        result
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, String> {
         let mut left = self.parse_binop_prec(1)?;
         if self.allow_implies {
             if self.peek().kind == TokenKind::FatArrow {
                 let span = self.advance().span;
                 self.enter_depth(span)?;
-                let right = self.parse_expr();
+                let mut height = std::mem::take(&mut self.expr_height);
+                let right = self.parse_expr_inner();
                 self.leave_depth();
                 let right = right?;
+                height.extend(1, 1, span)?;
+                self.expr_height.binary(height, span)?;
                 let not_left = Expr {
                     kind: ExprKind::UnOp(UnOp::Not, Box::new(left)),
                     span,
@@ -2807,15 +2769,14 @@ impl Parser {
                 };
             } else if self.peek().kind == TokenKind::Iff {
                 let span = self.advance().span;
+                let height = std::mem::take(&mut self.expr_height);
                 let right = self.parse_binop_prec(1)?;
+                self.expr_height.binary(height, span)?;
                 left = Expr {
                     kind: ExprKind::BinOp(BinOp::Eq, Box::new(left), Box::new(right)),
                     span,
                 };
             }
-        }
-        if top {
-            check_non_binop_height(&left, MAX_PARSE_DEPTH)?;
         }
         Ok(left)
     }
@@ -2846,20 +2807,14 @@ impl Parser {
 
     fn parse_binop_prec(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut left = self.parse_cast()?;
-        let mut count = 0usize;
         while let Some((op, prec)) = self.peek_binop() {
             if prec < min_prec {
                 break;
             }
             let span = self.advance().span;
-            count += 1;
-            if count > 2048 {
-                return Err(format!(
-                    "line {}:{}: binary expression chain exceeds maximum length (2048)",
-                    span.line, span.col
-                ));
-            }
+            let height = std::mem::take(&mut self.expr_height);
             let right = self.parse_binop_prec(prec + 1)?;
+            self.expr_height.binary(height, span)?;
             left = Expr {
                 kind: ExprKind::BinOp(op, Box::new(left), Box::new(right)),
                 span,
@@ -2894,6 +2849,7 @@ impl Parser {
                     ty.display()
                 ));
             }
+            self.expr_height.extend(1, 1, span)?;
             expr = Expr {
                 kind: ExprKind::Cast(Box::new(expr), ty),
                 span,
@@ -2914,6 +2870,8 @@ impl Parser {
                             kind: ExprKind::Int(i64::MIN),
                             span,
                         };
+                        self.expr_height.has_child = true;
+                        self.expr_height.extend(ops.len(), ops.len(), span)?;
                         for (op, op_span) in ops.into_iter().rev() {
                             expr = Expr {
                                 kind: ExprKind::UnOp(op, Box::new(expr)),
@@ -2948,6 +2906,7 @@ impl Parser {
         let res = self.parse_postfix();
         self.depth -= added;
         let mut expr = res?;
+        self.expr_height.extend(added, added, expr.span)?;
         for (op, op_span) in ops.into_iter().rev() {
             expr = Expr {
                 kind: ExprKind::UnOp(op, Box::new(expr)),
@@ -3032,6 +2991,7 @@ impl Parser {
             } else {
                 break;
             }
+            self.expr_height.extend(1, 1, expr.span)?;
         }
         Ok(expr)
     }
@@ -3054,9 +3014,16 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, String> {
         let start_span = self.peek().span;
         self.enter_depth(start_span)?;
+        let siblings = std::mem::take(&mut self.expr_height);
         let res = self.parse_primary_inner();
         self.leave_depth();
-        res
+        let expr = res?;
+        if self.expr_height.has_child {
+            self.expr_height.extend(1, 1, start_span)?;
+        }
+        self.expr_height.has_child = true;
+        self.expr_height.merge(siblings);
+        Ok(expr)
     }
 
     fn parse_primary_inner(&mut self) -> Result<Expr, String> {
@@ -3865,6 +3832,75 @@ fn rewrite_loop_break_expr(e: &Expr, broke_var: &str) -> Expr {
     Expr { kind, span: e.span }
 }
 
+fn one_shot_wrapper(
+    body: Vec<Stmt>,
+    loop_invariants: Vec<Expr>,
+    var_name: &str,
+    idx: usize,
+    span: Span,
+) -> Vec<Stmt> {
+    let peel_var = format!("__for_peel_{}", idx);
+    let peel_ref = Expr {
+        kind: ExprKind::Var(peel_var.clone()),
+        span,
+    };
+    let int = |n: i64| Expr {
+        kind: ExprKind::Int(n),
+        span,
+    };
+    let peel_cmp = |op: BinOp, n: i64| Expr {
+        kind: ExprKind::BinOp(op, Box::new(peel_ref.clone()), Box::new(int(n))),
+        span,
+    };
+    let mut invariants = vec![peel_cmp(BinOp::Ge, 0), peel_cmp(BinOp::Le, 1)];
+    let peel_is_zero = peel_cmp(BinOp::Eq, 0);
+    for inv in loop_invariants {
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(inv, &mut conjuncts);
+        for c in conjuncts {
+            if expr_mentions_ident(&c, var_name) {
+                let c_span = c.span;
+                invariants.push(Expr {
+                    kind: ExprKind::BinOp(BinOp::Or, Box::new(peel_is_zero.clone()), Box::new(c)),
+                    span: c_span,
+                });
+            } else {
+                invariants.push(c);
+            }
+        }
+    }
+    let mut wrapped = Vec::with_capacity(1 + body.len());
+    wrapped.push(Stmt {
+        kind: StmtKind::Assign {
+            name: peel_var.clone(),
+            value: int(0),
+        },
+        span,
+    });
+    wrapped.extend(body);
+    vec![
+        Stmt {
+            kind: StmtKind::Let {
+                name: peel_var,
+                ownership: Ownership::Copy,
+                ty: Type::I64,
+                refinement: None,
+                value: int(1),
+            },
+            span,
+        },
+        Stmt {
+            kind: StmtKind::While {
+                cond: peel_cmp(BinOp::Gt, 0),
+                invariants,
+                decreases: Some(peel_ref.clone()),
+                body: wrapped,
+            },
+            span,
+        },
+    ]
+}
+
 fn rewrite_loop_break(stmts: &[Stmt], broke_var: &str) -> Vec<Stmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for s in stmts {
@@ -4015,7 +4051,7 @@ fn rewrite_loop_break(stmts: &[Stmt], broke_var: &str) -> Vec<Stmt> {
     out
 }
 
-fn rewrite_peeled_break(stmts: &[Stmt], broke_var: &str) -> Vec<Stmt> {
+fn rewrite_statement_break(stmts: &[Stmt], broke_var: &str) -> Vec<Stmt> {
     let mut out = Vec::new();
     for (idx, s) in stmts.iter().enumerate() {
         match &s.kind {
@@ -4040,8 +4076,8 @@ fn rewrite_peeled_break(stmts: &[Stmt], broke_var: &str) -> Vec<Stmt> {
                 out.push(Stmt {
                     kind: StmtKind::If {
                         cond: cond.clone(),
-                        then_body: rewrite_peeled_break(then_body, broke_var),
-                        else_body: rewrite_peeled_break(else_body, broke_var),
+                        then_body: rewrite_statement_break(then_body, broke_var),
+                        else_body: rewrite_statement_break(else_body, broke_var),
                     },
                     span: s.span,
                 });
@@ -4060,7 +4096,7 @@ fn rewrite_peeled_break(stmts: &[Stmt], broke_var: &str) -> Vec<Stmt> {
                                 ),
                                 span: rest_span,
                             },
-                            then_body: rewrite_peeled_break(rest, broke_var),
+                            then_body: rewrite_statement_break(rest, broke_var),
                             else_body: Vec::new(),
                         },
                         span: rest_span,
@@ -4076,7 +4112,7 @@ fn rewrite_peeled_break(stmts: &[Stmt], broke_var: &str) -> Vec<Stmt> {
                     .map(|arm| MatchArm {
                         pattern: arm.pattern.clone(),
                         binding: arm.binding.clone(),
-                        body: rewrite_peeled_break(&arm.body, broke_var),
+                        body: rewrite_statement_break(&arm.body, broke_var),
                     })
                     .collect();
                 out.push(Stmt {
@@ -4101,7 +4137,7 @@ fn rewrite_peeled_break(stmts: &[Stmt], broke_var: &str) -> Vec<Stmt> {
                                 ),
                                 span: rest_span,
                             },
-                            then_body: rewrite_peeled_break(rest, broke_var),
+                            then_body: rewrite_statement_break(rest, broke_var),
                             else_body: Vec::new(),
                         },
                         span: rest_span,
@@ -4109,61 +4145,6 @@ fn rewrite_peeled_break(stmts: &[Stmt], broke_var: &str) -> Vec<Stmt> {
                 }
                 break;
             }
-            StmtKind::LetMatch {
-                name,
-                ownership,
-                ty,
-                refinement,
-                scrutinee,
-                arms,
-            } if arms.iter().any(|a| contains_direct_break(&a.body)) => {
-                // Lower to `StmtKind::Match` so arms that broke do not end in an unvalued
-                // non-diverging statement inside a `LetMatch`. Each value-producing arm binds
-                // `let name = <val>` and executes the remaining statements in the peeled body.
-                let rest = &stmts[idx + 1..];
-                let new_arms = arms
-                    .iter()
-                    .map(|arm| {
-                        let lowered_body = if let Some(Stmt {
-                            kind: StmtKind::Expr(val_expr),
-                            ..
-                        }) = arm.body.last()
-                        {
-                            let mut arm_stmts =
-                                Vec::with_capacity(arm.body.len() + rest.len());
-                            arm_stmts.extend_from_slice(&arm.body[..arm.body.len() - 1]);
-                            arm_stmts.push(Stmt {
-                                kind: StmtKind::Let {
-                                    name: name.clone(),
-                                    ownership: *ownership,
-                                    ty: ty.clone(),
-                                    refinement: refinement.clone(),
-                                    value: val_expr.clone(),
-                                },
-                                span: s.span,
-                            });
-                            arm_stmts.extend_from_slice(rest);
-                            rewrite_peeled_break(&arm_stmts, broke_var)
-                        } else {
-                            rewrite_peeled_break(&arm.body, broke_var)
-                        };
-                        MatchArm {
-                            pattern: arm.pattern.clone(),
-                            binding: arm.binding.clone(),
-                            body: lowered_body,
-                        }
-                    })
-                    .collect();
-                out.push(Stmt {
-                    kind: StmtKind::Match {
-                        scrutinee: scrutinee.clone(),
-                        arms: new_arms,
-                    },
-                    span: s.span,
-                });
-                break;
-            }
-            StmtKind::While { .. } => out.push(s.clone()),
             _ => out.push(s.clone()),
         }
     }
@@ -4305,55 +4286,60 @@ fn mangle_impl_iface(iface_name: &str, iface_args: &[Type], impl_tps: &[String])
     format!("{}__a_{}", base, parts.join("_"))
 }
 
-fn subst_local_consts_in_expr(expr: &mut Expr, consts: &BTreeMap<String, ExprKind>) {
-    if consts.is_empty() {
-        return;
-    }
-    let mut stack: Vec<&mut Expr> = vec![expr];
-    while let Some(cur) = stack.pop() {
-        if let ExprKind::Var(n) = &cur.kind {
-            if n != "v" {
-                if let Some(val) = consts.get(n) {
-                    cur.kind = val.clone();
-                    continue;
-                }
+fn folded_float(v: f64, ty: &Type) -> Option<ExprKind> {
+    let value = if *ty == Type::F32 { (v as f32) as f64 } else { v };
+    value.is_finite().then(|| ExprKind::Float(value.to_bits()))
+}
+
+fn eval_const_binary(op: BinOp, l: ExprKind, r: ExprKind, want: &Type) -> Option<ExprKind> {
+    match (l, r) {
+        (ExprKind::Int(lv), ExprKind::Int(rv)) => match op {
+            BinOp::Add => lv.checked_add(rv).map(ExprKind::Int),
+            BinOp::Sub => lv.checked_sub(rv).map(ExprKind::Int),
+            BinOp::Mul => lv.checked_mul(rv).map(ExprKind::Int),
+            BinOp::Div if rv != 0 => lv.checked_div(rv).map(ExprKind::Int),
+            BinOp::Mod if rv != 0 => lv.checked_rem(rv).map(ExprKind::Int),
+            BinOp::BitAnd => Some(ExprKind::Int(lv & rv)),
+            BinOp::BitOr => Some(ExprKind::Int(lv | rv)),
+            BinOp::BitXor => Some(ExprKind::Int(lv ^ rv)),
+            BinOp::Shl => u32::try_from(rv)
+                .ok()
+                .and_then(|s| (s < 64).then(|| ExprKind::Int(lv.wrapping_shl(s)))),
+            BinOp::Shr => u32::try_from(rv)
+                .ok()
+                .and_then(|s| (s < 64).then(|| ExprKind::Int(lv.wrapping_shr(s)))),
+            BinOp::Eq => Some(ExprKind::Bool(lv == rv)),
+            BinOp::Ne => Some(ExprKind::Bool(lv != rv)),
+            BinOp::Lt => Some(ExprKind::Bool(lv < rv)),
+            BinOp::Le => Some(ExprKind::Bool(lv <= rv)),
+            BinOp::Gt => Some(ExprKind::Bool(lv > rv)),
+            BinOp::Ge => Some(ExprKind::Bool(lv >= rv)),
+            _ => None,
+        },
+        (ExprKind::Bool(a), ExprKind::Bool(b)) => match op {
+            BinOp::And => Some(ExprKind::Bool(a && b)),
+            BinOp::Or => Some(ExprKind::Bool(a || b)),
+            BinOp::Eq => Some(ExprKind::Bool(a == b)),
+            BinOp::Ne => Some(ExprKind::Bool(a != b)),
+            _ => None,
+        },
+        (ExprKind::Float(ab), ExprKind::Float(bb)) => {
+            let (a, b) = (f64::from_bits(ab), f64::from_bits(bb));
+            match op {
+                BinOp::Add => folded_float(a + b, want),
+                BinOp::Sub => folded_float(a - b, want),
+                BinOp::Mul => folded_float(a * b, want),
+                BinOp::Div if b != 0.0 => folded_float(a / b, want),
+                BinOp::Eq => Some(ExprKind::Bool(a == b)),
+                BinOp::Ne => Some(ExprKind::Bool(a != b)),
+                BinOp::Lt => Some(ExprKind::Bool(a < b)),
+                BinOp::Le => Some(ExprKind::Bool(a <= b)),
+                BinOp::Gt => Some(ExprKind::Bool(a > b)),
+                BinOp::Ge => Some(ExprKind::Bool(a >= b)),
+                _ => None,
             }
         }
-        match &mut cur.kind {
-            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
-                stack.push(r.as_mut());
-                stack.push(l.as_mut());
-            }
-            ExprKind::UnOp(_, x)
-            | ExprKind::Cast(x, _)
-            | ExprKind::FieldAccess(x, _)
-            | ExprKind::Try(x)
-            | ExprKind::ArrayRepeat(x, _)
-            | ExprKind::ArrayRepeatConst(x, _) => stack.push(x.as_mut()),
-            ExprKind::Call { args, .. } => {
-                for a in args {
-                    stack.push(a);
-                }
-            }
-            ExprKind::MethodCall { receiver, args, .. } => {
-                stack.push(receiver.as_mut());
-                for a in args {
-                    stack.push(a);
-                }
-            }
-            ExprKind::ArrayLit(xs) => {
-                for x in xs {
-                    stack.push(x);
-                }
-            }
-            ExprKind::StructLit { fields, .. } => {
-                for (_, v) in fields {
-                    stack.push(v);
-                }
-            }
-            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p.as_mut()),
-            _ => {}
-        }
+        _ => None,
     }
 }
 
@@ -4396,52 +4382,90 @@ fn expr_mentions_ident(e: &Expr, name: &str) -> bool {
     false
 }
 
-fn check_non_binop_height(e: &Expr, limit: usize) -> Result<(), String> {
-    let mut stack: Vec<(&Expr, usize)> = vec![(e, 0)];
-    while let Some((cur, d)) = stack.pop() {
-        if d > limit {
-            return Err(format!(
-                "line {}:{}: expression nesting depth exceeds maximum limit ({})",
-                cur.span.line, cur.span.col, limit
-            ));
+fn combine_refinement(prev: Option<Expr>, pred: Expr) -> Result<Expr, String> {
+    let Some(prev) = prev else { return Ok(pred) };
+    let mut expr = Expr {
+        span: pred.span,
+        kind: ExprKind::BinOp(BinOp::And, Box::new(prev), Box::new(pred)),
+    };
+    check_refinement(&mut expr, None)?;
+    Ok(expr)
+}
+
+fn const_ref_name(kind: &ExprKind) -> Option<Cow<'_, str>> {
+    match kind {
+        ExprKind::Var(name) => Some(Cow::Borrowed(name)),
+        ExprKind::EnumVariant { enum_name, variant, payload: None, .. } => {
+            Some(Cow::Owned(format!("{enum_name}::{variant}")))
         }
-        match &cur.kind {
+        _ => None,
+    }
+}
+
+fn check_refinement(
+    expr: &mut Expr,
+    alias_consts: Option<&BTreeMap<String, ExprKind>>,
+) -> Result<(), String> {
+    let mut stack = vec![(expr, ExprHeight::default())];
+    while let Some((cur, height)) = stack.pop() {
+        if let Some(consts) = alias_consts {
+            let name = const_ref_name(&cur.kind).filter(|n| n != "v");
+            if let Some(value) = name.and_then(|n| consts.get(n.as_ref())) {
+                cur.kind = value.clone();
+            }
+            match &cur.kind {
+                ExprKind::Var(n) if n != "v" => {
+                    return Err(format!(
+                        "line {}:{}: cannot fold module const '{}' in type alias refinement",
+                        cur.span.line, cur.span.col, n
+                    ));
+                }
+                ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. } | ExprKind::ArrayRepeatConst(_, _) => {
+                    return Err(format!(
+                        "line {}:{}: cannot bind expression in type alias refinement",
+                        cur.span.line, cur.span.col
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let child = |nested| -> Result<_, String> {
+            let mut path = height;
+            path.extend(1, nested, cur.span)?;
+            Ok(path)
+        };
+        match &mut cur.kind {
             ExprKind::BinOp(_, l, r) => {
-                stack.push((r, d + 1));
-                stack.push((l, d));
+                stack.push((l, child(0)?));
+                stack.push((r, child(1)?));
             }
             ExprKind::Cast(x, _)
             | ExprKind::UnOp(_, x)
             | ExprKind::FieldAccess(x, _)
             | ExprKind::Try(x)
             | ExprKind::ArrayRepeat(x, _)
-            | ExprKind::ArrayRepeatConst(x, _) => stack.push((x, d + 1)),
+            | ExprKind::ArrayRepeatConst(x, _)
+            | ExprKind::EnumVariant { payload: Some(x), .. } => stack.push((x, child(1)?)),
             ExprKind::Index(l, r) => {
-                stack.push((r, d + 1));
-                stack.push((l, d + 1));
+                stack.push((l, child(1)?));
+                stack.push((r, child(1)?));
             }
-            ExprKind::Call { args, .. } => {
-                for a in args {
-                    stack.push((a, d + 1));
+            ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => {
+                for arg in args {
+                    stack.push((arg, child(1)?));
                 }
             }
             ExprKind::MethodCall { receiver, args, .. } => {
-                stack.push((receiver, d + 1));
-                for a in args {
-                    stack.push((a, d + 1));
-                }
-            }
-            ExprKind::ArrayLit(xs) => {
-                for x in xs {
-                    stack.push((x, d + 1));
+                stack.push((receiver, child(1)?));
+                for arg in args {
+                    stack.push((arg, child(1)?));
                 }
             }
             ExprKind::StructLit { fields, .. } => {
                 for (_, v) in fields {
-                    stack.push((v, d + 1));
+                    stack.push((v, child(1)?));
                 }
             }
-            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push((p, d + 1)),
             _ => {}
         }
     }

@@ -1,10 +1,13 @@
 pub mod lexer;
 pub mod parser;
 
+pub use parser::{fold_module_consts, Parser, MAX_PARSE_DEPTH};
+
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{BTreeMap, HashSet};
     use word_ast::*;
+    use crate::fold_module_consts;
     use crate::lexer::{tokenize, TokenKind};
     use crate::parser::Parser;
 
@@ -18,6 +21,213 @@ mod tests {
         let tokens = tokenize(src)?;
         let mut p = Parser::new_with_file(tokens, file_id);
         p.parse_program()
+    }
+
+    fn folded(files: &[&str], known: &BTreeMap<String, ExprKind>) -> BTreeMap<String, ExprKind> {
+        let tokens: Vec<_> = files.iter().map(|f| tokenize(f).unwrap()).collect();
+        let slices: Vec<&[_]> = tokens.iter().map(Vec::as_slice).collect();
+        fold_module_consts(&slices, known)
+    }
+
+    fn int(value: &ExprKind) -> i64 {
+        match value {
+            ExprKind::Int(n) => *n,
+            ExprKind::Cast(inner, _) => int(&inner.kind),
+            other => panic!("not an integer: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fold_module_consts_crosses_files_in_any_order() {
+        let a = "const A: i64 = B + 1 const C: u8 = 3 const SELF: i64 = LOOP
+                 const F: f32 = 0.1 type Ignored = i64 { v < MISSING }";
+        let b = "const B: Small = D + C as i64 const LOOP: i64 = SELF
+                 const G: f64 = F as f64 type Small = Byte";
+        let c = "const D: i64 = 4 type Byte = u8 const E: i64 = A + dep::N + N";
+        let known: BTreeMap<String, ExprKind> =
+            [("N".into(), ExprKind::Int(100)), ("dep::N".into(), ExprKind::Int(1000))].into();
+        let forward = folded(&[a, b, c], &known);
+        for other in [folded(&[c, b, a], &known), folded(&[b, a, c], &known)] {
+            let text = |m: &BTreeMap<String, ExprKind>| {
+                m.iter()
+                    .map(|(k, v)| {
+                        let e = Expr { kind: v.clone(), span: Span::new(1, 1) };
+                        format!("{k}={}", e.to_source())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(text(&forward), text(&other));
+        }
+        assert_eq!(forward.keys().collect::<Vec<_>>(), ["A", "B", "C", "D", "E", "F", "G"]);
+        assert_eq!(int(&forward["A"]), 8);
+        assert_eq!(int(&forward["E"]), 1108);
+        assert!(matches!(&forward["B"], ExprKind::Cast(_, Type::U8)));
+        assert!(matches!(&forward["C"], ExprKind::Cast(_, Type::U8)));
+        let ExprKind::Cast(inner, Type::F32) = &forward["F"] else { panic!() };
+        assert!(matches!(inner.kind, ExprKind::Float(bits) if bits == (0.1_f32 as f64).to_bits()));
+    }
+
+    #[test]
+    fn fold_module_consts_tolerates_malformed_files_and_shadows_known() {
+        let known: BTreeMap<String, ExprKind> = [("X".into(), ExprKind::Int(1))].into();
+        for broken in ["const", "const Y", "const Y: i64 =", "type T = i64 {", "const Y: [", "} ) const"] {
+            let out = folded(&[broken, "const Z: i64 = X + 1"], &known);
+            assert_eq!(out.keys().collect::<Vec<_>>(), ["Z"], "{broken}");
+        }
+        assert!(folded(&["const X: i64 = nope", "const Z: i64 = X"], &known).is_empty());
+        assert!(fold_module_consts(&[&[]], &known).is_empty());
+        assert_eq!(int(&folded(&["const W: i64 = v + 1", "const v: i64 = 2"], &known)["W"]), 3);
+    }
+
+    #[test]
+    fn bound_module_consts_bind_alias_refinements_at_definition() {
+        let src = "type Small = i64 { v < LIMIT }
+                   fn f(LIMIT: i64, x: Small) { let LIMIT = 5; let y: Small = x; }";
+        assert!(parse(src).unwrap_err().contains("cannot fold module const 'LIMIT'"));
+        let consts = folded(&["pub const LIMIT: i64 = BASE const BASE: i64 = 10"], &BTreeMap::new());
+        let mut p = Parser::new(tokenize(src).unwrap());
+        p.bind_module_consts(consts);
+        let program = p.parse_program().unwrap();
+        let (_, bound) = p.bound_alias("Small").unwrap();
+        assert_eq!(bound.as_ref().unwrap().to_source(), "(v < 10)");
+        let f = &program.functions[0];
+        let StmtKind::Let { refinement, .. } = &f.body[1].kind else { panic!() };
+        for pred in [&f.params[1].refinement, refinement] {
+            assert_eq!(pred.as_ref().unwrap().to_source(), "(v < 10)");
+        }
+        assert_eq!(int(p.bound_const("LIMIT").unwrap()), 10);
+        assert!(p.bound_const("x").is_none());
+    }
+
+    #[test]
+    fn bound_module_consts_never_replace_other_names() {
+        for src in [
+            "type T = i64 { v < n } fn f(n: i64, x: T) {}",
+            "struct S { n: i64 } type T = i64 { v < n }",
+            "fn g<n>(x: T) {} type T = i64 { v < n }",
+        ] {
+            let mut p = Parser::new(tokenize(src).unwrap());
+            p.bind_module_consts([("LIMIT".to_string(), ExprKind::Int(10))]);
+            assert!(p.parse_program().unwrap_err().contains("cannot fold module const 'n'"), "{src}");
+        }
+    }
+
+    #[test]
+    fn declared_consts_shadow_bound_consts() {
+        let bound = || [("N".to_string(), ExprKind::Int(99)), ("M".to_string(), ExprKind::Int(2))];
+        let src = "type T = i64 { v < N } fn f(x: T, a: [i64; M], b: [i64; N]) {} const N: i64 = 7";
+        let mut p = Parser::new(tokenize(src).unwrap());
+        p.bind_module_consts(bound());
+        let program = p.parse_program_raw().unwrap();
+        let params = &program.functions[0].params;
+        assert_eq!(params[0].refinement.as_ref().unwrap().to_source(), "(v < 7)");
+        assert!(matches!(&params[1].ty, Type::Array(_, 2)));
+        assert!(matches!(&params[2].ty, Type::NamedArray(_, n) if n == "N"));
+        assert_eq!(int(p.bound_const("N").unwrap()), 7);
+
+        let mut p = Parser::new(tokenize("type T = i64 { v < N } const N: i64 = nope").unwrap());
+        p.bind_module_consts(bound());
+        assert!(p.parse_program().unwrap_err().contains("cannot fold module const 'N'"));
+        assert!(p.bound_const("N").is_none());
+    }
+
+    #[test]
+    fn bound_qualified_consts_fold_and_bind() {
+        let src = "const X: i64 = a::LIMIT + 1 type T = i64 { v < a::LIMIT && v < X }
+                   fn f(x: T) {}";
+        let mut p = Parser::new(tokenize(src).unwrap());
+        p.bind_module_consts([("a::LIMIT".to_string(), ExprKind::Int(10))]);
+        let program = p.parse_program().unwrap();
+        let pred = program.functions[0].params[0].refinement.as_ref().unwrap();
+        assert_eq!(pred.to_source(), "((v < 10) && (v < 11))");
+        assert_eq!(crate::MAX_PARSE_DEPTH, 48);
+    }
+
+    #[test]
+    fn alias_predicates_bind_before_parameter_and_local_scopes() {
+        let src = "fn early(x: Limit) {} type Limit = i64 { v < BOUND }
+                   type Narrow = Limit { v > 0 }
+                   fn late(BOUND: i64, x: Limit) -> Narrow {
+                       let BOUND = 123; let y: Limit = x; ret y
+                   }
+                   const BOUND: I = BASE + 2 const BASE: I = 8 type I = i64";
+        let p = parse(src).unwrap();
+        let late = &p.functions[1];
+        let StmtKind::Let { refinement, .. } = &late.body[1].kind else { panic!() };
+        for pred in [&p.functions[0].params[0].refinement, &late.params[1].refinement, refinement] {
+            assert_eq!(pred.as_ref().unwrap().to_source(), "(v < 10)");
+        }
+        assert_eq!(late.ret_refinement.as_ref().unwrap().to_source(), "((v < 10) && (v > 0))");
+    }
+
+    #[test]
+    fn alias_const_casts_fold_or_fail_closed() {
+        let p = parse("const N: i64 = 10.9 as i64 type T = i64 { v < N } fn f(N: i64, x: T) {}").unwrap();
+        assert_eq!(p.functions[0].params[1].refinement.as_ref().unwrap().to_source(), "(v < 10)");
+        for init in ["missing", "1 / 0", "9223372036854775807 + 1", "N"] {
+            let src = format!("type T = i64 {{ v < N }} fn f(N: i64, x: T) {{}} const N: i64 = {init}");
+            assert!(parse(&src).unwrap_err().contains("cannot fold module const 'N'"));
+        }
+    }
+
+    #[test]
+    fn bound_alias_exports_keep_definition_scope() {
+        let mut module = Parser::new(tokenize("pub type T = i64 { v < N } const N: i64 = 7").unwrap());
+        let raw = module.parse_program_raw().unwrap();
+        assert_eq!(raw.type_aliases[0].refinement.as_ref().unwrap().to_source(), "(v < N)");
+        let mut importer = Parser::with_known_types(
+            tokenize("const N: i64 = 99 fn f(N: i64, x: T) {}").unwrap(),
+            [("T".into(), module.bound_alias("T").unwrap().clone())].into(),
+            HashSet::new(),
+            HashSet::new(),
+        );
+        let p = importer.parse_program_raw().unwrap();
+        assert_eq!(p.functions[0].params[1].refinement.as_ref().unwrap().to_source(), "(v < 7)");
+    }
+
+    #[test]
+    fn f32_declarations_and_casts_round_before_widening() {
+        let src = "const X: f32 = 0.1 const Y: f64 = X as f64
+                   const Z: f64 = (0.1 as f32) as f64
+                   const B: bool = Y == 0.1
+                   type T = f64 { v < Y || v < Z || B } fn f(x: T) {}";
+        let p = parse(src).unwrap();
+        let pred = p.functions[0].params[0].refinement.as_ref().unwrap();
+        let ExprKind::BinOp(BinOp::Or, pair, b) = &pred.kind else { panic!() };
+        assert!(matches!(b.kind, ExprKind::Bool(false)));
+        let ExprKind::BinOp(BinOp::Or, a, b) = &pair.kind else { panic!() };
+        for cmp in [a, b] {
+            let ExprKind::BinOp(BinOp::Lt, _, limit) = &cmp.kind else { panic!() };
+            let ExprKind::Cast(inner, Type::F64) = &limit.kind else { panic!() };
+            assert!(matches!(inner.kind, ExprKind::Float(bits) if bits == (0.1_f32 as f64).to_bits()));
+        }
+    }
+
+    #[test]
+    fn long_const_chain_folds_left_to_right() {
+        let src = format!("const N: i64 = 3000{} struct S {{ x: [u8; N] }}
+                           type T = i64 {{ v < N }} fn f(x: T) {{}}", " - 1".repeat(2000));
+        let p = parse(&src).unwrap();
+        assert_eq!(p.structs[0].fields[0].1, Type::Array(Box::new(Type::U8), 1000));
+        assert_eq!(p.functions[0].params[0].refinement.as_ref().unwrap().to_source(), "(v < 1000)");
+    }
+
+    #[test]
+    fn expression_height_is_cumulative_but_not_a_node_budget() {
+        let chain = format!("x{}", " + x".repeat(2000));
+        let wide = format!("fn f(x: i64) {{ ret g({chain}, {chain}) }}");
+        Parser::new(tokenize(&wide).unwrap()).parse_program_raw().unwrap();
+        for expr in [
+            format!("(({chain}){}){}", " + x".repeat(30), " + x".repeat(30)),
+            format!("({chain}){}", " + x".repeat(48)),
+            format!("-g(a[{chain}]){}", " + x".repeat(46)),
+            format!("(if b {{ {chain} }} else {{ x }}){}", " + x".repeat(48)),
+        ] {
+            for src in [format!("fn f() {{ ret {expr} }}"), format!("fn f() req {expr} {{}} ")] {
+                let err = Parser::new(tokenize(&src).unwrap()).parse_program_raw().unwrap_err();
+                assert!(err.contains("expression nesting depth"), "{err}");
+            }
+        }
     }
 
     #[test]
@@ -270,6 +480,82 @@ mod tests {
         }
     }
 
+    struct Inclusive<'a> {
+        prelude: &'a [Stmt],
+        invariants: Vec<String>,
+        body: &'a [Stmt],
+        exit: String,
+    }
+
+    fn inclusive_loop(guard: &Stmt) -> Inclusive<'_> {
+        let StmtKind::If { then_body, else_body, .. } = &guard.kind else {
+            panic!("expected range guard, got {:?}", guard.kind);
+        };
+        assert!(else_body.is_empty());
+        let (last, prelude) = then_body.split_last().unwrap();
+        let StmtKind::While { cond, invariants, body, .. } = &last.kind else {
+            panic!("inclusive loop must end the range guard, got {:?}", last.kind);
+        };
+        assert!(matches!(cond.kind, ExprKind::Bool(true)));
+        let [rest @ .., exit_if, step] = body.as_slice() else {
+            panic!("loop body lacks exit test and step: {:?}", body);
+        };
+        let StmtKind::If { cond: exit, then_body, else_body } = &exit_if.kind else {
+            panic!("expected last-iteration exit, got {:?}", exit_if.kind);
+        };
+        assert!(matches!(then_body.as_slice(), [Stmt { kind: StmtKind::Break, .. }]));
+        assert!(else_body.is_empty());
+        let StmtKind::Assign { name, value } = &step.kind else {
+            panic!("expected counter step, got {:?}", step.kind);
+        };
+        assert_eq!(value.to_source(), format!("({name} + 1)"));
+        Inclusive {
+            prelude,
+            invariants: invariants.iter().map(Expr::to_source).collect(),
+            body: rest,
+            exit: exit.to_source(),
+        }
+    }
+
+    fn statement_count(stmts: &[Stmt]) -> usize {
+        stmts
+            .iter()
+            .map(|s| {
+                1 + match &s.kind {
+                    StmtKind::If { then_body, else_body, .. } => {
+                        statement_count(then_body) + statement_count(else_body)
+                    }
+                    StmtKind::While { body, .. } => statement_count(body),
+                    StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
+                        arms.iter().map(|a| statement_count(&a.body)).sum()
+                    }
+                    _ => 0,
+                }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn nested_inclusive_loops_stay_linear_in_source_size() {
+        for leaf in ["s = s + 1;", "if s > 3 { break; } s = s + 1;"] {
+            let size = |depth: usize| {
+                let mut src = String::from("fn f() -> i64 { let s = 0; ");
+                for d in 0..depth {
+                    src.push_str(&format!("for i{d} in 0..=1 {{ "));
+                    if leaf.contains("break") {
+                        src.push_str("if s > 9 { break; } ");
+                    }
+                }
+                src.push_str(leaf);
+                src.push_str(&"}".repeat(depth));
+                src.push_str(" ret s }");
+                statement_count(&parse(&src).unwrap().functions[0].body)
+            };
+            let step = size(3) - size(2);
+            assert_eq!(size(12) - size(11), step, "per-level cost must be constant for {leaf}");
+        }
+    }
+
     #[test]
     fn test_for_exclusive_and_inclusive_desugaring() {
         let src = r#"
@@ -319,41 +605,16 @@ mod tests {
             other => panic!("expected If, got {:?}", other),
         }
 
-        // Second loop (0..=n, no break): peeled-last-iteration desugaring with ZERO break
         assert!(matches!(&body[4].kind, StmtKind::Let { name, .. } if name == "__for_lo_1"));
         assert!(matches!(&body[5].kind, StmtKind::Let { name, .. } if name == "__for_hi_1"));
-        match &body[6].kind {
-            StmtKind::If { cond, then_body, .. } => {
-                assert_eq!(cond.to_source(), "(__for_lo_1 <= __for_hi_1)");
-                // let j = __for_lo_1; while j < __for_hi_1 ... { acc = acc + j; j = j + 1; }; acc = acc + j;
-                assert_eq!(then_body.len(), 3);
-                assert!(matches!(&then_body[0].kind, StmtKind::Let { name, .. } if name == "j"));
-                match &then_body[1].kind {
-                    StmtKind::While { cond, invariants, decreases, body } => {
-                        assert_eq!(cond.to_source(), "(j < __for_hi_1)");
-                        assert_eq!(invariants.len(), 3);
-                        assert_eq!(invariants[0].to_source(), "(j >= __for_lo_1)");
-                        assert_eq!(invariants[1].to_source(), "(j <= __for_hi_1)");
-                        assert_eq!(invariants[2].to_source(), "(acc >= 0)");
-                        assert_eq!(
-                            decreases.as_ref().unwrap().to_source(),
-                            "(__for_hi_1 - j)"
-                        );
-                        // body: acc = acc + j; j = j + 1; (ZERO synthetic break!)
-                        assert_eq!(body.len(), 2);
-                        assert!(matches!(&body[0].kind, StmtKind::Assign { name, .. } if name == "acc"));
-                        assert!(matches!(&body[1].kind, StmtKind::Assign { name, value } if name == "j" && value.to_source() == "(j + 1)"));
-                    }
-                    other => panic!("expected While, got {:?}", other),
-                }
-                // Peeled last iteration runs body once with j == __for_hi_1
-                assert!(matches!(
-                    &then_body[2].kind,
-                    StmtKind::Assign { name, value } if name == "acc" && value.to_source() == "(acc + j)"
-                ));
-            }
-            other => panic!("expected If, got {:?}", other),
-        }
+        let second = inclusive_loop(&body[6]);
+        assert!(matches!(second.prelude, [Stmt { kind: StmtKind::Let { name, .. }, .. }] if name == "j"));
+        assert_eq!(
+            second.invariants,
+            ["(j >= __for_lo_1)", "(j <= __for_hi_1)", "(acc >= 0)"]
+        );
+        assert_eq!(second.body.len(), 1);
+        assert_eq!(second.exit, "(j >= __for_hi_1)");
     }
 
     #[test]
@@ -635,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn test_peeled_inclusive_for_with_inv_and_with_break() {
+    fn inclusive_for_keeps_one_body_with_and_without_break() {
         let src = r#"
             fn f(lo: i64, hi: i64, stop: i64) -> i64 {
                 let acc: i64 = lo;
@@ -662,98 +923,48 @@ mod tests {
         let prog = parse(src).unwrap();
         let body = &prog.functions[0].body;
 
-        // First inclusive loop: `for i in lo..=hi inv acc == i` (no break)
-        match &body[3].kind {
-            StmtKind::If { cond, then_body, .. } => {
-                assert_eq!(cond.to_source(), "(__for_lo_0 <= __for_hi_0)");
-                assert_eq!(then_body.len(), 3);
-                match &then_body[1].kind {
-                    StmtKind::While { cond, invariants, decreases, body: wbody } => {
-                        assert_eq!(cond.to_source(), "(i < __for_hi_0)");
-                        assert_eq!(invariants.len(), 3);
-                        assert_eq!(invariants[2].to_source(), "(acc == i)");
-                        assert_eq!(decreases.as_ref().unwrap().to_source(), "(__for_hi_0 - i)");
-                        assert_eq!(wbody.len(), 2);
-                    }
-                    other => panic!("expected While, got {:?}", other),
-                }
-                assert!(matches!(
-                    &then_body[2].kind,
-                    StmtKind::Assign { name, value } if name == "acc" && value.to_source() == "(acc + 1)"
-                ));
-            }
-            other => panic!("expected If for first inclusive loop, got {:?}", other),
-        }
+        let plain = inclusive_loop(&body[3]);
+        assert_eq!(plain.prelude.len(), 1);
+        assert_eq!(
+            plain.invariants,
+            ["(i >= __for_lo_0)", "(i <= __for_hi_0)", "(acc == i)"]
+        );
+        assert_eq!(plain.body.len(), 1);
+        assert_eq!(plain.exit, "(i >= __for_hi_0)");
 
-        // Second inclusive loop: `for k in lo..=hi inv found >= 0` (has direct break)
-        match &body[7].kind {
-            StmtKind::If { cond, then_body, .. } => {
-                assert_eq!(cond.to_source(), "(__for_lo_1 <= __for_hi_1)");
-                assert_eq!(then_body.len(), 4);
-                assert!(matches!(
-                    &then_body[0].kind,
-                    StmtKind::Let { name, ty: Type::Bool, value, .. }
-                        if name == "__for_broke_1" && matches!(value.kind, ExprKind::Bool(false))
-                ));
-                assert!(matches!(&then_body[1].kind, StmtKind::Let { name, .. } if name == "k"));
-                match &then_body[2].kind {
-                    StmtKind::While { cond, body: wbody, .. } => {
-                        assert_eq!(cond.to_source(), "(k < __for_hi_1)");
-                        // Direct break rewritten to `{ __for_broke_1 = true; break; }`
-                        match &wbody[0].kind {
-                            StmtKind::If { then_body: brk_then, .. } => {
-                                assert_eq!(brk_then.len(), 2);
-                                assert!(matches!(
-                                    &brk_then[0].kind,
-                                    StmtKind::Assign { name, value }
-                                        if name == "__for_broke_1" && matches!(value.kind, ExprKind::Bool(true))
-                                ));
-                                assert!(matches!(brk_then[1].kind, StmtKind::Break));
-                            }
-                            other => panic!("expected rewritten break If, got {:?}", other),
-                        }
-                    }
-                    other => panic!("expected While, got {:?}", other),
-                }
-                // Peeled last iteration guarded by `if !__for_broke_1` with NO raw Break
-                match &then_body[3].kind {
-                    StmtKind::If { cond, then_body: peeled, .. } => {
-                        assert_eq!(cond.to_source(), "(!__for_broke_1)");
-                        assert_eq!(peeled.len(), 2);
-                        match &peeled[0].kind {
-                            StmtKind::If { then_body: inner_then, .. } => {
-                                assert_eq!(inner_then.len(), 1);
-                                assert!(matches!(
-                                    &inner_then[0].kind,
-                                    StmtKind::Assign { name, .. } if name == "__for_broke_1"
-                                ));
-                            }
-                            other => panic!("expected peeled break flag If, got {:?}", other),
-                        }
-                        match &peeled[1].kind {
-                            StmtKind::If { cond: rest_cond, then_body: rest_body, .. } => {
-                                assert_eq!(rest_cond.to_source(), "(!__for_broke_1)");
-                                assert_eq!(rest_body.len(), 1);
-                                assert!(matches!(&rest_body[0].kind, StmtKind::Assign { name, .. } if name == "found"));
-                            }
-                            other => panic!("expected peeled guarded rest If, got {:?}", other),
-                        }
-                    }
-                    other => panic!("expected peeled If, got {:?}", other),
-                }
-            }
-            other => panic!("expected If for second inclusive loop, got {:?}", other),
-        }
+        let broken = inclusive_loop(&body[7]);
+        assert!(matches!(
+            &broken.prelude[0].kind,
+            StmtKind::Let { name, ty: Type::Bool, value, .. }
+                if name == "__for_broke_1" && matches!(value.kind, ExprKind::Bool(false))
+        ));
+        assert_eq!(
+            broken.invariants,
+            [
+                "(k >= __for_lo_1)",
+                "(k <= __for_hi_1)",
+                "(!__for_broke_1)",
+                "(found >= 0)"
+            ]
+        );
+        assert_eq!(broken.exit, "(__for_broke_1 || (k >= __for_hi_1))");
+        assert_eq!(broken.body.len(), 2);
+        let StmtKind::If { then_body, .. } = &broken.body[0].kind else {
+            panic!("expected user If");
+        };
+        assert!(matches!(
+            then_body.as_slice(),
+            [Stmt { kind: StmtKind::Assign { name, .. }, .. }] if name == "__for_broke_1"
+        ));
+        let StmtKind::If { cond, then_body, .. } = &broken.body[1].kind else {
+            panic!("statements after a break must be guarded");
+        };
+        assert_eq!(cond.to_source(), "(!__for_broke_1)");
+        assert!(matches!(&then_body[0].kind, StmtKind::Assign { name, .. } if name == "found"));
 
-        // Third inclusive loop: nested `while { break; }` must NOT trigger `__for_broke_2`
-        match &body[10].kind {
-            StmtKind::If { then_body, .. } => {
-                // let m; while m < __for_hi_2; peeled while; peeled found = found + 1;
-                assert_eq!(then_body.len(), 4);
-                assert!(matches!(&then_body[0].kind, StmtKind::Let { name, .. } if name == "m"));
-            }
-            other => panic!("expected If for third inclusive loop, got {:?}", other),
-        }
+        let inner_only = inclusive_loop(&body[body.len() - 2]);
+        assert_eq!(inner_only.exit, "(m >= __for_hi_2)");
+        assert_eq!(inner_only.prelude.len(), 1);
     }
 
     #[test]
@@ -1193,29 +1404,11 @@ mod tests {
             other => panic!("expected LetMatch, got {:?}", other),
         }
 
-        // Peeled inclusive `for` loop containing `match` with `break` must preserve arm bindings
-        if let StmtKind::If { then_body, .. } = &body[5].kind {
-            if let StmtKind::While { body: wbody, .. } = &then_body[2].kind {
-                if let StmtKind::Match { arms, .. } = &wbody[0].kind {
-                    assert_eq!(arms[0].binding.as_deref(), Some("e"));
-                } else {
-                    panic!("expected Match inside While");
-                }
-            } else {
-                panic!("expected While inside peeled for");
-            }
-            if let StmtKind::If { then_body: peeled, .. } = &then_body[3].kind {
-                if let StmtKind::Match { arms, .. } = &peeled[0].kind {
-                    assert_eq!(arms[0].binding.as_deref(), Some("e"));
-                } else {
-                    panic!("expected Match inside peeled branch");
-                }
-            } else {
-                panic!("expected peeled If");
-            }
-        } else {
-            panic!("expected guard If for inclusive for");
-        }
+        let looped = inclusive_loop(&body[5]);
+        let StmtKind::Match { arms, .. } = &looped.body[0].kind else {
+            panic!("expected Match inside inclusive loop");
+        };
+        assert_eq!(arms[0].binding.as_deref(), Some("e"));
 
         // ret match
         match &body[6].kind {
@@ -1433,7 +1626,7 @@ mod tests {
     }
 
     #[test]
-    fn test_peeled_inclusive_for_let_match_with_break() {
+    fn inclusive_for_with_let_match_break_wraps_one_body() {
         let prog = parse(
             r#"
             fn f(c: i64) -> i64 {
@@ -1457,47 +1650,22 @@ mod tests {
         )
         .expect("for ..=.. containing LetMatch with break must parse");
 
-        // First loop (with trailing statement `sum = sum + x;`):
-        // body[0] = let sum, body[1] = __for_start_0, body[2] = __for_end_0, body[3] = guard If
-        let StmtKind::If { then_body, .. } = &prog.functions[0].body[3].kind else {
-            panic!("expected guard If for first inclusive for");
-        };
-        let StmtKind::If { then_body: peeled, .. } = &then_body[3].kind else {
-            panic!("expected peeled If for first inclusive for");
-        };
-        assert_eq!(peeled.len(), 2);
-        assert!(matches!(
-            &peeled[0].kind,
-            StmtKind::Let { name, value, .. }
-                if name == "__for_peel_0" && matches!(value.kind, ExprKind::Int(1))
-        ));
-        match &peeled[1].kind {
-            StmtKind::While { body, .. } => {
-                assert_eq!(body.len(), 3);
-                assert!(matches!(
-                    &body[0].kind,
-                    StmtKind::Assign { name, value }
-                        if name == "__for_peel_0" && matches!(value.kind, ExprKind::Int(0))
-                ));
-                assert!(matches!(&body[1].kind, StmtKind::LetMatch { name, .. } if name == "x"));
-                assert!(matches!(&body[2].kind, StmtKind::Assign { name, .. } if name == "sum"));
-            }
-            other => panic!("expected one-shot peel while loop, got {:?}", other),
-        }
-
-        let StmtKind::If { then_body: then2, .. } = &prog.functions[0].body[6].kind else {
-            panic!("expected guard If for second inclusive for");
-        };
-        let StmtKind::If { then_body: peeled2, .. } = &then2[3].kind else {
-            panic!("expected peeled If for second inclusive for");
-        };
-        assert_eq!(peeled2.len(), 2);
-        match &peeled2[1].kind {
-            StmtKind::While { body, .. } => {
-                assert_eq!(body.len(), 2);
-                assert!(matches!(&body[1].kind, StmtKind::LetMatch { name, .. } if name == "y"));
-            }
-            other => panic!("expected one-shot peel while loop, got {:?}", other),
+        for (guard, var, index, bound) in [(3, "i", 0, "x"), (6, "j", 1, "y")] {
+            let looped = inclusive_loop(&prog.functions[0].body[guard]);
+            assert_eq!(
+                looped.exit,
+                format!("(__for_broke_{index} || ({var} >= __for_hi_{index}))")
+            );
+            assert_eq!(looped.invariants[2], format!("(!__for_broke_{index})"));
+            let [peel, wrapper] = looped.body else {
+                panic!("expected one-shot wrapper, got {:?}", looped.body);
+            };
+            assert!(matches!(&peel.kind, StmtKind::Let { name, .. } if *name == format!("__for_peel_{index}")));
+            let StmtKind::While { invariants, body, .. } = &wrapper.kind else {
+                panic!("expected wrapper While");
+            };
+            assert!(invariants.iter().all(|i| !i.to_source().contains("__for_broke_")));
+            assert!(matches!(&body[1].kind, StmtKind::LetMatch { name, .. } if name == bound));
         }
     }
 }

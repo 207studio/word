@@ -110,6 +110,25 @@ impl Drop for TempDir {
     }
 }
 
+pub struct CacheDir {
+    path: PathBuf,
+    _scratch: Option<TempDir>,
+}
+
+impl CacheDir {
+    pub fn new(use_cache: bool, real: &Path) -> Result<Self, String> {
+        if use_cache {
+            return Ok(Self { path: real.to_path_buf(), _scratch: None });
+        }
+        let scratch = TempDir::create()?;
+        Ok(Self { path: scratch.path.clone(), _scratch: Some(scratch) })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 pub fn link_object(object: &Path, exe: &Path) -> Result<(), String> {
     let out = Command::new("cc")
         .arg(object)

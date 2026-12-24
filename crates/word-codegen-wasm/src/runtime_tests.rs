@@ -321,7 +321,7 @@ fn unsupported_intrinsics_fail_closed() {
         "fn main() -> i64 { let e = os.env(\"HOME\"); ret e.len; }",
         "fn main() -> i64 { ret os.syscall6(1, 0, 0, 0, 0, 0, 0); }",
         "fn main() -> i64 { ret clock.now_ns(); }",
-        "fn main() -> i64 { let fd = fs.open(\"/x\", 0, 0); ret fd; }",
+        "fn main() -> i64 eff { fs } { match fs.open(\"/x\", 0, 0) { FileResult::Ok(f) => { let _ = fs.close(f); }, FileResult::Err(_) => {} } ret 0; }",
     ] {
         let err = CodegenWasm::compile_to_wasm_bytes(&parse(src)).expect_err(src);
         assert!(err.contains("E_TARGET_UNSUPPORTED"), "{}: {}", src, err);

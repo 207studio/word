@@ -1,0 +1,380 @@
+use crate::resolve_surface;
+use word_ast::ast::*;
+
+const SPAN: Span = Span::new(3, 4);
+
+fn expr(kind: ExprKind) -> Expr {
+    Expr { kind, span: SPAN }
+}
+
+fn var(n: &str) -> Expr {
+    expr(ExprKind::Var(n.into()))
+}
+
+fn int(i: i64) -> Expr {
+    expr(ExprKind::Int(i))
+}
+
+fn stmt(kind: StmtKind) -> Stmt {
+    Stmt { kind, span: SPAN }
+}
+
+fn tail(e: Expr) -> Stmt {
+    stmt(StmtKind::Expr(e))
+}
+
+fn bind(n: &str, value: Expr) -> Stmt {
+    stmt(StmtKind::Let {
+        name: n.into(),
+        ownership: Ownership::Copy,
+        ty: Type::Infer,
+        refinement: None,
+        value,
+    })
+}
+
+fn branch(then_body: Vec<Stmt>, otherwise: Expr) -> Expr {
+    expr(ExprKind::IfExpr {
+        cond: Box::new(expr(ExprKind::Bool(true))),
+        then_body,
+        else_body: vec![tail(otherwise)],
+    })
+}
+
+fn constant(n: &str, ty: Type, value: Expr) -> ConstDecl {
+    ConstDecl {
+        is_pub: false,
+        crate_name: String::new(),
+        name: n.into(),
+        ty,
+        value,
+        span: SPAN,
+    }
+}
+
+fn structure(n: &str, ty: Type, default: Expr) -> StructDecl {
+    StructDecl {
+        is_pub: false,
+        crate_name: String::new(),
+        name: n.into(),
+        fields: vec![("a".into(), ty)],
+        defaults: vec![Some(default)],
+        is_opaque: false,
+        models: vec![],
+        invariants: vec![],
+        type_params: vec![],
+        mono_origin: None,
+        span: SPAN,
+    }
+}
+
+fn literal(n: &str) -> Expr {
+    expr(ExprKind::StructLit {
+        name: n.into(),
+        fields: vec![],
+        type_args: vec![],
+    })
+}
+
+fn program(body: Vec<Stmt>) -> Program {
+    Program {
+        functions: vec![FnDecl {
+            is_pub: false,
+            crate_name: String::new(),
+            name: "test".into(),
+            params: vec![],
+            ret_ty: Type::Unit,
+            ret_ownership: Ownership::Copy,
+            ret_refinement: None,
+            effects: vec![],
+            requires: vec![],
+            ensures: vec![],
+            decreases: None,
+            body,
+            type_params: vec![],
+            type_bounds: vec![],
+            mono_origin: None,
+            method_of: None,
+            method_name: None,
+            is_extern_c: false,
+            span: SPAN,
+        }],
+        ..Program::default()
+    }
+}
+
+fn assert_module_reference(p: &Program, e: &Expr, original: &str) {
+    let ExprKind::Var(name) = &e.kind else {
+        panic!("{} lost its typed declaration", e.to_source())
+    };
+    assert_ne!(name, original);
+    let binding = p.consts.iter().find(|c| c.name == *name).unwrap();
+    let source = p.consts.iter().find(|c| c.name == original).unwrap();
+    assert_eq!(binding.ty, source.ty);
+    assert!(matches!(&binding.value.kind, ExprKind::Var(n) if n == original));
+}
+
+#[test]
+fn defaults_bind_module_consts_and_patterns_but_preserve_arm_locals() {
+    let default = expr(ExprKind::MatchExpr {
+        scrutinee: Box::new(var("ModeValue")),
+        arms: vec![MatchArm {
+            pattern: Some(var("ModeValue")),
+            binding: None,
+            body: vec![bind("N", var("N")), tail(var("N"))],
+        }],
+    });
+    let mut p = program(vec![
+        bind("ModeValue", int(2)),
+        bind("N", int(77)),
+        tail(literal("Cfg")),
+    ]);
+    p.consts = vec![
+        constant(
+            "N",
+            Type::I64,
+            expr(ExprKind::Cast(
+                Box::new(expr(ExprKind::Float(10f64.to_bits()))),
+                Type::I64,
+            )),
+        ),
+        constant(
+            "ModeValue",
+            Type::Enum("Mode".into()),
+            expr(ExprKind::EnumVariant {
+                enum_name: "Mode".into(),
+                variant: "Safe".into(),
+                payload: None,
+                type_args: vec![],
+            }),
+        ),
+    ];
+    p.structs.push(structure("Cfg", Type::I64, default));
+    resolve_surface(&mut p).unwrap();
+    let StmtKind::LetMatch {
+        scrutinee, arms, ..
+    } = &p.functions[0].body[2].kind
+    else {
+        panic!()
+    };
+    assert_module_reference(&p, scrutinee, "ModeValue");
+    assert_module_reference(&p, arms[0].pattern.as_ref().unwrap(), "ModeValue");
+    let StmtKind::Let { value, .. } = &arms[0].body[0].kind else {
+        panic!()
+    };
+    assert_module_reference(&p, value, "N");
+    assert!(
+        matches!(&arms[0].body[1].kind, StmtKind::Expr(Expr { kind: ExprKind::Var(n), .. }) if n == "N")
+    );
+    resolve_surface(&mut p).unwrap();
+    assert_eq!(p.consts.len(), 4);
+}
+
+#[test]
+fn defaults_reject_free_caller_names_even_in_unused_declarations() {
+    let assignment = stmt(StmtKind::Assign {
+        name: "caller".into(),
+        value: int(1),
+    });
+    for default in [
+        var("caller"),
+        branch(vec![assignment, tail(int(0))], int(1)),
+    ] {
+        let mut p = program(vec![bind("caller", int(77))]);
+        p.structs.push(structure("S", Type::I64, default));
+        let error = resolve_surface(&mut p).unwrap_err();
+        assert!(error.contains("caller") && error.contains("3:4") && error.contains("default"));
+    }
+}
+
+#[test]
+fn f32_default_preserves_typed_rounding_boundary() {
+    let mut p = program(vec![tail(literal("S"))]);
+    p.consts = vec![
+        constant("X", Type::F32, expr(ExprKind::Float(0.1f64.to_bits()))),
+        constant(
+            "Y",
+            Type::F64,
+            expr(ExprKind::Cast(Box::new(var("X")), Type::F64)),
+        ),
+    ];
+    p.structs.push(structure("S", Type::F64, var("Y")));
+    resolve_surface(&mut p).unwrap();
+    let default = p.structs[0].defaults[0].as_ref().unwrap();
+    fn value(e: &Expr, p: &Program) -> f64 {
+        let (v, ty) = match &e.kind {
+            ExprKind::Float(bits) => return f64::from_bits(*bits),
+            ExprKind::Var(name) => {
+                let c = p.consts.iter().find(|c| c.name == *name).unwrap();
+                (value(&c.value, p), &c.ty)
+            }
+            ExprKind::Cast(inner, ty) => (value(inner, p), ty),
+            _ => panic!(),
+        };
+        if *ty == Type::F32 {
+            (v as f32) as f64
+        } else {
+            v
+        }
+    }
+    assert_eq!(value(default, &p).to_bits(), (0.1f32 as f64).to_bits());
+    assert_module_reference(&p, default, "Y");
+}
+
+#[test]
+fn inferred_match_and_block_tails_snapshot_array_before_index_effects() {
+    let array = expr(ExprKind::ArrayLit(vec![int(1), int(2)]));
+    let block = vec![bind("local", array.clone()), tail(var("local"))];
+    for declaration in [
+        stmt(StmtKind::LetMatch {
+            name: "a".into(),
+            ownership: Ownership::Copy,
+            ty: Type::Infer,
+            refinement: None,
+            scrutinee: int(0),
+            arms: vec![MatchArm {
+                pattern: None,
+                binding: None,
+                body: block.clone(),
+            }],
+        }),
+        bind(
+            "a",
+            branch(
+                block.clone(),
+                expr(ExprKind::MatchExpr {
+                    scrutinee: Box::new(int(1)),
+                    arms: vec![MatchArm {
+                        pattern: None,
+                        binding: None,
+                        body: block,
+                    }],
+                }),
+            ),
+        ),
+    ] {
+        let write = stmt(StmtKind::IndexAssign {
+            array: "a".into(),
+            index: int(0),
+            value: int(9),
+        });
+        let index = branch(vec![write, tail(int(0))], int(0));
+        let mut p = program(vec![
+            declaration,
+            tail(expr(ExprKind::Index(Box::new(var("a")), Box::new(index)))),
+        ]);
+        resolve_surface(&mut p).unwrap();
+        let body = &p.functions[0].body;
+        let StmtKind::Let { name, value, .. } = &body[1].kind else {
+            panic!("missing base snapshot")
+        };
+        assert_eq!(value.to_source(), "a");
+        assert!(matches!(&body[2].kind, StmtKind::LetMatch { .. }));
+        let StmtKind::Expr(Expr {
+            kind: ExprKind::Index(base, _),
+            ..
+        }) = &body[3].kind
+        else {
+            panic!()
+        };
+        assert_eq!(&base.to_source(), name);
+    }
+}
+
+fn with_nested_default(stmt: Stmt) -> Program {
+    let mut p = program(vec![stmt]);
+    p.structs = vec![
+        structure("Outer", Type::Struct("Inner".into()), literal("Inner")),
+        structure(
+            "Inner",
+            Type::Bool,
+            branch(
+                vec![tail(expr(ExprKind::Bool(true)))],
+                expr(ExprKind::Bool(false)),
+            ),
+        ),
+    ];
+    p
+}
+
+fn condition() -> Expr {
+    let inner = expr(ExprKind::FieldAccess(
+        Box::new(literal("Outer")),
+        "a".into(),
+    ));
+    expr(ExprKind::FieldAccess(Box::new(inner), "a".into()))
+}
+
+#[test]
+fn omitted_nested_control_stays_in_short_circuit_arm() {
+    for (op, arm) in [(BinOp::And, 0), (BinOp::Or, 1)] {
+        let cond = expr(ExprKind::BinOp(
+            op,
+            Box::new(expr(ExprKind::Bool(arm == 1))),
+            Box::new(condition()),
+        ));
+        let mut p = with_nested_default(tail(cond));
+        resolve_surface(&mut p).unwrap();
+        let StmtKind::LetMatch { arms, .. } = &p.functions[0].body[0].kind else {
+            panic!()
+        };
+        assert!(matches!(&arms[arm].body[0].kind, StmtKind::LetMatch { .. }));
+        assert_eq!(arms[1 - arm].body.len(), 1);
+    }
+}
+
+#[test]
+fn while_reports_hidden_control_at_condition() {
+    let mut p = with_nested_default(stmt(StmtKind::While {
+        cond: condition(),
+        invariants: vec![],
+        decreases: None,
+        body: vec![],
+    }));
+    let error = resolve_surface(&mut p).unwrap_err();
+    assert!(error.contains("`while` condition") && error.contains("3:4"));
+}
+
+#[test]
+fn match_pattern_control_runs_only_after_earlier_arms_miss() {
+    let pattern = expr(ExprKind::BinOp(
+        BinOp::Or,
+        Box::new(expr(ExprKind::Bool(true))),
+        Box::new(condition()),
+    ));
+    let mut p = with_nested_default(stmt(StmtKind::Match {
+        scrutinee: expr(ExprKind::Bool(false)),
+        arms: vec![
+            MatchArm {
+                pattern: Some(expr(ExprKind::Bool(false))),
+                binding: None,
+                body: vec![],
+            },
+            MatchArm {
+                pattern: Some(pattern),
+                binding: None,
+                body: vec![],
+            },
+            MatchArm {
+                pattern: None,
+                binding: None,
+                body: vec![],
+            },
+        ],
+    }));
+    resolve_surface(&mut p).unwrap();
+    let body = &p.functions[0].body;
+    let StmtKind::Match { arms, .. } = &body.last().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(arms.len(), 2);
+    assert!(arms[1].pattern.is_none());
+    let StmtKind::LetMatch { arms: guarded, .. } = &arms[1].body[0].kind else {
+        panic!()
+    };
+    assert!(matches!(
+        &guarded[1].body[0].kind,
+        StmtKind::LetMatch { .. }
+    ));
+    assert!(matches!(&arms[1].body[1].kind, StmtKind::Match { .. }));
+}

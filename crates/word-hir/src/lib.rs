@@ -1,8 +1,11 @@
+mod alias;
 pub mod const_eval;
+mod flow;
 pub mod hir;
 pub mod ids;
 pub mod summary;
 pub mod ty;
+mod types;
 
 pub use const_eval::{eval_program_consts, ConstTable, ConstVal};
 pub use hir::{
@@ -146,3 +149,6 @@ mod tests {
         assert!(!hdeep.summaries.get_for_callee("", "f0").unwrap().in_recursive_scc);
     }
 }
+
+#[cfg(test)]
+mod summary_tests;

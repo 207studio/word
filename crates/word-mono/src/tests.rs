@@ -752,3 +752,95 @@ fn gate_v8_mono_regressions() {
         t0.elapsed()
     );
 }
+
+#[test]
+fn nested_weak_operands_resolve_once() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let expr = (0..30).fold(String::from("c"), |e, _| format!("pick({e}, 1) < x"));
+            let src = format!(
+                "fn pick<T>(c: bool, a: T) -> T {{ ret a; }}
+                 fn f(c: bool, x: i32) -> bool {{ ret {expr}; }}
+                 fn main() -> i64 {{ ret 0; }}"
+            );
+            let out = monomorphize_program(&parse(&src)).expect("mono");
+            assert_eq!(fn_names(&out), ["pick__i32", "f", "main"]);
+            let StmtKind::Return(expr) = &func(&out, "f").body[0].kind else {
+                panic!()
+            };
+            let mut cur = expr;
+            for _ in 0..30 {
+                let ExprKind::BinOp(_, left, _) = &cur.kind else {
+                    panic!()
+                };
+                let ExprKind::Call { callee, args, .. } = &left.kind else {
+                    panic!()
+                };
+                assert_eq!(callee, "pick__i32");
+                cur = &args[0];
+            }
+            assert!(matches!(&cur.kind, ExprKind::Var(v) if v == "c"));
+            tx.send(()).unwrap();
+        })
+        .unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(2))
+        .expect("nested inference timed out");
+    worker.join().unwrap();
+}
+
+#[test]
+fn discarded_numeric_probes_do_not_register_instances() {
+    let out = mono(&format!(
+        "{ID}fn id__i64() {{}}
+         fn zero<T>() -> T {{ ret 0; }}
+         fn flag<T>() -> T {{ ret true; }}
+         fn f(x: i32) -> bool {{
+             let n = (zero() << 1) + id(2) + x;
+             ret id(1) + id(2) < n == flag();
+         }}"
+    ));
+    assert_eq!(
+        fn_names(&out),
+        ["id__i32", "id__i64", "zero__i32", "flag__bool", "f"]
+    );
+}
+
+#[test]
+fn comparison_chains_on_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(4 * 1024 * 1024)
+        .spawn(|| {
+            for ops in [&["=="][..], &["!="], &["<", "<=", ">", ">=", "==", "!="]] {
+                let tail: String = ops
+                    .iter()
+                    .cycle()
+                    .take(2000)
+                    .map(|op| format!(" {op} true"))
+                    .collect();
+                let src = format!(
+                    "{ID}fn f(c: bool) -> bool {{ ret c{tail}; }}
+                     fn main() -> i64 {{ let b = id(true); ret 0; }}"
+                );
+                let out = monomorphize_program(&parse(&src)).expect("mono");
+                assert_eq!(fn_names(&out), ["id__bool", "f", "main"]);
+                let StmtKind::Return(expr) = &func(&out, "f").body[0].kind else {
+                    panic!()
+                };
+                let mut cur = expr;
+                for i in (0..2000).rev() {
+                    let ExprKind::BinOp(op, left, right) = &cur.kind else {
+                        panic!()
+                    };
+                    assert_eq!(op.sym(), ops[i % ops.len()]);
+                    assert!(matches!(right.kind, ExprKind::Bool(true)));
+                    cur = left;
+                }
+                assert!(matches!(&cur.kind, ExprKind::Var(v) if v == "c"));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

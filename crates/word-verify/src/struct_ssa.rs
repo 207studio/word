@@ -34,6 +34,16 @@ impl<'a> Verifier<'a> {
         if visiting.contains(&tkey) {
             return;
         }
+        if !visiting.is_empty() {
+            let shape = self.struct_shape(sname, type_args);
+            if shape.slice_paths == 0 {
+                return;
+            }
+            if shape.slice_paths > crate::shapes::SLICE_PATH_LIMIT {
+                out.insert(prefix.to_string());
+                return;
+            }
+        }
         visiting.push(tkey);
         if let Some(fields) = self.struct_fields_substituted(sname, type_args) {
             for (fname, fty, _) in fields {
@@ -153,10 +163,16 @@ impl<'a> Verifier<'a> {
         scr_buf_origins: &BTreeSet<String>,
         scr_is_freed_slice: bool,
         scr_is_stack_slice: bool,
+        scr_value: Option<&LinExpr>,
     ) {
         let ssa = st.fresh(bname);
+        if let Some(payload) = scr_value.and_then(crate::enum_eq::payload_var) {
+            if self.is_comparable_payload(pty) {
+                st.path_conds.push(Formula::eq(LinExpr::var(&ssa), payload));
+            }
+        }
         st.var_types.insert(bname.to_string(), pty.clone());
-        st.ssa_map.insert(bname.to_string(), ssa.clone());
+        st.bind_ssa(bname.to_string(), ssa.clone());
         let own = if pty.is_linear() {
             Ownership::Own
         } else if scr_is_view
@@ -253,7 +269,7 @@ impl<'a> Verifier<'a> {
             Type::Slice(_) => {
                 let len_key = format!("{}.len", bname);
                 let len_ssa = st.fresh(&len_key);
-                st.ssa_map.insert(len_key.clone(), len_ssa.clone());
+                st.bind_ssa(len_key.clone(), len_ssa.clone());
                 st.slice_len_keys.insert(len_key);
                 st.assume_slice_len_range(&len_ssa);
                 if !scr_buf_origins.is_empty() {
@@ -348,6 +364,11 @@ impl<'a> Verifier<'a> {
         if visiting.contains(&tkey) {
             return;
         }
+        if !visiting.is_empty() && !self.expands_into(st, sname, type_args) {
+            let version = st.fresh(dst_prefix);
+            st.bind_ssa(dst_prefix.to_string(), version);
+            return;
+        }
         visiting.push(tkey);
         let src_root_is_view = src_prefix
             .split('.')
@@ -370,7 +391,7 @@ impl<'a> Verifier<'a> {
                         let src_len = st.current_ssa(&format!("{}.len", src_key));
                         let dst_len_key = format!("{}.len", dst_key);
                         let dst_len_ssa = st.fresh(&dst_len_key);
-                        st.ssa_map.insert(dst_len_key.clone(), dst_len_ssa.clone());
+                        st.bind_ssa(dst_len_key.clone(), dst_len_ssa.clone());
                         st.slice_len_keys.insert(dst_len_key);
                         st.assume_slice_len_range(&dst_len_ssa);
                         st.path_conds.push(Formula::eq(
@@ -405,7 +426,7 @@ impl<'a> Verifier<'a> {
                     | Type::TypeParam(_) => {
                         let src_ssa = st.current_ssa(&src_key);
                         let dst_ssa = st.fresh(&dst_key);
-                        st.ssa_map.insert(dst_key.clone(), dst_ssa.clone());
+                        st.bind_ssa(dst_key.clone(), dst_ssa.clone());
                         self.assume_range_for_type(st, &fty, &dst_ssa);
                         st.path_conds.push(Formula::eq(
                             LinExpr::var(&dst_ssa),
@@ -435,7 +456,7 @@ impl<'a> Verifier<'a> {
                     _ => {
                         let src_ssa = st.current_ssa(&src_key);
                         let dst_ssa = st.fresh(&dst_key);
-                        st.ssa_map.insert(dst_key, dst_ssa.clone());
+                        st.bind_ssa(dst_key, dst_ssa.clone());
                         self.assume_range_for_type(st, &fty, &dst_ssa);
                         st.path_conds.push(Formula::eq(
                             LinExpr::var(&dst_ssa),
@@ -460,6 +481,11 @@ impl<'a> Verifier<'a> {
     ) {
         let tkey = struct_visit_key(sname, type_args);
         if visiting.contains(&tkey) {
+            return;
+        }
+        if !visiting.is_empty() && !self.expands_into(st, sname, type_args) {
+            let version = st.fresh(prefix);
+            st.bind_ssa(prefix.to_string(), version);
             return;
         }
         visiting.push(tkey);
@@ -535,7 +561,7 @@ impl<'a> Verifier<'a> {
                     Type::Slice(_) => {
                         let len_key = format!("{}.len", key);
                         let len_ssa = st.fresh(&len_key);
-                        st.ssa_map.insert(len_key.clone(), len_ssa.clone());
+                        st.bind_ssa(len_key.clone(), len_ssa.clone());
                         st.slice_len_keys.insert(len_key);
                         st.assume_slice_len_range(&len_ssa);
                         if let Some(e) = init_expr {
@@ -564,7 +590,7 @@ impl<'a> Verifier<'a> {
                     }
                     _ => {
                         let fssa = st.fresh(&key);
-                        st.ssa_map.insert(key, fssa.clone());
+                        st.bind_ssa(key, fssa.clone());
                         if let Some(e) = init_expr {
                             if let Some(flin) = self.expr_to_lin(e, st, &HashMap::new()) {
                                 st.path_conds.push(Formula::eq(LinExpr::var(&fssa), flin));
@@ -624,7 +650,7 @@ impl<'a> Verifier<'a> {
                 for (rel_key, ret_ssa) in &val_info.struct_field_ssas {
                     let dst_key = format!("{}.{}", dst_prefix, rel_key);
                     let fssa = st.fresh(&dst_key);
-                    st.ssa_map.insert(dst_key.clone(), fssa.clone());
+                    st.bind_ssa(dst_key.clone(), fssa.clone());
                     if rel_key.ends_with(".len") {
                         st.slice_len_keys.insert(dst_key.clone());
                         st.assume_slice_len_range(&fssa);
@@ -704,6 +730,10 @@ impl<'a> Verifier<'a> {
         if visiting.contains(&tkey) {
             return;
         }
+        if !visiting.is_empty() && !self.expands(sname, type_args) {
+            Self::mark_unexpanded(subst, prefix);
+            return;
+        }
         visiting.push(tkey);
         let provided_map: HashMap<&str, &Expr> = provided.iter().map(|(k, v)| (k.as_str(), v)).collect();
         if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
@@ -763,7 +793,7 @@ impl<'a> Verifier<'a> {
         for (rel, source) in &value.struct_field_ssas {
             let key = format!("{}.{}", prefix, rel);
             let ssa = st.fresh(&key);
-            st.ssa_map.insert(key.clone(), ssa.clone());
+            st.bind_ssa(key.clone(), ssa.clone());
             self.assume_range_for_ssa_key(st, &key, &ssa);
             st.path_conds.push(Formula::eq(LinExpr::var(&ssa), LinExpr::var(source)));
         }
@@ -886,6 +916,11 @@ impl<'a> Verifier<'a> {
     ) {
         let tkey = struct_visit_key(sname, type_args);
         if visiting.contains(&tkey) {
+            return;
+        }
+        if !visiting.is_empty() && !self.expands_into(st, sname, type_args) {
+            Self::mark_unexpanded(ens_subst, &format!("ret.{}", rel_prefix));
+            Self::mark_unexpanded(ens_subst, &format!("v.{}", rel_prefix));
             return;
         }
         visiting.push(tkey);
@@ -1048,16 +1083,19 @@ impl<'a> Verifier<'a> {
         if visiting.contains(&tkey) {
             return;
         }
+        if !visiting.is_empty() && !self.expands_into(st, sname, type_args) {
+            return;
+        }
         visiting.push(tkey);
         if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
             for (fname, fty, _) in decl_fields {
                 let key = format!("{}.{}", prefix, fname);
-                let ssa = if st.ssa_map.contains_key(&key) {
+                let ssa = if st.ssa_map.contains_key(&key) || st.current_ssa(&key) != key {
                     st.fresh(&key)
                 } else {
                     key.clone()
                 };
-                st.ssa_map.insert(key.clone(), ssa.clone());
+                st.bind_ssa(key.clone(), ssa.clone());
                 match &fty {
                     Type::Slice(_) => {
                         let len_key = format!("{}.len", key);
@@ -1066,7 +1104,7 @@ impl<'a> Verifier<'a> {
                         } else {
                             len_key.clone()
                         };
-                        st.ssa_map.insert(len_key.clone(), len_ssa.clone());
+                        st.bind_ssa(len_key.clone(), len_ssa.clone());
                         st.slice_len_keys.insert(len_key);
                         st.assume_slice_len_range(&len_ssa);
                     }
@@ -1114,6 +1152,11 @@ impl<'a> Verifier<'a> {
         if visiting.contains(&tkey) {
             return;
         }
+        if !visiting.is_empty() && !self.expands_into(st, sname, type_args) {
+            let version = st.fresh(prefix);
+            st.bind_ssa(prefix.to_string(), version);
+            return;
+        }
         visiting.push(tkey);
         if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
             for (fname, fty, _) in decl_fields {
@@ -1128,13 +1171,13 @@ impl<'a> Verifier<'a> {
                     Type::Slice(_) => {
                         let len_key = format!("{}.len", key);
                         let lssa = st.fresh(&len_key);
-                        st.ssa_map.insert(len_key.clone(), lssa.clone());
+                        st.bind_ssa(len_key.clone(), lssa.clone());
                         st.slice_len_keys.insert(len_key);
                         st.assume_slice_len_range(&lssa);
                     }
                     _ => {
                         let fssa = st.fresh(&key);
-                        st.ssa_map.insert(key, fssa.clone());
+                        st.bind_ssa(key, fssa.clone());
                         self.assume_range_for_type(st, &fty, &fssa);
                     }
                 }
@@ -1165,6 +1208,10 @@ impl<'a> Verifier<'a> {
     ) {
         let tkey = struct_visit_key(sname, type_args);
         if visiting.contains(&tkey) {
+            return;
+        }
+        if !visiting.is_empty() && !self.expands(sname, type_args) {
+            out.insert(prefix.to_string());
             return;
         }
         visiting.push(tkey);
@@ -1217,6 +1264,12 @@ impl<'a> Verifier<'a> {
         if visiting.contains(&tkey) {
             return;
         }
+        if !visiting.is_empty() && !self.expands_into(st, sname, type_args) {
+            let version = st.fresh(arg_prefix);
+            st.bind_ssa(arg_prefix.to_string(), version);
+            Self::mark_unexpanded(ens_subst, param_prefix);
+            return;
+        }
         visiting.push(tkey);
         if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
             for (fname, fty, _) in decl_fields {
@@ -1233,14 +1286,14 @@ impl<'a> Verifier<'a> {
                         let alen = format!("{}.len", akey);
                         let plen = format!("{}.len", pkey);
                         let lssa = st.fresh(&alen);
-                        st.ssa_map.insert(alen.clone(), lssa.clone());
+                        st.bind_ssa(alen.clone(), lssa.clone());
                         st.slice_len_keys.insert(alen);
                         st.assume_slice_len_range(&lssa);
                         ens_subst.insert(plen, LinExpr::var(&lssa));
                     }
                     _ => {
                         let fssa = st.fresh(&akey);
-                        st.ssa_map.insert(akey, fssa.clone());
+                        st.bind_ssa(akey, fssa.clone());
                         self.assume_range_for_type(st, &fty, &fssa);
                         ens_subst.insert(pkey, LinExpr::var(&fssa));
                     }
@@ -1288,6 +1341,10 @@ impl<'a> Verifier<'a> {
     ) {
         let tkey = struct_visit_key(sname, type_args);
         if visiting.contains(&tkey) {
+            return;
+        }
+        if !visiting.is_empty() && !self.expands(sname, type_args) {
+            Self::mark_unexpanded(subst, param_prefix);
             return;
         }
         visiting.push(tkey);

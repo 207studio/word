@@ -6,6 +6,7 @@ use crate::old::{bind_old, rewrite_old};
 use crate::cap::fn_canonical_key;
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{field_path, place_root_var, stmts_contain_break};
+use crate::escape::StorePath;
 use crate::Verifier;
 
 impl<'a> Verifier<'a> {
@@ -37,14 +38,14 @@ impl<'a> Verifier<'a> {
             let p_ty = self.resolve_type(&p.ty, &f.name, &f.crate_name, &p.span);
             st.var_types.insert(p.name.clone(), p_ty.clone());
             st.var_ownership.insert(p.name.clone(), p.ownership);
-            st.ssa_map.insert(p.name.clone(), p.name.clone());
+            st.bind_ssa(p.name.clone(), p.name.clone());
             match &p_ty {
                 t if t.is_numeric() || *t == Type::Bool => {
                     self.assume_range_for_type(&mut st, t, &p.name);
                 }
                 Type::Slice(_) => {
                     let len_key = format!("{}.len", p.name);
-                    st.ssa_map.insert(len_key.clone(), len_key.clone());
+                    st.bind_ssa(len_key.clone(), len_key.clone());
                     st.slice_len_keys.insert(len_key.clone());
                     if f.is_extern_c {
                         st.path_conds.push(Formula::ge(LinExpr::var(&len_key), LinExpr::constant(0)));
@@ -139,7 +140,7 @@ impl<'a> Verifier<'a> {
             && f.crate_name != self.cap_policy.crate_name;
         if has_entry_contracts
             && !is_external_stub
-            && word_smt::prove_implication(&st.path_conds, &Formula::False).is_ok()
+            && self.prove(&st.path_conds, &Formula::False).is_ok()
         {
             self.emit_fn_diag(
                 f,
@@ -361,7 +362,7 @@ impl<'a> Verifier<'a> {
         let ssa = st.fresh(name);
         st.var_types.insert(name.to_string(), eff_ty.clone());
         st.var_ownership.insert(name.to_string(), eff_own);
-        st.ssa_map.insert(name.to_string(), ssa.clone());
+        st.bind_ssa(name.to_string(), ssa.clone());
 
         if let Some(ref lin) = val_info.lin {
             st.bind_value(&ssa, lin);
@@ -372,7 +373,7 @@ impl<'a> Verifier<'a> {
         if matches!(eff_ty, Type::Slice(_)) {
             let len_key = format!("{}.len", name);
             let len_ssa = st.fresh(&len_key);
-            st.ssa_map.insert(len_key.clone(), len_ssa.clone());
+            st.bind_ssa(len_key.clone(), len_ssa.clone());
             st.slice_len_keys.insert(len_key);
             st.assume_slice_len_range(&len_ssa);
             if let Some(ref slen) = val_info.slice_len {
@@ -694,7 +695,7 @@ impl<'a> Verifier<'a> {
                 let resolved_ty = self.resolve_type(ty, &f.name, &f.crate_name, &stmt.span);
                 let scr_info = self.verify_expr_info(f, scrutinee, st);
                 let match_ty = scr_info.ty.clone();
-                let scr_lin = scr_info.lin;
+                let scr_lin = scr_info.lin.clone();
                 let scr_is_view = scr_info.is_view;
                 let scr_buf_origins = scr_info.buf_origins;
                 let scr_is_freed_slice = scr_info.is_freed_slice;
@@ -786,7 +787,8 @@ impl<'a> Verifier<'a> {
                                             &scr_buf_origins,
                                             scr_is_freed_slice,
                                             scr_info.is_stack_slice,
-                                        );
+                                        scr_info.lin.as_ref(),
+                                    );
                                     } else {
                                         self.emit_fn_diag(
                                             f,
@@ -1103,7 +1105,7 @@ impl<'a> Verifier<'a> {
                     let mut merged_pairs: Vec<(String, String)> = Vec::with_capacity(to_merge.len());
                     for var in to_merge {
                         let merged = st.fresh(&var);
-                        st.ssa_map.insert(var.clone(), merged.clone());
+                        st.bind_ssa(var.clone(), merged.clone());
                         merge_buf_cap(st, &surviving_arms.iter().collect::<Vec<_>>(), &var);
                         self.assume_range_for_ssa_key(st, &var, &merged);
                         merged_pairs.push((var, merged));
@@ -1139,7 +1141,7 @@ impl<'a> Verifier<'a> {
                 } else {
                     // Fallback if no arm survived (e.g. non-exhaustive all-diverging match)
                     let ssa = st.fresh(name);
-                    st.ssa_map.insert(name.clone(), ssa.clone());
+                    st.bind_ssa(name.clone(), ssa.clone());
                     self.assume_range_for_type(st, &final_ty, &ssa);
                 }
                 false
@@ -1231,13 +1233,15 @@ impl<'a> Verifier<'a> {
                     self.check_flow(f, st, target, &val_info, value, &stmt.span);
                 }
 
+                self.check_caller_store(f, name, StorePath::Whole, &val_info, &stmt.span);
+
                 if matches!(var_ty, Some(Type::Slice(_))) && val_info.is_view {
                     // Prevent laundering a read-only `view` slice into a mutable slice variable!
                     st.var_ownership.insert(name.clone(), Ownership::View);
                 }
 
                 let ssa = st.fresh(name);
-                st.ssa_map.insert(name.clone(), ssa.clone());
+                st.bind_ssa(name.clone(), ssa.clone());
                 // SOUNDNESS FIX (Mythos v1.0.1): Reassigning a buffer var MUST invalidate its old tracked capacity!
                 st.buf_caps.remove(name);
                 st.freed_bufs.remove(name);
@@ -1261,7 +1265,7 @@ impl<'a> Verifier<'a> {
                     Some(Type::Slice(_)) => {
                         let len_key = format!("{}.len", name);
                         let len_ssa = st.fresh(&len_key);
-                        st.ssa_map.insert(len_key.clone(), len_ssa.clone());
+                        st.bind_ssa(len_key.clone(), len_ssa.clone());
                         st.slice_len_keys.insert(len_key);
                         st.assume_slice_len_range(&len_ssa);
                         if let Some(ref slen) = val_info.slice_len {
@@ -1532,25 +1536,10 @@ impl<'a> Verifier<'a> {
                     }
                 }
 
-                if (val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty())
-                    && f.params.iter().any(|p| p.name == *target)
-                {
-                    self.emit_fn_diag(
-                        f,
-                        "E_STACK_ESCAPE",
-                        &stmt.span,
-                        format!(
-                            "stack escape: cannot store local stack-backed slice into caller parameter field `{}`",
-                            full_path
-                        ),
-                        Some("stack-backed slice does not escape via parameter mutation".to_string()),
-                        None,
-                        "use a caller-provided slice or heap buffer instead of `slice.from_array`".to_string(),
-                    );
-                }
+                self.check_caller_store(f, target, StorePath::Inside, &val_info, &stmt.span);
 
                 let ssa = st.fresh(&full_path);
-                st.ssa_map.insert(full_path.clone(), ssa.clone());
+                st.bind_ssa(full_path.clone(), ssa.clone());
                 if let Some(ref lin) = val_info.lin {
                     st.bind_value(&ssa, lin);
                 }
@@ -1558,7 +1547,7 @@ impl<'a> Verifier<'a> {
                     Some(Type::Slice(_)) => {
                         let len_key = format!("{}.len", full_path);
                         let len_ssa = st.fresh(&len_key);
-                        st.ssa_map.insert(len_key.clone(), len_ssa.clone());
+                        st.bind_ssa(len_key.clone(), len_ssa.clone());
                         st.slice_len_keys.insert(len_key);
                         st.assume_slice_len_range(&len_ssa);
                         if let Some(ref slen) = val_info.slice_len {
@@ -1740,21 +1729,8 @@ impl<'a> Verifier<'a> {
                         }
                         if writes_stack {
                             st.stack_slices.insert(array.clone());
-                            if f.params.iter().any(|p| p.name == *array) {
-                                self.emit_fn_diag(
-                                    f,
-                                    "E_STACK_ESCAPE",
-                                    &stmt.span,
-                                    format!(
-                                        "stack escape: cannot store local stack-backed slice into caller array parameter `{}`",
-                                        array
-                                    ),
-                                    Some("stack-backed slice does not escape via parameter mutation".to_string()),
-                                    None,
-                                    "use a caller-provided slice or heap buffer instead of `slice.from_array`".to_string(),
-                                );
-                            }
                         }
+                        self.check_caller_store(f, array, StorePath::Inside, &val_info, &stmt.span);
                         st.propagate_alias_taint(
                             array,
                             writes_ro,
@@ -1951,7 +1927,7 @@ impl<'a> Verifier<'a> {
                         let t_ssa = then_st.current_ssa(&var);
                         let e_ssa = else_st.current_ssa(&var);
                         let merged = st.fresh(&var);
-                        st.ssa_map.insert(var.clone(), merged.clone());
+                        st.bind_ssa(var.clone(), merged.clone());
                         merge_buf_cap(st, &[&then_st, &else_st], &var);
                         self.assume_range_for_ssa_key(st, &var, &merged);
                         merged_pairs.push((merged, t_ssa, e_ssa));
@@ -2002,7 +1978,7 @@ impl<'a> Verifier<'a> {
             StmtKind::Match { scrutinee, arms } => {
                 let scr_info = self.verify_expr_info(f, scrutinee, st);
                 let match_ty = scr_info.ty.clone();
-                let scr_lin = scr_info.lin;
+                let scr_lin = scr_info.lin.clone();
                 let scr_is_view = scr_info.is_view;
                 let scr_buf_origins = scr_info.buf_origins;
                 let scr_is_freed_slice = scr_info.is_freed_slice;
@@ -2092,7 +2068,8 @@ impl<'a> Verifier<'a> {
                                             &scr_buf_origins,
                                             scr_is_freed_slice,
                                             scr_info.is_stack_slice,
-                                        );
+                                        scr_info.lin.as_ref(),
+                                    );
                                     } else {
                                         self.emit_fn_diag(
                                             f,
@@ -2311,7 +2288,7 @@ impl<'a> Verifier<'a> {
                     let mut merged_pairs: Vec<(String, String)> = Vec::with_capacity(modified.len());
                     for var in modified {
                         let merged = st.fresh(&var);
-                        st.ssa_map.insert(var.clone(), merged.clone());
+                        st.bind_ssa(var.clone(), merged.clone());
                         merge_buf_cap(st, &surviving_arms.iter().collect::<Vec<_>>(), &var);
                         self.assume_range_for_ssa_key(st, &var, &merged);
                         merged_pairs.push((var, merged));
@@ -2483,8 +2460,22 @@ impl<'a> Verifier<'a> {
                     e
                 });
 
-                let body_returns = self.verify_block(f, body, &mut body_st, fn_ret_ty);
+                let bottom = crate::loops::bottom_exit(cond, body);
+                let iteration = bottom.as_ref().map_or(body.as_slice(), |b| b.prefix);
+                let body_returns = self.verify_block(f, iteration, &mut body_st, fn_ret_ty);
                 body_st.active_loop_invs.pop();
+
+                let mut exit_st = None;
+                if let (Some(bottom), false) = (&bottom, body_returns) {
+                    let meaning = self.eval_condition(f, bottom.exit, &mut body_st);
+                    let mut out = body_st.clone();
+                    if let Some((leaves, stays)) = meaning {
+                        out.path_conds.push(leaves);
+                        body_st.path_conds.push(stays);
+                    }
+                    self.verify_stmt(f, bottom.step, &mut body_st, fn_ret_ty);
+                    exit_st = Some(out);
+                }
 
                 if !body_returns {
                     self.check_scoped_leaks(f, &body_st, &pre_linear_keys, &stmt.span);
@@ -2675,6 +2666,23 @@ impl<'a> Verifier<'a> {
                 st.eliminated_bounds_checks += body_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
                 st.eliminated_div_checks += body_st.eliminated_div_checks - st.eliminated_div_checks;
                 st.ssa_counter = body_st.ssa_counter;
+
+                if bottom.is_some() {
+                    let Some(mut out) = exit_st else { return true };
+                    for b in &freed_in_loop {
+                        if st.var_types.contains_key(b) || st.buf_caps.contains_key(b) {
+                            out.mark_buf_freed(b);
+                        }
+                    }
+                    out.drop_scoped_locals(&st.var_types.keys().cloned().collect());
+                    out.proven_obligations = st.proven_obligations;
+                    out.eliminated_bounds_checks = st.eliminated_bounds_checks;
+                    out.eliminated_div_checks = st.eliminated_div_checks;
+                    out.ssa_counter = st.ssa_counter;
+                    out.break_states = std::mem::take(&mut st.break_states);
+                    *st = out;
+                    return false;
+                }
 
                 self.havoc_assigned_set(st, &assigned);
                 for inv in invariants {
@@ -2985,7 +2993,7 @@ impl<'a> Verifier<'a> {
     pub(crate) fn havoc_assigned_set(&self, st: &mut VerifyState, assigned: &BTreeSet<String>) {
         for v in assigned {
             let hv = st.fresh(v);
-            st.ssa_map.insert(v.clone(), hv.clone());
+            st.bind_ssa(v.clone(), hv.clone());
             st.buf_caps.remove(v);
             self.assume_range_for_ssa_key(st, v, &hv);
 
@@ -2994,7 +3002,7 @@ impl<'a> Verifier<'a> {
                     Type::Slice(_) => {
                         let len_key = format!("{}.len", v);
                         let lhv = st.fresh(&len_key);
-                        st.ssa_map.insert(len_key.clone(), lhv.clone());
+                        st.bind_ssa(len_key.clone(), lhv.clone());
                         st.slice_len_keys.insert(len_key);
                         st.assume_slice_len_range(&lhv);
                     }
@@ -3251,7 +3259,7 @@ impl<'a> Verifier<'a> {
             let name = format!("{}.{}", self_name, field);
             st.var_types.insert(name.clone(), ty.clone());
             st.var_ownership.insert(name.clone(), Ownership::Own);
-            st.ssa_map.insert(name.clone(), name.clone());
+            st.bind_ssa(name.clone(), name.clone());
             let entry = match &ty {
                 Type::Resource { name: r, state } => (r.clone(), ResourceStatus::Live(state.clone())),
                 Type::Enum(e) => {

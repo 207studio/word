@@ -470,7 +470,10 @@ impl<'a> FnLowerCtx<'a> {
             ("os.syscall6", [_, _, _, _, _, _, _]) => {
                 let mut words = Vec::with_capacity(args.len());
                 for a in args {
-                    words.push(self.lower_word(a)?);
+                    words.push(match self.aggregate_type_of(a) {
+                        Some(Type::Slice(_)) => self.lower_slice_expr(a)?.0,
+                        _ => self.lower_word(a)?,
+                    });
                 }
                 self.intrinsic_value(IntrinsicKind::OsSyscall6, words)?
             }

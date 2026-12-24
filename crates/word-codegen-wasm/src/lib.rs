@@ -1432,17 +1432,14 @@ mod tests {
             "fn main() -> i64 { let t = clock.now_ns(); ret t; }",
             "fn main() -> i64 { let c = os.argc(); ret c; }",
             "fn main() -> i64 { let r = os.exec_sh(\"true\"); ret r; }",
-            "fn main() -> i64 { let fd = fs.open(\"/tmp/x\", 0, 0); ret fd; }",
-            "fn main() -> i64 { let fd = net.tcp_listen(8080); ret fd; }",
+            "fn main() -> i64 eff { fs } { match fs.open(\"/tmp/x\", 0, 0) { FileResult::Ok(f) => { let _ = fs.close(f); }, FileResult::Err(_) => {} } ret 0; }",
+            "fn main() -> i64 eff { net } { match net.tcp_listen(8080) { TcpListenerResult::Ok(l) => { let _ = net.close(l); }, TcpListenerResult::Err(_) => {} } ret 0; }",
             "fn main() -> i64 { hw.out(1, 2); ret 0; }",
             "fn main() -> i64 { ret hw.rdtsc(); }",
         ] {
             let prog = parse(src);
-            assert!(
-                CodegenWasm::compile_to_wasm_bytes(&prog).is_err(),
-                "expected wasm32 to reject: {}",
-                src
-            );
+            let err = CodegenWasm::compile_to_wasm_bytes(&prog).expect_err(src);
+            assert!(err.contains("E_TARGET_UNSUPPORTED"), "{}: {}", src, err);
         }
         assert!(is_forbidden_wasm_intrinsic(IntrinsicKind::HwIn));
     }

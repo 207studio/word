@@ -7,6 +7,8 @@ use word_parse::lexer::{self, TokenKind};
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::{find_std_root, normalize_crate_ident, PkgError, PkgErrorCode};
 
+use crate::source;
+
 fn std_root_error(dir: &Path, origin: &str) -> PkgError {
     PkgError::new(
         PkgErrorCode::ManifestIo,
@@ -53,7 +55,7 @@ pub fn workspace(dir: &Path, target: &str, explicit: Option<&Path>) -> Result<Lo
 }
 
 fn entry_uses(entry: &Path) -> Option<(Vec<String>, bool)> {
-    let src = fs::read_to_string(entry).ok()?;
+    let src = source::read(entry).ok()?;
     let tokens = lexer::tokenize_with_file(&src, 0).ok()?;
     let uses = tokens
         .windows(2)
@@ -104,7 +106,9 @@ pub fn single_file(
     if !uses.iter().any(|u| std_names.contains(u)) {
         return Ok(None);
     }
-    let mut ws = ResolvedWorkspace::from_single_file(entry, target, &root)?;
+    let (entry, _spool) = source::reopenable(entry)
+        .map_err(|e| PkgError::new(PkgErrorCode::ManifestIo, e).with_file(file))?;
+    let mut ws = ResolvedWorkspace::from_single_file(&entry, target, &root)?;
     let std_used = std_used(&ws, Some(&root));
     ws.graph.root_dir = PathBuf::from(".");
     Ok(Some(LoadedWorkspace { ws, std_used }))

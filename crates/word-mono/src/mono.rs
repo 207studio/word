@@ -9,6 +9,7 @@ use word_hir::ConstTable;
 use crate::mangle::mangle_instance;
 use crate::refs::Refs;
 use crate::subst::{zip_subst, Subst};
+use crate::walk::Probes;
 
 const MAX_DEPTH: usize = 64;
 const MAX_INSTANCES: usize = 4096;
@@ -115,6 +116,7 @@ pub(crate) struct Mono<'a> {
     const_ints: HashMap<String, i64>,
     pub instances: HashMap<String, Instance>,
     fn_instances: HashMap<String, Instance>,
+    pub probes: Probes,
     queue: VecDeque<Work>,
     queued_types: HashSet<String>,
     queued_fns: HashSet<String>,
@@ -173,6 +175,7 @@ impl<'a> Mono<'a> {
             const_ints,
             instances: HashMap::new(),
             fn_instances: HashMap::new(),
+            probes: Probes::default(),
             queue: VecDeque::new(),
             queued_types: HashSet::new(),
             queued_fns: HashSet::new(),
@@ -312,7 +315,8 @@ impl<'a> Mono<'a> {
         };
         if rec_depth > MAX_DEPTH
             || name.len() > MAX_NAME
-            || self.instances.len() + self.fn_instances.len() >= MAX_INSTANCES
+            || (!self.probes.active
+                && self.instances.len() + self.fn_instances.len() >= MAX_INSTANCES)
         {
             let shown: String = name.chars().take(80).collect();
             return self.fail(
@@ -359,20 +363,32 @@ impl<'a> Mono<'a> {
         }
     }
 
+    pub(crate) fn instance(&self, name: &str) -> Option<&Instance> {
+        self.instances
+            .get(name)
+            .or_else(|| self.probes.types.get(name))
+    }
+
     pub(crate) fn type_instance(&mut self, i: usize, args: Vec<Type>) -> Result<String, String> {
         let args: Vec<Type> = args.iter().map(|a| self.normalize(a)).collect();
         let name = mangle_instance(&self.types.canonical(i), &args, &self.const_ints);
-        if let Some(prev) = self.instances.get(&name) {
+        if let Some(prev) = self.instance(&name) {
             if prev.template != i || prev.args != args {
                 return self.collision(&name);
             }
-            return Ok(name);
+            if self.probes.active || self.instances.contains_key(&name) {
+                return Ok(name);
+            }
         }
         if self.types.declares(&name) {
             return self.collision(&name);
         }
         let inst = self.register(&name, false, i, &args)?;
-        self.instances.insert(name.clone(), inst);
+        if self.probes.active {
+            self.probes.types.insert(name.clone(), inst);
+        } else {
+            self.instances.insert(name.clone(), inst);
+        }
         Ok(name)
     }
 
@@ -674,7 +690,7 @@ impl<'a> Mono<'a> {
         }
         match concrete {
             Type::Struct(cn) | Type::Enum(cn) => {
-                if let Some(inst) = self.instances.get(cn) {
+                if let Some(inst) = self.instance(cn) {
                     let Type::Generic { name: pn, args: pargs } = pattern else {
                         return false;
                     };
@@ -928,7 +944,7 @@ impl<'a> Mono<'a> {
                     if !seen.insert(n.clone()) {
                         continue;
                     }
-                    if let Some(inst) = self.instances.get(&n) {
+                    if let Some(inst) = self.instance(&n) {
                         let i = inst.template;
                         if !self.drops_of(i).is_empty() {
                             memo.insert(n, false);

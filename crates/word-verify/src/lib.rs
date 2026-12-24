@@ -1,20 +1,25 @@
 pub use word_cap as cap;
 mod borrow;
 mod consts;
+mod enum_eq;
+mod escape;
 pub mod diag;
 mod expr;
 mod iface;
+mod loops;
 mod interval;
 mod intrinsics;
 mod invariant;
 mod projection;
 mod scope;
 mod shadow;
+mod shapes;
 mod thread;
 mod typecheck;
 pub(crate) use word_cap::items;
 mod numeric;
 mod old;
+mod prove;
 pub(crate) use word_own as own;
 mod slice;
 mod smt_bridge;
@@ -47,7 +52,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m2b-hir-v7";
+const RULES_VERSION: &str = "m2b-hir-v8";
 
 pub struct Verifier<'a> {
     program: &'a Program,
@@ -97,6 +102,10 @@ pub struct Verifier<'a> {
     entry_ssa: HashMap<String, String>,
     /// Type invariants and contract-position definitions that proofs may rely on indirectly.
     contract_digest: String,
+    opaque_counter: std::cell::Cell<usize>,
+    named_bools: usize,
+    shapes: shapes::Shapes,
+    definitions: BTreeMap<String, word_smt::Formula>,
 }
 
 fn contract_digest(program: &Program) -> String {
@@ -307,6 +316,7 @@ impl<'a> Verifier<'a> {
         let mut fn_explicit_frees: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
         let mut fn_replaces_params: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
         let mut fn_returns_params: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        let shapes = shapes::Shapes::default();
         for f in &program.functions {
             let key = fn_canonical_key(f);
             if let Some(s) = hir_summaries.by_key.get(&key) {
@@ -318,7 +328,7 @@ impl<'a> Verifier<'a> {
                     word_hir::RoReturn::Whole => {
                         let mut sf = BTreeSet::new();
                         if let Type::Struct(ref sn) | Type::Generic { name: ref sn, .. } = f.ret_ty {
-                            collect_all_struct_slice_fields(sn, "", &structs, &mut sf, 0);
+                            collect_all_struct_slice_fields(sn, "", &structs, &mut sf, &shapes);
                         }
                         sf
                     }
@@ -335,7 +345,7 @@ impl<'a> Verifier<'a> {
                             if let Some(p) = f.params.get(pidx) {
                                 if let Type::Struct(ref sn) | Type::Generic { name: ref sn, .. } = p.ty {
                                     let mut sf = BTreeSet::new();
-                                    collect_all_struct_slice_fields(sn, "", &structs, &mut sf, 0);
+                                    collect_all_struct_slice_fields(sn, "", &structs, &mut sf, &shapes);
                                     if !sf.is_empty() {
                                         pw_map.insert(pidx, sf);
                                     }
@@ -396,6 +406,10 @@ impl<'a> Verifier<'a> {
             untracked: HashSet::new(),
             entry_ssa: HashMap::new(),
             contract_digest: contract_digest(program),
+            opaque_counter: std::cell::Cell::new(0),
+            named_bools: 0,
+            shapes,
+            definitions: BTreeMap::new(),
         }
     }
 
@@ -576,6 +590,14 @@ impl<'a> Verifier<'a> {
                     "express invariants and non-recursive models linearly over fields"
                 },
             }
+        }));
+        diags.extend(self.oversized_structs().into_iter().map(|(item, crate_name, span)| items::ItemDiag {
+            code: "E_TYPE_TOO_LARGE",
+            message: format!("struct `{}` holds more than {} slice-carrying field paths", item, shapes::SLICE_PATH_LIMIT),
+            item,
+            crate_name,
+            span,
+            hint: "store repeated data in a slice or array instead of duplicating nested struct fields",
         }));
         for d in &diags {
             let is_mono_item = self
@@ -835,6 +857,9 @@ impl<'a> Verifier<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_gate_v11;
 
 #[cfg(test)]
 mod tests_v3;

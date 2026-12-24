@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 
 use crate::{fn_canonical_key, Generics};
@@ -266,27 +266,96 @@ fn drop_units(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag
     units
 }
 
-fn c_data(table: &TypeTable<'_>, crate_name: &str, ty: &Type, depth: usize) -> bool {
-    if depth > 16 {
-        return false;
+const TYPE_WALK_DEPTH: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Walk {
+    CData,
+    Invariant,
+}
+
+#[derive(Clone, Copy)]
+enum Memo {
+    Clear { height: usize },
+    FoundFrom(usize),
+}
+
+struct Found;
+
+struct TypeWalker<'t, 'a> {
+    table: &'t TypeTable<'a>,
+    memo: HashMap<(Walk, String, Type), Memo>,
+}
+
+impl<'t, 'a> TypeWalker<'t, 'a> {
+    fn new(table: &'t TypeTable<'a>) -> Self {
+        TypeWalker { table, memo: HashMap::new() }
     }
-    match ty {
-        t if t.is_numeric() => true,
-        Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => c_data(table, crate_name, e, depth + 1),
-        Type::Struct(n) => {
-            !table.info.is_move_only(ty)
-                && table.struct_decl(crate_name, n).is_some()
-                && table
-                    .members(crate_name, ty)
-                    .iter()
-                    .all(|m| !matches!(m, Type::Slice(_)) && c_data(table, crate_name, m, depth + 1))
+
+    fn c_data(&mut self, crate_name: &str, ty: &Type) -> bool {
+        self.walk(Walk::CData, crate_name, ty, 0).is_ok()
+    }
+
+    fn carries_invariant(&mut self, crate_name: &str, ty: &Type) -> bool {
+        self.walk(Walk::Invariant, crate_name, ty, 0).is_err()
+    }
+
+    fn walk(&mut self, walk: Walk, crate_name: &str, ty: &Type, depth: usize) -> Result<usize, Found> {
+        if depth > TYPE_WALK_DEPTH {
+            return Err(Found);
         }
-        _ => false,
+        let key = (walk, crate_name.to_string(), ty.clone());
+        match self.memo.get(&key) {
+            Some(&Memo::Clear { height }) if depth + height <= TYPE_WALK_DEPTH => return Ok(height),
+            Some(&Memo::Clear { .. }) => return Err(Found),
+            Some(&Memo::FoundFrom(from)) if depth >= from => return Err(Found),
+            _ => {}
+        }
+        let result = self.expand(walk, crate_name, ty, depth);
+        let entry = match result {
+            Ok(height) => Memo::Clear { height },
+            Err(Found) => Memo::FoundFrom(depth),
+        };
+        self.memo.insert(key, entry);
+        result
+    }
+
+    fn expand(&mut self, walk: Walk, crate_name: &str, ty: &Type, depth: usize) -> Result<usize, Found> {
+        let members = match walk {
+            Walk::CData => match ty {
+                t if t.is_numeric() => return Ok(0),
+                Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => vec![(**e).clone()],
+                Type::Struct(n)
+                    if !self.table.info.is_move_only(ty) && self.table.struct_decl(crate_name, n).is_some() =>
+                {
+                    let fields = self.table.members(crate_name, ty);
+                    if fields.iter().any(|m| matches!(m, Type::Slice(_))) {
+                        return Err(Found);
+                    }
+                    fields
+                }
+                _ => return Err(Found),
+            },
+            Walk::Invariant => {
+                if let Type::Struct(n) | Type::Generic { name: n, .. } = ty {
+                    let decl = self.table.struct_decl(crate_name, n);
+                    if decl.is_some_and(|s| s.is_opaque && !s.invariants.is_empty()) {
+                        return Err(Found);
+                    }
+                }
+                self.table.members(crate_name, ty)
+            }
+        };
+        let mut height = 0;
+        for member in &members {
+            height = height.max(self.walk(walk, crate_name, member, depth + 1)? + 1);
+        }
+        Ok(height)
     }
 }
 
 fn check_c_signature(
-    table: &TypeTable<'_>,
+    types: &mut TypeWalker<'_, '_>,
     crate_name: &str,
     params: &[Param],
     ret_ty: &Type,
@@ -297,9 +366,9 @@ fn check_c_signature(
         let scalar = p.ty.is_numeric() || p.ty == Type::Bool;
         let ok = match p.ownership {
             Ownership::Copy | Ownership::Own => scalar,
-            Ownership::Inout => !matches!(p.ty, Type::Slice(_)) && c_data(table, crate_name, &p.ty, 0),
-            Ownership::View if exported => c_data(table, crate_name, &p.ty, 0),
-            Ownership::View => !table.info.is_move_only(&p.ty),
+            Ownership::Inout => !matches!(p.ty, Type::Slice(_)) && types.c_data(crate_name, &p.ty),
+            Ownership::View if exported => types.c_data(crate_name, &p.ty),
+            Ownership::View => !types.table.info.is_move_only(&p.ty),
         };
         if !ok {
             bad.push((
@@ -317,7 +386,7 @@ fn check_c_signature(
     bad
 }
 
-fn check_ffi(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag>) {
+fn check_ffi(program: &Program, types: &mut TypeWalker<'_, '_>, diags: &mut Vec<ItemDiag>) {
     let mut push = |code, name: &str, crate_name: &str, span: Span, message: String, hint| {
         diags.push(ItemDiag {
             code,
@@ -329,7 +398,7 @@ fn check_ffi(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag>
         });
     };
     for (i, e) in program.extern_fns.iter().enumerate() {
-        for (span, msg) in check_c_signature(table, &e.crate_name, &e.params, &e.ret_ty, false) {
+        for (span, msg) in check_c_signature(types, &e.crate_name, &e.params, &e.ret_ty, false) {
             let span = if span.line == 0 { e.span } else { span };
             push("E_FFI_TYPE", &e.name, &e.crate_name, span, msg, "pass scalars by value and data by `view`/`inout`");
         }
@@ -355,7 +424,7 @@ fn check_ffi(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag>
         if !f.is_extern_c {
             continue;
         }
-        for (span, msg) in check_c_signature(table, &f.crate_name, &f.params, &f.ret_ty, true) {
+        for (span, msg) in check_c_signature(types, &f.crate_name, &f.params, &f.ret_ty, true) {
             let span = if span.line == 0 { f.span } else { span };
             push("E_FFI_TYPE", &f.name, &f.crate_name, span, msg, "pass scalars by value and plain data by `view`/`inout`");
         }
@@ -393,22 +462,7 @@ fn check_ffi(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag>
     }
 }
 
-fn carries_invariant(table: &TypeTable<'_>, crate_name: &str, ty: &Type, depth: usize) -> bool {
-    if depth > 16 {
-        return true;
-    }
-    if let Type::Struct(n) | Type::Generic { name: n, .. } = ty {
-        if table.struct_decl(crate_name, n).is_some_and(|s| s.is_opaque && !s.invariants.is_empty()) {
-            return true;
-        }
-    }
-    table
-        .members(crate_name, ty)
-        .iter()
-        .any(|m| carries_invariant(table, crate_name, m, depth + 1))
-}
-
-fn check_foreign_invariants(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag>) {
+fn check_foreign_invariants(program: &Program, types: &mut TypeWalker<'_, '_>, diags: &mut Vec<ItemDiag>) {
     let imported = program.extern_fns.iter().map(|e| (&e.name, &e.crate_name, &e.params, &e.ret_ty, e.span));
     let exported = program
         .functions
@@ -417,7 +471,7 @@ fn check_foreign_invariants(program: &Program, table: &TypeTable<'_>, diags: &mu
         .map(|f| (&f.name, &f.crate_name, &f.params, &f.ret_ty, f.span));
     for (name, crate_name, params, ret_ty, span) in imported.chain(exported) {
         let tys = params.iter().map(|p| &p.ty).chain(std::iter::once(ret_ty));
-        if tys.into_iter().any(|t| carries_invariant(table, crate_name, t, 0)) {
+        if tys.into_iter().any(|t| types.carries_invariant(crate_name, t)) {
             diags.push(ItemDiag {
                 code: "E_TYPE_INV",
                 item: name.clone(),
@@ -601,8 +655,9 @@ pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
     let mut diags = Vec::new();
     check_duplicate_fns(program, &mut diags);
     check_types(program, &table, &mut diags);
-    check_ffi(program, &table, &mut diags);
-    check_foreign_invariants(program, &table, &mut diags);
+    let mut types = TypeWalker::new(&table);
+    check_ffi(program, &mut types, &mut diags);
+    check_foreign_invariants(program, &mut types, &mut diags);
     let units = drop_units(program, &table, &mut diags);
 
     let externs: Vec<FnDecl> = program
@@ -664,3 +719,6 @@ pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
         diags,
     )
 }
+
+#[cfg(test)]
+mod tests;

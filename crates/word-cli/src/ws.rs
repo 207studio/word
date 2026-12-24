@@ -28,7 +28,7 @@ use crate::json::{
 };
 use crate::link::{
     check_system_linker, link_executable, linked_target_program, take_linker_flag, take_std_flag,
-    take_target_flag, LinkError, Linker, LINK_HINT, OBJ_WORKFLOW_HINT,
+    take_target_flag, CacheDir, LinkError, Linker, LINK_HINT, OBJ_WORKFLOW_HINT,
 };
 use crate::load::{self, sealed_sets, LoadedWorkspace};
 use crate::merge;
@@ -417,7 +417,14 @@ fn verify_single_crate(
 ) -> CrateVerifyResult {
     let t0 = Instant::now();
     let rc = &ws.crates[cname];
-    let cache = CrateProofCache::new(ws.graph.root_dir.join(".wordcache"), cname);
+    let cache_dir = match CacheDir::new(use_cache, &ws.graph.root_dir.join(".wordcache")) {
+        Ok(d) => d,
+        Err(message) => {
+            eprintln!("error: {}", message);
+            process::exit(4);
+        }
+    };
+    let cache = CrateProofCache::new(cache_dir.path(), cname);
 
     let mut policy = match &rc.allowed_effects {
         Some(allowed) => CrateCapPolicy::for_crate(&rc.name, allowed.clone()),
@@ -2211,6 +2218,76 @@ fn cmd_ws_inspect(args: &[String]) {
     );
 }
 
+fn linked_declarations(ws: &ResolvedWorkspace) -> ast::Program {
+    let mut combined = ast::Program::default();
+    for cname in &ws.graph.topo_order {
+        let program = &ws.crates[cname].resolved_program;
+        combined.consts.extend(program.consts.iter().cloned());
+        combined.resources.extend(program.resources.iter().cloned());
+        combined.structs.extend(program.structs.iter().cloned());
+        combined.enums.extend(program.enums.iter().cloned());
+        combined.type_aliases.extend(program.type_aliases.iter().cloned());
+        combined.ifaces.extend(program.ifaces.iter().cloned());
+        combined.iface_impls.extend(program.iface_impls.iter().cloned());
+        combined.functions.extend(program.functions.iter().cloned());
+        combined.drops.extend(program.drops.iter().cloned());
+        combined.extern_fns.extend(program.extern_fns.iter().cloned());
+    }
+    combined
+}
+
+fn with_uninstantiated(declared: &ast::Program, mut mono: ast::Program) -> ast::Program {
+    let instantiated: BTreeSet<(&str, &str)> = mono
+        .functions
+        .iter()
+        .filter_map(|f| Some((f.crate_name.as_str(), f.mono_origin.as_deref()?)))
+        .chain(mono.structs.iter().filter_map(|s| Some((s.crate_name.as_str(), s.mono_origin.as_deref()?))))
+        .chain(mono.enums.iter().filter_map(|e| Some((e.crate_name.as_str(), e.mono_origin.as_deref()?))))
+        .collect();
+    let pending = |crate_name: &str, name: &str| !instantiated.contains(&(crate_name, name));
+    let functions: Vec<ast::FnDecl> = declared
+        .functions
+        .iter()
+        .filter(|f| !f.type_params.is_empty() && pending(&f.crate_name, &f.name))
+        .cloned()
+        .collect();
+    let all_types = !functions.is_empty();
+    let structs: Vec<ast::StructDecl> = declared
+        .structs
+        .iter()
+        .filter(|s| !s.type_params.is_empty() && (all_types || pending(&s.crate_name, &s.name)))
+        .cloned()
+        .collect();
+    let enums: Vec<ast::EnumDecl> = declared
+        .enums
+        .iter()
+        .filter(|e| !e.type_params.is_empty() && (all_types || pending(&e.crate_name, &e.name)))
+        .cloned()
+        .collect();
+    let templates: BTreeSet<(&str, &str)> = structs
+        .iter()
+        .map(|s| (s.crate_name.as_str(), s.name.as_str()))
+        .chain(enums.iter().map(|e| (e.crate_name.as_str(), e.name.as_str())))
+        .collect();
+    let drops: Vec<ast::DropDecl> = declared
+        .drops
+        .iter()
+        .filter(|d| !d.type_params.is_empty() && templates.contains(&(d.crate_name.as_str(), d.type_name.as_str())))
+        .cloned()
+        .collect();
+    mono.functions.extend(functions);
+    mono.structs.extend(structs);
+    mono.enums.extend(enums);
+    mono.drops.extend(drops);
+    mono
+}
+
+fn audited_program(ws: &ResolvedWorkspace) -> Result<ast::Program, String> {
+    let declared = linked_declarations(ws);
+    let mono = word_mono::monomorphize_program(&declared)?;
+    Ok(with_uninstantiated(&declared, mono))
+}
+
 fn cmd_ws_audit(args: &[String]) {
     let agent_fmt_early = wants_agent_format(args, false);
     let mut dir: Option<String> = None;
@@ -2299,54 +2376,9 @@ fn cmd_ws_audit(args: &[String]) {
     let ws = loaded.ws;
     let std_used = loaded.std_used;
 
-    // Assemble full workspace program preserving per-crate `crate_name` for transitive effect auditing.
-    let mut combined = ast::Program::default();
     let budgets = collect_all_budgets(&ws);
-    for cname in &ws.graph.topo_order {
-        let rc = &ws.crates[cname];
-        combined.consts.extend(rc.own_program.consts.clone());
-        combined.resources.extend(rc.own_program.resources.clone());
-        combined.structs.extend(rc.own_program.structs.clone());
-        combined.enums.extend(rc.own_program.enums.clone());
-        combined
-            .type_aliases
-            .extend(rc.own_program.type_aliases.clone());
-        combined.ifaces.extend(rc.own_program.ifaces.clone());
-        combined
-            .iface_impls
-            .extend(rc.own_program.iface_impls.clone());
-        combined.functions.extend(rc.own_program.functions.clone());
-        combined.drops.extend(rc.own_program.drops.clone());
-        combined
-            .extern_fns
-            .extend(rc.own_program.extern_fns.clone());
-    }
-    if let Err(e) = word_surface::resolve_surface(&mut combined) {
-        if agent_fmt {
-            println!(
-                "{{\"command\": \"ws audit\", \"ok\": false, \"diagnostics\": [{{\"code\": \"E_PARSE\", \"message\": {}}}]}}",
-                json_str(&e)
-            );
-        } else {
-            eprintln!("[E_PARSE] {}", e);
-        }
-        process::exit(2);
-    }
-
-    let audited = match word_mono::monomorphize_program(&combined) {
-        Ok(mut mono) => {
-            let instantiated: BTreeSet<String> = mono
-                .functions
-                .iter()
-                .filter_map(|f| f.mono_origin.clone())
-                .collect();
-            for f in &combined.functions {
-                if !f.type_params.is_empty() && !instantiated.contains(&f.name) {
-                    mono.functions.push(f.clone());
-                }
-            }
-            mono
-        }
+    let audited = match audited_program(&ws) {
+        Ok(program) => program,
         Err(e) => {
             if agent_fmt {
                 println!(

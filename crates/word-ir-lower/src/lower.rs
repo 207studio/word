@@ -1630,7 +1630,7 @@ impl<'a> FnLowerCtx<'a> {
                 Ok(addr)
             }
             ExprKind::Call { callee, .. } if self.is_ext_call(callee) => {
-                self.lower_scalar_expr(expr)
+                self.lower_value(expr, None)
             }
             ExprKind::Call { callee, args, .. } if callee == "slice.get" && args.len() == 2 => {
                 let elem_ty = match self.infer_expr_type(&args[0]) {
@@ -1654,7 +1654,7 @@ impl<'a> FnLowerCtx<'a> {
                 self.lower_user_call(callee, args, Some(addr))?;
                 Ok(addr)
             }
-            _ => self.lower_scalar_expr(expr),
+            _ => self.lower_value(expr, None),
         }
     }
 

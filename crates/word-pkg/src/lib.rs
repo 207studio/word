@@ -6,6 +6,8 @@ pub mod resolve;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_gate;
+#[cfg(test)]
 mod tests_p3;
 
 pub use dce::{eliminate_dead_code, DceStats};

@@ -3,7 +3,7 @@ use word_ast::ast::*;
 use word_ir::ir::{
     FuncId, Inst, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, MemWidth, SlotId, Terminator, ValueId,
 };
-use word_ir::layout::{mem_width_of, resolve_match_arm_binding_type};
+use word_ir::layout::{mem_width_of, resolve_match_arm_binding_type, EnumLayout};
 use crate::lower_ext::{check_projection_positions, is_diverging_call};
 use crate::lower::{Binding, Droppable, FnLowerCtx, ModuleLowerCtx, Place};
 
@@ -211,7 +211,7 @@ impl<'a> FnLowerCtx<'a> {
                 let tmp = self.alloc_slot(size, 8);
                 let addr = self.emit_slot_addr(tmp);
                 self.lower_init_at_addr(addr, ty, scrutinee)?;
-                let tag = self.emit_load(addr, 0, MemWidth::I64, IrType::I64);
+                let tag = self.load_enum_tag(addr);
                 (Some(addr), tag)
             }
             _ if is_payload || droppable.is_some() => {
@@ -222,7 +222,7 @@ impl<'a> FnLowerCtx<'a> {
                         None => self.lower_agg_addr(scrutinee)?,
                     },
                 };
-                let tag = self.emit_load(addr, 0, MemWidth::I64, IrType::I64);
+                let tag = self.load_enum_tag(addr);
                 (Some(addr), tag)
             }
             _ => (None, self.lower_scalar_expr(scrutinee)?),
@@ -473,33 +473,40 @@ impl<'a> FnLowerCtx<'a> {
     ) -> Result<(), String> {
         let Some((bname, bty)) = resolve_match_arm_binding_type(arm, &self.mod_ctx.layouts) else {
             if splits {
-                if let Some(pty) = self.arm_payload_type(arm) {
+                if let Some((layout, pty)) = self.arm_payload(arm) {
                     if self.mod_ctx.drops.needs_drop(&pty) {
-                        let addr = self.add_const_offset(scrut_addr, 8);
+                        let addr = self.enum_payload_addr(scrut_addr, &layout);
                         self.register_droppable(Place::Ptr(addr), pty);
                     }
                 }
             }
             return Ok(());
         };
+        let (layout, _) = self.arm_payload(arm).ok_or_else(|| {
+            format!("lower: internal: match arm binds '{}' without a payload", bname)
+        })?;
         let slot = self.alloc_slot_for_type(&bty)?;
         let dst = self.emit_slot_addr(slot);
+        let payload = self.enum_payload_addr(scrut_addr, &layout);
         match &bty {
             Type::Slice(_) => {
-                let p = self.emit_load(scrut_addr, 8, MemWidth::I64, IrType::Ptr);
-                let l = self.emit_load(scrut_addr, 16, MemWidth::I64, IrType::I64);
+                let p = self.emit_load(payload, 0, MemWidth::I64, IrType::Ptr);
+                let l = self.emit_load(payload, 8, MemWidth::I64, IrType::I64);
                 self.emit_store(dst, 0, p, MemWidth::I64);
                 self.emit_store(dst, 8, l, MemWidth::I64);
             }
             ty if self.mod_ctx.layouts.is_aggregate_type(ty) => {
                 let sz = self.mod_ctx.layouts.type_size(ty)?;
                 if sz > 0 {
-                    let src = self.add_const_offset(scrut_addr, 8);
-                    self.emit(Inst::MemCopy { dst, src, size: sz });
+                    self.emit(Inst::MemCopy {
+                        dst,
+                        src: payload,
+                        size: sz,
+                    });
                 }
             }
             _ => {
-                let v = self.load_element_at(scrut_addr, 8, &bty);
+                let v = self.load_element(payload, &bty);
                 self.emit_store(dst, 0, v, mem_width_of(&bty));
             }
         }
@@ -512,26 +519,33 @@ impl<'a> FnLowerCtx<'a> {
         Ok(())
     }
 
-    fn load_element_at(&mut self, addr: ValueId, offset: i32, ty: &Type) -> ValueId {
-        let addr = self.add_const_offset(addr, offset);
-        self.load_element(addr, ty)
+    pub(crate) fn enum_layout(&self, name: &str) -> Result<EnumLayout, String> {
+        self.mod_ctx
+            .layouts
+            .enums
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("lower: unknown payload enum '{}'", name))
     }
 
-    fn arm_payload_type(&self, arm: &MatchArm) -> Option<Type> {
+    pub(crate) fn load_enum_tag(&mut self, addr: ValueId) -> ValueId {
+        self.emit_load(addr, 0, MemWidth::I64, IrType::I64)
+    }
+
+    pub(crate) fn enum_payload_addr(&mut self, addr: ValueId, layout: &EnumLayout) -> ValueId {
+        self.add_const_offset(addr, layout.payload_offset)
+    }
+
+    fn arm_payload(&self, arm: &MatchArm) -> Option<(EnumLayout, Type)> {
         let ExprKind::EnumVariant {
             enum_name, variant, ..
         } = &arm.pattern.as_ref()?.kind
         else {
             return None;
         };
-        self.mod_ctx
-            .layouts
-            .enums
-            .get(enum_name)?
-            .variants
-            .get(variant)?
-            .1
-            .clone()
+        let layout = self.enum_layout(enum_name).ok()?;
+        let ty = layout.variants.get(variant)?.1.clone()?;
+        Some((layout, ty))
     }
 
     /// Drops the fields (in declaration order) or the active payload behind `ptr`.
@@ -566,7 +580,7 @@ impl<'a> FnLowerCtx<'a> {
                 if payloads.is_empty() {
                     return Ok(());
                 }
-                let tag = self.emit_load(ptr, 0, MemWidth::I64, IrType::I64);
+                let tag = self.load_enum_tag(ptr);
                 for (disc, pty) in payloads {
                     let want = self.emit_const_int(disc, IrType::I64);
                     let cond = self.emit_binop(IrBinOp::Eq, tag, want, IrType::Bool);
@@ -580,7 +594,7 @@ impl<'a> FnLowerCtx<'a> {
                         else_args: Vec::new(),
                     });
                     self.switch_to(drop_bb);
-                    let addr = self.add_const_offset(ptr, layout.payload_offset);
+                    let addr = self.enum_payload_addr(ptr, &layout);
                     self.emit_drop(addr, &pty)?;
                     self.terminate(Terminator::Jump {
                         target: next_bb,

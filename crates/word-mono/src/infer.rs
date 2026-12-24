@@ -4,7 +4,7 @@ use word_ast::ast::{Expr, ExprKind, Span, Type};
 
 use crate::mono::{Mono, TypeDecl};
 use crate::subst::{all_bound, mentions_params, Subst};
-use crate::walk::Typed;
+use crate::walk::Info;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Bindings {
@@ -100,7 +100,7 @@ impl Mono<'_> {
             | (Type::Array(p, _) | Type::NamedArray(p, _), Type::NamedArray(a, _))
             | (Type::Slice(p), Type::Slice(a)) => self.unify(p, a, crate_name, b, false),
             (Type::Generic { name, args }, Type::Struct(n) | Type::Enum(n)) => {
-                let Some(inst) = self.instances.get(n) else {
+                let Some(inst) = self.instance(n) else {
                     return Ok(());
                 };
                 if self.find_type(name, crate_name) != Some(inst.template) {
@@ -194,14 +194,14 @@ impl Mono<'_> {
             firm |= self.unify_expected(goal, expected, &mut b);
         }
 
-        let mut probes: Vec<Option<Typed>> = goal.args.iter().map(|_| None).collect();
+        let mut probes: Vec<Option<(Info, Option<Type>)>> = vec![None; goal.args.len()];
         let mut deferred: Vec<Option<String>> = goal.args.iter().map(|_| None).collect();
         for (i, (pattern, arg)) in goal.args.iter().enumerate() {
             if !mentions_params(pattern) || is_literal(arg) {
                 continue;
             }
             let want = self.known_expectation(goal, pattern, &b)?;
-            match self.expr(arg, want.as_ref()) {
+            match self.probe(arg, want.as_ref()) {
                 Ok(typed) => {
                     if !typed.weak {
                         if let Some(ty) = &typed.ty {
@@ -209,7 +209,7 @@ impl Mono<'_> {
                             firm = true;
                         }
                     }
-                    probes[i] = Some(typed);
+                    probes[i] = Some((typed, want));
                 }
                 Err(e) if want.is_none() && e.contains("E_MONO_INFER") => deferred[i] = Some(e),
                 Err(e) => return Err(e),
@@ -230,15 +230,15 @@ impl Mono<'_> {
             if let Some(e) = deferred[i].take() {
                 return Err(e);
             }
-            let typed = match probes[i].take() {
+            let (typed, hint) = match probes[i].take() {
                 Some(t) => t,
-                None => self.expr(arg, None)?,
+                None => (self.probe(arg, None)?, None),
             };
             if let Some(ty) = &typed.ty {
                 self.unify_arg(goal, pattern, ty, arg.span, &mut b)?;
                 firm |= !typed.weak;
             }
-            probes[i] = Some(typed);
+            probes[i] = Some((typed, hint));
         }
 
         let mut args = Vec::with_capacity(goal.params.len());
@@ -261,10 +261,13 @@ impl Mono<'_> {
         for (i, (pattern, arg)) in goal.args.iter().enumerate() {
             let want = self.concretize(pattern, &subst, &goal.crate_name)?;
             let want = Some(want).filter(|t| *t != Type::Infer);
-            let typed = match probes[i].take() {
-                Some(t) if t.ty == want || (!t.weak && !self.needs_context(arg)) => t,
-                _ => self.expr(arg, want.as_ref())?,
+            let hint = match &probes[i] {
+                Some((t, hint)) if t.ty == want || (!t.weak && !self.needs_context(arg)) => {
+                    hint.as_ref()
+                }
+                _ => want.as_ref(),
             };
+            let typed = self.scan(arg, hint)?;
             let float_literal = typed.weak && typed.ty.as_ref().is_some_and(Type::is_float);
             if let Some(w) = want.filter(|w| float_literal && !w.is_float()) {
                 if mentions_params(pattern) {
@@ -279,7 +282,7 @@ impl Mono<'_> {
                     ));
                 }
             }
-            exprs.push(typed.expr);
+            exprs.extend(typed.expr);
         }
         Ok(Solved {
             type_args: args,

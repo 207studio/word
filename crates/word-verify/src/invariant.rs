@@ -1141,6 +1141,13 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
+            if let ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), l, r) = &expr.kind {
+                let lty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, l);
+                let rty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, r);
+                if let Some((why, hint)) = self.enum_comparison_error(&f.crate_name, *op, (lty.as_ref(), l), (rty.as_ref(), r)) {
+                    self.enum_comparison_mismatch(f, expr, &why, hint);
+                }
+            }
             match &expr.kind {
                 ExprKind::IfExpr { cond, then_body, else_body } => {
                     work.push(cond);
@@ -1372,6 +1379,9 @@ impl<'a> Verifier<'a> {
             format!("{}<{}>", sname, args.join(","))
         };
         if visiting.contains(&tkey) {
+            return;
+        }
+        if !visiting.is_empty() && (!self.struct_shape(sname, type_args).invariants || !self.expands(sname, type_args)) {
             return;
         }
         visiting.push(tkey);

@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::manifest::{
-    expand_workspace_members, CrateKind, DepSpec, ManifestFile, PackageManifest, TARGET_NAMES,
+    canonical_in_workspace, expand_workspace_members, manifest_is_file, CrateKind, DepSpec,
+    ManifestFile, PackageManifest, TARGET_NAMES,
 };
 use crate::{is_valid_crate_name, normalize_crate_ident, PkgError, PkgErrorCode};
 
@@ -64,7 +65,6 @@ impl WorkspaceGraph {
     ) -> Result<Self, PkgError> {
         check_target_name(target)?;
         let root_manifest_path = root_dir.join("Word.toml");
-        let root_manifest = ManifestFile::load(&root_manifest_path)?;
         let canon_ws_root = fs::canonicalize(root_dir).map_err(|e| {
             PkgError::new(
                 PkgErrorCode::ManifestIo,
@@ -77,6 +77,13 @@ impl WorkspaceGraph {
             .with_file(root_manifest_path.display().to_string())
         })?;
 
+        let root_manifest = ManifestFile::load_in(&root_manifest_path, &canon_ws_root)?;
+        let trusted_seals: BTreeSet<_> = root_manifest
+            .workspace
+            .iter()
+            .flat_map(|ws| &ws.trusted_seals)
+            .map(|name| normalize_crate_ident(name))
+            .collect();
         let mut crates: BTreeMap<String, CrateSpec> = BTreeMap::new();
         let mut ident_to_name: BTreeMap<String, String> = BTreeMap::new();
         let mut canon_dir_to_name: BTreeMap<PathBuf, String> = BTreeMap::new();
@@ -85,7 +92,7 @@ impl WorkspaceGraph {
             let member_dirs = expand_workspace_members(root_dir, &ws.members)?;
             for dir in member_dirs {
                 let mpath = dir.join("Word.toml");
-                let mfile = ManifestFile::load(&mpath)?;
+                let mfile = load_member_manifest(&mpath, &canon_ws_root, &trusted_seals)?;
                 let pkg = mfile.package.ok_or_else(|| {
                     PkgError::new(
                         PkgErrorCode::ManifestParse,
@@ -155,7 +162,8 @@ impl WorkspaceGraph {
                         )?;
                         let dep_mpath = dep_dir.join("Word.toml");
                         if !canon_dir_to_name.contains_key(&canon) {
-                            let dep_mfile = ManifestFile::load(&dep_mpath)?;
+                            let dep_mfile =
+                                load_member_manifest(&dep_mpath, &canon_ws_root, &trusted_seals)?;
                             let dep_pkg = dep_mfile.package.ok_or_else(|| {
                                 PkgError::new(
                                     PkgErrorCode::ManifestParse,
@@ -182,11 +190,6 @@ impl WorkspaceGraph {
             }
         }
 
-        let trusted_seals = root_manifest
-            .workspace
-            .as_ref()
-            .map(|ws| ws.trusted_seals.clone())
-            .unwrap_or_default();
         Self::assemble(Assembly {
             root_dir: root_dir.to_path_buf(),
             manifest_path: root_manifest_path,
@@ -212,6 +215,19 @@ impl WorkspaceGraph {
             std_root,
             target,
         } = parts;
+        let trusted: BTreeSet<String> = trusted_seals
+            .iter()
+            .map(|n| normalize_crate_ident(n))
+            .collect();
+        for name in &trusted {
+            if !ident_to_name.contains_key(name) {
+                return Err(PkgError::new(
+                    PkgErrorCode::ManifestParse,
+                    format!("`[workspace].trusted_seals` names unknown workspace crate '{name}'"),
+                )
+                .with_file(root_manifest_path.display().to_string()));
+            }
+        }
         let std_root = match std_root {
             Some(dir) => Some(fs::canonicalize(&dir).map_err(|e| {
                 PkgError::new(
@@ -223,12 +239,15 @@ impl WorkspaceGraph {
             None => None,
         };
         let external = match &std_root {
-            Some(std_root) => load_std_crates(
-                std_root,
-                &mut crates,
-                &mut ident_to_name,
-                &mut canon_dir_to_name,
-            )?,
+            Some(std_root) => {
+                manifest_is_file(&std_root.join("Word.toml"))?;
+                load_std_crates(
+                    std_root,
+                    &mut crates,
+                    &mut ident_to_name,
+                    &mut canon_dir_to_name,
+                )?
+            }
             None => BTreeSet::new(),
         };
         let under_std = |spec: &CrateSpec| {
@@ -237,11 +256,6 @@ impl WorkspaceGraph {
             })
         };
 
-        // Resolve and validate all dependency edges in deterministic crate order.
-        let trusted: BTreeSet<String> = trusted_seals
-            .iter()
-            .map(|n| normalize_crate_ident(n))
-            .collect();
         for spec in crates.values() {
             if !spec.sealed_effects.is_empty() && !trusted.contains(&spec.ident) && !under_std(spec)
             {
@@ -534,7 +548,10 @@ pub fn std_crate_dirs(std_root: &Path) -> Result<BTreeMap<String, String>, PkgEr
     for entry in fs::read_dir(&crates_dir).map_err(fail)? {
         let entry = entry.map_err(fail)?;
         if let Some(name) = entry.file_name().to_str() {
-            if is_valid_crate_name(name) && entry.path().join("Word.toml").is_file() {
+            if is_valid_crate_name(name)
+                && entry.path().is_dir()
+                && manifest_is_file(&entry.path().join("Word.toml"))?
+            {
                 out.insert(normalize_crate_ident(name), name.to_string());
             }
         }
@@ -575,10 +592,9 @@ fn load_std_crates(
             };
             let dir = std_root.join("crates").join(dir_name);
             let mpath = dir.join("Word.toml");
-            let inside = fs::canonicalize(&dir).is_ok_and(|d| d.starts_with(std_root));
-            let pkg = ManifestFile::load(&mpath)?.package.filter(|p| {
-                inside && normalize_crate_ident(&p.name) == ident
-            });
+            let pkg = ManifestFile::load_in(&mpath, std_root)?
+                .package
+                .filter(|p| normalize_crate_ident(&p.name) == ident);
             let Some(pkg) = pkg else {
                 return Err(PkgError::new(
                     PkgErrorCode::DepMissing,
@@ -597,6 +613,28 @@ fn load_std_crates(
         }
     }
     Ok(loaded)
+}
+
+fn load_member_manifest(
+    path: &Path,
+    canon_root: &Path,
+    trusted: &BTreeSet<String>,
+) -> Result<ManifestFile, PkgError> {
+    let manifest = ManifestFile::load_in(path, canon_root)?;
+    if let Some(workspace) = &manifest.workspace {
+        for name in &workspace.trusted_seals {
+            if !trusted.contains(&normalize_crate_ident(name)) {
+                return Err(PkgError::new(
+                    PkgErrorCode::SealUntrusted,
+                    format!(
+                        "only the workspace root can grant `[workspace].trusted_seals` to '{name}'"
+                    ),
+                )
+                .with_file(path.display().to_string()));
+            }
+        }
+    }
+    Ok(manifest)
 }
 
 fn insert_crate_spec(
@@ -686,27 +724,9 @@ fn resolve_dep_dir_in_workspace(
     }
 
     let dep_dir = crate_root.join(rel_path);
-    if let Ok(canon) = fs::canonicalize(&dep_dir) {
-        if !canon.starts_with(canon_ws_root) {
-            return Err(PkgError::new(
-                PkgErrorCode::ManifestIo,
-                format!(
-                    "dependency '{}' of crate '{}' path '{}' resolves outside workspace root {}",
-                    dep_key,
-                    crate_name,
-                    rel_path.display(),
-                    canon_ws_root.display()
-                ),
-            )
-            .with_crate(crate_name)
-            .with_file(manifest_path.display().to_string())
-            .with_hint("keep all path dependencies inside the workspace root directory"));
-        }
-    }
-
     let dep_mpath = dep_dir.join("Word.toml");
-    if !dep_mpath.is_file() {
-        return Err(PkgError::new(
+    let missing = || {
+        PkgError::new(
             PkgErrorCode::DepMissing,
             format!(
                 "dependency '{}' of crate '{}' points to missing manifest {}",
@@ -722,39 +742,16 @@ fn resolve_dep_dir_in_workspace(
             dep_key,
             rel_path.display(),
             manifest_path.display()
-        )));
+        ))
+    };
+    if !dep_dir.is_dir() {
+        return Err(missing());
     }
-
-    let canon = fs::canonicalize(&dep_dir).map_err(|e| {
-        PkgError::new(
-            PkgErrorCode::ManifestIo,
-            format!(
-                "failed to canonicalize dependency '{}' path {}: {}",
-                dep_key,
-                dep_dir.display(),
-                e
-            ),
-        )
-        .with_crate(crate_name)
-        .with_file(manifest_path.display().to_string())
-    })?;
-
-    if !canon.starts_with(canon_ws_root) {
-        return Err(PkgError::new(
-            PkgErrorCode::ManifestIo,
-            format!(
-                "dependency '{}' of crate '{}' path '{}' resolves outside workspace root {}",
-                dep_key,
-                crate_name,
-                rel_path.display(),
-                canon_ws_root.display()
-            ),
-        )
-        .with_crate(crate_name)
-        .with_file(manifest_path.display().to_string())
-        .with_hint("keep all path dependencies inside the workspace root directory"));
+    let canon = canonical_in_workspace(&dep_dir, canon_ws_root, "dependency", manifest_path)
+        .map_err(|e| e.with_crate(crate_name))?;
+    if !manifest_is_file(&dep_mpath)? {
+        return Err(missing());
     }
-
     Ok((dep_dir, canon))
 }
 
@@ -838,77 +835,93 @@ fn kahn_topological_sort(crates: &BTreeMap<String, CrateSpec>) -> Result<Vec<Str
         return Ok(order);
     }
 
-    // Cycle detected: find deterministic exact cycle path over remaining nodes.
-    let done: BTreeSet<&str> = order.iter().map(String::as_str).collect();
-    let cycle_path = find_cycle_path(crates, &done);
+    let cycle_path = find_cycle_path(crates, &in_degree);
     let cycle_str = cycle_path.join(" -> ");
-    let first_crate = cycle_path.first().cloned();
     let mut err = PkgError::new(
         PkgErrorCode::Cycle,
         format!("cyclic crate dependency detected: {}", cycle_str),
     )
     .with_hint("break the dependency cycle by extracting shared types into a lower-level crate");
-    if let Some(c) = first_crate {
-        if let Some(spec) = crates.get(&c) {
-            err = err
-                .with_crate(&c)
-                .with_file(spec.manifest_path.display().to_string());
-        }
+    if let Some(&first) = cycle_path.first() {
+        err = err
+            .with_crate(first)
+            .with_file(crates[first].manifest_path.display().to_string());
     }
     Err(err)
 }
 
-fn find_cycle_path(crates: &BTreeMap<String, CrateSpec>, done: &BTreeSet<&str>) -> Vec<String> {
-    let mut state: BTreeMap<&str, u8> = BTreeMap::new(); // 0=unvisited, 1=visiting, 2=visited
-    let mut stack: Vec<String> = Vec::new();
-
-    for name in crates.keys() {
-        if done.contains(name.as_str()) {
-            continue;
+fn find_cycle_path<'a>(
+    crates: &'a BTreeMap<String, CrateSpec>,
+    remaining_deps: &BTreeMap<String, usize>,
+) -> Vec<&'a str> {
+    let unresolved = |name: &&String| remaining_deps[*name] != 0;
+    let mut next = crates.keys().find(unresolved);
+    let mut positions = BTreeMap::new();
+    let mut stack = Vec::new();
+    while let Some(name) = next {
+        let previous = positions.insert(name.as_str(), stack.len());
+        stack.push(name.as_str());
+        if let Some(start) = previous {
+            return stack.split_off(start);
         }
-        if *state.get(name.as_str()).unwrap_or(&0) == 0 {
-            if let Some(cycle) = dfs_cycle(name, crates, done, &mut state, &mut stack) {
-                return cycle;
-            }
-        }
+        next = crates[name].deps.iter().find(unresolved);
     }
     Vec::new()
 }
 
-fn dfs_cycle<'a>(
-    node: &'a str,
-    crates: &'a BTreeMap<String, CrateSpec>,
-    done: &BTreeSet<&str>,
-    state: &mut BTreeMap<&'a str, u8>,
-    stack: &mut Vec<String>,
-) -> Option<Vec<String>> {
-    state.insert(node, 1);
-    stack.push(node.to_string());
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if let Some(spec) = crates.get(node) {
-        for dep in &spec.deps {
-            if done.contains(dep.as_str()) {
-                continue;
-            }
-            match *state.get(dep.as_str()).unwrap_or(&0) {
-                1 => {
-                    if let Some(pos) = stack.iter().position(|x| x == dep) {
-                        let mut cycle = stack[pos..].to_vec();
-                        cycle.push(dep.clone());
-                        return Some(cycle);
-                    }
-                }
-                0 => {
-                    if let Some(found) = dfs_cycle(dep, crates, done, state, stack) {
-                        return Some(found);
-                    }
-                }
-                _ => {}
-            }
-        }
+    fn node(name: String, deps: BTreeSet<String>) -> (String, CrateSpec) {
+        let spec = CrateSpec {
+            ident: name.clone(),
+            root_dir: PathBuf::from(&name),
+            manifest_path: Path::new(&name).join("Word.toml"),
+            name: name.clone(),
+            kind: CrateKind::Lib,
+            entry: None,
+            targets: None,
+            allowed_effects: None,
+            deps,
+            dep_specs: BTreeMap::new(),
+            sealed_effects: BTreeSet::new(),
+            target_entries: BTreeMap::new(),
+        };
+        (name, spec)
     }
 
-    stack.pop();
-    state.insert(node, 2);
-    None
+    #[test]
+    fn reports_first_complete_cycle_at_any_depth() {
+        for count in [1, 3, 20_000, 100_000] {
+            let mut crates = BTreeMap::from([
+                node(
+                    "a".into(),
+                    BTreeSet::from(["b".into(), "c0".into(), "d".into()]),
+                ),
+                node("b".into(), BTreeSet::new()),
+                node("d".into(), BTreeSet::from(["d".into()])),
+            ]);
+            crates.extend((0..count).map(|i| {
+                node(
+                    format!("c{i}"),
+                    BTreeSet::from([format!("c{}", (i + 1) % count)]),
+                )
+            }));
+            let err = kahn_topological_sort(&crates).unwrap_err();
+            assert_eq!(err.code, PkgErrorCode::Cycle);
+            assert_eq!(err.crate_name.as_deref(), Some("c0"));
+            assert_eq!(
+                err.file,
+                Some(crates["c0"].manifest_path.display().to_string())
+            );
+            let path = err
+                .message
+                .strip_prefix("cyclic crate dependency detected: ")
+                .unwrap();
+            assert!(path
+                .split(" -> ")
+                .eq((0..=count).map(|i| format!("c{}", i % count))));
+        }
+    }
 }

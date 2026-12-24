@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Span {
@@ -924,6 +925,9 @@ impl Expr {
 const DROP_WALK_DEPTH: usize = 64;
 const DROP_WALK_TYPE_NODES: usize = 256;
 
+#[cfg(test)]
+mod drop_tests;
+
 fn fits_budget(ty: &Type, budget: &mut usize) -> bool {
     let Some(left) = budget.checked_sub(1) else {
         return false;
@@ -943,9 +947,50 @@ struct TypeShape {
 }
 
 #[derive(Debug, Clone, Default)]
+struct NamedShapes {
+    definitions: Vec<TypeShape>,
+    struct_kind: OnceLock<DropKind>,
+    enum_kind: OnceLock<DropKind>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DropMemo<T>(Arc<RwLock<HashMap<Type, T>>>);
+
+impl<T: Clone> DropMemo<T> {
+    fn query(&self, ty: &Type, overflow: T, compute: impl FnOnce() -> T) -> T {
+        if !fits_budget(ty, &mut { DROP_WALK_TYPE_NODES }) {
+            return overflow;
+        }
+        if let Some(result) = self.0.read().unwrap().get(ty) {
+            return result.clone();
+        }
+        let result = compute();
+        self.0.write().unwrap().insert(ty.clone(), result.clone());
+        result
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum DropKind {
+    #[default]
+    Copy,
+    Linear,
+    Drop,
+}
+
+#[derive(Default)]
+struct DropWalk<'a> {
+    seen: HashSet<Type>,
+    kind: DropKind,
+    effects: Option<&'a mut BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct DropInfo {
     drops: HashMap<String, DropDecl>,
-    shapes: HashMap<String, Vec<TypeShape>>,
+    shapes: HashMap<String, NamedShapes>,
+    instance_kinds: DropMemo<DropKind>,
+    effects: DropMemo<BTreeSet<String>>,
 }
 
 fn registry_keys(crate_name: &str, name: &str) -> Vec<String> {
@@ -1005,7 +1050,8 @@ impl DropInfo {
 
     fn add_shape(&mut self, crate_name: &str, name: &str, params: &[String], members: Vec<Type>) {
         for key in registry_keys(crate_name, name) {
-            self.shapes.entry(key).or_default().push(TypeShape {
+            let entry = self.shapes.entry(key).or_default();
+            entry.definitions.push(TypeShape {
                 type_params: params.to_vec(),
                 members: members.clone(),
             });
@@ -1016,105 +1062,92 @@ impl DropInfo {
         self.drops.get(name)
     }
 
-    pub fn effects(&self, ty: &Type) -> std::collections::BTreeSet<String> {
-        let mut out = std::collections::BTreeSet::new();
-        let mut seen = HashSet::new();
-        self.collect_effects(ty, &mut seen, 0, &mut out);
-        out
-    }
-
-    fn collect_effects(
-        &self,
-        ty: &Type,
-        seen: &mut HashSet<Type>,
-        depth: usize,
-        out: &mut std::collections::BTreeSet<String>,
-    ) {
-        if depth > DROP_WALK_DEPTH || !fits_budget(ty, &mut { DROP_WALK_TYPE_NODES }) {
-            return;
-        }
-        if !seen.insert(ty.clone()) {
-            return;
-        }
-        match ty {
-            Type::Array(e, _) | Type::NamedArray(e, _) => {
-                self.collect_effects(e, seen, depth + 1, out);
-            }
-            Type::Struct(n) | Type::Enum(n) => {
-                if let Some(d) = self.drops.get(n) {
-                    out.extend(d.effects.iter().cloned());
-                }
-                if let Some(shapes) = self.shapes.get(n) {
-                    for shape in shapes {
-                        for m in &shape.members {
-                            self.collect_effects(m, seen, depth + 1, out);
-                        }
-                    }
-                }
-            }
-            Type::Generic { name, args } => {
-                if let Some(d) = self.drops.get(name) {
-                    out.extend(d.effects.iter().cloned());
-                }
-                for a in args {
-                    self.collect_effects(a, seen, depth + 1, out);
-                }
-                if let Some(shapes) = self.shapes.get(name) {
-                    for shape in shapes {
-                        for m in &shape.members {
-                            let member = substitute(m, &shape.type_params, args);
-                            self.collect_effects(&member, seen, depth + 1, out);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+    pub fn effects(&self, ty: &Type) -> BTreeSet<String> {
+        self.effects.query(ty, BTreeSet::new(), || {
+            let mut out = BTreeSet::new();
+            let mut walk = DropWalk {
+                effects: Some(&mut out),
+                ..DropWalk::default()
+            };
+            self.walk(ty, 0, &mut walk);
+            out
+        })
     }
 
     pub fn needs_drop(&self, ty: &Type) -> bool {
-        let has_decl = |t: &Type| match t {
-            Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
-                self.drops.contains_key(n)
-            }
-            _ => false,
-        };
-        self.reaches(ty, &has_decl, &mut HashSet::new(), 0)
+        self.kind(ty) == DropKind::Drop
     }
 
     pub fn is_move_only(&self, ty: &Type) -> bool {
-        self.needs_drop(ty) || self.reaches(ty, &Type::is_linear, &mut HashSet::new(), 0)
+        self.kind(ty) != DropKind::Copy
     }
 
-    fn reaches(
-        &self,
-        ty: &Type,
-        found: &dyn Fn(&Type) -> bool,
-        seen: &mut HashSet<Type>,
-        depth: usize,
-    ) -> bool {
-        if found(ty)
-            || depth > DROP_WALK_DEPTH
-            || !fits_budget(ty, &mut { DROP_WALK_TYPE_NODES })
-        {
-            return true;
+    fn kind(&self, ty: &Type) -> DropKind {
+        let compute = || {
+            let mut walk = DropWalk::default();
+            self.walk(ty, 0, &mut walk);
+            walk.kind
+        };
+        let named = match ty {
+            Type::Struct(n) => self.shapes.get(n).map(|entry| &entry.struct_kind),
+            Type::Enum(n) => self.shapes.get(n).map(|entry| &entry.enum_kind),
+            Type::Array(..) | Type::NamedArray(..) | Type::Slice(_) | Type::Generic { .. } => None,
+            _ if ty.is_linear() => return DropKind::Linear,
+            _ => return DropKind::Copy,
+        };
+        match named {
+            Some(kind) => *kind.get_or_init(compute),
+            None => self.instance_kinds.query(ty, DropKind::Drop, compute),
         }
-        if !seen.insert(ty.clone()) {
-            return false;
+    }
+
+    fn walk(&self, ty: &Type, depth: usize, walk: &mut DropWalk<'_>) {
+        #[cfg(test)]
+        drop_tests::VISITS.with(|n| n.set(n.get() + 1));
+        if depth > DROP_WALK_DEPTH || !fits_budget(ty, &mut { DROP_WALK_TYPE_NODES }) {
+            walk.kind = DropKind::Drop;
+            return;
+        }
+        if !walk.seen.insert(ty.clone()) {
+            return;
+        }
+        if walk.effects.is_none() && ty.is_linear() {
+            walk.kind = DropKind::Linear;
         }
         let (name, args): (&str, &[Type]) = match ty {
-            Type::Array(e, _) | Type::NamedArray(e, _) => {
-                return self.reaches(e, found, seen, depth + 1)
-            }
+            Type::Array(e, _) | Type::NamedArray(e, _) => return self.walk(e, depth + 1, walk),
             Type::Struct(n) | Type::Enum(n) => (n, &[]),
             Type::Generic { name, args } => (name, args),
-            _ => return false,
+            _ => return,
         };
-        self.shapes.get(name).into_iter().flatten().any(|shape| {
-            shape.members.iter().any(|m| {
-                let member = substitute(m, &shape.type_params, args);
-                self.reaches(&member, found, seen, depth + 1)
-            })
-        })
+        if let Some(decl) = self.drops.get(name) {
+            if let Some(out) = &mut walk.effects {
+                out.extend(decl.effects.iter().cloned());
+            } else {
+                walk.kind = DropKind::Drop;
+                return;
+            }
+        }
+        if walk.effects.is_some() {
+            for arg in args {
+                self.walk(arg, depth + 1, walk);
+            }
+        }
+        let Some(entry) = self.shapes.get(name) else {
+            return;
+        };
+        for shape in &entry.definitions {
+            for member in &shape.members {
+                if args.is_empty() || shape.type_params.is_empty() {
+                    self.walk(member, depth + 1, walk);
+                } else {
+                    let member = substitute(member, &shape.type_params, args);
+                    self.walk(&member, depth + 1, walk);
+                }
+                if walk.effects.is_none() && walk.kind == DropKind::Drop {
+                    return;
+                }
+            }
+        }
     }
 }

@@ -16,904 +16,10 @@ use crate::json::{
 use crate::link;
 use crate::load;
 use crate::single;
+use crate::source;
+use crate::units::{declarations, three_way_merge_word_source};
 use crate::ws::{default_jobs, verify_workspace_crates, ALL_TARGETS, ALL_TARGETS_LIST};
 use crate::{load_program_with_imports, LoadError};
-
-fn next_char_offset(src: &str, i: usize) -> usize {
-    if i >= src.len() {
-        src.len()
-    } else {
-        i + src[i..].chars().next().map_or(1, char::len_utf8)
-    }
-}
-
-/// Advances past `//` line comments, `/* ... */` block comments, `"""..."""` multiline strings,
-/// `"..."` strings, and `'...'` char literals.
-fn skip_non_code(bytes: &[u8], i: usize) -> usize {
-    if i >= bytes.len() {
-        return i;
-    }
-    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-        let mut j = i + 2;
-        while j < bytes.len() && bytes[j] != b'\n' {
-            j += 1;
-        }
-        return j;
-    }
-    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-        let mut j = i + 2;
-        while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
-            j += 1;
-        }
-        return if j + 1 < bytes.len() {
-            j + 2
-        } else {
-            bytes.len()
-        };
-    }
-    if bytes[i] == b'"'
-        && i + 2 < bytes.len()
-        && bytes[i + 1] == b'"'
-        && bytes[i + 2] == b'"'
-    {
-        let mut j = i + 3;
-        while j < bytes.len() {
-            if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                j += 2;
-                continue;
-            }
-            if bytes[j] == b'"'
-                && j + 2 < bytes.len()
-                && bytes[j + 1] == b'"'
-                && bytes[j + 2] == b'"'
-            {
-                return j + 3;
-            }
-            j += 1;
-        }
-        return j;
-    }
-    if bytes[i] == b'"' || bytes[i] == b'\'' {
-        let quote = bytes[i];
-        let mut j = i + 1;
-        while j < bytes.len() {
-            if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                j += 2;
-                continue;
-            }
-            if bytes[j] == quote {
-                return j + 1;
-            }
-            j += 1;
-        }
-        return j;
-    }
-    i
-}
-
-/// Skips ASCII whitespace, `//` line comments, and `/* ... */` block comments.
-fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 < bytes.len() {
-                i += 2;
-            } else {
-                i = bytes.len();
-            }
-            continue;
-        }
-        break;
-    }
-    i
-}
-
-fn starts_with_word_kw(s: &str, kw: &str) -> bool {
-    if let Some(rest) = s.strip_prefix(kw) {
-        rest.is_empty()
-            || !rest
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_alphanumeric() || c == '_')
-                .unwrap_or(false)
-    } else {
-        false
-    }
-}
-
-fn parse_ident(s: &str) -> String {
-    s.chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect()
-}
-
-fn is_top_level_decl_start(src: &str, pos: usize) -> bool {
-    if pos >= src.len() || !src.is_char_boundary(pos) {
-        return false;
-    }
-    let bytes = src.as_bytes();
-    let rem = &src[pos..];
-    if starts_with_word_kw(rem, "pub") {
-        let next = skip_ws_and_comments(bytes, pos + 3);
-        return next > pos + 3 && is_top_level_decl_start_after_pub(src, next);
-    }
-    is_top_level_decl_start_after_pub(src, pos)
-}
-
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
-}
-
-fn scan_ident_end(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-        i += 1;
-    }
-    i
-}
-
-fn is_top_level_decl_start_after_pub(src: &str, pos: usize) -> bool {
-    if pos >= src.len() || !src.is_char_boundary(pos) {
-        return false;
-    }
-    let bytes = src.as_bytes();
-    let rem = &src[pos..];
-    if starts_with_word_kw(rem, "opaque") {
-        let next = skip_ws_and_comments(bytes, pos + 6);
-        return next > pos + 6
-            && next < src.len()
-            && starts_with_word_kw(&src[next..], "struct");
-    }
-    if starts_with_word_kw(rem, "extern") {
-        let next = skip_ws_and_comments(bytes, pos + 6);
-        return next > pos + 6
-            && next < src.len()
-            && (bytes[next] == b'"' || starts_with_word_kw(&src[next..], "fn"));
-    }
-    if starts_with_word_kw(rem, "drop") {
-        let next = skip_ws_and_comments(bytes, pos + 4);
-        if next <= pos + 4 || next >= src.len() {
-            return false;
-        }
-        if bytes[next] == b'<' {
-            return true;
-        }
-        if !is_ident_start(bytes[next]) {
-            return false;
-        }
-        let id_end = scan_ident_end(bytes, next);
-        if &src[next..id_end] == "as" {
-            return false;
-        }
-        let after = skip_ws_and_comments(bytes, id_end);
-        return after < src.len() && matches!(bytes[after], b'(' | b'<');
-    }
-    if starts_with_word_kw(rem, "iface") {
-        let next = skip_ws_and_comments(bytes, pos + 5);
-        if next <= pos + 5 || next >= src.len() || !is_ident_start(bytes[next]) {
-            return false;
-        }
-        let id_end = scan_ident_end(bytes, next);
-        if &src[next..id_end] == "as" {
-            return false;
-        }
-        let after = skip_ws_and_comments(bytes, id_end);
-        return after < src.len() && matches!(bytes[after], b'{' | b'<');
-    }
-    if starts_with_word_kw(rem, "impl") {
-        let next = skip_ws_and_comments(bytes, pos + 4);
-        if next <= pos + 4 || next >= src.len() {
-            return false;
-        }
-        if matches!(bytes[next], b'<' | b'[') {
-            return true;
-        }
-        if !is_ident_start(bytes[next]) {
-            return false;
-        }
-        let id_end = scan_ident_end(bytes, next);
-        if &src[next..id_end] == "as" {
-            return false;
-        }
-        let after = skip_ws_and_comments(bytes, id_end);
-        if after >= src.len() {
-            return false;
-        }
-        return matches!(bytes[after], b'{' | b'<')
-            || src[after..].starts_with("::")
-            || starts_with_word_kw(&src[after..], "for")
-            || starts_with_word_kw(&src[after..], "where");
-    }
-    starts_with_word_kw(rem, "fn")
-        || starts_with_word_kw(rem, "struct")
-        || starts_with_word_kw(rem, "enum")
-        || starts_with_word_kw(rem, "const")
-        || starts_with_word_kw(rem, "resource")
-        || starts_with_word_kw(rem, "type")
-        || starts_with_word_kw(rem, "use")
-        || starts_with_word_kw(rem, "import")
-}
-
-fn scan_statement_end(src: &str, start: usize, kw_len: usize) -> usize {
-    let bytes = src.as_bytes();
-    let mut j = (start + kw_len).min(bytes.len());
-    let mut paren = 0i32;
-    let mut bracket = 0i32;
-    let mut brace = 0i32;
-    let mut last_code = j;
-    while j < bytes.len() {
-        let sk = skip_non_code(bytes, j);
-        if sk != j {
-            let is_lit = matches!(bytes[j], b'"' | b'\'');
-            j = sk;
-            if is_lit {
-                last_code = j;
-            }
-            continue;
-        }
-        if bytes[j].is_ascii_whitespace() {
-            j += 1;
-            continue;
-        }
-        if paren <= 0 && bracket <= 0 && brace <= 0 {
-            if bytes[j] == b';' {
-                return j + 1;
-            }
-            if is_top_level_decl_start(src, j) {
-                return last_code;
-            }
-        }
-        match bytes[j] {
-            b'(' => paren += 1,
-            b')' => paren -= 1,
-            b'[' => bracket += 1,
-            b']' => bracket -= 1,
-            b'{' => brace += 1,
-            b'}' => brace -= 1,
-            _ => {}
-        }
-        j = next_char_offset(src, j);
-        last_code = j;
-    }
-    last_code
-}
-
-fn scan_item_end(src: &str, start: usize) -> usize {
-    let bytes = src.as_bytes();
-    let mut j = start;
-    let mut depth = 0i32;
-    let mut paren = 0i32;
-    let mut seen_body = false;
-    while j < bytes.len() {
-        let sk = skip_non_code(bytes, j);
-        if sk != j {
-            j = sk;
-            continue;
-        }
-        match bytes[j] {
-            b'(' | b'[' => paren += 1,
-            b')' | b']' => paren -= 1,
-            b';' if depth == 0 && paren <= 0 => return j + 1,
-            b'{' => {
-                depth += 1;
-                seen_body = true;
-            }
-            b'}' => {
-                depth -= 1;
-                if seen_body && depth == 0 {
-                    let after_pos = skip_ws_and_comments(bytes, j + 1);
-                    let after = &src[after_pos..];
-                    if after.starts_with('{')
-                        || starts_with_word_kw(after, "req")
-                        || starts_with_word_kw(after, "ens")
-                        || starts_with_word_kw(after, "eff")
-                        || starts_with_word_kw(after, "dec")
-                        || starts_with_word_kw(after, "decreases")
-                        || starts_with_word_kw(after, "where")
-                        || after.starts_with(',')
-                        || after.starts_with(')')
-                        || after.starts_with("->")
-                        || after.starts_with(':')
-                        || after.starts_with(';')
-                    {
-                        seen_body = false;
-                    } else {
-                        return j + 1;
-                    }
-                }
-            }
-            _ => {}
-        }
-        j = next_char_offset(src, j);
-    }
-    bytes.len()
-}
-
-fn extract_impl_method_names(src: &str, open_brace: usize, end: usize) -> Vec<String> {
-    let bytes = src.as_bytes();
-    let limit = end.min(bytes.len());
-    let mut j = open_brace;
-    let mut depth = 0i32;
-    let mut methods = BTreeSet::new();
-    while j < limit {
-        let sk = skip_non_code(bytes, j);
-        if sk != j {
-            j = sk;
-            continue;
-        }
-        if bytes[j].is_ascii_whitespace() {
-            j += 1;
-            continue;
-        }
-        if bytes[j] == b'{' {
-            depth += 1;
-            j += 1;
-            continue;
-        }
-        if bytes[j] == b'}' {
-            depth -= 1;
-            j += 1;
-            continue;
-        }
-        if depth == 1 && starts_with_word_kw(&src[j..limit], "fn") {
-            let name_pos = skip_ws_and_comments(bytes, j + 2);
-            if name_pos < limit {
-                let name = parse_ident(&src[name_pos..limit]);
-                if !name.is_empty() {
-                    methods.insert(name);
-                }
-            }
-            j += 2;
-            continue;
-        }
-        j = next_char_offset(src, j);
-    }
-    methods.into_iter().collect()
-}
-
-fn extern_decl_unit(src: &str, start: usize, extern_pos: usize, blocks: &mut usize) -> (String, usize) {
-    let bytes = src.as_bytes();
-    let abi_start = skip_ws_and_comments(bytes, extern_pos + "extern".len());
-    let after_abi = if abi_start < bytes.len() && bytes[abi_start] == b'"' {
-        skip_ws_and_comments(bytes, skip_non_code(bytes, abi_start))
-    } else {
-        abi_start
-    };
-    let rest = &src[after_abi..];
-    if rest.starts_with('{') {
-        let mut j = after_abi;
-        let mut depth = 0i32;
-        while j < bytes.len() {
-            let sk = skip_non_code(bytes, j);
-            if sk != j {
-                j = sk;
-                continue;
-            }
-            if bytes[j] == b'{' {
-                depth += 1;
-            } else if bytes[j] == b'}' {
-                depth -= 1;
-                if depth == 0 {
-                    j += 1;
-                    break;
-                }
-            }
-            j = next_char_offset(src, j);
-        }
-        let key = format!("extern:block#{}", *blocks);
-        *blocks += 1;
-        return (key, j);
-    }
-    let name_pos = if starts_with_word_kw(rest, "fn") {
-        skip_ws_and_comments(bytes, after_abi + 2)
-    } else {
-        after_abi
-    };
-    let name = parse_ident(&src[name_pos..]);
-    let end = scan_item_end(src, start);
-    let is_definition = src[..end].ends_with('}');
-    let kind = if is_definition { "fn" } else { "extern" };
-    (format!("{}:{}", kind, name), end)
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ExtractedDecls {
-    pub decls: BTreeMap<String, String>,
-    pub spans: BTreeMap<String, (usize, usize)>,
-    pub headers: BTreeSet<String>,
-    pub header_spans: Vec<(String, usize, usize)>,
-}
-
-fn decl_start_with_indent(bytes: &[u8], k: usize) -> usize {
-    let mut s = k;
-    while s > 0 && (bytes[s - 1] == b' ' || bytes[s - 1] == b'\t') {
-        s -= 1;
-    }
-    if s == 0 || bytes[s - 1] == b'\n' {
-        s
-    } else {
-        k
-    }
-}
-
-pub fn extract_all_decls(src: &str) -> ExtractedDecls {
-    let mut out = ExtractedDecls::default();
-    let bytes = src.as_bytes();
-    let mut i = 0usize;
-    let mut extern_blocks = 0usize;
-
-    while i < bytes.len() {
-        i = skip_ws_and_comments(bytes, i);
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i] == b';' {
-            i += 1;
-            continue;
-        }
-        let sk = skip_non_code(bytes, i);
-        if sk != i {
-            i = sk;
-            continue;
-        }
-
-        let k = i;
-        let item_start = decl_start_with_indent(bytes, k);
-        let slice = &src[k..];
-
-        if starts_with_word_kw(slice, "use") || starts_with_word_kw(slice, "import") {
-            let kw_len = if starts_with_word_kw(slice, "use") { 3 } else { 6 };
-            let end = scan_statement_end(src, k, kw_len);
-            let line = src[item_start..end].trim().to_string();
-            if !line.is_empty() {
-                out.headers.insert(line.clone());
-                out.header_spans.push((line, item_start, end));
-            }
-            i = end.max(k + kw_len);
-            continue;
-        }
-
-        let after_pub_pos = if starts_with_word_kw(slice, "pub") {
-            let p = skip_ws_and_comments(bytes, k + 3);
-            if p > k + 3 && p < bytes.len() {
-                p
-            } else {
-                k
-            }
-        } else {
-            k
-        };
-        let after_pub = &src[after_pub_pos..];
-
-        if starts_with_word_kw(after_pub, "extern") {
-            let (key, end) = extern_decl_unit(src, k, after_pub_pos, &mut extern_blocks);
-            out.decls.insert(key.clone(), src[item_start..end].to_string());
-            out.spans.insert(key, (item_start, end));
-            i = end.max(after_pub_pos + 6);
-            continue;
-        }
-
-        if starts_with_word_kw(after_pub, "drop") {
-            let mut p = skip_ws_and_comments(bytes, after_pub_pos + 4);
-            if p < bytes.len() && bytes[p] == b'<' {
-                let mut d = 0usize;
-                while p < bytes.len() {
-                    if bytes[p] == b'<' {
-                        d += 1;
-                    } else if bytes[p] == b'>' {
-                        d -= 1;
-                        if d == 0 {
-                            p += 1;
-                            break;
-                        }
-                    }
-                    p = next_char_offset(src, p);
-                }
-                p = skip_ws_and_comments(bytes, p);
-            }
-            let name = parse_ident(&src[p..]);
-            if !name.is_empty() {
-                let end = scan_item_end(src, k);
-                let key = format!("drop:{}", name);
-                out.decls.insert(key.clone(), src[item_start..end].to_string());
-                out.spans.insert(key, (item_start, end));
-                i = end.max(p + name.len());
-                continue;
-            }
-        }
-
-        if starts_with_word_kw(after_pub, "impl") {
-            let mut j = k;
-            let mut depth = 0i32;
-            let mut started = false;
-            let mut header_end = k;
-            let mut end = bytes.len();
-            while j < bytes.len() {
-                let sk3 = skip_non_code(bytes, j);
-                if sk3 != j {
-                    j = sk3;
-                    continue;
-                }
-                if bytes[j] == b'{' {
-                    if !started {
-                        header_end = j;
-                    }
-                    depth += 1;
-                    started = true;
-                } else if bytes[j] == b'}' {
-                    depth -= 1;
-                    if started && depth == 0 {
-                        end = j + 1;
-                        break;
-                    }
-                }
-                j = next_char_offset(src, j);
-            }
-            let norm_header = src[k..header_end]
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let methods = if started {
-                extract_impl_method_names(src, header_end, end)
-            } else {
-                Vec::new()
-            };
-            let base_key = if methods.is_empty() {
-                format!("impl:{}", norm_header)
-            } else {
-                format!("impl:{}::{}", norm_header, methods.join(","))
-            };
-            let mut key = base_key;
-            if out.decls.contains_key(&key) {
-                let mut n = 2usize;
-                while out.decls.contains_key(&format!("{}#{}", key, n)) {
-                    n += 1;
-                }
-                key = format!("{}#{}", key, n);
-            }
-            out.decls.insert(key.clone(), src[item_start..end].to_string());
-            out.spans.insert(key, (item_start, end));
-            i = end.max(after_pub_pos + 4);
-            continue;
-        }
-
-        let after_opaque_pos = if starts_with_word_kw(after_pub, "opaque") {
-            let p = skip_ws_and_comments(bytes, after_pub_pos + 6);
-            if p > after_pub_pos + 6 && p < bytes.len() && starts_with_word_kw(&src[p..], "struct")
-            {
-                p
-            } else {
-                after_pub_pos
-            }
-        } else {
-            after_pub_pos
-        };
-        let after_opaque = &src[after_opaque_pos..];
-
-        if starts_with_word_kw(after_pub, "fn") {
-            let name_pos = skip_ws_and_comments(bytes, after_pub_pos + 2);
-            let name = if name_pos > after_pub_pos + 2 && name_pos < bytes.len() {
-                parse_ident(&src[name_pos..])
-            } else {
-                String::new()
-            };
-            if !name.is_empty() {
-                let end = scan_item_end(src, k);
-                let key = format!("fn:{}", name);
-                out.decls.insert(key.clone(), src[item_start..end].to_string());
-                out.spans.insert(key, (item_start, end));
-                i = end.max(name_pos + name.len());
-                continue;
-            }
-        } else if let Some((kind_tag, kw_pos, kw_len)) = if starts_with_word_kw(after_opaque, "struct") {
-            Some(("struct", after_opaque_pos, 6usize))
-        } else if starts_with_word_kw(after_pub, "enum") {
-            Some(("enum", after_pub_pos, 4usize))
-        } else if starts_with_word_kw(after_pub, "iface") {
-            Some(("iface", after_pub_pos, 5usize))
-        } else {
-            None
-        } {
-            let name_pos = skip_ws_and_comments(bytes, kw_pos + kw_len);
-            let name = if name_pos > kw_pos + kw_len && name_pos < bytes.len() {
-                parse_ident(&src[name_pos..])
-            } else {
-                String::new()
-            };
-            if !name.is_empty() {
-                let mut j = k;
-                let mut depth = 0i32;
-                let mut started = false;
-                let mut end = bytes.len();
-                while j < bytes.len() {
-                    let sk3 = skip_non_code(bytes, j);
-                    if sk3 != j {
-                        j = sk3;
-                        continue;
-                    }
-                    if bytes[j] == b'{' {
-                        depth += 1;
-                        started = true;
-                    } else if bytes[j] == b'}' {
-                        depth -= 1;
-                        if started && depth == 0 {
-                            end = j + 1;
-                            break;
-                        }
-                    }
-                    j = next_char_offset(src, j);
-                }
-                if kind_tag == "struct" {
-                    let mut p = skip_ws_and_comments(bytes, end);
-                    while p < bytes.len()
-                        && (starts_with_word_kw(&src[p..], "inv")
-                            || starts_with_word_kw(&src[p..], "model"))
-                    {
-                        let kw_len2 = if starts_with_word_kw(&src[p..], "inv") {
-                            3
-                        } else {
-                            5
-                        };
-                        let mut q = p + kw_len2;
-                        let mut d_paren = 0i32;
-                        let mut d_brace = 0i32;
-                        let mut last_code = q;
-                        while q < bytes.len() {
-                            let sk3 = skip_non_code(bytes, q);
-                            if sk3 != q {
-                                let is_lit = matches!(bytes[q], b'"' | b'\'');
-                                q = sk3;
-                                if is_lit {
-                                    last_code = q;
-                                }
-                                continue;
-                            }
-                            if bytes[q].is_ascii_whitespace() {
-                                q += 1;
-                                continue;
-                            }
-                            if d_paren == 0 && d_brace == 0 {
-                                let rem = &src[q..];
-                                let is_next_clause = starts_with_word_kw(rem, "inv")
-                                    || starts_with_word_kw(rem, "model");
-                                if is_next_clause || is_top_level_decl_start(src, q) {
-                                    break;
-                                }
-                            }
-                            match bytes[q] {
-                                b'(' | b'[' => d_paren += 1,
-                                b')' | b']' => d_paren = (d_paren - 1).max(0),
-                                b'{' => d_brace += 1,
-                                b'}' => d_brace = (d_brace - 1).max(0),
-                                _ => {}
-                            }
-                            q = next_char_offset(src, q);
-                            last_code = q;
-                        }
-                        end = last_code;
-                        p = skip_ws_and_comments(bytes, end);
-                    }
-                }
-                let key = format!("{}:{}", kind_tag, name);
-                out.decls.insert(key.clone(), src[item_start..end].to_string());
-                out.spans.insert(key, (item_start, end));
-                i = end.max(name_pos + name.len());
-                continue;
-            }
-        } else if let Some((kind_tag, kw_len)) = if starts_with_word_kw(after_pub, "const") {
-            Some(("const", 5usize))
-        } else if starts_with_word_kw(after_pub, "resource") {
-            Some(("resource", 8usize))
-        } else if starts_with_word_kw(after_pub, "type") {
-            Some(("type", 4usize))
-        } else {
-            None
-        } {
-            let name_pos = skip_ws_and_comments(bytes, after_pub_pos + kw_len);
-            let name = if name_pos > after_pub_pos + kw_len && name_pos < bytes.len() {
-                parse_ident(&src[name_pos..])
-            } else {
-                String::new()
-            };
-            if !name.is_empty() {
-                let end = scan_statement_end(src, after_pub_pos, kw_len);
-                let key = format!("{}:{}", kind_tag, name);
-                out.decls.insert(key.clone(), src[item_start..end].to_string());
-                out.spans.insert(key, (item_start, end));
-                i = end.max(name_pos + name.len());
-                continue;
-            }
-        }
-
-        i = next_char_offset(src, i);
-    }
-
-    out
-}
-
-fn decl_symbol_label(key: &str) -> &str {
-    if let Some(name) = key.strip_prefix("fn:") {
-        name
-    } else {
-        key
-    }
-}
-
-pub struct WordSourceMergeResult {
-    pub merged: String,
-    pub conflicts: Vec<String>,
-}
-
-pub fn three_way_merge_word_source(
-    base_src: &str,
-    a_src: &str,
-    b_src: &str,
-) -> WordSourceMergeResult {
-    let ext_base = extract_all_decls(base_src);
-    let ext_a = extract_all_decls(a_src);
-    let ext_b = extract_all_decls(b_src);
-
-    let mut all_keys: BTreeSet<String> = BTreeSet::new();
-    for k in ext_base
-        .decls
-        .keys()
-        .chain(ext_a.decls.keys())
-        .chain(ext_b.decls.keys())
-    {
-        all_keys.insert(k.clone());
-    }
-
-    let mut a_changed = Vec::new();
-    let mut b_changed = Vec::new();
-    let mut conflicts = Vec::new();
-
-    for key in &all_keys {
-        let vb = ext_base.decls.get(key);
-        let va = ext_a.decls.get(key);
-        let vbb = ext_b.decls.get(key);
-        let a_mod = va != vb;
-        let b_mod = vbb != vb;
-        if a_mod && b_mod && va != vbb {
-            conflicts.push(decl_symbol_label(key).to_string());
-        } else if a_mod {
-            a_changed.push(key.clone());
-        } else if b_mod {
-            b_changed.push(key.clone());
-        }
-    }
-
-    let mut merged_src = base_src.to_string();
-
-    if conflicts.is_empty() {
-        let mut added_headers: BTreeSet<String> = BTreeSet::new();
-        let mut removed_headers: BTreeSet<String> = BTreeSet::new();
-        for h in ext_a.headers.difference(&ext_base.headers) {
-            added_headers.insert(h.clone());
-        }
-        for h in ext_b.headers.difference(&ext_base.headers) {
-            added_headers.insert(h.clone());
-        }
-        for h in ext_base.headers.difference(&ext_a.headers) {
-            if !added_headers.contains(h) {
-                removed_headers.insert(h.clone());
-            }
-        }
-        for h in ext_base.headers.difference(&ext_b.headers) {
-            if !added_headers.contains(h) {
-                removed_headers.insert(h.clone());
-            }
-        }
-
-        let mut span_edits: Vec<(usize, usize, String)> = Vec::new();
-        let mut new_fn_decls: Vec<String> = Vec::new();
-        let mut new_other_decls: Vec<String> = Vec::new();
-
-        if !removed_headers.is_empty() {
-            let mut rem_left = removed_headers.clone();
-            let base_bytes = base_src.as_bytes();
-            for (h_text, hs, he) in &ext_base.header_spans {
-                if rem_left.remove(h_text) {
-                    let mut del_end = *he;
-                    if del_end < base_bytes.len() && base_bytes[del_end] == b'\r' {
-                        del_end += 1;
-                    }
-                    if del_end < base_bytes.len() && base_bytes[del_end] == b'\n' {
-                        del_end += 1;
-                    }
-                    span_edits.push((*hs, del_end, String::new()));
-                }
-            }
-        }
-
-        let mut collect_branch = |keys: &[String], source_map: &BTreeMap<String, String>| {
-            for key in keys {
-                if let Some(&(bs, be)) = ext_base.spans.get(key) {
-                    if let Some(new_block) = source_map.get(key) {
-                        span_edits.push((bs, be, new_block.clone()));
-                    } else {
-                        span_edits.push((bs, be, String::new()));
-                    }
-                } else if let Some(new_block) = source_map.get(key) {
-                    if key.starts_with("fn:") {
-                        new_fn_decls.push(new_block.clone());
-                    } else {
-                        new_other_decls.push(new_block.clone());
-                    }
-                }
-            }
-        };
-
-        collect_branch(&a_changed, &ext_a.decls);
-        collect_branch(&b_changed, &ext_b.decls);
-
-        span_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (s, e, repl) in span_edits {
-            if s <= e && e <= merged_src.len() {
-                merged_src.replace_range(s..e, &repl);
-            }
-        }
-
-        if !added_headers.is_empty() {
-            let prefix = added_headers.into_iter().collect::<Vec<_>>().join("\n");
-            if merged_src.trim().is_empty() {
-                merged_src = format!("{}\n", prefix);
-            } else {
-                merged_src = format!("{}\n{}", prefix, merged_src.trim_start_matches('\n'));
-            }
-        }
-
-        for new_block in new_other_decls {
-            if merged_src.trim().is_empty() {
-                merged_src = format!("{}\n", new_block);
-            } else {
-                let insert_pos = find_after_headers_offset(&merged_src);
-                let (head, tail) = merged_src.split_at(insert_pos);
-                if head.trim().is_empty() {
-                    merged_src = format!("{}\n\n{}\n", new_block, tail.trim_start());
-                } else {
-                    merged_src = format!(
-                        "{}\n\n{}\n\n{}\n",
-                        head.trim_end(),
-                        new_block,
-                        tail.trim_start()
-                    );
-                }
-            }
-        }
-
-        for new_block in new_fn_decls {
-            if merged_src.trim().is_empty() {
-                merged_src = format!("{}\n", new_block);
-            } else {
-                merged_src = format!("{}\n\n{}\n", merged_src.trim_end(), new_block);
-            }
-        }
-    }
-
-    WordSourceMergeResult {
-        merged: merged_src,
-        conflicts,
-    }
-}
-
-fn find_after_headers_offset(src: &str) -> usize {
-    let ext = extract_all_decls(src);
-    ext.header_spans.iter().map(|(_, _, e)| *e).max().unwrap_or(0)
-}
 
 fn map_program_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let mut ch_b = BTreeMap::new();
@@ -963,7 +69,7 @@ fn handle_load_error(err: LoadError, file: &str, agent_fmt: bool) -> ! {
 
 fn load_single_for_parallel(file: &str, target: &str, agent_fmt: bool) -> ast::Program {
     match load::single_file(file, target, None) {
-        Ok(Some(loaded)) => loaded.ws.crates["root"].own_program.clone(),
+        Ok(Some(loaded)) => loaded.ws.crates["root"].resolved_program.clone(),
         Ok(None) => match load_program_with_imports(file) {
             Ok((p, _)) => p,
             Err(e) => handle_load_error(e, file, agent_fmt),
@@ -1023,13 +129,20 @@ pub fn run_parallel_op(
         }
     }
 
-    let src_base = fs::read_to_string(base_p).unwrap_or_default();
-    let src_a = fs::read_to_string(a_p).unwrap_or_default();
-    let src_b = fs::read_to_string(b_p).unwrap_or_default();
+    let read = |path: &str| {
+        source::read(Path::new(path)).unwrap_or_else(|e| {
+            handle_load_error(
+                LoadError::Io(format!("cannot read '{}': {}", path, e)),
+                path,
+                agent_fmt,
+            )
+        })
+    };
+    let (src_base, src_a, src_b) = (read(base_p), read(a_p), read(b_p));
     let src_merge = three_way_merge_word_source(&src_base, &src_a, &src_b);
-    let decls_base = extract_all_decls(&src_base).decls;
+    let decls_base = declarations(&src_base);
     for (agent, src, changed) in [("agent_a", &src_a, &mut a_changed), ("agent_b", &src_b, &mut b_changed)] {
-        let decls = extract_all_decls(src).decls;
+        let decls = declarations(src);
         let keys: BTreeSet<&String> = decls_base.keys().chain(decls.keys()).collect();
         for key in keys {
             let is_item = key.starts_with("drop:") || key.starts_with("extern:");
@@ -1100,6 +213,7 @@ pub fn run_parallel_op(
             );
             process::exit(4);
         }
+        source::written(Path::new(out_file), &src_merge.merged);
 
         let req = single::Request {
             file: out_file,
@@ -1230,6 +344,48 @@ fn collect_workspace_rel_files(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn stale_workspace_files(
+    root: &Path,
+    cur: &Path,
+    keep: &BTreeMap<PathBuf, String>,
+    out: &mut BTreeSet<PathBuf>,
+) -> Result<(), String> {
+    let inspect = |p: &Path, e: std::io::Error| format!("failed to inspect '{}': {}", p.display(), e);
+    for entry in fs::read_dir(cur).map_err(|e| inspect(cur, e))? {
+        let path = entry.map_err(|e| inspect(cur, e))?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(name, ".wordcache" | "target" | ".git") {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| inspect(&path, e))?;
+        if meta.is_dir() {
+            stale_workspace_files(root, &path, keep, out)?;
+        } else if meta.is_file()
+            && (name == "Word.toml" || path.extension().is_some_and(|e| e == "word"))
+        {
+            if let Ok(rel) = path.strip_prefix(root) {
+                if !keep.contains_key(rel) {
+                    out.insert(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_stale(root: &Path, rel: &Path) -> Result<(), String> {
+    let path = root.join(rel);
+    fs::remove_file(&path).map_err(|e| format!("failed to remove '{}': {}", path.display(), e))?;
+    let mut parent = rel.parent();
+    while let Some(dir) = parent.filter(|d| !d.as_os_str().is_empty()) {
+        if fs::remove_dir(root.join(dir)).is_err() {
+            break;
+        }
+        parent = dir.parent();
     }
     Ok(())
 }
@@ -1465,6 +621,40 @@ pub fn run_ws_parallel_merge(
             process::exit(4);
         }
     }
+    let in_place = fs::canonicalize(out_dir).is_ok_and(|out| {
+        [base_dir, a_dir, b_dir]
+            .iter()
+            .any(|d| fs::canonicalize(d).is_ok_and(|input| input == out))
+    });
+    let mut stale = BTreeSet::new();
+    let scanned = if out_dir.is_dir() {
+        stale_workspace_files(out_dir, out_dir, &merged_files, &mut stale)
+    } else {
+        Ok(())
+    };
+    let refusal = match (scanned, stale.iter().next()) {
+        (Err(e), _) => Some(e),
+        (Ok(()), Some(first)) if !in_place => Some(format!(
+            "output directory '{}' already holds '{}', which is not part of the merge result",
+            out_dir.display(),
+            first.display()
+        )),
+        _ => None,
+    };
+    if let Some(message) = refusal {
+        emit_error(
+            agent_fmt,
+            "E_IO",
+            None,
+            Some(&out_dir.display().to_string()),
+            None,
+            None,
+            None,
+            &message,
+            Some("pass an empty or new directory, or one of the input directories, to `-o`"),
+        );
+        process::exit(4);
+    }
     if let Err(e) = fs::create_dir_all(out_dir) {
         emit_error(
             agent_fmt,
@@ -1564,6 +754,13 @@ pub fn run_ws_parallel_merge(
                 &format!("failed to write merged file: {}", e),
                 None,
             );
+            process::exit(4);
+        }
+    }
+
+    for rel in &stale {
+        if let Err(e) = remove_stale(out_dir, rel) {
+            emit_error(agent_fmt, "E_IO", None, Some(&rel.display().to_string()), None, None, None, &e, None);
             process::exit(4);
         }
     }
@@ -1741,47 +938,3 @@ pub fn run_ws_parallel_merge(
         );
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{extract_all_decls, three_way_merge_word_source};
-
-    #[test]
-    fn test_extract_all_decls_skips_line_and_block_comments_after_eff() {
-        let src = r#"pub fn logged(x: i64) -> i64
-  eff { io } // trailing line comment
-  /* block comment { with braces } */
-  req x >= 0
-  // comment before body
-{
-  io.println(x)
-  ret x
-}
-"#;
-        let ext = extract_all_decls(src);
-        let decl = ext.decls.get("fn:logged").expect("fn:logged extracted");
-        assert!(decl.contains("io.println(x)"), "truncated decl: {}", decl);
-        assert!(decl.contains("ret x"), "truncated decl: {}", decl);
-        assert!(decl.trim_end().ends_with('}'), "decl must include closing brace: {}", decl);
-    }
-
-    #[test]
-    fn test_header_deletion_exact_line_match() {
-        let base = "use math_extra::foo\nuse math\n\npub fn f() -> i64 {\n  ret 1\n}\n";
-        let a = "use math_extra::foo\n\npub fn f() -> i64 {\n  ret 2\n}\n";
-        let b = "use math_extra::foo\nuse math\n\npub fn f() -> i64 {\n  ret 1\n}\n\npub fn g() -> i64 {\n  ret 3\n}\n";
-        let res = three_way_merge_word_source(base, a, b);
-        assert!(res.conflicts.is_empty(), "unexpected conflicts: {:?}", res.conflicts);
-        assert!(
-            res.merged.lines().any(|l| l.trim() == "use math_extra::foo"),
-            "use math_extra::foo must not be corrupted! got:\n{}",
-            res.merged
-        );
-        assert!(
-            !res.merged.lines().any(|l| l.trim() == "use math"),
-            "use math must be removed! got:\n{}",
-            res.merged
-        );
-    }
-}
-

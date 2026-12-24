@@ -9,6 +9,22 @@ pub(crate) struct CallGraph {
     pub(crate) recursive_sccs: BTreeSet<usize>,
 }
 
+struct Scan<'p> {
+    fn_sigs: &'p HashMap<String, String>,
+    structs: &'p [StructDecl],
+    expanded: BTreeSet<(String, String, String)>,
+}
+
+impl<'p> Scan<'p> {
+    fn struct_decl(&self, crate_name: &str, name: &str) -> Option<&'p StructDecl> {
+        let (owner, base) = name.rsplit_once("::").unwrap_or((crate_name, name));
+        self.structs
+            .iter()
+            .find(|s| s.name == base && s.crate_name == owner)
+            .or_else(|| self.structs.iter().find(|s| s.name == base || s.name == name))
+    }
+}
+
 impl CallGraph {
     pub(crate) fn build(program: &Program) -> Self {
         let mut fn_sigs: HashMap<String, String> = HashMap::new();
@@ -22,7 +38,8 @@ impl CallGraph {
         for f in &program.functions {
             let key = fn_canonical_key(f);
             let edges = adj.entry(key).or_default();
-            collect_stmt_calls(&f.crate_name, &f.body, &fn_sigs, edges);
+            let mut scan = Scan { fn_sigs: &fn_sigs, structs: &program.structs, expanded: BTreeSet::new() };
+            collect_stmt_calls(&f.crate_name, &f.body, &mut scan, edges);
         }
 
         let mut index = 0usize;
@@ -166,7 +183,7 @@ fn resolve_key(caller_crate: &str, callee: &str, fn_sigs: &HashMap<String, Strin
 fn collect_stmt_calls(
     caller_crate: &str,
     stmts: &[Stmt],
-    fn_sigs: &HashMap<String, String>,
+    scan: &mut Scan<'_>,
     out: &mut BTreeSet<String>,
 ) {
     for stmt in stmts {
@@ -175,29 +192,29 @@ fn collect_stmt_calls(
             | StmtKind::Assign { value, .. }
             | StmtKind::FieldAssign { value, .. }
             | StmtKind::Return(value)
-            | StmtKind::Expr(value) => collect_expr_calls(caller_crate, value, fn_sigs, out),
+            | StmtKind::Expr(value) => collect_expr_calls(caller_crate, value, scan, out),
             StmtKind::IndexAssign { index, value, .. } => {
-                collect_expr_calls(caller_crate, index, fn_sigs, out);
-                collect_expr_calls(caller_crate, value, fn_sigs, out);
+                collect_expr_calls(caller_crate, index, scan, out);
+                collect_expr_calls(caller_crate, value, scan, out);
             }
             StmtKind::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                collect_expr_calls(caller_crate, cond, fn_sigs, out);
-                collect_stmt_calls(caller_crate, then_body, fn_sigs, out);
-                collect_stmt_calls(caller_crate, else_body, fn_sigs, out);
+                collect_expr_calls(caller_crate, cond, scan, out);
+                collect_stmt_calls(caller_crate, then_body, scan, out);
+                collect_stmt_calls(caller_crate, else_body, scan, out);
             }
             StmtKind::Match { scrutinee, arms } | StmtKind::LetMatch { scrutinee, arms, .. } => {
-                collect_expr_calls(caller_crate, scrutinee, fn_sigs, out);
+                collect_expr_calls(caller_crate, scrutinee, scan, out);
                 for arm in arms {
-                    collect_stmt_calls(caller_crate, &arm.body, fn_sigs, out);
+                    collect_stmt_calls(caller_crate, &arm.body, scan, out);
                 }
             }
             StmtKind::While { cond, body, .. } => {
-                collect_expr_calls(caller_crate, cond, fn_sigs, out);
-                collect_stmt_calls(caller_crate, body, fn_sigs, out);
+                collect_expr_calls(caller_crate, cond, scan, out);
+                collect_stmt_calls(caller_crate, body, scan, out);
             }
             StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
         }
@@ -207,42 +224,45 @@ fn collect_stmt_calls(
 fn collect_expr_calls(
     caller_crate: &str,
     expr: &Expr,
-    fn_sigs: &HashMap<String, String>,
+    scan: &mut Scan<'_>,
     out: &mut BTreeSet<String>,
 ) {
     match &expr.kind {
         ExprKind::Call { callee, args, .. } => {
             for a in args {
-                collect_expr_calls(caller_crate, a, fn_sigs, out);
+                collect_expr_calls(caller_crate, a, scan, out);
             }
-            if let Some(k) = resolve_key(caller_crate, callee, fn_sigs) {
+            if let Some(k) = resolve_key(caller_crate, callee, scan.fn_sigs) {
                 out.insert(k);
             }
         }
-        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
-            collect_expr_calls(caller_crate, l, fn_sigs, out);
-            collect_expr_calls(caller_crate, r, fn_sigs, out);
-        }
-        ExprKind::UnOp(_, e)
-        | ExprKind::Cast(e, _)
-        | ExprKind::FieldAccess(e, _)
-        | ExprKind::ArrayRepeat(e, _)
-        | ExprKind::ArrayRepeatConst(e, _) => {
-            collect_expr_calls(caller_crate, e, fn_sigs, out);
-        }
-        ExprKind::ArrayLit(elems) => {
-            for e in elems {
-                collect_expr_calls(caller_crate, e, fn_sigs, out);
-            }
-        }
-        ExprKind::StructLit { fields, .. } => {
+        ExprKind::StructLit { name, fields, .. } => {
             for (_, e) in fields {
-                collect_expr_calls(caller_crate, e, fn_sigs, out);
+                collect_expr_calls(caller_crate, e, scan, out);
+            }
+            let Some(decl) = scan.struct_decl(caller_crate, name) else { return };
+            for ((field, _), default) in decl.fields.iter().zip(&decl.defaults) {
+                let Some(default) = default else { continue };
+                if !fields.iter().any(|(n, _)| n == field) && scan.expanded.insert((decl.crate_name.clone(), decl.name.clone(), field.clone())) {
+                    collect_expr_calls(&decl.crate_name, default, scan, out);
+                }
             }
         }
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
-            collect_expr_calls(caller_crate, p, fn_sigs, out);
+        ExprKind::IfExpr { cond, then_body, else_body } => {
+            collect_expr_calls(caller_crate, cond, scan, out);
+            collect_stmt_calls(caller_crate, then_body, scan, out);
+            collect_stmt_calls(caller_crate, else_body, scan, out);
         }
-        _ => {}
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            collect_expr_calls(caller_crate, scrutinee, scan, out);
+            for arm in arms {
+                collect_stmt_calls(caller_crate, &arm.body, scan, out);
+            }
+        }
+        _ => {
+            for child in crate::own::children(expr) {
+                collect_expr_calls(caller_crate, child, scan, out);
+            }
+        }
     }
 }

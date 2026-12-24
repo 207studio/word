@@ -1,0 +1,105 @@
+use std::collections::BTreeSet;
+use word_smt::{prove_implication, Formula, LinExpr, ProveErr};
+
+use crate::enum_eq::link_payload_equalities;
+use crate::smt_bridge::formula_size;
+use crate::state::VerifyState;
+use crate::Verifier;
+
+const INLINE_MEANING_LIMIT: usize = 32;
+
+fn formula_vars<'f>(f: &'f Formula, out: &mut Vec<&'f str>) {
+    match f {
+        Formula::Le(e) => out.extend(e.coeffs.keys().map(String::as_str)),
+        Formula::And(fs) | Formula::Or(fs) => fs.iter().for_each(|g| formula_vars(g, out)),
+        Formula::Not(g) => formula_vars(g, out),
+        Formula::True | Formula::False | Formula::Unknown(_) => {}
+    }
+}
+
+pub(crate) fn same_formula(a: &Formula, b: &Formula) -> bool {
+    match (a, b) {
+        (Formula::True, Formula::True) | (Formula::False, Formula::False) => true,
+        (Formula::Le(x), Formula::Le(y)) => x == y,
+        (Formula::And(x), Formula::And(y)) | (Formula::Or(x), Formula::Or(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_formula(x, y))
+        }
+        (Formula::Not(x), Formula::Not(y)) => same_formula(x, y),
+        _ => false,
+    }
+}
+
+pub(crate) fn same_meaning(a: &(Formula, Formula), b: &(Formula, Formula)) -> bool {
+    same_formula(&a.0, &b.0) && same_formula(&a.1, &b.1)
+}
+
+impl<'a> Verifier<'a> {
+    pub(crate) fn fresh_bool(&mut self, st: &mut VerifyState, meaning: Option<(Formula, Formula)>) -> LinExpr {
+        let name = st.fresh("cond");
+        st.assume_bool_range(&name);
+        if let Some((yes, no)) = meaning {
+            if formula_size(&yes) + formula_size(&no) <= INLINE_MEANING_LIMIT {
+                st.bool_defs.insert(name.clone(), (yes, no));
+            } else {
+                self.named_bools += 1;
+                let shared = format!("?bool{}", self.named_bools);
+                st.assume_bool_range(&shared);
+                let value = LinExpr::var(&shared);
+                self.definitions.insert(
+                    shared.clone(),
+                    Formula::Or(vec![
+                        Formula::And(vec![Formula::eq(value.clone(), LinExpr::constant(1)), yes]),
+                        Formula::And(vec![Formula::eq(value.clone(), LinExpr::constant(0)), no]),
+                    ]),
+                );
+                st.path_conds.push(Formula::eq(LinExpr::var(&name), value));
+                st.bool_defs.insert(
+                    name.clone(),
+                    (
+                        Formula::eq(LinExpr::var(&shared), LinExpr::constant(1)),
+                        Formula::eq(LinExpr::var(&shared), LinExpr::constant(0)),
+                    ),
+                );
+            }
+        }
+        LinExpr::var(name)
+    }
+
+    fn referenced_definitions(&self, conds: &[Formula], goal: &Formula) -> Vec<Formula> {
+        let mut out = Vec::new();
+        if self.definitions.is_empty() {
+            return out;
+        }
+        let mut pending = Vec::new();
+        conds.iter().chain(std::iter::once(goal)).for_each(|f| formula_vars(f, &mut pending));
+        let mut seen = BTreeSet::new();
+        while let Some(var) = pending.pop() {
+            if let Some(def) = self.definitions.get(var) {
+                if seen.insert(var) {
+                    formula_vars(def, &mut pending);
+                    out.push(def.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn prove(&self, conds: &[Formula], goal: &Formula) -> Result<(), ProveErr> {
+        let definitions = self.referenced_definitions(conds, goal);
+        let mut all;
+        let mut assumptions = conds;
+        if !definitions.is_empty() {
+            all = conds.to_vec();
+            all.extend(definitions);
+            assumptions = &all;
+        }
+        let linked = link_payload_equalities(assumptions, goal);
+        prove_implication(linked.as_deref().unwrap_or(assumptions), goal)
+    }
+
+    pub(crate) fn mentions_float_atom(&self, conds: &[Formula], goal: &Formula) -> bool {
+        std::iter::once(goal.clone())
+            .chain(self.referenced_definitions(conds, goal))
+            .any(|f| format!("{:?}", f).contains(crate::numeric::FLOAT_ATOM))
+    }
+}

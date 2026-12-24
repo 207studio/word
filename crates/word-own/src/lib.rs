@@ -1,7 +1,37 @@
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 use word_ast::ast::*;
 
 const DEPTH_LIMIT: usize = 24;
+const TYPE_NODE_LIMIT: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    Slice,
+    SliceOrTp,
+    SliceOfSlice,
+    DropMayFree,
+}
+
+#[derive(Clone, Copy)]
+enum Memo {
+    Clear { height: usize },
+    FoundFrom(usize),
+}
+
+struct Found;
+
+fn fits_budget(ty: &Type, budget: &mut usize) -> bool {
+    let Some(left) = budget.checked_sub(1) else {
+        return false;
+    };
+    *budget = left;
+    match ty {
+        Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => fits_budget(e, budget),
+        Type::Generic { args, .. } => args.iter().all(|a| fits_budget(a, budget)),
+        _ => true,
+    }
+}
 
 pub fn drop_node_name(type_key: &str) -> String {
     format!("drop${}", type_key.replace("::", "$"))
@@ -56,6 +86,7 @@ pub struct TypeTable<'a> {
     sigs: HashMap<String, Sig<'a>>,
     iface_tps: HashMap<String, Vec<String>>,
     consts: HashMap<String, Type>,
+    memo: [Mutex<HashMap<String, HashMap<Type, Memo>>>; 4],
 }
 
 impl<'a> TypeTable<'a> {
@@ -67,6 +98,7 @@ impl<'a> TypeTable<'a> {
             sigs: HashMap::new(),
             iface_tps: HashMap::new(),
             consts: HashMap::new(),
+            memo: Default::default(),
         };
         for s in &p.structs {
             t.structs.insert(s.name.clone(), s);
@@ -179,33 +211,15 @@ impl<'a> TypeTable<'a> {
     }
 
     pub fn contains_slice(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
-        if matches!(ty, Type::Slice(_)) || depth > DEPTH_LIMIT {
-            return true;
-        }
-        self.members(crate_name, ty)
-            .iter()
-            .any(|m| self.contains_slice(crate_name, m, depth + 1))
+        self.walk(Walk::Slice, crate_name, ty, depth).is_err()
     }
 
     pub fn contains_slice_or_tp(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
-        if matches!(ty, Type::Slice(_) | Type::TypeParam(_)) || depth > DEPTH_LIMIT {
-            return true;
-        }
-        self.members(crate_name, ty)
-            .iter()
-            .any(|m| self.contains_slice_or_tp(crate_name, m, depth + 1))
+        self.walk(Walk::SliceOrTp, crate_name, ty, depth).is_err()
     }
 
     pub fn contains_slice_of_slice(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
-        if depth > DEPTH_LIMIT {
-            return true;
-        }
-        if let Type::Slice(inner) = ty {
-            return self.contains_slice_or_tp(crate_name, inner, depth + 1);
-        }
-        self.members(crate_name, ty)
-            .iter()
-            .any(|m| self.contains_slice_of_slice(crate_name, m, depth + 1))
+        self.walk(Walk::SliceOfSlice, crate_name, ty, depth).is_err()
     }
 
     pub fn has_linear_field(&self, crate_name: &str, name: &str) -> bool {
@@ -214,19 +228,63 @@ impl<'a> TypeTable<'a> {
     }
 
     pub fn drop_may_free(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
-        if depth > DEPTH_LIMIT {
-            return true;
+        self.walk(Walk::DropMayFree, crate_name, ty, depth).is_err()
+    }
+
+    fn walk(&self, walk: Walk, crate_name: &str, ty: &Type, depth: usize) -> Result<usize, Found> {
+        if depth > DEPTH_LIMIT || !fits_budget(ty, &mut { TYPE_NODE_LIMIT }) {
+            return Err(Found);
         }
-        if let Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } = ty {
-            if let Some(d) = self.info.decl(n) {
-                if d.effects.iter().any(|e| e == "mem" || e == "raw_mem") {
-                    return true;
+        let memo = self.memo[walk as usize]
+            .lock()
+            .unwrap()
+            .get(crate_name)
+            .and_then(|types| types.get(ty))
+            .copied();
+        match memo {
+            Some(Memo::Clear { height }) if depth + height > DEPTH_LIMIT => return Err(Found),
+            Some(Memo::Clear { height }) => return Ok(height),
+            Some(Memo::FoundFrom(from)) if depth >= from => return Err(Found),
+            _ => {}
+        }
+        let result = self.expand(walk, crate_name, ty, depth);
+        let entry = match result {
+            Ok(height) => Memo::Clear { height },
+            Err(Found) => Memo::FoundFrom(depth),
+        };
+        self.memo[walk as usize]
+            .lock()
+            .unwrap()
+            .entry(crate_name.to_string())
+            .or_default()
+            .insert(ty.clone(), entry);
+        result
+    }
+
+    fn expand(&self, walk: Walk, crate_name: &str, ty: &Type, depth: usize) -> Result<usize, Found> {
+        match (walk, ty) {
+            (Walk::Slice, Type::Slice(_)) | (Walk::SliceOrTp, Type::Slice(_) | Type::TypeParam(_)) => {
+                return Err(Found)
+            }
+            (Walk::SliceOfSlice, Type::Slice(inner)) => {
+                return Ok(self.walk(Walk::SliceOrTp, crate_name, inner, depth + 1)? + 1);
+            }
+            (Walk::DropMayFree, Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. }) => {
+                let frees = |d: &DropDecl| d.effects.iter().any(|e| e == "mem" || e == "raw_mem");
+                if self.info.decl(n).is_some_and(frees) {
+                    return Err(Found);
                 }
             }
+            _ => {}
         }
-        self.members(crate_name, ty)
-            .iter()
-            .any(|m| self.info.needs_drop(m) && self.drop_may_free(crate_name, m, depth + 1))
+        let mut height = 0;
+        for member in self.members(crate_name, ty) {
+            if walk == Walk::DropMayFree && !self.info.needs_drop(&member) {
+                continue;
+            }
+            height = height.max(self.walk(walk, crate_name, &member, depth + 1)? + 1);
+        }
+        Ok(height)
     }
 }
 
@@ -1527,3 +1585,6 @@ pub const PLACE: &str = "mem.place";
 fn diverges(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit")
 }
+
+#[cfg(test)]
+mod tests;

@@ -9,6 +9,7 @@ use word_verify::{Diagnostic, Verifier};
 
 use crate::json::{emit_human_diag, emit_pkg_error};
 use crate::link::{linked_target_program, LinkError};
+use crate::link::CacheDir;
 use crate::load::{self, LoadedWorkspace};
 use crate::ws::{default_jobs, verify_workspace_crates};
 use crate::{load_program_with_imports, pipeline, LoadError};
@@ -75,7 +76,8 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
         std_used: None,
     };
     let templates = pipeline::generic_templates(&program);
-    let mut cache = ProofCache::load(".wordcache");
+    let cache_dir = CacheDir::new(req.use_cache, Path::new(".wordcache")).map_err(Failure::Io)?;
+    let mut cache = ProofCache::load(&cache_dir.path().to_string_lossy());
     let mut modular_verified = std::collections::BTreeSet::new();
     if program.functions.iter().any(|f| !f.type_params.is_empty())
         || program.structs.iter().any(|s| !s.type_params.is_empty())
@@ -110,7 +112,9 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
     if !report.diagnostics.is_empty() {
         return Err(rejected(report.diagnostics));
     }
-    let _ = cache.save();
+    if req.use_cache {
+        let _ = cache.save();
+    }
     Ok(Checked {
         verify_us: t_ver.elapsed().as_micros(),
         report: Stats {

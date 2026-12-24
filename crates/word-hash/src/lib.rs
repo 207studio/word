@@ -10,7 +10,7 @@ use word_ast::ast::*;
 
 /// Schema / verifier version baked into every v2 Merkle digest so soundness upgrades
 /// cleanly invalidate stale proof certificates.
-pub const SCHEMA_VERSION: &str = "word-v4.1";
+pub const SCHEMA_VERSION: &str = "word-v4.2";
 /// Domain separation tag for public ABI / contract digests.
 pub const DOMAIN_ABI_V2: &str = "WORD_ABI_V2";
 /// Domain separation tag for full proof-unit digests.
@@ -867,139 +867,7 @@ fn collect_type_refs(ty: &Type, refs: &mut SymbolRefs) {
 }
 
 fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &mut SymbolRefs) {
-    match &e.kind {
-        ExprKind::Int(_)
-        | ExprKind::Float(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Str(_)
-        | ExprKind::Unit => {}
-        ExprKind::Cast(x, ty) => {
-            collect_type_refs(ty, refs);
-            collect_expr_refs(x, env, refs);
-        }
-        ExprKind::Var(v) => {
-            if !env.contains_key(v) {
-                refs.free_vars.insert(v.clone());
-            }
-        }
-        ExprKind::BinOp(_, l, r) => {
-            collect_expr_refs(l, env, refs);
-            collect_expr_refs(r, env, refs);
-        }
-        ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) => collect_expr_refs(x, env, refs),
-        ExprKind::Call {
-            callee,
-            args,
-            type_args,
-        } => {
-            if let Some(rest) = callee.strip_prefix("__iface::") {
-                if let Some((iname, _)) = rest.rsplit_once("::") {
-                    refs.ifaces.insert(iname.to_string());
-                }
-            }
-            refs.callees.insert(callee.clone());
-            refs.callees.extend(spawn_target(callee, args));
-            for ty in type_args {
-                collect_type_refs(ty, refs);
-            }
-            for a in args {
-                collect_expr_refs(a, env, refs);
-            }
-        }
-        ExprKind::ArrayLit(xs) => {
-            for x in xs {
-                collect_expr_refs(x, env, refs);
-            }
-        }
-        ExprKind::ArrayRepeat(val, _) => {
-            collect_expr_refs(val, env, refs);
-        }
-        ExprKind::ArrayRepeatConst(val, const_name) => {
-            refs.explicit_consts.insert(const_name.clone());
-            collect_expr_refs(val, env, refs);
-        }
-        ExprKind::Index(a, i) => {
-            collect_expr_refs(a, env, refs);
-            collect_expr_refs(i, env, refs);
-        }
-        ExprKind::StructLit {
-            name,
-            fields,
-            type_args,
-        } => {
-            refs.types.insert(name.clone());
-            for ty in type_args {
-                collect_type_refs(ty, refs);
-            }
-            for (_, v) in fields {
-                collect_expr_refs(v, env, refs);
-            }
-        }
-        ExprKind::EnumVariant {
-            enum_name,
-            payload,
-            type_args,
-            ..
-        } => {
-            refs.types.insert(enum_name.clone());
-            for ty in type_args {
-                collect_type_refs(ty, refs);
-            }
-            if let Some(p) = payload {
-                collect_expr_refs(p, env, refs);
-            }
-        }
-        ExprKind::NewResource { name, .. } => {
-            refs.resources.insert(name.clone());
-        }
-        ExprKind::MethodCall {
-            receiver,
-            method,
-            args,
-            type_args,
-        } => {
-            refs.callees.insert(method.clone());
-            collect_expr_refs(receiver, env, refs);
-            for ty in type_args {
-                collect_type_refs(ty, refs);
-            }
-            for a in args {
-                collect_expr_refs(a, env, refs);
-            }
-        }
-        ExprKind::Try(x) => collect_expr_refs(x, env, refs),
-        ExprKind::IfExpr {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            collect_expr_refs(cond, env, refs);
-            let mut h_dummy = DomainHasher::new("DUMMY");
-            let mut env2 = env.clone();
-            let mut next = 0usize;
-            for s in then_body {
-                hash_stmt(&mut h_dummy, s, &mut env2, &mut next, refs);
-            }
-            let mut env3 = env.clone();
-            for s in else_body {
-                hash_stmt(&mut h_dummy, s, &mut env3, &mut next, refs);
-            }
-        }
-        ExprKind::MatchExpr { scrutinee, arms } => {
-            collect_expr_refs(scrutinee, env, refs);
-            let mut h_dummy = DomainHasher::new("DUMMY");
-            let mut next = 0usize;
-            for a in arms {
-                if let Some(p) = &a.pattern {
-                    collect_expr_refs(p, env, refs);
-                }
-                let mut env2 = env.clone();
-                for s in &a.body {
-                    hash_stmt(&mut h_dummy, s, &mut env2, &mut next, refs);
-                }
-            }
-        }
-    }
+    walk_expr(&mut DomainHasher::new("DUMMY"), e, env, refs);
 }
 
 fn collect_fn_sig_refs(f: &FnDecl, refs: &mut SymbolRefs) {
@@ -1454,8 +1322,6 @@ impl<'a> ProgramIndex<'a> {
             }
         }
 
-        let tracks_buf_returns =
-            refs.callees.contains("mem.alloc") || refs.callees.contains("mem.free");
         h.write_tag("CALLEES");
         h.write_u64(refs.callees.len() as u64);
         for callee in &refs.callees {
@@ -1479,12 +1345,6 @@ impl<'a> ProgramIndex<'a> {
                         if let Some(sum) = self.summaries.by_key.get(&key) {
                             h.write_tag("callee_summary");
                             h.write_bytes(&sum.canonical_bytes());
-                            if tracks_buf_returns {
-                                h.write_u64(sum.returns_params.len() as u64);
-                                for &pidx in &sum.returns_params {
-                                    h.write_u64(pidx as u64);
-                                }
-                            }
                         }
                     }
                 }
@@ -1772,8 +1632,7 @@ fn hash_stmt(
             hash_ownership(h, *ownership);
             hash_type(h, ty);
             collect_type_refs(ty, refs);
-            collect_expr_refs(value, env, refs);
-            hash_expr(h, value, env);
+            walk_expr(h, value, env, refs);
             let sym = format!("$l{}", *next_local);
             *next_local += 1;
             env.insert(name.clone(), sym.clone());
@@ -1781,8 +1640,7 @@ fn hash_stmt(
                 h.write_bool(true);
                 let mut renv = env.clone();
                 renv.insert("v".to_string(), sym);
-                collect_expr_refs(r, &renv, refs);
-                hash_expr(h, r, &renv);
+                walk_expr(h, r, &renv, refs);
             } else {
                 h.write_bool(false);
             }
@@ -1799,14 +1657,12 @@ fn hash_stmt(
             hash_ownership(h, *ownership);
             hash_type(h, ty);
             collect_type_refs(ty, refs);
-            collect_expr_refs(scrutinee, env, refs);
-            hash_expr(h, scrutinee, env);
+            walk_expr(h, scrutinee, env, refs);
             h.write_u64(arms.len() as u64);
             for arm in arms {
                 if let Some(p) = &arm.pattern {
                     h.write_bool(true);
-                    collect_expr_refs(p, env, refs);
-                    hash_expr(h, p, env);
+                    walk_expr(h, p, env, refs);
                 } else {
                     h.write_bool(false);
                 }
@@ -1831,8 +1687,7 @@ fn hash_stmt(
                 h.write_bool(true);
                 let mut renv = env.clone();
                 renv.insert("v".to_string(), sym);
-                collect_expr_refs(r, &renv, refs);
-                hash_expr(h, r, &renv);
+                walk_expr(h, r, &renv, refs);
             } else {
                 h.write_bool(false);
             }
@@ -1840,8 +1695,7 @@ fn hash_stmt(
         StmtKind::Assign { name, value } => {
             h.write_tag("stmt:assign");
             hash_var_ref(h, name, env);
-            collect_expr_refs(value, env, refs);
-            hash_expr(h, value, env);
+            walk_expr(h, value, env, refs);
         }
         StmtKind::FieldAssign {
             target,
@@ -1854,8 +1708,7 @@ fn hash_stmt(
             for fld in fields {
                 h.write_str(fld);
             }
-            collect_expr_refs(value, env, refs);
-            hash_expr(h, value, env);
+            walk_expr(h, value, env, refs);
         }
         StmtKind::IndexAssign {
             array,
@@ -1864,10 +1717,8 @@ fn hash_stmt(
         } => {
             h.write_tag("stmt:idx_assign");
             hash_var_ref(h, array, env);
-            collect_expr_refs(index, env, refs);
-            collect_expr_refs(value, env, refs);
-            hash_expr(h, index, env);
-            hash_expr(h, value, env);
+            walk_expr(h, index, env, refs);
+            walk_expr(h, value, env, refs);
         }
         StmtKind::If {
             cond,
@@ -1875,8 +1726,7 @@ fn hash_stmt(
             else_body,
         } => {
             h.write_tag("stmt:if");
-            collect_expr_refs(cond, env, refs);
-            hash_expr(h, cond, env);
+            walk_expr(h, cond, env, refs);
             h.write_u64(then_body.len() as u64);
             let mut env_t = env.clone();
             for s in then_body {
@@ -1891,14 +1741,12 @@ fn hash_stmt(
         }
         StmtKind::Match { scrutinee, arms } => {
             h.write_tag("stmt:match");
-            collect_expr_refs(scrutinee, env, refs);
-            hash_expr(h, scrutinee, env);
+            walk_expr(h, scrutinee, env, refs);
             h.write_u64(arms.len() as u64);
             for arm in arms {
                 if let Some(p) = &arm.pattern {
                     h.write_bool(true);
-                    collect_expr_refs(p, env, refs);
-                    hash_expr(h, p, env);
+                    walk_expr(h, p, env, refs);
                 } else {
                     h.write_bool(false);
                 }
@@ -1924,17 +1772,14 @@ fn hash_stmt(
             body,
         } => {
             h.write_tag("stmt:while");
-            collect_expr_refs(cond, env, refs);
-            hash_expr(h, cond, env);
+            walk_expr(h, cond, env, refs);
             h.write_u64(invariants.len() as u64);
             for inv in invariants {
-                collect_expr_refs(inv, env, refs);
-                hash_expr(h, inv, env);
+                walk_expr(h, inv, env, refs);
             }
             if let Some(dec) = decreases {
                 h.write_bool(true);
-                collect_expr_refs(dec, env, refs);
-                hash_expr(h, dec, env);
+                walk_expr(h, dec, env, refs);
             } else {
                 h.write_bool(false);
             }
@@ -1947,13 +1792,11 @@ fn hash_stmt(
         StmtKind::Break => h.write_tag("stmt:break"),
         StmtKind::Return(e) => {
             h.write_tag("stmt:ret");
-            collect_expr_refs(e, env, refs);
-            hash_expr(h, e, env);
+            walk_expr(h, e, env, refs);
         }
         StmtKind::Expr(e) => {
             h.write_tag("stmt:expr");
-            collect_expr_refs(e, env, refs);
-            hash_expr(h, e, env);
+            walk_expr(h, e, env, refs);
         }
         StmtKind::Transition { var, new_state } => {
             h.write_tag("stmt:trans");
@@ -1968,188 +1811,217 @@ fn hash_stmt(
 }
 
 fn hash_expr(h: &mut DomainHasher, e: &Expr, env: &HashMap<String, String>) {
-    match &e.kind {
-        ExprKind::Int(n) => {
-            h.write_tag("expr:int");
-            h.write_i64(*n);
-        }
-        ExprKind::Bool(b) => {
-            h.write_tag("expr:bool");
-            h.write_bool(*b);
-        }
-        ExprKind::Str(s) => {
-            h.write_tag("expr:str");
-            h.write_str(s);
-        }
-        ExprKind::Unit => h.write_tag("expr:unit"),
-        ExprKind::Float(bits) => {
-            h.write_tag("expr:float");
-            h.write_u64(*bits);
-        }
-        ExprKind::Cast(x, ty) => {
-            h.write_tag("expr:cast");
-            hash_type(h, ty);
-            hash_expr(h, x, env);
-        }
-        ExprKind::Var(v) => {
-            h.write_tag("expr:var");
-            hash_var_ref(h, v, env);
-        }
-        ExprKind::BinOp(op, l, r) => {
-            h.write_tag("expr:binop");
-            h.write_str(op.sym());
-            hash_expr(h, l, env);
-            hash_expr(h, r, env);
-        }
-        ExprKind::UnOp(op, x) => {
-            h.write_tag("expr:unop");
-            h.write_str(match op {
-                UnOp::Neg => "neg",
-                UnOp::Not => "not",
-            });
-            hash_expr(h, x, env);
-        }
-        ExprKind::Call {
-            callee,
-            args,
-            type_args,
-        } => {
-            h.write_tag("expr:call");
-            h.write_str(callee);
-            hash_types(h, type_args);
-            h.write_u64(args.len() as u64);
-            for a in args {
-                hash_expr(h, a, env);
+    walk_expr(h, e, env, &mut SymbolRefs::default());
+}
+
+fn walk_expr(
+    h: &mut DomainHasher,
+    root: &Expr,
+    env: &HashMap<String, String>,
+    refs: &mut SymbolRefs,
+) {
+    let mut pending = vec![root];
+    while let Some(e) = pending.pop() {
+        match &e.kind {
+            ExprKind::Int(v) => {
+                h.write_tag("expr:int");
+                h.write_i64(*v);
             }
-        }
-        ExprKind::ArrayLit(xs) => {
-            h.write_tag("expr:arr_lit");
-            h.write_u64(xs.len() as u64);
-            for x in xs {
-                hash_expr(h, x, env);
+            ExprKind::Bool(b) => {
+                h.write_tag("expr:bool");
+                h.write_bool(*b);
             }
-        }
-        ExprKind::ArrayRepeat(val, n) => {
-            h.write_tag("expr:arr_repeat");
-            hash_expr(h, val, env);
-            h.write_u64(*n as u64);
-        }
-        ExprKind::ArrayRepeatConst(val, const_name) => {
-            h.write_tag("expr:arr_repeat_const");
-            hash_expr(h, val, env);
-            h.write_str(const_name);
-        }
-        ExprKind::Index(a, i) => {
-            h.write_tag("expr:idx");
-            hash_expr(h, a, env);
-            hash_expr(h, i, env);
-        }
-        ExprKind::StructLit {
-            name,
-            fields,
-            type_args,
-        } => {
-            h.write_tag("expr:struct_lit");
-            h.write_str(name);
-            hash_types(h, type_args);
-            h.write_u64(fields.len() as u64);
-            for (k, v) in fields {
-                h.write_str(k);
-                hash_expr(h, v, env);
+            ExprKind::Str(s) => {
+                h.write_tag("expr:str");
+                h.write_str(s);
             }
-        }
-        ExprKind::FieldAccess(base, field) => {
-            h.write_tag("expr:field_access");
-            hash_expr(h, base, env);
-            h.write_str(field);
-        }
-        ExprKind::EnumVariant {
-            enum_name,
-            variant,
-            payload,
-            type_args,
-        } => {
-            h.write_tag("expr:enum_variant");
-            h.write_str(enum_name);
-            hash_types(h, type_args);
-            h.write_str(variant);
-            if let Some(p) = payload {
-                h.write_bool(true);
-                hash_expr(h, p, env);
-            } else {
-                h.write_bool(false);
+            ExprKind::Unit => h.write_tag("expr:unit"),
+            ExprKind::Float(bits) => {
+                h.write_tag("expr:float");
+                h.write_u64(*bits);
             }
-        }
-        ExprKind::NewResource { name, state } => {
-            h.write_tag("expr:new_resource");
-            h.write_str(name);
-            h.write_str(state);
-        }
-        ExprKind::MethodCall {
-            receiver,
-            method,
-            args,
-            type_args,
-        } => {
-            h.write_tag("expr:method_call");
-            hash_expr(h, receiver, env);
-            h.write_str(method);
-            hash_types(h, type_args);
-            h.write_u64(args.len() as u64);
-            for a in args {
-                hash_expr(h, a, env);
+            ExprKind::Cast(x, ty) => {
+                h.write_tag("expr:cast");
+                hash_type(h, ty);
+                collect_type_refs(ty, refs);
+                pending.push(x);
             }
-        }
-        ExprKind::Try(x) => {
-            h.write_tag("expr:try");
-            hash_expr(h, x, env);
-        }
-        ExprKind::IfExpr {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            h.write_tag("expr:if_expr");
-            hash_expr(h, cond, env);
-            let mut refs = SymbolRefs::default();
-            let mut next = next_fresh_local_id(env);
-            let mut env2 = env.clone();
-            h.write_u64(then_body.len() as u64);
-            for s in then_body {
-                hash_stmt(h, s, &mut env2, &mut next, &mut refs);
-            }
-            let mut env3 = env.clone();
-            h.write_u64(else_body.len() as u64);
-            for s in else_body {
-                hash_stmt(h, s, &mut env3, &mut next, &mut refs);
-            }
-        }
-        ExprKind::MatchExpr { scrutinee, arms } => {
-            h.write_tag("expr:match_expr");
-            hash_expr(h, scrutinee, env);
-            let mut refs = SymbolRefs::default();
-            let mut next = next_fresh_local_id(env);
-            h.write_u64(arms.len() as u64);
-            for a in arms {
-                if let Some(p) = &a.pattern {
-                    h.write_bool(true);
-                    hash_expr(h, p, env);
-                } else {
-                    h.write_bool(false);
+            ExprKind::Var(v) => {
+                h.write_tag("expr:var");
+                hash_var_ref(h, v, env);
+                if !env.contains_key(v) {
+                    refs.free_vars.insert(v.clone());
                 }
+            }
+            ExprKind::BinOp(op, l, r) => {
+                h.write_tag("expr:binop");
+                h.write_str(op.sym());
+                pending.push(r);
+                pending.push(l);
+            }
+            ExprKind::UnOp(op, x) => {
+                h.write_tag("expr:unop");
+                h.write_str(match op {
+                    UnOp::Neg => "neg",
+                    UnOp::Not => "not",
+                });
+                pending.push(x);
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
+                h.write_tag("expr:call");
+                h.write_str(callee);
+                hash_types(h, type_args);
+                h.write_u64(args.len() as u64);
+                if let Some((iname, _)) = callee
+                    .strip_prefix("__iface::")
+                    .and_then(|rest| rest.rsplit_once("::"))
+                {
+                    refs.ifaces.insert(iname.to_string());
+                }
+                refs.callees.insert(callee.clone());
+                refs.callees.extend(spawn_target(callee, args));
+                for ty in type_args {
+                    collect_type_refs(ty, refs);
+                }
+                pending.extend(args.iter().rev());
+            }
+            ExprKind::ArrayLit(xs) => {
+                h.write_tag("expr:arr_lit");
+                h.write_u64(xs.len() as u64);
+                pending.extend(xs.iter().rev());
+            }
+            ExprKind::ArrayRepeat(val, n) => {
+                h.write_tag("expr:arr_repeat");
+                h.write_u64(*n as u64);
+                pending.push(val);
+            }
+            ExprKind::ArrayRepeatConst(val, const_name) => {
+                h.write_tag("expr:arr_repeat_const");
+                h.write_str(const_name);
+                refs.explicit_consts.insert(const_name.clone());
+                pending.push(val);
+            }
+            ExprKind::Index(a, i) => {
+                h.write_tag("expr:idx");
+                pending.push(i);
+                pending.push(a);
+            }
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } => {
+                h.write_tag("expr:struct_lit");
+                h.write_str(name);
+                hash_types(h, type_args);
+                h.write_u64(fields.len() as u64);
+                refs.types.insert(name.clone());
+                for ty in type_args {
+                    collect_type_refs(ty, refs);
+                }
+                for (k, _) in fields {
+                    h.write_str(k);
+                }
+                pending.extend(fields.iter().rev().map(|(_, v)| v));
+            }
+            ExprKind::FieldAccess(base, field) => {
+                h.write_tag("expr:field_access");
+                h.write_str(field);
+                pending.push(base);
+            }
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                type_args,
+            } => {
+                h.write_tag("expr:enum_variant");
+                h.write_str(enum_name);
+                hash_types(h, type_args);
+                h.write_str(variant);
+                h.write_bool(payload.is_some());
+                refs.types.insert(enum_name.clone());
+                for ty in type_args {
+                    collect_type_refs(ty, refs);
+                }
+                pending.extend(payload.as_deref());
+            }
+            ExprKind::NewResource { name, state } => {
+                h.write_tag("expr:new_resource");
+                h.write_str(name);
+                h.write_str(state);
+                refs.resources.insert(name.clone());
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                type_args,
+            } => {
+                h.write_tag("expr:method_call");
+                h.write_str(method);
+                hash_types(h, type_args);
+                h.write_u64(args.len() as u64);
+                refs.callees.insert(method.clone());
+                for ty in type_args {
+                    collect_type_refs(ty, refs);
+                }
+                pending.extend(args.iter().rev());
+                pending.push(receiver);
+            }
+            ExprKind::Try(x) => {
+                h.write_tag("expr:try");
+                pending.push(x);
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                h.write_tag("expr:if_expr");
+                let mut next = next_fresh_local_id(env);
                 let mut env2 = env.clone();
-                if let Some(bind) = &a.binding {
-                    h.write_bool(true);
-                    let sym = format!("$l{}", next);
-                    next += 1;
-                    env2.insert(bind.clone(), sym);
-                } else {
-                    h.write_bool(false);
+                h.write_u64(then_body.len() as u64);
+                for s in then_body {
+                    hash_stmt(h, s, &mut env2, &mut next, refs);
                 }
-                h.write_u64(a.body.len() as u64);
-                for s in &a.body {
-                    hash_stmt(h, s, &mut env2, &mut next, &mut refs);
+                let mut env3 = env.clone();
+                h.write_u64(else_body.len() as u64);
+                for s in else_body {
+                    hash_stmt(h, s, &mut env3, &mut next, refs);
                 }
+                pending.push(cond);
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                h.write_tag("expr:match_expr");
+                let mut next = next_fresh_local_id(env);
+                h.write_u64(arms.len() as u64);
+                for a in arms {
+                    if let Some(p) = &a.pattern {
+                        h.write_bool(true);
+                        walk_expr(h, p, env, refs);
+                    } else {
+                        h.write_bool(false);
+                    }
+                    let mut env2 = env.clone();
+                    if let Some(bind) = &a.binding {
+                        h.write_bool(true);
+                        let sym = format!("$l{}", next);
+                        next += 1;
+                        env2.insert(bind.clone(), sym);
+                    } else {
+                        h.write_bool(false);
+                    }
+                    h.write_u64(a.body.len() as u64);
+                    for s in &a.body {
+                        hash_stmt(h, s, &mut env2, &mut next, refs);
+                    }
+                }
+                pending.push(scrutinee);
             }
         }
     }
@@ -2169,171 +2041,14 @@ fn next_fresh_local_id(env: &HashMap<String, String>) -> usize {
 
 /// Returns the sorted, deduplicated list of callees invoked in `f`'s body.
 pub fn collect_fn_callees(f: &FnDecl) -> Vec<String> {
-    let mut out = BTreeSet::new();
+    let mut h = DomainHasher::new("DUMMY");
+    let mut env = HashMap::new();
+    let mut next_local = 0usize;
+    let mut refs = SymbolRefs::default();
     for s in &f.body {
-        collect_stmt_callees(s, &mut out);
+        hash_stmt(&mut h, s, &mut env, &mut next_local, &mut refs);
     }
-    out.into_iter().collect()
-}
-
-fn collect_stmt_callees(s: &Stmt, out: &mut BTreeSet<String>) {
-    match &s.kind {
-        StmtKind::Let {
-            refinement, value, ..
-        } => {
-            collect_callees(value, out);
-            if let Some(r) = refinement {
-                collect_callees(r, out);
-            }
-        }
-        StmtKind::LetMatch {
-            refinement,
-            scrutinee,
-            arms,
-            ..
-        } => {
-            collect_callees(scrutinee, out);
-            for arm in arms {
-                if let Some(p) = &arm.pattern {
-                    collect_callees(p, out);
-                }
-                for st in &arm.body {
-                    collect_stmt_callees(st, out);
-                }
-            }
-            if let Some(r) = refinement {
-                collect_callees(r, out);
-            }
-        }
-        StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
-            collect_callees(value, out);
-        }
-        StmtKind::IndexAssign { index, value, .. } => {
-            collect_callees(index, out);
-            collect_callees(value, out);
-        }
-        StmtKind::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            collect_callees(cond, out);
-            for st in then_body {
-                collect_stmt_callees(st, out);
-            }
-            for st in else_body {
-                collect_stmt_callees(st, out);
-            }
-        }
-        StmtKind::Match { scrutinee, arms } => {
-            collect_callees(scrutinee, out);
-            for arm in arms {
-                if let Some(p) = &arm.pattern {
-                    collect_callees(p, out);
-                }
-                for st in &arm.body {
-                    collect_stmt_callees(st, out);
-                }
-            }
-        }
-        StmtKind::While {
-            cond,
-            invariants,
-            decreases,
-            body,
-        } => {
-            collect_callees(cond, out);
-            for inv in invariants {
-                collect_callees(inv, out);
-            }
-            if let Some(dec) = decreases {
-                collect_callees(dec, out);
-            }
-            for st in body {
-                collect_stmt_callees(st, out);
-            }
-        }
-        StmtKind::Return(e) | StmtKind::Expr(e) => collect_callees(e, out),
-        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
-    }
-}
-
-fn collect_callees(e: &Expr, out: &mut BTreeSet<String>) {
-    match &e.kind {
-        ExprKind::Call { callee, args, .. } => {
-            out.insert(callee.clone());
-            out.extend(spawn_target(callee, args));
-            for a in args {
-                collect_callees(a, out);
-            }
-        }
-        ExprKind::BinOp(_, l, r) => {
-            collect_callees(l, out);
-            collect_callees(r, out);
-        }
-        ExprKind::UnOp(_, x)
-        | ExprKind::FieldAccess(x, _)
-        | ExprKind::ArrayRepeat(x, _)
-        | ExprKind::ArrayRepeatConst(x, _)
-        | ExprKind::Cast(x, _) => collect_callees(x, out),
-        ExprKind::ArrayLit(xs) => {
-            for x in xs {
-                collect_callees(x, out);
-            }
-        }
-        ExprKind::StructLit { fields, .. } => {
-            for (_, v) in fields {
-                collect_callees(v, out);
-            }
-        }
-        ExprKind::Index(a, i) => {
-            collect_callees(a, out);
-            collect_callees(i, out);
-        }
-        ExprKind::EnumVariant { payload, .. } => {
-            if let Some(p) = payload {
-                collect_callees(p, out);
-            }
-        }
-        ExprKind::Int(_)
-        | ExprKind::Float(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Str(_)
-        | ExprKind::Unit
-        | ExprKind::Var(_)
-        | ExprKind::NewResource { .. } => {}
-        ExprKind::MethodCall { receiver, args, .. } => {
-            collect_callees(receiver, out);
-            for a in args {
-                collect_callees(a, out);
-            }
-        }
-        ExprKind::Try(x) => collect_callees(x, out),
-        ExprKind::IfExpr {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            collect_callees(cond, out);
-            for s in then_body {
-                collect_stmt_callees(s, out);
-            }
-            for s in else_body {
-                collect_stmt_callees(s, out);
-            }
-        }
-        ExprKind::MatchExpr { scrutinee, arms } => {
-            collect_callees(scrutinee, out);
-            for a in arms {
-                if let Some(p) = &a.pattern {
-                    collect_callees(p, out);
-                }
-                for s in &a.body {
-                    collect_stmt_callees(s, out);
-                }
-            }
-        }
-    }
+    refs.callees.into_iter().collect()
 }
 
 struct LockFileGuard {
@@ -4358,6 +4073,10 @@ mod phase2_tests {
         );
         assert_eq!(
             unit(&src("a >= 0", "a", spawn)),
+            unit(&src("a >= 0", "a + 0", spawn))
+        );
+        assert_ne!(
+            unit(&src("a >= 0", "a", spawn)),
             unit(&src("a >= 0", "0", spawn))
         );
 
@@ -4562,5 +4281,112 @@ mod phase2_tests {
             proof_unit_hash(&p_ro2.functions[2], &p_ro2),
             "callee writing RO slice to d.x vs d.y via let-call must produce distinct caller hash"
         );
+    }
+
+    #[test]
+    fn callee_returned_parameter_reaches_caller_hash_without_mem_calls() {
+        let src = |ret: &str| {
+            parse(&format!(
+                "fn pick(view p: Slice<u8>, view q: Slice<u8>) -> Slice<u8> {{ ret {ret}; }}\n\
+                 fn rel(p: Slice<u8>) -> i64 eff {{ mem }} {{ mem.free(p); ret 0; }}\n\
+                 fn run(p: Slice<u8>, q: Slice<u8>) -> i64 eff {{ mem }} \
+                 {{ let a = rel(p); let b = rel(pick(p, q)); ret a + b; }}"
+            ))
+        };
+        let digest = |p: &Program| {
+            let f = p.functions.iter().find(|f| f.name == "run").unwrap();
+            proof_unit_hash(f, p)
+        };
+        assert_ne!(digest(&src("q")), digest(&src("p")));
+    }
+
+    fn node(kind: ExprKind) -> Expr {
+        Expr {
+            kind,
+            span: Span::new(1, 1),
+        }
+    }
+
+    fn chain(leaf: &str, left: bool) -> Expr {
+        let mut e = node(ExprKind::Var(leaf.to_string()));
+        for _ in 0..100_000 {
+            let one = Box::new(node(ExprKind::Int(1)));
+            let (l, r) = if left {
+                (Box::new(e), one)
+            } else {
+                (one, Box::new(e))
+            };
+            e = node(ExprKind::BinOp(BinOp::Add, l, r));
+        }
+        e
+    }
+
+    #[test]
+    fn deep_expression_chains_hash_on_a_small_stack() {
+        for left in [true, false] {
+            let programs: Vec<&'static Program> = ["x", "y"]
+                .into_iter()
+                .map(|leaf| {
+                    let mut p = parse("fn f(x: i64, y: i64) -> i64 { ret 0; }");
+                    p.functions[0].body[0].kind = StmtKind::Return(chain(leaf, left));
+                    &*Box::leak(Box::new(p))
+                })
+                .collect();
+            std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    let digests: Vec<String> = programs
+                        .iter()
+                        .map(|p| {
+                            let f = &p.functions[0];
+                            assert!(collect_fn_callees(f).is_empty());
+                            let mut h = DomainHasher::new("T");
+                            let mut refs = SymbolRefs::default();
+                            let StmtKind::Return(e) = &f.body[0].kind else {
+                                unreachable!()
+                            };
+                            collect_expr_refs(e, &HashMap::new(), &mut refs);
+                            assert_eq!(refs.free_vars.len(), 1);
+                            hash_expr(&mut h, e, &HashMap::new());
+                            fn_body_hash(f, &mut refs);
+                            h.finish_hex()
+                        })
+                        .collect();
+                    assert_ne!(digests[0], digests[1]);
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn expression_child_order_reaches_the_digest() {
+        let digest = |body: &str| unit(&format!("fn main(a: i64, b: i64) -> i64 {{ ret {body}; }}"));
+        assert_all_distinct(&[
+            digest("(a + b) + a"),
+            digest("a + (b + a)"),
+            digest("(b + a) + a"),
+            digest("a + (a + b)"),
+        ]);
+    }
+
+    #[test]
+    fn nested_if_expressions_hash_in_linear_time() {
+        let stmt = |e: Expr| Stmt {
+            kind: StmtKind::Expr(e),
+            span: Span::new(1, 1),
+        };
+        let mut e = node(ExprKind::Int(1));
+        for _ in 0..28 {
+            e = node(ExprKind::IfExpr {
+                cond: Box::new(node(ExprKind::Bool(true))),
+                then_body: vec![stmt(e)],
+                else_body: vec![stmt(node(ExprKind::Int(0)))],
+            });
+        }
+        let mut refs = SymbolRefs::default();
+        collect_expr_refs(&e, &HashMap::new(), &mut refs);
+        hash_expr(&mut DomainHasher::new("T"), &e, &HashMap::new());
     }
 }

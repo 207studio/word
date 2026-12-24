@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use word_ast::ast::*;
 use word_parse::lexer::{tokenize_with_file, Token, TokenKind};
 use word_parse::parser::Parser;
+use word_parse::{fold_module_consts, MAX_PARSE_DEPTH};
 use word_ast::sourcemap::SourceMap;
 
 use crate::dce::{eliminate_dead_code, reachable, retain_live, DceStats};
@@ -14,8 +15,6 @@ use crate::manifest::{is_safe_relative_subpath, CrateKind, DepSpec};
 use crate::opaque;
 use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
 
-/// Fully resolved crate artifact ready for modular verification (`verify_program`)
-/// and deterministic linking (`own_program`).
 #[derive(Debug, Clone)]
 pub struct ResolvedCrate {
     pub name: String,
@@ -27,6 +26,7 @@ pub struct ResolvedCrate {
     /// Standalone resolved program containing ONLY this crate's declarations (mangled names,
     /// concrete array lengths, empty `uses`).
     pub own_program: Program,
+    pub resolved_program: Program,
     /// Modular verification program containing upstream `pub` contracts/types (with empty bodies
     /// for imported `pub fn`s) plus this crate's full AST with bodies.
     pub verify_program: Program,
@@ -118,6 +118,8 @@ impl ResolvedWorkspace {
             tokenized_crates.insert(cname.clone(), files);
             raw_catalogs.insert(cname.clone(), catalog);
         }
+
+        let reserved = reserved_link_names(&graph, &raw_catalogs);
 
         // Phase 2: Parse, resolve, validate visibility/boundaries, evaluate consts, check
         // E_PRIVATE_IN_PUBLIC, and compute crate_abi_hash in deterministic topological order.
@@ -241,33 +243,22 @@ impl ResolvedWorkspace {
                 &dep_pub_aliases_qualified,
             );
 
-            loop {
-                let prev_len = crate_local_aliases.len();
-                for (tf, scope) in files.iter().zip(file_scopes.iter()) {
-                    let (f_structs, f_enums, f_aliases) = augment_known_types_for_file(
-                        &base_structs,
-                        &base_enums,
-                        &dep_pub_aliases_qualified,
-                        &crate_local_aliases,
-                        scope,
-                        &raw_catalogs,
-                        &crate_exports,
-                    );
-                    let parsed_aliases = pre_parse_type_aliases(
-                        &tf.tokens,
-                        tf.file_id,
-                        &f_aliases,
-                        &f_structs,
-                        &f_enums,
-                    );
-                    for (aname, base, refin) in parsed_aliases {
-                        crate_local_aliases.entry(aname).or_insert((base, refin));
-                    }
-                }
-                if crate_local_aliases.len() == prev_len {
-                    break;
-                }
-            }
+            let (crate_consts, visible_consts) =
+                module_const_scopes(spec, &graph, &files, &file_scopes, &crate_exports);
+
+            order_local_aliases(
+                &files,
+                &file_scopes,
+                &base_structs,
+                &base_enums,
+                &dep_pub_aliases_qualified,
+                &raw_catalogs,
+                &crate_exports,
+                &visible_consts,
+                &mut crate_local_aliases,
+            );
+
+            let mut bound_aliases: HashMap<String, (Type, Option<Expr>)> = HashMap::new();
 
             // 2c. Full parse of each file in crate `cname`.
             let mut parsed_files: Vec<(usize, Program)> = Vec::with_capacity(files.len());
@@ -291,9 +282,30 @@ impl ResolvedWorkspace {
                     f_enums,
                     tf.file_id,
                 );
+                parser.bind_module_consts(visible_consts[file_idx].clone());
                 let prog = parser.parse_program_raw().map_err(|e| {
-                    syntax_error(&e, false, &spec.name, &tf.path.display().to_string())
+                    unfoldable_const_error(
+                        &e,
+                        spec,
+                        &files,
+                        &file_scopes,
+                        &raw_catalogs,
+                        &source_map,
+                    )
+                    .unwrap_or_else(|| {
+                        let mut error =
+                            syntax_error(&e, false, &spec.name, &tf.path.display().to_string());
+                        if names_negative_bound_length(&e, &tf.tokens) {
+                            error.code = PkgErrorCode::ConstEval;
+                        }
+                        error
+                    })
                 })?;
+                for ta in &prog.type_aliases {
+                    if let Some(bound) = parser.bound_alias(&ta.name) {
+                        bound_aliases.insert(ta.name.clone(), bound.clone());
+                    }
+                }
                 parsed_files.push((file_idx, prog));
             }
 
@@ -616,6 +628,11 @@ impl ResolvedWorkspace {
                 }
                 c.name = mangled.clone();
                 if c.is_pub {
+                    if let Some(value) = crate_consts.get(&orig_name) {
+                        exports
+                            .pub_const_values
+                            .insert(orig_name.clone(), value.clone());
+                    }
                     exports.pub_consts.insert(orig_name, mangled);
                 }
                 resolved_consts.push(c);
@@ -843,7 +860,15 @@ impl ResolvedWorkspace {
                 }
                 ta.name = mangled;
                 if ta.is_pub {
-                    exports.pub_type_aliases.insert(orig_name, ta.clone());
+                    let mut exported = ta.clone();
+                    if let Some((_, bound)) = bound_aliases.get(&orig_name) {
+                        exported.refinement = bound.clone();
+                        if let Some(r) = &mut exported.refinement {
+                            let locals = BTreeSet::from(["v".to_string()]);
+                            ctx.resolve_refinement_expr(r, &locals)?;
+                        }
+                    }
+                    exports.pub_type_aliases.insert(orig_name, exported);
                 }
                 resolved_aliases.push(ta);
             }
@@ -1384,6 +1409,8 @@ impl ResolvedWorkspace {
                 resolved_ifaces.push(iface);
             }
 
+            reject_reserved_identifiers(&files, &reserved, &spec.name, &source_map)?;
+
             let own_program = Program {
                 imports: Vec::new(),
                 uses: Vec::new(),
@@ -1413,7 +1440,7 @@ impl ResolvedWorkspace {
 
             // 2l. Construct modular `verify_program`: transitive upstream `pub` types & `pub fn`
             // contract stubs (empty bodies) + this crate's full AST with bodies.
-            let verify_program =
+            let (verify_program, resolved_program) =
                 build_verify_program(cname, &own_program, &graph, &resolved_crates, &source_map)?;
 
             crate_exports.insert(cname.clone(), exports);
@@ -1427,6 +1454,7 @@ impl ResolvedWorkspace {
                     allowed_effects: spec.allowed_effects.clone(),
                     deps: spec.deps.clone(),
                     own_program,
+                    resolved_program,
                     verify_program,
                     crate_abi_hash,
                     dep_abi_hashes,
@@ -1514,7 +1542,7 @@ impl ResolvedWorkspace {
 
         for cname in &closure {
             let rc = &self.crates[cname];
-            let mut prog = rc.own_program.clone();
+            let mut prog = rc.resolved_program.clone();
             let is_target_bin = cname == &canonical_bin;
             let mangled_main = mangle(&rc.ident, "main");
 
@@ -1531,7 +1559,7 @@ impl ResolvedWorkspace {
                 }
             }
 
-            merged.consts.extend(prog.consts);
+            extend_consts(&mut merged.consts, prog.consts);
             merged.resources.extend(prog.resources);
             merged.structs.extend(prog.structs);
             merged.enums.extend(prog.enums);
@@ -1544,8 +1572,6 @@ impl ResolvedWorkspace {
         }
 
         unify_foreign_symbols(&mut merged, &BTreeSet::new())?;
-        word_surface::resolve_surface(&mut merged)
-            .map_err(|msg| PkgError::new(PkgErrorCode::UnresolvedSymbol, msg))?;
         Ok(merged)
     }
 
@@ -1651,6 +1677,7 @@ struct ResolvedExports {
     pub_enums: BTreeMap<String, (String, BTreeSet<String>)>,
     pub_resources: BTreeMap<String, (String, BTreeSet<String>)>,
     pub_consts: BTreeMap<String, String>,
+    pub_const_values: ConstValues,
     pub_type_aliases: BTreeMap<String, TypeAlias>,
     pub_ifaces: BTreeMap<String, String>,
 }
@@ -1956,7 +1983,7 @@ fn discover_crate_source_files(
     }
 
     let mut files: Vec<(String, PathBuf)> = Vec::new();
-    collect_word_files_recursive(&src_dir, &src_dir, &canon_root, &spec.name, &mut files)?;
+    collect_word_files(&src_dir, &canon_root, &spec.name, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let per_target: BTreeSet<PathBuf> = spec
@@ -1986,84 +2013,72 @@ fn discover_crate_source_files(
     Ok(files.into_iter().map(|(_, p)| p).collect())
 }
 
-fn collect_word_files_recursive(
+fn collect_word_files(
     base_src: &Path,
-    dir: &Path,
     canon_root: &Path,
     crate_name: &str,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), PkgError> {
-    let entries = fs::read_dir(dir).map_err(|e| {
+    let io_error = |what: &str, path: &Path, e: std::io::Error| {
         PkgError::new(
             PkgErrorCode::ManifestIo,
-            format!("failed to read source directory {}: {}", dir.display(), e),
+            format!("failed to {what} {}: {}", path.display(), e),
         )
         .with_crate(crate_name)
-    })?;
-
-    for entry in entries {
-        let entry = entry.map_err(|e| {
-            PkgError::new(
-                PkgErrorCode::ManifestIo,
-                format!("failed to read directory entry in {}: {}", dir.display(), e),
+    };
+    let contained = |what: &str, path: &Path| -> Result<PathBuf, PkgError> {
+        let canon = fs::canonicalize(path).map_err(|e| io_error("canonicalize", path, e))?;
+        if !canon.starts_with(canon_root) {
+            return Err(PkgError::new(
+                PkgErrorCode::InvalidEntry,
+                format!(
+                    "source {what} '{}' in crate '{}' resolves outside crate root {}",
+                    path.display(),
+                    crate_name,
+                    canon_root.display()
+                ),
             )
-            .with_crate(crate_name)
-        })?;
-        let fname = entry.file_name();
-        let Some(fname_str) = fname.to_str() else {
-            continue;
-        };
-        if fname_str.starts_with('.') {
+            .with_crate(crate_name));
+        }
+        Ok(canon)
+    };
+
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut real_dirs = vec![base_src.to_path_buf()];
+    let mut linked_dirs: std::collections::VecDeque<PathBuf> = Default::default();
+    while let Some(dir) = real_dirs.pop().or_else(|| linked_dirs.pop_front()) {
+        if !visited.insert(contained("directory", &dir)?) {
             continue;
         }
-        let path = entry.path();
-        if path.is_dir() {
-            let canon_sub = fs::canonicalize(&path).map_err(|e| {
-                PkgError::new(
-                    PkgErrorCode::ManifestIo,
-                    format!("failed to canonicalize {}: {}", path.display(), e),
-                )
-                .with_crate(crate_name)
-            })?;
-            if !canon_sub.starts_with(canon_root) {
-                return Err(PkgError::new(
-                    PkgErrorCode::InvalidEntry,
-                    format!(
-                        "source directory '{}' in crate '{}' resolves outside crate root {}",
-                        path.display(),
-                        crate_name,
-                        canon_root.display()
-                    ),
-                )
-                .with_crate(crate_name));
+        let mut entries = fs::read_dir(&dir)
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(|e| io_error("read source directory", &dir, e))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let fname = entry.file_name();
+            let Some(fname_str) = fname.to_str() else {
+                continue;
+            };
+            if fname_str.starts_with('.') {
+                continue;
             }
-            collect_word_files_recursive(base_src, &path, canon_root, crate_name, out)?;
-        } else if path.is_file() && fname_str.ends_with(".word") {
-            let canon_file = fs::canonicalize(&path).map_err(|e| {
-                PkgError::new(
-                    PkgErrorCode::ManifestIo,
-                    format!("failed to canonicalize {}: {}", path.display(), e),
-                )
-                .with_crate(crate_name)
-            })?;
-            if !canon_file.starts_with(canon_root) {
-                return Err(PkgError::new(
-                    PkgErrorCode::InvalidEntry,
-                    format!(
-                        "source file '{}' in crate '{}' resolves outside crate root {}",
-                        path.display(),
-                        crate_name,
-                        canon_root.display()
-                    ),
-                )
-                .with_crate(crate_name));
+            let path = entry.path();
+            if path.is_dir() {
+                contained("directory", &path)?;
+                if entry.file_type().map_err(|e| io_error("inspect", &path, e))?.is_symlink() {
+                    linked_dirs.push_back(path);
+                } else {
+                    real_dirs.push(path);
+                }
+            } else if path.is_file() && fname_str.ends_with(".word") {
+                contained("file", &path)?;
+                let rel = path
+                    .strip_prefix(base_src)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, path));
             }
-            let rel = path
-                .strip_prefix(base_src)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((rel, path));
         }
     }
     Ok(())
@@ -2279,11 +2294,19 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                         Some(TokenKind::Gt | TokenKind::Shr)
                     )
             }
-            fn scan_one_mangled_type(tokens: &[Token], i: &mut usize, pending_gt: &mut bool) -> String {
+            fn scan_one_mangled_type(
+                tokens: &[Token],
+                i: &mut usize,
+                pending_gt: &mut bool,
+                depth: usize,
+            ) -> String {
+                if depth >= MAX_PARSE_DEPTH {
+                    return String::new();
+                }
                 match tokens.get(*i).map(|t| &t.kind) {
                     Some(TokenKind::LBracket) => {
                         *i += 1;
-                        let elem = scan_one_mangled_type(tokens, i, pending_gt);
+                        let elem = scan_one_mangled_type(tokens, i, pending_gt, depth + 1);
                         let mut len_str = String::new();
                         if tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::Semi) {
                             *i += 1;
@@ -2344,7 +2367,7 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                                 && !at_gt(tokens, *i, *pending_gt)
                                 && tokens[*i].kind != TokenKind::Eof
                             {
-                                let a = scan_one_mangled_type(tokens, i, pending_gt);
+                                let a = scan_one_mangled_type(tokens, i, pending_gt, depth + 1);
                                 if !a.is_empty() {
                                     sub_args.push(a);
                                 }
@@ -2374,7 +2397,7 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
             let scan_impl_head = |tokens: &[Token], i: &mut usize, impl_tps: &BTreeSet<String>| -> String {
                 let mut pending_gt = false;
                 if tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::LBracket) {
-                    return scan_one_mangled_type(tokens, i, &mut pending_gt);
+                    return scan_one_mangled_type(tokens, i, &mut pending_gt, 0);
                 }
                 let base = match tokens.get(*i).map(|t| &t.kind) {
                     Some(TokenKind::Ident(name)) => {
@@ -2409,7 +2432,7 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                     && !at_gt(tokens, *i, pending_gt)
                     && tokens[*i].kind != TokenKind::Eof
                 {
-                    let a = scan_one_mangled_type(tokens, i, &mut pending_gt);
+                    let a = scan_one_mangled_type(tokens, i, &mut pending_gt, 0);
                     if !a.is_empty() {
                         args.push(a);
                     }
@@ -2832,13 +2855,13 @@ fn augment_known_types_for_file(
 
 /// Extracts and parses top-level `pub? type Name = ...` declarations from a token stream so
 /// multi-file crates can reference crate-local type aliases across files in any order.
-fn pre_parse_type_aliases(
-    tokens: &[Token],
-    file_id: u32,
-    known_aliases: &HashMap<String, (Type, Option<Expr>)>,
-    known_structs: &HashSet<String>,
-    known_enums: &HashSet<String>,
-) -> Vec<(String, Type, Option<Expr>)> {
+struct AliasDecl {
+    file: usize,
+    name: String,
+    tokens: Vec<Token>,
+}
+
+fn alias_decls(file: usize, file_id: u32, tokens: &[Token]) -> Vec<AliasDecl> {
     let mut out = Vec::new();
     let mut i = 0;
     let mut brace_depth: usize = 0;
@@ -2931,33 +2954,433 @@ fn pre_parse_type_aliases(
             j += 1;
         }
 
-        let mut slice = tokens[start..j].to_vec();
-        let eof_span = slice
-            .last()
-            .map(|t| t.span)
-            .unwrap_or_else(|| Span::with_file(file_id, 1, 1));
-        slice.push(Token {
-            kind: TokenKind::Eof,
-            span: eof_span,
-        });
-
-        let mut p = Parser::with_known_types_and_file(
-            slice,
-            known_aliases.clone(),
-            known_structs.clone(),
-            known_enums.clone(),
-            file_id,
-        );
-        if let Ok(prog) = p.parse_program() {
-            for ta in prog.type_aliases {
-                out.push((ta.name, ta.base, ta.refinement));
-            }
+        let name_at = if tokens[i].kind == TokenKind::Pub {
+            i + 2
+        } else {
+            i + 1
+        };
+        if let Some(TokenKind::Ident(name)) = tokens.get(name_at).map(|t| &t.kind) {
+            let mut slice = tokens[start..j].to_vec();
+            let eof_span = slice
+                .last()
+                .map(|t| t.span)
+                .unwrap_or_else(|| Span::with_file(file_id, 1, 1));
+            slice.push(Token {
+                kind: TokenKind::Eof,
+                span: eof_span,
+            });
+            out.push(AliasDecl {
+                file,
+                name: name.clone(),
+                tokens: slice,
+            });
         }
 
         i = j;
     }
 
     out
+}
+
+fn referenced_names(tokens: &[Token]) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut path: Vec<&str> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let TokenKind::Ident(word) = &token.kind else {
+            continue;
+        };
+        let qualified = i >= 2 && tokens[i - 1].kind == TokenKind::ColonColon;
+        if !qualified {
+            path.clear();
+        }
+        path.push(word);
+        let qualifies = tokens.get(i + 1).map(|t| &t.kind) == Some(&TokenKind::ColonColon);
+        out.push((word.clone(), !qualified && !qualifies));
+        if path.len() > 1 {
+            out.push((path.join("::"), false));
+        }
+    }
+    out
+}
+
+type ConstValues = BTreeMap<String, ExprKind>;
+
+fn declared_const_names(tokens: &[Token]) -> BTreeSet<String> {
+    tokens
+        .windows(2)
+        .filter_map(|pair| match (&pair[0].kind, &pair[1].kind) {
+            (TokenKind::Const, TokenKind::Ident(name)) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn imported_const_values(
+    spec: &CrateSpec,
+    graph: &WorkspaceGraph,
+    scope: &FileScope,
+    crate_exports: &BTreeMap<String, ResolvedExports>,
+) -> ConstValues {
+    let exported = |dep: &str, sym: &str| {
+        crate_exports
+            .get(dep)
+            .and_then(|exp| exp.pub_const_values.get(sym))
+    };
+    let mut values = ConstValues::new();
+    for dep in &spec.deps {
+        let ident = &graph.crates[dep].ident;
+        for (name, value) in crate_exports.get(dep).iter().flat_map(|e| &e.pub_const_values) {
+            values.insert(format!("{ident}::{name}"), value.clone());
+        }
+    }
+    for (name, candidates) in &scope.wildcard {
+        let mut consts = candidates
+            .iter()
+            .filter(|(dep, _, kind)| *kind == RawSymKind::Const && dep != &spec.name);
+        if let (Some((dep, sym, _)), None) = (consts.next(), consts.next()) {
+            if let Some(value) = exported(dep, sym) {
+                values.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    for (name, entries) in &scope.explicit {
+        if let Some((dep, sym, _)) = entries
+            .iter()
+            .find(|(dep, _, kind)| *kind == RawSymKind::Const && dep != &spec.name)
+        {
+            match exported(dep, sym) {
+                Some(value) => values.insert(name.clone(), value.clone()),
+                None => values.remove(name),
+            };
+        }
+    }
+    values
+}
+
+fn bind_crate_consts(into: &mut ConstValues, ident: &str, crate_consts: &ConstValues) {
+    for (name, value) in crate_consts {
+        into.insert(name.clone(), value.clone());
+        into.insert(format!("{ident}::{name}"), value.clone());
+    }
+}
+
+fn module_const_scopes(
+    spec: &CrateSpec,
+    graph: &WorkspaceGraph,
+    files: &[TokenizedFile],
+    file_scopes: &[FileScope],
+    crate_exports: &BTreeMap<String, ResolvedExports>,
+) -> (ConstValues, Vec<ConstValues>) {
+    let declared: Vec<BTreeSet<String>> = files
+        .iter()
+        .map(|tf| declared_const_names(&tf.tokens))
+        .collect();
+    let mut imported: Vec<ConstValues> = file_scopes
+        .iter()
+        .map(|scope| imported_const_values(spec, graph, scope, crate_exports))
+        .collect();
+    for values in &mut imported {
+        values.retain(|name, _| !declared.iter().any(|names| names.contains(name)));
+    }
+    let mut crate_consts = ConstValues::new();
+    loop {
+        let before = crate_consts.len();
+        for ((tf, names), imports) in files.iter().zip(&declared).zip(&imported) {
+            if names.iter().all(|name| crate_consts.contains_key(name)) {
+                continue;
+            }
+            let mut known = imports.clone();
+            bind_crate_consts(&mut known, &spec.ident, &crate_consts);
+            for (name, value) in fold_module_consts(&[&tf.tokens], &known) {
+                crate_consts.entry(name).or_insert(value);
+            }
+        }
+        if crate_consts.len() == before {
+            break;
+        }
+    }
+    for values in &mut imported {
+        bind_crate_consts(values, &spec.ident, &crate_consts);
+    }
+    (crate_consts, imported)
+}
+
+fn names_negative_bound_length(parse_error: &str, tokens: &[Token]) -> bool {
+    parse_error
+        .split_once("negative array ")
+        .and_then(|(_, rest)| rest.split('\'').nth(1))
+        .is_some_and(|name| !declared_const_names(tokens).contains(name))
+}
+
+fn unfoldable_const_error(
+    parse_error: &str,
+    spec: &CrateSpec,
+    files: &[TokenizedFile],
+    file_scopes: &[FileScope],
+    raw_catalogs: &BTreeMap<String, RawCatalog>,
+    source_map: &SourceMap,
+) -> Option<PkgError> {
+    let (_, rest) = parse_error.split_once("cannot fold module const '")?;
+    let (blamed, _) = rest.split_once('\'')?;
+    let mut pending = vec![blamed.to_string()];
+    let mut seen = BTreeSet::new();
+    while let Some(wanted) = pending.pop() {
+        if !seen.insert(wanted.clone()) {
+            continue;
+        }
+        for (tf, scope) in files.iter().zip(file_scopes) {
+            for (at, pair) in tf.tokens.windows(2).enumerate() {
+                if pair[0].kind != TokenKind::Const
+                    || !matches!(&pair[1].kind, TokenKind::Ident(name) if *name == wanted)
+                {
+                    continue;
+                }
+                let initializer: Vec<Token> = tf.tokens[at + 2..]
+                    .iter()
+                    .take_while(|t| {
+                        !matches!(
+                            t.kind,
+                            TokenKind::Semi
+                                | TokenKind::Pub
+                                | TokenKind::Const
+                                | TokenKind::Type
+                                | TokenKind::Struct
+                                | TokenKind::Enum
+                                | TokenKind::Resource
+                                | TokenKind::Fn
+                                | TokenKind::Use
+                                | TokenKind::Eof
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                for (word, bare) in referenced_names(&initializer) {
+                    let Some((head, sym)) = word.split_once("::") else {
+                        if bare {
+                            pending.push(word);
+                        }
+                        continue;
+                    };
+                    let private = spec.deps.iter().find(|dep| {
+                        normalize_crate_ident(dep) == head
+                            && raw_catalogs[*dep].consts.get(sym) == Some(&false)
+                    });
+                    if let Some(dep) = private {
+                        return Some(span_error(
+                            PkgErrorCode::VisibilityDenied,
+                            format!("symbol '{}' in crate '{}' is private", sym, dep),
+                            &spec.name,
+                            pair[1].span,
+                            source_map,
+                            &format!("mark '{}' as `pub` in crate '{}'", sym, dep),
+                        ));
+                    }
+                }
+            }
+            if raw_catalogs[&spec.name].consts.contains_key(&wanted)
+                || scope.explicit.contains_key(&wanted)
+            {
+                continue;
+            }
+            let Some(token) = tf
+                .tokens
+                .iter()
+                .find(|t| matches!(&t.kind, TokenKind::Ident(name) if *name == wanted))
+            else {
+                continue;
+            };
+            let candidates = scope
+                .wildcard
+                .get(&wanted)
+                .into_iter()
+                .flatten()
+                .filter(|(_, _, kind)| *kind == RawSymKind::Const)
+                .count();
+            if candidates > 1 {
+                return Some(span_error(
+                    PkgErrorCode::DuplicateSymbol,
+                    format!("ambiguous wildcard-imported constant '{}'", wanted),
+                    &spec.name,
+                    token.span,
+                    source_map,
+                    "qualify the constant with its crate name",
+                ));
+            }
+            let private = scope.wildcard_crates.iter().find(|dep| {
+                **dep != spec.name && raw_catalogs[*dep].consts.get(&wanted) == Some(&false)
+            });
+            if let (0, Some(dep)) = (candidates, private) {
+                return Some(span_error(
+                    PkgErrorCode::VisibilityDenied,
+                    format!("symbol '{}' in crate '{}' is private", wanted, dep),
+                    &spec.name,
+                    token.span,
+                    source_map,
+                    &format!("mark '{}' as `pub` in crate '{}'", wanted, dep),
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn order_local_aliases(
+    files: &[TokenizedFile],
+    file_scopes: &[FileScope],
+    base_structs: &HashSet<String>,
+    base_enums: &HashSet<String>,
+    dep_pub_aliases_qualified: &HashMap<String, (Type, Option<Expr>)>,
+    raw_catalogs: &BTreeMap<String, RawCatalog>,
+    crate_exports: &BTreeMap<String, ResolvedExports>,
+    visible_consts: &[ConstValues],
+    crate_local_aliases: &mut HashMap<String, (Type, Option<Expr>)>,
+) {
+    let decls: Vec<AliasDecl> = files
+        .iter()
+        .enumerate()
+        .flat_map(|(i, tf)| alias_decls(i, tf.file_id, &tf.tokens))
+        .collect();
+    if decls.is_empty() {
+        return;
+    }
+    let known: Vec<_> = file_scopes
+        .iter()
+        .map(|scope| {
+            augment_known_types_for_file(
+                base_structs,
+                base_enums,
+                dep_pub_aliases_qualified,
+                &HashMap::new(),
+                scope,
+                raw_catalogs,
+                crate_exports,
+            )
+        })
+        .collect();
+    let mut declared: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, decl) in decls.iter().enumerate() {
+        declared.entry(&decl.name).or_default().push(i);
+    }
+    let references: Vec<Vec<(String, bool)>> = decls
+        .iter()
+        .map(|d| referenced_names(&d.tokens))
+        .collect();
+    let mut waiting: Vec<usize> = vec![0; decls.len()];
+    let mut dependents: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, decl) in decls.iter().enumerate() {
+        let mut needs: BTreeSet<&str> = BTreeSet::new();
+        let mut own_name_seen = false;
+        for (word, bare) in &references[i] {
+            if !bare {
+                continue;
+            }
+            if !own_name_seen && *word == decl.name {
+                own_name_seen = true;
+                continue;
+            }
+            if let Some((&name, _)) = declared.get_key_value(word.as_str()) {
+                needs.insert(name);
+            }
+        }
+        waiting[i] = needs.len();
+        for name in needs {
+            dependents.entry(name).or_default().push(i);
+        }
+    }
+    let mut ready: Vec<usize> = (0..decls.len()).rev().filter(|&i| waiting[i] == 0).collect();
+    while let Some(i) = ready.pop() {
+        let decl = &decls[i];
+        let (structs, enums, aliases) = &known[decl.file];
+        let mut used_structs = HashSet::new();
+        let mut used_enums = HashSet::new();
+        let mut used_aliases = HashMap::new();
+        for (word, _) in &references[i] {
+            if structs.contains(word) {
+                used_structs.insert(word.clone());
+            }
+            if enums.contains(word) {
+                used_enums.insert(word.clone());
+            }
+            if let Some(found) = crate_local_aliases.get(word).or_else(|| aliases.get(word)) {
+                used_aliases.insert(word.clone(), found.clone());
+            }
+        }
+        used_aliases.remove(&decl.name);
+        let mut parser = Parser::with_known_types_and_file(
+            decl.tokens.clone(),
+            used_aliases,
+            used_structs,
+            used_enums,
+            files[decl.file].file_id,
+        );
+        parser.bind_module_consts(references[i].iter().filter_map(|(word, _)| {
+            visible_consts[decl.file]
+                .get_key_value(word)
+                .map(|(name, value)| (name.clone(), value.clone()))
+        }));
+        let Ok(program) = parser.parse_program() else {
+            continue;
+        };
+        for ta in program.type_aliases {
+            if crate_local_aliases.contains_key(&ta.name) {
+                continue;
+            }
+            for &next in dependents.get(ta.name.as_str()).into_iter().flatten() {
+                waiting[next] -= 1;
+                if waiting[next] == 0 {
+                    ready.push(next);
+                }
+            }
+            let bound = parser
+                .bound_alias(&ta.name)
+                .cloned()
+                .unwrap_or((ta.base, ta.refinement));
+            crate_local_aliases.insert(ta.name, bound);
+        }
+    }
+}
+
+fn reserved_link_names(
+    graph: &WorkspaceGraph,
+    raw_catalogs: &BTreeMap<String, RawCatalog>,
+) -> HashMap<String, (String, String)> {
+    let mut reserved = HashMap::new();
+    for (crate_name, catalog) in raw_catalogs {
+        let ident = &graph.crates[crate_name].ident;
+        for symbol in catalog.symbols.keys() {
+            reserved.insert(mangle(ident, symbol), (crate_name.clone(), symbol.clone()));
+        }
+    }
+    reserved
+}
+
+fn reject_reserved_identifiers(
+    files: &[TokenizedFile],
+    reserved: &HashMap<String, (String, String)>,
+    crate_name: &str,
+    source_map: &SourceMap,
+) -> Result<(), PkgError> {
+    for tf in files {
+        for token in &tf.tokens {
+            let TokenKind::Ident(word) = &token.kind else {
+                continue;
+            };
+            if let Some((owner, symbol)) = reserved.get(word) {
+                return Err(span_error(
+                    PkgErrorCode::DuplicateSymbol,
+                    format!(
+                        "identifier '{word}' is reserved: it is the linked name of '{owner}::{symbol}'"
+                    ),
+                    crate_name,
+                    token.span,
+                    source_map,
+                    "rename the identifier; refer to imported items by their source name",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct ResolveCtx<'a> {
@@ -4131,6 +4554,7 @@ impl<'a> ResolveCtx<'a> {
                 if enum_name.is_empty() {
                     return Ok(());
                 }
+                self.reject_ambiguous_path_head(enum_name, variant, span)?;
                 // Case 1: 3-segment path `crate_ident::EnumName::Variant`
                 if let Some((crate_part, orig_enum)) = enum_name.split_once("::") {
                     let target_crate = self.resolve_target_crate(crate_part, span)?;
@@ -4457,6 +4881,7 @@ impl<'a> ResolveCtx<'a> {
             if self.active_tps.iter().any(|tp| tp == type_part) {
                 return Ok(());
             }
+            self.reject_ambiguous_path_head(type_part, method_name, span)?;
             if let Ok(Type::Struct(mangled_ty) | Type::Enum(mangled_ty)) =
                 self.resolve_type_name(type_part, span)
             {
@@ -4630,6 +5055,55 @@ impl<'a> ResolveCtx<'a> {
                     self.source_map,
                     "define the function in this crate or import it with `use dep_crate::fn_name;`",
                 ))
+    }
+
+    fn reject_ambiguous_path_head(
+        &self,
+        head: &str,
+        item: &str,
+        span: Span,
+    ) -> Result<(), PkgError> {
+        if head.contains("::") {
+            return Ok(());
+        }
+        let Ok(crate_name) = self.resolve_target_crate(head, span) else {
+            return Ok(());
+        };
+        let is_type = |k: &RawSymKind| {
+            matches!(
+                k,
+                RawSymKind::Struct
+                    | RawSymKind::Enum
+                    | RawSymKind::Resource
+                    | RawSymKind::TypeAlias
+                    | RawSymKind::Iface
+            )
+        };
+        let type_owner = if self.local.has_type_name(head) {
+            Some(self.spec.name.clone())
+        } else {
+            self.scope
+                .explicit
+                .get(head)
+                .into_iter()
+                .chain(self.scope.wildcard.get(head))
+                .flatten()
+                .find(|(_, _, kind)| is_type(kind))
+                .map(|(owner, _, _)| owner.clone())
+        };
+        let Some(type_owner) = type_owner else {
+            return Ok(());
+        };
+        Err(span_error(
+            PkgErrorCode::DuplicateSymbol,
+            format!(
+                "ambiguous path '{head}::{item}': '{head}' names both crate '{crate_name}' and type '{head}' from crate '{type_owner}'"
+            ),
+            &self.spec.name,
+            span,
+            self.source_map,
+            "rename the local type, or import it under another name, so the path has one meaning",
+        ))
     }
 
     fn resolve_target_crate(&self, raw_ident: &str, span: Span) -> Result<String, PkgError> {
@@ -6090,13 +6564,18 @@ fn check_stmts_visibility_for_pub(
     Ok(())
 }
 
+fn extend_consts(into: &mut Vec<ConstDecl>, more: Vec<ConstDecl>) {
+    let seen: HashSet<String> = into.iter().map(|c| c.name.clone()).collect();
+    into.extend(more.into_iter().filter(|c| !seen.contains(&c.name)));
+}
+
 fn build_verify_program(
     target_crate: &str,
     own_program: &Program,
     graph: &WorkspaceGraph,
     resolved_crates: &BTreeMap<String, ResolvedCrate>,
     source_map: &SourceMap,
-) -> Result<Program, PkgError> {
+) -> Result<(Program, Program), PkgError> {
     let closure = graph.transitive_closure(target_crate)?;
     let mut upstream = Program::default();
     let mut roots: Vec<String> = Vec::new();
@@ -6105,7 +6584,7 @@ fn build_verify_program(
         if dep == target_crate {
             continue;
         }
-        let mut dep_own = resolved_crates[dep].own_program.clone();
+        let mut dep_own = resolved_crates[dep].resolved_program.clone();
         let mangled_main = mangle(&graph.crates[dep].ident, "main");
         if dep_own.functions.iter().any(|f| f.name == "main") {
             rename_fn_in_program(&mut dep_own, "main", &mangled_main);
@@ -6131,7 +6610,7 @@ fn build_verify_program(
         roots.extend(dep_own.functions.iter().filter_map(|f| public(f.is_pub, &f.name)));
         roots.extend(dep_own.extern_fns.iter().filter_map(|f| public(f.is_pub, &f.name)));
 
-        upstream.consts.extend(dep_own.consts);
+        extend_consts(&mut upstream.consts, dep_own.consts);
         upstream.resources.extend(dep_own.resources);
         upstream.structs.extend(dep_own.structs);
         upstream.enums.extend(dep_own.enums);
@@ -6148,6 +6627,14 @@ fn build_verify_program(
     retain_live(&mut upstream, &live);
 
     let mut prog = upstream;
+    let upstream_consts = prog.consts.len();
+    let upstream_structs = prog.structs.len();
+    let upstream_enums = prog.enums.len();
+    let upstream_resources = prog.resources.len();
+    let upstream_aliases = prog.type_aliases.len();
+    let upstream_ifaces = prog.ifaces.len();
+    let upstream_impls = prog.iface_impls.len();
+    let upstream_drops = prog.drops.len();
     prog.consts.extend(own_program.consts.clone());
     prog.resources.extend(own_program.resources.clone());
     prog.structs.extend(own_program.structs.clone());
@@ -6171,7 +6658,22 @@ fn build_verify_program(
     opaque::check_resolved_program(&prog, &own_program.extern_fns, target_crate, source_map)?;
     check_resolved_pub_contract_calls(&prog, target_crate, source_map)?;
 
-    Ok(prog)
+    let own_functions = prog.functions.len() - own_program.functions.len();
+    let resolved = Program {
+        imports: Vec::new(),
+        uses: Vec::new(),
+        consts: prog.consts[upstream_consts..].to_vec(),
+        resources: prog.resources[upstream_resources..].to_vec(),
+        structs: prog.structs[upstream_structs..].to_vec(),
+        enums: prog.enums[upstream_enums..].to_vec(),
+        type_aliases: prog.type_aliases[upstream_aliases..].to_vec(),
+        ifaces: prog.ifaces[upstream_ifaces..].to_vec(),
+        iface_impls: prog.iface_impls[upstream_impls..].to_vec(),
+        functions: prog.functions[own_functions..].to_vec(),
+        drops: prog.drops[upstream_drops..].to_vec(),
+        extern_fns: own_program.extern_fns.clone(),
+    };
+    Ok((prog, resolved))
 }
 
 fn check_resolved_pub_contract_calls(

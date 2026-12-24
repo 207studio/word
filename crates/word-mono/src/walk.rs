@@ -3,24 +3,39 @@ use std::collections::HashMap;
 use word_ast::ast::{BinOp, Expr, ExprKind, MatchArm, Span, Stmt, StmtKind, Type, UnOp};
 
 use crate::infer::Goal;
-use crate::mono::{FnRef, Mono, TypeDecl};
+use crate::mono::{FnRef, Instance, Mono, TypeDecl};
 use crate::subst::{mentions_params, zip_subst, Subst};
 
-pub(crate) struct Typed {
-    pub expr: Expr,
+#[derive(Clone)]
+pub(crate) struct Typed<T = Expr> {
+    pub expr: T,
     pub ty: Option<Type>,
     pub weak: bool,
 }
 
-struct Walked {
-    kind: ExprKind,
-    ty: Option<Type>,
-    weak: bool,
+impl<T> Typed<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> Typed<U> {
+        Typed {
+            expr: f(self.expr),
+            ty: self.ty,
+            weak: self.weak,
+        }
+    }
+}
+
+pub(crate) type Info = Typed<()>;
+type Walked = Typed<Option<ExprKind>>;
+
+#[derive(Default)]
+pub(crate) struct Probes {
+    pub active: bool,
+    pub types: HashMap<String, Instance>,
+    cache: HashMap<(*const Expr, Option<Type>), Result<Info, String>>,
 }
 
 fn strong(kind: ExprKind, ty: Option<Type>) -> Walked {
     Walked {
-        kind,
+        expr: Some(kind),
         ty,
         weak: false,
     }
@@ -66,7 +81,7 @@ fn is_concrete_emittable(ty: &Type) -> bool {
     }
 }
 
-fn arithmetic(l: &Typed, r: &Typed) -> Option<Type> {
+fn arithmetic(l: &Info, r: &Info) -> Option<Type> {
     let (Some(a), Some(b)) = (&l.ty, &r.ty) else {
         return l.ty.clone().or_else(|| r.ty.clone());
     };
@@ -85,11 +100,69 @@ fn arithmetic(l: &Typed, r: &Typed) -> Option<Type> {
     } else {
         a
     };
-    let small = |t: &Typed| t.weak || t.ty == Some(Type::U8);
+    let small = |t: &Info| t.weak || t.ty == Some(Type::U8);
     if *picked == Type::U8 && small(l) && small(r) {
         Some(Type::I64)
     } else {
         Some(picked.clone())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Arithmetic,
+    Shift,
+    Compare,
+    Logic,
+}
+
+impl Family {
+    fn of(op: BinOp) -> Self {
+        match op {
+            BinOp::And | BinOp::Or => Self::Logic,
+            BinOp::Shl | BinOp::Shr => Self::Shift,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Self::Compare,
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Mod
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor => Self::Arithmetic,
+        }
+    }
+
+    fn hint(self, expected: Option<&Type>) -> Option<Type> {
+        match self {
+            Self::Logic => Some(Type::Bool),
+            Self::Compare => None,
+            Self::Shift | Self::Arithmetic => expected.filter(|t| t.is_numeric()).cloned(),
+        }
+    }
+
+    fn result(self, left: Info, right: Info) -> Info {
+        let (ty, weak) = match self {
+            Self::Compare | Self::Logic => (Some(Type::Bool), false),
+            Self::Shift => (legacy_let(left.ty), left.weak),
+            Self::Arithmetic => (arithmetic(&left, &right), left.weak && right.weak),
+        };
+        Info { expr: (), ty, weak }
+    }
+}
+
+struct Link<'a> {
+    op: BinOp,
+    rhs: &'a Expr,
+    span: Span,
+    hint: Option<Type>,
+}
+
+fn next_hint(first: &Info, fallback: &Option<Type>) -> Option<Type> {
+    if first.weak {
+        fallback.clone()
+    } else {
+        first.ty.clone().or_else(|| fallback.clone())
     }
 }
 
@@ -117,28 +190,50 @@ impl Mono<'_> {
         self.rewrite(e, Some(&Type::Bool))
     }
 
-    pub(crate) fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Typed, String> {
-        self.span = e.span;
-        let w = self.expr_kind(e, expected)?;
-        Ok(Typed {
-            expr: Expr {
-                kind: w.kind,
-                span: e.span,
-            },
-            ty: w.ty,
-            weak: w.weak,
-        })
+    fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Typed, String> {
+        let result = self.emit(e, expected);
+        self.probes.cache.clear();
+        self.probes.types.clear();
+        result
     }
 
-    fn boxed(&mut self, e: &Expr, expected: Option<&Type>) -> Result<(Box<Expr>, Typed), String> {
-        let t = self.expr(e, expected)?;
-        Ok((Box::new(t.expr.clone()), t))
+    pub(crate) fn probe(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Info, String> {
+        self.span = e.span;
+        let key = (std::ptr::from_ref(e), expected.cloned());
+        if let Some(result) = self.probes.cache.get(&key) {
+            return result.clone();
+        }
+        let active = self.probes.active;
+        self.probes.active = true;
+        let result = self.expr_kind(e, expected).map(|t| t.map(|_| ()));
+        self.probes.active = active;
+        self.probes.cache.insert(key, result.clone());
+        result
+    }
+
+    pub(crate) fn scan(
+        &mut self,
+        e: &Expr,
+        expected: Option<&Type>,
+    ) -> Result<Typed<Option<Expr>>, String> {
+        if self.probes.active {
+            return Ok(self.probe(e, expected)?.map(|_| None));
+        }
+        Ok(self.emit(e, expected)?.map(Some))
+    }
+
+    fn emit(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Typed, String> {
+        self.span = e.span;
+        Ok(self.expr_kind(e, expected)?.map(|kind| Expr {
+            kind: kind.expect("emitted expression"),
+            span: e.span,
+        }))
     }
 
     fn expr_kind(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Walked, String> {
         Ok(match &e.kind {
             ExprKind::Int(_) => Walked {
-                kind: e.kind.clone(),
+                expr: Some(e.kind.clone()),
                 ty: Some(
                     expected
                         .filter(|t| t.is_integer())
@@ -148,7 +243,7 @@ impl Mono<'_> {
                 weak: true,
             },
             ExprKind::Float(_) => Walked {
-                kind: e.kind.clone(),
+                expr: Some(e.kind.clone()),
                 ty: Some(
                     expected
                         .filter(|t| t.is_float())
@@ -162,36 +257,42 @@ impl Mono<'_> {
             ExprKind::Unit => strong(ExprKind::Unit, Some(Type::Unit)),
             ExprKind::Var(name) => strong(ExprKind::Var(name.clone()), self.lookup(name)),
             ExprKind::BinOp(_, _, _) => self.binop_chain(e, expected)?,
-            ExprKind::UnOp(UnOp::Not, inner) => {
-                let (inner, _) = self.boxed(inner, Some(&Type::Bool))?;
-                strong(ExprKind::UnOp(UnOp::Not, inner), Some(Type::Bool))
-            }
-            ExprKind::UnOp(UnOp::Neg, inner) => {
-                let (inner, t) = self.boxed(inner, expected)?;
+            ExprKind::UnOp(op, inner) => {
+                let not = *op == UnOp::Not;
+                let hint = if not { Some(&Type::Bool) } else { expected };
+                let t = self.scan(inner, hint)?;
                 Walked {
-                    kind: ExprKind::UnOp(UnOp::Neg, inner),
-                    ty: legacy_let(t.ty),
-                    weak: t.weak,
+                    expr: t.expr.map(|x| ExprKind::UnOp(*op, Box::new(x))),
+                    ty: if not {
+                        Some(Type::Bool)
+                    } else {
+                        legacy_let(t.ty)
+                    },
+                    weak: !not && t.weak,
                 }
             }
             ExprKind::Cast(inner, ty) => {
-                let (inner, _) = self.boxed(inner, None)?;
+                let inner = self.scan(inner, None)?;
                 let target = self.concrete_here(ty)?;
-                strong(ExprKind::Cast(inner, target.clone()), Some(target))
+                Walked {
+                    expr: inner
+                        .expr
+                        .map(|x| ExprKind::Cast(Box::new(x), target.clone())),
+                    ty: Some(target),
+                    weak: false,
+                }
             }
             ExprKind::ArrayLit(elems) => {
                 let mut elem = element(expected);
                 let has_explicit_elem = elem.is_some();
                 let mut fallback: Option<Type> = None;
                 let mut weak = true;
-                let mut out = Vec::with_capacity(elems.len());
-                let mut weak_indices = Vec::new();
-                for (idx, x) in elems.iter().enumerate() {
-                    let t = self.expr(x, elem.as_ref())?;
+                let mut hints = Vec::with_capacity(elems.len());
+                for x in elems {
+                    let t = self.probe(x, elem.as_ref())?;
+                    hints.push((elem.clone(), t.weak, t.ty.clone()));
                     weak &= t.weak;
-                    if t.weak {
-                        weak_indices.push((idx, t.ty.clone()));
-                    } else if elem.is_none() {
+                    if !t.weak && elem.is_none() {
                         let keep_first_numeric = !has_explicit_elem
                             && fallback.as_ref().is_some_and(Type::is_numeric)
                             && t.ty.as_ref().is_some_and(Type::is_numeric);
@@ -200,35 +301,34 @@ impl Mono<'_> {
                         }
                     }
                     fallback = fallback.or(t.ty);
-                    out.push(t.expr);
                 }
-                if !weak {
-                    if let Some(ref strong_elem) = elem {
-                        for (idx, prev_ty) in weak_indices {
-                            if prev_ty.as_ref() != Some(strong_elem) {
-                                out[idx] = self.rewrite(&elems[idx], Some(strong_elem))?;
-                            }
-                        }
-                    }
+                let mut out = Vec::with_capacity(elems.len());
+                for (x, (hint, flexible, ty)) in elems.iter().zip(hints) {
+                    let want = if flexible && !weak && elem.is_some() && ty != elem {
+                        elem.as_ref()
+                    } else {
+                        hint.as_ref()
+                    };
+                    out.extend(self.scan(x, want)?.expr);
                 }
-                let len = out.len();
-                let elem = elem.or(fallback);
                 Walked {
-                    kind: ExprKind::ArrayLit(out),
-                    ty: elem.map(|t| Type::Array(Box::new(t), len)),
+                    expr: Some(ExprKind::ArrayLit(out)),
+                    ty: elem
+                        .or(fallback)
+                        .map(|t| Type::Array(Box::new(t), elems.len())),
                     weak,
                 }
             }
             ExprKind::ArrayRepeat(value, n) => {
-                let (value, t) = self.boxed(value, element(expected).as_ref())?;
+                let t = self.scan(value, element(expected).as_ref())?;
                 Walked {
-                    kind: ExprKind::ArrayRepeat(value, *n),
+                    expr: t.expr.map(|x| ExprKind::ArrayRepeat(Box::new(x), *n)),
                     ty: t.ty.map(|t| Type::Array(Box::new(t), *n)),
                     weak: t.weak,
                 }
             }
             ExprKind::ArrayRepeatConst(value, len) => {
-                let (value, t) = self.boxed(value, element(expected).as_ref())?;
+                let t = self.scan(value, element(expected).as_ref())?;
                 let folded_ty = t.ty.map(|elem| {
                     if let Some(n) = self.const_table.get_usize(&self.crate_name, len) {
                         Type::Array(Box::new(elem), n)
@@ -237,24 +337,39 @@ impl Mono<'_> {
                     }
                 });
                 Walked {
-                    kind: ExprKind::ArrayRepeatConst(value, len.clone()),
+                    expr: t
+                        .expr
+                        .map(|x| ExprKind::ArrayRepeatConst(Box::new(x), len.clone())),
                     ty: folded_ty,
                     weak: t.weak,
                 }
             }
             ExprKind::Index(base, index) => {
-                let (base, b) = self.boxed(base, None)?;
-                let (index, _) = self.boxed(index, Some(&Type::I64))?;
-                strong(ExprKind::Index(base, index), element(b.ty.as_ref()))
+                let b = self.scan(base, None)?;
+                let i = self.scan(index, Some(&Type::I64))?;
+                Walked {
+                    expr: b
+                        .expr
+                        .zip(i.expr)
+                        .map(|(x, y)| ExprKind::Index(Box::new(x), Box::new(y))),
+                    ty: element(b.ty.as_ref()),
+                    weak: false,
+                }
             }
             ExprKind::FieldAccess(base, field) => {
-                let (base, b) = self.boxed(base, None)?;
+                let b = self.scan(base, None)?;
                 self.span = e.span;
                 let ty = match &b.ty {
                     Some(t) => self.field_type(t, field)?,
                     None => None,
                 };
-                strong(ExprKind::FieldAccess(base, field.clone()), ty)
+                Walked {
+                    expr: b
+                        .expr
+                        .map(|x| ExprKind::FieldAccess(Box::new(x), field.clone())),
+                    ty,
+                    weak: false,
+                }
             }
             ExprKind::StructLit {
                 name,
@@ -302,237 +417,149 @@ impl Mono<'_> {
     }
 
     fn binop_chain(&mut self, root: &Expr, expected: Option<&Type>) -> Result<Walked, String> {
-        let ExprKind::BinOp(top_op, l, r) = &root.kind else {
-            unreachable!()
-        };
-        let is_logic = |op: BinOp| matches!(op, BinOp::And | BinOp::Or);
-        let is_shift = |op: BinOp| matches!(op, BinOp::Shl | BinOp::Shr);
-        let is_arith = |op: BinOp| {
-            matches!(
-                op,
-                BinOp::Add
-                    | BinOp::Sub
-                    | BinOp::Mul
-                    | BinOp::Div
-                    | BinOp::Mod
-                    | BinOp::BitAnd
-                    | BinOp::BitOr
-                    | BinOp::BitXor
-            )
-        };
-        if is_shift(*top_op) {
-            let mut steps: Vec<(BinOp, &Expr, Span)> = Vec::new();
-            let mut cur = root;
-            while let ExprKind::BinOp(op, left, right) = &cur.kind {
-                if !is_shift(*op) {
-                    break;
-                }
-                steps.push((*op, right.as_ref(), cur.span));
-                cur = left.as_ref();
-            }
-            let hint = expected.filter(|t| t.is_numeric());
-            let mut acc = self.expr(cur, hint)?;
-            for (op, rhs, span) in steps.into_iter().rev() {
-                let b = self.expr(rhs, None)?;
-                let ty = legacy_let(acc.ty.clone());
-                let weak = acc.weak;
-                acc = Typed {
-                    expr: Expr {
-                        kind: ExprKind::BinOp(op, Box::new(acc.expr), Box::new(b.expr)),
-                        span,
-                    },
-                    ty,
-                    weak,
-                };
-            }
-            return Ok(Walked {
-                kind: acc.expr.kind,
-                ty: acc.ty,
-                weak: acc.weak,
+        let mut links = Vec::new();
+        let mut base = root;
+        let mut hint = expected.cloned();
+        while let ExprKind::BinOp(op, left, right) = &base.kind {
+            hint = Family::of(*op).hint(hint.as_ref());
+            links.push(Link {
+                op: *op,
+                rhs: right,
+                span: base.span,
+                hint: hint.clone(),
             });
+            base = left;
         }
-        if is_logic(*top_op) {
-            let mut steps: Vec<(BinOp, &Expr, Span)> = Vec::new();
-            let mut cur = root;
-            while let ExprKind::BinOp(op, left, right) = &cur.kind {
-                if !is_logic(*op) {
-                    break;
-                }
-                steps.push((*op, right.as_ref(), cur.span));
-                cur = left.as_ref();
+        links.reverse();
+        let mut start = 0;
+        let first = Family::of(links[0].op);
+        let grouped = links.get(1).is_some_and(|l| Family::of(l.op) == first);
+        let swap = first != Family::Shift
+            && (!grouped || first == Family::Compare)
+            && self.needs_context(base)
+            && !self.needs_context(links[0].rhs);
+        let mut acc = if swap {
+            start = 1;
+            let link = &mut links[0];
+            let mut right = self.probe(link.rhs, hint.as_ref())?;
+            hint = next_hint(&right, &hint);
+            let left = self.probe(base, hint.as_ref())?;
+            if right.weak && !left.weak {
+                link.hint = left.ty.clone();
+                right = self.probe(link.rhs, link.hint.as_ref())?;
             }
-            if steps.len() == 1 {
-                return self.binop(*top_op, l, r, expected);
+            Ok(first.result(left, right))
+        } else {
+            self.probe(base, hint.as_ref())
+        };
+        while start < links.len() {
+            let family = Family::of(links[start].op);
+            let mut end = start + 1;
+            while end < links.len() && Family::of(links[end].op) == family {
+                end += 1;
             }
-            let mut acc = self.expr(cur, Some(&Type::Bool))?;
-            for (op, rhs, span) in steps.into_iter().rev() {
-                let b = self.expr(rhs, Some(&Type::Bool))?;
-                acc = Typed {
-                    expr: Expr {
-                        kind: ExprKind::BinOp(op, Box::new(acc.expr), Box::new(b.expr)),
-                        span,
-                    },
-                    ty: Some(Type::Bool),
-                    weak: false,
-                };
-            }
-            return Ok(Walked {
-                kind: acc.expr.kind,
-                ty: acc.ty,
-                weak: acc.weak,
-            });
+            acc = self.infer_links(base, &mut hint, &mut links[..end], start, acc);
+            start = end;
         }
-        if is_arith(*top_op) {
-            let mut steps: Vec<(BinOp, &Expr, Span)> = Vec::new();
-            let mut cur = root;
-            while let ExprKind::BinOp(op, left, right) = &cur.kind {
-                if !is_arith(*op) {
-                    break;
-                }
-                steps.push((*op, right.as_ref(), cur.span));
-                cur = left.as_ref();
-            }
-            if steps.len() == 1 {
-                return self.binop(*top_op, l, r, expected);
-            }
-            let mut hint = expected.filter(|t| t.is_numeric()).cloned();
-            let ordered: Vec<(BinOp, &Expr, Span)> = steps.into_iter().rev().collect();
-            let mut acc = match self.expr(cur, hint.as_ref()) {
-                Ok(t) => t,
-                Err(err) if hint.is_none() && err.contains("E_MONO_INFER") => {
-                    let mut found = None;
-                    for &(_, rhs, _) in &ordered {
-                        if !self.needs_context(rhs) {
-                            if let Ok(probe) = self.expr(rhs, None) {
-                                if !probe.weak
-                                    && probe.ty.as_ref().is_some_and(Type::is_numeric)
-                                {
-                                    found = probe.ty;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(nh) = found {
-                        hint = Some(nh);
-                        self.expr(cur, hint.as_ref())?
-                    } else {
-                        return Err(err);
-                    }
-                }
-                Err(err) => return Err(err),
+        let info = acc?;
+        if self.probes.active {
+            return Ok(info.map(|_| None));
+        }
+        let mut expr = self.emit(base, hint.as_ref())?.expr;
+        for link in links {
+            let rhs = self.emit(link.rhs, link.hint.as_ref())?.expr;
+            expr = Expr {
+                kind: ExprKind::BinOp(link.op, Box::new(expr), Box::new(rhs)),
+                span: link.span,
             };
-            let mut upgraded = false;
-            for (idx, &(op, rhs, span)) in ordered.iter().enumerate() {
-                let next = if acc.weak {
-                    hint.clone()
-                } else {
-                    acc.ty.clone().or_else(|| hint.clone())
-                };
-                let b = self.expr(rhs, next.as_ref())?;
-                if acc.weak
-                    && !b.weak
-                    && !upgraded
-                    && b.ty != acc.ty
-                    && b.ty.as_ref().is_some_and(Type::is_numeric)
-                {
-                    let nh = b.ty.clone();
-                    hint = nh.clone();
-                    upgraded = true;
-                    let mut re_acc = self.expr(cur, nh.as_ref())?;
-                    for &(prev_op, prev_rhs, prev_span) in &ordered[..idx] {
-                        let prev_b = self.expr(prev_rhs, nh.as_ref())?;
-                        let ty = arithmetic(&re_acc, &prev_b);
-                        let weak = re_acc.weak && prev_b.weak;
-                        re_acc = Typed {
-                            expr: Expr {
-                                kind: ExprKind::BinOp(
-                                    prev_op,
-                                    Box::new(re_acc.expr),
-                                    Box::new(prev_b.expr),
-                                ),
-                                span: prev_span,
-                            },
-                            ty,
-                            weak,
-                        };
-                    }
-                    acc = re_acc;
-                }
-                let ty = arithmetic(&acc, &b);
-                let weak = acc.weak && b.weak;
-                acc = Typed {
-                    expr: Expr {
-                        kind: ExprKind::BinOp(op, Box::new(acc.expr), Box::new(b.expr)),
-                        span,
-                    },
-                    ty,
-                    weak,
-                };
-            }
-            return Ok(Walked {
-                kind: acc.expr.kind,
-                ty: acc.ty,
-                weak: acc.weak,
-            });
         }
-        self.binop(*top_op, l, r, expected)
+        Ok(info.map(|_| Some(expr.kind)))
     }
 
-    fn binop(
+    fn infer_links(
         &mut self,
-        op: BinOp,
-        l: &Expr,
-        r: &Expr,
-        expected: Option<&Type>,
-    ) -> Result<Walked, String> {
-        let logic = matches!(op, BinOp::And | BinOp::Or);
-        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
-        let compare = matches!(
-            op,
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-        );
-        let hint = if logic {
-            Some(Type::Bool)
-        } else if compare {
-            None
-        } else {
-            expected.filter(|t| t.is_numeric()).cloned()
+        base: &Expr,
+        hint: &mut Option<Type>,
+        links: &mut [Link<'_>],
+        start: usize,
+        acc: Result<Info, String>,
+    ) -> Result<Info, String> {
+        let family = Family::of(links[start].op);
+        let multi = links.len() > start + 1;
+        let arith_chain = multi && family == Family::Arithmetic;
+        let logic_chain = multi && family == Family::Logic;
+        let mut context = links[start].hint.clone();
+        let mut left = match acc {
+            Ok(t) => t,
+            Err(err) if arith_chain && context.is_none() && err.contains("E_MONO_INFER") => {
+                let strong = links[start..]
+                    .iter()
+                    .find_map(|link| {
+                        if self.needs_context(link.rhs) {
+                            return None;
+                        }
+                        let t = self.probe(link.rhs, None).ok()?;
+                        t.ty.filter(|ty| !t.weak && ty.is_numeric())
+                    })
+                    .ok_or(err)?;
+                context = Some(strong);
+                *hint = context.clone();
+                self.refine_prefix(base, hint, &mut links[..start], start)?
+            }
+            Err(err) => return Err(err),
         };
-        if shift {
-            let a = self.expr(l, hint.as_ref())?;
-            let b = self.expr(r, None)?;
-            return Ok(Walked {
-                kind: ExprKind::BinOp(op, Box::new(a.expr), Box::new(b.expr)),
-                ty: legacy_let(a.ty),
-                weak: a.weak,
-            });
+        for i in start..links.len() {
+            let link = &mut links[i];
+            link.hint = match family {
+                Family::Shift => None,
+                Family::Logic if logic_chain => Some(Type::Bool),
+                _ => next_hint(&left, &context),
+            };
+            let right = self.probe(link.rhs, link.hint.as_ref())?;
+            let refine = match family {
+                Family::Shift => false,
+                Family::Logic => !logic_chain,
+                Family::Compare => true,
+                Family::Arithmetic => {
+                    !arith_chain
+                        || (right.ty != left.ty && right.ty.as_ref().is_some_and(Type::is_numeric))
+                }
+            };
+            if refine && left.weak && !right.weak {
+                if arith_chain {
+                    context = right.ty.clone();
+                }
+                *hint = if i == 0 {
+                    right.ty.clone()
+                } else {
+                    right.ty.clone().filter(Type::is_numeric)
+                };
+                left = self.refine_prefix(base, hint, &mut links[..i], start)?;
+            }
+            left = family.result(left, right);
         }
-        let swap = self.needs_context(l) && !self.needs_context(r);
-        let (first, second) = if swap { (r, l) } else { (l, r) };
-        let mut a = self.expr(first, hint.as_ref())?;
-        let next = if a.weak {
-            hint.clone()
-        } else {
-            a.ty.clone().or(hint.clone())
-        };
-        let b = self.expr(second, next.as_ref())?;
-        if a.weak && !b.weak {
-            a = self.expr(first, b.ty.as_ref())?;
+        Ok(left)
+    }
+
+    fn refine_prefix(
+        &mut self,
+        base: &Expr,
+        hint: &Option<Type>,
+        prefix: &mut [Link<'_>],
+        group_start: usize,
+    ) -> Result<Info, String> {
+        let mut left = self.probe(base, hint.as_ref())?;
+        for (i, link) in prefix.iter_mut().enumerate() {
+            let family = Family::of(link.op);
+            link.hint = match family {
+                Family::Shift => None,
+                _ if i >= group_start => hint.clone(),
+                _ => next_hint(&left, hint),
+            };
+            let right = self.probe(link.rhs, link.hint.as_ref())?;
+            left = family.result(left, right);
         }
-        let (a, b) = if swap { (b, a) } else { (a, b) };
-        let (ty, weak) = if logic || compare {
-            (Some(Type::Bool), false)
-        } else if matches!(op, BinOp::Shl | BinOp::Shr) {
-            (legacy_let(a.ty.clone()), a.weak)
-        } else {
-            (arithmetic(&a, &b), a.weak && b.weak)
-        };
-        Ok(Walked {
-            kind: ExprKind::BinOp(op, Box::new(a.expr), Box::new(b.expr)),
-            ty,
-            weak,
-        })
+        Ok(left)
     }
 
     fn decl_member(&mut self, index: usize, args: &[Type], member: &Type) -> Result<Type, String> {
@@ -545,7 +572,7 @@ impl Mono<'_> {
         let (Type::Struct(name) | Type::Enum(name)) = ty else {
             return None;
         };
-        if let Some(inst) = self.instances.get(name) {
+        if let Some(inst) = self.instance(name) {
             return Some((inst.template, inst.args.clone()));
         }
         let i = self.find_type(name, &self.crate_name)?;
@@ -669,7 +696,9 @@ impl Mono<'_> {
                 (Some((i, _)), Some(t)) => Some(self.decl_member(i, &[], t)?),
                 _ => None,
             };
-            out.push((f.clone(), self.rewrite(value, want.as_ref())?));
+            if let Some(v) = self.scan(value, want.as_ref())?.expr {
+                out.push((f.clone(), v));
+            }
         }
         let name = found.map_or_else(|| name.to_string(), |(i, _)| self.written_name(i, name));
         Ok(strong(
@@ -746,7 +775,7 @@ impl Mono<'_> {
             _ => None,
         };
         let value = match payload {
-            Some(p) => Some(self.rewrite(p, want.as_ref())?),
+            Some(p) => self.scan(p, want.as_ref())?.expr,
             None => None,
         };
         let name = found.map_or_else(
@@ -873,7 +902,7 @@ impl Mono<'_> {
             self.reject_type_args(callee, false, type_args)?;
             let mut values = Vec::with_capacity(args.len());
             for a in args {
-                values.push(self.rewrite(a, None)?);
+                values.extend(self.scan(a, None)?.expr);
             }
             return Ok(strong(build(callee.to_string(), values), None));
         };
@@ -894,7 +923,7 @@ impl Mono<'_> {
                     Some(p) => Some(self.concretize(&p.ty, &Subst::new(), crate_name)?),
                     None => None,
                 };
-                values.push(self.rewrite(a, want.as_ref())?);
+                values.extend(self.scan(a, want.as_ref())?.expr);
             }
             self.span = span;
             let ret = self.concretize(ret, &Subst::new(), crate_name)?;
@@ -924,11 +953,15 @@ impl Mono<'_> {
         let solved = self.solve(&goal, expected)?;
         self.span = span;
         let subst = zip_subst(type_params, &solved.type_args);
-        let instance = self.fn_instance(i, solved.type_args)?;
+        let expr = if self.probes.active {
+            None
+        } else {
+            Some(build(self.fn_instance(i, solved.type_args)?, solved.values))
+        };
         let weak = solved.flexible && mentions_params(ret);
         let ret = self.concretize(ret, &subst, crate_name)?;
         Ok(Walked {
-            kind: build(instance, solved.values),
+            expr,
             ty: Some(ret),
             weak: weak && matches!(goal.ret, Type::TypeParam(_)),
         })
@@ -1008,11 +1041,11 @@ impl Mono<'_> {
                 ("thread.spawn", 1) => spawned.clone(),
                 _ => None,
             };
-            let t = self.expr(a, want.as_ref())?;
+            let t = self.scan(a, want.as_ref())?;
             if j == 0 {
                 first = t.ty.clone();
             }
-            values.push(t.expr);
+            values.extend(t.expr);
         }
         let ty = match callee {
             "slice.from_buf" | "slice.from_str" | "os.argv" => Some(bytes()),
@@ -1325,7 +1358,7 @@ impl Mono<'_> {
         let mut surviving: Option<Vec<HashMap<String, Option<Type>>>> = None;
         for arm in arms {
             self.scopes = saved.clone();
-            let rewritten = self.arm(arm, scrutinee, tail)?.0;
+            let rewritten = self.arm(arm, scrutinee, tail)?;
             if !stmts_terminate(&rewritten.body) && surviving.is_none() {
                 surviving = Some(self.scopes.clone());
             }
@@ -1353,7 +1386,7 @@ impl Mono<'_> {
             binding: Option<String>,
             prefix: Vec<Stmt>,
             after_prefix_scopes: Vec<HashMap<String, Option<Type>>>,
-            tail_done: Option<(Stmt, Option<Typed>, Vec<HashMap<String, Option<Type>>>)>,
+            tail_done: Option<(Stmt, Option<Info>, Vec<HashMap<String, Option<Type>>>)>,
         }
         let mut passes: Vec<ArmPass> = Vec::with_capacity(arms.len());
         for arm in arms {
@@ -1387,12 +1420,17 @@ impl Mono<'_> {
                             } else if fallback.is_none() && t.ty.is_some() {
                                 fallback = t.ty.clone();
                             }
+                            let info = Info {
+                                expr: (),
+                                ty: t.ty,
+                                weak: t.weak,
+                            };
                             let tail_stmt = Stmt {
-                                kind: StmtKind::Expr(t.expr.clone()),
+                                kind: StmtKind::Expr(t.expr),
                                 span: last.span,
                             };
                             self.scopes.pop();
-                            Some((tail_stmt, Some(t), self.scopes.clone()))
+                            Some((tail_stmt, Some(info), self.scopes.clone()))
                         }
                         Err(e) if e.contains("E_MONO_INFER") => {
                             self.scopes.pop();
@@ -1493,36 +1531,23 @@ impl Mono<'_> {
         arm: &MatchArm,
         scrutinee: Option<&Type>,
         tail: Option<&Type>,
-    ) -> Result<(MatchArm, Option<Typed>), String> {
+    ) -> Result<MatchArm, String> {
         self.scopes.push(HashMap::new());
         let pattern = match &arm.pattern {
             Some(p) => Some(self.pattern(p, arm.binding.as_deref(), scrutinee)?),
             None => None,
         };
         let mut body = Vec::with_capacity(arm.body.len());
-        let mut result = None;
         for (i, s) in arm.body.iter().enumerate() {
-            match &s.kind {
-                StmtKind::Expr(value) if i + 1 == arm.body.len() => {
-                    let t = self.expr(value, tail)?;
-                    body.push(Stmt {
-                        kind: StmtKind::Expr(t.expr.clone()),
-                        span: s.span,
-                    });
-                    result = Some(t);
-                }
-                _ => body.push(self.stmt(s, None)?),
-            }
+            let hint = tail.filter(|_| i + 1 == arm.body.len());
+            body.push(self.stmt(s, hint)?);
         }
         self.scopes.pop();
-        Ok((
-            MatchArm {
-                pattern,
-                binding: arm.binding.clone(),
-                body,
-            },
-            result,
-        ))
+        Ok(MatchArm {
+            pattern,
+            binding: arm.binding.clone(),
+            body,
+        })
     }
 
     fn pattern(
