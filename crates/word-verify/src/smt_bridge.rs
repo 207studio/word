@@ -18,6 +18,29 @@ pub(crate) fn comparison(op: BinOp, a: LinExpr, b: LinExpr) -> Option<Formula> {
     }
 }
 
+fn summarize_known_bounds(f: &FnDecl, st: &VerifyState) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in &f.params {
+        if out.len() >= 8 {
+            break;
+        }
+        let ssa = st.current_ssa(&p.name);
+        if let Some((lo, hi)) = crate::interval::extract_lin_bounds(&st.path_conds, &LinExpr::var(&ssa)) {
+            if lo > i64::MIN as i128 || hi < i64::MAX as i128 {
+                out.push(format!("{} <= {} && {} <= {}", lo, p.name, p.name, hi));
+            }
+        }
+        if matches!(p.ty, Type::Slice(_)) {
+            let len_key = format!("{}.len", p.name);
+            let len_ssa = st.current_ssa(&len_key);
+            if let Some((lo, hi)) = crate::interval::extract_lin_bounds(&st.path_conds, &LinExpr::var(&len_ssa)) {
+                out.push(format!("{} <= {} && {} <= {}", lo, len_key, len_key, hi));
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn bool_equality(op: BinOp, a: (Formula, Formula), b: (Formula, Formula)) -> (Formula, Formula) {
     let same = Formula::Or(vec![
         Formula::And(vec![a.0.clone(), b.0.clone()]),
@@ -93,25 +116,47 @@ impl<'a> Verifier<'a> {
                 if clean_ce.is_empty() {
                     clean_ce = raw_model;
                 }
-                self.emit_fn_diag(
-                    f,
+                let cause = if !st.active_loop_invs.is_empty() {
+                    crate::DiagCause::InsufficientInvariant
+                } else {
+                    crate::DiagCause::RealCounterexample
+                };
+                let known = summarize_known_bounds(f, st);
+                let missing = violated.clone();
+                self.emit_diag_structured(
                     code,
+                    cause,
+                    &f.name,
+                    &f.crate_name,
                     span,
                     msg.to_string(),
                     violated,
                     Some(clean_ce),
+                    known,
+                    missing,
                     hint.to_string(),
                 );
                 false
             }
             Err(ProveErr::Unknown(reason)) => {
-                self.emit_fn_diag(
-                    f,
+                let cause = if reason.contains("budget") {
+                    crate::DiagCause::SolverBudgetExceeded
+                } else {
+                    crate::DiagCause::UnsupportedTheory
+                };
+                let known = summarize_known_bounds(f, st);
+                let missing = violated.clone();
+                self.emit_diag_structured(
                     "E_PROOF_UNKNOWN",
+                    cause,
+                    &f.name,
+                    &f.crate_name,
                     span,
                     format!("{} (solver returned Unknown: {})", msg, reason),
                     violated,
                     None,
+                    known,
+                    missing,
                     "simplify constraint or split into smaller verified helper functions".to_string(),
                 );
                 false
@@ -223,7 +268,10 @@ impl<'a> Verifier<'a> {
                 } else if let Some(c) = b.as_const() {
                     a.checked_scale(c)
                 } else {
-                    None
+                    st.mul_terms
+                        .iter()
+                        .find(|(a2, b2, _)| (*a2 == a && *b2 == b) || (*a2 == b && *b2 == a))
+                        .map(|(_, _, tmp)| LinExpr::var(tmp))
                 }
             }
             _ => None,

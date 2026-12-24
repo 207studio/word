@@ -1,9 +1,31 @@
 use std::collections::BTreeMap;
 use word_ast::ast::Span;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagCause {
+    Semantic,
+    RealCounterexample,
+    InsufficientInvariant,
+    SolverBudgetExceeded,
+    UnsupportedTheory,
+}
+
+impl DiagCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiagCause::Semantic => "semantic",
+            DiagCause::RealCounterexample => "real_counterexample",
+            DiagCause::InsufficientInvariant => "insufficient_invariant",
+            DiagCause::SolverBudgetExceeded => "solver_budget_exceeded",
+            DiagCause::UnsupportedTheory => "unsupported_theory",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
     pub code: &'static str,
+    pub cause: DiagCause,
     pub crate_name: String,
     pub file: String,
     pub function: String,
@@ -13,6 +35,8 @@ pub struct Diagnostic {
     pub message: String,
     pub violated_contract: Option<String>,
     pub counterexample: Option<BTreeMap<String, i128>>,
+    pub known: Vec<String>,
+    pub missing: Option<String>,
     pub repair_hint: String,
     pub fix_hint: Option<String>,
 }
@@ -41,13 +65,23 @@ impl Diagnostic {
             Some(s) => format!("\"{}\"", escape_json(s)),
             None => "null".to_string(),
         };
+        let known_json: Vec<String> = self
+            .known
+            .iter()
+            .map(|k| format!("\"{}\"", escape_json(k)))
+            .collect();
+        let missing_json = match &self.missing {
+            Some(s) => format!("\"{}\"", escape_json(s)),
+            None => "null".to_string(),
+        };
         let fh = match &self.fix_hint {
             Some(s) => format!("\"{}\"", escape_json(s)),
             None => "null".to_string(),
         };
         format!(
-            "{{\"code\": \"{}\", \"crate\": \"{}\", \"file\": \"{}\", \"fn\": \"{}\", \"line\": {}, \"col\": {}, \"msg\": \"{}\", \"violated\": {}, \"counterexample\": {}, \"repair_hint\": \"{}\", \"fix_hint\": {}}}",
+            "{{\"code\": \"{}\", \"cause\": \"{}\", \"crate\": \"{}\", \"file\": \"{}\", \"fn\": \"{}\", \"line\": {}, \"col\": {}, \"msg\": \"{}\", \"violated\": {}, \"counterexample\": {}, \"known\": [{}], \"missing\": {}, \"repair_hint\": \"{}\", \"fix_hint\": {}}}",
             self.code,
+            self.cause.as_str(),
             escape_json(&self.crate_name),
             escape_json(&self.file),
             escape_json(&self.function),
@@ -56,6 +90,8 @@ impl Diagnostic {
             escape_json(&self.message),
             vc,
             ce,
+            known_json.join(", "),
+            missing_json,
             escape_json(&self.repair_hint),
             fh
         )

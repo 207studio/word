@@ -27,7 +27,7 @@ pub use cap::{
     audit_program_effects, audit_program_effects_sealed, effect_permitted_by_budget, CrateCapPolicy, CrateEffectAudit,
     EffectAuditReport, EffectBudgetViolation,
 };
-pub use diag::{Diagnostic, VerifyReport};
+pub use diag::{DiagCause, Diagnostic, VerifyReport};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -46,7 +46,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m1a";
+const RULES_VERSION: &str = "m1b";
 
 pub struct Verifier<'a> {
     program: &'a Program,
@@ -304,9 +304,40 @@ impl<'a> Verifier<'a> {
         counterexample: Option<BTreeMap<String, i128>>,
         hint: String,
     ) {
+        self.emit_diag_structured(
+            code,
+            DiagCause::Semantic,
+            fn_name,
+            crate_hint,
+            span,
+            message,
+            violated_contract,
+            counterexample,
+            Vec::new(),
+            None,
+            hint,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_diag_structured(
+        &mut self,
+        code: &'static str,
+        cause: DiagCause,
+        fn_name: &str,
+        crate_hint: &str,
+        span: &Span,
+        message: String,
+        violated_contract: Option<String>,
+        counterexample: Option<BTreeMap<String, i128>>,
+        known: Vec<String>,
+        missing: Option<String>,
+        hint: String,
+    ) {
         let (crate_name, file) = self.resolve_location(crate_hint, span);
         self.diagnostics.push(Diagnostic {
             code,
+            cause,
             crate_name,
             file,
             function: fn_name.to_string(),
@@ -316,6 +347,8 @@ impl<'a> Verifier<'a> {
             message,
             violated_contract,
             counterexample,
+            known,
+            missing,
             repair_hint: hint.clone(),
             fix_hint: Some(hint),
         });
@@ -608,3 +641,6 @@ mod tests_p3b;
 
 #[cfg(test)]
 mod tests_p3c;
+
+#[cfg(test)]
+mod tests_m1;

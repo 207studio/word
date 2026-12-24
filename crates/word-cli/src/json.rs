@@ -139,9 +139,11 @@ pub fn diag_to_json(d: &Diagnostic) -> String {
     } else {
         json_str(hint)
     };
+    let known_arr = json_str_array(d.known.iter().map(String::as_str));
     format!(
-        "{{\"code\": {}, \"crate\": {}, \"file\": {}, \"line\": {}, \"col\": {}, \"fn\": {}, \"message\": {}, \"violated\": {}, \"counterexample\": {}, \"fix_hint\": {}}}",
+        "{{\"code\": {}, \"cause\": {}, \"crate\": {}, \"file\": {}, \"line\": {}, \"col\": {}, \"fn\": {}, \"message\": {}, \"violated\": {}, \"counterexample\": {}, \"known\": {}, \"missing\": {}, \"fix_hint\": {}}}",
         json_str(d.code),
+        json_str(d.cause.as_str()),
         crate_val,
         file_val,
         d.line,
@@ -150,6 +152,8 @@ pub fn diag_to_json(d: &Diagnostic) -> String {
         json_str(&d.message),
         json_opt_str(d.violated_contract.as_deref()),
         ce,
+        known_arr,
+        json_opt_str(d.missing.as_deref()),
         fix_hint_val,
     )
 }

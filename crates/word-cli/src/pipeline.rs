@@ -43,6 +43,7 @@ pub fn monomorphize(
         let (code, hint) = mono_code_and_hint(&message);
         Box::new(Diagnostic {
             code,
+            cause: word_verify::DiagCause::Semantic,
             crate_name: crate_name.to_string(),
             file: file.to_string(),
             function: String::new(),
@@ -52,6 +53,8 @@ pub fn monomorphize(
             message,
             violated_contract: None,
             counterexample: None,
+            known: Vec::new(),
+            missing: None,
             repair_hint: hint.to_string(),
             fix_hint: Some(hint.to_string()),
         })

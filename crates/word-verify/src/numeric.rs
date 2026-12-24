@@ -482,10 +482,22 @@ impl<'a> Verifier<'a> {
             BinOp::BitAnd => {
                 let tmp = st.fresh("band");
                 self.assume_range_for_type(st, &ty, &tmp);
-                if let Some(mask) = re.as_ref().and_then(LinExpr::as_const) {
-                    if mask >= 0 {
-                        st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)));
-                        st.path_conds.push(Formula::le(LinExpr::var(&tmp), LinExpr::constant(mask)));
+                let zero = LinExpr::constant(0);
+                for side in [&re, &le] {
+                    if let Some(mask) = side.as_ref().and_then(LinExpr::as_const) {
+                        if mask >= 0 {
+                            st.path_conds.push(Formula::ge(LinExpr::var(&tmp), zero.clone()));
+                            st.path_conds.push(Formula::le(LinExpr::var(&tmp), LinExpr::constant(mask)));
+                        }
+                    }
+                }
+                if let (Some(a), Some(b)) = (&le, &re) {
+                    let a_nn = prove_implication(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
+                    let b_nn = prove_implication(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
+                    if a_nn && b_nn {
+                        st.path_conds.push(Formula::ge(LinExpr::var(&tmp), zero));
+                        st.path_conds.push(Formula::le(LinExpr::var(&tmp), a.clone()));
+                        st.path_conds.push(Formula::le(LinExpr::var(&tmp), b.clone()));
                     }
                 }
                 Some(LinExpr::var(tmp))
@@ -528,12 +540,45 @@ impl<'a> Verifier<'a> {
                             st.path_conds.push(Formula::le(LinExpr::var(&tmp), a.clone()));
                         }
                     }
+                } else if let (Some(a), Some(k)) = (&le, re.as_ref().and_then(LinExpr::as_const)) {
+                    if (0..=30).contains(&k) && k < width {
+                        let scale = 1i128 << k;
+                        let (lo, hi) = bounds_of(&ty);
+                        if let Some(scaled) = a.checked_scale(scale) {
+                            let fits = Formula::And(vec![
+                                Formula::ge(a.clone(), LinExpr::constant(0)),
+                                Formula::ge(scaled.clone(), LinExpr::constant(lo)),
+                                Formula::le(scaled.clone(), LinExpr::constant(hi)),
+                            ]);
+                            if prove_implication(&st.path_conds, &fits).is_ok() {
+                                st.path_conds.push(Formula::eq(LinExpr::var(&tmp), scaled));
+                            }
+                        }
+                    }
                 }
                 Some(LinExpr::var(tmp))
             }
             BinOp::BitOr | BinOp::BitXor => {
                 let tmp = st.fresh("bit");
                 self.assume_range_for_type(st, &ty, &tmp);
+                if let (Some(a), Some(b)) = (&le, &re) {
+                    let zero = LinExpr::constant(0);
+                    let a_nn = prove_implication(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
+                    let b_nn = prove_implication(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
+                    if a_nn && b_nn {
+                        st.path_conds.push(Formula::ge(LinExpr::var(&tmp), zero));
+                        if op == BinOp::BitOr {
+                            st.path_conds.push(Formula::ge(LinExpr::var(&tmp), a.clone()));
+                            st.path_conds.push(Formula::ge(LinExpr::var(&tmp), b.clone()));
+                        }
+                        if let Some(sum) = a.checked_add(b) {
+                            let (_, hi) = bounds_of(&ty);
+                            if prove_implication(&st.path_conds, &Formula::le(sum.clone(), LinExpr::constant(hi))).is_ok() {
+                                st.path_conds.push(Formula::le(LinExpr::var(&tmp), sum));
+                            }
+                        }
+                    }
+                }
                 Some(LinExpr::var(tmp))
             }
             _ => None,
@@ -553,6 +598,16 @@ impl<'a> Verifier<'a> {
         let (lo, hi) = bounds_of(ty);
         let tmp = st.fresh("mul");
         self.assume_range_for_type(st, ty, &tmp);
+        let tv = LinExpr::var(&tmp);
+        let zero = LinExpr::constant(0);
+
+        let a_nn = prove_implication(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
+        let b_nn = prove_implication(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
+        if a_nn && b_nn {
+            st.path_conds.push(Formula::ge(tv.clone(), zero.clone()));
+        }
+
+        let mut proved_fits = false;
         if let (Some((a_lo, a_hi)), Some((b_lo, b_hi))) = (
             extract_lin_bounds(&st.path_conds, &a),
             extract_lin_bounds(&st.path_conds, &b),
@@ -566,11 +621,61 @@ impl<'a> Verifier<'a> {
                 let min_p = p1.min(p2).min(p3).min(p4);
                 let max_p = p1.max(p2).max(p3).max(p4);
                 if min_p >= lo && max_p <= hi {
-                    st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(min_p)));
-                    st.path_conds.push(Formula::le(LinExpr::var(&tmp), LinExpr::constant(max_p)));
-                    return LinExpr::var(tmp);
+                    st.path_conds.push(Formula::ge(tv.clone(), LinExpr::constant(min_p)));
+                    st.path_conds.push(Formula::le(tv.clone(), LinExpr::constant(max_p)));
+                    proved_fits = true;
                 }
             }
+        }
+
+        // Product monotonicity instantiation against previously seen products sharing a
+        // non-negative factor (closes 2D indexing `y * w + x < w * h`).
+        let existing = st.mul_terms.clone();
+        for (a2, b2, tmp2) in existing {
+            let tv2 = LinExpr::var(&tmp2);
+            let pairs = [
+                (&a, &b, &a2, &b2),
+                (&a, &b, &b2, &a2),
+                (&b, &a, &a2, &b2),
+                (&b, &a, &b2, &a2),
+            ];
+            for (common1, other1, common2, other2) in pairs {
+                if common1 != common2 {
+                    continue;
+                }
+                if prove_implication(&st.path_conds, &Formula::ge(common1.clone(), zero.clone())).is_err() {
+                    continue;
+                }
+                if let Some(o1_plus_1) = other1.checked_add(&LinExpr::constant(1)) {
+                    if prove_implication(&st.path_conds, &Formula::le(o1_plus_1, other2.clone())).is_ok() {
+                        if let Some(lhs) = tv.checked_add(common1) {
+                            st.path_conds.push(Formula::le(lhs, tv2.clone()));
+                        }
+                        continue;
+                    }
+                }
+                if prove_implication(&st.path_conds, &Formula::le(other1.clone(), other2.clone())).is_ok() {
+                    st.path_conds.push(Formula::le(tv.clone(), tv2.clone()));
+                }
+                if let Some(o2_plus_1) = other2.checked_add(&LinExpr::constant(1)) {
+                    if prove_implication(&st.path_conds, &Formula::le(o2_plus_1, other1.clone())).is_ok() {
+                        if let Some(lhs) = tv2.checked_add(common1) {
+                            st.path_conds.push(Formula::le(lhs, tv.clone()));
+                        }
+                        continue;
+                    }
+                }
+                if prove_implication(&st.path_conds, &Formula::le(other2.clone(), other1.clone())).is_ok() {
+                    st.path_conds.push(Formula::le(tv2.clone(), tv.clone()));
+                }
+            }
+        }
+        if st.mul_terms.len() < 64 {
+            st.mul_terms.push((a.clone(), b.clone(), tmp.clone()));
+        }
+
+        if proved_fits {
+            return tv;
         }
         let safe_max = isqrt(hi);
         let bounded = |x: &LinExpr| {
@@ -584,7 +689,7 @@ impl<'a> Verifier<'a> {
             .is_ok()
         };
         if bounded(&a) && bounded(&b) {
-            st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)));
+            st.path_conds.push(Formula::ge(tv.clone(), LinExpr::constant(0)));
         } else {
             let fits = if *ty == Type::I64 { "i64".to_string() } else { ty.display() };
             self.emit_fn_diag(
@@ -597,7 +702,7 @@ impl<'a> Verifier<'a> {
                 format!("add `req` / `inv` bounds on both operands so their product fits in {}", fits),
             );
         }
-        LinExpr::var(tmp)
+        tv
     }
 
     fn div_mod(
@@ -662,15 +767,57 @@ impl<'a> Verifier<'a> {
         let q = LinExpr::var(&tmp);
         if op == BinOp::Mod {
             let num_nn = holds(st, Formula::ge(num.clone(), zero()));
+            let num_np = holds(st, Formula::le(num.clone(), zero()));
             if let Some(c) = denom.as_const() {
-                if c > 0 && num_nn {
+                if c > 0 && c <= 1_000_000_000 {
+                    let mq = LinExpr::var(st.fresh("mod_q"));
+                    if let Some(cmq) = mq.checked_scale(c) {
+                        if let Some(sum) = cmq.checked_add(&q) {
+                            st.path_conds.push(Formula::eq(num.clone(), sum));
+                        }
+                    }
+                    if num_nn {
+                        st.path_conds.push(Formula::ge(q.clone(), zero()));
+                        st.path_conds.push(Formula::lt(q.clone(), LinExpr::constant(c)));
+                        st.path_conds.push(Formula::le(q.clone(), num));
+                    } else if num_np {
+                        st.path_conds.push(Formula::le(q.clone(), zero()));
+                        st.path_conds.push(Formula::gt(q.clone(), LinExpr::constant(-c)));
+                        st.path_conds.push(Formula::ge(q.clone(), num));
+                    } else {
+                        st.path_conds.push(Formula::Or(vec![
+                            Formula::And(vec![
+                                Formula::ge(num.clone(), zero()),
+                                Formula::ge(q.clone(), zero()),
+                                Formula::lt(q.clone(), LinExpr::constant(c)),
+                            ]),
+                            Formula::And(vec![
+                                Formula::lt(num, zero()),
+                                Formula::le(q.clone(), zero()),
+                                Formula::gt(q.clone(), LinExpr::constant(-c)),
+                            ]),
+                        ]));
+                    }
+                } else if c > 0 && num_nn {
                     st.path_conds.push(Formula::ge(q.clone(), zero()));
                     st.path_conds.push(Formula::lt(q.clone(), LinExpr::constant(c)));
                     st.path_conds.push(Formula::le(q.clone(), num));
                 }
-            } else if num_nn && holds(st, Formula::gt(denom.clone(), zero())) {
-                st.path_conds.push(Formula::ge(q.clone(), zero()));
-                st.path_conds.push(Formula::lt(q.clone(), denom));
+            } else if holds(st, Formula::gt(denom.clone(), zero())) {
+                if num_nn {
+                    st.path_conds.push(Formula::ge(q.clone(), zero()));
+                    st.path_conds.push(Formula::lt(q.clone(), denom));
+                } else if num_np {
+                    st.path_conds.push(Formula::le(q.clone(), zero()));
+                    if let Some(neg_d) = denom.checked_scale(-1) {
+                        st.path_conds.push(Formula::gt(q.clone(), neg_d));
+                    }
+                } else {
+                    st.path_conds.push(Formula::lt(q.clone(), denom.clone()));
+                    if let Some(neg_d) = denom.checked_scale(-1) {
+                        st.path_conds.push(Formula::gt(q.clone(), neg_d));
+                    }
+                }
             }
             return q;
         }

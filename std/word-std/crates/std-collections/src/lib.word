@@ -307,17 +307,11 @@ pub fn string_push_i64(inout s: String, x: i64)
     {
         if count == 0 || rest != 0 {
             let m: i64 = rest % 10;
-            if m < -9 || m > 0 {
-                m = 0;
-            }
             digits[count] = (48 - m) as u8;
             count = count + 1;
             rest = rest / 10;
         }
         step = step + 1;
-    }
-    if count == 0 {
-        rt.trap();
     }
     let base: i64 = s.bytes.buf.init;
     let left: i64 = count;
@@ -471,9 +465,6 @@ fn map_home(h: i64, size: i64) -> i64
     let p: i64 = h % size;
     if p < 0 {
         p = p + size;
-    }
-    if p < 0 || p >= size {
-        p = 0;
     }
     ret p;
 }

@@ -109,11 +109,30 @@ impl<'a> Verifier<'a> {
         }
 
         let empty_subst = HashMap::new();
+        let has_entry_contracts = !f.requires.is_empty()
+            || f.params.iter().any(|p| p.refinement.is_some());
         for req in &f.requires {
             match self.expr_to_formula(req, &st, &empty_subst) {
                 Some(form) => st.path_conds.push(form),
                 None => self.push_undecidable(f, req),
             }
+        }
+        if has_entry_contracts
+            && !f.body.is_empty()
+            && word_smt::prove_implication(&st.path_conds, &Formula::False).is_ok()
+        {
+            self.emit_fn_diag(
+                f,
+                "E_REQ_UNSAT",
+                &f.span,
+                format!(
+                    "unsatisfiable precondition/refinement in '{}': entry assumptions are contradictory (vacuous contract)",
+                    f.name
+                ),
+                Some("entry preconditions and parameter refinements must be satisfiable".to_string()),
+                None,
+                "relax contradictory `req` or parameter refinement constraints".to_string(),
+            );
         }
 
         self.entry_ssa = st.ssa_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
