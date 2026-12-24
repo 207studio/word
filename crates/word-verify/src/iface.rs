@@ -148,11 +148,13 @@ fn rename_vars_in_stmts(stmts: &[Stmt], map: &HashMap<String, String>) -> Vec<St
             } => {
                 let v = rename_vars_in_expr(value, &cur);
                 cur.remove(name);
+                let mut ref_map = cur.clone();
+                ref_map.remove("v");
                 StmtKind::Let {
                     name: name.clone(),
                     ownership: *ownership,
                     ty: ty.clone(),
-                    refinement: refinement.as_ref().map(|r| rename_vars_in_expr(r, &cur)),
+                    refinement: refinement.as_ref().map(|r| rename_vars_in_expr(r, &ref_map)),
                     value: v,
                 }
             }
@@ -180,11 +182,13 @@ fn rename_vars_in_stmts(stmts: &[Stmt], map: &HashMap<String, String>) -> Vec<St
                     })
                     .collect();
                 cur.remove(name);
+                let mut ref_map = cur.clone();
+                ref_map.remove("v");
                 StmtKind::LetMatch {
                     name: name.clone(),
                     ownership: *ownership,
                     ty: ty.clone(),
-                    refinement: refinement.as_ref().map(|r| rename_vars_in_expr(r, &cur)),
+                    refinement: refinement.as_ref().map(|r| rename_vars_in_expr(r, &ref_map)),
                     scrutinee: scr,
                     arms: new_arms,
                 }
@@ -260,15 +264,24 @@ fn rename_vars_in_stmts(stmts: &[Stmt], map: &HashMap<String, String>) -> Vec<St
     out
 }
 
-fn mangle_ty_suffix(ty: &Type) -> String {
+fn mangle_ty_suffix(ty: &Type, const_env: &std::collections::BTreeMap<String, crate::state::ConstVal>) -> String {
     match ty {
-        Type::Struct(n) | Type::Enum(n) => n.clone(),
+        Type::Array(e, n) => format!("arr_{}_{}", mangle_ty_suffix(e, const_env), n),
+        Type::NamedArray(e, name) => {
+            let len = match const_env.get(name) {
+                Some(crate::state::ConstVal::Int(v)) => v.to_string(),
+                _ => name.replace("::", "__"),
+            };
+            format!("arr_{}_{}", mangle_ty_suffix(e, const_env), len)
+        }
+        Type::Slice(e) => format!("slice_{}", mangle_ty_suffix(e, const_env)),
+        Type::Struct(n) | Type::Enum(n) => n.replace("::", "__"),
+        Type::Resource { name, state } => format!("res_{}_{}", name.replace("::", "__"), state),
         Type::Generic { name, args } => {
-            let parts: Vec<String> = args.iter().map(mangle_ty_suffix).collect();
+            let parts: Vec<String> = args.iter().map(|a| mangle_ty_suffix(a, const_env)).collect();
             format!("{}__{}", name, parts.join("__"))
         }
-        Type::Slice(e) => format!("Slice__{}", mangle_ty_suffix(e)),
-        Type::Array(e, n) => format!("Arr{}__{}", n, mangle_ty_suffix(e)),
+        Type::Unit => "unit".to_string(),
         other => other.display(),
     }
 }
@@ -389,11 +402,24 @@ impl<'a> Verifier<'a> {
                 let mangled = format!(
                     "{}__{}",
                     name,
-                    args.iter().map(mangle_ty_suffix).collect::<Vec<_>>().join("__")
+                    args.iter()
+                        .map(|a| mangle_ty_suffix(a, &self.const_env))
+                        .collect::<Vec<_>>()
+                        .join("__")
                 );
-                if self.structs.contains_key(&mangled) {
+                if self
+                    .program
+                    .structs
+                    .iter()
+                    .any(|s| s.name == mangled && s.mono_origin.is_some())
+                {
                     Type::Struct(mangled)
-                } else if self.enums.contains_key(&mangled) {
+                } else if self
+                    .program
+                    .enums
+                    .iter()
+                    .any(|e| e.name == mangled && e.mono_origin.is_some())
+                {
                     Type::Enum(mangled)
                 } else {
                     ty.clone()
@@ -1025,7 +1051,7 @@ impl<'a> Verifier<'a> {
                 }
             } else if let Type::Generic { ref name, ref args } = p_ty {
                 self.register_struct_fields_ssa_generic(&mut st, &p.name, name, args, 0);
-                self.assume_invariants_at(&mut st, &p.name, name, 0);
+                self.assume_invariants_at_generic(&mut st, &p.name, name, args);
                 let mut fkeys = BTreeSet::new();
                 self.collect_struct_field_keys_generic(&p.name, name, args, &mut fkeys, 0);
                 for fk in fkeys {
@@ -1161,12 +1187,12 @@ impl<'a> Verifier<'a> {
         }
 
         for (pname, own, p_ty) in &param_tys {
-            let is_mutable_struct = *own != Ownership::View
-                && matches!(p_ty, Type::Struct(_) | Type::Generic { .. });
-            if *own == Ownership::Inout || is_mutable_struct {
+            let is_mutable_non_view = *own != Ownership::View
+                && matches!(p_ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_));
+            if *own == Ownership::Inout || is_mutable_non_view {
+                let post_ssa = st.fresh(&format!("{}_post", pname));
+                st.ssa_map.insert(pname.clone(), post_ssa.clone());
                 if *own == Ownership::Inout {
-                    let post_ssa = st.fresh(&format!("{}_post", pname));
-                    st.ssa_map.insert(pname.clone(), post_ssa.clone());
                     if p_ty.is_numeric() || *p_ty == Type::Bool {
                         self.assume_range_for_type(&mut st, p_ty, &post_ssa);
                     } else if matches!(p_ty, Type::Slice(_)) {
@@ -1199,7 +1225,7 @@ impl<'a> Verifier<'a> {
             self.assume_invariants_at(&mut st, "ret", sname, 0);
         } else if let Type::Generic { ref name, ref args } = actual_ret {
             self.register_struct_fields_ssa_generic(&mut st, "ret", name, args, 0);
-            self.assume_invariants_at(&mut st, "ret", name, 0);
+            self.assume_invariants_at_generic(&mut st, "ret", name, args);
         }
 
         if let Some(ref rref) = impl_fn.ret_refinement {

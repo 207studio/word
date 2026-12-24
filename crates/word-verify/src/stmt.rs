@@ -396,7 +396,9 @@ impl<'a> Verifier<'a> {
             } else {
                 st.stack_slices.remove(name);
             }
-        } else if matches!(eff_ty, Type::Enum(_)) {
+        } else if matches!(eff_ty, Type::Enum(_) | Type::Array(_, _) | Type::NamedArray(_, _))
+            || self.is_generic_enum(&eff_ty)
+        {
             if val_info.is_view || ownership == Ownership::View {
                 st.ro_enum_vars.insert(name.to_string());
             } else {
@@ -1286,6 +1288,53 @@ impl<'a> Verifier<'a> {
                             st.stack_slices.remove(name);
                         }
                     }
+                    Some(Type::Generic { name: ename, .. }) if self.enums.contains_key(ename) => {
+                        self.assume_enum_range(st, &ssa, ename);
+                        if val_info.is_view {
+                            st.ro_enum_vars.insert(name.clone());
+                        } else {
+                            st.ro_enum_vars.remove(name);
+                        }
+                        if !val_info.buf_origins.is_empty() {
+                            st.slice_buf_origin
+                                .insert(name.clone(), val_info.buf_origins.clone());
+                        } else {
+                            st.slice_buf_origin.remove(name);
+                        }
+                        if val_info.is_freed_slice {
+                            st.freed_slices.insert(name.clone());
+                        } else {
+                            st.freed_slices.remove(name);
+                        }
+                        if val_info.is_stack_slice {
+                            st.stack_slices.insert(name.clone());
+                        } else {
+                            st.stack_slices.remove(name);
+                        }
+                    }
+                    Some(Type::Array(_, _) | Type::NamedArray(_, _)) => {
+                        if val_info.is_view {
+                            st.ro_enum_vars.insert(name.clone());
+                        } else {
+                            st.ro_enum_vars.remove(name);
+                        }
+                        if !val_info.buf_origins.is_empty() {
+                            st.slice_buf_origin
+                                .insert(name.clone(), val_info.buf_origins.clone());
+                        } else {
+                            st.slice_buf_origin.remove(name);
+                        }
+                        if val_info.is_freed_slice {
+                            st.freed_slices.insert(name.clone());
+                        } else {
+                            st.freed_slices.remove(name);
+                        }
+                        if val_info.is_stack_slice {
+                            st.stack_slices.insert(name.clone());
+                        } else {
+                            st.stack_slices.remove(name);
+                        }
+                    }
                     Some(ty) => self.assume_range_for_type(st, ty, &ssa),
                     None => st.assume_i64_range(&ssa),
                 }
@@ -1501,6 +1550,53 @@ impl<'a> Verifier<'a> {
                             st.stack_slices.remove(&full_path);
                         }
                     }
+                    Some(Type::Generic { name: ename, .. }) if self.enums.contains_key(ename) => {
+                        self.assume_enum_range(st, &ssa, ename);
+                        if val_info.is_view {
+                            st.view_fields.insert(full_path.clone());
+                        } else {
+                            st.view_fields.remove(&full_path);
+                        }
+                        if !val_info.buf_origins.is_empty() {
+                            st.slice_buf_origin
+                                .insert(full_path.clone(), val_info.buf_origins.clone());
+                        } else {
+                            st.slice_buf_origin.remove(&full_path);
+                        }
+                        if val_info.is_freed_slice {
+                            st.freed_slices.insert(full_path.clone());
+                        } else {
+                            st.freed_slices.remove(&full_path);
+                        }
+                        if val_info.is_stack_slice {
+                            st.stack_slices.insert(full_path.clone());
+                        } else {
+                            st.stack_slices.remove(&full_path);
+                        }
+                    }
+                    Some(Type::Array(_, _) | Type::NamedArray(_, _)) => {
+                        if val_info.is_view {
+                            st.view_fields.insert(full_path.clone());
+                        } else {
+                            st.view_fields.remove(&full_path);
+                        }
+                        if !val_info.buf_origins.is_empty() {
+                            st.slice_buf_origin
+                                .insert(full_path.clone(), val_info.buf_origins.clone());
+                        } else {
+                            st.slice_buf_origin.remove(&full_path);
+                        }
+                        if val_info.is_freed_slice {
+                            st.freed_slices.insert(full_path.clone());
+                        } else {
+                            st.freed_slices.remove(&full_path);
+                        }
+                        if val_info.is_stack_slice {
+                            st.stack_slices.insert(full_path.clone());
+                        } else {
+                            st.stack_slices.remove(&full_path);
+                        }
+                    }
                     Some(fty) => self.assume_range_for_type(st, fty, &ssa),
                     None => st.assume_i64_range(&ssa),
                 }
@@ -1555,6 +1651,35 @@ impl<'a> Verifier<'a> {
                             );
                         }
                         self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
+                        if val_info.is_view || !val_info.ro_struct_fields.is_empty() {
+                            st.ro_enum_vars.insert(array.clone());
+                        }
+                        if !val_info.buf_origins.is_empty() {
+                            st.slice_buf_origin
+                                .entry(array.clone())
+                                .or_default()
+                                .extend(val_info.buf_origins.iter().cloned());
+                        }
+                        if val_info.is_freed_slice {
+                            st.freed_slices.insert(array.clone());
+                        }
+                        if val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty() {
+                            st.stack_slices.insert(array.clone());
+                            if f.params.iter().any(|p| p.name == *array) {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_STACK_ESCAPE",
+                                    &stmt.span,
+                                    format!(
+                                        "stack escape: cannot store local stack-backed slice into caller array parameter `{}`",
+                                        array
+                                    ),
+                                    Some("stack-backed slice does not escape via parameter mutation".to_string()),
+                                    None,
+                                    "use a caller-provided slice or heap buffer instead of `slice.from_array`".to_string(),
+                                );
+                            }
+                        }
                     }
                     Some(Type::Slice(elem_ty)) => {
                         if st.is_slice_freed(array) {
@@ -1602,6 +1727,20 @@ impl<'a> Verifier<'a> {
                             );
                         }
                         self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
+                        if val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty() {
+                            self.emit_fn_diag(
+                                f,
+                                "E_STACK_ESCAPE",
+                                &stmt.span,
+                                format!(
+                                    "stack escape: cannot store local stack-backed slice into slice `{}`",
+                                    array
+                                ),
+                                Some("stack-backed slice does not escape via slice write".to_string()),
+                                None,
+                                "use a caller-provided slice or heap buffer instead of `slice.from_array`".to_string(),
+                            );
+                        }
                     }
                     Some(_) => self.type_mismatch(f, &stmt.span, format!("`{}` cannot be indexed", array)),
                     None => {}
@@ -1902,7 +2041,8 @@ impl<'a> Verifier<'a> {
                                         );
                                     }
                                 } else if let Some(ref raw_pty) = vdecl.payload {
-                                    let pty = self.resolve_type(raw_pty, &f.name, &f.crate_name, &pat.span);
+                                    let sub_pty = self.subst_enum_payload(&f.crate_name, enum_name, &scr_enum_args, raw_pty);
+                                    let pty = self.resolve_type(&sub_pty, &f.name, &f.crate_name, &pat.span);
                                     if pty.is_linear() {
                                         self.emit_fn_diag(
                                             f,
@@ -2735,7 +2875,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn subst_enum_payload(&self, crate_name: &str, enum_name: &str, type_args: &[Type], raw_pty: &Type) -> Type {
+    pub(crate) fn subst_enum_payload(&self, crate_name: &str, enum_name: &str, type_args: &[Type], raw_pty: &Type) -> Type {
         if type_args.is_empty() {
             return raw_pty.clone();
         }

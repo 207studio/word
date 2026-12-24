@@ -255,11 +255,33 @@ impl<'a> Verifier<'a> {
                 format!("array has {} element(s), the type needs {}", len, declared),
             );
         }
+        let mut any_view = false;
+        let mut any_stack = false;
+        let mut any_freed = false;
+        let mut buf_origins = std::collections::BTreeSet::new();
         for v in values {
-            let info = self.verify_value(f, v, elem, st);
+            let mut info = self.verify_value(f, v, elem, st);
+            if let (Type::Slice(ref se), ExprKind::Str(lit)) = (elem.as_ref(), &v.kind) {
+                if **se == Type::U8 {
+                    info.ty = Some(Type::Slice(Box::new(Type::U8)));
+                    info.slice_len = Some(LinExpr::constant(lit.len() as i128));
+                    info.is_view = true;
+                }
+            }
+            any_view |= info.is_view || !info.ro_struct_fields.is_empty();
+            any_stack |= info.is_stack_slice || !info.stack_struct_fields.is_empty();
+            any_freed |= info.is_freed_slice;
+            buf_origins.extend(info.buf_origins.iter().cloned());
             self.check_flow(f, st, elem, &info, v, &v.span);
         }
-        ExprInfo::with_ty(Type::Array(elem.clone(), len))
+        ExprInfo {
+            ty: Some(Type::Array(elem.clone(), len)),
+            is_view: any_view,
+            buf_origins,
+            is_freed_slice: any_freed,
+            is_stack_slice: any_stack,
+            ..ExprInfo::none()
+        }
     }
 
     pub(crate) fn check_int_overflow(

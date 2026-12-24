@@ -187,6 +187,15 @@ impl<'a> TypeTable<'a> {
             .any(|m| self.contains_slice(crate_name, m, depth + 1))
     }
 
+    pub(crate) fn contains_slice_or_tp(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
+        if matches!(ty, Type::Slice(_) | Type::TypeParam(_)) || depth > DEPTH_LIMIT {
+            return true;
+        }
+        self.members(crate_name, ty)
+            .iter()
+            .any(|m| self.contains_slice_or_tp(crate_name, m, depth + 1))
+    }
+
     pub(crate) fn has_linear_field(&self, crate_name: &str, name: &str) -> bool {
         self.struct_decl(crate_name, name)
             .is_some_and(|s| s.fields.iter().any(|(_, t)| t.is_linear()))
@@ -846,10 +855,8 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
             }
             let scalar = eff_param_ty.is_numeric() || eff_param_ty == Type::Bool;
-            let iface_mut_tp = callee.starts_with("__iface::")
-                && p.ownership != Ownership::View
-                && matches!(eff_param_ty, Type::TypeParam(_));
-            let mutates = p.ownership == Ownership::Inout || mode == Use::Move || iface_mut_tp;
+            let mut_tp = p.ownership != Ownership::View && matches!(eff_param_ty, Type::TypeParam(_));
+            let mutates = p.ownership == Ownership::Inout || mode == Use::Move || mut_tp;
             if mutates || !scalar {
                 if let Some(path) = place_path(arg) {
                     places.push((path, mutates, arg.span));
@@ -958,7 +965,11 @@ impl<'t, 'a> Pass<'t, 'a> {
             );
         }
         let ty = match callee {
-            "slice.from_buf" | "slice.from_str" | "slice.from_array" => Some(Type::Slice(Box::new(Type::U8))),
+            "slice.from_buf" | "slice.from_str" => Some(Type::Slice(Box::new(Type::U8))),
+            "slice.from_array" => match vals.first().and_then(|v| v.ty.as_ref()) {
+                Some(Type::Array(el, _) | Type::NamedArray(el, _)) => Some(Type::Slice(el.clone())),
+                _ => Some(Type::Slice(Box::new(Type::U8))),
+            },
             "slice.sub" | "slice.subslice" => vals.first().and_then(|v| v.ty.clone()),
             "slice.get" => first_elem,
             "mem.slice" => typed.map(|t| Type::Slice(Box::new(t))),

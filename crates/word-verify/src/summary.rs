@@ -19,6 +19,46 @@ pub(crate) fn collect_all_struct_slice_fields(
     collect_all_struct_slice_fields_inner(sname, prefix, structs, out, &mut visiting);
 }
 
+fn ty_may_contain_slice(
+    ty: &Type,
+    structs: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
+    visiting: &mut Vec<String>,
+) -> bool {
+    match ty {
+        Type::Slice(_) | Type::Enum(_) | Type::TypeParam(_) => true,
+        Type::Array(e, _) | Type::NamedArray(e, _) => ty_may_contain_slice(e, structs, visiting),
+        Type::Struct(sub) => {
+            if visiting.iter().any(|s| s == sub) {
+                return false;
+            }
+            visiting.push(sub.clone());
+            let hit = structs
+                .get(sub)
+                .is_some_and(|fs| fs.iter().any(|(_, ft, _)| ty_may_contain_slice(ft, structs, visiting)));
+            visiting.pop();
+            hit
+        }
+        Type::Generic { name: sub, args } => {
+            if !structs.contains_key(sub) {
+                return true;
+            }
+            if args.iter().any(|a| ty_may_contain_slice(a, structs, visiting)) {
+                return true;
+            }
+            if visiting.iter().any(|s| s == sub) {
+                return false;
+            }
+            visiting.push(sub.clone());
+            let hit = structs
+                .get(sub)
+                .is_some_and(|fs| fs.iter().any(|(_, ft, _)| ty_may_contain_slice(ft, structs, visiting)));
+            visiting.pop();
+            hit
+        }
+        _ => false,
+    }
+}
+
 fn collect_all_struct_slice_fields_inner(
     sname: &str,
     prefix: &str,
@@ -38,11 +78,23 @@ fn collect_all_struct_slice_fields_inner(
                 format!("{}.{}", prefix, fname)
             };
             match fty {
-                Type::Slice(_) | Type::Enum(_) => {
+                Type::Slice(_) | Type::Enum(_) | Type::TypeParam(_) => {
                     out.insert(rel);
                 }
-                Type::Struct(sub) | Type::Generic { name: sub, .. } => {
+                Type::Array(e, _) | Type::NamedArray(e, _) => {
+                    if ty_may_contain_slice(e, structs, visiting) {
+                        out.insert(rel);
+                    }
+                }
+                Type::Struct(sub) => {
                     collect_all_struct_slice_fields_inner(sub, &rel, structs, out, visiting);
+                }
+                Type::Generic { name: sub, .. } => {
+                    if structs.contains_key(sub) {
+                        collect_all_struct_slice_fields_inner(sub, &rel, structs, out, visiting);
+                    } else {
+                        out.insert(rel);
+                    }
                 }
                 _ => {}
             }
@@ -64,7 +116,13 @@ pub(crate) fn enum_may_contain_slice(
         for vdecl in vmap.values() {
             if let Some(ref pty) = vdecl.payload {
                 match pty {
-                    Type::Slice(_) => return true,
+                    Type::Slice(_) | Type::TypeParam(_) => return true,
+                    Type::Array(e, _) | Type::NamedArray(e, _) => {
+                        let mut v = Vec::new();
+                        if ty_may_contain_slice(e, structs, &mut v) {
+                            return true;
+                        }
+                    }
                     Type::Struct(sname) => {
                         let mut sf = BTreeSet::new();
                         collect_all_struct_slice_fields(sname, "", structs, &mut sf, 0);
@@ -74,6 +132,23 @@ pub(crate) fn enum_may_contain_slice(
                     }
                     Type::Enum(sub) => {
                         if enum_may_contain_slice(sub, structs, enums, depth + 1) {
+                            return true;
+                        }
+                    }
+                    Type::Generic { name: sub, args } => {
+                        if enums.contains_key(sub) {
+                            if enum_may_contain_slice(sub, structs, enums, depth + 1) {
+                                return true;
+                            }
+                        } else if structs.contains_key(sub) {
+                            let mut sf = BTreeSet::new();
+                            collect_all_struct_slice_fields(sub, "", structs, &mut sf, 0);
+                            if !sf.is_empty() {
+                                return true;
+                            }
+                        }
+                        let mut v = Vec::new();
+                        if args.iter().any(|a| ty_may_contain_slice(a, structs, &mut v)) {
                             return true;
                         }
                     }
@@ -251,6 +326,19 @@ pub(crate) fn expr_loop_uaf_origins(
         },
         ExprKind::EnumVariant { payload: Some(p), .. } => {
             expr_loop_uaf_origins(p, freed_in_loop, origins, tainted)
+        }
+        ExprKind::ArrayLit(xs) => {
+            let mut orig = BTreeSet::new();
+            let mut t = false;
+            for x in xs {
+                let (fo, ft) = expr_loop_uaf_origins(x, freed_in_loop, origins, tainted);
+                orig.extend(fo);
+                t |= ft;
+            }
+            (orig, t)
+        }
+        ExprKind::ArrayRepeat(x, _) | ExprKind::ArrayRepeatConst(x, _) | ExprKind::Index(x, _) => {
+            expr_loop_uaf_origins(x, freed_in_loop, origins, tainted)
         }
         ExprKind::StructLit { fields, .. } => {
             let mut orig = BTreeSet::new();
@@ -433,6 +521,16 @@ impl<'a> RoSummaryCtx<'a> {
                 self.expr_is_ro_slice(p, ro_vars, ro_struct_fields)
                     || !self.expr_ro_struct_fields(p, ro_vars, ro_struct_fields).is_empty()
             }
+            ExprKind::ArrayLit(xs) => xs.iter().any(|x| {
+                self.expr_is_ro_slice(x, ro_vars, ro_struct_fields)
+                    || !self.expr_ro_struct_fields(x, ro_vars, ro_struct_fields).is_empty()
+            }),
+            ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _)
+            | ExprKind::Index(x, _) => {
+                self.expr_is_ro_slice(x, ro_vars, ro_struct_fields)
+                    || !self.expr_ro_struct_fields(x, ro_vars, ro_struct_fields).is_empty()
+            }
             ExprKind::FieldAccess(_, _) => {
                 if let Some(root) = field_root(e) {
                     if ro_vars.contains(root) {
@@ -491,14 +589,29 @@ impl<'a> RoSummaryCtx<'a> {
                     for (fname, fty, def_opt) in decl_fields {
                         if let Some(init_e) = provided_map.get(fname.as_str()).copied().or(def_opt.as_ref()) {
                             match fty {
-                                Type::Slice(_) | Type::Enum(_) => {
-                                    if self.expr_is_ro_slice(init_e, ro_vars, ro_struct_fields) {
+                                Type::Slice(_)
+                                | Type::Enum(_)
+                                | Type::Array(_, _)
+                                | Type::NamedArray(_, _)
+                                | Type::TypeParam(_) => {
+                                    if self.expr_is_ro_slice(init_e, ro_vars, ro_struct_fields)
+                                        || !self.expr_ro_struct_fields(init_e, ro_vars, ro_struct_fields).is_empty()
+                                    {
                                         out.insert(fname.clone());
                                     }
                                 }
                                 Type::Struct(_) => {
                                     for sub in self.expr_ro_struct_fields(init_e, ro_vars, ro_struct_fields) {
                                         out.insert(format!("{}.{}", fname, sub));
+                                    }
+                                }
+                                Type::Generic { name: sub, .. } => {
+                                    if self.structs.contains_key(sub) {
+                                        for sub_f in self.expr_ro_struct_fields(init_e, ro_vars, ro_struct_fields) {
+                                            out.insert(format!("{}.{}", fname, sub_f));
+                                        }
+                                    } else if self.expr_is_ro_slice(init_e, ro_vars, ro_struct_fields) {
+                                        out.insert(fname.clone());
                                     }
                                 }
                                 _ => {}
@@ -625,9 +738,14 @@ impl<'a> RoSummaryCtx<'a> {
                         ro_struct_fields.entry(target.clone()).or_default().insert(path);
                     }
                 }
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::IndexAssign { array, index, value } => {
                     self.scan_expr_call_ro_writes(index, ro_struct_fields);
                     self.scan_expr_call_ro_writes(value, ro_struct_fields);
+                    if self.expr_is_ro_slice(value, ro_vars, ro_struct_fields)
+                        || !self.expr_ro_struct_fields(value, ro_vars, ro_struct_fields).is_empty()
+                    {
+                        ro_vars.insert(array.clone());
+                    }
                 }
                 StmtKind::If { cond, then_body, else_body } => {
                     self.scan_expr_call_ro_writes(cond, ro_struct_fields);
@@ -670,16 +788,19 @@ impl<'a> RoSummaryCtx<'a> {
                 }
                 StmtKind::Return(expr) => {
                     self.scan_expr_call_ro_writes(expr, ro_struct_fields);
-                    if matches!(ret_ty, Type::Slice(_))
+                    if matches!(ret_ty, Type::Slice(_) | Type::Array(_, _) | Type::NamedArray(_, _))
                         && self.expr_is_ro_slice(expr, ro_vars, ro_struct_fields)
                     {
                         *ret_ro_slice = true;
                     }
-                    if matches!(ret_ty, Type::Struct(_)) {
+                    if matches!(ret_ty, Type::Struct(_))
+                        || matches!(ret_ty, Type::Generic { name, .. } if self.structs.contains_key(name))
+                    {
                         let rf = self.expr_ro_struct_fields(expr, ro_vars, ro_struct_fields);
                         ret_ro_fields.extend(rf);
                     }
-                    if matches!(ret_ty, Type::Enum(_))
+                    if (matches!(ret_ty, Type::Enum(_))
+                        || matches!(ret_ty, Type::Generic { name, .. } if self.enums.contains_key(name)))
                         && self.expr_is_ro_slice(expr, ro_vars, ro_struct_fields)
                     {
                         *ret_ro_enum = true;
@@ -726,18 +847,37 @@ pub(crate) fn compute_ro_return_summaries(
     for f in &program.functions {
         let key = fn_canonical_key(f);
         let is_opaque_stub = f.body.is_empty() && (!f.crate_name.is_empty() || !matches!(f.ret_ty, Type::Unit));
-        let init_ro = matches!(f.ret_ty, Type::Slice(_))
+        let ret_is_ro_slice_like = match &f.ret_ty {
+            Type::Slice(_) => true,
+            Type::Array(e, _) | Type::NamedArray(e, _) => {
+                let mut v = Vec::new();
+                ty_may_contain_slice(e, structs, &mut v)
+            }
+            _ => false,
+        };
+        let init_ro = ret_is_ro_slice_like
             && (is_opaque_stub || f.params.iter().any(|p| p.ownership == Ownership::View));
         fn_returns_ro_slice.insert(key.clone(), init_ro);
         let mut init_ro_fields = BTreeSet::new();
         if is_opaque_stub {
-            if let Type::Struct(ref sname) = f.ret_ty {
-                collect_all_struct_slice_fields(sname, "", structs, &mut init_ro_fields, 0);
+            match &f.ret_ty {
+                Type::Struct(ref sname) => {
+                    collect_all_struct_slice_fields(sname, "", structs, &mut init_ro_fields, 0);
+                }
+                Type::Generic { name: ref sname, .. } if structs.contains_key(sname) => {
+                    collect_all_struct_slice_fields(sname, "", structs, &mut init_ro_fields, 0);
+                }
+                _ => {}
             }
         }
         fn_returns_ro_struct_fields.insert(key.clone(), init_ro_fields);
         let init_ro_enum = match &f.ret_ty {
             Type::Enum(ename) => {
+                (is_opaque_stub && enum_may_contain_slice(ename, structs, enums, 0))
+                    || (f.params.iter().any(|p| p.ownership == Ownership::View)
+                        && enum_may_contain_slice(ename, structs, enums, 0))
+            }
+            Type::Generic { name: ename, .. } if enums.contains_key(ename) => {
                 (is_opaque_stub && enum_may_contain_slice(ename, structs, enums, 0))
                     || (f.params.iter().any(|p| p.ownership == Ownership::View)
                         && enum_may_contain_slice(ename, structs, enums, 0))
@@ -749,7 +889,12 @@ pub(crate) fn compute_ro_return_summaries(
         if is_opaque_stub {
             for (idx, p) in f.params.iter().enumerate() {
                 if p.ownership != Ownership::View {
-                    if let Type::Struct(ref sname) = p.ty {
+                    let sname_opt = match &p.ty {
+                        Type::Struct(ref sname) => Some(sname.as_str()),
+                        Type::Generic { name: ref sname, .. } if structs.contains_key(sname) => Some(sname.as_str()),
+                        _ => None,
+                    };
+                    if let Some(sname) = sname_opt {
                         let mut sf = BTreeSet::new();
                         collect_all_struct_slice_fields(sname, "", structs, &mut sf, 0);
                         if !sf.is_empty() {
@@ -790,7 +935,12 @@ pub(crate) fn compute_ro_return_summaries(
             for p in &f.params {
                 if p.ownership == Ownership::View {
                     ro_vars.insert(p.name.clone());
-                    if let Type::Struct(ref sname) = p.ty {
+                    let sname_opt = match &p.ty {
+                        Type::Struct(ref sname) => Some(sname.as_str()),
+                        Type::Generic { name: ref sname, .. } if structs.contains_key(sname) => Some(sname.as_str()),
+                        _ => None,
+                    };
+                    if let Some(sname) = sname_opt {
                         let mut sf = BTreeSet::new();
                         collect_all_struct_slice_fields(sname, "", structs, &mut sf, 0);
                         if !sf.is_empty() {

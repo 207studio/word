@@ -928,7 +928,8 @@ impl Parser {
 
     fn parse_resource(&mut self, is_pub: bool) -> Result<ResourceDecl, String> {
         let tok = self.expect(TokenKind::Resource)?;
-        let (name, _) = self.expect_ident()?;
+        let (name, nspan) = self.expect_ident()?;
+        reject_reserved_ident(&name, nspan)?;
         self.expect(TokenKind::LBracket)?;
         let mut states = Vec::new();
         while self.peek().kind != TokenKind::RBracket {
@@ -952,7 +953,8 @@ impl Parser {
 
     fn parse_type_alias(&mut self, is_pub: bool) -> Result<TypeAlias, String> {
         let tok = self.expect(TokenKind::Type)?;
-        let (name, _) = self.expect_ident()?;
+        let (name, nspan) = self.expect_ident()?;
+        reject_reserved_ident(&name, nspan)?;
         self.expect(TokenKind::Eq)?;
         let (base, refinement) = self.parse_type_with_opt_refinement(true)?;
         self.eat_optional_semi();
@@ -1173,7 +1175,8 @@ impl Parser {
                 }
                 _ => Ownership::Copy,
             };
-            let (pname, _) = self.expect_ident()?;
+            let (pname, p_id_span) = self.expect_ident()?;
+            reject_reserved_ident(&pname, p_id_span)?;
             let (ty, refinement) = if pname == "self" && self.peek().kind != TokenKind::Colon {
                 let Some(ref self_ty) = self.self_ty else {
                     return Err(format!(
@@ -1725,7 +1728,8 @@ impl Parser {
             let (variant, _) = self.expect_ident()?;
             let binding = if self.peek().kind == TokenKind::LParen {
                 self.advance();
-                let (bind_ident, _) = self.expect_ident()?;
+                let (bind_ident, bspan) = self.expect_ident()?;
+                reject_reserved_ident(&bind_ident, bspan)?;
                 self.expect(TokenKind::RParen)?;
                 if bind_ident == "_" {
                     None
@@ -1792,7 +1796,8 @@ impl Parser {
                 let enum_name = segments.join("::");
                 let binding = if self.peek().kind == TokenKind::LParen {
                     self.advance();
-                    let (bind_ident, _) = self.expect_ident()?;
+                    let (bind_ident, bspan) = self.expect_ident()?;
+                    reject_reserved_ident(&bind_ident, bspan)?;
                     self.expect(TokenKind::RParen)?;
                     if bind_ident == "_" {
                         None

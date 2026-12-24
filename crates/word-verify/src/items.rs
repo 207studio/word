@@ -398,7 +398,7 @@ fn carries_invariant(table: &TypeTable<'_>, crate_name: &str, ty: &Type, depth: 
     if depth > 16 {
         return true;
     }
-    if let Type::Struct(n) = ty {
+    if let Type::Struct(n) | Type::Generic { name: n, .. } = ty {
         if table.struct_decl(crate_name, n).is_some_and(|s| s.is_opaque && !s.invariants.is_empty()) {
             return true;
         }
@@ -434,16 +434,20 @@ fn check_foreign_invariants(program: &Program, table: &TypeTable<'_>, diags: &mu
 fn contains_itself(table: &TypeTable<'_>, crate_name: &str, ty: &Type, target: &str) -> bool {
     let mut seen = BTreeSet::new();
     let mut pending = table.members(crate_name, ty);
+    let mut steps = 0usize;
     while let Some(member) = pending.pop() {
+        steps += 1;
+        if steps > 512 {
+            return true;
+        }
         match &member {
             Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
                 let key = table.type_key(crate_name, n);
                 if key == target {
                     return true;
                 }
-                if seen.insert(key.clone()) {
-                    pending.extend(table.members(crate_name, &Type::Struct(n.clone())));
-                    pending.extend(table.members(crate_name, &Type::Enum(n.clone())));
+                if seen.insert(member.display()) {
+                    pending.extend(table.members(crate_name, &member));
                 }
             }
             Type::Array(e, _) | Type::NamedArray(e, _) => pending.push((**e).clone()),

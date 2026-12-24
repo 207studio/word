@@ -788,14 +788,32 @@ impl<'a> Verifier<'a> {
                 }
                 return None;
             }
-            if let StmtKind::Let { name, ty, value, .. } = &s.kind {
-                let eff = if *ty == Type::Infer {
-                    self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, value)
-                        .unwrap_or(Type::Infer)
-                } else {
-                    ty.clone()
-                };
-                local_st.var_types.insert(name.clone(), eff);
+            match &s.kind {
+                StmtKind::Let { name, ty, value, .. } => {
+                    let eff = if *ty == Type::Infer {
+                        self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, value)
+                            .unwrap_or(Type::Infer)
+                    } else {
+                        ty.clone()
+                    };
+                    local_st.var_types.insert(name.clone(), eff);
+                }
+                StmtKind::LetMatch { name, ty, scrutinee, arms, .. } => {
+                    let eff = if *ty == Type::Infer {
+                        let scr_ty = self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, scrutinee);
+                        arms.iter()
+                            .find_map(|a| {
+                                let mut arm_st = local_st.clone();
+                                self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
+                                self.infer_contract_block_ty(f, &arm_st, ret_ty, v_ty, &a.body)
+                            })
+                            .unwrap_or(Type::Infer)
+                    } else {
+                        ty.clone()
+                    };
+                    local_st.var_types.insert(name.clone(), eff);
+                }
+                _ => {}
             }
         }
         None
@@ -852,12 +870,38 @@ impl<'a> Verifier<'a> {
                     Some(Type::Struct(name.clone()))
                 }
             }
-            ExprKind::EnumVariant { enum_name, type_args, .. } => {
+            ExprKind::EnumVariant { enum_name, variant, payload, type_args } => {
                 if !type_args.is_empty() {
                     Some(Type::Generic {
                         name: enum_name.clone(),
                         args: type_args.clone(),
                     })
+                } else if let Some(decl) = self.types.enum_decl(&owner.crate_name, enum_name) {
+                    if decl.type_params.is_empty() {
+                        Some(Type::Enum(enum_name.clone()))
+                    } else {
+                        let mut map = HashMap::new();
+                        if let (Some(pexpr), Some(pty)) = (
+                            payload.as_ref(),
+                            decl.variants
+                                .iter()
+                                .find(|v| v.name == *variant)
+                                .and_then(|v| v.payload.as_ref()),
+                        ) {
+                            if let Some(aty) = self.infer_struct_expr_ty(owner, locals, pexpr) {
+                                unify_inv_ty(pty, &aty, &mut map);
+                            }
+                        }
+                        let args: Vec<Type> = decl
+                            .type_params
+                            .iter()
+                            .map(|tp| map.get(tp).cloned().unwrap_or(Type::TypeParam(tp.clone())))
+                            .collect();
+                        Some(Type::Generic {
+                            name: enum_name.clone(),
+                            args,
+                        })
+                    }
                 } else {
                     Some(Type::Enum(enum_name.clone()))
                 }
@@ -965,14 +1009,32 @@ impl<'a> Verifier<'a> {
                 }
                 return None;
             }
-            if let StmtKind::Let { name, ty, value, .. } = &s.kind {
-                let eff = if *ty == Type::Infer {
-                    self.infer_struct_expr_ty(owner, &local, value)
-                        .unwrap_or(Type::Infer)
-                } else {
-                    ty.clone()
-                };
-                local.insert(name.clone(), eff);
+            match &s.kind {
+                StmtKind::Let { name, ty, value, .. } => {
+                    let eff = if *ty == Type::Infer {
+                        self.infer_struct_expr_ty(owner, &local, value)
+                            .unwrap_or(Type::Infer)
+                    } else {
+                        ty.clone()
+                    };
+                    local.insert(name.clone(), eff);
+                }
+                StmtKind::LetMatch { name, ty, scrutinee, arms, .. } => {
+                    let eff = if *ty == Type::Infer {
+                        let scr_ty = self.infer_struct_expr_ty(owner, &local, scrutinee);
+                        arms.iter()
+                            .find_map(|a| {
+                                let mut arm_locals = local.clone();
+                                self.bind_contract_arm_payload(&owner.crate_name, &mut arm_locals, scr_ty.as_ref(), a);
+                                self.infer_struct_block_ty(owner, &arm_locals, &a.body)
+                            })
+                            .unwrap_or(Type::Infer)
+                    } else {
+                        ty.clone()
+                    };
+                    local.insert(name.clone(), eff);
+                }
+                _ => {}
             }
         }
         None
@@ -1155,7 +1217,12 @@ impl<'a> Verifier<'a> {
                         self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, Some(&eff), r);
                     }
                 }
-                StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+                StmtKind::Assign { value, .. } => {
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
+                }
+                StmtKind::FieldAssign { target, fields, value } => {
+                    let lhs = build_field_access_expr(target, fields, s.span);
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, &lhs);
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
                 }
                 StmtKind::IndexAssign { index, value, .. } => {
@@ -1696,9 +1763,11 @@ impl<'a> Verifier<'a> {
                     } else {
                         ty.clone()
                     };
-                    local.insert(name.clone(), eff);
+                    local.insert(name.clone(), eff.clone());
                     if let Some(r) = refinement {
-                        self.check_struct_expr_opaque_privacy_with_locals(owner, &local, r, errs);
+                        let mut ref_local = local.clone();
+                        ref_local.insert("v".to_string(), eff);
+                        self.check_struct_expr_opaque_privacy_with_locals(owner, &ref_local, r, errs);
                     }
                 }
                 StmtKind::LetMatch { name, ty, refinement, scrutinee, arms, .. } => {
@@ -1721,12 +1790,19 @@ impl<'a> Verifier<'a> {
                     } else {
                         ty.clone()
                     };
-                    local.insert(name.clone(), eff);
+                    local.insert(name.clone(), eff.clone());
                     if let Some(r) = refinement {
-                        self.check_struct_expr_opaque_privacy_with_locals(owner, &local, r, errs);
+                        let mut ref_local = local.clone();
+                        ref_local.insert("v".to_string(), eff);
+                        self.check_struct_expr_opaque_privacy_with_locals(owner, &ref_local, r, errs);
                     }
                 }
-                StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+                StmtKind::Assign { value, .. } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
+                }
+                StmtKind::FieldAssign { target, fields, value } => {
+                    let lhs = build_field_access_expr(target, fields, s.span);
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, &lhs, errs);
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
                 }
                 StmtKind::IndexAssign { index, value, .. } => {
@@ -1767,6 +1843,20 @@ impl<'a> Verifier<'a> {
             }
         }
     }
+}
+
+fn build_field_access_expr(target: &str, fields: &[String], span: Span) -> Expr {
+    let mut e = Expr {
+        kind: ExprKind::Var(target.to_string()),
+        span,
+    };
+    for fld in fields {
+        e = Expr {
+            kind: ExprKind::FieldAccess(Box::new(e), fld.clone()),
+            span,
+        };
+    }
+    e
 }
 
 fn unify_inv_ty(pat: &Type, actual: &Type, map: &mut HashMap<String, Type>) {

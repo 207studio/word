@@ -497,7 +497,7 @@ impl<'a> Verifier<'a> {
                                     self.collect_struct_field_keys_generic(&arg_path, sname, targs, out, 0);
                                 }
                             }
-                            Type::TypeParam(_) if param.ownership != Ownership::View && callee.starts_with("__iface::") => {
+                            Type::TypeParam(_) if param.ownership != Ownership::View => {
                                 if let Some(arg_path) = field_path(arg) {
                                     out.insert(arg_path);
                                 }

@@ -869,12 +869,36 @@ impl ResolvedWorkspace {
                     source_map: &source_map,
                 };
 
-                ctx.resolve_type_bounds(&mut f.type_bounds, f.span, f.is_pub, &orig_name, "fn")?;
+                let is_priv_target_iface_impl = orig_name.contains("__i_") && {
+                    let via_method_of = f.method_of.as_deref().is_some_and(|mo| {
+                        let base = mo.split('<').next().unwrap_or(mo);
+                        let mt = local_symbols.symbol_name(spec, base);
+                        global_type_vis.get(&mt).is_some_and(|(_, _, is_pub, _)| !*is_pub)
+                    });
+                    let via_self = f.params.first().is_some_and(|p| {
+                        let mut t = p.ty.clone();
+                        ctx.resolve_type(&mut t, p.span).is_ok()
+                            && check_type_visibility_for_pub(
+                                &t,
+                                &orig_name,
+                                "fn",
+                                p.span,
+                                spec,
+                                &global_type_vis,
+                                &source_map,
+                            )
+                            .is_err()
+                    });
+                    via_method_of || via_self
+                };
+                let check_pub_vis = f.is_pub && !is_priv_target_iface_impl;
+
+                ctx.resolve_type_bounds(&mut f.type_bounds, f.span, check_pub_vis, &orig_name, "fn")?;
 
                 let mut bound_locals = BTreeSet::new();
                 for p in &mut f.params {
                     ctx.resolve_type(&mut p.ty, p.span)?;
-                    if f.is_pub {
+                    if check_pub_vis {
                         check_type_visibility_for_pub(
                             &p.ty,
                             &orig_name,
@@ -890,7 +914,7 @@ impl ResolvedWorkspace {
                         let mut rl = bound_locals.clone();
                         rl.insert("v".to_string());
                         ctx.resolve_refinement_expr(r, &rl)?;
-                        if f.is_pub {
+                        if check_pub_vis {
                             check_expr_visibility_for_pub(
                                 r,
                                 &rl,
@@ -909,7 +933,7 @@ impl ResolvedWorkspace {
                 }
 
                 ctx.resolve_type(&mut f.ret_ty, f.span)?;
-                if f.is_pub {
+                if check_pub_vis {
                     check_type_visibility_for_pub(
                         &f.ret_ty,
                         &orig_name,
@@ -926,7 +950,7 @@ impl ResolvedWorkspace {
                     rl.insert("v".to_string());
                     rl.insert("ret".to_string());
                     ctx.resolve_refinement_expr(r, &rl)?;
-                    if f.is_pub {
+                    if check_pub_vis {
                         check_expr_visibility_for_pub(
                             r,
                             &rl,
@@ -945,7 +969,7 @@ impl ResolvedWorkspace {
 
                 for req in &mut f.requires {
                     ctx.resolve_expr(req, &bound_locals)?;
-                    if f.is_pub {
+                    if check_pub_vis {
                         check_expr_visibility_for_pub(
                             req,
                             &bound_locals,
@@ -966,7 +990,7 @@ impl ResolvedWorkspace {
                 ens_locals.insert("ret".to_string());
                 for ens in &mut f.ensures {
                     ctx.resolve_expr(ens, &ens_locals)?;
-                    if f.is_pub {
+                    if check_pub_vis {
                         check_expr_visibility_for_pub(
                             ens,
                             &ens_locals,
@@ -985,7 +1009,7 @@ impl ResolvedWorkspace {
 
                 if let Some(ref mut dec) = f.decreases {
                     ctx.resolve_expr(dec, &bound_locals)?;
-                    if f.is_pub {
+                    if check_pub_vis {
                         check_expr_visibility_for_pub(
                             dec,
                             &bound_locals,
@@ -1621,8 +1645,13 @@ fn resolve_method_owner(
             let resolved_len = if len_s.chars().all(|c| c.is_ascii_digit()) {
                 len_s.to_string()
             } else {
-                ctx.resolve_const_name(len_s, span)
-                    .unwrap_or_else(|_| len_s.to_string())
+                match ctx.resolve_const_name(len_s, span) {
+                    Ok(mangled_c) => match ctx.const_values.get(&mangled_c) {
+                        Some(&v) if v >= 0 => v.to_string(),
+                        _ => mangled_c,
+                    },
+                    Err(_) => len_s.to_string(),
+                }
             };
             return format!(
                 "[{}; {}]",
@@ -2239,6 +2268,16 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                                 Some(TokenKind::Ident(s)) => {
                                     len_str = s.clone();
                                     *i += 1;
+                                    while tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::ColonColon) {
+                                        *i += 1;
+                                        if let Some(TokenKind::Ident(sub)) = tokens.get(*i).map(|t| &t.kind) {
+                                            len_str.push_str("__");
+                                            len_str.push_str(sub);
+                                            *i += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }

@@ -3,10 +3,70 @@ use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 use crate::cap::fn_canonical_key;
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
-use crate::summary::{collect_all_struct_slice_fields, field_path, field_root};
+use crate::summary::{field_path, field_root};
 use crate::Verifier;
 
 impl<'a> Verifier<'a> {
+    pub(crate) fn is_generic_enum(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Generic { name, .. } if self.enums.contains_key(name))
+    }
+
+    pub(crate) fn collect_all_struct_slice_fields_generic(
+        &self,
+        sname: &str,
+        type_args: &[Type],
+        prefix: &str,
+        out: &mut BTreeSet<String>,
+    ) {
+        let mut visiting = Vec::new();
+        self.collect_all_struct_slice_fields_generic_inner(sname, type_args, prefix, out, &mut visiting);
+    }
+
+    fn collect_all_struct_slice_fields_generic_inner(
+        &self,
+        sname: &str,
+        type_args: &[Type],
+        prefix: &str,
+        out: &mut BTreeSet<String>,
+        visiting: &mut Vec<String>,
+    ) {
+        let tkey = struct_visit_key(sname, type_args);
+        if visiting.contains(&tkey) {
+            return;
+        }
+        visiting.push(tkey);
+        if let Some(fields) = self.struct_fields_substituted(sname, type_args) {
+            for (fname, fty, _) in fields {
+                let rel = if prefix.is_empty() {
+                    fname.clone()
+                } else {
+                    format!("{}.{}", prefix, fname)
+                };
+                match &fty {
+                    Type::Slice(_) | Type::Enum(_) | Type::TypeParam(_) => {
+                        out.insert(rel);
+                    }
+                    Type::Array(e, _) | Type::NamedArray(e, _) => {
+                        if self.types.contains_slice_or_tp("", e, 0) {
+                            out.insert(rel);
+                        }
+                    }
+                    Type::Struct(sub) => {
+                        self.collect_all_struct_slice_fields_generic_inner(sub, &[], &rel, out, visiting);
+                    }
+                    Type::Generic { name: sub, args } => {
+                        if self.structs.contains_key(sub) {
+                            self.collect_all_struct_slice_fields_generic_inner(sub, args, &rel, out, visiting);
+                        } else {
+                            out.insert(rel);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        visiting.pop();
+    }
 
     pub(crate) fn resolve_callee_sig(&self, f: &FnDecl, callee: &str) -> Option<std::rc::Rc<FnDecl>> {
         if !callee.contains("::") && !f.crate_name.is_empty() {
@@ -102,7 +162,7 @@ impl<'a> Verifier<'a> {
         } else if scr_is_view
             && matches!(
                 pty,
-                Type::Slice(_) | Type::Struct(_) | Type::Enum(_) | Type::Generic { .. }
+                Type::Slice(_) | Type::Struct(_) | Type::Enum(_) | Type::Generic { .. } | Type::TypeParam(_)
             )
         {
             Ownership::View
@@ -121,6 +181,53 @@ impl<'a> Verifier<'a> {
                         (ename.clone(), Ownership::Own, ResourceStatus::Live("Pending".to_string())),
                     );
                 }
+                if scr_is_view {
+                    st.ro_enum_vars.insert(bname.to_string());
+                } else {
+                    st.ro_enum_vars.remove(bname);
+                }
+                if !scr_buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .insert(bname.to_string(), scr_buf_origins.clone());
+                } else {
+                    st.slice_buf_origin.remove(bname);
+                }
+                if scr_is_freed_slice {
+                    st.freed_slices.insert(bname.to_string());
+                } else {
+                    st.freed_slices.remove(bname);
+                }
+                if scr_is_stack_slice {
+                    st.stack_slices.insert(bname.to_string());
+                } else {
+                    st.stack_slices.remove(bname);
+                }
+            }
+            Type::Generic { name: ename, .. } if self.enums.contains_key(ename) => {
+                self.assume_enum_range(st, &ssa, ename);
+                if scr_is_view {
+                    st.ro_enum_vars.insert(bname.to_string());
+                } else {
+                    st.ro_enum_vars.remove(bname);
+                }
+                if !scr_buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .insert(bname.to_string(), scr_buf_origins.clone());
+                } else {
+                    st.slice_buf_origin.remove(bname);
+                }
+                if scr_is_freed_slice {
+                    st.freed_slices.insert(bname.to_string());
+                } else {
+                    st.freed_slices.remove(bname);
+                }
+                if scr_is_stack_slice {
+                    st.stack_slices.insert(bname.to_string());
+                } else {
+                    st.stack_slices.remove(bname);
+                }
+            }
+            Type::Array(_, _) | Type::NamedArray(_, _) => {
                 if scr_is_view {
                     st.ro_enum_vars.insert(bname.to_string());
                 } else {
@@ -171,7 +278,7 @@ impl<'a> Verifier<'a> {
                 self.register_struct_fields_ssa(st, bname, sname, 0);
                 if scr_is_view || !scr_buf_origins.is_empty() || scr_is_freed_slice || scr_is_stack_slice {
                     let mut all_slices = BTreeSet::new();
-                    collect_all_struct_slice_fields(sname, "", &self.structs, &mut all_slices, 0);
+                    self.collect_all_struct_slice_fields_generic(sname, &[], "", &mut all_slices);
                     for rel in all_slices {
                         let fkey = format!("{}.{}", bname, rel);
                         if scr_is_view {
@@ -195,7 +302,7 @@ impl<'a> Verifier<'a> {
                 self.register_struct_fields_ssa_generic(st, bname, sname, args, 0);
                 if scr_is_view || !scr_buf_origins.is_empty() || scr_is_freed_slice || scr_is_stack_slice {
                     let mut all_slices = BTreeSet::new();
-                    collect_all_struct_slice_fields(sname, "", &self.structs, &mut all_slices, 0);
+                    self.collect_all_struct_slice_fields_generic(sname, args, "", &mut all_slices);
                     for rel in all_slices {
                         let fkey = format!("{}.{}", bname, rel);
                         if scr_is_view {
@@ -256,7 +363,7 @@ impl<'a> Verifier<'a> {
                     Type::Struct(sub_sname) => {
                         self.copy_struct_fields_ssa_inner(st, &dst_key, &src_key, sub_sname, &[], visiting);
                     }
-                    Type::Generic { name: sub_sname, args } => {
+                    Type::Generic { name: sub_sname, args } if self.structs.contains_key(sub_sname) => {
                         self.copy_struct_fields_ssa_inner(st, &dst_key, &src_key, sub_sname, args, visiting);
                     }
                     Type::Slice(_) => {
@@ -291,7 +398,11 @@ impl<'a> Verifier<'a> {
                             st.stack_slices.remove(&dst_key);
                         }
                     }
-                    Type::Enum(_) => {
+                    Type::Enum(_)
+                    | Type::Generic { .. }
+                    | Type::Array(_, _)
+                    | Type::NamedArray(_, _)
+                    | Type::TypeParam(_) => {
                         let src_ssa = st.current_ssa(&src_key);
                         let dst_ssa = st.fresh(&dst_key);
                         st.ssa_map.insert(dst_key.clone(), dst_ssa.clone());
@@ -358,11 +469,7 @@ impl<'a> Verifier<'a> {
                 let key = format!("{}.{}", prefix, fname);
                 let init_expr = provided_map.get(fname.as_str()).copied().or(default_opt.as_ref());
                 match &fty {
-                    Type::Struct(sub_sname) | Type::Generic { name: sub_sname, .. } => {
-                        let sub_args: &[Type] = match &fty {
-                            Type::Generic { args, .. } => args,
-                            _ => &[],
-                        };
+                    Type::Struct(sub_sname) => {
                         if let Some(Expr {
                             kind: ExprKind::StructLit {
                                 name: lit_name,
@@ -372,7 +479,38 @@ impl<'a> Verifier<'a> {
                             ..
                         }) = init_expr
                         {
-                            let eff_args = if lit_targs.is_empty() { sub_args } else { lit_targs.as_slice() };
+                            self.bind_struct_lit_ssa_inner(f, st, &key, lit_name, lit_targs, lit_fields, visiting);
+                        } else if let Some(src_path) = init_expr.and_then(field_path) {
+                            self.copy_struct_fields_ssa_inner(st, &key, &src_path, sub_sname, &[], visiting);
+                        } else {
+                            self.havoc_struct_fields_generic_inner(st, &key, sub_sname, &[], visiting);
+                            if let Some(Expr {
+                                kind: ExprKind::Call { callee, type_args: call_targs, .. },
+                                ..
+                            }) = init_expr
+                            {
+                                if let Some(sig) = self.resolve_call_sig(f, callee, call_targs) {
+                                    let ckey = fn_canonical_key(&sig);
+                                    if let Some(ro_flds) = self.fn_returns_ro_struct_fields.get(&ckey) {
+                                        for rel in ro_flds {
+                                            st.view_fields.insert(format!("{}.{}", key, rel));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Type::Generic { name: sub_sname, args: sub_args } if self.structs.contains_key(sub_sname) => {
+                        if let Some(Expr {
+                            kind: ExprKind::StructLit {
+                                name: lit_name,
+                                fields: lit_fields,
+                                type_args: lit_targs,
+                            },
+                            ..
+                        }) = init_expr
+                        {
+                            let eff_args = if lit_targs.is_empty() { sub_args.as_slice() } else { lit_targs.as_slice() };
                             self.bind_struct_lit_ssa_inner(f, st, &key, lit_name, eff_args, lit_fields, visiting);
                         } else if let Some(src_path) = init_expr.and_then(field_path) {
                             self.copy_struct_fields_ssa_inner(st, &key, &src_path, sub_sname, sub_args, visiting);
@@ -509,6 +647,22 @@ impl<'a> Verifier<'a> {
         }
         for rel in &val_info.stack_struct_fields {
             st.stack_slices.insert(format!("{}.{}", dst_prefix, rel));
+        }
+        if !val_info.buf_origins.is_empty() || val_info.is_freed_slice {
+            let mut all_slices = BTreeSet::new();
+            self.collect_all_struct_slice_fields_generic(sname, type_args, "", &mut all_slices);
+            for rel in all_slices {
+                let fkey = format!("{}.{}", dst_prefix, rel);
+                if !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .entry(fkey.clone())
+                        .or_default()
+                        .extend(val_info.buf_origins.iter().cloned());
+                }
+                if val_info.is_freed_slice {
+                    st.freed_slices.insert(fkey);
+                }
+            }
         }
         self.assume_invariants_at_generic(st, dst_prefix, sname, type_args);
     }
@@ -1277,6 +1431,16 @@ impl<'a> Verifier<'a> {
                     .unwrap_or_default(),
                 _ => BTreeSet::new(),
             },
+            ExprKind::ArrayLit(xs) => {
+                let mut out = BTreeSet::new();
+                for x in xs {
+                    out.extend(self.expr_buf_origins_static(x, st));
+                }
+                out
+            }
+            ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _)
+            | ExprKind::Index(x, _) => self.expr_buf_origins_static(x, st),
             _ => BTreeSet::new(),
         }
     }
@@ -1288,6 +1452,10 @@ impl<'a> Verifier<'a> {
                 st.var_ownership.get(v) == Some(&Ownership::View) || st.ro_enum_vars.contains(v)
             }
             ExprKind::EnumVariant { payload: Some(p), .. } => self.expr_is_view_static(f, p, st),
+            ExprKind::ArrayLit(xs) => xs.iter().any(|x| self.expr_is_view_static(f, x, st)),
+            ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _)
+            | ExprKind::Index(x, _) => self.expr_is_view_static(f, x, st),
             ExprKind::FieldAccess(_, _) => {
                 if let Some(path) = field_path(e) {
                     if st.view_fields.contains(&path) {
@@ -1313,8 +1481,10 @@ impl<'a> Verifier<'a> {
                         {
                             return true;
                         }
-                        if matches!(sig.ret_ty, Type::Slice(_) | Type::Enum(_))
-                            && args.iter().any(|a| self.expr_is_view_static(f, a, st))
+                        if (matches!(sig.ret_ty, Type::Slice(_) | Type::Enum(_) | Type::Array(_, _) | Type::NamedArray(_, _))
+                            || self.is_generic_enum(&sig.ret_ty))
+                            && (callee.starts_with("__iface::")
+                                || args.iter().any(|a| self.expr_is_view_static(f, a, st)))
                         {
                             return true;
                         }

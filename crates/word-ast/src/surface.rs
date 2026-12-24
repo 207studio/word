@@ -10,6 +10,8 @@ enum TryKind {
 
 struct ParamPlaceMap {
     fn_copy_scalar: HashMap<String, Vec<bool>>,
+    iface_view_tp_idx: HashMap<String, Vec<Option<usize>>>,
+    non_pod: HashSet<String>,
 }
 
 fn collect_non_pod_types(program: &Program) -> HashSet<String> {
@@ -239,6 +241,9 @@ impl ParamPlaceMap {
                         true
                     } else if f.ret_ownership == Ownership::Copy {
                         match (&p.ty, p.ownership) {
+                            (Type::TypeParam(tp), Ownership::View) => {
+                                has_copy_bound(&f.type_bounds, tp)
+                            }
                             (Type::TypeParam(tp), Ownership::Copy) => {
                                 has_copy_bound(&f.type_bounds, tp)
                                     && !f.body.is_empty()
@@ -261,6 +266,7 @@ impl ParamPlaceMap {
             let flags: Vec<bool> = f.params.iter().map(is_scalar).collect();
             record_flags(&f.name, flags);
         }
+        let mut iface_view_tp_idx: HashMap<String, Vec<Option<usize>>> = HashMap::new();
         for iface in &program.ifaces {
             for m in &iface.methods {
                 let key = format!("__iface::{}::{}", iface.name, m.name);
@@ -275,9 +281,31 @@ impl ParamPlaceMap {
                     })
                     .collect();
                 record_flags(&key, flags);
+                let tp_idxs: Vec<Option<usize>> = m
+                    .params
+                    .iter()
+                    .map(|p| {
+                        if m.ret_ownership == Ownership::Copy && p.ownership == Ownership::View {
+                            if let Type::TypeParam(tp) = &p.ty {
+                                if tp == "Self" {
+                                    return Some(0);
+                                }
+                                if let Some(pos) = iface.type_params.iter().position(|x| x == tp) {
+                                    return Some(pos + 1);
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .collect();
+                iface_view_tp_idx.insert(key, tp_idxs);
             }
         }
-        Self { fn_copy_scalar }
+        Self {
+            fn_copy_scalar,
+            iface_view_tp_idx,
+            non_pod,
+        }
     }
 
     fn fn_arg_is_copy_scalar(&self, callee: &str, idx: usize) -> bool {
@@ -287,6 +315,31 @@ impl ParamPlaceMap {
             .copied()
             .unwrap_or(false)
     }
+
+    fn iface_arg_is_hoistable_copy(
+        &self,
+        callee: &str,
+        idx: usize,
+        type_args: &[Type],
+        copy_tps: &HashSet<String>,
+    ) -> bool {
+        let Some(ta_idx) = self
+            .iface_view_tp_idx
+            .get(callee)
+            .and_then(|v| v.get(idx))
+            .copied()
+            .flatten()
+        else {
+            return false;
+        };
+        let Some(ty) = type_args.get(ta_idx) else {
+            return false;
+        };
+        match ty {
+            Type::TypeParam(tp) => copy_tps.contains(tp),
+            other => is_pod_hoistable_ty(other, &self.non_pod),
+        }
+    }
 }
 
 struct ControlDesugar<'a> {
@@ -294,15 +347,22 @@ struct ControlDesugar<'a> {
     ret_try: Option<(TryKind, String)>,
     places: &'a ParamPlaceMap,
     used_names: HashSet<String>,
+    copy_tps: HashSet<String>,
 }
 
 impl<'a> ControlDesugar<'a> {
-    fn new(ret_ty: &Type, places: &'a ParamPlaceMap, used_names: HashSet<String>) -> Self {
+    fn new(
+        ret_ty: &Type,
+        places: &'a ParamPlaceMap,
+        used_names: HashSet<String>,
+        copy_tps: HashSet<String>,
+    ) -> Self {
         Self {
             next_id: 0,
             ret_try: classify_try_ret(ret_ty),
             places,
             used_names,
+            copy_tps,
         }
     }
 
@@ -852,7 +912,9 @@ impl<'a> ControlDesugar<'a> {
                     let mut d = self.desugar_expr(a, out)?;
                     if last_ctrl.is_some_and(|lc| i < lc) {
                         if is_place_expr(&d) {
-                            if self.places.fn_arg_is_copy_scalar(&callee, i) {
+                            if self.places.fn_arg_is_copy_scalar(&callee, i)
+                                || self.places.iface_arg_is_hoistable_copy(&callee, i, &type_args, &self.copy_tps)
+                            {
                                 d = self.hoist_expr(d, out);
                             } else {
                                 d = self.hoist_place_indices(d, out);
@@ -1251,7 +1313,13 @@ pub fn desugar_control_exprs(program: &mut Program) -> Result<(), String> {
                 used.insert(p.name.clone());
             }
             collect_ident_names_stmts(&f.body, &mut used);
-            let mut d = ControlDesugar::new(&f.ret_ty, &place_map, used);
+            let copy_tps: HashSet<String> = f
+                .type_bounds
+                .iter()
+                .filter(|(_, bs)| bs.iter().any(|b| b.iface == "Copy"))
+                .map(|(tp, _)| tp.clone())
+                .collect();
+            let mut d = ControlDesugar::new(&f.ret_ty, &place_map, used, copy_tps);
             f.body = d.desugar_stmts(std::mem::take(&mut f.body))?;
         }
     }
@@ -1259,7 +1327,7 @@ pub fn desugar_control_exprs(program: &mut Program) -> Result<(), String> {
         if stmts_have_control(&dcl.body) {
             let mut used = HashSet::from([dcl.self_name.clone()]);
             collect_ident_names_stmts(&dcl.body, &mut used);
-            let mut d = ControlDesugar::new(&Type::Unit, &place_map, used);
+            let mut d = ControlDesugar::new(&Type::Unit, &place_map, used, HashSet::new());
             dcl.body = d.desugar_stmts(std::mem::take(&mut dcl.body))?;
         }
     }
@@ -1416,12 +1484,49 @@ impl SurfaceResolver {
                 self.resolve_expr(&mut m.expr, Some(&m.ty), &m.ty, &env, &no_bounds, &s.crate_name)?;
             }
         }
+        for iface in &mut program.ifaces {
+            for m in &mut iface.methods {
+                let mut env = self.consts.clone();
+                for p in &m.params {
+                    env.insert(p.name.clone(), p.ty.clone());
+                }
+                for p in &mut m.params {
+                    if let Some(ref mut pref) = p.refinement {
+                        let mut p_env = env.clone();
+                        p_env.insert("v".to_string(), p.ty.clone());
+                        self.resolve_expr(pref, Some(&Type::Bool), &m.ret_ty, &p_env, &no_bounds, &iface.crate_name)?;
+                    }
+                }
+                for r in &mut m.requires {
+                    self.resolve_expr(r, Some(&Type::Bool), &m.ret_ty, &env, &no_bounds, &iface.crate_name)?;
+                }
+                let mut ens_env = env.clone();
+                ens_env.insert("ret".to_string(), m.ret_ty.clone());
+                ens_env.insert("v".to_string(), m.ret_ty.clone());
+                for e in &mut m.ensures {
+                    self.resolve_expr(e, Some(&Type::Bool), &m.ret_ty, &ens_env, &no_bounds, &iface.crate_name)?;
+                }
+                if let Some(ref mut rr) = m.ret_refinement {
+                    self.resolve_expr(rr, Some(&Type::Bool), &m.ret_ty, &ens_env, &no_bounds, &iface.crate_name)?;
+                }
+                if let Some(ref mut dec) = m.decreases {
+                    self.resolve_expr(dec, None, &m.ret_ty, &env, &no_bounds, &iface.crate_name)?;
+                }
+            }
+        }
         for f in &mut program.functions {
             let mut env = self.consts.clone();
             for p in &f.params {
                 env.insert(p.name.clone(), p.ty.clone());
             }
             let bounds_map: HashMap<String, Vec<TypeBound>> = f.type_bounds.iter().cloned().collect();
+            for p in &mut f.params {
+                if let Some(ref mut pref) = p.refinement {
+                    let mut p_env = env.clone();
+                    p_env.insert("v".to_string(), p.ty.clone());
+                    self.resolve_expr(pref, Some(&Type::Bool), &f.ret_ty, &p_env, &bounds_map, &f.crate_name)?;
+                }
+            }
             for r in &mut f.requires {
                 self.resolve_expr(r, Some(&Type::Bool), &f.ret_ty, &env, &bounds_map, &f.crate_name)?;
             }

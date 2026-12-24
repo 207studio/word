@@ -1851,3 +1851,331 @@ fn test_m2b_gate_v5_regressions() {
     let ab_err = word_ast::resolve_surface(&mut p_ab).unwrap_err();
     assert!(ab_err.contains("ambiguous method"), "expected ambiguous bound method error, got: {ab_err}");
 }
+
+#[test]
+fn test_m2b_gate_v6_regressions() {
+    assert_rejects(
+        r#"
+        fn bad() -> i64 eff { mem } {
+            let a: [Slice<u8>; 2] = ["abc", "def"];
+            let s = a[0];
+            if s.len > 0 { s[0] = 65; } else {}
+            ret 0;
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_rejects(
+        r#"
+        fn bad(view a: [Slice<u8>; 1]) -> i64 eff { mem } {
+            let s = a[0];
+            if s.len > 0 { s[0] = 65; } else {}
+            ret 0;
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_rejects(
+        r#"
+        fn bad() -> Slice<i64> eff { mem } {
+            let a: [i64; 2] = [1, 2];
+            let s = slice.from_array(a, 0, 2);
+            let b: [Slice<i64>; 1] = [s];
+            ret b[0];
+        }
+        "#,
+        "E_STACK_ESCAPE",
+    );
+
+    assert_rejects(
+        r#"
+        fn bad() -> [Slice<i64>; 1] eff { mem } {
+            let a: [i64; 2] = [1, 2];
+            let s = slice.from_array(a, 0, 2);
+            ret [s];
+        }
+        "#,
+        "E_STACK_ESCAPE",
+    );
+
+    let assert_mod_rejects = |src: &str, code: &str| {
+        let diags = verify_modular_src(src);
+        assert!(
+            diags.iter().any(|d| d.code == code),
+            "expected modular {}, got:\n{:#?}\nsource:\n{}",
+            code,
+            diags,
+            src
+        );
+    };
+    let assert_mod_ok = |src: &str| {
+        let diags = verify_modular_src(src);
+        assert!(
+            diags.is_empty(),
+            "expected modular OK, got:\n{:#?}\nsource:\n{}",
+            diags,
+            src
+        );
+    };
+
+    assert_mod_rejects(
+        r#"
+        enum Opt<T> { None, Some(T) }
+        struct Q { w: Opt<Slice<i64>> }
+        fn bad<T>(view q: Q, x: T) -> i64 eff { mem } {
+            let o = q.w;
+            match o {
+                Opt::Some(s) => {
+                    if s.len > 0 { s[0] = 1; } else {}
+                }
+                Opt::None => {}
+            }
+            ret 0;
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_mod_rejects(
+        r#"
+        enum Opt<T> { None, Some(T) }
+        struct Q { w: Opt<Slice<i64>> }
+        fn bad<T>(view q: Q, x: T) -> i64 eff { mem } {
+            let r = q;
+            match r.w {
+                Opt::Some(s) => {
+                    if s.len > 0 { s[0] = 1; } else {}
+                }
+                Opt::None => {}
+            }
+            ret 0;
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_mod_rejects(
+        r#"
+        enum Opt<T> { None, Some(T) }
+        struct Q { w: Opt<Slice<i64>> }
+        iface MutOpt {
+            fn take(view self, o: Opt<Slice<i64>>) -> i64 eff { mem };
+        }
+        fn bad<U: MutOpt>(view u: U, view q: Q) -> i64 eff { mem } {
+            let o = q.w;
+            ret u.take(o);
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_mod_rejects(
+        r#"
+        enum Opt<T> { None, Some(T) }
+        iface MkOpt {
+            fn sl(view self, view s: Slice<i64>) -> Opt<Slice<i64>> eff { mem };
+        }
+        fn bad<U: MkOpt>(view u: U, view s: Slice<i64>) -> i64 eff { mem } {
+            match u.sl(s) {
+                Opt::Some(t) => {
+                    if t.len > 0 { t[0] = 1; } else {}
+                }
+                Opt::None => {}
+            }
+            ret 0;
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_mod_rejects(
+        r#"
+        struct Q { s: Slice<i64> }
+        iface IdQ {
+            fn id(view self, view q: Q) -> Q eff { mem };
+        }
+        fn bad<U: IdQ>(view u: U, view q: Q) -> i64 eff { mem } {
+            let p = u.id(q);
+            let s = p.s;
+            if s.len > 0 { s[0] = 1; } else {}
+            ret 0;
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_rejects(
+        r#"
+        opaque struct Pos<T> { n: T }
+        inv n > 0
+        struct Pos__i64 { n: i64 }
+        iface G { fn get(view self) -> Pos<i64>; }
+        impl G for i64 {
+            fn get(view self) -> Pos__i64 { ret Pos__i64 { n: 0 }; }
+        }
+        "#,
+        "E_IFACE_SIG_MISMATCH",
+    );
+
+    assert_ok(
+        r#"
+        struct Wrap<T> { v: T }
+        iface W {
+            fn s(view self, view x: Slice<u8>) -> Wrap<Slice<u8>>;
+            fn a(view self) -> Wrap<[i64; 3]>;
+        }
+        impl W for i64 {
+            fn s(view self, view x: Slice<u8>) -> Wrap<Slice<u8>> { ret Wrap { v: x }; }
+            fn a(view self) -> Wrap<[i64; 3]> { ret Wrap { v: [1, 2, 3] }; }
+        }
+        fn main() -> i64 {
+            let k: i64 = 1;
+            let w = k.a();
+            ret w.v[0];
+        }
+        "#,
+    );
+
+    assert_mod_ok(
+        r#"
+        struct Bx<T> { n: T }
+        iface Mk { fn mk(view self) -> Bx<i64>; }
+        fn f<T: Mk>(view x: T) -> i64 {
+            ret x.mk().n;
+        }
+        "#,
+    );
+
+    assert_rejects(
+        r#"
+        resource Tok[Live, Dead]
+        enum Opt<T> { None, Some(T) }
+        fn leak(own o: Opt<Tok@Live>) -> i64 {
+            match o {
+                Opt::Some => { ret 1; }
+                Opt::None => { ret 0; }
+            }
+        }
+        "#,
+        "E_RESOURCE_LEAK",
+    );
+
+    assert_mod_rejects(
+        r#"
+        resource Tok[Live, Dead]
+        enum Opt<T> { None, Some(T) }
+        iface MkTok { fn mk(view self) -> Opt<Tok@Live>; }
+        fn leak<U: MkTok>(view u: U) -> i64 {
+            match u.mk() {
+                Opt::Some => { ret 1; }
+                Opt::None => { ret 0; }
+            }
+        }
+        "#,
+        "E_RESOURCE_LEAK",
+    );
+
+    assert_rejects(
+        r#"
+        struct Boxed { x: i64 }
+        iface Keep {
+            fn keep(self) -> i64 ens self == old(self);
+        }
+        impl Keep for Boxed {
+            fn keep(self) -> i64 {
+                self.x = self.x + 1;
+                ret 0;
+            }
+        }
+        "#,
+        "E_IFACE_LISKOV_ENS",
+    );
+
+    assert_mod_rejects(
+        r#"
+        struct Wrap<T> { x: T }
+        struct Bad<U> { w: Wrap<Bad<Wrap<U>>> }
+        fn main() -> i64 { ret 0; }
+        "#,
+        "E_RECURSIVE_TYPE",
+    );
+
+    assert_ok(
+        r#"
+        struct Pair<A, B> { a: A, b: B }
+        struct Finite { p: Pair<Pair<i64, i64>, i64> }
+        fn main() -> i64 { ret 0; }
+        "#,
+    );
+
+    assert_mod_rejects(
+        r#"
+        opaque struct Pos<T> { n: T }
+        inv n > 0
+        extern "C" fn bad_ffi(p: Pos<i64>) -> i64;
+        fn main() -> i64 { ret 0; }
+        "#,
+        "E_TYPE_INV",
+    );
+
+    assert_rejects(
+        r#"
+        struct S { a: i64 }
+        fn take_mut<T>(x: T) -> i64 { ret 0; }
+        fn caller(view s: S) -> i64 {
+            ret take_mut::<S>(s);
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_rejects(
+        r#"
+        struct NonCopy { id: i64 }
+        drop NonCopy(self) eff { mem } { }
+        fn bad(own a: NonCopy, own b: NonCopy) -> i64 eff { mem } {
+            let arr: [NonCopy; 2] = [a, b];
+            let s = slice.from_array(arr, 0, 2);
+            let x = slice.get(s, 0);
+            ret x.id;
+        }
+        "#,
+        "E_PARTIAL_MOVE",
+    );
+
+    for bad_ident_src in [
+        "fn f(x__g_1: i64) -> i64 { ret x__g_1; }",
+        "enum E { A(i64) } fn f(e: E) -> i64 { match e { E::A(x__g_1) => { ret x__g_1; } } }",
+        "type T__g_1 = i64",
+        "resource R__g_1[Open]",
+    ] {
+        assert!(
+            Parser::new(tokenize(bad_ident_src).unwrap())
+                .parse_program_raw()
+                .is_err(),
+            "reserved __g_ must be rejected in: {bad_ident_src}"
+        );
+    }
+
+    let copy_order_src = r#"
+        iface A {
+            fn add(view self, n: i64) -> i64;
+            fn set(self) -> i64;
+        }
+        fn run<T: Copy + A>(p: T) -> i64 {
+            ret p.add(if true { p.set() } else { 3 });
+        }
+    "#;
+    let parsed_copy = Parser::new(tokenize(copy_order_src).unwrap()).parse_program().unwrap();
+    let run_fn = parsed_copy.functions.iter().find(|f| f.name == "run").unwrap();
+    let has_eval_hoist = run_fn.body.iter().any(|s| {
+        matches!(&s.kind, word_ast::ast::StmtKind::Let { name, .. } if name.starts_with("__eval_"))
+    });
+    assert!(
+        has_eval_hoist,
+        "Copy + view self TypeParam arg `p` must be hoisted by ControlDesugar: {:#?}",
+        run_fn.body
+    );
+}

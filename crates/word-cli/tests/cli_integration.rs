@@ -2537,3 +2537,113 @@ inv hid >= 0
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_m2b_gate_v6_workspace_and_runtime() {
+    let dir = temp_dir("ws_m2b_gate_v6");
+    write_file(
+        &dir.join("Word.toml"),
+        "[workspace]\nmembers = [\"crates/dep\", \"crates/app\"]\n",
+    );
+    write_file(
+        &dir.join("crates/dep/Word.toml"),
+        "[package]\nname = \"dep\"\nkind = \"lib\"\n",
+    );
+    write_file(
+        &dir.join("crates/dep/src/lib.word"),
+        r#"
+pub const N: i64 = 2
+pub iface Tag {
+    fn tag(view self) -> i64 ens ret >= 0;
+}
+pub iface A {
+    fn add(view self, n: i64) -> i64;
+    fn set(self) -> i64;
+}
+pub fn run_a<T: Copy + A>(p: T) -> i64 {
+    ret p.add(if true { p.set() } else { 3 });
+}
+pub opaque struct Plain { hid: i64 }
+inv hid >= 0
+pub enum Opt<T> { No, Yes(T) }
+"#,
+    );
+    write_file(
+        &dir.join("crates/app/Word.toml"),
+        "[package]\nname = \"app\"\nkind = \"bin\"\ndeps = [\"dep\"]\n",
+    );
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::{Tag, A, run_a, N}
+
+struct PrivBox { v: i64 }
+impl Tag for PrivBox {
+    fn tag(view self) -> i64 ens ret >= 0 {
+        if self.v >= 0 { ret self.v; } else { ret 0; }
+    }
+}
+
+struct Counter { v: i64 }
+impl A for Counter {
+    fn add(view self, n: i64) -> i64 { ret wrapping_add(self.v, n); }
+    fn set(self) -> i64 { self.v = 8; ret 1; }
+}
+
+impl [i64; N] {
+    fn first(view self) -> i64 { ret self[0]; }
+}
+
+fn main() -> i64 {
+    let pb = PrivBox { v: 4 };
+    let t = pb.tag();
+    let arr: [i64; N] = [2, 3];
+    let f0 = arr.first();
+    let c1 = Counter { v: 0 };
+    let r_gen = run_a::<Counter>(c1);
+    let c2 = Counter { v: 0 };
+    let r_conc = c2.add(if true { c2.set() } else { 3 });
+    if r_gen == r_conc && r_gen == 1 && t == 4 && f0 == 2 {
+        ret 0;
+    } else {
+        ret 1;
+    }
+}
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(0), "private struct impl foreign iface + Copy order + [i64; dep::N] must verify: {}{}", out, err);
+
+    let (rcode, rout, rerr) = wordc_in(&dir, &["ws", "run", ".", "--crate=app", "--no-cache"]);
+    assert_eq!(rcode, Some(0), "Copy + A generic eval order must match concrete natively: {}{}", rout, rerr);
+
+    for (label, src) in [
+        (
+            "field_assign_lhs_contract",
+            "use dep::Plain\npub iface L { fn f(view self, p: Plain) -> i64 req if true { p.hid = 1; true } else { true }; }\nfn main() -> i64 { ret 0; }\n",
+        ),
+        (
+            "struct_model_enum_infer",
+            "use dep::{Plain, Opt}\npub opaque struct M1<T> { p: Plain, tag: T }\nmodel m: i64 = match Opt::Yes(p) { Opt::Yes(q) => q.hid, Opt::No => 0 }\nfn main() -> i64 { ret 0; }\n",
+        ),
+        (
+            "contract_block_letmatch",
+            "use dep::{Plain, Opt}\npub iface L { fn f(view self, view o: Opt<Plain>) -> i64 req if true { let q = match o { Opt::Yes(p) => p, Opt::No => { ret 0; } }; q.hid >= 0 } else { true }; }\nfn main() -> i64 { ret 0; }\n",
+        ),
+        (
+            "struct_model_let_v_refinement",
+            "use dep::Plain\npub opaque struct M2<T> { p: Plain, tag: T }\nmodel m: i64 = if true { let q: Plain { v.hid >= 0 } = p; 1 } else { 0 }\nfn main() -> i64 { ret 0; }\n",
+        ),
+        (
+            "iface_param_ref_method",
+            "use dep::Plain\npub iface L { fn f(view self, view p: Plain { v.hid >= 0 }) -> i64; }\nfn main() -> i64 { ret 0; }\n",
+        ),
+    ] {
+        write_file(&dir.join("crates/app/src/main.word"), src);
+        let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+        assert_eq!(code, Some(1), "{label} must fail: {}{}", out, err);
+        assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{label}: {}", out);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
