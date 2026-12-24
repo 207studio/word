@@ -309,6 +309,128 @@ impl<'a> Verifier<'a> {
                 )?),
                 ty.clone(),
             ),
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
+                let mut new_args = Vec::with_capacity(args.len());
+                for a in args {
+                    new_args.push(self.expand_models_in_expr_inner(
+                        crate_name,
+                        root_ty,
+                        root_expr,
+                        a,
+                        depth + 1,
+                        visiting,
+                    )?);
+                }
+                ExprKind::Call {
+                    callee: callee.clone(),
+                    args: new_args,
+                    type_args: type_args.clone(),
+                }
+            }
+            ExprKind::Index(a, i) => ExprKind::Index(
+                Box::new(self.expand_models_in_expr_inner(
+                    crate_name,
+                    root_ty,
+                    root_expr,
+                    a,
+                    depth + 1,
+                    visiting,
+                )?),
+                Box::new(self.expand_models_in_expr_inner(
+                    crate_name,
+                    root_ty,
+                    root_expr,
+                    i,
+                    depth + 1,
+                    visiting,
+                )?),
+            ),
+            ExprKind::ArrayLit(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.expand_models_in_expr_inner(
+                        crate_name,
+                        root_ty,
+                        root_expr,
+                        x,
+                        depth + 1,
+                        visiting,
+                    )?);
+                }
+                ExprKind::ArrayLit(out)
+            }
+            ExprKind::ArrayRepeat(x, n) => ExprKind::ArrayRepeat(
+                Box::new(self.expand_models_in_expr_inner(
+                    crate_name,
+                    root_ty,
+                    root_expr,
+                    x,
+                    depth + 1,
+                    visiting,
+                )?),
+                *n,
+            ),
+            ExprKind::ArrayRepeatConst(x, c) => ExprKind::ArrayRepeatConst(
+                Box::new(self.expand_models_in_expr_inner(
+                    crate_name,
+                    root_ty,
+                    root_expr,
+                    x,
+                    depth + 1,
+                    visiting,
+                )?),
+                c.clone(),
+            ),
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (fname, fval) in fields {
+                    out.push((
+                        fname.clone(),
+                        self.expand_models_in_expr_inner(
+                            crate_name,
+                            root_ty,
+                            root_expr,
+                            fval,
+                            depth + 1,
+                            visiting,
+                        )?,
+                    ));
+                }
+                ExprKind::StructLit {
+                    name: name.clone(),
+                    fields: out,
+                    type_args: type_args.clone(),
+                }
+            }
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                type_args,
+            } => ExprKind::EnumVariant {
+                enum_name: enum_name.clone(),
+                variant: variant.clone(),
+                payload: match payload {
+                    Some(p) => Some(Box::new(self.expand_models_in_expr_inner(
+                        crate_name,
+                        root_ty,
+                        root_expr,
+                        p,
+                        depth + 1,
+                        visiting,
+                    )?)),
+                    None => None,
+                },
+                type_args: type_args.clone(),
+            },
             _ => e.kind.clone(),
         };
         Some(Expr { kind, span: e.span })
@@ -402,6 +524,25 @@ impl<'a> Verifier<'a> {
             ExprKind::Cast(x, ty) => {
                 ExprKind::Cast(Box::new(self.expand_decl_models(decl, x, depth + 1)?), ty.clone())
             }
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
+                let mut new_args = Vec::with_capacity(args.len());
+                for a in args {
+                    new_args.push(self.expand_decl_models(decl, a, depth + 1)?);
+                }
+                ExprKind::Call {
+                    callee: callee.clone(),
+                    args: new_args,
+                    type_args: type_args.clone(),
+                }
+            }
+            ExprKind::Index(a, i) => ExprKind::Index(
+                Box::new(self.expand_decl_models(decl, a, depth + 1)?),
+                Box::new(self.expand_decl_models(decl, i, depth + 1)?),
+            ),
             _ => e.kind.clone(),
         };
         Some(Expr { kind, span: e.span })
@@ -416,10 +557,23 @@ impl<'a> Verifier<'a> {
         ret_ty: &Type,
         expr: &Expr,
     ) {
+        self.check_contract_opaque_privacy_with_v(f, st, ret_ty, None, expr);
+    }
+
+    pub(crate) fn check_contract_opaque_privacy_with_v(
+        &mut self,
+        f: &FnDecl,
+        st: &VerifyState,
+        ret_ty: &Type,
+        v_ty: Option<&Type>,
+        expr: &Expr,
+    ) {
         if let Some(path) = field_path(expr) {
             let mut parts = path.split('.');
             if let Some(root) = parts.next() {
-                let mut cur_ty = if root == "ret" {
+                let mut cur_ty = if root == "v" {
+                    v_ty.cloned().or_else(|| st.var_types.get(root).cloned())
+                } else if root == "ret" {
                     Some(ret_ty.clone())
                 } else {
                     st.var_types.get(root).cloned()
@@ -464,7 +618,7 @@ impl<'a> Verifier<'a> {
             return;
         }
         for c in children(expr) {
-            self.check_contract_opaque_privacy(f, st, ret_ty, c);
+            self.check_contract_opaque_privacy_with_v(f, st, ret_ty, v_ty, c);
         }
     }
 

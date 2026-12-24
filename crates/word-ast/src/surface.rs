@@ -27,6 +27,25 @@ impl ControlDesugar {
         format!("__{}_{}", prefix, id)
     }
 
+    fn hoist_expr(&mut self, expr: Expr, out: &mut Vec<Stmt>) -> Expr {
+        let span = expr.span;
+        let tmp = self.fresh("eval");
+        out.push(Stmt {
+            kind: StmtKind::Let {
+                name: tmp.clone(),
+                ownership: Ownership::Copy,
+                ty: Type::Infer,
+                refinement: None,
+                value: expr,
+            },
+            span,
+        });
+        Expr {
+            kind: ExprKind::Var(tmp),
+            span,
+        }
+    }
+
     fn desugar_stmts(&mut self, stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
         let mut out = Vec::with_capacity(stmts.len());
         for stmt in stmts {
@@ -476,8 +495,49 @@ impl ControlDesugar {
                     span,
                 })
             }
-            ExprKind::BinOp(op, l, r) => {
+            ExprKind::BinOp(op, l, r) if matches!(op, BinOp::And | BinOp::Or) && expr_has_control(&r) => {
                 let l = self.desugar_expr(*l, out)?;
+                let tmp = self.fresh("sc");
+                let mut r_stmts = Vec::new();
+                let r_val = self.desugar_expr(*r, &mut r_stmts)?;
+                r_stmts.push(Stmt {
+                    kind: StmtKind::Expr(r_val),
+                    span,
+                });
+                let short_val = vec![Stmt {
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Bool(op == BinOp::Or),
+                        span,
+                    }),
+                    span,
+                }];
+                let (then_body, else_body) = if op == BinOp::And {
+                    (r_stmts, short_val)
+                } else {
+                    (short_val, r_stmts)
+                };
+                out.push(Stmt {
+                    kind: StmtKind::LetMatch {
+                        name: tmp.clone(),
+                        ownership: Ownership::Copy,
+                        ty: Type::Bool,
+                        refinement: None,
+                        scrutinee: l,
+                        arms: bool_if_arms(then_body, else_body, span),
+                    },
+                    span,
+                });
+                Ok(Expr {
+                    kind: ExprKind::Var(tmp),
+                    span,
+                })
+            }
+            ExprKind::BinOp(op, l, r) => {
+                let r_ctrl = expr_has_control(&r);
+                let mut l = self.desugar_expr(*l, out)?;
+                if r_ctrl && needs_eval_hoist(&l) {
+                    l = self.hoist_expr(l, out);
+                }
                 let r = self.desugar_expr(*r, out)?;
                 Ok(Expr {
                     kind: ExprKind::BinOp(op, Box::new(l), Box::new(r)),
@@ -503,9 +563,14 @@ impl ControlDesugar {
                 args,
                 type_args,
             } => {
+                let last_ctrl = args.iter().rposition(expr_has_control);
                 let mut new_args = Vec::with_capacity(args.len());
-                for a in args {
-                    new_args.push(self.desugar_expr(a, out)?);
+                for (i, a) in args.into_iter().enumerate() {
+                    let mut d = self.desugar_expr(a, out)?;
+                    if last_ctrl.is_some_and(|lc| i < lc) && needs_eval_hoist(&d) {
+                        d = self.hoist_expr(d, out);
+                    }
+                    new_args.push(d);
                 }
                 Ok(Expr {
                     kind: ExprKind::Call {
@@ -522,10 +587,18 @@ impl ControlDesugar {
                 args,
                 type_args,
             } => {
-                let receiver = self.desugar_expr(*receiver, out)?;
+                let last_ctrl = args.iter().rposition(expr_has_control);
+                let mut receiver = self.desugar_expr(*receiver, out)?;
+                if last_ctrl.is_some() && needs_eval_hoist(&receiver) {
+                    receiver = self.hoist_expr(receiver, out);
+                }
                 let mut new_args = Vec::with_capacity(args.len());
-                for a in args {
-                    new_args.push(self.desugar_expr(a, out)?);
+                for (i, a) in args.into_iter().enumerate() {
+                    let mut d = self.desugar_expr(a, out)?;
+                    if last_ctrl.is_some_and(|lc| i < lc) && needs_eval_hoist(&d) {
+                        d = self.hoist_expr(d, out);
+                    }
+                    new_args.push(d);
                 }
                 Ok(Expr {
                     kind: ExprKind::MethodCall {
@@ -538,9 +611,14 @@ impl ControlDesugar {
                 })
             }
             ExprKind::ArrayLit(elems) => {
+                let last_ctrl = elems.iter().rposition(expr_has_control);
                 let mut new_elems = Vec::with_capacity(elems.len());
-                for e in elems {
-                    new_elems.push(self.desugar_expr(e, out)?);
+                for (i, e) in elems.into_iter().enumerate() {
+                    let mut d = self.desugar_expr(e, out)?;
+                    if last_ctrl.is_some_and(|lc| i < lc) && needs_eval_hoist(&d) {
+                        d = self.hoist_expr(d, out);
+                    }
+                    new_elems.push(d);
                 }
                 Ok(Expr {
                     kind: ExprKind::ArrayLit(new_elems),
@@ -562,7 +640,11 @@ impl ControlDesugar {
                 })
             }
             ExprKind::Index(a, i) => {
-                let a = self.desugar_expr(*a, out)?;
+                let i_ctrl = expr_has_control(&i);
+                let mut a = self.desugar_expr(*a, out)?;
+                if i_ctrl && needs_eval_hoist(&a) {
+                    a = self.hoist_expr(a, out);
+                }
                 let i = self.desugar_expr(*i, out)?;
                 Ok(Expr {
                     kind: ExprKind::Index(Box::new(a), Box::new(i)),
@@ -574,9 +656,14 @@ impl ControlDesugar {
                 fields,
                 type_args,
             } => {
+                let last_ctrl = fields.iter().rposition(|(_, v)| expr_has_control(v));
                 let mut new_fields = Vec::with_capacity(fields.len());
-                for (k, v) in fields {
-                    new_fields.push((k, self.desugar_expr(v, out)?));
+                for (i, (k, v)) in fields.into_iter().enumerate() {
+                    let mut d = self.desugar_expr(v, out)?;
+                    if last_ctrl.is_some_and(|lc| i < lc) && needs_eval_hoist(&d) {
+                        d = self.hoist_expr(d, out);
+                    }
+                    new_fields.push((k, d));
                 }
                 Ok(Expr {
                     kind: ExprKind::StructLit {
@@ -650,6 +737,18 @@ fn classify_try_ret(ty: &Type) -> Option<(TryKind, String)> {
     } else {
         None
     }
+}
+
+fn needs_eval_hoist(e: &Expr) -> bool {
+    !matches!(
+        e.kind,
+        ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit
+            | ExprKind::Var(_)
+    )
 }
 
 fn strip_qualifier(name: &str) -> &str {
@@ -1352,14 +1451,19 @@ impl SurfaceResolver {
     ) -> Option<(&IfaceDecl, Vec<Type>, &IfaceMethodDecl)> {
         let bs = bounds.get(tp_name)?;
         for b in bs {
+            if b.iface == "Copy" {
+                continue;
+            }
             let qualified = b.iface.contains("::") || b.iface.contains("__");
-            let iface = self.ifaces.get(&b.iface).or_else(|| {
+            let Some(iface) = self.ifaces.get(&b.iface).or_else(|| {
                 if qualified {
                     self.ifaces.get(&b.iface.replace("::", "__"))
                 } else {
                     self.ifaces.get(strip_qualifier(&b.iface))
                 }
-            })?;
+            }) else {
+                continue;
+            };
             if let Some(m) = iface.methods.iter().find(|m| m.name == method) {
                 return Some((iface, b.args.clone(), m));
             }

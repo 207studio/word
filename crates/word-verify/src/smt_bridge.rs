@@ -170,6 +170,19 @@ impl<'a> Verifier<'a> {
         st: &VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<LinExpr> {
+        self.expr_to_lin_depth(e, st, subst, 0)
+    }
+
+    fn expr_to_lin_depth(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+        depth: usize,
+    ) -> Option<LinExpr> {
+        if depth > 32 {
+            return None;
+        }
         match &e.kind {
             ExprKind::Int(n) => Some(LinExpr::constant(*n as i128)),
             ExprKind::Bool(b) => Some(LinExpr::constant(if *b { 1 } else { 0 })),
@@ -188,7 +201,7 @@ impl<'a> Verifier<'a> {
                     if let Some((_, expanded)) =
                         self.resolve_model_path(st, st.var_types.get("ret"), &key, e.span)
                     {
-                        return self.expr_to_lin(&expanded, st, subst);
+                        return self.expr_to_lin_depth(&expanded, st, subst, depth + 1);
                     }
                     return Some(LinExpr::var(st.current_ssa(&key)));
                 }
@@ -198,7 +211,7 @@ impl<'a> Verifier<'a> {
                 if !to.is_integer() {
                     return None;
                 }
-                if let Some(c) = self.expr_to_lin(x, st, subst).and_then(|l| l.as_const()) {
+                if let Some(c) = self.expr_to_lin_depth(x, st, subst, depth + 1).and_then(|l| l.as_const()) {
                     let (lo, hi) = to.int_bounds()?;
                     return (c >= lo && c <= hi).then(|| LinExpr::constant(c));
                 }
@@ -214,7 +227,7 @@ impl<'a> Verifier<'a> {
                     _ => return None,
                 };
                 if from.can_widen_to(to) {
-                    self.expr_to_lin(x, st, subst)
+                    self.expr_to_lin_depth(x, st, subst, depth + 1)
                 } else {
                     None
                 }
@@ -236,7 +249,7 @@ impl<'a> Verifier<'a> {
                         return Some(LinExpr::constant(s.len() as i128));
                     }
                 } else if let Some(definition) = self.definition_of(&st.crate_name, callee, args, 0) {
-                    return self.expr_to_lin(&definition, st, subst);
+                    return self.expr_to_lin_depth(&definition, st, subst, depth + 1);
                 }
                 None
             }
@@ -258,16 +271,18 @@ impl<'a> Verifier<'a> {
                     Some(LinExpr::var(st.current_ssa(name)))
                 }
             }
-            ExprKind::UnOp(UnOp::Neg, inner) => self.expr_to_lin(inner, st, subst)?.checked_scale(-1),
-            ExprKind::BinOp(BinOp::Add, l, r) => {
-                self.expr_to_lin(l, st, subst)?.checked_add(&self.expr_to_lin(r, st, subst)?)
+            ExprKind::UnOp(UnOp::Neg, inner) => {
+                self.expr_to_lin_depth(inner, st, subst, depth + 1)?.checked_scale(-1)
             }
-            ExprKind::BinOp(BinOp::Sub, l, r) => {
-                self.expr_to_lin(l, st, subst)?.checked_sub(&self.expr_to_lin(r, st, subst)?)
-            }
+            ExprKind::BinOp(BinOp::Add, l, r) => self
+                .expr_to_lin_depth(l, st, subst, depth + 1)?
+                .checked_add(&self.expr_to_lin_depth(r, st, subst, depth + 1)?),
+            ExprKind::BinOp(BinOp::Sub, l, r) => self
+                .expr_to_lin_depth(l, st, subst, depth + 1)?
+                .checked_sub(&self.expr_to_lin_depth(r, st, subst, depth + 1)?),
             ExprKind::BinOp(BinOp::Mul, l, r) => {
-                let a = self.expr_to_lin(l, st, subst)?;
-                let b = self.expr_to_lin(r, st, subst)?;
+                let a = self.expr_to_lin_depth(l, st, subst, depth + 1)?;
+                let b = self.expr_to_lin_depth(r, st, subst, depth + 1)?;
                 if let Some(c) = a.as_const() {
                     b.checked_scale(c)
                 } else if let Some(c) = b.as_const() {

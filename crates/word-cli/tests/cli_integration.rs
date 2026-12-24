@@ -2100,3 +2100,99 @@ fn main() -> i64 { ret 0; }
     assert!(out.contains("E_IFACE_LISKOV_ENS"), "{}", out);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_m2b_reaudit_ws_iface_build_and_opaque_refinement_privacy() {
+    let dir = temp_dir("m2b_ws_iface_build");
+    write_file(&dir.join("Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
+    write_file(
+        &dir.join("crates/dep/Word.toml"),
+        "[package]\nname = \"dep\"\nkind = \"lib\"\n",
+    );
+    write_file(
+        &dir.join("crates/dep/src/lib.word"),
+        r#"
+pub iface Show {
+    fn show(view self) -> i64 ens ret >= 0;
+}
+pub opaque struct Secret { hidden: i64 }
+model pub_v: i64 = hidden
+inv pub_v >= 0
+impl Secret {
+    pub fn open() -> Self ens ret.pub_v == 5 { ret Self { hidden: 5 }; }
+}
+impl Show for Secret {
+    fn show(view self) -> i64 ens ret >= 0 { ret self.hidden; }
+}
+"#,
+    );
+    write_file(
+        &dir.join("crates/app/Word.toml"),
+        "[package]\nname = \"app\"\nkind = \"bin\"\ndeps = [\"dep\"]\n",
+    );
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::{Show, Secret}
+fn render<T: Show>(view t: T) -> i64 ens ret >= 0 {
+    ret t.show();
+}
+fn main() -> i64 {
+    let s = Secret::open();
+    ret render(s);
+}
+"#,
+    );
+    let (code, out, err) = wordc_in(
+        &dir,
+        &["ws", "build", ".", "--target=linux-x64", "-o", "out", "--format=agent", "--no-cache"],
+    );
+    assert_eq!(code, Some(0), "workspace iface binary build must succeed: {}{}", out, err);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Secret
+fn leak_ret() -> Secret { v.hidden > 0 } {
+    ret Secret::open();
+}
+fn main() -> i64 { let s = leak_ret(); ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "v.hidden in return refinement must fail: {}{}", out, err);
+    assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Secret
+fn leak_let(view s: Secret) -> i64 {
+    let x: i64 { v <= s.hidden } = 0;
+    ret x;
+}
+fn main() -> i64 { let s = Secret::open(); ret leak_let(s); }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "s.hidden in let refinement must fail: {}{}", out, err);
+    assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Secret
+pub iface LeakI {
+    fn go(view self) -> i64 ens ret == self.hidden;
+}
+impl LeakI for Secret {
+    fn go(view self) -> i64 ens ret == self.hidden { ret self.hidden; }
+}
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "self.hidden in foreign iface impl must fail: {}{}", out, err);
+    assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
+    let _ = fs::remove_dir_all(&dir);
+}

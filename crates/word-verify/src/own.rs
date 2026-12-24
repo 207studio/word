@@ -635,11 +635,44 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
                 Val::of(ty)
             }
-            ExprKind::ArrayRepeat(x, _) | ExprKind::ArrayRepeatConst(x, _) => {
+            ExprKind::ArrayRepeat(x, n) => {
                 let v = self.value(x, Use::Move);
                 self.no_escape(&v, &x.span);
                 if v.ty.as_ref().is_some_and(Type::is_linear) {
                     self.linear_in_array(&e.span);
+                } else if *n != 1 && self.move_only(v.ty.as_ref()) {
+                    self.diag(
+                        "E_USE_AFTER_MOVE",
+                        &e.span,
+                        format!(
+                            "cannot repeat non-Copy value `{}` {} times in array literal",
+                            x.to_source(),
+                            n
+                        ),
+                        "add a `Copy` bound on the element type or construct elements separately",
+                    );
+                }
+                let ty = v.ty.map(|t| Type::Array(Box::new(t), *n));
+                if let Some(t) = &ty {
+                    self.check_supported(t, &e.span);
+                }
+                Val::of(ty)
+            }
+            ExprKind::ArrayRepeatConst(x, _) => {
+                let v = self.value(x, Use::Move);
+                self.no_escape(&v, &x.span);
+                if v.ty.as_ref().is_some_and(Type::is_linear) {
+                    self.linear_in_array(&e.span);
+                } else if self.move_only(v.ty.as_ref()) {
+                    self.diag(
+                        "E_USE_AFTER_MOVE",
+                        &e.span,
+                        format!(
+                            "cannot repeat non-Copy value `{}` in constant-length array literal",
+                            x.to_source()
+                        ),
+                        "add a `Copy` bound on the element type or construct elements separately",
+                    );
                 }
                 let ty = v.ty.map(|t| Type::Array(Box::new(t), 1));
                 if let Some(t) = &ty {
@@ -819,6 +852,15 @@ impl<'t, 'a> Pass<'t, 'a> {
             Some(Type::Slice(t)) => Some(*t),
             _ => None,
         };
+        if callee == "slice.get" && self.move_only(first_elem.as_ref()) {
+            let span = args.first().map_or(Span::new(0, 0), |a| a.span);
+            self.diag(
+                "E_PARTIAL_MOVE",
+                &span,
+                "cannot move non-Copy element out of slice with `slice.get`".to_string(),
+                "add a `Copy` bound on the element type or borrow the slice",
+            );
+        }
         let ty = match callee {
             "slice.from_buf" | "slice.from_str" | "slice.from_array" => Some(Type::Slice(Box::new(Type::U8))),
             "slice.sub" | "slice.subslice" => vals.first().and_then(|v| v.ty.clone()),

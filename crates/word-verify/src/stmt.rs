@@ -113,11 +113,12 @@ impl<'a> Verifier<'a> {
             || f.params.iter().any(|p| p.refinement.is_some());
         for p in &f.params {
             if let Some(ref r) = p.refinement {
-                self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, r);
+                let p_ty = st.var_types.get(&p.name).cloned();
+                self.check_contract_opaque_privacy_with_v(f, &st, &fn_ret_ty, p_ty.as_ref(), r);
             }
         }
         if let Some(ref rr) = f.ret_refinement {
-            self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, rr);
+            self.check_contract_opaque_privacy_with_v(f, &st, &fn_ret_ty, Some(&fn_ret_ty), rr);
         }
         for req in &f.requires {
             self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, req);
@@ -442,6 +443,7 @@ impl<'a> Verifier<'a> {
         }
 
         if let Some(ref_expr) = refinement {
+            self.check_contract_opaque_privacy_with_v(f, st, &f.ret_ty, Some(&eff_ty), ref_expr);
             let mut subst = HashMap::new();
             subst.insert("v".to_string(), LinExpr::var(&ssa));
             subst.insert(name.to_string(), LinExpr::var(&ssa));
@@ -706,6 +708,8 @@ impl<'a> Verifier<'a> {
                     },
                 };
                 let mut covered_variants: HashSet<String> = HashSet::new();
+                let mut seen_true = false;
+                let mut seen_false = false;
                 let mut all_diverge = !arms.is_empty();
                 let mut has_wildcard = false;
                 let mut neg_pats: Vec<Formula> = Vec::new();
@@ -799,6 +803,11 @@ impl<'a> Verifier<'a> {
                         }
                         if matches!(pat.kind, ExprKind::Bool(_)) {
                             if match_ty == Some(Type::Bool) {
+                                if matches!(pat.kind, ExprKind::Bool(true)) {
+                                    seen_true = true;
+                                } else {
+                                    seen_false = true;
+                                }
                                 let bool_mean = self
                                     .bool_meaning_of(scrutinee, st, &HashMap::new())
                                     .or_else(|| scr_lin.as_ref().map(|sl| st.bool_meaning(sl)));
@@ -944,6 +953,8 @@ impl<'a> Verifier<'a> {
                             }
                         }
                     }
+                } else if match_ty == Some(Type::Bool) && seen_true && seen_false {
+                    is_exhaustive = true;
                 } else if !has_wildcard {
                     self.emit_fn_diag(
                         f,
@@ -1781,6 +1792,8 @@ impl<'a> Verifier<'a> {
                     },
                 };
                 let mut covered_variants: HashSet<String> = HashSet::new();
+                let mut seen_true = false;
+                let mut seen_false = false;
 
                 let mut all_return = !arms.is_empty();
                 let mut has_wildcard = false;
@@ -1874,6 +1887,11 @@ impl<'a> Verifier<'a> {
                         }
                         if matches!(pat.kind, ExprKind::Bool(_)) {
                             if match_ty == Some(Type::Bool) {
+                                if matches!(pat.kind, ExprKind::Bool(true)) {
+                                    seen_true = true;
+                                } else {
+                                    seen_false = true;
+                                }
                                 let bool_mean = self
                                     .bool_meaning_of(scrutinee, st, &HashMap::new())
                                     .or_else(|| scr_lin.as_ref().map(|sl| st.bool_meaning(sl)));
@@ -1951,6 +1969,8 @@ impl<'a> Verifier<'a> {
                             }
                         }
                     }
+                } else if match_ty == Some(Type::Bool) && seen_true && seen_false {
+                    is_exhaustive = true;
                 }
 
                 if !is_exhaustive {

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use word_ast::ast::{
-    builtin_os_result_enums, DropDecl, DropInfo, EnumDecl, ExprKind, ExternFnDecl, FnDecl,
+    builtin_os_result_enums, DropDecl, EnumDecl, ExprKind, ExternFnDecl, FnDecl,
     IfaceImplDecl, Param, Program, Span, StructDecl, Type, TypeBound,
 };
 
@@ -758,14 +758,14 @@ impl<'a> Mono<'a> {
                 "recursive interface bound check exceeded depth limit",
             ));
         }
-        let drops = DropInfo::new(self.program);
         for (tp, bs) in bounds {
             let Some(concrete) = subst.get(tp) else {
                 continue;
             };
             for b in bs {
                 if b.iface == "Copy" {
-                    if concrete.is_linear() || drops.needs_drop(concrete) {
+                    let mut visiting = HashSet::new();
+                    if !self.is_concrete_copy(concrete, context_crate, &mut visiting) {
                         return Err(Self::error(
                             span,
                             "E_IFACE_NOT_IMPLEMENTED",
@@ -809,6 +809,107 @@ impl<'a> Mono<'a> {
             }
         }
         Ok(())
+    }
+
+    fn subst_type_pure(ty: &Type, subst: &Subst) -> Type {
+        match ty {
+            Type::TypeParam(p) => subst.get(p).cloned().unwrap_or_else(|| ty.clone()),
+            Type::Array(e, n) => Type::Array(Box::new(Self::subst_type_pure(e, subst)), *n),
+            Type::NamedArray(e, n) => {
+                Type::NamedArray(Box::new(Self::subst_type_pure(e, subst)), n.clone())
+            }
+            Type::Slice(e) => Type::Slice(Box::new(Self::subst_type_pure(e, subst))),
+            Type::Generic { name, args } => Type::Generic {
+                name: name.clone(),
+                args: args.iter().map(|a| Self::subst_type_pure(a, subst)).collect(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn is_concrete_copy(
+        &self,
+        ty: &Type,
+        context_crate: &str,
+        visiting: &mut HashSet<String>,
+    ) -> bool {
+        match ty {
+            Type::Resource { .. } => false,
+            Type::Array(e, _) | Type::NamedArray(e, _) => {
+                self.is_concrete_copy(e, context_crate, visiting)
+            }
+            Type::Slice(_) => true,
+            Type::Struct(n) | Type::Enum(n) => {
+                if !visiting.insert(n.clone()) {
+                    return true;
+                }
+                if let Some(inst) = self.instances.get(n) {
+                    let i = inst.template;
+                    if !self.drops_of(i).is_empty() {
+                        return false;
+                    }
+                    let subst = zip_subst(self.type_params(i), &inst.args);
+                    let decl_crate = &self.types.items[i].crate_name;
+                    return match self.types.items[i].decl {
+                        TypeDecl::Struct(s) => s.fields.iter().all(|(_, fty)| {
+                            let cty = Self::subst_type_pure(fty, &subst);
+                            self.is_concrete_copy(&cty, decl_crate, visiting)
+                        }),
+                        TypeDecl::Enum(e) => e.variants.iter().all(|v| {
+                            v.payload.as_ref().is_none_or(|pty| {
+                                let cty = Self::subst_type_pure(pty, &subst);
+                                self.is_concrete_copy(&cty, decl_crate, visiting)
+                            })
+                        }),
+                    };
+                }
+                let Some(i) = self.types.find(n, context_crate) else {
+                    return true;
+                };
+                if !self.drops_of(i).is_empty() {
+                    return false;
+                }
+                let decl_crate = &self.types.items[i].crate_name;
+                match self.types.items[i].decl {
+                    TypeDecl::Struct(s) => s
+                        .fields
+                        .iter()
+                        .all(|(_, fty)| self.is_concrete_copy(fty, decl_crate, visiting)),
+                    TypeDecl::Enum(e) => e.variants.iter().all(|v| {
+                        v.payload
+                            .as_ref()
+                            .is_none_or(|pty| self.is_concrete_copy(pty, decl_crate, visiting))
+                    }),
+                }
+            }
+            Type::Generic { name, args } => {
+                let key = ty.display();
+                if !visiting.insert(key) {
+                    return true;
+                }
+                let Some(i) = self.types.find(name, context_crate) else {
+                    return true;
+                };
+                if !self.drops_of(i).is_empty() {
+                    return false;
+                }
+                let subst = zip_subst(self.type_params(i), args);
+                let decl_crate = &self.types.items[i].crate_name;
+                match self.types.items[i].decl {
+                    TypeDecl::Struct(s) => s.fields.iter().all(|(_, fty)| {
+                        let cty = Self::subst_type_pure(fty, &subst);
+                        self.is_concrete_copy(&cty, decl_crate, visiting)
+                    }),
+                    TypeDecl::Enum(e) => e.variants.iter().all(|v| {
+                        v.payload.as_ref().is_none_or(|pty| {
+                            let cty = Self::subst_type_pure(pty, &subst);
+                            self.is_concrete_copy(&cty, decl_crate, visiting)
+                        })
+                    }),
+                }
+            }
+            _ => true,
+        }
     }
 
     fn run(mut self) -> Result<Program, String> {

@@ -1117,9 +1117,9 @@ impl Parser {
     fn parse_fn(&mut self, is_pub: bool) -> Result<FnDecl, String> {
         let fn_tok = self.expect(TokenKind::Fn)?;
         let (name, nspan) = self.expect_ident()?;
-        if name.starts_with("__iface") {
+        if name.starts_with("__iface") || name.contains("__i_") || name.contains("__m_") {
             return Err(format!(
-                "line {}:{}: identifier '{}' uses reserved compiler prefix `__iface`",
+                "line {}:{}: identifier '{}' uses reserved compiler mangling marker (`__iface`/`__i_`/`__m_`)",
                 nspan.line, nspan.col, name
             ));
         }
@@ -1432,15 +1432,12 @@ impl Parser {
             self.type_params = combined_tps.clone();
             let params = self.parse_params()?;
             let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type()?;
-            let mangled = if let Some((ref iname, _)) = iface_header {
-                format!(
-                    "{}__i_{}__m_{}",
-                    target_base.replace("::", "__"),
-                    iname.replace("::", "__"),
-                    mname
-                )
+            let target_mangle = mangle_impl_target(&target_ty, &target_base, &impl_type_params);
+            let mangled = if let Some((ref iname, ref iargs)) = iface_header {
+                let iface_mangle = mangle_impl_iface(iname, iargs, &impl_type_params);
+                format!("{}__i_{}__m_{}", target_mangle, iface_mangle, mname)
             } else {
-                format!("{}__m_{}", target_base.replace("::", "__"), mname)
+                format!("{}__m_{}", target_mangle, mname)
             };
             let mut f = self.parse_fn_tail(
                 is_pub,
@@ -3438,4 +3435,50 @@ fn is_builtin_ns(name: &str) -> bool {
         name,
         "io" | "os" | "mem" | "str" | "clock" | "hw" | "slice" | "fs" | "net"
     )
+}
+
+fn mangle_ty_arg(ty: &Type) -> String {
+    match ty {
+        Type::Struct(n) | Type::Enum(n) => n.replace("::", "__"),
+        Type::Generic { name, args } => {
+            let parts: Vec<String> = args.iter().map(mangle_ty_arg).collect();
+            format!("{}__{}", name.replace("::", "__"), parts.join("__"))
+        }
+        Type::Slice(e) => format!("Slice__{}", mangle_ty_arg(e)),
+        Type::Array(e, n) => format!("Arr{}__{}", n, mangle_ty_arg(e)),
+        Type::NamedArray(e, n) => format!("Arr{}__{}", n, mangle_ty_arg(e)),
+        Type::Resource { name, state } => format!("{}_{}", name.replace("::", "__"), state),
+        Type::TypeParam(p) => p.clone(),
+        other => other.display(),
+    }
+}
+
+fn mangle_impl_target(target_ty: &Type, target_base: &str, impl_tps: &[String]) -> String {
+    let base = target_base.replace("::", "__");
+    if let Type::Generic { args, .. } = target_ty {
+        let all_bare_tps = !args.is_empty()
+            && args
+                .iter()
+                .all(|a| matches!(a, Type::TypeParam(p) if impl_tps.contains(p)));
+        if !args.is_empty() && !all_bare_tps {
+            let parts: Vec<String> = args.iter().map(mangle_ty_arg).collect();
+            return format!("{}__a_{}", base, parts.join("_"));
+        }
+    }
+    base
+}
+
+fn mangle_impl_iface(iface_name: &str, iface_args: &[Type], impl_tps: &[String]) -> String {
+    let base = iface_name.replace("::", "__");
+    if iface_args.is_empty() {
+        return base;
+    }
+    let all_bare_tps = iface_args
+        .iter()
+        .all(|a| matches!(a, Type::TypeParam(p) if impl_tps.contains(p)));
+    if all_bare_tps {
+        return base;
+    }
+    let parts: Vec<String> = iface_args.iter().map(mangle_ty_arg).collect();
+    format!("{}__a_{}", base, parts.join("_"))
 }

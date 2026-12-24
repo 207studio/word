@@ -39,6 +39,7 @@ enum WorkItem {
     Resource(String),
     TypeAlias(String),
     Drop(String),
+    Iface(String),
 }
 
 pub(crate) struct Live {
@@ -157,6 +158,29 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
     for (i, d) in prog.drops.iter().enumerate() {
         drop_index.entry(d.type_name.clone()).or_default().push(i);
     }
+    let mut iface_index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, iface) in prog.ifaces.iter().enumerate() {
+        iface_index.entry(iface.name.clone()).or_default().push(i);
+    }
+    let mut iface_impl_index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, imp) in prog.iface_impls.iter().enumerate() {
+        iface_impl_index
+            .entry(imp.iface_name.clone())
+            .or_default()
+            .push(i);
+        let short = imp
+            .iface_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(&imp.iface_name);
+        let short = short.rsplit_once("__").map_or(short, |(_, t)| t);
+        if short != imp.iface_name {
+            iface_impl_index
+                .entry(short.to_string())
+                .or_default()
+                .push(i);
+        }
+    }
     let extern_names: BTreeSet<String> = prog.extern_fns.iter().map(|f| f.name.clone()).collect();
 
     let mut state = DceState {
@@ -175,6 +199,7 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
         live_consts: BTreeSet::new(),
         live_resources: BTreeSet::new(),
         live_aliases: BTreeSet::new(),
+        live_ifaces: BTreeSet::new(),
         queue: VecDeque::new(),
     };
 
@@ -212,6 +237,16 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                 if let Some(indices) = fn_index.get(&name) {
                     for &idx in indices {
                         let f = &prog.functions[idx];
+                        for (_, bs) in &f.type_bounds {
+                            for b in bs {
+                                if b.iface != "Copy" {
+                                    state.mark_iface(&b.iface);
+                                }
+                                for a in &b.args {
+                                    state.visit_type(a);
+                                }
+                            }
+                        }
                         let mut locals = BTreeSet::new();
                         for p in &f.params {
                             state.visit_type(&p.ty);
@@ -311,6 +346,73 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                     }
                 }
             }
+            WorkItem::Iface(name) => {
+                if let Some(indices) = iface_index.get(&name) {
+                    for &idx in indices {
+                        let iface = &prog.ifaces[idx];
+                        for m in &iface.methods {
+                            let mut locals = BTreeSet::new();
+                            for p in &m.params {
+                                state.visit_type(&p.ty);
+                                locals.insert(p.name.clone());
+                                if let Some(r) = &p.refinement {
+                                    let mut rl = locals.clone();
+                                    rl.insert("v".to_string());
+                                    state.visit_expr(r, &rl);
+                                }
+                            }
+                            state.visit_type(&m.ret_ty);
+                            if let Some(r) = &m.ret_refinement {
+                                let mut rl = locals.clone();
+                                rl.insert("v".to_string());
+                                rl.insert("ret".to_string());
+                                state.visit_expr(r, &rl);
+                            }
+                            for req in &m.requires {
+                                state.visit_expr(req, &locals);
+                            }
+                            let mut ens_locals = locals.clone();
+                            ens_locals.insert("ret".to_string());
+                            for ens in &m.ensures {
+                                state.visit_expr(ens, &ens_locals);
+                            }
+                            if let Some(dec) = &m.decreases {
+                                state.visit_expr(dec, &locals);
+                            }
+                        }
+                    }
+                }
+                let short = name.rsplit("::").next().unwrap_or(&name);
+                let short = short.rsplit_once("__").map_or(short, |(_, t)| t);
+                let mut seen_impls = BTreeSet::new();
+                for key in [name.as_str(), short] {
+                    if let Some(indices) = iface_impl_index.get(key) {
+                        for &idx in indices {
+                            if !seen_impls.insert(idx) {
+                                continue;
+                            }
+                            let imp = &prog.iface_impls[idx];
+                            state.visit_type(&imp.target_ty);
+                            for a in &imp.iface_args {
+                                state.visit_type(a);
+                            }
+                            for (_, bs) in &imp.type_bounds {
+                                for b in bs {
+                                    if b.iface != "Copy" {
+                                        state.mark_iface(&b.iface);
+                                    }
+                                    for a in &b.args {
+                                        state.visit_type(a);
+                                    }
+                                }
+                            }
+                            for (_, fname) in &imp.method_fns {
+                                state.mark_fn(fname);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -341,10 +443,21 @@ struct DceState<'a> {
     live_consts: BTreeSet<String>,
     live_resources: BTreeSet<String>,
     live_aliases: BTreeSet<String>,
+    live_ifaces: BTreeSet<String>,
     queue: VecDeque<WorkItem>,
 }
 
 impl<'a> DceState<'a> {
+    fn mark_iface(&mut self, name: &str) {
+        if self.live_ifaces.insert(name.to_string()) {
+            self.queue.push_back(WorkItem::Iface(name.to_string()));
+        }
+        let mangled = name.replace("::", "__");
+        if mangled != name && self.live_ifaces.insert(mangled.clone()) {
+            self.queue.push_back(WorkItem::Iface(mangled));
+        }
+    }
+
     fn mark_fn(&mut self, name: &str) {
         let is_fn = self.fn_index.contains_key(name) && self.live_fns.insert(name.to_string());
         let is_extern =
@@ -558,7 +671,11 @@ impl<'a> DceState<'a> {
                 for t in type_args {
                     self.visit_type(t);
                 }
-                if !is_builtin_callee(callee) {
+                if let Some(rest) = callee.strip_prefix("__iface::") {
+                    if let Some((iname, _)) = rest.rsplit_once("::") {
+                        self.mark_iface(iname);
+                    }
+                } else if !is_builtin_callee(callee) {
                     self.mark_fn(callee);
                 }
                 if callee == "thread.spawn" {

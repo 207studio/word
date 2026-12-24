@@ -47,7 +47,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m2b-hardened";
+const RULES_VERSION: &str = "m2b-hardened-v2";
 
 pub struct Verifier<'a> {
     program: &'a Program,

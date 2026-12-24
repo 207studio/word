@@ -242,7 +242,170 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn verify_iface_impls(&mut self, only_crate: &str) {
+        self.verify_iface_decls_and_bounds(only_crate);
         self.verify_iface_impls_inner(only_crate, false);
+    }
+
+    pub(crate) fn verify_iface_decls_and_bounds(&mut self, crate_filter: &str) {
+        let ifaces: Vec<IfaceDecl> = self
+            .program
+            .ifaces
+            .iter()
+            .filter(|i| {
+                crate_filter.is_empty()
+                    || i.crate_name.is_empty()
+                    || i.crate_name == crate_filter
+            })
+            .cloned()
+            .collect();
+        for iface in &ifaces {
+            for m in &iface.methods {
+                let synth_fn = FnDecl {
+                    is_pub: iface.is_pub,
+                    crate_name: iface.crate_name.clone(),
+                    name: format!("{}::{}", iface.name, m.name),
+                    params: m.params.clone(),
+                    ret_ty: m.ret_ty.clone(),
+                    ret_ownership: m.ret_ownership,
+                    ret_refinement: m.ret_refinement.clone(),
+                    effects: m.effects.clone(),
+                    requires: m.requires.clone(),
+                    ensures: m.ensures.clone(),
+                    decreases: m.decreases.clone(),
+                    body: Vec::new(),
+                    type_params: iface.type_params.clone(),
+                    type_bounds: Vec::new(),
+                    mono_origin: None,
+                    method_of: None,
+                    method_name: None,
+                    is_extern_c: false,
+                    span: m.span,
+                };
+                let mut st = VerifyState::new();
+                st.crate_name = iface.crate_name.clone();
+                for p in &m.params {
+                    let p_ty = self.resolve_type(&p.ty, &synth_fn.name, &iface.crate_name, &p.span);
+                    st.var_types.insert(p.name.clone(), p_ty);
+                }
+                let ret_ty = self.resolve_type(&m.ret_ty, &synth_fn.name, &iface.crate_name, &m.span);
+                for p in &m.params {
+                    if let Some(ref r) = p.refinement {
+                        let p_ty = st.var_types.get(&p.name).cloned();
+                        self.check_contract_opaque_privacy_with_v(
+                            &synth_fn,
+                            &st,
+                            &ret_ty,
+                            p_ty.as_ref(),
+                            r,
+                        );
+                    }
+                }
+                if let Some(ref rr) = m.ret_refinement {
+                    self.check_contract_opaque_privacy_with_v(
+                        &synth_fn,
+                        &st,
+                        &ret_ty,
+                        Some(&ret_ty),
+                        rr,
+                    );
+                }
+                for req in &m.requires {
+                    self.check_contract_opaque_privacy(&synth_fn, &st, &ret_ty, req);
+                }
+                for ens in &m.ensures {
+                    self.check_contract_opaque_privacy(&synth_fn, &st, &ret_ty, ens);
+                }
+                if let Some(ref dec) = m.decreases {
+                    self.check_contract_opaque_privacy(&synth_fn, &st, &ret_ty, dec);
+                }
+            }
+        }
+        let fn_bounds: Vec<(String, String, Vec<(String, Vec<TypeBound>)>)> = self
+            .program
+            .functions
+            .iter()
+            .filter(|f| {
+                !f.type_bounds.is_empty()
+                    && (crate_filter.is_empty()
+                        || f.crate_name.is_empty()
+                        || f.crate_name == crate_filter)
+            })
+            .map(|f| (f.name.clone(), f.crate_name.clone(), f.type_bounds.clone()))
+            .collect();
+        for (fname, cname, bounds) in fn_bounds {
+            for (tp, bs) in bounds {
+                for b in bs {
+                    if b.iface != "Copy" && self.find_iface_decl(&b.iface).is_none() {
+                        self.emit_diag(
+                            "E_IFACE_UNKNOWN",
+                            &fname,
+                            &cname,
+                            &b.span,
+                            format!("unknown interface `{}` in bound on type parameter `{}`", b.iface, tp),
+                            None,
+                            None,
+                            format!("declare `iface {}` or import it before using it as a bound", b.iface),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn liskov_types_equal(&self, crate_name: &str, a: &Type, b: &Type) -> bool {
+        match (a, b) {
+            (Type::I64, Type::I64)
+            | (Type::I32, Type::I32)
+            | (Type::I16, Type::I16)
+            | (Type::I8, Type::I8)
+            | (Type::U64, Type::U64)
+            | (Type::U32, Type::U32)
+            | (Type::U16, Type::U16)
+            | (Type::U8, Type::U8)
+            | (Type::Usize, Type::Usize)
+            | (Type::F32, Type::F32)
+            | (Type::F64, Type::F64)
+            | (Type::Bool, Type::Bool)
+            | (Type::Unit, Type::Unit) => true,
+            (Type::TypeParam(x), Type::TypeParam(y)) => x == y,
+            (Type::Slice(x), Type::Slice(y)) => self.liskov_types_equal(crate_name, x, y),
+            (Type::Array(x, m), Type::Array(y, n)) => {
+                m == n && self.liskov_types_equal(crate_name, x, y)
+            }
+            (Type::NamedArray(x, m), Type::NamedArray(y, n)) => {
+                m == n && self.liskov_types_equal(crate_name, x, y)
+            }
+            (
+                Type::Generic { name: na, args: aa },
+                Type::Generic { name: nb, args: ab },
+            ) => {
+                aa.len() == ab.len()
+                    && (na == nb
+                        || self.assignable_in_crate(
+                            crate_name,
+                            &Type::Struct(na.clone()),
+                            &Type::Struct(nb.clone()),
+                        ))
+                    && aa
+                        .iter()
+                        .zip(ab)
+                        .all(|(x, y)| self.liskov_types_equal(crate_name, x, y))
+            }
+            (Type::Struct(_), Type::Struct(_)) | (Type::Enum(_), Type::Enum(_)) => {
+                self.assignable_in_crate(crate_name, a, b)
+                    && self.assignable_in_crate(crate_name, b, a)
+            }
+            (
+                Type::Resource { name: na, state: sa },
+                Type::Resource { name: nb, state: sb },
+            ) => {
+                sa == sb
+                    && (na == nb
+                        || (self.assignable_in_crate(crate_name, a, b)
+                            && self.assignable_in_crate(crate_name, b, a)))
+            }
+            _ => false,
+        }
     }
 
     fn verify_iface_impls_inner(&mut self, only_crate: &str, pre_mono: bool) {
@@ -410,8 +573,7 @@ impl<'a> Verifier<'a> {
             );
             let actual_ty = self.normalize_liskov_ty(&actual_res);
             if ip.ownership != fp.ownership
-                || !self.assignable_in_crate(&impl_fn.crate_name, &expected_ty, &actual_ty)
-                || !self.assignable_in_crate(&impl_fn.crate_name, &actual_ty, &expected_ty)
+                || !self.liskov_types_equal(&impl_fn.crate_name, &expected_ty, &actual_ty)
             {
                 self.emit_fn_diag(
                     impl_fn,
@@ -454,8 +616,7 @@ impl<'a> Verifier<'a> {
         );
         let actual_ret = self.normalize_liskov_ty(&actual_ret_res);
         if im.ret_ownership != impl_fn.ret_ownership
-            || !self.assignable_in_crate(&impl_fn.crate_name, &expected_ret, &actual_ret)
-            || !self.assignable_in_crate(&impl_fn.crate_name, &actual_ret, &expected_ret)
+            || !self.liskov_types_equal(&impl_fn.crate_name, &expected_ret, &actual_ret)
         {
             self.emit_fn_diag(
                 impl_fn,
@@ -501,7 +662,12 @@ impl<'a> Verifier<'a> {
         let has_req_checks = !impl_fn.requires.is_empty()
             || impl_fn.params.iter().any(|p| p.refinement.is_some());
         let has_ens_checks = !im.ensures.is_empty() || im.ret_refinement.is_some();
-        if !has_req_checks && !has_ens_checks {
+        let has_im_contracts = !im.requires.is_empty()
+            || !im.ensures.is_empty()
+            || im.ret_refinement.is_some()
+            || im.decreases.is_some()
+            || im.params.iter().any(|p| p.refinement.is_some());
+        if !has_req_checks && !has_ens_checks && !has_im_contracts {
             return;
         }
 
@@ -541,6 +707,47 @@ impl<'a> Verifier<'a> {
                 }
             }
             param_tys.push((p.name.clone(), p.ownership, p_ty));
+        }
+
+        if has_im_contracts {
+            for (ip, fp) in im.params.iter().zip(impl_fn.params.iter()) {
+                if let Some(ref r) = ip.refinement {
+                    let renamed = rename_vars_in_expr(r, &param_rename);
+                    let p_ty = st.var_types.get(&fp.name).cloned();
+                    self.check_contract_opaque_privacy_with_v(
+                        impl_fn,
+                        &st,
+                        &actual_ret,
+                        p_ty.as_ref(),
+                        &renamed,
+                    );
+                }
+            }
+            if let Some(ref rr) = im.ret_refinement {
+                let renamed = rename_vars_in_expr(rr, &param_rename);
+                self.check_contract_opaque_privacy_with_v(
+                    impl_fn,
+                    &st,
+                    &actual_ret,
+                    Some(&actual_ret),
+                    &renamed,
+                );
+            }
+            for req in &im.requires {
+                let renamed = rename_vars_in_expr(req, &param_rename);
+                self.check_contract_opaque_privacy(impl_fn, &st, &actual_ret, &renamed);
+            }
+            for ens in &im.ensures {
+                let renamed = rename_vars_in_expr(ens, &param_rename);
+                self.check_contract_opaque_privacy(impl_fn, &st, &actual_ret, &renamed);
+            }
+            if let Some(ref dec) = im.decreases {
+                let renamed = rename_vars_in_expr(dec, &param_rename);
+                self.check_contract_opaque_privacy(impl_fn, &st, &actual_ret, &renamed);
+            }
+        }
+        if !has_req_checks && !has_ens_checks {
+            return;
         }
 
         for (ip, fp) in im.params.iter().zip(impl_fn.params.iter()) {
@@ -627,17 +834,22 @@ impl<'a> Verifier<'a> {
         }
 
         for (pname, own, p_ty) in &param_tys {
-            if *own == Ownership::Inout {
-                let post_ssa = st.fresh(&format!("{}_post", pname));
-                st.ssa_map.insert(pname.clone(), post_ssa.clone());
-                if p_ty.is_numeric() || *p_ty == Type::Bool {
-                    self.assume_range_for_type(&mut st, p_ty, &post_ssa);
-                } else if matches!(p_ty, Type::Slice(_)) {
-                    let len_key = format!("{}.len", pname);
-                    let post_len = st.fresh(&format!("{}_post.len", pname));
-                    st.ssa_map.insert(len_key, post_len.clone());
-                    st.assume_slice_len_range(&post_len);
-                } else if let Type::Struct(ref sname) = p_ty {
+            let is_mutable_struct = *own != Ownership::View
+                && matches!(p_ty, Type::Struct(_) | Type::Generic { .. });
+            if *own == Ownership::Inout || is_mutable_struct {
+                if *own == Ownership::Inout {
+                    let post_ssa = st.fresh(&format!("{}_post", pname));
+                    st.ssa_map.insert(pname.clone(), post_ssa.clone());
+                    if p_ty.is_numeric() || *p_ty == Type::Bool {
+                        self.assume_range_for_type(&mut st, p_ty, &post_ssa);
+                    } else if matches!(p_ty, Type::Slice(_)) {
+                        let len_key = format!("{}.len", pname);
+                        let post_len = st.fresh(&format!("{}_post.len", pname));
+                        st.ssa_map.insert(len_key, post_len.clone());
+                        st.assume_slice_len_range(&post_len);
+                    }
+                }
+                if let Type::Struct(ref sname) = p_ty {
                     self.havoc_struct_fields(&mut st, pname, sname, 0);
                     self.assume_invariants_at(&mut st, pname, sname, 0);
                 }
@@ -804,6 +1016,7 @@ impl<'a> Verifier<'a> {
         mut cache: ModCache<'_>,
     ) -> (Vec<String>, crate::VerifyReport) {
         self.ensure_consts_evaluated();
+        self.verify_iface_decls_and_bounds(crate_filter);
         self.verify_iface_impls_inner(crate_filter, true);
 
         let mut verified_names = Vec::new();

@@ -464,8 +464,18 @@ impl<'a> Env<'a> {
                 args.iter().try_for_each(|a| self.expr(a, Mode::Inout, locals))
             }
             ExprKind::Try(x) => self.expr(x, Mode::Read, locals),
-            ExprKind::IfExpr { cond, .. } => self.expr(cond, Mode::Read, locals),
-            ExprKind::MatchExpr { scrutinee, .. } => self.expr(scrutinee, Mode::Read, locals),
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.expr(cond, Mode::Read, locals)?;
+                let mut then_locals = locals.clone();
+                self.stmts(then_body, mode, &mut then_locals)?;
+                let mut else_locals = locals.clone();
+                self.stmts(else_body, mode, &mut else_locals)
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => self.arms(scrutinee, arms, mode, locals),
         }
     }
 

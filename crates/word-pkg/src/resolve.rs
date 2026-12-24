@@ -2015,11 +2015,18 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
 
         if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "impl") {
             i += 1;
+            let mut impl_tps: BTreeSet<String> = BTreeSet::new();
             if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::Lt) {
                 let mut angle = 0usize;
+                let mut expect_tp = true;
                 while i < tokens.len() {
-                    match tokens[i].kind {
-                        TokenKind::Lt => angle += 1,
+                    match &tokens[i].kind {
+                        TokenKind::Lt => {
+                            angle += 1;
+                            if angle == 1 {
+                                expect_tp = true;
+                            }
+                        }
                         TokenKind::Gt => {
                             angle -= 1;
                             i += 1;
@@ -2028,11 +2035,70 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                             }
                             continue;
                         }
+                        TokenKind::Comma if angle == 1 => {
+                            expect_tp = true;
+                        }
+                        TokenKind::Colon if angle == 1 => {
+                            expect_tp = false;
+                        }
+                        TokenKind::Ident(tp) if angle == 1 && expect_tp => {
+                            impl_tps.insert(tp.clone());
+                            expect_tp = false;
+                        }
                         _ => {}
                     }
                     i += 1;
                 }
             }
+            let scan_type_args = |tokens: &[Token], i: &mut usize, impl_tps: &BTreeSet<String>| -> String {
+                if tokens.get(*i).map(|t| &t.kind) != Some(&TokenKind::Lt) {
+                    return String::new();
+                }
+                let mut angle = 0usize;
+                let mut args: Vec<String> = Vec::new();
+                let mut cur = String::new();
+                while *i < tokens.len() {
+                    match &tokens[*i].kind {
+                        TokenKind::Lt => {
+                            if angle >= 1 {
+                                cur.push_str("__");
+                            }
+                            angle += 1;
+                        }
+                        TokenKind::Gt => {
+                            angle -= 1;
+                            *i += 1;
+                            if angle == 0 {
+                                if !cur.is_empty() {
+                                    args.push(cur);
+                                }
+                                break;
+                            }
+                            continue;
+                        }
+                        TokenKind::Comma if angle == 1 => {
+                            if !cur.is_empty() {
+                                args.push(std::mem::take(&mut cur));
+                            }
+                        }
+                        TokenKind::Comma if angle > 1 => {
+                            cur.push_str("__");
+                        }
+                        TokenKind::ColonColon => cur.push_str("__"),
+                        TokenKind::Ident(s) => cur.push_str(s),
+                        TokenKind::I64 => cur.push_str("i64"),
+                        TokenKind::Bool => cur.push_str("bool"),
+                        _ => {}
+                    }
+                    *i += 1;
+                }
+                let all_bare_tps = !args.is_empty() && args.iter().all(|a| impl_tps.contains(a));
+                if args.is_empty() || all_bare_tps {
+                    String::new()
+                } else {
+                    format!("__a_{}", args.join("_"))
+                }
+            };
             let first_name = match tokens.get(i).map(|t| &t.kind) {
                 Some(TokenKind::Ident(name)) => {
                     i += 1;
@@ -2057,30 +2123,22 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                 }
                 _ => String::new(),
             };
-            if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::Lt) {
-                let mut angle = 0usize;
-                while i < tokens.len() {
-                    match tokens[i].kind {
-                        TokenKind::Lt => angle += 1,
-                        TokenKind::Gt => {
-                            angle -= 1;
-                            i += 1;
-                            if angle == 0 {
-                                break;
-                            }
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
-            }
+            let first_args_suffix = scan_type_args(tokens, &mut i, &impl_tps);
             let (iface_name, target_base) = if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::For) {
                 i += 1;
                 let tbase = match tokens.get(i).map(|t| &t.kind) {
                     Some(TokenKind::Ident(name)) => {
                         i += 1;
-                        name.clone()
+                        let mut full = name.clone();
+                        while tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::ColonColon) {
+                            i += 1;
+                            if let Some(TokenKind::Ident(seg)) = tokens.get(i).map(|t| &t.kind) {
+                                full.push_str("__");
+                                full.push_str(seg);
+                                i += 1;
+                            }
+                        }
+                        full
                     }
                     Some(TokenKind::I64) => {
                         i += 1;
@@ -2092,9 +2150,13 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                     }
                     _ => String::new(),
                 };
-                (Some(first_name), tbase)
+                let target_args_suffix = scan_type_args(tokens, &mut i, &impl_tps);
+                (
+                    Some(format!("{}{}", first_name, first_args_suffix)),
+                    format!("{}{}", tbase, target_args_suffix),
+                )
             } else {
-                (None, first_name)
+                (None, format!("{}{}", first_name, first_args_suffix))
             };
             while i < tokens.len() && tokens[i].kind != TokenKind::LBrace {
                 i += 1;
@@ -3982,11 +4044,30 @@ impl<'a> ResolveCtx<'a> {
                 Ok(())
             }
             ExprKind::Try(x) => self.resolve_expr_inner(x, bound_locals, allow_expanded_mangled),
-            ExprKind::IfExpr { cond, .. } => {
-                self.resolve_expr_inner(cond, bound_locals, allow_expanded_mangled)
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.resolve_expr_inner(cond, bound_locals, allow_expanded_mangled)?;
+                let mut then_locals = bound_locals.clone();
+                self.resolve_stmts(then_body, &mut then_locals)?;
+                let mut else_locals = bound_locals.clone();
+                self.resolve_stmts(else_body, &mut else_locals)
             }
-            ExprKind::MatchExpr { scrutinee, .. } => {
-                self.resolve_expr_inner(scrutinee, bound_locals, allow_expanded_mangled)
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.resolve_expr_inner(scrutinee, bound_locals, allow_expanded_mangled)?;
+                for arm in arms {
+                    if let Some(ref mut pat) = arm.pattern {
+                        self.resolve_expr_inner(pat, bound_locals, allow_expanded_mangled)?;
+                    }
+                    let mut arm_locals = bound_locals.clone();
+                    if let Some(ref bind) = arm.binding {
+                        arm_locals.insert(bind.clone());
+                    }
+                    self.resolve_stmts(&mut arm.body, &mut arm_locals)?;
+                }
+                Ok(())
             }
         }
     }
@@ -5087,33 +5168,463 @@ fn check_expr_visibility_for_pub(
             fn_vis,
             source_map,
         ),
-        ExprKind::IfExpr { cond, .. } => check_expr_visibility_for_pub(
+        ExprKind::IfExpr {
             cond,
-            bound_locals,
-            pub_item_name,
-            pub_item_kind,
-            err_span,
-            spec,
-            local,
-            type_vis,
-            const_vis,
-            fn_vis,
-            source_map,
-        ),
-        ExprKind::MatchExpr { scrutinee, .. } => check_expr_visibility_for_pub(
-            scrutinee,
-            bound_locals,
-            pub_item_name,
-            pub_item_kind,
-            err_span,
-            spec,
-            local,
-            type_vis,
-            const_vis,
-            fn_vis,
-            source_map,
-        ),
+            then_body,
+            else_body,
+        } => {
+            check_expr_visibility_for_pub(
+                cond,
+                bound_locals,
+                pub_item_name,
+                pub_item_kind,
+                err_span,
+                spec,
+                local,
+                type_vis,
+                const_vis,
+                fn_vis,
+                source_map,
+            )?;
+            let mut tl = bound_locals.clone();
+            check_stmts_visibility_for_pub(
+                then_body,
+                &mut tl,
+                pub_item_name,
+                pub_item_kind,
+                err_span,
+                spec,
+                local,
+                type_vis,
+                const_vis,
+                fn_vis,
+                source_map,
+            )?;
+            let mut el = bound_locals.clone();
+            check_stmts_visibility_for_pub(
+                else_body,
+                &mut el,
+                pub_item_name,
+                pub_item_kind,
+                err_span,
+                spec,
+                local,
+                type_vis,
+                const_vis,
+                fn_vis,
+                source_map,
+            )
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            check_expr_visibility_for_pub(
+                scrutinee,
+                bound_locals,
+                pub_item_name,
+                pub_item_kind,
+                err_span,
+                spec,
+                local,
+                type_vis,
+                const_vis,
+                fn_vis,
+                source_map,
+            )?;
+            for arm in arms {
+                if let Some(pat) = &arm.pattern {
+                    check_expr_visibility_for_pub(
+                        pat,
+                        bound_locals,
+                        pub_item_name,
+                        pub_item_kind,
+                        err_span,
+                        spec,
+                        local,
+                        type_vis,
+                        const_vis,
+                        fn_vis,
+                        source_map,
+                    )?;
+                }
+                let mut al = bound_locals.clone();
+                if let Some(bind) = &arm.binding {
+                    al.insert(bind.clone());
+                }
+                check_stmts_visibility_for_pub(
+                    &arm.body,
+                    &mut al,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+            }
+            Ok(())
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_stmts_visibility_for_pub(
+    stmts: &[Stmt],
+    bound_locals: &mut BTreeSet<String>,
+    pub_item_name: &str,
+    pub_item_kind: &str,
+    err_span: Span,
+    spec: &CrateSpec,
+    local: &LocalCrateSymbols,
+    type_vis: &BTreeMap<String, (String, String, bool, RawSymKind)>,
+    const_vis: &BTreeMap<String, (String, String, bool)>,
+    fn_vis: &BTreeMap<String, (String, String, bool)>,
+    source_map: &SourceMap,
+) -> Result<(), PkgError> {
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Let {
+                name,
+                ty,
+                refinement,
+                value,
+                ..
+            } => {
+                check_type_visibility_for_pub(
+                    ty,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    type_vis,
+                    source_map,
+                )?;
+                check_expr_visibility_for_pub(
+                    value,
+                    bound_locals,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+                bound_locals.insert(name.clone());
+                if let Some(r) = refinement {
+                    let mut rl = bound_locals.clone();
+                    rl.insert("v".to_string());
+                    check_expr_visibility_for_pub(
+                        r,
+                        &rl,
+                        pub_item_name,
+                        pub_item_kind,
+                        err_span,
+                        spec,
+                        local,
+                        type_vis,
+                        const_vis,
+                        fn_vis,
+                        source_map,
+                    )?;
+                }
+            }
+            StmtKind::LetMatch {
+                name,
+                ty,
+                refinement,
+                scrutinee,
+                arms,
+                ..
+            } => {
+                check_type_visibility_for_pub(
+                    ty,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    type_vis,
+                    source_map,
+                )?;
+                check_expr_visibility_for_pub(
+                    scrutinee,
+                    bound_locals,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+                for arm in arms {
+                    if let Some(pat) = &arm.pattern {
+                        check_expr_visibility_for_pub(
+                            pat,
+                            bound_locals,
+                            pub_item_name,
+                            pub_item_kind,
+                            err_span,
+                            spec,
+                            local,
+                            type_vis,
+                            const_vis,
+                            fn_vis,
+                            source_map,
+                        )?;
+                    }
+                    let mut al = bound_locals.clone();
+                    if let Some(bind) = &arm.binding {
+                        al.insert(bind.clone());
+                    }
+                    check_stmts_visibility_for_pub(
+                        &arm.body,
+                        &mut al,
+                        pub_item_name,
+                        pub_item_kind,
+                        err_span,
+                        spec,
+                        local,
+                        type_vis,
+                        const_vis,
+                        fn_vis,
+                        source_map,
+                    )?;
+                }
+                bound_locals.insert(name.clone());
+                if let Some(r) = refinement {
+                    let mut rl = bound_locals.clone();
+                    rl.insert("v".to_string());
+                    check_expr_visibility_for_pub(
+                        r,
+                        &rl,
+                        pub_item_name,
+                        pub_item_kind,
+                        err_span,
+                        spec,
+                        local,
+                        type_vis,
+                        const_vis,
+                        fn_vis,
+                        source_map,
+                    )?;
+                }
+            }
+            StmtKind::Assign { value, .. }
+            | StmtKind::FieldAssign { value, .. }
+            | StmtKind::Return(value)
+            | StmtKind::Expr(value) => {
+                check_expr_visibility_for_pub(
+                    value,
+                    bound_locals,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+            }
+            StmtKind::IndexAssign { index, value, .. } => {
+                check_expr_visibility_for_pub(
+                    index,
+                    bound_locals,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+                check_expr_visibility_for_pub(
+                    value,
+                    bound_locals,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                check_expr_visibility_for_pub(
+                    cond,
+                    bound_locals,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+                let mut tl = bound_locals.clone();
+                check_stmts_visibility_for_pub(
+                    then_body,
+                    &mut tl,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+                let mut el = bound_locals.clone();
+                check_stmts_visibility_for_pub(
+                    else_body,
+                    &mut el,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                check_expr_visibility_for_pub(
+                    scrutinee,
+                    bound_locals,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+                for arm in arms {
+                    if let Some(pat) = &arm.pattern {
+                        check_expr_visibility_for_pub(
+                            pat,
+                            bound_locals,
+                            pub_item_name,
+                            pub_item_kind,
+                            err_span,
+                            spec,
+                            local,
+                            type_vis,
+                            const_vis,
+                            fn_vis,
+                            source_map,
+                        )?;
+                    }
+                    let mut al = bound_locals.clone();
+                    if let Some(bind) = &arm.binding {
+                        al.insert(bind.clone());
+                    }
+                    check_stmts_visibility_for_pub(
+                        &arm.body,
+                        &mut al,
+                        pub_item_name,
+                        pub_item_kind,
+                        err_span,
+                        spec,
+                        local,
+                        type_vis,
+                        const_vis,
+                        fn_vis,
+                        source_map,
+                    )?;
+                }
+            }
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                check_expr_visibility_for_pub(
+                    cond,
+                    bound_locals,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+                for inv in invariants {
+                    check_expr_visibility_for_pub(
+                        inv,
+                        bound_locals,
+                        pub_item_name,
+                        pub_item_kind,
+                        err_span,
+                        spec,
+                        local,
+                        type_vis,
+                        const_vis,
+                        fn_vis,
+                        source_map,
+                    )?;
+                }
+                if let Some(dec) = decreases {
+                    check_expr_visibility_for_pub(
+                        dec,
+                        bound_locals,
+                        pub_item_name,
+                        pub_item_kind,
+                        err_span,
+                        spec,
+                        local,
+                        type_vis,
+                        const_vis,
+                        fn_vis,
+                        source_map,
+                    )?;
+                }
+                let mut bl = bound_locals.clone();
+                check_stmts_visibility_for_pub(
+                    body,
+                    &mut bl,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+            }
+            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        }
+    }
+    Ok(())
 }
 
 fn build_verify_program(

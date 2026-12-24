@@ -2463,3 +2463,81 @@ model m: i64 = n + PRIV_K
     let err_pip = ResolvedWorkspace::load(td2.path()).unwrap_err();
     assert_eq!(err_pip.code, PkgErrorCode::PrivateInPublic, "got: {:?}", err_pip);
 }
+
+#[test]
+fn test_m2b_reaudit_opaque_if_match_expr_and_dce_preserves_iface_impls() {
+    let td = TempDir::new("m2b_reaudit_if_opaque");
+    two_crate_ws(
+        &td,
+        r#"
+pub opaque struct Vault { pin: i64 }
+inv pin > 0
+impl Vault {
+    pub fn open() -> Self { ret Self { pin: 42 }; }
+}
+"#,
+        r#"
+use dep::Vault
+fn tamper() -> i64 {
+    let v: Vault = Vault::open();
+    let dummy: i64 = if true { v.pin = 1; 0 } else { 0 };
+    ret dummy;
+}
+fn main() -> i64 { ret tamper(); }
+"#,
+    );
+    let err = ResolvedWorkspace::load(td.path()).unwrap_err();
+    assert_eq!(err.code, PkgErrorCode::OpaqueViolation, "IfExpr opaque mutation must fail: {:?}", err);
+
+    td.write(
+        "app/src/main.word",
+        r#"
+use dep::Vault
+fn tamper_match(b: bool) -> i64 {
+    let v: Vault = Vault::open();
+    let dummy: i64 = match b {
+        true => { v.pin = 1; 0 },
+        false => 0,
+    };
+    ret dummy;
+}
+fn main() -> i64 { ret tamper_match(true); }
+"#,
+    );
+    let err2 = ResolvedWorkspace::load(td.path()).unwrap_err();
+    assert_eq!(err2.code, PkgErrorCode::OpaqueViolation, "MatchExpr opaque mutation must fail: {:?}", err2);
+
+    let td_dce = TempDir::new("m2b_reaudit_dce_iface");
+    two_crate_ws(
+        &td_dce,
+        r#"
+pub iface Show {
+    fn show(view self) -> i64 ens ret >= 0;
+}
+pub struct Item { x: i64 }
+impl Show for Item {
+    fn show(view self) -> i64 ens ret >= 0 {
+        if self.x >= 0 { ret self.x; }
+        ret 0;
+    }
+}
+"#,
+        r#"
+use dep::{Show, Item}
+fn render<T: Show>(view t: T) -> i64 ens ret >= 0 {
+    ret t.show();
+}
+fn main() -> i64 {
+    let it = Item { x: 7 };
+    ret render(it);
+}
+"#,
+    );
+    let ws = ResolvedWorkspace::load(td_dce.path()).expect("workspace loads");
+    let mut linked = ws.linked_program("app", "linux-x64").expect("links");
+    crate::eliminate_dead_code(&mut linked, &["main"]);
+    assert!(
+        linked.functions.iter().any(|f| f.name == "dep__Item__i_Show__m_show"),
+        "DCE must keep reachable iface impl method"
+    );
+}

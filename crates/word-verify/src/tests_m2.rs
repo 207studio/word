@@ -847,3 +847,206 @@ fn m2b_audit_mono_iface_args_target_specialization_and_impl_bounds() {
     let e3 = word_mono::monomorphize_program(&p3).unwrap_err();
     assert!(e3.contains("E_IFACE_NOT_IMPLEMENTED"), "expected E_IFACE_NOT_IMPLEMENTED, got: {e3}");
 }
+
+#[test]
+fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
+    assert_rejects(
+        r#"
+        fn dup() -> i64 { ret 1; }
+        fn dup() -> i64 { ret 2; }
+        "#,
+        "E_DUPLICATE_FN",
+    );
+
+    let bad_mangle_ident = Parser::new(
+        tokenize("fn i64__i_G__m_g(view s: i64) -> i64 { ret 2; }").unwrap(),
+    )
+    .parse_program();
+    assert!(bad_mangle_ident.is_err(), "user fn must not use __i_/__m_ markers");
+
+    assert_rejects(
+        r#"
+        struct S { x: i64 }
+        pub iface Tag<U> {
+            fn tag(view self) -> i64 ens ret > 0;
+        }
+        impl Tag<i64> for S {
+            fn tag(view self) -> i64 ens ret == 1 { ret 1; }
+        }
+        impl Tag<bool> for S {
+            fn tag(view self) -> i64 { ret -999; }
+        }
+        "#,
+        "E_IFACE_LISKOV_ENS",
+    );
+
+    assert_ok(
+        r#"
+        struct S { x: i64 }
+        pub iface Tag<U> {
+            fn tag(view self) -> i64 ens ret > 0;
+        }
+        impl Tag<i64> for S {
+            fn tag(view self) -> i64 ens ret == 1 { ret 1; }
+        }
+        impl Tag<bool> for S {
+            fn tag(view self) -> i64 ens ret == 2 { ret 2; }
+        }
+        fn run_both<A: Tag<i64>, B: Tag<bool>>(view a: A, view b: B) -> i64
+            ens ret >= 2
+        {
+            ret a.tag() + b.tag();
+        }
+        fn main() -> i64 {
+            let s = S { x: 0 };
+            ret run_both(s, s);
+        }
+        "#,
+    );
+
+    assert_rejects(
+        r#"
+        struct Boxed { x: i64 }
+        pub iface Preserve {
+            fn touch(view self, b: Boxed) -> i64
+                ens b.x == old(b.x);
+        }
+        impl Preserve for i64 {
+            fn touch(view self, b: Boxed) -> i64 {
+                b.x = 0;
+                ret 0;
+            }
+        }
+        "#,
+        "E_IFACE_LISKOV_ENS",
+    );
+
+    assert_rejects(
+        r#"
+        pub iface Wide {
+            fn check(view self, x: i64) -> i64;
+        }
+        impl Wide for i64 {
+            fn check(view self, x: u8) -> f64
+                req x >= 0 && x <= 255
+            {
+                ret 0.0;
+            }
+        }
+        "#,
+        "E_IFACE_SIG_MISMATCH",
+    );
+
+    let non_copy_generic = r#"
+        struct Owned<T> { val: T }
+        drop Owned<T>(x) {}
+        fn require_copy<U: Copy>(view x: U) -> i64 { ret 0; }
+        fn main() -> i64 {
+            let o = Owned<i64> { val: 1 };
+            ret require_copy(o);
+        }
+    "#;
+    let p_nc = Parser::new(tokenize(non_copy_generic).unwrap()).parse_program().unwrap();
+    let e_nc = word_mono::monomorphize_program(&p_nc).unwrap_err();
+    assert!(e_nc.contains("E_IFACE_NOT_IMPLEMENTED"), "Owned<i64> must fail Copy bound: {e_nc}");
+
+    let repeat_diags = verify_modular_src(
+        r#"
+        pub fn dup<T>(own x: T) -> i64 {
+            let a: [T; 2] = [x; 2];
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        repeat_diags.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+        "expected E_USE_AFTER_MOVE for [x; 2] on non-Copy T, got:\n{:#?}",
+        repeat_diags
+    );
+
+    let slice_get_diags = verify_modular_src(
+        r#"
+        pub fn steal<T>(view s: Slice<T>) -> i64
+            req s.len > 0
+        {
+            let a = slice.get(s, 0);
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        slice_get_diags.iter().any(|d| d.code == "E_PARTIAL_MOVE"),
+        "expected E_PARTIAL_MOVE for slice.get on non-Copy T, got:\n{:#?}",
+        slice_get_diags
+    );
+
+    assert_rejects(
+        r#"
+        fn id(v: i64) -> i64 ens ret == v { ret v; }
+        opaque struct Loop { x: i64 }
+        model m: i64 = id(m)
+        fn boom(view l: Loop) -> i64 req l.m == 0 { ret 0; }
+        "#,
+        "E_CONTRACT_UNDECIDABLE",
+    );
+
+    assert_ok(
+        r#"
+        pub iface Ord {
+            fn cmp(view self, view o: Self) -> i64 ens ret >= -1 && ret <= 1;
+        }
+        impl Ord for i64 {
+            fn cmp(view self, view o: i64) -> i64 ens ret >= -1 && ret <= 1 {
+                if self < o { ret -1; }
+                if self > o { ret 1; }
+                ret 0;
+            }
+        }
+        fn f<T: Copy + Ord>(a: T, b: T) -> i64 ens ret >= -1 && ret <= 1 {
+            let c = a;
+            ret c.cmp(b);
+        }
+        fn main() -> i64 { ret f(1, 2); }
+        "#,
+    );
+
+    assert_ok(
+        r#"
+        struct C { v: i64 }
+        fn bump(inout c: C) -> i64
+            req c.v >= 0 && c.v < 100
+            ens c.v == old(c.v) + 1 && ret == c.v
+        {
+            c.v = c.v + 1;
+            ret c.v;
+        }
+        fn ltr() -> i64
+            ens ret == 2
+        {
+            let c = C { v: 0 };
+            let r = bump(c) + (if true { c.v } else { 0 });
+            ret r;
+        }
+        fn bool_match(b: bool) -> i64
+            ens ret >= 1 && ret <= 2
+        {
+            let y: i64 = match b {
+                true => 1,
+                false => 2,
+            };
+            ret y;
+        }
+        "#,
+    );
+
+    let unknown_bound = verify_modular_src(
+        r#"
+        pub fn bad_bound<T: Nope>(view x: T) -> i64 { ret 0; }
+        "#,
+    );
+    assert!(
+        unknown_bound.iter().any(|d| d.code == "E_IFACE_UNKNOWN"),
+        "expected E_IFACE_UNKNOWN, got:\n{:#?}",
+        unknown_bound
+    );
+}

@@ -576,9 +576,26 @@ fn generics(program: &Program, units: &[DropUnit]) -> Generics {
     out
 }
 
+fn check_duplicate_fns(program: &Program, diags: &mut Vec<ItemDiag>) {
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for f in &program.functions {
+        if !seen.insert((f.crate_name.as_str(), f.name.as_str())) {
+            diags.push(ItemDiag {
+                code: "E_DUPLICATE_FN",
+                item: f.name.clone(),
+                crate_name: f.crate_name.clone(),
+                span: f.span,
+                message: format!("duplicate function `{}` declared in program", f.name),
+                hint: "rename or remove the duplicate function declaration",
+            });
+        }
+    }
+}
+
 pub(crate) fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
     let table = TypeTable::new(program);
     let mut diags = Vec::new();
+    check_duplicate_fns(program, &mut diags);
     check_types(program, &table, &mut diags);
     check_ffi(program, &table, &mut diags);
     check_foreign_invariants(program, &table, &mut diags);
