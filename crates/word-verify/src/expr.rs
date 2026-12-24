@@ -2197,8 +2197,20 @@ impl<'a> Verifier<'a> {
                     }
                     self.bind_unbound_params(f, st, &sig, &mut subst);
 
+                    let mut req_st_view = st.clone();
+                    req_st_view.crate_name = sig.crate_name.clone();
+                    req_st_view.var_types = sig
+                        .params
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.name.clone(),
+                                self.resolve_type(&p.ty, &sig.name, &sig.crate_name, &sig.span),
+                            )
+                        })
+                        .collect();
                     for req in &sig.requires {
-                        match self.expr_to_formula(req, st, &subst) {
+                        match self.expr_to_formula(req, &req_st_view, &subst) {
                             Some(goal) => {
                                 self.check_obligation(
                                     f,
@@ -2224,7 +2236,7 @@ impl<'a> Verifier<'a> {
                         if let (Some(callee_dec), Some(entry_dec)) =
                             (&sig.decreases, st.fn_dec_entry.clone())
                         {
-                            if let Some(call_dec) = self.expr_to_lin(callee_dec, st, &subst) {
+                            if let Some(call_dec) = self.expr_to_lin(callee_dec, &req_st_view, &subst) {
                                 let goal = Formula::And(vec![
                                     Formula::ge(call_dec.clone(), LinExpr::constant(0)),
                                     Formula::lt(call_dec, entry_dec),
@@ -2401,8 +2413,20 @@ impl<'a> Verifier<'a> {
                         self.assume_invariants_of(st, ret_sname, &ret_struct_field_ssas);
                     }
 
+                    let mut sig_param_tys = HashMap::new();
+                    for p in &sig.params {
+                        sig_param_tys.insert(
+                            p.name.clone(),
+                            self.resolve_type(&p.ty, &sig.name, &sig.crate_name, &sig.span),
+                        );
+                    }
+                    sig_param_tys.insert("ret".to_string(), callee_ret_ty.clone());
+                    sig_param_tys.insert("v".to_string(), callee_ret_ty.clone());
+                    let mut callee_st_view = st.clone();
+                    callee_st_view.crate_name = sig.crate_name.clone();
+                    callee_st_view.var_types = sig_param_tys;
                     if let Some(ref rref) = sig.ret_refinement.as_ref().filter(|_| !is_projection) {
-                        if let Some(fact) = self.expr_to_formula(rref, st, &ens_subst) {
+                        if let Some(fact) = self.expr_to_formula(rref, &callee_st_view, &ens_subst) {
                             st.path_conds.push(fact);
                         }
                     }
@@ -2413,10 +2437,19 @@ impl<'a> Verifier<'a> {
                             let before = pre_call
                                 .get(path)
                                 .cloned()
+                                .or_else(|| {
+                                    let (_, expanded) = self.resolve_model_path(
+                                        &callee_st_view,
+                                        Some(&callee_ret_ty),
+                                        path,
+                                        expr.span,
+                                    )?;
+                                    self.expr_to_lin(&expanded, &callee_st_view, &pre_call)
+                                })
                                 .unwrap_or_else(|| LinExpr::var(st.fresh("old")));
                             bind_old(&mut ens_subst, path, before);
                         }
-                        if let Some(fact) = self.expr_to_formula(&rewritten, st, &ens_subst) {
+                        if let Some(fact) = self.expr_to_formula(&rewritten, &callee_st_view, &ens_subst) {
                             st.path_conds.push(fact);
                         }
                     }

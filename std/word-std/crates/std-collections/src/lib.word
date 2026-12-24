@@ -4,9 +4,11 @@ use std_alloc::*;
 pub opaque struct Vec<T> {
     buf: RawBuf<T>
 }
+model len: i64 = buf.len
+model cap: i64 = buf.capacity
 
 pub fn vec_new<T>() -> Vec<T>
-    ens ret.buf.init == 0 && ret.buf.cap == 0
+    ens ret.len == 0 && ret.cap == 0
     eff { mem }
 {
     let buf: RawBuf<T> = rawbuf_new();
@@ -15,7 +17,7 @@ pub fn vec_new<T>() -> Vec<T>
 
 pub fn vec_with_capacity<T>(capacity: i64) -> Vec<T>
     req capacity >= 0
-    ens ret.buf.init == 0 && ret.buf.cap >= capacity
+    ens ret.len == 0 && ret.cap >= capacity
     eff { mem }
 {
     let buf: RawBuf<T> = rawbuf_new();
@@ -24,13 +26,13 @@ pub fn vec_with_capacity<T>(capacity: i64) -> Vec<T>
 }
 
 pub fn vec_len<T>(view xs: Vec<T>) -> i64
-    ens ret == xs.buf.init && ret >= 0 && ret <= 268435456
+    ens ret == xs.len && ret >= 0 && ret <= 268435456
 {
     ret xs.buf.init;
 }
 
 pub fn vec_is_empty<T>(view xs: Vec<T>) -> bool
-    ens (ret == true && xs.buf.init == 0) || (ret == false && xs.buf.init > 0)
+    ens (ret == true && xs.len == 0) || (ret == false && xs.len > 0)
 {
     if xs.buf.init == 0 {
         ret true;
@@ -39,15 +41,15 @@ pub fn vec_is_empty<T>(view xs: Vec<T>) -> bool
 }
 
 pub fn vec_push<T>(inout xs: Vec<T>, own x: T)
-    ens xs.buf.init == old(xs.buf.init) + 1 && xs.buf.cap >= old(xs.buf.cap)
+    ens xs.len == old(xs.len) + 1 && xs.cap >= old(xs.cap)
     eff { mem }
 {
     rawbuf_push(xs.buf, x);
 }
 
 pub fn vec_pop<T>(inout xs: Vec<T>) -> Option<T>
-    ens (old(xs.buf.init) == 0 && xs.buf.init == 0) || (old(xs.buf.init) > 0 && xs.buf.init == old(xs.buf.init) - 1)
-    ens xs.buf.cap == old(xs.buf.cap)
+    ens (old(xs.len) == 0 && xs.len == 0) || (old(xs.len) > 0 && xs.len == old(xs.len) - 1)
+    ens xs.cap == old(xs.cap)
     eff { mem }
 {
     if xs.buf.init == 0 {
@@ -58,7 +60,7 @@ pub fn vec_pop<T>(inout xs: Vec<T>) -> Option<T>
 }
 
 pub fn vec_get<T>(view xs: Vec<T>, i: i64) -> T
-    req i >= 0 && i < xs.buf.init
+    req i >= 0 && i < xs.len
     eff { mem }
 {
     ret rawbuf_get(xs.buf, i);
@@ -75,87 +77,87 @@ pub fn vec_try_get<T>(view xs: Vec<T>, i: i64) -> Option<T>
 }
 
 pub fn vec_set<T>(inout xs: Vec<T>, i: i64, own x: T)
-    req i >= 0 && i < xs.buf.init
-    ens xs.buf.init == old(xs.buf.init) && xs.buf.cap == old(xs.buf.cap)
+    req i >= 0 && i < xs.len
+    ens xs.len == old(xs.len) && xs.cap == old(xs.cap)
     eff { mem }
 {
     let previous: T = rawbuf_replace(xs.buf, i, x);
 }
 
 pub fn vec_replace<T>(inout xs: Vec<T>, i: i64, own x: T) -> T
-    req i >= 0 && i < xs.buf.init
-    ens xs.buf.init == old(xs.buf.init) && xs.buf.cap == old(xs.buf.cap)
+    req i >= 0 && i < xs.len
+    ens xs.len == old(xs.len) && xs.cap == old(xs.cap)
     eff { mem }
 {
     ret rawbuf_replace(xs.buf, i, x);
 }
 
 pub fn vec_insert<T>(inout xs: Vec<T>, i: i64, own x: T)
-    req i >= 0 && i <= xs.buf.init
-    ens xs.buf.init == old(xs.buf.init) + 1 && xs.buf.cap >= old(xs.buf.cap)
+    req i >= 0 && i <= xs.len
+    ens xs.len == old(xs.len) + 1 && xs.cap >= old(xs.cap)
     eff { mem }
 {
     rawbuf_insert(xs.buf, i, x);
 }
 
 pub fn vec_remove<T>(inout xs: Vec<T>, i: i64) -> T
-    req i >= 0 && i < xs.buf.init
-    ens xs.buf.init == old(xs.buf.init) - 1 && xs.buf.cap == old(xs.buf.cap)
+    req i >= 0 && i < xs.len
+    ens xs.len == old(xs.len) - 1 && xs.cap == old(xs.cap)
     eff { mem }
 {
     ret rawbuf_remove(xs.buf, i);
 }
 
 pub fn vec_at<T>(view xs: Vec<T>, i: i64) -> view T
-    req i >= 0 && i < xs.buf.init
+    req i >= 0 && i < xs.len
     eff { mem }
 {
     ret rawbuf_at(xs.buf, i);
 }
 
 pub fn vec_at_mut<T>(inout xs: Vec<T>, i: i64) -> inout T
-    req i >= 0 && i < xs.buf.init
+    req i >= 0 && i < xs.len
     eff { mem }
 {
     ret rawbuf_at_mut(xs.buf, i);
 }
 
 pub fn vec_as_slice<T>(view xs: Vec<T>) -> Slice<T>
-    ens ret.len == xs.buf.init
+    ens ret.len == xs.len
     eff { mem }
 {
     ret rawbuf_slice(xs.buf, 0, xs.buf.init);
 }
 
 pub fn vec_as_mut_slice<T>(inout xs: Vec<T>) -> Slice<T>
-    ens ret.len == xs.buf.init && xs.buf.init == old(xs.buf.init) && xs.buf.cap == old(xs.buf.cap)
+    ens ret.len == xs.len && xs.len == old(xs.len) && xs.cap == old(xs.cap)
     eff { mem }
 {
     ret rawbuf_slice_mut(xs.buf, 0, xs.buf.init);
 }
 
 pub fn vec_clear<T>(inout xs: Vec<T>)
-    ens xs.buf.init == 0 && xs.buf.cap == old(xs.buf.cap)
+    ens xs.len == 0 && xs.cap == old(xs.cap)
     eff { mem }
 {
     let capacity = xs.buf.cap;
     while xs.buf.init > 0
-        inv xs.buf.init >= 0 && xs.buf.cap == capacity
-        dec xs.buf.init
+        inv xs.len >= 0 && xs.cap == capacity
+        dec xs.len
     {
         let x: T = rawbuf_pop(xs.buf);
     }
 }
 
 pub fn vec_reserve<T>(inout xs: Vec<T>, need: i64)
-    ens xs.buf.cap >= need && xs.buf.cap >= old(xs.buf.cap) && xs.buf.init == old(xs.buf.init)
+    ens xs.cap >= need && xs.cap >= old(xs.cap) && xs.len == old(xs.len)
     eff { mem }
 {
     rawbuf_reserve(xs.buf, need);
 }
 
 pub fn vec_extend_bytes(inout xs: Vec<u8>, view data: Slice<u8>)
-    ens xs.buf.init == old(xs.buf.init) + slice.len(data)
+    ens xs.len == old(xs.len) + slice.len(data)
     eff { mem }
 {
     let n: i64 = slice.len(data);
@@ -166,7 +168,7 @@ pub fn vec_extend_bytes(inout xs: Vec<u8>, view data: Slice<u8>)
     rawbuf_reserve(xs.buf, start + n);
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == slice.len(data) && n <= 268435456 && xs.buf.init == start + i
+        inv i >= 0 && i <= n && n == slice.len(data) && n <= 268435456 && xs.len == start + i
         dec n - i
     {
         rawbuf_push(xs.buf, slice.load_u8(data, i));
@@ -177,9 +179,10 @@ pub fn vec_extend_bytes(inout xs: Vec<u8>, view data: Slice<u8>)
 pub opaque struct String {
     bytes: Vec<u8>
 }
+model len: i64 = bytes.len
 
 pub fn string_new() -> String
-    ens ret.bytes.buf.init == 0
+    ens ret.len == 0
     eff { mem }
 {
     let bytes: Vec<u8> = vec_new();
@@ -187,7 +190,7 @@ pub fn string_new() -> String
 }
 
 pub fn string_from_str(view data: Slice<u8>) -> String
-    ens ret.bytes.buf.init == slice.len(data)
+    ens ret.len == slice.len(data)
     eff { mem }
 {
     let bytes: Vec<u8> = vec_new();
@@ -196,35 +199,35 @@ pub fn string_from_str(view data: Slice<u8>) -> String
 }
 
 pub fn string_push_str(inout s: String, view data: Slice<u8>)
-    ens s.bytes.buf.init == old(s.bytes.buf.init) + slice.len(data)
+    ens s.len == old(s.len) + slice.len(data)
     eff { mem }
 {
     vec_extend_bytes(s.bytes, data);
 }
 
 pub fn string_push_byte(inout s: String, b: u8)
-    ens s.bytes.buf.init == old(s.bytes.buf.init) + 1
+    ens s.len == old(s.len) + 1
     eff { mem }
 {
     vec_push(s.bytes, b);
 }
 
 pub fn string_len(view s: String) -> i64
-    ens ret == s.bytes.buf.init && ret >= 0 && ret <= 268435456
+    ens ret == s.len && ret >= 0 && ret <= 268435456
 {
     ret s.bytes.buf.init;
 }
 
 pub fn string_as_slice(view s: String) -> Slice<u8>
-    ens ret.len == s.bytes.buf.init
+    ens ret.len == s.len
     eff { mem }
 {
     ret rawbuf_slice(s.bytes.buf, 0, s.bytes.buf.init);
 }
 
 pub fn string_eq(view a: String, view b: String) -> bool
-    ens ret == false || a.bytes.buf.init == b.bytes.buf.init
-    ens a.bytes.buf.init != 0 || b.bytes.buf.init != 0 || ret == true
+    ens ret == false || a.len == b.len
+    ens a.len != 0 || b.len != 0 || ret == true
     eff { mem }
 {
     let n: i64 = a.bytes.buf.init;
@@ -233,7 +236,7 @@ pub fn string_eq(view a: String, view b: String) -> bool
     }
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == a.bytes.buf.init && n == b.bytes.buf.init
+        inv i >= 0 && i <= n && n == a.len && n == b.len
         dec n - i
     {
         let x: u8 = vec_get(a.bytes, i);
@@ -247,8 +250,8 @@ pub fn string_eq(view a: String, view b: String) -> bool
 }
 
 pub fn string_eq_bytes(view s: String, view data: Slice<u8>) -> bool
-    ens ret == false || s.bytes.buf.init == slice.len(data)
-    ens s.bytes.buf.init != 0 || slice.len(data) != 0 || ret == true
+    ens ret == false || s.len == slice.len(data)
+    ens s.len != 0 || slice.len(data) != 0 || ret == true
     eff { mem }
 {
     let n: i64 = s.bytes.buf.init;
@@ -257,7 +260,7 @@ pub fn string_eq_bytes(view s: String, view data: Slice<u8>) -> bool
     }
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == s.bytes.buf.init && n == slice.len(data)
+        inv i >= 0 && i <= n && n == s.len && n == slice.len(data)
         dec n - i
     {
         let x: u8 = vec_get(s.bytes, i);
@@ -270,14 +273,14 @@ pub fn string_eq_bytes(view s: String, view data: Slice<u8>) -> bool
 }
 
 pub fn string_clone(view s: String) -> String
-    ens ret.bytes.buf.init == s.bytes.buf.init
+    ens ret.len == s.len
     eff { mem }
 {
     let n: i64 = s.bytes.buf.init;
     let bytes: Vec<u8> = vec_with_capacity::<u8>(n);
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == s.bytes.buf.init && bytes.buf.init == i
+        inv i >= 0 && i <= n && n == s.len && bytes.len == i
         dec n - i
     {
         let x: u8 = vec_get(s.bytes, i);
@@ -288,7 +291,7 @@ pub fn string_clone(view s: String) -> String
 }
 
 pub fn string_push_i64(inout s: String, x: i64)
-    ens s.bytes.buf.init >= old(s.bytes.buf.init) + 1 && s.bytes.buf.init <= old(s.bytes.buf.init) + 20
+    ens s.len >= old(s.len) + 1 && s.len <= old(s.len) + 20
     eff { mem }
 {
     let start: i64 = s.bytes.buf.init;
@@ -302,7 +305,7 @@ pub fn string_push_i64(inout s: String, x: i64)
     let count: i64 = 0;
     let step: i64 = 0;
     while step < 19
-        inv step >= 0 && step <= 19 && count >= 0 && count <= step && (step == 0 || count >= 1) && rest <= 0 && s.bytes.buf.init >= start && s.bytes.buf.init <= start + 1
+        inv step >= 0 && step <= 19 && count >= 0 && count <= step && (step == 0 || count >= 1) && rest <= 0 && s.len >= start && s.len <= start + 1
         dec 19 - step
     {
         if count == 0 || rest != 0 {
@@ -316,7 +319,7 @@ pub fn string_push_i64(inout s: String, x: i64)
     let base: i64 = s.bytes.buf.init;
     let left: i64 = count;
     while left > 0
-        inv left >= 0 && left <= count && count <= 19 && s.bytes.buf.init == base + (count - left)
+        inv left >= 0 && left <= count && count <= 19 && s.len == base + (count - left)
         dec left
     {
         left = left - 1;
@@ -325,7 +328,7 @@ pub fn string_push_i64(inout s: String, x: i64)
 }
 
 pub fn string_clear(inout s: String)
-    ens s.bytes.buf.init == 0
+    ens s.len == 0
     eff { mem }
 {
     vec_clear(s.bytes);
@@ -369,13 +372,13 @@ fn utf8_second_ok(lead: u8, b: u8) -> bool {
 }
 
 pub fn string_is_utf8(view s: String) -> bool
-    ens s.bytes.buf.init != 0 || ret == true
+    ens s.len != 0 || ret == true
     eff { mem }
 {
     let n: i64 = s.bytes.buf.init;
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == s.bytes.buf.init
+        inv i >= 0 && i <= n && n == s.len
         dec n - i
     {
         let lead: u8 = vec_get(s.bytes, i);
@@ -385,7 +388,7 @@ pub fn string_is_utf8(view s: String) -> bool
         }
         let k: i64 = 1;
         while k < width
-            inv k >= 1 && k <= width && width <= n - i && i >= 0 && i < n && n == s.bytes.buf.init
+            inv k >= 1 && k <= width && width <= n - i && i >= 0 && i < n && n == s.len
             dec width - k
         {
             let b: u8 = vec_get(s.bytes, i + k);
@@ -415,10 +418,11 @@ pub opaque struct HashMap<K, V> {
     keys: Vec<K>,
     vals: Vec<V>
 }
-inv hashes.buf.init >= keys.buf.init && keys.buf.init >= vals.buf.init
+model len: i64 = vals.len
+inv hashes.len >= keys.len && keys.len >= vals.len
 
 pub fn map_new<K, V>() -> HashMap<K, V>
-    ens ret.vals.buf.init == 0 && ret.keys.buf.init == 0 && ret.hashes.buf.init == 0 && ret.index.buf.init == 0
+    ens ret.vals.len == 0 && ret.keys.len == 0 && ret.hashes.len == 0 && ret.index.len == 0
     eff { mem }
 {
     let index: Vec<i64> = vec_new();
@@ -429,13 +433,13 @@ pub fn map_new<K, V>() -> HashMap<K, V>
 }
 
 pub fn map_len<K, V>(view m: HashMap<K, V>) -> i64
-    ens ret == m.vals.buf.init && ret >= 0 && ret <= 268435456
+    ens ret == m.len && ret >= 0 && ret <= 268435456
 {
     ret m.vals.buf.init;
 }
 
 pub fn map_clear<K, V>(inout m: HashMap<K, V>)
-    ens m.vals.buf.init == 0 && m.keys.buf.init == 0 && m.hashes.buf.init == 0 && m.index.buf.init == 0
+    ens m.vals.len == 0 && m.keys.len == 0 && m.hashes.len == 0 && m.index.len == 0
     eff { mem }
 {
     vec_clear(m.vals);
@@ -445,14 +449,14 @@ pub fn map_clear<K, V>(inout m: HashMap<K, V>)
 }
 
 pub fn map_key_at<K, V>(view m: HashMap<K, V>, i: i64) -> view K
-    req i >= 0 && i < m.vals.buf.init
+    req i >= 0 && i < m.len
     eff { mem }
 {
     ret vec_at(m.keys, i);
 }
 
 pub fn map_val_at<K, V>(view m: HashMap<K, V>, i: i64) -> view V
-    req i >= 0 && i < m.vals.buf.init
+    req i >= 0 && i < m.len
     eff { mem }
 {
     ret vec_at(m.vals, i);
@@ -480,7 +484,7 @@ fn map_next(p: i64, size: i64) -> i64
 }
 
 fn map_place(inout index: Vec<i64>, h: i64, entry: i64)
-    ens index.buf.init == old(index.buf.init)
+    ens index.len == old(index.len)
     eff { mem }
 {
     let size: i64 = index.buf.init;
@@ -490,7 +494,7 @@ fn map_place(inout index: Vec<i64>, h: i64, entry: i64)
     let p: i64 = map_home(h, size);
     let c: i64 = 0;
     while c < size
-        inv c >= 0 && c <= size && p >= 0 && p < size && size == index.buf.init
+        inv c >= 0 && c <= size && p >= 0 && p < size && size == index.len
         dec size - c
     {
         let e: i64 = vec_get(index, p);
@@ -505,15 +509,15 @@ fn map_place(inout index: Vec<i64>, h: i64, entry: i64)
 }
 
 fn map_rebuild(inout index: Vec<i64>, view hashes: Vec<i64>, count: i64, size: i64)
-    req count >= 0 && count <= hashes.buf.init && size >= 0
-    ens index.buf.init == size
+    req count >= 0 && count <= hashes.len && size >= 0
+    ens index.len == size
     eff { mem }
 {
     vec_clear(index);
     vec_reserve(index, size);
     let i: i64 = 0;
     while i < size
-        inv i >= 0 && i <= size && index.buf.init == i
+        inv i >= 0 && i <= size && index.len == i
         dec size - i
     {
         vec_push(index, -1);
@@ -521,7 +525,7 @@ fn map_rebuild(inout index: Vec<i64>, view hashes: Vec<i64>, count: i64, size: i
     }
     let e: i64 = 0;
     while e < count
-        inv e >= 0 && e <= count && count <= hashes.buf.init && index.buf.init == size
+        inv e >= 0 && e <= count && count <= hashes.len && index.len == size
         dec count - e
     {
         let h: i64 = vec_get(hashes, e);
@@ -531,7 +535,7 @@ fn map_rebuild(inout index: Vec<i64>, view hashes: Vec<i64>, count: i64, size: i
 }
 
 fn map_append<K, V>(inout m: HashMap<K, V>, h: i64, own k: K, own val: V)
-    ens m.vals.buf.init == old(m.vals.buf.init) + 1
+    ens m.len == old(m.len) + 1
     eff { mem }
 {
     let count: i64 = m.vals.buf.init;
@@ -550,8 +554,8 @@ fn map_append<K, V>(inout m: HashMap<K, V>, h: i64, own k: K, own val: V)
 }
 
 fn map_delete<K, V>(inout m: HashMap<K, V>, i: i64) -> V
-    req i >= 0 && i < m.vals.buf.init
-    ens m.vals.buf.init == old(m.vals.buf.init) - 1
+    req i >= 0 && i < m.len
+    ens m.len == old(m.len) - 1
     eff { mem }
 {
     let value: V = vec_remove(m.vals, i);
@@ -573,7 +577,7 @@ fn map_hash_u64(k: u64) -> i64 {
 }
 
 pub fn map_find_i64<V>(view m: HashMap<i64, V>, k: i64) -> i64
-    ens ret >= -1 && ret < m.vals.buf.init
+    ens ret >= -1 && ret < m.len
     eff { mem }
 {
     let size: i64 = m.index.buf.init;
@@ -584,7 +588,7 @@ pub fn map_find_i64<V>(view m: HashMap<i64, V>, k: i64) -> i64
     let p: i64 = map_home(h, size);
     let c: i64 = 0;
     while c < size
-        inv c >= 0 && c <= size && p >= 0 && p < size && size == m.index.buf.init
+        inv c >= 0 && c <= size && p >= 0 && p < size && size == m.index.len
         dec size - c
     {
         let e: i64 = vec_get(m.index, p);
@@ -604,7 +608,7 @@ pub fn map_find_i64<V>(view m: HashMap<i64, V>, k: i64) -> i64
 }
 
 pub fn map_insert_i64<V>(inout m: HashMap<i64, V>, k: i64, own val: V) -> Option<V>
-    ens m.vals.buf.init == old(m.vals.buf.init) || m.vals.buf.init == old(m.vals.buf.init) + 1
+    ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
     let i = map_find_i64(m, k);
@@ -629,7 +633,7 @@ pub fn map_get_i64<V>(view m: HashMap<i64, V>, k: i64) -> Option<V>
 }
 
 pub fn map_contains_i64<V>(view m: HashMap<i64, V>, k: i64) -> bool
-    ens ret == false || m.vals.buf.init > 0
+    ens ret == false || m.len > 0
     eff { mem }
 {
     let i = map_find_i64(m, k);
@@ -640,7 +644,7 @@ pub fn map_contains_i64<V>(view m: HashMap<i64, V>, k: i64) -> bool
 }
 
 pub fn map_remove_i64<V>(inout m: HashMap<i64, V>, k: i64) -> Option<V>
-    ens m.vals.buf.init == old(m.vals.buf.init) || m.vals.buf.init == old(m.vals.buf.init) - 1
+    ens m.len == old(m.len) || m.len == old(m.len) - 1
     eff { mem }
 {
     let i = map_find_i64(m, k);
@@ -652,7 +656,7 @@ pub fn map_remove_i64<V>(inout m: HashMap<i64, V>, k: i64) -> Option<V>
 }
 
 pub fn map_find_u64<V>(view m: HashMap<u64, V>, k: u64) -> i64
-    ens ret >= -1 && ret < m.vals.buf.init
+    ens ret >= -1 && ret < m.len
     eff { mem }
 {
     let size: i64 = m.index.buf.init;
@@ -663,7 +667,7 @@ pub fn map_find_u64<V>(view m: HashMap<u64, V>, k: u64) -> i64
     let p: i64 = map_home(h, size);
     let c: i64 = 0;
     while c < size
-        inv c >= 0 && c <= size && p >= 0 && p < size && size == m.index.buf.init
+        inv c >= 0 && c <= size && p >= 0 && p < size && size == m.index.len
         dec size - c
     {
         let e: i64 = vec_get(m.index, p);
@@ -683,7 +687,7 @@ pub fn map_find_u64<V>(view m: HashMap<u64, V>, k: u64) -> i64
 }
 
 pub fn map_insert_u64<V>(inout m: HashMap<u64, V>, k: u64, own val: V) -> Option<V>
-    ens m.vals.buf.init == old(m.vals.buf.init) || m.vals.buf.init == old(m.vals.buf.init) + 1
+    ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
     let i = map_find_u64(m, k);
@@ -708,7 +712,7 @@ pub fn map_get_u64<V>(view m: HashMap<u64, V>, k: u64) -> Option<V>
 }
 
 pub fn map_contains_u64<V>(view m: HashMap<u64, V>, k: u64) -> bool
-    ens ret == false || m.vals.buf.init > 0
+    ens ret == false || m.len > 0
     eff { mem }
 {
     let i = map_find_u64(m, k);
@@ -719,7 +723,7 @@ pub fn map_contains_u64<V>(view m: HashMap<u64, V>, k: u64) -> bool
 }
 
 pub fn map_remove_u64<V>(inout m: HashMap<u64, V>, k: u64) -> Option<V>
-    ens m.vals.buf.init == old(m.vals.buf.init) || m.vals.buf.init == old(m.vals.buf.init) - 1
+    ens m.len == old(m.len) || m.len == old(m.len) - 1
     eff { mem }
 {
     let i = map_find_u64(m, k);
@@ -731,7 +735,7 @@ pub fn map_remove_u64<V>(inout m: HashMap<u64, V>, k: u64) -> Option<V>
 }
 
 pub fn map_find_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> i64
-    ens ret >= -1 && ret < m.vals.buf.init
+    ens ret >= -1 && ret < m.len
     eff { mem }
 {
     let size: i64 = m.index.buf.init;
@@ -742,7 +746,7 @@ pub fn map_find_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> i64
     let p: i64 = map_home(h, size);
     let c: i64 = 0;
     while c < size
-        inv c >= 0 && c <= size && p >= 0 && p < size && size == m.index.buf.init
+        inv c >= 0 && c <= size && p >= 0 && p < size && size == m.index.len
         dec size - c
     {
         let e: i64 = vec_get(m.index, p);
@@ -762,7 +766,7 @@ pub fn map_find_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> i64
 }
 
 pub fn map_insert_str<V>(inout m: HashMap<String, V>, own k: String, own val: V) -> Option<V>
-    ens m.vals.buf.init == old(m.vals.buf.init) || m.vals.buf.init == old(m.vals.buf.init) + 1
+    ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
     let i = map_find_str(m, string_as_slice(k));
@@ -787,7 +791,7 @@ pub fn map_get_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> Option<V
 }
 
 pub fn map_contains_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> bool
-    ens ret == false || m.vals.buf.init > 0
+    ens ret == false || m.len > 0
     eff { mem }
 {
     let i = map_find_str(m, k);
@@ -798,7 +802,7 @@ pub fn map_contains_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> boo
 }
 
 pub fn map_remove_str<V>(inout m: HashMap<String, V>, view k: Slice<u8>) -> Option<V>
-    ens m.vals.buf.init == old(m.vals.buf.init) || m.vals.buf.init == old(m.vals.buf.init) - 1
+    ens m.len == old(m.len) || m.len == old(m.len) - 1
     eff { mem }
 {
     let i = map_find_str(m, k);

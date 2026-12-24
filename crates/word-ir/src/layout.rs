@@ -1549,6 +1549,7 @@ mod tests {
             defaults: vec![None; fields.len()],
             fields,
             is_opaque,
+            models: Vec::new(),
             invariants: if is_opaque {
                 vec![Expr {
                     kind: ExprKind::Bool(true),

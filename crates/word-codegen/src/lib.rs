@@ -872,6 +872,7 @@ mod tests {
         prog.structs.push(StructDecl {
             type_params: Vec::new(),
             is_opaque: false,
+            models: Vec::new(),
             invariants: Vec::new(),
             mono_origin: None,
             is_pub: true,
@@ -885,6 +886,7 @@ mod tests {
         prog.structs.push(StructDecl {
             type_params: Vec::new(),
             is_opaque: false,
+            models: Vec::new(),
             invariants: Vec::new(),
             mono_origin: None,
             is_pub: true,

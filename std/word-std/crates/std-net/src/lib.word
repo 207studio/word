@@ -82,9 +82,9 @@ pub fn stream_connect(ip: i64, port: i64) -> Result<TcpStream, i64>
 }
 
 pub fn stream_read(view s: TcpStream, inout out: Vec<u8>, max: i64) -> Result<i64, i64>
-    ens (max >= 1 && max <= 268435456) || out.buf.init == old(out.buf.init)
-    ens out.buf.init >= old(out.buf.init)
-    ens out.buf.init == old(out.buf.init) || out.buf.init - old(out.buf.init) <= max
+    ens (max >= 1 && max <= 268435456) || out.len == old(out.len)
+    ens out.len >= old(out.len)
+    ens out.len == old(out.len) || out.len - old(out.len) <= max
     eff { net, mem }
 {
     if max < 1 || max > 268435456 {

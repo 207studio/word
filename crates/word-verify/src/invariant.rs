@@ -128,6 +128,265 @@ impl<'a> Verifier<'a> {
         Some(Expr { kind, span: e.span })
     }
 
+    fn prefix_struct_expr(
+        e: &Expr,
+        prefix: &Expr,
+        decl: &StructDecl,
+    ) -> Expr {
+        let is_member = |n: &str| {
+            decl.fields.iter().any(|(f, _)| f == n) || decl.models.iter().any(|m| m.name == n)
+        };
+        let kind = match &e.kind {
+            ExprKind::Var(n) if is_member(n) => {
+                ExprKind::FieldAccess(Box::new(prefix.clone()), n.clone())
+            }
+            ExprKind::FieldAccess(base, field) => {
+                ExprKind::FieldAccess(Box::new(Self::prefix_struct_expr(base, prefix, decl)), field.clone())
+            }
+            ExprKind::UnOp(op, x) => {
+                ExprKind::UnOp(*op, Box::new(Self::prefix_struct_expr(x, prefix, decl)))
+            }
+            ExprKind::BinOp(op, l, r) => ExprKind::BinOp(
+                *op,
+                Box::new(Self::prefix_struct_expr(l, prefix, decl)),
+                Box::new(Self::prefix_struct_expr(r, prefix, decl)),
+            ),
+            ExprKind::Cast(x, ty) => {
+                ExprKind::Cast(Box::new(Self::prefix_struct_expr(x, prefix, decl)), ty.clone())
+            }
+            ExprKind::Call { callee, type_args, args } => ExprKind::Call {
+                callee: callee.clone(),
+                type_args: type_args.clone(),
+                args: args
+                    .iter()
+                    .map(|a| Self::prefix_struct_expr(a, prefix, decl))
+                    .collect(),
+            },
+            _ => e.kind.clone(),
+        };
+        Expr { kind, span: e.span }
+    }
+
+    /// Expands a field chain containing one or more `model` projections on `opaque struct`s
+    /// into an equivalent pure expression over underlying fields.
+    pub(crate) fn expand_model_chain(
+        &self,
+        crate_name: &str,
+        root_ty: &Type,
+        root_expr: &Expr,
+        segs: &[&str],
+        depth: usize,
+    ) -> Option<(Type, Expr)> {
+        if depth > DEFINITION_LIMIT || segs.is_empty() {
+            return None;
+        }
+        let mut cur_ty = root_ty.clone();
+        let mut cur_expr = root_expr.clone();
+        for (idx, seg) in segs.iter().enumerate() {
+            let Type::Struct(sname) = &cur_ty else {
+                return None;
+            };
+            let decl = self.types.struct_decl(crate_name, sname)?;
+            if let Some(m) = decl.models.iter().find(|m| m.name == *seg) {
+                let mut expanded = Self::prefix_struct_expr(&m.expr, &cur_expr, decl);
+                expanded = self.expand_models_in_expr(&decl.crate_name, root_ty, root_expr, &expanded, depth + 1);
+                if idx + 1 == segs.len() {
+                    return Some((m.ty.clone(), expanded));
+                }
+                return self.expand_model_chain(
+                    &decl.crate_name,
+                    &m.ty,
+                    &expanded,
+                    &segs[idx + 1..],
+                    depth + 1,
+                );
+            }
+            let (_, fty) = decl.fields.iter().find(|(n, _)| n == seg)?;
+            cur_expr = Expr {
+                kind: ExprKind::FieldAccess(Box::new(cur_expr), (*seg).to_string()),
+                span: root_expr.span,
+            };
+            cur_ty = fty.clone();
+        }
+        None
+    }
+
+    fn expand_models_in_expr(
+        &self,
+        crate_name: &str,
+        root_ty: &Type,
+        root_expr: &Expr,
+        e: &Expr,
+        depth: usize,
+    ) -> Expr {
+        if depth > DEFINITION_LIMIT {
+            return e.clone();
+        }
+        if let Some(path) = field_path(e) {
+            if let Some(root_name) = field_path(root_expr) {
+                if let Some(rest) = path.strip_prefix(&format!("{}.", root_name)) {
+                    let segs: Vec<&str> = rest.split('.').collect();
+                    if let Some((_, expanded)) =
+                        self.expand_model_chain(crate_name, root_ty, root_expr, &segs, depth + 1)
+                    {
+                        return expanded;
+                    }
+                }
+            }
+        }
+        let kind = match &e.kind {
+            ExprKind::UnOp(op, x) => ExprKind::UnOp(
+                *op,
+                Box::new(self.expand_models_in_expr(crate_name, root_ty, root_expr, x, depth + 1)),
+            ),
+            ExprKind::BinOp(op, l, r) => ExprKind::BinOp(
+                *op,
+                Box::new(self.expand_models_in_expr(crate_name, root_ty, root_expr, l, depth + 1)),
+                Box::new(self.expand_models_in_expr(crate_name, root_ty, root_expr, r, depth + 1)),
+            ),
+            ExprKind::Cast(x, ty) => ExprKind::Cast(
+                Box::new(self.expand_models_in_expr(crate_name, root_ty, root_expr, x, depth + 1)),
+                ty.clone(),
+            ),
+            _ => e.kind.clone(),
+        };
+        Expr { kind, span: e.span }
+    }
+
+    /// Resolves a dotted path like `xs.len` or `ret.len` against `st.var_types` / `ret_ty`
+    /// if it traverses an `opaque struct` `model` property.
+    pub(crate) fn resolve_model_path(
+        &self,
+        st: &VerifyState,
+        ret_ty: Option<&Type>,
+        path: &str,
+        span: Span,
+    ) -> Option<(Type, Expr)> {
+        let mut parts = path.split('.');
+        let root = parts.next()?;
+        let segs: Vec<&str> = parts.collect();
+        if segs.is_empty() {
+            return None;
+        }
+        let root_ty = if root == "ret" {
+            ret_ty.cloned()?
+        } else {
+            st.var_types.get(root).cloned()?
+        };
+        let root_expr = Expr {
+            kind: ExprKind::Var(root.to_string()),
+            span,
+        };
+        self.expand_model_chain(&st.crate_name, &root_ty, &root_expr, &segs, 0)
+    }
+
+    fn expand_decl_models(&self, decl: &StructDecl, e: &Expr, depth: usize) -> Option<Expr> {
+        if depth > DEFINITION_LIMIT {
+            return None;
+        }
+        if let Some(path) = field_path(e) {
+            let segs: Vec<&str> = path.split('.').collect();
+            if let Some(first) = segs.first() {
+                if let Some(m) = decl.models.iter().find(|m| m.name == *first) {
+                    if segs.len() == 1 {
+                        return self.expand_decl_models(decl, &m.expr, depth + 1);
+                    }
+                    return None;
+                }
+                if let Some((_, fty)) = decl.fields.iter().find(|(n, _)| n == first) {
+                    if segs.len() > 1 {
+                        let root_expr = Expr {
+                            kind: ExprKind::Var((*first).to_string()),
+                            span: e.span,
+                        };
+                        if let Some((_, expanded)) =
+                            self.expand_model_chain(&decl.crate_name, fty, &root_expr, &segs[1..], depth + 1)
+                        {
+                            return Some(expanded);
+                        }
+                    }
+                }
+            }
+            return Some(e.clone());
+        }
+        let kind = match &e.kind {
+            ExprKind::UnOp(op, x) => {
+                ExprKind::UnOp(*op, Box::new(self.expand_decl_models(decl, x, depth + 1)?))
+            }
+            ExprKind::BinOp(op, l, r) => ExprKind::BinOp(
+                *op,
+                Box::new(self.expand_decl_models(decl, l, depth + 1)?),
+                Box::new(self.expand_decl_models(decl, r, depth + 1)?),
+            ),
+            ExprKind::Cast(x, ty) => {
+                ExprKind::Cast(Box::new(self.expand_decl_models(decl, x, depth + 1)?), ty.clone())
+            }
+            _ => e.kind.clone(),
+        };
+        Some(Expr { kind, span: e.span })
+    }
+
+    /// Rejects cross-crate contracts (`req`/`ens`/`inv`) that access private fields of an
+    /// `opaque struct` instead of its public `model` properties.
+    pub(crate) fn check_contract_opaque_privacy(
+        &mut self,
+        f: &FnDecl,
+        st: &VerifyState,
+        ret_ty: &Type,
+        expr: &Expr,
+    ) {
+        if let Some(path) = field_path(expr) {
+            let mut parts = path.split('.');
+            if let Some(root) = parts.next() {
+                let mut cur_ty = if root == "ret" {
+                    Some(ret_ty.clone())
+                } else {
+                    st.var_types.get(root).cloned()
+                };
+                for seg in parts {
+                    let Some(Type::Struct(sname)) = cur_ty.clone() else {
+                        break;
+                    };
+                    let Some(decl) = self.types.struct_decl(&f.crate_name, &sname) else {
+                        break;
+                    };
+                    if decl.models.iter().any(|m| m.name == seg) {
+                        break;
+                    }
+                    if decl.is_opaque
+                        && !decl.crate_name.is_empty()
+                        && !f.crate_name.is_empty()
+                        && decl.crate_name != f.crate_name
+                        && decl.fields.iter().any(|(n, _)| n == seg)
+                    {
+                        self.emit_fn_diag(
+                            f,
+                            "E_OPAQUE_FIELD_IN_CONTRACT",
+                            &expr.span,
+                            format!(
+                                "contract in '{}' accesses private field `{}` of opaque struct `{}` from crate `{}`",
+                                f.name, seg, decl.name, decl.crate_name
+                            ),
+                            Some(format!("`{}` fields are private outside `{}`", decl.name, decl.crate_name)),
+                            None,
+                            format!("expose a `model` property on `{}` and reference it instead of `.{}`", decl.name, seg),
+                        );
+                        return;
+                    }
+                    cur_ty = decl
+                        .fields
+                        .iter()
+                        .find(|(n, _)| n == seg)
+                        .map(|(_, t)| t.clone());
+                }
+            }
+            return;
+        }
+        for c in children(expr) {
+            self.check_contract_opaque_privacy(f, st, ret_ty, c);
+        }
+    }
+
     pub(crate) fn invariant_decl(&self, crate_name: &str, sname: &str) -> Option<&'a StructDecl> {
         self.types
             .struct_decl(crate_name, sname)
@@ -195,7 +454,8 @@ impl<'a> Verifier<'a> {
         decl.invariants
             .iter()
             .map(|inv| {
-                let expanded = self.expand_calls(inv, &decl.crate_name, 0)?;
+                let with_models = self.expand_decl_models(decl, inv, 0)?;
+                let expanded = self.expand_calls(&with_models, &decl.crate_name, 0)?;
                 let mut subst = HashMap::new();
                 self.bind_invariant_paths(decl, &expanded, value, &mut subst)?;
                 let formula = self.invariant_formula(decl, &expanded, &blank, &subst)?;

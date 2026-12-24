@@ -219,3 +219,113 @@ fn m1c_diverge_cannot_be_sealed_across_crates() {
     );
     let _ = BTreeMap::<String, String>::new();
 }
+
+#[test]
+fn m1d_opaque_model_fields_verify_and_hide_private_fields_across_crates() {
+    use std::collections::{HashMap, HashSet};
+
+    let mut lib = Parser::new(
+        tokenize(
+            r#"
+            pub opaque struct Counter {
+                raw: i64
+            }
+            model count: i64 = raw
+            inv count >= 0
+
+            pub fn counter_new() -> Counter
+                ens ret.count == 0
+            {
+                ret Counter { raw: 0 };
+            }
+
+            pub fn counter_inc(inout c: Counter)
+                req c.count < 100
+                ens c.count == old(c.count) + 1
+            {
+                c.raw = c.raw + 1;
+            }
+        "#,
+        )
+        .unwrap(),
+    )
+    .parse_program()
+    .unwrap();
+    for s in &mut lib.structs {
+        s.crate_name = "lib".to_string();
+    }
+    for f in &mut lib.functions {
+        f.crate_name = "lib".to_string();
+    }
+
+    let known = HashSet::from(["Counter".to_string()]);
+    let mut app_ok = Parser::with_known_types(
+        tokenize(
+            r#"
+            pub fn use_model(inout c: Counter)
+                req c.count < 10
+                ens c.count == old(c.count) + 1
+            {
+                counter_inc(c);
+            }
+
+            pub fn use_ctor() -> Counter
+                ens ret.count == 1
+            {
+                let c = counter_new();
+                counter_inc(c);
+                ret c;
+            }
+        "#,
+        )
+        .unwrap(),
+        HashMap::new(),
+        known.clone(),
+        HashSet::new(),
+    )
+    .parse_program()
+    .unwrap();
+    for f in &mut app_ok.functions {
+        f.crate_name = "app".to_string();
+    }
+    app_ok.structs.extend(lib.structs.clone());
+    app_ok.functions.extend(lib.functions.clone());
+
+    let mut cache = ProofCache::load("/tmp/word_m1d_ok_cache");
+    let diags_ok = Verifier::new(&app_ok).verify_program(&mut cache, false).diagnostics;
+    assert!(diags_ok.is_empty(), "expected model contract to pass, got {:?}", diags_ok);
+
+    let mut app_bad = Parser::with_known_types(
+        tokenize(
+            r#"
+            pub fn leak_private(view c: Counter) -> i64
+                req c.raw >= 0
+                ens ret >= 0
+            {
+                ret 0;
+            }
+        "#,
+        )
+        .unwrap(),
+        HashMap::new(),
+        known,
+        HashSet::new(),
+    )
+    .parse_program()
+    .unwrap();
+    for f in &mut app_bad.functions {
+        f.crate_name = "app".to_string();
+    }
+    app_bad.structs.extend(lib.structs);
+    app_bad.functions.extend(lib.functions);
+
+    let mut cache2 = ProofCache::load("/tmp/word_m1d_bad_cache");
+    let diags_bad = Verifier::new(&app_bad).verify_program(&mut cache2, false).diagnostics;
+    assert!(
+        diags_bad
+            .iter()
+            .any(|d| d.function == "leak_private" && d.code == "E_OPAQUE_FIELD_IN_CONTRACT"),
+        "expected E_OPAQUE_FIELD_IN_CONTRACT, got {:?}",
+        diags_bad
+    );
+}

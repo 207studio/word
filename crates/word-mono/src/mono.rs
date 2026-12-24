@@ -427,6 +427,11 @@ impl<'a> Mono<'a> {
         for (name, ty) in &s.fields {
             self.declare(name, Some(ty.clone()));
         }
+        for m in &mut s.models {
+            m.ty = self.concrete_here(&m.ty)?;
+            m.expr = self.contract(&m.expr)?;
+            self.declare(&m.name, Some(m.ty.clone()));
+        }
         for inv in &mut s.invariants {
             *inv = self.contract(inv)?;
         }

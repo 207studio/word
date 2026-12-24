@@ -75,7 +75,7 @@ pub fn file_append(view path: Slice<u8>) -> Result<File, i64>
 fn read_chunk(view f: File, inout out: Vec<u8>, limit: i64) -> i64
     req limit >= 1 && limit <= CHUNK
     ens ret <= limit
-    ens (ret >= 0 && out.buf.init == old(out.buf.init) + ret) || (ret < 0 && out.buf.init == old(out.buf.init))
+    ens (ret >= 0 && out.len == old(out.len) + ret) || (ret < 0 && out.len == old(out.len))
     eff { fs, mem }
 {
     let buf: [u8; 4096] = [0; 4096];
@@ -88,20 +88,20 @@ fn read_chunk(view f: File, inout out: Vec<u8>, limit: i64) -> i64
 }
 
 pub fn file_read(view f: File, inout out: Vec<u8>, max: i64) -> Result<i64, i64>
-    ens max > 0 || (ret == Result::Ok(0) && out.buf.init == old(out.buf.init))
-    ens out.buf.init >= old(out.buf.init)
-    ens max <= 0 || out.buf.init <= old(out.buf.init) + max
+    ens max > 0 || (ret == Result::Ok(0) && out.len == old(out.len))
+    ens out.len >= old(out.len)
+    ens max <= 0 || out.len <= old(out.len) + max
     eff { fs, mem }
 {
     let total: i64 = 0;
-    let start: i64 = out.buf.init;
+    let start: i64 = vec_len(out);
     let live: i64 = 0;
     if max > 0 {
         live = 1;
     }
     while live == 1
         inv total >= 0 && live >= 0 && live <= 1 && (max > 0 || (total == 0 && live == 0)) && (max <= 0 || total <= max) && (live == 0 || total < max)
-        inv out.buf.init == start + total
+        inv out.len == start + total
         dec max - total + live
     {
         let want: i64 = max - total;
@@ -173,7 +173,7 @@ pub fn read_to_string(view path: Slice<u8>) -> Result<String, i64>
             let total: i64 = 0;
             let live: i64 = 1;
             while live == 1
-                inv total >= 0 && total <= TEXT_MAX && live >= 0 && live <= 1 && text.bytes.buf.init == total
+                inv total >= 0 && total <= TEXT_MAX && live >= 0 && live <= 1 && text.len == total
                 dec TEXT_MAX - total + live
             {
                 let n = fs.read(f.h, slice.from_array(buf, 0, CHUNK));

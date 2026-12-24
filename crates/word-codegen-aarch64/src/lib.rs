@@ -3018,6 +3018,7 @@ mod tests {
             structs: vec![
                 StructDecl {
                     is_opaque: false,
+                    models: Vec::new(),
                     invariants: Vec::new(),
                     type_params: Vec::new(),
                     mono_origin: None,
@@ -3033,6 +3034,7 @@ mod tests {
                 },
                 StructDecl {
                     is_opaque: false,
+                    models: Vec::new(),
                     invariants: Vec::new(),
                     type_params: Vec::new(),
                     mono_origin: None,

@@ -685,16 +685,40 @@ impl Parser {
             }
         }
         self.expect(TokenKind::RBrace)?;
+        let mut models = Vec::new();
         let mut invariants = Vec::new();
-        while self.peek().kind == TokenKind::Inv {
-            let inv = self.advance();
-            if !is_opaque {
-                return Err(format!(
-                    "line {}:{}: `inv` requires an `opaque struct`, '{}' is not opaque",
-                    inv.span.line, inv.span.col, name
-                ));
+        loop {
+            if self.peek().kind == TokenKind::Inv {
+                let inv = self.advance();
+                if !is_opaque {
+                    return Err(format!(
+                        "line {}:{}: `inv` requires an `opaque struct`, '{}' is not opaque",
+                        inv.span.line, inv.span.col, name
+                    ));
+                }
+                invariants.push(self.parse_expr_no_struct()?);
+            } else if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "model") {
+                let mtok = self.advance();
+                if !is_opaque {
+                    return Err(format!(
+                        "line {}:{}: `model` requires an `opaque struct`, '{}' is not opaque",
+                        mtok.span.line, mtok.span.col, name
+                    ));
+                }
+                let (mname, mspan) = self.expect_ident()?;
+                self.expect(TokenKind::Colon)?;
+                let (mty, _) = self.parse_type_with_refinement()?;
+                self.expect(TokenKind::Eq)?;
+                let mexpr = self.parse_expr_no_struct()?;
+                models.push(ModelField {
+                    name: mname,
+                    ty: mty,
+                    expr: mexpr,
+                    span: mspan,
+                });
+            } else {
+                break;
             }
-            invariants.push(self.parse_expr_no_struct()?);
         }
         self.type_params.clear();
         Ok(StructDecl {
@@ -704,6 +728,7 @@ impl Parser {
             fields,
             defaults,
             is_opaque,
+            models,
             invariants,
             type_params,
             mono_origin: None,

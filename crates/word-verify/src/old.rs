@@ -120,10 +120,11 @@ impl<'a> Verifier<'a> {
             let valid = match args.as_slice() {
                 [arg] => field_path(arg).is_some_and(|path| {
                     let root = path.split('.').next().unwrap_or_default();
+                    let ty = self
+                        .resolve_ssa_key_type(st, &path)
+                        .or_else(|| self.resolve_model_path(st, None, &path, arg.span).map(|(t, _)| t));
                     f.params.iter().any(|p| p.name == root)
-                        && self
-                            .resolve_ssa_key_type(st, &path)
-                            .is_some_and(|t| t.is_integer() || t == Type::Bool)
+                        && ty.is_some_and(|t| t.is_integer() || t == Type::Bool)
                 }),
                 _ => false,
             };

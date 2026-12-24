@@ -3,7 +3,9 @@ pub opaque struct RawBuf<T> {
     cap: i64,
     init: i64
 }
-inv init >= 0 && init <= cap && cap <= 268435456
+model len: i64 = init
+model capacity: i64 = cap
+inv len >= 0 && len <= capacity && capacity <= 268435456
 
 // Drops elements last to first, then frees the allocation.
 drop RawBuf<T>(self) eff { mem, raw_mem } {
@@ -196,6 +198,7 @@ pub fn box_into<T>(own b: Box<T>) -> T
 pub opaque struct AtomicCell {
     ptr: i64
 }
+model id: i64 = ptr
 
 drop AtomicCell(self) eff { mem, sync, raw_mem } {
     let owners = atomic.fetch_add(self.ptr, 0, -1);
@@ -249,10 +252,12 @@ pub fn atomic_cell_cas(view c: AtomicCell, expected: i64, desired: i64) -> i64
 pub opaque struct Shared<T> {
     ptr: i64
 }
+model id: i64 = ptr
 
 pub opaque struct Locked<T> {
     ptr: i64
 }
+model id: i64 = ptr
 
 drop Shared<T>(self) eff { mem, sync, raw_mem } {
     let owners = atomic.fetch_add(self.ptr, 0, -1);

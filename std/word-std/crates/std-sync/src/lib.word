@@ -13,7 +13,7 @@ pub opaque struct MutexGuard<T> {
 }
 
 pub fn atomic_new(v: i64) -> AtomicI64
-    ens ret.cell.ptr > 0
+    ens ret.cell.id > 0
     eff { mem, sync }
 {
     let cell = atomic_cell_new(v);
@@ -21,7 +21,7 @@ pub fn atomic_new(v: i64) -> AtomicI64
 }
 
 pub fn atomic_clone(view a: AtomicI64) -> AtomicI64
-    ens ret.cell.ptr == a.cell.ptr
+    ens ret.cell.id == a.cell.id
     eff { mem, sync }
 {
     let cell = atomic_cell_clone(a.cell);
@@ -53,7 +53,7 @@ pub fn atomic_cas(view a: AtomicI64, expected: i64, desired: i64) -> i64
 }
 
 pub fn mutex_new<T>(own v: T) -> Mutex<T>
-    ens ret.shared.ptr > 0
+    ens ret.shared.id > 0
     eff { mem, sync }
 {
     let shared = shared_new(v);
@@ -61,7 +61,7 @@ pub fn mutex_new<T>(own v: T) -> Mutex<T>
 }
 
 pub fn mutex_clone<T>(view m: Mutex<T>) -> Mutex<T>
-    ens ret.shared.ptr == m.shared.ptr
+    ens ret.shared.id == m.shared.id
     eff { mem, sync }
 {
     let shared = shared_clone(m.shared);
@@ -69,7 +69,7 @@ pub fn mutex_clone<T>(view m: Mutex<T>) -> Mutex<T>
 }
 
 pub fn mutex_lock<T>(view m: Mutex<T>) -> MutexGuard<T>
-    ens ret.locked.ptr == m.shared.ptr
+    ens ret.locked.id == m.shared.id
     eff { mem, sync, diverge }
 {
     let locked = shared_lock(m.shared);
@@ -121,7 +121,7 @@ fn verify_word_mut(inout x: i64) {
 }
 
 fn verify_len(view b: RawBuf<i64>) -> i64
-    ens ret == b.init
+    ens ret == b.len
 {
     ret b.init;
 }

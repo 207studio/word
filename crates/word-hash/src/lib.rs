@@ -384,6 +384,12 @@ fn hash_struct_decl(h: &mut DomainHasher, s: &StructDecl) {
     }
     h.write_bool(s.is_opaque);
     let inv_env = field_env(s);
+    h.write_u64(s.models.len() as u64);
+    for m in &s.models {
+        h.write_str(&m.name);
+        hash_type(h, &m.ty);
+        hash_expr(h, &m.expr, &inv_env);
+    }
     h.write_u64(s.invariants.len() as u64);
     for inv in &s.invariants {
         hash_expr(h, inv, &inv_env);
@@ -391,10 +397,15 @@ fn hash_struct_decl(h: &mut DomainHasher, s: &StructDecl) {
 }
 
 fn field_env(s: &StructDecl) -> HashMap<String, String> {
-    s.fields
+    let mut env: HashMap<String, String> = s
+        .fields
         .iter()
         .map(|(name, _)| (name.clone(), name.clone()))
-        .collect()
+        .collect();
+    for m in &s.models {
+        env.insert(m.name.clone(), m.name.clone());
+    }
+    env
 }
 
 fn hash_enum_decl(h: &mut DomainHasher, e: &EnumDecl) {
@@ -1086,6 +1097,10 @@ impl<'a> ProgramIndex<'a> {
                             collect_expr_refs(expr, &empty_env, refs);
                         }
                         let inv_env = field_env(s);
+                        for m in &s.models {
+                            collect_type_refs(&m.ty, refs);
+                            collect_expr_refs(&m.expr, &inv_env, refs);
+                        }
                         for inv in &s.invariants {
                             collect_expr_refs(inv, &inv_env, refs);
                         }
@@ -2285,6 +2300,7 @@ mod tests {
         });
         prog.structs.push(StructDecl {
             is_opaque: false,
+            models: Vec::new(),
             invariants: Vec::new(),
             is_pub: true,
             crate_name: "net".to_string(),
@@ -2463,6 +2479,7 @@ mod tests {
         });
         prog.structs.push(StructDecl {
             is_opaque: false,
+            models: Vec::new(),
             invariants: Vec::new(),
             is_pub: false,
             crate_name: "app".to_string(),
@@ -2749,6 +2766,7 @@ mod tests {
         // Cyclic structs and consts must terminate cleanly without infinite recursion.
         prog.structs.push(StructDecl {
             is_opaque: false,
+            models: Vec::new(),
             invariants: Vec::new(),
             is_pub: false,
             crate_name: "cyc".to_string(),
@@ -2761,6 +2779,7 @@ mod tests {
         });
         prog.structs.push(StructDecl {
             is_opaque: false,
+            models: Vec::new(),
             invariants: Vec::new(),
             is_pub: false,
             crate_name: "cyc".to_string(),
@@ -2957,6 +2976,7 @@ mod tests {
         prog.functions.push(default_fn);
         prog.structs.push(StructDecl {
             is_opaque: false,
+            models: Vec::new(),
             invariants: Vec::new(),
             is_pub: true,
             crate_name: "cfg".to_string(),
@@ -3056,6 +3076,7 @@ mod tests {
         prog.functions.push(helper);
         prog.structs.push(StructDecl {
             is_opaque: false,
+            models: Vec::new(),
             invariants: Vec::new(),
             is_pub: true,
             crate_name: "lib".to_string(),
@@ -3136,6 +3157,7 @@ mod tests {
         let mut prog = empty_program();
         prog.structs.push(StructDecl {
             is_opaque: false,
+            models: Vec::new(),
             invariants: Vec::new(),
             is_pub: true,
             crate_name: "ev".to_string(),

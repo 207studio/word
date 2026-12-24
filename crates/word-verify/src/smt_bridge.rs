@@ -185,6 +185,11 @@ impl<'a> Verifier<'a> {
                     if let Some(s) = subst.get(&key) {
                         return Some(s.clone());
                     }
+                    if let Some((_, expanded)) =
+                        self.resolve_model_path(st, st.var_types.get("ret"), &key, e.span)
+                    {
+                        return self.expr_to_lin(&expanded, st, subst);
+                    }
                     return Some(LinExpr::var(st.current_ssa(&key)));
                 }
                 None

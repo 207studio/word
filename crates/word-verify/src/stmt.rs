@@ -112,10 +112,14 @@ impl<'a> Verifier<'a> {
         let has_entry_contracts = !f.requires.is_empty()
             || f.params.iter().any(|p| p.refinement.is_some());
         for req in &f.requires {
+            self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, req);
             match self.expr_to_formula(req, &st, &empty_subst) {
                 Some(form) => st.path_conds.push(form),
                 None => self.push_undecidable(f, req),
             }
+        }
+        for ens in &f.ensures {
+            self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, ens);
         }
         if has_entry_contracts
             && !f.body.is_empty()
@@ -2385,7 +2389,14 @@ impl<'a> Verifier<'a> {
                         }
                         st.linear_state.insert(
                             var.clone(),
-                            (rname, own, ResourceStatus::Live(new_state.clone())),
+                            (rname.clone(), own, ResourceStatus::Live(new_state.clone())),
+                        );
+                        st.var_types.insert(
+                            var.clone(),
+                            Type::Resource {
+                                name: rname,
+                                state: new_state.clone(),
+                            },
                         );
                     }
                 } else {
@@ -2946,13 +2957,26 @@ impl<'a> Verifier<'a> {
                         }
                     }
 
+                    st.var_types.insert("ret".to_string(), fn_ret_ty.clone());
+                    let entry_subst: HashMap<String, LinExpr> = self
+                        .entry_ssa
+                        .iter()
+                        .map(|(k, v)| (k.clone(), LinExpr::var(v)))
+                        .collect();
                     for ens in &f.ensures {
                         let mut old_paths = Vec::new();
                         let rewritten = rewrite_old(ens, &mut old_paths);
                         let mut ens_subst = subst.clone();
                         for path in &old_paths {
-                            let entry = self.entry_ssa.get(path).unwrap_or(path);
-                            bind_old(&mut ens_subst, path, LinExpr::var(entry));
+                            let val = if let Some((_, expanded)) =
+                                self.resolve_model_path(st, Some(&fn_ret_ty), path, *span)
+                            {
+                                self.expr_to_lin(&expanded, st, &entry_subst)
+                                    .unwrap_or_else(|| LinExpr::var(self.entry_ssa.get(path).unwrap_or(path)))
+                            } else {
+                                LinExpr::var(self.entry_ssa.get(path).unwrap_or(path))
+                            };
+                            bind_old(&mut ens_subst, path, val);
                         }
                         match self.expr_to_formula(&rewritten, st, &ens_subst) {
                             Some(goal) => {

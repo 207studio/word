@@ -66,6 +66,10 @@ impl Refs {
     pub(crate) fn struct_decl(&mut self, s: &StructDecl) {
         s.fields.iter().for_each(|(_, t)| self.ty(t));
         s.defaults.iter().flatten().for_each(|d| self.expr(d));
+        s.models.iter().for_each(|m| {
+            self.ty(&m.ty);
+            self.expr(&m.expr);
+        });
         s.invariants.iter().for_each(|i| self.expr(i));
     }
 

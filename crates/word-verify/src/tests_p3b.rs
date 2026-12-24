@@ -122,6 +122,7 @@ pub fn rawbuf_slice<T>(view b: RawBuf<T>, from: i64, len: i64) -> Slice<T>
 }
 
 pub opaque struct Vec<T> { buf: RawBuf<T> }
+model len: i64 = buf.init
 
 pub fn vec_new<T>() -> Vec<T> ens ret.buf.init == 0 {
     ret Vec { buf: rawbuf_new::<T>() };
@@ -310,7 +311,7 @@ fn projections_cannot_be_stored_anywhere() {
 #[test]
 fn projection_definitions_only_borrow_from_borrowed_parameters() {
     let bad = [
-        "fn p(own v: Vec<Item>) -> view Item eff { mem, raw_mem } req v.buf.init > 0 { ret vec_at(v, 0) }",
+        "fn p(own v: Vec<Item>) -> view Item eff { mem, raw_mem } req v.len > 0 { ret vec_at(v, 0) }",
         "fn p() -> view Item eff { mem, raw_mem } { let v = vec_new::<Item>(); vec_push(v, item()); ret vec_at(v, 0) }",
         "struct P { x: i64 } fn p(s: P) -> view i64 { ret s.x }",
         "struct P { x: i64 } fn p(view s: P) -> view i64 { let t = P { x: 1 }; ret t.x }",
@@ -319,7 +320,7 @@ fn projection_definitions_only_borrow_from_borrowed_parameters() {
         "struct P { x: i64 } fn p(inout s: P) -> inout i64 { ret s.x }",
         "struct P { x: u8 } fn p(view s: P) -> view i64 { ret s.x }",
         "struct P { x: i64 } fn mk() -> P { ret P { x: 1 } } fn p(view s: P) -> view i64 { ret mk().x }",
-        "fn p(view v: Vec<Item>) -> inout Item eff { mem, raw_mem } req v.buf.init > 0 { ret vec_at_mut(v, 0) }",
+        "fn p(view v: Vec<Item>) -> inout Item eff { mem, raw_mem } req v.len > 0 { ret vec_at_mut(v, 0) }",
         "fn p(n: i64) -> view i64 eff { mem, raw_mem } { let q = mem.alloc(8); ret mem.place::<i64>(q, 0) }",
         "fn p(view s: Slice<u8>) -> view Slice<u8> { ret s }",
     ];
@@ -331,14 +332,14 @@ fn projection_definitions_only_borrow_from_borrowed_parameters() {
         "E_VIEW_MUTATE",
     );
     app_rejects(
-        "fn p(inout v: Vec<Item>) -> inout Item eff { mem, raw_mem } req v.buf.init > 0 { let x = vec_pop_last(v); vec_push(v, x); ret vec_at_mut(v, 0) }",
+        "fn p(inout v: Vec<Item>) -> inout Item eff { mem, raw_mem } req v.len > 0 { let x = vec_pop_last(v); vec_push(v, x); ret vec_at_mut(v, 0) }",
         "E_VIEW_MUTATE",
     );
     app_ok(&format!(
         "struct P {{ x: i64, q: i64 }}
         fn field(view s: P) -> view i64 {{ ret s.x }}
-        fn first(view v: Vec<Item>) -> view Item req v.buf.init > 0 {FX} {{ ret vec_at(v, 0) }}
-        fn first_mut(inout v: Vec<Item>) -> inout Item req v.buf.init > 0 {FX} {{ ret vec_at_mut(v, 0) }}
+        fn first(view v: Vec<Item>) -> view Item req v.len > 0 {FX} {{ ret vec_at(v, 0) }}
+        fn first_mut(inout v: Vec<Item>) -> inout Item req v.len > 0 {FX} {{ ret vec_at_mut(v, 0) }}
         fn show(view n: i64) {{}}
         fn use_it() {FX} {{ let s = P {{ x: 1, q: 2 }}; show(field(s)); let v = vec_new::<Item>(); vec_push(v, item()); bump(first_mut(v)); let a = peek(first(v)); }}"
     ));
@@ -395,7 +396,7 @@ fn projection_preconditions_and_element_facts() {
         "E_PRECOND_FAIL",
     );
     app_rejects(
-        &format!("fn f(view v: Vec<Item>) -> i64 req v.buf.init > 0 {FX} {{ ret 100 / vec_at(v, 0).a }}"),
+        &format!("fn f(view v: Vec<Item>) -> i64 req v.len > 0 {FX} {{ ret 100 / vec_at(v, 0).a }}"),
         "E_DIV_BY_ZERO",
     );
     app_rejects(

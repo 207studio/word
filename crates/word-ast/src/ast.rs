@@ -295,6 +295,14 @@ pub struct ResourceDecl {
 }
 
 #[derive(Debug, Clone)]
+pub struct ModelField {
+    pub name: String,
+    pub ty: Type,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct StructDecl {
     pub is_pub: bool,
     pub crate_name: String,
@@ -302,6 +310,7 @@ pub struct StructDecl {
     pub fields: Vec<(String, Type)>,
     pub defaults: Vec<Option<Expr>>,
     pub is_opaque: bool,
+    pub models: Vec<ModelField>,
     pub invariants: Vec<Expr>,
     pub type_params: Vec<String>,
     pub mono_origin: Option<String>,
@@ -423,6 +432,9 @@ impl Program {
                     || s.fields.iter().any(|(_, t)| t.contains_generic())
                     || s.defaults.iter().any(opt)
                     || exprs(&s.invariants)
+                    || s.models
+                        .iter()
+                        .any(|m| m.ty.contains_generic() || m.expr.has_generics())
             })
             || self.enums.iter().any(|e| {
                 !e.type_params.is_empty()
