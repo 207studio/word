@@ -279,7 +279,7 @@ fn mangle_ty_suffix(ty: &Type, const_env: &std::collections::BTreeMap<String, cr
         Type::Resource { name, state } => format!("res_{}_{}", name.replace("::", "__"), state),
         Type::Generic { name, args } => {
             let parts: Vec<String> = args.iter().map(|a| mangle_ty_suffix(a, const_env)).collect();
-            format!("{}__{}", name, parts.join("__"))
+            format!("{}__{}", name.replace("::", "__"), parts.join("__"))
         }
         Type::Unit => "unit".to_string(),
         other => other.display(),

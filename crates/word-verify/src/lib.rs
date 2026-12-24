@@ -47,7 +47,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m2b-hardened-v2";
+const RULES_VERSION: &str = "m2b-hir-v4";
 
 pub struct Verifier<'a> {
     program: &'a Program,
@@ -73,6 +73,7 @@ pub struct Verifier<'a> {
     /// Conservative fixed-point summary: for each function and mutable struct param index,
     /// relative field paths that may be assigned a read-only `view`/`.rodata` slice.
     fn_writes_ro_to_param_fields: BTreeMap<String, BTreeMap<usize, BTreeSet<String>>>,
+    hir_summaries: word_hir::SummaryStore,
     /// Lookup map from unqualified/qualified function name to canonical key.
     fn_name_to_key: BTreeMap<String, String>,
     /// Conservative fixed-point summary: parameter indices freed via `mem.free` inside a function.
@@ -310,6 +311,7 @@ impl<'a> Verifier<'a> {
         let fn_frees_params = compute_fn_frees_params(&items.frees_shadow);
         let fn_explicit_frees = compute_fn_frees_params(&items.shadow);
         let call_graph = CallGraph::build(&items.shadow);
+        let hir_summaries = word_hir::compute_summaries(program);
         Self {
             program,
             program_index: ProgramIndex::new(program),
@@ -326,6 +328,7 @@ impl<'a> Verifier<'a> {
             fn_returns_ro_struct_fields,
             fn_returns_ro_enum,
             fn_writes_ro_to_param_fields,
+            hir_summaries,
             fn_name_to_key,
             fn_frees_params,
             fn_explicit_frees,
@@ -437,10 +440,16 @@ impl<'a> Verifier<'a> {
         hint: String,
     ) {
         let (crate_name, file) = self.resolve_location(crate_hint, span);
+        let owner_crate = if !crate_hint.is_empty() {
+            crate_hint.to_string()
+        } else {
+            self.cap_policy.crate_name.clone()
+        };
         self.diagnostics.push(Diagnostic {
             code,
             cause,
             crate_name,
+            owner_crate,
             file,
             function: fn_name.to_string(),
             line: span.line,

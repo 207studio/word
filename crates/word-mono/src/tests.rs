@@ -656,3 +656,52 @@ fn recursive_containers_through_opaque_pointers_terminate() {
         assert!(dropped.contains(name), "{} {:?}", name, dropped);
     }
 }
+
+#[test]
+fn gate_v7_mono_regressions() {
+    let bare_mismatch = parse(
+        "struct Pair<A, B> { a: A, b: B }\nfn main() -> i64 { let p: Pair = 42; ret 0; }",
+    );
+    let err = monomorphize_program(&bare_mismatch).unwrap_err();
+    assert!(err.contains("E_TYPE_MISMATCH"), "bare generic template mismatch must fail: {err}");
+
+    let non_term_copy = parse(
+        "struct Bad<T> { x: Bad<Bad<T>> }\n\
+         fn dup<T: Copy>(x: T) -> T { ret x; }\n\
+         fn main(b: Bad<i64>) -> i64 { let _ = dup::<Bad<i64>>(b); ret 0; }",
+    );
+    assert!(
+        monomorphize_program(&non_term_copy).is_err(),
+        "non-terminating Copy check must fail cleanly without stack overflow"
+    );
+
+    let computed_const_arr = parse(
+        "const A: i64 = 2;\nconst B: i64 = A + 2;\n\
+         fn id<T>(x: T) -> T { ret x; }\n\
+         fn main() -> i64 { let a: [i64; B] = [1, 2, 3, 4]; let b: [i64; 4] = id(a); ret b[0]; }",
+    );
+    let mono = check(&computed_const_arr);
+    assert!(
+        fn_names(&mono).contains(&"id__arr_i64_4"),
+        "computed const array length must fold and match literal [i64; 4]: {:?}",
+        fn_names(&mono)
+    );
+
+    let u8_generic = parse(
+        "fn id<T>(x: T) -> T { let y = x; ret y; }\n\
+         fn main() -> i64 { let b: u8 = 7; let c: u8 = id(b); ret c as i64; }",
+    );
+    let mono_u8 = check(&u8_generic);
+    assert!(fn_names(&mono_u8).contains(&"id__u8"));
+
+    let trans_branch = parse(
+        "resource Lock[Open, Closed]\n\
+         fn id<T>(x: T) -> T { ret x; }\n\
+         fn f(c: bool) -> i64 {\n\
+             let own l: Lock@Open = new Lock@Open;\n\
+             if c { transition l -> Closed; consume l; } else { transition l -> Closed; consume l; }\n\
+             ret id(0);\n\
+         }",
+    );
+    let _ = check(&trans_branch);
+}

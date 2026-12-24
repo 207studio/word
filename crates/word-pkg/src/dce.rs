@@ -50,6 +50,8 @@ pub(crate) struct Live {
     resources: BTreeSet<String>,
     aliases: BTreeSet<String>,
     externs: BTreeSet<String>,
+    ifaces: BTreeSet<String>,
+    iface_impls: BTreeSet<usize>,
 }
 
 /// Performs deterministic BFS link-time dead code elimination on `prog` starting from `roots`
@@ -123,6 +125,18 @@ pub(crate) fn retain_live(prog: &mut Program, live: &Live) {
     prog.consts.retain(|c| live.consts.contains(&c.name));
     prog.resources.retain(|r| live.resources.contains(&r.name));
     prog.type_aliases.retain(|ta| live.aliases.contains(&ta.name));
+    prog.ifaces.retain(|i| live.ifaces.contains(&i.name));
+    let mut idx = 0usize;
+    prog.iface_impls.retain(|imp| {
+        let keep = live.iface_impls.contains(&idx)
+            || (!imp.method_fns.is_empty()
+                && imp
+                    .method_fns
+                    .iter()
+                    .any(|(_, fn_name)| live.fns.contains(fn_name)));
+        idx += 1;
+        keep
+    });
     prog.drops
         .retain(|d| live.structs.contains(&d.type_name) || live.enums.contains(&d.type_name));
     prog.extern_fns.retain(|f| live.externs.contains(&f.name));
@@ -183,9 +197,21 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
     }
     let extern_names: BTreeSet<String> = prog.extern_fns.iter().map(|f| f.name.clone()).collect();
 
+    let mut method_by_name: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
+    for f in &prog.functions {
+        if let Some(ref mname) = f.method_name {
+            method_by_name
+                .entry(mname.clone())
+                .or_default()
+                .push((f.crate_name.clone(), f.name.clone(), f.is_pub));
+        }
+    }
+
     let mut state = DceState {
         drop_index: &drop_index,
         extern_names: &extern_names,
+        method_by_name: &method_by_name,
+        current_crate: String::new(),
         live_externs: BTreeSet::new(),
         fn_index: &fn_index,
         struct_index: &struct_index,
@@ -220,8 +246,12 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
         if alias_index.contains_key(root) {
             state.mark_alias(root);
         }
+        if iface_index.contains_key(root) {
+            state.mark_iface(root);
+        }
     }
 
+    let mut seen_impls = BTreeSet::new();
     while let Some(item) = state.queue.pop_front() {
         match item {
             WorkItem::Fn(name) => {
@@ -237,6 +267,7 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                 if let Some(indices) = fn_index.get(&name) {
                     for &idx in indices {
                         let f = &prog.functions[idx];
+                        state.current_crate = f.crate_name.clone();
                         for (_, bs) in &f.type_bounds {
                             for b in bs {
                                 if b.iface != "Copy" {
@@ -285,11 +316,17 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                     let empty = BTreeSet::new();
                     for &idx in indices {
                         let s = &prog.structs[idx];
+                        state.current_crate = s.crate_name.clone();
                         for (_, fty) in &s.fields {
                             state.visit_type(fty);
                         }
-                        let fields: BTreeSet<String> =
+                        let mut fields: BTreeSet<String> =
                             s.fields.iter().map(|(n, _)| n.clone()).collect();
+                        for m in &s.models {
+                            state.visit_type(&m.ty);
+                            state.visit_expr(&m.expr, &fields);
+                            fields.insert(m.name.clone());
+                        }
                         for inv in &s.invariants {
                             state.visit_expr(inv, &fields);
                         }
@@ -384,7 +421,6 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                 }
                 let short = name.rsplit("::").next().unwrap_or(&name);
                 let short = short.rsplit_once("__").map_or(short, |(_, t)| t);
-                let mut seen_impls = BTreeSet::new();
                 for key in [name.as_str(), short] {
                     if let Some(indices) = iface_impl_index.get(key) {
                         for &idx in indices {
@@ -424,6 +460,8 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
         resources: state.live_resources,
         aliases: state.live_aliases,
         externs: state.live_externs,
+        ifaces: state.live_ifaces,
+        iface_impls: seen_impls,
     }
 }
 
@@ -436,6 +474,8 @@ struct DceState<'a> {
     alias_index: &'a BTreeMap<String, Vec<usize>>,
     drop_index: &'a BTreeMap<String, Vec<usize>>,
     extern_names: &'a BTreeSet<String>,
+    method_by_name: &'a BTreeMap<String, Vec<(String, String, bool)>>,
+    current_crate: String,
     live_externs: BTreeSet<String>,
     live_fns: BTreeSet<String>,
     live_structs: BTreeSet<String>,
@@ -733,9 +773,9 @@ impl<'a> DceState<'a> {
             }
             ExprKind::MethodCall {
                 receiver,
+                method,
                 args,
                 type_args,
-                ..
             } => {
                 self.visit_expr(receiver, locals);
                 for t in type_args {
@@ -743,6 +783,19 @@ impl<'a> DceState<'a> {
                 }
                 for a in args {
                     self.visit_expr(a, locals);
+                }
+                if let Some(cands) = self.method_by_name.get(method) {
+                    let cur = self.current_crate.clone();
+                    let to_mark: Vec<String> = cands
+                        .iter()
+                        .filter(|(fcrate, _, is_pub)| {
+                            *is_pub || cur.is_empty() || fcrate == &cur
+                        })
+                        .map(|(_, fname, _)| fname.clone())
+                        .collect();
+                    for fname in to_mark {
+                        self.mark_fn(&fname);
+                    }
                 }
             }
             ExprKind::Try(x) => self.visit_expr(x, locals),

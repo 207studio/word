@@ -1471,6 +1471,14 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     drop(run_dir_guard);
     match status {
         Ok(st) => {
+            #[cfg(unix)]
+            let code = {
+                use std::os::unix::process::ExitStatusExt;
+                st.code()
+                    .or_else(|| st.signal().map(|sig| 128 + sig))
+                    .unwrap_or(1)
+            };
+            #[cfg(not(unix))]
             let code = st.code().unwrap_or(1);
             if !format_agent {
                 eprintln!(

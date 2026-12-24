@@ -2541,3 +2541,92 @@ fn main() -> i64 {
         "DCE must keep reachable iface impl method"
     );
 }
+
+#[test]
+fn test_gate_v7_pkg_visibility_manifest_and_generic_body_regressions() {
+    let deep_toml = format!("x = {}\n", "[".repeat(200));
+    let err = crate::manifest::parse_manifest(&deep_toml, None, None).unwrap_err();
+    assert!(
+        err.message.contains("nesting depth"),
+        "deeply nested Word.toml must return clean error: {}",
+        err.message
+    );
+
+    let td_priv_iface = TempDir::new("gate_v7_priv_iface_opaque");
+    two_crate_ws(
+        &td_priv_iface,
+        r#"
+iface Hidden { fn set(inout self, n: i64); }
+pub opaque struct Tok { x: i64 } inv x >= 0
+impl Hidden for Tok { fn set(inout self, n: i64) { if n >= 0 { self.x = n; } } }
+pub fn mk() -> Tok { ret Tok { x: 1 }; }
+"#,
+        r#"
+use dep::mk
+fn main() -> i64 {
+    let t = mk();
+    t.set(99);
+    ret 0;
+}
+"#,
+    );
+    assert!(
+        ResolvedWorkspace::load(td_priv_iface.path()).is_err(),
+        "private iface method on pub opaque struct must NOT be callable from app"
+    );
+
+    let td_priv_target = TempDir::new("gate_v7_priv_target_iface_ok");
+    two_crate_ws(
+        &td_priv_target,
+        r#"
+pub iface Make { fn make(n: i64) -> Self; }
+pub struct Box<T> { v: T }
+struct Secret { x: i64 }
+impl Make for Box<Secret> { fn make(n: i64) -> Self { ret Box { v: Secret { x: n } }; } }
+impl Make for [Secret; 2] { fn make(n: i64) -> Self { ret [Secret { x: n }, Secret { x: n }]; } }
+pub fn ok() -> i64 { ret 1; }
+"#,
+        r#"
+use dep::ok
+fn main() -> i64 { ret ok(); }
+"#,
+    );
+    assert!(
+        ResolvedWorkspace::load(td_priv_target.path()).is_ok(),
+        "impl public iface for private generic/array target must NOT trigger false E_PRIVATE_IN_PUBLIC"
+    );
+
+    let td_priv_method_contract = TempDir::new("gate_v7_priv_method_in_pub_contract");
+    two_crate_ws(
+        &td_priv_method_contract,
+        r#"
+pub struct Pt { x: i64 }
+impl Pt { fn hid(view self) -> i64 { ret self.x; } }
+pub fn f(view p: Pt) -> i64 ens ret == p.hid() { ret p.hid(); }
+"#,
+        r#"
+use dep::{Pt, f}
+fn main() -> i64 { ret f(Pt { x: 1 }); }
+"#,
+    );
+    let err = ResolvedWorkspace::load(td_priv_method_contract.path()).unwrap_err();
+    assert_eq!(err.code, PkgErrorCode::PrivateInPublic, "got: {err:?}");
+
+    let td_gen_priv_helper = TempDir::new("gate_v7_pub_generic_uses_priv_method");
+    two_crate_ws(
+        &td_gen_priv_helper,
+        r#"
+pub struct Pt { x: i64 }
+impl Pt { fn hid(view self) -> i64 { ret self.x; } }
+pub fn wrap<T>(x: T, view p: Pt) -> i64 { ret p.hid(); }
+"#,
+        r#"
+use dep::{Pt, wrap}
+fn main() -> i64 { ret wrap(1, Pt { x: 7 }); }
+"#,
+    );
+    assert!(
+        ResolvedWorkspace::load(td_gen_priv_helper.path()).is_ok(),
+        "pub generic body calling private method of its own crate must survive DCE for consumers"
+    );
+}

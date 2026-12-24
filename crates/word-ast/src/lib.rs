@@ -2188,4 +2188,60 @@ mod forward_decl_tests {
         assert!(!info.needs_drop(&Type::Enum("L".into())));
         assert!(info.needs_drop(&Type::Struct("H".into())));
     }
+
+    #[test]
+    fn gate_v7_ast_regressions() {
+        let deep_parens = format!("fn f() -> i64 {{ ret {}1{}; }}", "(".repeat(250), ")".repeat(250));
+        assert!(parse(&deep_parens).is_err(), "deep parens must error cleanly instead of stack overflow");
+        let deep_bang = format!("fn f() -> bool {{ ret {}true; }}", "!".repeat(250));
+        assert!(parse(&deep_bang).is_err(), "deep unary ! must error cleanly");
+
+        for bad_alias_use in [
+            "type Pos = i64 { v > 0 }\nstruct S { x: Pos }",
+            "type Pos = i64 { v > 0 }\nconst C: Pos = -5",
+            "type Pos = i64 { v > 0 }\nenum E { A(Pos) }",
+            "type Pos = i64 { v > 0 }\nfn f(a: [Pos; 2]) -> i64 { ret 0; }",
+            "type Pos = i64 { v > 0 }\nstruct B<T> { x: T }\nfn f(b: B<Pos>) -> i64 { ret 0; }",
+        ] {
+            assert!(
+                parse(bad_alias_use).is_err(),
+                "refined alias in non-refinable slot must be rejected: {bad_alias_use}"
+            );
+        }
+
+        assert!(
+            parse("struct B<T> { x: T }\nimpl<T> B<T> { fn f<T>(view self, y: T) -> i64 { ret 0; } }").is_err(),
+            "method type parameter shadowing impl type parameter must be rejected"
+        );
+
+        let nested_tail = parse(
+            "fn f(a: bool, b: bool) -> i64 { let x = if a { if b { 1 } else { 2 } } else { 3 }; ret x; }",
+        )
+        .expect("nested tail if-expr must parse cleanly");
+        assert!(matches!(nested_tail.functions[0].body[0].kind, StmtKind::LetMatch { .. }));
+
+        let tail_try = parse(
+            "enum Option<T> { Some(T), None }\n\
+             fn g(x: i64) -> Option<i64> { ret Option::Some(x); }\n\
+             fn f(c: bool) -> Option<i64> { let x = if c { g(42)? } else { 7 }; ret Option::Some(x); }",
+        )
+        .expect("tail ? in if-expr must desugar yielding value");
+        assert!(matches!(tail_try.functions[1].body[0].kind, StmtKind::LetMatch { .. }));
+
+        let mut param_ref_ctx = parse(
+            "enum Color { Red, Blue }\nfn f(c: Color { v == .Red }) -> i64 { ret 0; }",
+        )
+        .expect("contextual variant in param refinement must parse");
+        crate::resolve_surface(&mut param_ref_ctx)
+            .expect("contextual variant in param refinement must resolve");
+        let pref = param_ref_ctx.functions[0].params[0].refinement.as_ref().unwrap();
+        assert!(pref.to_source().contains("Color::Red"), "got: {}", pref.to_source());
+
+        let break_in_ifexpr = parse(
+            "fn f() -> i64 { let s: i64 = 0; for i in 0..=3 { let v: i64 = if i == 1 { break; 0 } else { i }; s = s + v; } ret s; }",
+        )
+        .expect("for ..= with break in if-expr must parse");
+        let body_src = format!("{:?}", break_in_ifexpr.functions[0].body);
+        assert!(body_src.contains("__for_broke_0"), "must use break-aware peeled loop: {body_src}");
+    }
 }

@@ -2179,3 +2179,103 @@ fn test_m2b_gate_v6_regressions() {
         run_fn.body
     );
 }
+
+#[test]
+fn test_gate_v7_verify_taint_and_scalar_index_regressions() {
+    let assert_rejected_with = |src: &str, want: &str| {
+        let diags = verify_src(src);
+        assert!(
+            diags.iter().any(|d| d.code == want),
+            "expected {want}, got: {:#?}",
+            diags
+        );
+    };
+    assert_rejected_with(
+        r#"
+        fn bad() -> i64 eff { mem } {
+            let a: [Slice<u8>; 1] = ["abc"];
+            let d = slice.from_array(a, 0, 1);
+            let s = slice.get(d, 0);
+            s[0] = 65;
+            ret 0;
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_rejected_with(
+        r#"
+        fn bad() -> i64 eff { mem } {
+            let b: [u8; 4] = [0; 4];
+            let s0 = slice.from_array(b, 0, 4);
+            let a: [Slice<u8>; 1] = [s0];
+            let d = slice.from_array(a, 0, 1);
+            d[0] = "abc";
+            ret 0;
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_rejected_with(
+        r#"
+        fn bad(d: Slice<Slice<i64>>) -> i64 eff { mem } req d.len >= 1 {
+            let local: [i64; 2] = [7, 8];
+            let s = slice.from_array(local, 0, 2);
+            slice.set(d, 0, s);
+            ret 0;
+        }
+        "#,
+        "E_STACK_ESCAPE",
+    );
+
+    assert_rejected_with(
+        r#"
+        fn poison(a: [Slice<u8>; 1]) -> i64 {
+            a[0] = "abc";
+            ret 0;
+        }
+        fn bad() -> i64 eff { mem } {
+            let b: [u8; 4] = [0; 4];
+            let s0 = slice.from_array(b, 0, 4);
+            let a: [Slice<u8>; 1] = [s0];
+            let _ = poison(a);
+            let s = a[0];
+            if s.len > 0 { s[0] = 65; }
+            ret 0;
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    assert_rejected_with(
+        r#"
+        struct Q { s: Slice<u8> }
+        fn mk() -> Q {
+            let a: [Q; 1] = [Q { s: "abc" }];
+            ret a[0];
+        }
+        fn bad() -> i64 eff { mem } {
+            let s = mk().s;
+            if s.len > 0 { s[0] = 65; }
+            ret 0;
+        }
+        "#,
+        "E_VIEW_MUTATE",
+    );
+
+    let scalar_stack_ok = verify_src(
+        r#"
+        fn ok() -> i64 {
+            let a: [i64; 3] = [10, 20, 30];
+            let s = slice.from_array(a, 0, 3);
+            ret s[0];
+        }
+        "#,
+    );
+    assert!(
+        scalar_stack_ok.is_empty(),
+        "returning scalar element of stack-backed slice must NOT trigger E_STACK_ESCAPE: {:#?}",
+        scalar_stack_ok
+    );
+}

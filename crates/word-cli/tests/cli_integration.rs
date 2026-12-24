@@ -2647,3 +2647,52 @@ fn main() -> i64 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_gate_v7_capability_default_and_cache_invalidation_regressions() {
+    let dir = temp_dir("gate_v7_cap_default");
+    write_file(
+        &dir.join("Word.toml"),
+        "[workspace]\nmembers = [\"crates/dep\", \"crates/app\"]\n",
+    );
+    write_file(
+        &dir.join("crates/dep/Word.toml"),
+        "[crate]\nname = \"dep\"\nkind = \"lib\"\n",
+    );
+    write_file(
+        &dir.join("crates/dep/src/lib.word"),
+        r#"
+pub fn g() -> i64 eff { io } { io.println(777); ret 1; }
+pub struct P { a: i64 = g(), b: i64 }
+"#,
+    );
+    write_file(
+        &dir.join("crates/app/Word.toml"),
+        "[crate]\nname = \"app\"\nkind = \"bin\"\nallowed_effects = []\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::P
+fn main() -> i64 {
+    let p = P { b: 5 };
+    ret p.a;
+}
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_ne!(
+        code,
+        Some(0),
+        "dep struct field default with io effect MUST NOT escape app capability budget: {}{}",
+        out,
+        err
+    );
+    assert!(
+        out.contains("E_EFFECT_DENIED") || out.contains("E_CAP_BUDGET_EXCEEDED"),
+        "expected effect/cap diagnostic, got: {}{}",
+        out,
+        err
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -95,6 +95,14 @@ name = "word-hash"
 version = "2.2.0"
 dependencies = [
  "word-ast",
+ "word-hir",
+]
+
+[[package]]
+name = "word-hir"
+version = "0.1.0"
+dependencies = [
+ "word-ast",
 ]
 
 [[package]]
@@ -135,6 +143,7 @@ name = "word-mono"
 version = "3.0.0"
 dependencies = [
  "word-ast",
+ "word-hir",
 ]
 
 [[package]]
@@ -143,6 +152,7 @@ version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-hash",
+ "word-hir",
 ]
 
 [[package]]
@@ -155,6 +165,7 @@ version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-hash",
+ "word-hir",
  "word-ir",
  "word-mono",
  "word-smt",

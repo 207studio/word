@@ -881,11 +881,14 @@ struct TomlDoc {
     sections: BTreeMap<String, BTreeMap<String, (TomlValue, usize)>>,
 }
 
+const MAX_TOML_DEPTH: usize = 64;
+
 struct TomlParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     line: usize,
     file: Option<&'a str>,
+    depth: usize,
 }
 
 impl<'a> TomlParser<'a> {
@@ -895,6 +898,7 @@ impl<'a> TomlParser<'a> {
             pos: 0,
             line: 1,
             file,
+            depth: 0,
         }
     }
 
@@ -1116,15 +1120,29 @@ impl<'a> TomlParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<TomlValue, PkgError> {
+        if self.depth >= MAX_TOML_DEPTH {
+            return Err(self.err(
+                format!("TOML nesting depth exceeds limit ({})", MAX_TOML_DEPTH),
+                "simplify nested arrays/tables in Word.toml",
+            ));
+        }
+        self.depth += 1;
         self.advance(); // '['
         let mut items = Vec::new();
         loop {
             self.skip_ws_and_comments();
             if self.peek() == Some(b']') {
                 self.advance();
+                self.depth -= 1;
                 return Ok(TomlValue::Array(items));
             }
-            let val = self.parse_value()?;
+            let val = match self.parse_value() {
+                Ok(v) => v,
+                Err(e) => {
+                    self.depth -= 1;
+                    return Err(e);
+                }
+            };
             items.push(val);
             self.skip_ws_and_comments();
             match self.peek() {
@@ -1133,9 +1151,11 @@ impl<'a> TomlParser<'a> {
                 }
                 Some(b']') => {
                     self.advance();
+                    self.depth -= 1;
                     return Ok(TomlValue::Array(items));
                 }
                 _ => {
+                    self.depth -= 1;
                     return Err(self.err(
                         "expected ',' or ']' in array",
                         "separate array elements with commas and close with ']'",
@@ -1146,18 +1166,26 @@ impl<'a> TomlParser<'a> {
     }
 
     fn parse_inline_table(&mut self) -> Result<TomlValue, PkgError> {
+        if self.depth >= MAX_TOML_DEPTH {
+            return Err(self.err(
+                format!("TOML nesting depth exceeds limit ({})", MAX_TOML_DEPTH),
+                "simplify nested arrays/tables in Word.toml",
+            ));
+        }
+        self.depth += 1;
         self.advance(); // '{'
-        let mut tbl = BTreeMap::new();
-        loop {
-            self.skip_inline_ws();
-            if self.peek() == Some(b'}') {
-                self.advance();
-                return Ok(TomlValue::InlineTable(tbl));
-            }
-            let key = self.parse_key()?;
-            self.skip_inline_ws();
-            if self.advance() != Some(b'=') {
-                return Err(self.err(
+        let res = (|| {
+            let mut tbl = BTreeMap::new();
+            loop {
+                self.skip_inline_ws();
+                if self.peek() == Some(b'}') {
+                    self.advance();
+                    return Ok(TomlValue::InlineTable(tbl));
+                }
+                let key = self.parse_key()?;
+                self.skip_inline_ws();
+                if self.advance() != Some(b'=') {
+                    return Err(self.err(
                     format!("expected '=' after key '{}' in inline table", key),
                     "use `{ path = \"../crate\" }`",
                 ));
@@ -1185,7 +1213,10 @@ impl<'a> TomlParser<'a> {
                     ));
                 }
             }
-        }
+            }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_doc(&mut self) -> Result<TomlDoc, PkgError> {

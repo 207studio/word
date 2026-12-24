@@ -437,6 +437,8 @@ fn verify_single_crate(
     let mut modular_verified = BTreeSet::new();
     if rc.own_program.functions.iter().any(|f| !f.type_params.is_empty())
         || rc.own_program.structs.iter().any(|s| !s.type_params.is_empty())
+        || rc.own_program.enums.iter().any(|e| !e.type_params.is_empty())
+        || rc.own_program.drops.iter().any(|d| !d.type_params.is_empty())
         || !rc.own_program.iface_impls.is_empty()
         || !rc.own_program.ifaces.is_empty()
     {
@@ -503,8 +505,8 @@ fn verify_single_crate(
         .diagnostics
         .into_iter()
         .filter(|d| {
-            d.crate_name.is_empty()
-                || d.crate_name == rc.name
+            d.owner_crate.is_empty()
+                || d.owner_crate == rc.name
                 || d.code == "E_IFACE_DUPLICATE_IMPL"
                 || program
                     .functions
@@ -2309,12 +2311,17 @@ fn cmd_ws_audit(args: &[String]) {
         combined
             .type_aliases
             .extend(rc.own_program.type_aliases.clone());
+        combined.ifaces.extend(rc.own_program.ifaces.clone());
+        combined
+            .iface_impls
+            .extend(rc.own_program.iface_impls.clone());
         combined.functions.extend(rc.own_program.functions.clone());
         combined.drops.extend(rc.own_program.drops.clone());
         combined
             .extern_fns
             .extend(rc.own_program.extern_fns.clone());
     }
+    let _ = word_ast::resolve_surface(&mut combined);
 
     let report = audit_program_effects_sealed(&combined, &budgets, &sealed_sets(&ws));
     let raw_mem_crates: Vec<&str> = report.raw_mem_crates.iter().map(String::as_str).collect();

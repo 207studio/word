@@ -456,14 +456,12 @@ impl<'a> Verifier<'a> {
                         format!("guard index with `0 <= idx && idx < {}.len`", args[0].to_source()),
                     );
                 }
-                let r = st.fresh("slice_load");
                 let ret_ty = match callee {
                     "slice.load_u8" => Type::U8,
                     "slice.load_i64" => Type::I64,
                     _ => elem_ty,
                 };
-                self.assume_range_for_type(st, &ret_ty, &r);
-                ExprInfo::with_lin(LinExpr::var(r), ret_ty)
+                self.load_element_info(&arg_infos[0], ret_ty, st, "slice_load")
             }
             "slice.store_u8" | "slice.store_i64" | "slice.set" => {
                 // Requires `eff { mem }` (NOT `raw_mem`!) and mutable (non-view) slice!
@@ -571,6 +569,7 @@ impl<'a> Verifier<'a> {
                     );
                 }
                 self.check_flow(f, st, &elem_ty, &arg_infos[2], &args[2], &args[2].span);
+                self.check_slice_element_store(f, &args[0].to_source(), &elem_ty, &arg_infos[2], span);
                 ExprInfo::with_lin(LinExpr::constant(0), Type::Unit)
             }
             _ => {

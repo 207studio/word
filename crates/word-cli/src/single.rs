@@ -79,6 +79,8 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
     let mut modular_verified = std::collections::BTreeSet::new();
     if program.functions.iter().any(|f| !f.type_params.is_empty())
         || program.structs.iter().any(|s| !s.type_params.is_empty())
+        || program.enums.iter().any(|e| !e.type_params.is_empty())
+        || program.drops.iter().any(|d| !d.type_params.is_empty())
         || !program.iface_impls.is_empty()
         || !program.ifaces.is_empty()
     {

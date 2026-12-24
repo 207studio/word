@@ -27,6 +27,7 @@ pub struct Diagnostic {
     pub code: &'static str,
     pub cause: DiagCause,
     pub crate_name: String,
+    pub owner_crate: String,
     pub file: String,
     pub function: String,
     pub line: usize,

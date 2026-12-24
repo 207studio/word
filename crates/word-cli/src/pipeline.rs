@@ -47,6 +47,7 @@ pub fn monomorphize(
             code,
             cause: word_verify::DiagCause::Semantic,
             crate_name: crate_name.to_string(),
+            owner_crate: crate_name.to_string(),
             file: file.to_string(),
             function: String::new(),
             line,

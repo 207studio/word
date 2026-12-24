@@ -1053,7 +1053,7 @@ impl<'a> Verifier<'a> {
                 let arr_info = self.verify_expr_info(f, arr_expr, st);
                 let idx_info = self.verify_expr_info(f, idx_expr, st);
                 self.require_numeric(f, &idx_info, idx_expr);
-                match arr_info.ty {
+                match arr_info.ty.clone() {
                     Some(Type::Array(elem_ty, n)) => {
                         if let Some(idx_e) = idx_info.lin {
                             let bounds_goal = Formula::And(vec![
@@ -1083,48 +1083,7 @@ impl<'a> Verifier<'a> {
                                 "mask or guard index with a decidable linear bound".to_string(),
                             );
                         }
-                        let elem = st.fresh("elem");
-                        self.assume_range_for_type(st, &elem_ty, &elem);
-                        let slice_len = if matches!(*elem_ty, Type::Slice(_)) {
-                            let l = st.fresh("arr_elem_slice_len");
-                            st.assume_slice_len_range(&l);
-                            Some(LinExpr::var(l))
-                        } else {
-                            None
-                        };
-                        let mut ro_struct_fields = BTreeSet::new();
-                        let mut stack_struct_fields = BTreeSet::new();
-                        match elem_ty.as_ref() {
-                            Type::Struct(sub) => {
-                                if arr_info.is_view {
-                                    self.collect_all_struct_slice_fields_generic(sub, &[], "", &mut ro_struct_fields);
-                                }
-                                if arr_info.is_stack_slice {
-                                    self.collect_all_struct_slice_fields_generic(sub, &[], "", &mut stack_struct_fields);
-                                }
-                            }
-                            Type::Generic { name: sub, args } if self.structs.contains_key(sub) => {
-                                if arr_info.is_view {
-                                    self.collect_all_struct_slice_fields_generic(sub, args, "", &mut ro_struct_fields);
-                                }
-                                if arr_info.is_stack_slice {
-                                    self.collect_all_struct_slice_fields_generic(sub, args, "", &mut stack_struct_fields);
-                                }
-                            }
-                            _ => {}
-                        }
-                        ExprInfo {
-                            lin: Some(LinExpr::var(elem)),
-                            ty: Some(*elem_ty),
-                            slice_len,
-                            is_view: arr_info.is_view,
-                            ro_struct_fields,
-                            buf_origins: arr_info.buf_origins,
-                            is_freed_slice: arr_info.is_freed_slice,
-                            is_stack_slice: arr_info.is_stack_slice,
-                            stack_struct_fields,
-                            ..ExprInfo::none()
-                        }
+                        self.load_element_info(&arr_info, *elem_ty, st, "elem")
                     }
                     Some(Type::Slice(elem_ty)) => {
                         if arr_info.is_freed_slice {
@@ -1141,7 +1100,7 @@ impl<'a> Verifier<'a> {
                                 format!("do not index `{}` after freeing its backing buffer", arr_expr.to_source()),
                             );
                         }
-                        if let (Some(idx_e), Some(slen)) = (idx_info.lin, arr_info.slice_len) {
+                        if let (Some(idx_e), Some(slen)) = (idx_info.lin, arr_info.slice_len.clone()) {
                             let bounds_goal = Formula::And(vec![
                                 Formula::ge(idx_e.clone(), LinExpr::constant(0)),
                                 Formula::lt(idx_e, slen),
@@ -1169,48 +1128,7 @@ impl<'a> Verifier<'a> {
                                 format!("guard index with `0 <= idx && idx < {}.len`", arr_expr.to_source()),
                             );
                         }
-                        let elem = st.fresh("slice_elem");
-                        self.assume_range_for_type(st, &elem_ty, &elem);
-                        let slice_len = if matches!(*elem_ty, Type::Slice(_)) {
-                            let l = st.fresh("nested_slice_len");
-                            st.assume_slice_len_range(&l);
-                            Some(LinExpr::var(l))
-                        } else {
-                            None
-                        };
-                        let mut ro_struct_fields = BTreeSet::new();
-                        let mut stack_struct_fields = BTreeSet::new();
-                        match elem_ty.as_ref() {
-                            Type::Struct(sub) => {
-                                if arr_info.is_view {
-                                    self.collect_all_struct_slice_fields_generic(sub, &[], "", &mut ro_struct_fields);
-                                }
-                                if arr_info.is_stack_slice {
-                                    self.collect_all_struct_slice_fields_generic(sub, &[], "", &mut stack_struct_fields);
-                                }
-                            }
-                            Type::Generic { name: sub, args } if self.structs.contains_key(sub) => {
-                                if arr_info.is_view {
-                                    self.collect_all_struct_slice_fields_generic(sub, args, "", &mut ro_struct_fields);
-                                }
-                                if arr_info.is_stack_slice {
-                                    self.collect_all_struct_slice_fields_generic(sub, args, "", &mut stack_struct_fields);
-                                }
-                            }
-                            _ => {}
-                        }
-                        ExprInfo {
-                            lin: Some(LinExpr::var(elem)),
-                            ty: Some(*elem_ty),
-                            slice_len,
-                            is_view: arr_info.is_view,
-                            ro_struct_fields,
-                            buf_origins: arr_info.buf_origins,
-                            is_freed_slice: arr_info.is_freed_slice,
-                            is_stack_slice: arr_info.is_stack_slice,
-                            stack_struct_fields,
-                            ..ExprInfo::none()
-                        }
+                        self.load_element_info(&arr_info, *elem_ty, st, "slice_elem")
                     }
                     _ => {
                         self.type_mismatch(f, &expr.span, format!("`{}` cannot be indexed", arr_expr.to_source()));
@@ -2190,11 +2108,18 @@ impl<'a> Verifier<'a> {
                     .or_else(|| self.iface_method_sig_for_fn(f, callee, type_args));
 
                 if let Some(sig) = resolved_sig {
-                    // Cross-crate visibility check (only when both caller & callee belong to named crates)
+                    let is_mono_pub_iface_dispatch = f.mono_origin.is_some()
+                        && self.program.iface_impls.iter().any(|imp| {
+                            imp.method_fns.iter().any(|(_, m)| m == &sig.name)
+                                && self
+                                    .find_iface_decl(&imp.iface_name)
+                                    .is_some_and(|i| i.is_pub)
+                        });
                     if !f.crate_name.is_empty()
                         && !sig.crate_name.is_empty()
                         && f.crate_name != sig.crate_name
                         && !sig.is_pub
+                        && !is_mono_pub_iface_dispatch
                     {
                         self.emit_fn_diag(
                             f,
@@ -2245,6 +2170,7 @@ impl<'a> Verifier<'a> {
 
                     let mut seen_struct_args: Vec<(String, bool)> = Vec::new();
                     let mut mutated_struct_args: Vec<(String, String, String, Vec<Type>, usize)> = Vec::new();
+                    let mut mutated_container_args: Vec<(Option<String>, usize, Type, Span)> = Vec::new();
                     let mut mutated_tp_args: Vec<(String, String)> = Vec::new();
                     let mut any_view_slice_arg = false;
                     let mut any_view_struct_arg = false;
@@ -2322,6 +2248,9 @@ impl<'a> Verifier<'a> {
                             }
                             if let Some(slen) = arg_slen {
                                 subst.insert(format!("{}.len", param.name), slen);
+                            }
+                            if param.ownership != Ownership::View {
+                                mutated_container_args.push((field_path(arg), i, p_ty.clone(), arg.span));
                             }
                         }
                         if let Some((sname, sargs)) = match &p_ty {
@@ -2432,6 +2361,9 @@ impl<'a> Verifier<'a> {
                         if matches!(&p_ty, Type::Enum(_) | Type::Array(_, _) | Type::NamedArray(_, _))
                             || self.is_generic_enum(&p_ty)
                         {
+                            if param.ownership != Ownership::View {
+                                mutated_container_args.push((field_path(arg), i, p_ty.clone(), arg.span));
+                            }
                             if arg_infos[i].is_view {
                                 any_view_enum_arg = true;
                                 if param.ownership != Ownership::View {
@@ -2700,6 +2632,7 @@ impl<'a> Verifier<'a> {
                     let is_projection = sig.ret_ownership != Ownership::Copy;
                     if is_projection {
                         mutated_struct_args.clear();
+                        mutated_container_args.clear();
                         mutated_tp_args.clear();
                         inout_args.clear();
                     }
@@ -2744,6 +2677,51 @@ impl<'a> Verifier<'a> {
                                         "do not store stack-backed slices into caller parameters; use a caller-provided slice or heap buffer".to_string(),
                                     );
                                 }
+                            }
+                        }
+                    }
+
+                    for (av_opt, param_idx, p_ty, aspan) in mutated_container_args {
+                        let writes_ro = self
+                            .hir_summaries
+                            .by_key
+                            .get(&callee_key)
+                            .and_then(|s| s.param_ro_writes.get(&param_idx))
+                            .is_some_and(|w| !matches!(w, word_hir::RoWrite::None));
+                        if writes_ro {
+                            if let Some(ref av) = av_opt {
+                                st.ro_enum_vars.insert(av.clone());
+                                if av.contains('.') {
+                                    st.view_fields.insert(av.clone());
+                                }
+                            }
+                        }
+                        let can_store_slice = match &p_ty {
+                            Type::Slice(elem) => self.ty_can_carry_slice(elem),
+                            other => self.ty_can_carry_slice(other),
+                        };
+                        if any_stack_arg && can_store_slice {
+                            let mut must_reject_escape = matches!(p_ty, Type::Slice(_));
+                            if let Some(ref av) = av_opt {
+                                st.stack_slices.insert(av.clone());
+                                let root = av.split('.').next().unwrap_or(av);
+                                if f.params.iter().any(|p| p.name == root) {
+                                    must_reject_escape = true;
+                                }
+                            }
+                            if must_reject_escape {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_STACK_ESCAPE",
+                                    &aspan,
+                                    format!(
+                                        "stack escape: passing a local stack-backed slice alongside mutable container parameter #{} of `{}` may escape this stack frame",
+                                        param_idx, callee
+                                    ),
+                                    Some("stack-backed slice does not escape via container parameter mutation".to_string()),
+                                    None,
+                                    "do not store stack-backed slices into caller parameters or heap slices; use a caller-provided slice or heap buffer".to_string(),
+                                );
                             }
                         }
                     }
@@ -3289,6 +3267,175 @@ impl<'a> Verifier<'a> {
         members
             .iter()
             .any(|m| self.drop_info.needs_drop(m) && self.drop_may_free(m, depth + 1))
+    }
+
+    pub(crate) fn ty_can_carry_slice(&self, ty: &Type) -> bool {
+        let mut visiting = BTreeSet::new();
+        self.ty_can_carry_slice_rec(ty, &mut visiting)
+    }
+
+    fn ty_can_carry_slice_rec(&self, ty: &Type, visiting: &mut BTreeSet<String>) -> bool {
+        match ty {
+            Type::Slice(_) | Type::TypeParam(_) => true,
+            Type::Array(e, _) | Type::NamedArray(e, _) => self.ty_can_carry_slice_rec(e, visiting),
+            Type::Struct(name) => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                self.structs.get(name).is_some_and(|fs| {
+                    fs.iter()
+                        .any(|(_, ft, _)| self.ty_can_carry_slice_rec(ft, visiting))
+                })
+            }
+            Type::Enum(name) => {
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                self.enums.get(name).is_some_and(|vs| {
+                    vs.values().any(|v| {
+                        v.payload
+                            .as_ref()
+                            .is_some_and(|pt| self.ty_can_carry_slice_rec(pt, visiting))
+                    })
+                })
+            }
+            Type::Generic { name, args } => {
+                if args.iter().any(|a| self.ty_can_carry_slice_rec(a, visiting)) {
+                    return true;
+                }
+                if !visiting.insert(ty.display()) {
+                    return false;
+                }
+                if let Some(fs) = self.structs.get(name) {
+                    return fs
+                        .iter()
+                        .any(|(_, ft, _)| self.ty_can_carry_slice_rec(ft, visiting));
+                }
+                if let Some(vs) = self.enums.get(name) {
+                    return vs.values().any(|v| {
+                        v.payload
+                            .as_ref()
+                            .is_some_and(|pt| self.ty_can_carry_slice_rec(pt, visiting))
+                    });
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn load_element_info(
+        &self,
+        container_info: &ExprInfo,
+        elem_ty: Type,
+        st: &mut crate::state::VerifyState,
+        tag: &str,
+    ) -> ExprInfo {
+        let elem = st.fresh(tag);
+        self.assume_range_for_type(st, &elem_ty, &elem);
+        let slice_len = if matches!(elem_ty, Type::Slice(_)) {
+            let l = st.fresh("nested_slice_len");
+            st.assume_slice_len_range(&l);
+            Some(LinExpr::var(l))
+        } else {
+            None
+        };
+        if !self.ty_can_carry_slice(&elem_ty) {
+            return ExprInfo {
+                lin: Some(LinExpr::var(elem)),
+                ty: Some(elem_ty),
+                slice_len,
+                ..ExprInfo::none()
+            };
+        }
+        let mut ro_struct_fields = BTreeSet::new();
+        let mut stack_struct_fields = BTreeSet::new();
+        match &elem_ty {
+            Type::Struct(sub) => {
+                if container_info.is_view {
+                    self.collect_all_struct_slice_fields_generic(sub, &[], "", &mut ro_struct_fields);
+                }
+                if container_info.is_stack_slice {
+                    self.collect_all_struct_slice_fields_generic(sub, &[], "", &mut stack_struct_fields);
+                }
+            }
+            Type::Generic { name: sub, args } if self.structs.contains_key(sub) => {
+                if container_info.is_view {
+                    self.collect_all_struct_slice_fields_generic(sub, args, "", &mut ro_struct_fields);
+                }
+                if container_info.is_stack_slice {
+                    self.collect_all_struct_slice_fields_generic(sub, args, "", &mut stack_struct_fields);
+                }
+            }
+            _ => {}
+        }
+        ExprInfo {
+            lin: Some(LinExpr::var(elem)),
+            ty: Some(elem_ty),
+            slice_len,
+            is_view: container_info.is_view,
+            ro_struct_fields,
+            buf_origins: container_info.buf_origins.clone(),
+            is_freed_slice: container_info.is_freed_slice,
+            is_stack_slice: container_info.is_stack_slice,
+            stack_struct_fields,
+            ..ExprInfo::none()
+        }
+    }
+
+    pub(crate) fn check_slice_element_store(
+        &mut self,
+        f: &FnDecl,
+        target_desc: &str,
+        elem_ty: &Type,
+        val_info: &ExprInfo,
+        span: &Span,
+    ) {
+        if !self.ty_can_carry_slice(elem_ty) {
+            return;
+        }
+        if val_info.is_view || !val_info.ro_struct_fields.is_empty() {
+            self.emit_fn_diag(
+                f,
+                "E_VIEW_MUTATE",
+                span,
+                format!(
+                    "cannot store read-only `view`/`.rodata` slice into mutable slice `{}`",
+                    target_desc
+                ),
+                Some(format!("mutable element stored into `{}`", target_desc)),
+                None,
+                "store a mutable heap-backed slice instead of a read-only `view` or string literal".to_string(),
+            );
+        }
+        if val_info.is_freed_slice {
+            self.emit_fn_diag(
+                f,
+                "E_USE_AFTER_FREE",
+                span,
+                format!(
+                    "use-after-free: cannot store freed slice into `{}`",
+                    target_desc
+                ),
+                Some("stored slice backing buffer live".to_string()),
+                None,
+                "do not store a slice after freeing its backing buffer".to_string(),
+            );
+        }
+        if val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty() {
+            self.emit_fn_diag(
+                f,
+                "E_STACK_ESCAPE",
+                span,
+                format!(
+                    "stack escape: cannot store local stack-backed slice into slice `{}`",
+                    target_desc
+                ),
+                Some("stack-backed slice does not escape via slice write".to_string()),
+                None,
+                "use a caller-provided slice or heap buffer instead of `slice.from_array`".to_string(),
+            );
+        }
     }
 }
 

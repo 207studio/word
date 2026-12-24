@@ -5,3 +5,4 @@ edition = "2021"
 
 [dependencies]
 word-ast = { path = "../word-ast" }
+word-hir = { path = "../word-hir" }

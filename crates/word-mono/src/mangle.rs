@@ -13,7 +13,7 @@ pub(crate) fn mangle_type(ty: &Type, consts: &HashMap<String, i64>) -> String {
         Type::Slice(elem) => format!("slice_{}", mangle_type(elem, consts)),
         Type::Struct(name) | Type::Enum(name) => name.replace("::", "__"),
         Type::Resource { name, state } => format!("res_{}_{}", name.replace("::", "__"), state),
-        Type::Generic { name, args } => mangle_instance(name, args, consts),
+        Type::Generic { name, args } => mangle_instance(&name.replace("::", "__"), args, consts),
         Type::Unit => "unit".to_string(),
         _ => ty.display(),
     }

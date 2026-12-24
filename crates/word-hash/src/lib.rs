@@ -10,7 +10,7 @@ use word_ast::ast::*;
 
 /// Schema / verifier version baked into every v2 Merkle digest so soundness upgrades
 /// cleanly invalidate stale proof certificates.
-pub const SCHEMA_VERSION: &str = "word-v3.4";
+pub const SCHEMA_VERSION: &str = "word-v4.0";
 /// Domain separation tag for public ABI / contract digests.
 pub const DOMAIN_ABI_V2: &str = "WORD_ABI_V2";
 /// Domain separation tag for full proof-unit digests.
@@ -239,6 +239,8 @@ pub fn contract_hash(f: &FnDecl) -> String {
     hash_strs(&mut h, &f.type_params);
     hash_type_bounds(&mut h, &f.type_bounds);
     hash_opt_str(&mut h, f.mono_origin.as_deref());
+    hash_opt_str(&mut h, f.method_of.as_deref());
+    hash_opt_str(&mut h, f.method_name.as_deref());
     h.write_bool(f.is_extern_c);
 
     let env = hash_params(&mut h, &f.params);
@@ -952,10 +954,11 @@ fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &mut SymbolR
         }
         ExprKind::MethodCall {
             receiver,
+            method,
             args,
             type_args,
-            ..
         } => {
+            refs.callees.insert(method.clone());
             collect_expr_refs(receiver, env, refs);
             for ty in type_args {
                 collect_type_refs(ty, refs);
@@ -1120,6 +1123,7 @@ pub struct ProgramIndex<'a> {
     alias_map: BTreeMap<String, Vec<&'a TypeAlias>>,
     iface_map: BTreeMap<String, Vec<&'a IfaceDecl>>,
     iface_impls: Vec<&'a IfaceImplDecl>,
+    summaries: word_hir::SummaryStore,
 }
 
 impl<'a> ProgramIndex<'a> {
@@ -1273,6 +1277,7 @@ impl<'a> ProgramIndex<'a> {
                 .then_with(|| a.method_fns.cmp(&b.method_fns))
         });
 
+        let summaries = word_hir::compute_summaries(prog);
         Self {
             fn_by_name,
             extern_by_name,
@@ -1284,6 +1289,7 @@ impl<'a> ProgramIndex<'a> {
             alias_map,
             iface_map,
             iface_impls,
+            summaries,
         }
     }
 
@@ -1464,8 +1470,15 @@ impl<'a> ProgramIndex<'a> {
                 h.write_tag("callee_contract");
                 h.write_str(callee);
                 h.write_u64(matches.len() as u64);
-                for (_, ch) in matches {
+                for (cf, ch) in matches {
                     h.write_str(ch);
+                    if closure == Closure::Proof {
+                        let key = word_hir::canonical_key(&cf.crate_name, &cf.name);
+                        if let Some(sum) = self.summaries.by_key.get(&key) {
+                            h.write_tag("callee_summary");
+                            h.write_bytes(&sum.canonical_bytes());
+                        }
+                    }
                 }
             } else if self.extern_by_name.contains_key(callee) {
                 continue;
@@ -1604,6 +1617,18 @@ impl<'a> ProgramIndex<'a> {
             hash_stmt(&mut h, stmt, &mut env, &mut next_local, &mut refs);
         }
 
+        h.write_tag("SELF_SCC");
+        let self_key = word_hir::canonical_key(&f.crate_name, &f.name);
+        if let Some(sum) = self.summaries.by_key.get(&self_key) {
+            h.write_bool(sum.in_recursive_scc);
+            h.write_u64(sum.scc_members.len() as u64);
+            for m in &sum.scc_members {
+                h.write_str(m);
+            }
+        } else {
+            h.write_bool(false);
+        }
+
         h.write_tag("context:program");
         self.expand_and_hash(&mut h, &mut refs, Closure::Proof);
         h.finish_hex()
@@ -1631,11 +1656,6 @@ impl<'a> ProgramIndex<'a> {
         h.write_str(&self.proof_unit_hash(f));
         h.finish_hex()
     }
-}
-
-fn hash_program_context(prog: &Program, h: &mut DomainHasher, refs: &mut SymbolRefs) {
-    h.write_tag("context:program");
-    expand_and_hash_symbol_refs(prog, h, refs, Closure::Proof);
 }
 
 fn expand_and_hash_symbol_refs(
@@ -1676,6 +1696,9 @@ where
 ///
 /// Accepts `&Program` (recommended v2) or `&HashMap<String, String>` (backward compatible).
 pub fn proof_unit_hash<C: ProofUnitContext + ?Sized>(f: &FnDecl, prog: &C) -> String {
+    if let sealed::ContextRef::Program(p) = prog.as_context() {
+        return ProgramIndex::new(p).proof_unit_hash(f);
+    }
     let mut h = DomainHasher::new(DOMAIN_PROOF_V2);
     h.write_tag("PROOF_UNIT");
     h.write_str(&f.crate_name);
@@ -1698,7 +1721,7 @@ pub fn proof_unit_hash<C: ProofUnitContext + ?Sized>(f: &FnDecl, prog: &C) -> St
     }
 
     match prog.as_context() {
-        sealed::ContextRef::Program(p) => hash_program_context(p, &mut h, &mut refs),
+        sealed::ContextRef::Program(_) => unreachable!(),
         sealed::ContextRef::HashMap(m) => {
             hash_contract_map_context(|k| m.get(k).map(String::as_str), &mut h, &refs)
         }
@@ -2081,8 +2104,8 @@ fn hash_expr(h: &mut DomainHasher, e: &Expr, env: &HashMap<String, String>) {
             h.write_tag("expr:if_expr");
             hash_expr(h, cond, env);
             let mut refs = SymbolRefs::default();
+            let mut next = next_fresh_local_id(env);
             let mut env2 = env.clone();
-            let mut next = 0usize;
             h.write_u64(then_body.len() as u64);
             for s in then_body {
                 hash_stmt(h, s, &mut env2, &mut next, &mut refs);
@@ -2097,7 +2120,7 @@ fn hash_expr(h: &mut DomainHasher, e: &Expr, env: &HashMap<String, String>) {
             h.write_tag("expr:match_expr");
             hash_expr(h, scrutinee, env);
             let mut refs = SymbolRefs::default();
-            let mut next = 0usize;
+            let mut next = next_fresh_local_id(env);
             h.write_u64(arms.len() as u64);
             for a in arms {
                 if let Some(p) = &a.pattern {
@@ -2107,6 +2130,14 @@ fn hash_expr(h: &mut DomainHasher, e: &Expr, env: &HashMap<String, String>) {
                     h.write_bool(false);
                 }
                 let mut env2 = env.clone();
+                if let Some(bind) = &a.binding {
+                    h.write_bool(true);
+                    let sym = format!("$l{}", next);
+                    next += 1;
+                    env2.insert(bind.clone(), sym);
+                } else {
+                    h.write_bool(false);
+                }
                 h.write_u64(a.body.len() as u64);
                 for s in &a.body {
                     hash_stmt(h, s, &mut env2, &mut next, &mut refs);
@@ -2114,6 +2145,18 @@ fn hash_expr(h: &mut DomainHasher, e: &Expr, env: &HashMap<String, String>) {
             }
         }
     }
+}
+
+fn next_fresh_local_id(env: &HashMap<String, String>) -> usize {
+    let mut max_id = 0usize;
+    for sym in env.values() {
+        if let Some(rest) = sym.strip_prefix("$l") {
+            if let Ok(n) = rest.parse::<usize>() {
+                max_id = max_id.max(n + 1);
+            }
+        }
+    }
+    max_id
 }
 
 /// Returns the sorted, deduplicated list of callees invoked in `f`'s body.
@@ -4424,6 +4467,53 @@ mod phase2_tests {
         assert_ne!(
             abi(&impl_src("")),
             abi(&impl_src("impl Ord for i64 { fn cmp(view self, view o: i64) -> i64 { ret 0; } }"))
+        );
+    }
+
+    #[test]
+    fn gate_v7_callee_summary_and_ifexpr_local_hash_invalidation() {
+        let p_ro1 = parse(
+            "fn g(a: Slice<u8>) -> Slice<u8> { ret a; }\n\
+             fn main(a: Slice<u8>) -> i64 { let s = g(a); ret s.len; }",
+        );
+        let p_ro2 = parse(
+            "fn g(a: Slice<u8>) -> Slice<u8> { ret \"abcdef\"; }\n\
+             fn main(a: Slice<u8>) -> i64 { let s = g(a); ret s.len; }",
+        );
+        assert_ne!(
+            proof_unit_hash(&p_ro1.functions[1], &p_ro1),
+            proof_unit_hash(&p_ro2.functions[1], &p_ro2),
+            "callee returning rodata must invalidate caller proof hash"
+        );
+
+        let p_rec1 = parse(
+            "fn g(n: i64) -> i64 { ret 0; }\n\
+             fn f(n: i64) -> i64 { ret g(n); }",
+        );
+        let p_rec2 = parse(
+            "fn g(n: i64) -> i64 { ret f(n); }\n\
+             fn f(n: i64) -> i64 { ret g(n); }",
+        );
+        assert_ne!(
+            proof_unit_hash(&p_rec1.functions[1], &p_rec1),
+            proof_unit_hash(&p_rec2.functions[1], &p_rec2),
+            "callee forming mutual recursion SCC must invalidate caller proof hash"
+        );
+
+        let p_if1 = Parser::new(
+            word_ast::lexer::tokenize("fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; y } else { 0 }; }").unwrap(),
+        )
+        .parse_program_raw()
+        .unwrap();
+        let p_if2 = Parser::new(
+            word_ast::lexer::tokenize("fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; a } else { 0 }; }").unwrap(),
+        )
+        .parse_program_raw()
+        .unwrap();
+        assert_ne!(
+            proof_unit_hash(&p_if1.functions[0], &p_if1),
+            proof_unit_hash(&p_if2.functions[0], &p_if2),
+            "IfExpr inner local must not collide with outer local $l0"
         );
     }
 }

@@ -762,6 +762,36 @@ pub fn run_parallel_op(
         // Immediately re-verify the merged file with WORD's SMT verifier!
         match load_program_with_imports(out_file) {
             Ok((mp, sm)) => {
+                let mut cache = ProofCache::load(".wordcache");
+                if mp.functions.iter().any(|f| !f.type_params.is_empty())
+                    || mp.structs.iter().any(|s| !s.type_params.is_empty())
+                    || mp.enums.iter().any(|e| !e.type_params.is_empty())
+                    || mp.drops.iter().any(|d| !d.type_params.is_empty())
+                    || !mp.iface_impls.is_empty()
+                    || !mp.ifaces.is_empty()
+                {
+                    let mut raw_resolved = mp.clone();
+                    if word_ast::resolve_surface(&mut raw_resolved).is_ok() {
+                        let (_, mod_rep) = Verifier::new(&raw_resolved)
+                            .with_sourcemap(&sm)
+                            .verify_modular_generics(&mut cache, false);
+                        if !mod_rep.diagnostics.is_empty() {
+                            if agent_fmt {
+                                let diags: Vec<String> =
+                                    mod_rep.diagnostics.iter().map(diag_to_json).collect();
+                                println!(
+                                    "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"diagnostics\": [{}]}}",
+                                    diags.join(", ")
+                                );
+                            } else {
+                                for d in &mod_rep.diagnostics {
+                                    emit_human_diag(d);
+                                }
+                            }
+                            process::exit(1);
+                        }
+                    }
+                }
                 let mp = match pipeline::monomorphize(&mp, pipeline::diag_file(&mp, out_file), "") {
                     Ok(p) => p,
                     Err(d) => {
@@ -776,7 +806,6 @@ pub fn run_parallel_op(
                         process::exit(1);
                     }
                 };
-                let mut cache = ProofCache::load(".wordcache");
                 let mut v = Verifier::new(&mp).with_sourcemap(&sm);
                 let rep = v.verify_program(&mut cache, false);
                 if !rep.diagnostics.is_empty() {

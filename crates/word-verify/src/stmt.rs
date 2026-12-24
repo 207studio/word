@@ -1727,20 +1727,7 @@ impl<'a> Verifier<'a> {
                             );
                         }
                         self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
-                        if val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty() {
-                            self.emit_fn_diag(
-                                f,
-                                "E_STACK_ESCAPE",
-                                &stmt.span,
-                                format!(
-                                    "stack escape: cannot store local stack-backed slice into slice `{}`",
-                                    array
-                                ),
-                                Some("stack-backed slice does not escape via slice write".to_string()),
-                                None,
-                                "use a caller-provided slice or heap buffer instead of `slice.from_array`".to_string(),
-                            );
-                        }
+                        self.check_slice_element_store(f, array, &elem_ty, &val_info, &stmt.span);
                     }
                     Some(_) => self.type_mismatch(f, &stmt.span, format!("`{}` cannot be indexed", array)),
                     None => {}

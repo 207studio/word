@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/word-ast",
+    "crates/word-hir",
     "crates/word-smt",
     "crates/word-mono",
     "crates/word-hash",

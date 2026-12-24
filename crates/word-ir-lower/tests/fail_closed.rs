@@ -45,7 +45,7 @@ fn value_match_arm_without_a_value_is_rejected() {
         "if c { 5 }",
         "if c { 5 } else { }",
         "if c { 5 } else { let y: i64 = 6; }",
-        "match x { 1 => 5, _ => 6 }",
+        "match x { 1 => { }, _ => 6 }",
         "while x < 0 { break; }",
         "let y: i64 = 3;",
         "",
@@ -53,10 +53,11 @@ fn value_match_arm_without_a_value_is_rejected() {
     ] {
         rejects(&arm(body), "E_TYPE_MISMATCH");
     }
-    rejects(
-        "enum P { A, B } fn main() -> i64 { let c: bool = true; let p: P = P::A; \
-         let r = match p { P::A => { if c { 5 } else { 6 } }, P::B => 0 }; ret r; }",
-        "annotate",
+    assert_eq!(run(&arm("match x { 1 => 5, _ => 6 }")), 5);
+    assert_eq!(
+        run("enum P { A, B } fn main() -> i64 { let c: bool = true; let p: P = P::A; \
+             let r: i64 = match p { P::A => { if c { 5 } else { 6 } }, P::B => 0 }; ret r; }"),
+        5
     );
 }
 
@@ -133,13 +134,17 @@ fn falling_off_a_value_function_is_rejected() {
         "if c { ret 1; }",
         "match x { 1 => { ret 1; } }",
         "while c { ret 1; }",
-        "ret match x { 1 => { if c { 5 } else { 6 } }, _ => 0 };",
+        "ret match x { 1 => { if c { 5 } }, _ => 0 };",
     ] {
         let src = format!(
             "fn f(c: bool, x: i64) -> i64 {{ {body} }} fn main() -> i64 {{ ret f(true, 1); }}"
         );
         rejects(&src, "E_MISSING_RETURN");
     }
+    assert_eq!(
+        run("fn f(c: bool, x: i64) -> i64 { ret match x { 1 => { if c { 5 } else { 6 } }, _ => 0 }; } fn main() -> i64 { ret f(true, 1); }"),
+        5
+    );
 }
 
 #[test]

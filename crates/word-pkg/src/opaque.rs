@@ -207,8 +207,16 @@ impl<'a> Env<'a> {
             .is_some_and(|s| s.is_opaque && s.crate_name != self.crate_name)
     }
 
-    /// First foreign opaque struct contained by value in `ty`.
     fn mentions_foreign_opaque(&self, ty: &Type) -> Option<String> {
+        let mut visiting = BTreeSet::new();
+        self.mentions_foreign_opaque_rec(ty, &mut visiting)
+    }
+
+    fn mentions_foreign_opaque_rec(
+        &self,
+        ty: &Type,
+        visiting: &mut BTreeSet<String>,
+    ) -> Option<String> {
         let ty = self.expand(ty);
         if let Some(name) = head(&ty) {
             if self.foreign_opaque(name) {
@@ -216,8 +224,60 @@ impl<'a> Env<'a> {
             }
         }
         match &ty {
-            Type::Generic { args, .. } => args.iter().find_map(|a| self.mentions_foreign_opaque(a)),
-            Type::Array(e, _) | Type::NamedArray(e, _) => self.mentions_foreign_opaque(e),
+            Type::Slice(e) | Type::Array(e, _) | Type::NamedArray(e, _) => {
+                self.mentions_foreign_opaque_rec(e, visiting)
+            }
+            Type::Struct(name) => {
+                if !visiting.insert(name.clone()) {
+                    return None;
+                }
+                self.structs.get(name.as_str()).and_then(|s| {
+                    s.fields
+                        .iter()
+                        .find_map(|(_, fty)| self.mentions_foreign_opaque_rec(fty, visiting))
+                })
+            }
+            Type::Enum(name) => {
+                if !visiting.insert(name.clone()) {
+                    return None;
+                }
+                self.enums.get(name.as_str()).and_then(|e| {
+                    e.variants.iter().find_map(|v| {
+                        v.payload
+                            .as_ref()
+                            .and_then(|pty| self.mentions_foreign_opaque_rec(pty, visiting))
+                    })
+                })
+            }
+            Type::Generic { name, args } => {
+                if let Some(found) = args
+                    .iter()
+                    .find_map(|a| self.mentions_foreign_opaque_rec(a, visiting))
+                {
+                    return Some(found);
+                }
+                let key = ty.display();
+                if !visiting.insert(key) {
+                    return None;
+                }
+                if let Some(s) = self.structs.get(name.as_str()) {
+                    let map = bind(&s.type_params, args);
+                    return s.fields.iter().find_map(|(_, fty)| {
+                        let cty = substitute(fty, &map);
+                        self.mentions_foreign_opaque_rec(&cty, visiting)
+                    });
+                }
+                if let Some(e) = self.enums.get(name.as_str()) {
+                    let map = bind(&e.type_params, args);
+                    return e.variants.iter().find_map(|v| {
+                        v.payload.as_ref().and_then(|pty| {
+                            let cty = substitute(pty, &map);
+                            self.mentions_foreign_opaque_rec(&cty, visiting)
+                        })
+                    });
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -615,11 +675,24 @@ impl<'a> Env<'a> {
             | ExprKind::Unit
             | ExprKind::Var(_)
             | ExprKind::NewResource { .. } => Ok(()),
-            ExprKind::MethodCall { receiver, args, .. } => {
-                self.expr(receiver, Mode::Inout, locals)?;
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let rty = self.expand(&self.type_of(receiver, locals));
+                let recv_mode = if matches!(rty, Type::Slice(_))
+                    && matches!(method.as_str(), "len" | "is_empty")
+                {
+                    Mode::Read
+                } else {
+                    Mode::Inout
+                };
+                self.expr(receiver, recv_mode, locals)?;
                 args.iter().try_for_each(|a| self.expr(a, Mode::Inout, locals))
             }
-            ExprKind::Try(x) => self.expr(x, Mode::Read, locals),
+            ExprKind::Try(x) => self.expr(x, Mode::Move, locals),
             ExprKind::IfExpr {
                 cond,
                 then_body,

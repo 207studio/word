@@ -531,7 +531,7 @@ impl<'a> RoSummaryCtx<'a> {
                 self.expr_is_ro_slice(x, ro_vars, ro_struct_fields)
                     || !self.expr_ro_struct_fields(x, ro_vars, ro_struct_fields).is_empty()
             }
-            ExprKind::FieldAccess(_, _) => {
+            ExprKind::FieldAccess(base, field) => {
                 if let Some(root) = field_root(e) {
                     if ro_vars.contains(root) {
                         return true;
@@ -548,13 +548,21 @@ impl<'a> RoSummaryCtx<'a> {
                         }
                     }
                 }
-                false
+                if self.expr_is_ro_slice(base, ro_vars, ro_struct_fields) {
+                    return true;
+                }
+                let base_fields = self.expr_ro_struct_fields(base, ro_vars, ro_struct_fields);
+                let prefix = format!("{}.", field);
+                base_fields.contains(field) || base_fields.iter().any(|f| f.starts_with(&prefix))
             }
             ExprKind::Call { callee, args, .. } => match callee.as_str() {
                 "slice.from_str" | "os.env" => true,
-                "slice.sub" | "slice.subslice" | "slice.from_array" => args
+                "slice.sub" | "slice.subslice" | "slice.from_array" | "slice.get" => args
                     .first()
-                    .map(|a| self.expr_is_ro_slice(a, ro_vars, ro_struct_fields))
+                    .map(|a| {
+                        self.expr_is_ro_slice(a, ro_vars, ro_struct_fields)
+                            || !self.expr_ro_struct_fields(a, ro_vars, ro_struct_fields).is_empty()
+                    })
                     .unwrap_or(false),
                 _ => {
                     if let Some(ckey) = resolve_summary_callee_key(self.caller_crate, callee, self.name_to_key) {
@@ -639,12 +647,19 @@ impl<'a> RoSummaryCtx<'a> {
                     }
                 }
             }
-            ExprKind::Call { callee, .. } => {
-                if let Some(ckey) = resolve_summary_callee_key(self.caller_crate, callee, self.name_to_key) {
+            ExprKind::Call { callee, args, .. } => {
+                if callee == "slice.get" {
+                    if let Some(a) = args.first() {
+                        out.extend(self.expr_ro_struct_fields(a, ro_vars, ro_struct_fields));
+                    }
+                } else if let Some(ckey) = resolve_summary_callee_key(self.caller_crate, callee, self.name_to_key) {
                     if let Some(s) = self.fn_returns_ro_struct_fields.get(&ckey) {
                         out.extend(s.iter().cloned());
                     }
                 }
+            }
+            ExprKind::Index(arr, _) => {
+                out.extend(self.expr_ro_struct_fields(arr, ro_vars, ro_struct_fields));
             }
             _ => {}
         }
@@ -798,6 +813,11 @@ impl<'a> RoSummaryCtx<'a> {
                     {
                         let rf = self.expr_ro_struct_fields(expr, ro_vars, ro_struct_fields);
                         ret_ro_fields.extend(rf);
+                        if self.expr_is_ro_slice(expr, ro_vars, ro_struct_fields) {
+                            if let Type::Struct(sname) | Type::Generic { name: sname, .. } = ret_ty {
+                                collect_all_struct_slice_fields(sname, "", self.structs, ret_ro_fields, 0);
+                            }
+                        }
                     }
                     if (matches!(ret_ty, Type::Enum(_))
                         || matches!(ret_ty, Type::Generic { name, .. } if self.enums.contains_key(name)))

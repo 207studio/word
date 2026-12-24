@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use word_ast::ast::{
-    builtin_os_result_enums, DropDecl, EnumDecl, ExprKind, ExternFnDecl, FnDecl,
+    builtin_os_result_enums, DropDecl, EnumDecl, ExternFnDecl, FnDecl,
     IfaceImplDecl, Param, Program, Span, StructDecl, Type, TypeBound,
 };
+use word_hir::ConstTable;
 
 use crate::mangle::mangle_instance;
 use crate::refs::Refs;
@@ -34,6 +35,7 @@ pub(crate) struct Entry<T> {
 pub(crate) struct Index<T> {
     pub items: Vec<Entry<T>>,
     by_name: HashMap<String, Vec<usize>>,
+    canonical_names: HashSet<String>,
 }
 
 impl<T> Index<T> {
@@ -41,6 +43,7 @@ impl<T> Index<T> {
         Self {
             items: Vec::new(),
             by_name: HashMap::new(),
+            canonical_names: HashSet::new(),
         }
     }
 
@@ -49,6 +52,10 @@ impl<T> Index<T> {
             .entry(name.to_string())
             .or_default()
             .push(self.items.len());
+        if !crate_name.is_empty() && !name.contains("::") {
+            self.canonical_names.insert(format!("{}::{}", crate_name, name));
+        }
+        self.canonical_names.insert(name.to_string());
         self.items.push(Entry {
             crate_name: crate_name.to_string(),
             name: name.to_string(),
@@ -82,7 +89,7 @@ impl<T> Index<T> {
     }
 
     fn declares(&self, name: &str) -> bool {
-        self.by_name.contains_key(name)
+        self.by_name.contains_key(name) || self.canonical_names.contains(name)
     }
 }
 
@@ -103,6 +110,7 @@ pub(crate) struct Mono<'a> {
     pub types: Index<TypeDecl<'a>>,
     pub fns: Index<FnRef<'a>>,
     pub consts: HashMap<String, Type>,
+    pub const_table: ConstTable,
     const_ints: HashMap<String, i64>,
     pub instances: HashMap<String, Instance>,
     fn_instances: HashMap<String, Instance>,
@@ -152,19 +160,14 @@ impl<'a> Mono<'a> {
         for f in &program.extern_fns {
             fns.add(&f.crate_name, &f.name, FnRef::Extern(f));
         }
-        let const_ints = program
-            .consts
-            .iter()
-            .filter_map(|c| match c.value.kind {
-                ExprKind::Int(n) => Some((c.name.clone(), n)),
-                _ => None,
-            })
-            .collect();
+        let const_table = word_hir::eval_program_consts(program);
+        let const_ints = const_table.as_i64_map();
         Self {
             program,
             types,
             fns,
             consts: HashMap::new(),
+            const_table,
             const_ints,
             instances: HashMap::new(),
             fn_instances: HashMap::new(),
@@ -237,7 +240,12 @@ impl<'a> Mono<'a> {
             },
             Type::Array(e, n) => Type::Array(Box::new(self.concretize(e, subst, context)?), *n),
             Type::NamedArray(e, n) => {
-                Type::NamedArray(Box::new(self.concretize(e, subst, context)?), n.clone())
+                let elem = Box::new(self.concretize(e, subst, context)?);
+                if let Some(len) = self.const_table.get_usize(context, n) {
+                    Type::Array(elem, len)
+                } else {
+                    Type::NamedArray(elem, n.clone())
+                }
             }
             Type::Slice(e) => Type::Slice(Box::new(self.concretize(e, subst, context)?)),
             Type::Generic { name, args } => {
@@ -319,7 +327,14 @@ impl<'a> Mono<'a> {
                 None => ty.clone(),
             },
             Type::Array(e, n) => Type::Array(Box::new(self.normalize(e)), *n),
-            Type::NamedArray(e, n) => Type::NamedArray(Box::new(self.normalize(e)), n.clone()),
+            Type::NamedArray(e, n) => {
+                let elem = Box::new(self.normalize(e));
+                if let Some(len) = self.const_table.get_usize(&self.crate_name, n) {
+                    Type::Array(elem, len)
+                } else {
+                    Type::NamedArray(elem, n.clone())
+                }
+            }
             Type::Slice(e) => Type::Slice(Box::new(self.normalize(e))),
             _ => ty.clone(),
         }
@@ -392,7 +407,11 @@ impl<'a> Mono<'a> {
         }
         for p in &mut out {
             if let Some(r) = &p.refinement {
-                p.refinement = Some(self.contract(r)?);
+                self.scopes.push(HashMap::new());
+                self.declare("v", Some(p.ty.clone()));
+                let rewritten = self.contract(r);
+                self.scopes.pop();
+                p.refinement = Some(rewritten?);
             }
         }
         Ok(out)
@@ -410,7 +429,11 @@ impl<'a> Mono<'a> {
         self.scopes.push(HashMap::new());
         self.declare("ret", Some(out.ret_ty.clone()));
         if let Some(r) = &f.ret_refinement {
-            out.ret_refinement = Some(self.contract(r)?);
+            self.scopes.push(HashMap::new());
+            self.declare("v", Some(out.ret_ty.clone()));
+            let rewritten = self.contract(r);
+            self.scopes.pop();
+            out.ret_refinement = Some(rewritten?);
         }
         for e in &mut out.ensures {
             *e = self.contract(e)?;
@@ -431,7 +454,7 @@ impl<'a> Mono<'a> {
         }
         for m in &mut s.models {
             m.ty = self.concrete_here(&m.ty)?;
-            m.expr = self.contract(&m.expr)?;
+            m.expr = self.rewrite(&m.expr, Some(&m.ty))?;
             self.declare(&m.name, Some(m.ty.clone()));
         }
         for inv in &mut s.invariants {
@@ -549,8 +572,8 @@ impl<'a> Mono<'a> {
             return Ok(());
         };
         let subst = zip_subst(&f.type_params, &inst.args);
+        self.enter(&f.crate_name, f.span, inst.depth, subst.clone());
         self.check_type_bounds(&f.type_bounds, &subst, &f.crate_name, f.span)?;
-        self.enter(&f.crate_name, f.span, inst.depth, subst);
         let mut out = self.function(f)?;
         out.name = name.to_string();
         out.type_bounds.clear();
@@ -774,12 +797,21 @@ impl<'a> Mono<'a> {
         }
         for (tp, bs) in bounds {
             let Some(concrete) = subst.get(tp) else {
-                continue;
+                return Err(Self::error(
+                    span,
+                    "E_IFACE_NOT_IMPLEMENTED",
+                    &format!(
+                        "unconstrained type parameter `{}` cannot satisfy interface bound(s)",
+                        tp
+                    ),
+                ));
             };
             for b in bs {
                 if b.iface == "Copy" {
                     let mut visiting = HashSet::new();
-                    if !self.is_concrete_copy(concrete, context_crate, &mut visiting) {
+                    let mut budget = 256usize;
+                    if !self.is_concrete_copy(concrete, context_crate, &mut visiting, 0, &mut budget)
+                    {
                         return Err(Self::error(
                             span,
                             "E_IFACE_NOT_IMPLEMENTED",
@@ -846,11 +878,17 @@ impl<'a> Mono<'a> {
         ty: &Type,
         context_crate: &str,
         visiting: &mut HashSet<String>,
+        depth: usize,
+        budget: &mut usize,
     ) -> bool {
+        if depth > MAX_DEPTH || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
         match ty {
             Type::Resource { .. } => false,
             Type::Array(e, _) | Type::NamedArray(e, _) => {
-                self.is_concrete_copy(e, context_crate, visiting)
+                self.is_concrete_copy(e, context_crate, visiting, depth + 1, budget)
             }
             Type::Slice(_) => true,
             Type::Struct(n) | Type::Enum(n) => {
@@ -867,12 +905,12 @@ impl<'a> Mono<'a> {
                     return match self.types.items[i].decl {
                         TypeDecl::Struct(s) => s.fields.iter().all(|(_, fty)| {
                             let cty = Self::subst_type_pure(fty, &subst);
-                            self.is_concrete_copy(&cty, decl_crate, visiting)
+                            self.is_concrete_copy(&cty, decl_crate, visiting, depth + 1, budget)
                         }),
                         TypeDecl::Enum(e) => e.variants.iter().all(|v| {
                             v.payload.as_ref().is_none_or(|pty| {
                                 let cty = Self::subst_type_pure(pty, &subst);
-                                self.is_concrete_copy(&cty, decl_crate, visiting)
+                                self.is_concrete_copy(&cty, decl_crate, visiting, depth + 1, budget)
                             })
                         }),
                     };
@@ -885,14 +923,13 @@ impl<'a> Mono<'a> {
                 }
                 let decl_crate = &self.types.items[i].crate_name;
                 match self.types.items[i].decl {
-                    TypeDecl::Struct(s) => s
-                        .fields
-                        .iter()
-                        .all(|(_, fty)| self.is_concrete_copy(fty, decl_crate, visiting)),
+                    TypeDecl::Struct(s) => s.fields.iter().all(|(_, fty)| {
+                        self.is_concrete_copy(fty, decl_crate, visiting, depth + 1, budget)
+                    }),
                     TypeDecl::Enum(e) => e.variants.iter().all(|v| {
-                        v.payload
-                            .as_ref()
-                            .is_none_or(|pty| self.is_concrete_copy(pty, decl_crate, visiting))
+                        v.payload.as_ref().is_none_or(|pty| {
+                            self.is_concrete_copy(pty, decl_crate, visiting, depth + 1, budget)
+                        })
                     }),
                 }
             }
@@ -912,12 +949,12 @@ impl<'a> Mono<'a> {
                 match self.types.items[i].decl {
                     TypeDecl::Struct(s) => s.fields.iter().all(|(_, fty)| {
                         let cty = Self::subst_type_pure(fty, &subst);
-                        self.is_concrete_copy(&cty, decl_crate, visiting)
+                        self.is_concrete_copy(&cty, decl_crate, visiting, depth + 1, budget)
                     }),
                     TypeDecl::Enum(e) => e.variants.iter().all(|v| {
                         v.payload.as_ref().is_none_or(|pty| {
                             let cty = Self::subst_type_pure(pty, &subst);
-                            self.is_concrete_copy(&cty, decl_crate, visiting)
+                            self.is_concrete_copy(&cty, decl_crate, visiting, depth + 1, budget)
                         })
                     }),
                 }
@@ -967,6 +1004,7 @@ impl<'a> Mono<'a> {
             a2.base = self.concrete_here(&a.base)?;
             if let Some(r) = &a.refinement {
                 self.declare("self", Some(a2.base.clone()));
+                self.declare("v", Some(a2.base.clone()));
                 a2.refinement = Some(self.contract(r)?);
             }
             out.type_aliases.push(a2);

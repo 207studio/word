@@ -936,7 +936,9 @@ impl<'t, 'a> Pass<'t, 'a> {
             if callee == "thread.spawn" && i == 0 {
                 continue;
             }
-            let stored = callee == "mem.put" && i == 2 || callee == "thread.spawn" || callee == "thread.join";
+            let stored = (callee == "mem.put" || callee == "slice.set") && i == 2
+                || callee == "thread.spawn"
+                || callee == "thread.join";
             let v = self.value(a, if stored { Use::Move } else { Use::Read });
             if stored {
                 self.no_escape(&v, &a.span);

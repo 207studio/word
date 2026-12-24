@@ -1004,6 +1004,62 @@ impl DropInfo {
         self.drops.get(name)
     }
 
+    pub fn effects(&self, ty: &Type) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut seen = HashSet::new();
+        self.collect_effects(ty, &mut seen, 0, &mut out);
+        out
+    }
+
+    fn collect_effects(
+        &self,
+        ty: &Type,
+        seen: &mut HashSet<Type>,
+        depth: usize,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        if depth > DROP_WALK_DEPTH || !fits_budget(ty, &mut { DROP_WALK_TYPE_NODES }) {
+            return;
+        }
+        if !seen.insert(ty.clone()) {
+            return;
+        }
+        match ty {
+            Type::Array(e, _) | Type::NamedArray(e, _) => {
+                self.collect_effects(e, seen, depth + 1, out);
+            }
+            Type::Struct(n) | Type::Enum(n) => {
+                if let Some(d) = self.drops.get(n) {
+                    out.extend(d.effects.iter().cloned());
+                }
+                if let Some(shapes) = self.shapes.get(n) {
+                    for shape in shapes {
+                        for m in &shape.members {
+                            self.collect_effects(m, seen, depth + 1, out);
+                        }
+                    }
+                }
+            }
+            Type::Generic { name, args } => {
+                if let Some(d) = self.drops.get(name) {
+                    out.extend(d.effects.iter().cloned());
+                }
+                for a in args {
+                    self.collect_effects(a, seen, depth + 1, out);
+                }
+                if let Some(shapes) = self.shapes.get(name) {
+                    for shape in shapes {
+                        for m in &shape.members {
+                            let member = substitute(m, &shape.type_params, args);
+                            self.collect_effects(&member, seen, depth + 1, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn needs_drop(&self, ty: &Type) -> bool {
         let has_decl = |t: &Type| match t {
             Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {

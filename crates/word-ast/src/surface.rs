@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::*;
 
@@ -10,7 +10,10 @@ enum TryKind {
 
 struct ParamPlaceMap {
     fn_copy_scalar: HashMap<String, Vec<bool>>,
+    fn_non_mutated_copy_ret: HashMap<String, Vec<bool>>,
+    fn_not_inout: HashMap<String, Vec<bool>>,
     iface_view_tp_idx: HashMap<String, Vec<Option<usize>>>,
+    iface_copy_tp_idx: HashMap<String, Vec<Option<usize>>>,
     non_pod: HashSet<String>,
 }
 
@@ -70,50 +73,63 @@ fn is_pod_hoistable_ty(ty: &Type, non_pod: &HashSet<String>) -> bool {
     }
 }
 
-fn expr_mutates_or_passes_var(expr: &Expr, name: &str) -> bool {
+fn expr_mutates_var_with_map(
+    expr: &Expr,
+    name: &str,
+    mutated_params: &HashMap<String, Vec<bool>>,
+) -> bool {
     match &expr.kind {
-        ExprKind::Call { args, .. } => {
-            args.iter().any(|a| {
-                matches!(&a.kind, ExprKind::Var(v) if v == name)
-                    || place_root_name(a) == Some(name)
-                    || expr_mutates_or_passes_var(a, name)
-            })
-        }
+        ExprKind::Call { callee, args, .. } => args.iter().enumerate().any(|(i, a)| {
+            let arg_is_var = matches!(&a.kind, ExprKind::Var(v) if v == name)
+                || place_root_name(a) == Some(name);
+            let callee_mutates = mutated_params
+                .get(callee)
+                .and_then(|flags| flags.get(i))
+                .copied()
+                .unwrap_or(true);
+            (arg_is_var && callee_mutates) || expr_mutates_var_with_map(a, name, mutated_params)
+        }),
         ExprKind::MethodCall { receiver, args, .. } => {
             place_root_name(receiver) == Some(name)
-                || expr_mutates_or_passes_var(receiver, name)
+                || expr_mutates_var_with_map(receiver, name, mutated_params)
                 || args.iter().any(|a| {
-                    place_root_name(a) == Some(name) || expr_mutates_or_passes_var(a, name)
+                    place_root_name(a) == Some(name)
+                        || expr_mutates_var_with_map(a, name, mutated_params)
                 })
         }
         ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
-            expr_mutates_or_passes_var(l, name) || expr_mutates_or_passes_var(r, name)
+            expr_mutates_var_with_map(l, name, mutated_params)
+                || expr_mutates_var_with_map(r, name, mutated_params)
         }
         ExprKind::UnOp(_, e)
         | ExprKind::Cast(e, _)
         | ExprKind::FieldAccess(e, _)
         | ExprKind::Try(e)
         | ExprKind::ArrayRepeat(e, _)
-        | ExprKind::ArrayRepeatConst(e, _) => expr_mutates_or_passes_var(e, name),
-        ExprKind::ArrayLit(es) => es.iter().any(|e| expr_mutates_or_passes_var(e, name)),
-        ExprKind::StructLit { fields, .. } => {
-            fields.iter().any(|(_, e)| expr_mutates_or_passes_var(e, name))
-        }
+        | ExprKind::ArrayRepeatConst(e, _) => expr_mutates_var_with_map(e, name, mutated_params),
+        ExprKind::ArrayLit(es) => es
+            .iter()
+            .any(|e| expr_mutates_var_with_map(e, name, mutated_params)),
+        ExprKind::StructLit { fields, .. } => fields
+            .iter()
+            .any(|(_, e)| expr_mutates_var_with_map(e, name, mutated_params)),
         ExprKind::EnumVariant { payload, .. } => payload
             .as_ref()
-            .is_some_and(|p| expr_mutates_or_passes_var(p, name)),
+            .is_some_and(|p| expr_mutates_var_with_map(p, name, mutated_params)),
         ExprKind::IfExpr {
             cond,
             then_body,
             else_body,
         } => {
-            expr_mutates_or_passes_var(cond, name)
-                || stmts_mutate_var(then_body, name)
-                || stmts_mutate_var(else_body, name)
+            expr_mutates_var_with_map(cond, name, mutated_params)
+                || stmts_mutate_var_with_map(then_body, name, mutated_params)
+                || stmts_mutate_var_with_map(else_body, name, mutated_params)
         }
         ExprKind::MatchExpr { scrutinee, arms } => {
-            expr_mutates_or_passes_var(scrutinee, name)
-                || arms.iter().any(|a| stmts_mutate_var(&a.body, name))
+            expr_mutates_var_with_map(scrutinee, name, mutated_params)
+                || arms
+                    .iter()
+                    .any(|a| stmts_mutate_var_with_map(&a.body, name, mutated_params))
         }
         _ => false,
     }
@@ -127,16 +143,20 @@ fn place_root_name(expr: &Expr) -> Option<&str> {
     }
 }
 
-fn stmts_mutate_var(stmts: &[Stmt], name: &str) -> bool {
+fn stmts_mutate_var_with_map(
+    stmts: &[Stmt],
+    name: &str,
+    mutated_params: &HashMap<String, Vec<bool>>,
+) -> bool {
     for s in stmts {
         match &s.kind {
             StmtKind::Assign { name: t, value } => {
-                if t == name || expr_mutates_or_passes_var(value, name) {
+                if t == name || expr_mutates_var_with_map(value, name, mutated_params) {
                     return true;
                 }
             }
             StmtKind::FieldAssign { target, value, .. } => {
-                if target == name || expr_mutates_or_passes_var(value, name) {
+                if target == name || expr_mutates_var_with_map(value, name, mutated_params) {
                     return true;
                 }
             }
@@ -146,14 +166,14 @@ fn stmts_mutate_var(stmts: &[Stmt], name: &str) -> bool {
                 value,
             } => {
                 if array == name
-                    || expr_mutates_or_passes_var(index, name)
-                    || expr_mutates_or_passes_var(value, name)
+                    || expr_mutates_var_with_map(index, name, mutated_params)
+                    || expr_mutates_var_with_map(value, name, mutated_params)
                 {
                     return true;
                 }
             }
             StmtKind::Let { value, .. } | StmtKind::Return(value) | StmtKind::Expr(value) => {
-                if expr_mutates_or_passes_var(value, name) {
+                if expr_mutates_var_with_map(value, name, mutated_params) {
                     return true;
                 }
             }
@@ -161,8 +181,10 @@ fn stmts_mutate_var(stmts: &[Stmt], name: &str) -> bool {
                 scrutinee, arms, ..
             }
             | StmtKind::Match { scrutinee, arms } => {
-                if expr_mutates_or_passes_var(scrutinee, name)
-                    || arms.iter().any(|a| stmts_mutate_var(&a.body, name))
+                if expr_mutates_var_with_map(scrutinee, name, mutated_params)
+                    || arms
+                        .iter()
+                        .any(|a| stmts_mutate_var_with_map(&a.body, name, mutated_params))
                 {
                     return true;
                 }
@@ -172,15 +194,17 @@ fn stmts_mutate_var(stmts: &[Stmt], name: &str) -> bool {
                 then_body,
                 else_body,
             } => {
-                if expr_mutates_or_passes_var(cond, name)
-                    || stmts_mutate_var(then_body, name)
-                    || stmts_mutate_var(else_body, name)
+                if expr_mutates_var_with_map(cond, name, mutated_params)
+                    || stmts_mutate_var_with_map(then_body, name, mutated_params)
+                    || stmts_mutate_var_with_map(else_body, name, mutated_params)
                 {
                     return true;
                 }
             }
             StmtKind::While { cond, body, .. } => {
-                if expr_mutates_or_passes_var(cond, name) || stmts_mutate_var(body, name) {
+                if expr_mutates_var_with_map(cond, name, mutated_params)
+                    || stmts_mutate_var_with_map(body, name, mutated_params)
+                {
                     return true;
                 }
             }
@@ -195,10 +219,106 @@ fn stmts_mutate_var(stmts: &[Stmt], name: &str) -> bool {
     false
 }
 
+fn compute_mutated_params(program: &Program) -> HashMap<String, Vec<bool>> {
+    let mut map: HashMap<String, Vec<bool>> = HashMap::new();
+    for builtin in [
+        "min",
+        "max",
+        "sat_sub",
+        "wrapping_add",
+        "wrapping_sub",
+        "wrapping_mul",
+        "slice.len",
+        "slice.get",
+        "slice.sub",
+        "slice.subslice",
+        "slice.load_u8",
+    ] {
+        map.insert(builtin.to_string(), vec![false; 4]);
+    }
+    for f in &program.extern_fns {
+        let flags: Vec<bool> = f
+            .params
+            .iter()
+            .map(|p| !(p.ownership == Ownership::View || p.ty.is_numeric() || p.ty == Type::Bool))
+            .collect();
+        map.insert(f.name.clone(), flags);
+    }
+    for iface in &program.ifaces {
+        for m in &iface.methods {
+            let key = format!("__iface::{}::{}", iface.name, m.name);
+            let flags: Vec<bool> = m
+                .params
+                .iter()
+                .map(|p| {
+                    !(p.ownership == Ownership::View || p.ty.is_numeric() || p.ty == Type::Bool)
+                })
+                .collect();
+            map.insert(key, flags);
+        }
+    }
+    for f in &program.functions {
+        let init: Vec<bool> = f
+            .params
+            .iter()
+            .map(|p| {
+                if p.ownership == Ownership::View || p.ty.is_numeric() || p.ty == Type::Bool {
+                    false
+                } else {
+                    f.body.is_empty()
+                }
+            })
+            .collect();
+        map.entry(f.name.clone())
+            .and_modify(|e| {
+                if e.len() != init.len() {
+                    e.iter_mut().for_each(|v| *v = true);
+                } else {
+                    for (a, &b) in e.iter_mut().zip(&init) {
+                        *a |= b;
+                    }
+                }
+            })
+            .or_insert(init);
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f in &program.functions {
+            if f.body.is_empty() {
+                continue;
+            }
+            let next: Vec<bool> = f
+                .params
+                .iter()
+                .map(|p| {
+                    if p.ownership == Ownership::View || p.ty.is_numeric() || p.ty == Type::Bool {
+                        false
+                    } else {
+                        stmts_mutate_var_with_map(&f.body, &p.name, &map)
+                    }
+                })
+                .collect();
+            if let Some(cur) = map.get_mut(&f.name) {
+                for (a, b) in cur.iter_mut().zip(next) {
+                    if b && !*a {
+                        *a = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
 impl ParamPlaceMap {
     fn from_program(program: &Program) -> Self {
         let non_pod = collect_non_pod_types(program);
+        let mutated_params = compute_mutated_params(program);
         let mut fn_copy_scalar: HashMap<String, Vec<bool>> = HashMap::new();
+        let mut fn_non_mutated_copy_ret: HashMap<String, Vec<bool>> = HashMap::new();
+        let mut fn_not_inout: HashMap<String, Vec<bool>> = HashMap::new();
         for builtin in [
             "min",
             "max",
@@ -208,20 +328,20 @@ impl ParamPlaceMap {
             "wrapping_mul",
         ] {
             fn_copy_scalar.insert(builtin.to_string(), vec![true, true]);
+            fn_non_mutated_copy_ret.insert(builtin.to_string(), vec![true, true]);
+            fn_not_inout.insert(builtin.to_string(), vec![true, true]);
         }
-        let mut record_flags = |name: &str, flags: Vec<bool>| {
-            let merge = |entry: &mut Vec<bool>, next: &[bool]| {
-                if entry.len() != next.len() {
-                    entry.iter_mut().for_each(|v| *v = false);
-                } else {
-                    for (a, &b) in entry.iter_mut().zip(next) {
-                        *a &= b;
+        let merge_and = |map: &mut HashMap<String, Vec<bool>>, name: &str, flags: Vec<bool>| {
+            map.entry(name.to_string())
+                .and_modify(|e| {
+                    if e.len() != flags.len() {
+                        e.iter_mut().for_each(|v| *v = false);
+                    } else {
+                        for (a, &b) in e.iter_mut().zip(&flags) {
+                            *a &= b;
+                        }
                     }
-                }
-            };
-            fn_copy_scalar
-                .entry(name.to_string())
-                .and_modify(|e| merge(e, &flags))
+                })
                 .or_insert(flags);
         };
         let is_scalar = |p: &Param| {
@@ -233,10 +353,13 @@ impl ParamPlaceMap {
                 .any(|(t, bs)| t == tp && bs.iter().any(|b| b.iface == "Copy"))
         };
         for f in &program.functions {
+            let muts = mutated_params.get(&f.name);
             let flags: Vec<bool> = f
                 .params
                 .iter()
-                .map(|p| {
+                .enumerate()
+                .map(|(i, p)| {
+                    let is_mut = muts.and_then(|v| v.get(i)).copied().unwrap_or(true);
                     if is_scalar(p) {
                         true
                     } else if f.ret_ownership == Ownership::Copy {
@@ -245,13 +368,11 @@ impl ParamPlaceMap {
                                 has_copy_bound(&f.type_bounds, tp)
                             }
                             (Type::TypeParam(tp), Ownership::Copy) => {
-                                has_copy_bound(&f.type_bounds, tp)
-                                    && !f.body.is_empty()
-                                    && !stmts_mutate_var(&f.body, &p.name)
+                                has_copy_bound(&f.type_bounds, tp) && !f.body.is_empty() && !is_mut
                             }
                             (ty, Ownership::View) if is_pod_hoistable_ty(ty, &non_pod) => true,
                             (ty, Ownership::Copy) if is_pod_hoistable_ty(ty, &non_pod) => {
-                                !f.body.is_empty() && !stmts_mutate_var(&f.body, &p.name)
+                                !f.body.is_empty() && !is_mut
                             }
                             _ => false,
                         }
@@ -260,13 +381,44 @@ impl ParamPlaceMap {
                     }
                 })
                 .collect();
-            record_flags(&f.name, flags);
+            merge_and(&mut fn_copy_scalar, &f.name, flags);
+            let non_mut_flags: Vec<bool> = f
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let is_mut = muts.and_then(|v| v.get(i)).copied().unwrap_or(true);
+                    p.ownership != Ownership::Inout
+                        && f.ret_ownership == Ownership::Copy
+                        && (p.ownership == Ownership::View || (!f.body.is_empty() && !is_mut))
+                })
+                .collect();
+            merge_and(&mut fn_non_mutated_copy_ret, &f.name, non_mut_flags);
+            let not_inout: Vec<bool> = f
+                .params
+                .iter()
+                .map(|p| p.ownership != Ownership::Inout)
+                .collect();
+            merge_and(&mut fn_not_inout, &f.name, not_inout);
         }
         for f in &program.extern_fns {
             let flags: Vec<bool> = f.params.iter().map(is_scalar).collect();
-            record_flags(&f.name, flags);
+            merge_and(&mut fn_copy_scalar, &f.name, flags);
+            let non_mut: Vec<bool> = f
+                .params
+                .iter()
+                .map(|p| is_scalar(p) || p.ownership == Ownership::View)
+                .collect();
+            merge_and(&mut fn_non_mutated_copy_ret, &f.name, non_mut);
+            let not_inout: Vec<bool> = f
+                .params
+                .iter()
+                .map(|p| p.ownership != Ownership::Inout)
+                .collect();
+            merge_and(&mut fn_not_inout, &f.name, not_inout);
         }
         let mut iface_view_tp_idx: HashMap<String, Vec<Option<usize>>> = HashMap::new();
+        let mut iface_copy_tp_idx: HashMap<String, Vec<Option<usize>>> = HashMap::new();
         for iface in &program.ifaces {
             for m in &iface.methods {
                 let key = format!("__iface::{}::{}", iface.name, m.name);
@@ -280,36 +432,88 @@ impl ParamPlaceMap {
                                 && is_pod_hoistable_ty(&p.ty, &non_pod))
                     })
                     .collect();
-                record_flags(&key, flags);
-                let tp_idxs: Vec<Option<usize>> = m
+                merge_and(&mut fn_copy_scalar, &key, flags);
+                let non_mut: Vec<bool> = m
+                    .params
+                    .iter()
+                    .map(|p| {
+                        is_scalar(p)
+                            || (m.ret_ownership == Ownership::Copy
+                                && p.ownership == Ownership::View)
+                    })
+                    .collect();
+                merge_and(&mut fn_non_mutated_copy_ret, &key, non_mut);
+                let not_inout: Vec<bool> = m
+                    .params
+                    .iter()
+                    .map(|p| p.ownership != Ownership::Inout)
+                    .collect();
+                merge_and(&mut fn_not_inout, &key, not_inout);
+                let tp_pos = |ty: &Type| -> Option<usize> {
+                    if let Type::TypeParam(tp) = ty {
+                        if tp == "Self" {
+                            return Some(0);
+                        }
+                        if let Some(pos) = iface.type_params.iter().position(|x| x == tp) {
+                            return Some(pos + 1);
+                        }
+                    }
+                    None
+                };
+                let view_idxs: Vec<Option<usize>> = m
                     .params
                     .iter()
                     .map(|p| {
                         if m.ret_ownership == Ownership::Copy && p.ownership == Ownership::View {
-                            if let Type::TypeParam(tp) = &p.ty {
-                                if tp == "Self" {
-                                    return Some(0);
-                                }
-                                if let Some(pos) = iface.type_params.iter().position(|x| x == tp) {
-                                    return Some(pos + 1);
-                                }
-                            }
+                            tp_pos(&p.ty)
+                        } else {
+                            None
                         }
-                        None
                     })
                     .collect();
-                iface_view_tp_idx.insert(key, tp_idxs);
+                let copy_idxs: Vec<Option<usize>> = m
+                    .params
+                    .iter()
+                    .map(|p| {
+                        if m.ret_ownership == Ownership::Copy && p.ownership == Ownership::Copy {
+                            tp_pos(&p.ty)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                iface_view_tp_idx.insert(key.clone(), view_idxs);
+                iface_copy_tp_idx.insert(key, copy_idxs);
             }
         }
         Self {
             fn_copy_scalar,
+            fn_non_mutated_copy_ret,
+            fn_not_inout,
             iface_view_tp_idx,
+            iface_copy_tp_idx,
             non_pod,
         }
     }
 
+    fn fn_arg_is_not_inout(&self, callee: &str, idx: usize) -> bool {
+        self.fn_not_inout
+            .get(callee)
+            .and_then(|v| v.get(idx))
+            .copied()
+            .unwrap_or(false)
+    }
+
     fn fn_arg_is_copy_scalar(&self, callee: &str, idx: usize) -> bool {
         self.fn_copy_scalar
+            .get(callee)
+            .and_then(|v| v.get(idx))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn fn_arg_is_non_mutated(&self, callee: &str, idx: usize) -> bool {
+        self.fn_non_mutated_copy_ret
             .get(callee)
             .and_then(|v| v.get(idx))
             .copied()
@@ -323,22 +527,32 @@ impl ParamPlaceMap {
         type_args: &[Type],
         copy_tps: &HashSet<String>,
     ) -> bool {
-        let Some(ta_idx) = self
+        if let Some(ta_idx) = self
             .iface_view_tp_idx
             .get(callee)
             .and_then(|v| v.get(idx))
             .copied()
             .flatten()
-        else {
-            return false;
-        };
-        let Some(ty) = type_args.get(ta_idx) else {
-            return false;
-        };
-        match ty {
-            Type::TypeParam(tp) => copy_tps.contains(tp),
-            other => is_pod_hoistable_ty(other, &self.non_pod),
+        {
+            if let Some(ty) = type_args.get(ta_idx) {
+                return match ty {
+                    Type::TypeParam(tp) => copy_tps.contains(tp),
+                    other => is_pod_hoistable_ty(other, &self.non_pod),
+                };
+            }
         }
+        if let Some(ta_idx) = self
+            .iface_copy_tp_idx
+            .get(callee)
+            .and_then(|v| v.get(idx))
+            .copied()
+            .flatten()
+        {
+            if let Some(ty) = type_args.get(ta_idx) {
+                return ty.is_numeric() || *ty == Type::Bool;
+            }
+        }
+        false
     }
 }
 
@@ -348,6 +562,7 @@ struct ControlDesugar<'a> {
     places: &'a ParamPlaceMap,
     used_names: HashSet<String>,
     copy_tps: HashSet<String>,
+    var_tys: HashMap<String, Type>,
 }
 
 impl<'a> ControlDesugar<'a> {
@@ -356,6 +571,7 @@ impl<'a> ControlDesugar<'a> {
         places: &'a ParamPlaceMap,
         used_names: HashSet<String>,
         copy_tps: HashSet<String>,
+        var_tys: HashMap<String, Type>,
     ) -> Self {
         Self {
             next_id: 0,
@@ -363,7 +579,27 @@ impl<'a> ControlDesugar<'a> {
             places,
             used_names,
             copy_tps,
+            var_tys,
         }
+    }
+
+    fn caller_place_ty(&self, expr: &Expr) -> Option<&Type> {
+        match &expr.kind {
+            ExprKind::Var(n) => self.var_tys.get(n),
+            _ => None,
+        }
+    }
+
+    fn caller_place_is_scalar(&self, expr: &Expr) -> bool {
+        self.caller_place_ty(expr)
+            .is_some_and(|t| t.is_numeric() || *t == Type::Bool)
+    }
+
+    fn caller_place_is_pod(&self, expr: &Expr) -> bool {
+        self.caller_place_ty(expr).is_some_and(|t| match t {
+            Type::TypeParam(tp) => self.copy_tps.contains(tp),
+            other => is_pod_hoistable_ty(other, &self.places.non_pod),
+        })
     }
 
     fn hoist_place_indices(&mut self, expr: Expr, out: &mut Vec<Stmt>) -> Expr {
@@ -430,6 +666,39 @@ impl<'a> ControlDesugar<'a> {
         Ok(out)
     }
 
+    fn desugar_value_stmts(&mut self, stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
+        let len = stmts.len();
+        let mut out = Vec::with_capacity(len);
+        for (idx, stmt) in stmts.into_iter().enumerate() {
+            if idx + 1 == len {
+                if let StmtKind::Expr(expr) = stmt.kind {
+                    let span = stmt.span;
+                    let val = self.desugar_expr(expr, &mut out)?;
+                    out.push(Stmt {
+                        kind: StmtKind::Expr(val),
+                        span,
+                    });
+                    continue;
+                }
+            }
+            self.desugar_stmt(stmt, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn desugar_value_arms(&mut self, arms: Vec<MatchArm>) -> Result<Vec<MatchArm>, String> {
+        let mut out = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let body = self.desugar_value_stmts(arm.body)?;
+            out.push(MatchArm {
+                pattern: arm.pattern,
+                binding: arm.binding,
+                body,
+            });
+        }
+        Ok(out)
+    }
+
     fn desugar_stmt(&mut self, stmt: Stmt, out: &mut Vec<Stmt>) -> Result<(), String> {
         let span = stmt.span;
         match stmt.kind {
@@ -439,71 +708,89 @@ impl<'a> ControlDesugar<'a> {
                 ty,
                 refinement,
                 value,
-            } => match value.kind {
-                ExprKind::IfExpr {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    let cond = self.desugar_expr(*cond, out)?;
-                    let then_body = self.desugar_stmts(then_body)?;
-                    let else_body = self.desugar_stmts(else_body)?;
-                    out.push(Stmt {
-                        kind: StmtKind::LetMatch {
-                            name,
-                            ownership,
-                            ty,
-                            refinement,
-                            scrutinee: cond,
-                            arms: bool_if_arms(then_body, else_body, span),
-                        },
-                        span,
-                    });
+            } => {
+                if ty != Type::Infer {
+                    self.var_tys.insert(name.clone(), ty.clone());
+                } else {
+                    match &value.kind {
+                        ExprKind::Int(_) => {
+                            self.var_tys.insert(name.clone(), Type::I64);
+                        }
+                        ExprKind::Bool(_) => {
+                            self.var_tys.insert(name.clone(), Type::Bool);
+                        }
+                        ExprKind::Float(_) => {
+                            self.var_tys.insert(name.clone(), Type::F64);
+                        }
+                        _ => {}
+                    }
                 }
-                ExprKind::MatchExpr { scrutinee, arms } => {
-                    let scrutinee = self.desugar_expr(*scrutinee, out)?;
-                    let arms = self.desugar_arms(arms)?;
-                    out.push(Stmt {
-                        kind: StmtKind::LetMatch {
-                            name,
-                            ownership,
-                            ty,
-                            refinement,
-                            scrutinee,
-                            arms,
-                        },
-                        span,
-                    });
+                match value.kind {
+                    ExprKind::IfExpr {
+                        cond,
+                        then_body,
+                        else_body,
+                    } => {
+                        let cond = self.desugar_expr(*cond, out)?;
+                        let then_body = self.desugar_value_stmts(then_body)?;
+                        let else_body = self.desugar_value_stmts(else_body)?;
+                        out.push(Stmt {
+                            kind: StmtKind::LetMatch {
+                                name,
+                                ownership,
+                                ty,
+                                refinement,
+                                scrutinee: cond,
+                                arms: bool_if_arms(then_body, else_body, span),
+                            },
+                            span,
+                        });
+                    }
+                    ExprKind::MatchExpr { scrutinee, arms } => {
+                        let scrutinee = self.desugar_expr(*scrutinee, out)?;
+                        let arms = self.desugar_value_arms(arms)?;
+                        out.push(Stmt {
+                            kind: StmtKind::LetMatch {
+                                name,
+                                ownership,
+                                ty,
+                                refinement,
+                                scrutinee,
+                                arms,
+                            },
+                            span,
+                        });
+                    }
+                    ExprKind::Try(inner) => {
+                        let scrutinee = self.desugar_expr(*inner, out)?;
+                        let arms = self.build_try_arms(span, true)?;
+                        out.push(Stmt {
+                            kind: StmtKind::LetMatch {
+                                name,
+                                ownership,
+                                ty,
+                                refinement,
+                                scrutinee,
+                                arms,
+                            },
+                            span,
+                        });
+                    }
+                    _ => {
+                        let value = self.desugar_expr(value, out)?;
+                        out.push(Stmt {
+                            kind: StmtKind::Let {
+                                name,
+                                ownership,
+                                ty,
+                                refinement,
+                                value,
+                            },
+                            span,
+                        });
+                    }
                 }
-                ExprKind::Try(inner) => {
-                    let scrutinee = self.desugar_expr(*inner, out)?;
-                    let arms = self.build_try_arms(span, true)?;
-                    out.push(Stmt {
-                        kind: StmtKind::LetMatch {
-                            name,
-                            ownership,
-                            ty,
-                            refinement,
-                            scrutinee,
-                            arms,
-                        },
-                        span,
-                    });
-                }
-                _ => {
-                    let value = self.desugar_expr(value, out)?;
-                    out.push(Stmt {
-                        kind: StmtKind::Let {
-                            name,
-                            ownership,
-                            ty,
-                            refinement,
-                            value,
-                        },
-                        span,
-                    });
-                }
-            },
+            }
             StmtKind::LetMatch {
                 name,
                 ownership,
@@ -512,8 +799,11 @@ impl<'a> ControlDesugar<'a> {
                 scrutinee,
                 arms,
             } => {
+                if ty != Type::Infer {
+                    self.var_tys.insert(name.clone(), ty.clone());
+                }
                 let scrutinee = self.desugar_expr(scrutinee, out)?;
-                let arms = self.desugar_arms(arms)?;
+                let arms = self.desugar_value_arms(arms)?;
                 out.push(Stmt {
                     kind: StmtKind::LetMatch {
                         name,
@@ -778,8 +1068,8 @@ impl<'a> ControlDesugar<'a> {
                 else_body,
             } => {
                 let cond = self.desugar_expr(*cond, out)?;
-                let then_body = self.desugar_stmts(then_body)?;
-                let else_body = self.desugar_stmts(else_body)?;
+                let then_body = self.desugar_value_stmts(then_body)?;
+                let else_body = self.desugar_value_stmts(else_body)?;
                 let tmp = self.fresh("if");
                 out.push(Stmt {
                     kind: StmtKind::LetMatch {
@@ -799,7 +1089,7 @@ impl<'a> ControlDesugar<'a> {
             }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 let scrutinee = self.desugar_expr(*scrutinee, out)?;
-                let arms = self.desugar_arms(arms)?;
+                let arms = self.desugar_value_arms(arms)?;
                 let tmp = self.fresh("match");
                 out.push(Stmt {
                     kind: StmtKind::LetMatch {
@@ -912,8 +1202,12 @@ impl<'a> ControlDesugar<'a> {
                     let mut d = self.desugar_expr(a, out)?;
                     if last_ctrl.is_some_and(|lc| i < lc) {
                         if is_place_expr(&d) {
-                            if self.places.fn_arg_is_copy_scalar(&callee, i)
+                            if (self.places.fn_arg_is_not_inout(&callee, i)
+                                && self.caller_place_is_scalar(&d))
+                                || self.places.fn_arg_is_copy_scalar(&callee, i)
                                 || self.places.iface_arg_is_hoistable_copy(&callee, i, &type_args, &self.copy_tps)
+                                || (self.places.fn_arg_is_non_mutated(&callee, i)
+                                    && self.caller_place_is_pod(&d))
                             {
                                 d = self.hoist_expr(d, out);
                             } else {
@@ -1309,8 +1603,10 @@ pub fn desugar_control_exprs(program: &mut Program) -> Result<(), String> {
     for f in &mut program.functions {
         if stmts_have_control(&f.body) {
             let mut used = HashSet::new();
+            let mut var_tys = HashMap::new();
             for p in &f.params {
                 used.insert(p.name.clone());
+                var_tys.insert(p.name.clone(), p.ty.clone());
             }
             collect_ident_names_stmts(&f.body, &mut used);
             let copy_tps: HashSet<String> = f
@@ -1319,7 +1615,7 @@ pub fn desugar_control_exprs(program: &mut Program) -> Result<(), String> {
                 .filter(|(_, bs)| bs.iter().any(|b| b.iface == "Copy"))
                 .map(|(tp, _)| tp.clone())
                 .collect();
-            let mut d = ControlDesugar::new(&f.ret_ty, &place_map, used, copy_tps);
+            let mut d = ControlDesugar::new(&f.ret_ty, &place_map, used, copy_tps, var_tys);
             f.body = d.desugar_stmts(std::mem::take(&mut f.body))?;
         }
     }
@@ -1327,7 +1623,13 @@ pub fn desugar_control_exprs(program: &mut Program) -> Result<(), String> {
         if stmts_have_control(&dcl.body) {
             let mut used = HashSet::from([dcl.self_name.clone()]);
             collect_ident_names_stmts(&dcl.body, &mut used);
-            let mut d = ControlDesugar::new(&Type::Unit, &place_map, used, HashSet::new());
+            let mut d = ControlDesugar::new(
+                &Type::Unit,
+                &place_map,
+                used,
+                HashSet::new(),
+                HashMap::new(),
+            );
             dcl.body = d.desugar_stmts(std::mem::take(&mut dcl.body))?;
         }
     }
@@ -1364,9 +1666,9 @@ fn stmts_have_control(stmts: &[Stmt]) -> bool {
 }
 
 struct SurfaceResolver {
-    structs: HashMap<String, StructDecl>,
-    enums: HashMap<String, EnumDecl>,
-    ifaces: HashMap<String, IfaceDecl>,
+    structs: BTreeMap<String, StructDecl>,
+    enums: BTreeMap<String, EnumDecl>,
+    ifaces: BTreeMap<String, IfaceDecl>,
     fn_sigs: HashMap<String, FnSigInfo>,
     methods: HashMap<(String, String), Vec<String>>,
     pattern_methods: Vec<(String, String, Vec<String>, String)>,
@@ -1379,19 +1681,21 @@ struct FnSigInfo {
     type_params: Vec<String>,
     param_tys: Vec<Type>,
     ret_ty: Type,
+    crate_name: String,
+    is_pub: bool,
 }
 
 impl SurfaceResolver {
     fn new(program: &Program) -> Self {
-        let mut structs = HashMap::new();
+        let mut structs = BTreeMap::new();
         for s in &program.structs {
             structs.insert(s.name.clone(), s.clone());
         }
-        let mut enums = HashMap::new();
+        let mut enums = BTreeMap::new();
         for e in &program.enums {
             enums.insert(e.name.clone(), e.clone());
         }
-        let mut ifaces = HashMap::new();
+        let mut ifaces = BTreeMap::new();
         for iface in &program.ifaces {
             ifaces.insert(iface.name.clone(), iface.clone());
             let short = strip_qualifier(&iface.name).to_string();
@@ -1408,6 +1712,8 @@ impl SurfaceResolver {
                 type_params: f.type_params.clone(),
                 param_tys: f.params.iter().map(|p| p.ty.clone()).collect(),
                 ret_ty: f.ret_ty.clone(),
+                crate_name: f.crate_name.clone(),
+                is_pub: f.is_pub,
             };
             fn_sigs.insert(f.name.clone(), sig);
             if let (Some(ref owner), Some(ref mname)) = (&f.method_of, &f.method_name) {
@@ -1450,6 +1756,8 @@ impl SurfaceResolver {
                     type_params: Vec::new(),
                     param_tys: e.params.iter().map(|p| p.ty.clone()).collect(),
                     ret_ty: e.ret_ty.clone(),
+                    crate_name: e.crate_name.clone(),
+                    is_pub: e.is_pub,
                 },
             );
             free_fns.entry(e.name.clone()).or_default().push(e.name.clone());
@@ -1519,7 +1827,10 @@ impl SurfaceResolver {
             for p in &f.params {
                 env.insert(p.name.clone(), p.ty.clone());
             }
-            let bounds_map: HashMap<String, Vec<TypeBound>> = f.type_bounds.iter().cloned().collect();
+            let mut bounds_map: HashMap<String, Vec<TypeBound>> = HashMap::new();
+            for (tp, bs) in &f.type_bounds {
+                bounds_map.entry(tp.clone()).or_default().extend(bs.clone());
+            }
             for p in &mut f.params {
                 if let Some(ref mut pref) = p.refinement {
                     let mut p_env = env.clone();
@@ -1792,6 +2103,12 @@ impl SurfaceResolver {
                         let mut call_args = Vec::with_capacity(args.len() + 1);
                         call_args.push(r);
                         call_args.append(args);
+                        if !type_args.is_empty() {
+                            return Err(format!(
+                                "line {}:{}: interface method `{}.{}` does not accept method-level type arguments",
+                                span.line, span.col, iface_decl.name, method
+                            ));
+                        }
                         let mut call_targs = vec![Type::TypeParam(tp_name.clone())];
                         call_targs.extend(iface_args);
                         expr.kind = ExprKind::Call {
@@ -1858,12 +2175,16 @@ impl SurfaceResolver {
                         )
                     })?;
                 let subst = self.callee_param_subst(&callee, recv_ty.as_ref(), type_args);
-                let param_tys = self.fn_sigs.get(&callee).map(|s| s.param_tys.clone());
+                let sig = self.fn_sigs.get(&callee).cloned();
                 for (i, a) in args.iter_mut().enumerate() {
-                    let exp = param_tys
+                    let exp = sig
                         .as_ref()
-                        .and_then(|ps| ps.get(i + 1))
-                        .map(|t| substitute_type(t, &subst));
+                        .and_then(|s| s.param_tys.get(i + 1))
+                        .map(|t| substitute_type(t, &subst))
+                        .and_then(|t| {
+                            let tps = sig.as_ref().map_or(&[][..], |s| s.type_params.as_slice());
+                            self.sanitize_expected_for_callee(t, tps, &subst)
+                        });
                     self.resolve_expr(a, exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                 }
                 let r = std::mem::replace(
@@ -1912,16 +2233,22 @@ impl SurfaceResolver {
             } => {
                 if let Some((type_part, method_part)) = callee.rsplit_once("::") {
                     if !type_args.is_empty() {
-                        if let Some((resolved, rem_targs)) =
-                            self.lookup_specialized_associated(type_part, type_args, method_part)
-                        {
+                        if let Some((resolved, rem_targs)) = self.lookup_specialized_associated(
+                            type_part,
+                            type_args,
+                            method_part,
+                            crate_name,
+                        ) {
                             *callee = resolved;
                             *type_args = rem_targs;
-                        } else if let Some(resolved) = self.lookup_associated(type_part, method_part)
+                        } else if let Some(resolved) =
+                            self.lookup_associated(type_part, method_part, crate_name)
                         {
                             *callee = resolved;
                         }
-                    } else if let Some(resolved) = self.lookup_associated(type_part, method_part) {
+                    } else if let Some(resolved) =
+                        self.lookup_associated(type_part, method_part, crate_name)
+                    {
                         *callee = resolved;
                     }
                 }
@@ -1935,13 +2262,19 @@ impl SurfaceResolver {
                     }
                 }
                 for (i, a) in args.iter_mut().enumerate() {
-                    let exp = sig.and_then(|s| s.param_tys.get(i)).map(|t| {
-                        if subst.is_empty() {
-                            t.clone()
-                        } else {
-                            substitute_type(t, &subst)
-                        }
-                    });
+                    let exp = sig
+                        .and_then(|s| s.param_tys.get(i))
+                        .map(|t| {
+                            if subst.is_empty() {
+                                t.clone()
+                            } else {
+                                substitute_type(t, &subst)
+                            }
+                        })
+                        .and_then(|t| {
+                            let tps = sig.map_or(&[][..], |s| s.type_params.as_slice());
+                            self.sanitize_expected_for_callee(t, tps, &subst)
+                        });
                     self.resolve_expr(a, exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                 }
             }
@@ -2151,11 +2484,22 @@ impl SurfaceResolver {
         Ok(found.into_iter().next())
     }
 
+    fn fn_visible_from(&self, fname: &str, caller_crate: &str) -> bool {
+        let Some(sig) = self.fn_sigs.get(fname) else {
+            return true;
+        };
+        sig.is_pub
+            || sig.crate_name.is_empty()
+            || caller_crate.is_empty()
+            || sig.crate_name == caller_crate
+    }
+
     fn lookup_specialized_associated(
         &self,
         type_part: &str,
         type_args: &[Type],
         method_part: &str,
+        crate_name: &str,
     ) -> Option<(String, Vec<Type>)> {
         let arg_disps: Vec<String> = type_args.iter().map(Type::display).collect();
         let owner_cand = format!("{}<{}>", type_part, arg_disps.join(", "));
@@ -2173,8 +2517,12 @@ impl SurfaceResolver {
             (&mangled_cand, &actual_mangled_ty),
         ] {
             if let Some(ms) = self.methods.get(&(cand.clone(), method_part.to_string())) {
-                if ms.len() == 1 {
-                    let fname = ms[0].clone();
+                let vis: Vec<&String> = ms
+                    .iter()
+                    .filter(|m| self.fn_visible_from(m, crate_name))
+                    .collect();
+                if vis.len() == 1 {
+                    let fname = vis[0].clone();
                     let keep = self
                         .fn_sigs
                         .get(&fname)
@@ -2192,7 +2540,10 @@ impl SurfaceResolver {
             }
             let mut pat_matches: Vec<(&str, &[String], &str)> = Vec::new();
             for (pat_owner, mname, tps, fname) in &self.pattern_methods {
-                if mname == method_part && match_owner_pattern(pat_owner, cand, tps) {
+                if mname == method_part
+                    && self.fn_visible_from(fname, crate_name)
+                    && match_owner_pattern(pat_owner, cand, tps)
+                {
                     if !pat_matches.iter().any(|(_, _, prev)| *prev == fname.as_str()) {
                         pat_matches.push((pat_owner.as_str(), tps.as_slice(), fname.as_str()));
                     }
@@ -2217,19 +2568,34 @@ impl SurfaceResolver {
         None
     }
 
-    fn lookup_associated(&self, type_part: &str, method_part: &str) -> Option<String> {
+    fn lookup_associated(
+        &self,
+        type_part: &str,
+        method_part: &str,
+        crate_name: &str,
+    ) -> Option<String> {
         if let Some(ms) = self
             .methods
             .get(&(type_part.to_string(), method_part.to_string()))
         {
-            if ms.len() == 1 {
-                return Some(ms[0].clone());
+            let vis: Vec<&String> = ms
+                .iter()
+                .filter(|m| self.fn_visible_from(m, crate_name))
+                .collect();
+            if vis.len() == 1 {
+                return Some(vis[0].clone());
             }
         }
         let mangled_type = type_part.replace("::", "__");
         self.methods
             .get(&(mangled_type, method_part.to_string()))
-            .and_then(|ms| (ms.len() == 1).then(|| ms[0].clone()))
+            .and_then(|ms| {
+                let vis: Vec<&String> = ms
+                    .iter()
+                    .filter(|m| self.fn_visible_from(m, crate_name))
+                    .collect();
+                (vis.len() == 1).then(|| vis[0].clone())
+            })
     }
 
     fn lookup_method(
@@ -2244,13 +2610,16 @@ impl SurfaceResolver {
             let exact_disp = ty.display();
             if let Some(ms) = self.methods.get(&(exact_disp.clone(), method.to_string())) {
                 for m in ms {
-                    if !matched.contains(m) {
+                    if self.fn_visible_from(m, crate_name) && !matched.contains(m) {
                         matched.push(m.clone());
                     }
                 }
             }
             for (pat_owner, mname, tps, fname) in &self.pattern_methods {
-                if mname == method && match_owner_pattern(pat_owner, &exact_disp, tps) {
+                if mname == method
+                    && self.fn_visible_from(fname, crate_name)
+                    && match_owner_pattern(pat_owner, &exact_disp, tps)
+                {
                     if !matched.contains(fname) {
                         matched.push(fname.clone());
                     }
@@ -2260,7 +2629,7 @@ impl SurfaceResolver {
                 if tname != exact_disp {
                     if let Some(ms) = self.methods.get(&(tname.to_string(), method.to_string())) {
                         for m in ms {
-                            if !matched.contains(m) {
+                            if self.fn_visible_from(m, crate_name) && !matched.contains(m) {
                                 matched.push(m.clone());
                             }
                         }
@@ -2607,6 +2976,47 @@ impl SurfaceResolver {
         }
         None
     }
+
+    fn sanitize_expected_for_callee(
+        &self,
+        ty: Type,
+        callee_tps: &[String],
+        subst: &HashMap<String, Type>,
+    ) -> Option<Type> {
+        if callee_tps.is_empty() {
+            return Some(ty);
+        }
+        let unbound: HashSet<&str> = callee_tps
+            .iter()
+            .filter(|tp| !subst.contains_key(tp.as_str()))
+            .map(String::as_str)
+            .collect();
+        if unbound.is_empty() {
+            return Some(ty);
+        }
+        match ty {
+            Type::Generic { name, args }
+                if args.iter().any(|a| ty_mentions_any_tp(a, &unbound)) =>
+            {
+                if self.lookup_enum(&name).is_some() {
+                    Some(Type::Enum(name))
+                } else {
+                    None
+                }
+            }
+            other if ty_mentions_any_tp(&other, &unbound) => None,
+            other => Some(other),
+        }
+    }
+}
+
+fn ty_mentions_any_tp(ty: &Type, tps: &HashSet<&str>) -> bool {
+    match ty {
+        Type::TypeParam(p) => tps.contains(p.as_str()),
+        Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => ty_mentions_any_tp(e, tps),
+        Type::Generic { args, .. } => args.iter().any(|a| ty_mentions_any_tp(a, tps)),
+        _ => false,
+    }
 }
 
 fn match_owner_pattern(pat: &str, actual: &str, tps: &[String]) -> bool {
@@ -2841,8 +3251,21 @@ fn program_needs_surface_resolve(program: &Program) -> bool {
     program.structs.iter().any(|s| {
         s.invariants.iter().any(expr_needs_surface)
             || s.models.iter().any(|m| expr_needs_surface(&m.expr))
+    }) || program.ifaces.iter().any(|iface| {
+        iface.methods.iter().any(|m| {
+            m.params
+                .iter()
+                .any(|p| p.refinement.as_ref().is_some_and(expr_needs_surface))
+                || m.requires.iter().any(expr_needs_surface)
+                || m.ensures.iter().any(expr_needs_surface)
+                || m.ret_refinement.as_ref().is_some_and(expr_needs_surface)
+                || m.decreases.as_ref().is_some_and(expr_needs_surface)
+        })
     }) || program.functions.iter().any(|f| {
-        f.requires.iter().any(expr_needs_surface)
+        f.params
+            .iter()
+            .any(|p| p.refinement.as_ref().is_some_and(expr_needs_surface))
+            || f.requires.iter().any(expr_needs_surface)
             || f.ensures.iter().any(expr_needs_surface)
             || f.ret_refinement.as_ref().is_some_and(expr_needs_surface)
             || f.decreases.as_ref().is_some_and(expr_needs_surface)

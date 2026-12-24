@@ -187,9 +187,16 @@ impl Mono<'_> {
             }
             ExprKind::ArrayRepeatConst(value, len) => {
                 let (value, t) = self.boxed(value, element(expected).as_ref())?;
+                let folded_ty = t.ty.map(|elem| {
+                    if let Some(n) = self.const_table.get_usize(&self.crate_name, len) {
+                        Type::Array(Box::new(elem), n)
+                    } else {
+                        Type::NamedArray(Box::new(elem), len.clone())
+                    }
+                });
                 Walked {
                     kind: ExprKind::ArrayRepeatConst(value, len.clone()),
-                    ty: t.ty.map(|t| Type::NamedArray(Box::new(t), len.clone())),
+                    ty: folded_ty,
                     weak: t.weak,
                 }
             }
@@ -589,15 +596,36 @@ impl Mono<'_> {
                         }
                     }
                 }
-                return self.call(&impl_fn, args, &explicit_targs, expected, span);
+                return self.call_with_lookup_crate(
+                    &impl_fn,
+                    Some(&imp_crate),
+                    args,
+                    &explicit_targs,
+                    expected,
+                    span,
+                );
             }
         }
+        self.call_with_lookup_crate(callee, None, args, type_args, expected, span)
+    }
+
+    fn call_with_lookup_crate(
+        &mut self,
+        callee: &str,
+        lookup_crate: Option<&str>,
+        args: &[Expr],
+        type_args: &[Type],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Walked, String> {
         let build = |callee: String, args: Vec<Expr>| ExprKind::Call {
             callee,
             args,
             type_args: Vec::new(),
         };
-        let found = self.fns.find(callee, &self.crate_name);
+        let found = self
+            .fns
+            .find(callee, lookup_crate.unwrap_or(&self.crate_name));
         if found.is_none() && callee.contains('.') {
             let type_args = self.intrinsic_type_args(callee, type_args)?;
             let (values, ty) = self.intrinsic(callee, args, type_args.first())?;
@@ -802,10 +830,41 @@ impl Mono<'_> {
             return Ok((t.clone(), Some(t)));
         }
         if *written == Type::Infer {
-            return Ok((Type::Infer, legacy_let(value)));
+            let inferred = if self.subst.is_empty() {
+                legacy_let(value)
+            } else {
+                value
+            };
+            return Ok((Type::Infer, inferred));
         }
+        let want_name = match written {
+            Type::Struct(n) | Type::Enum(n) => Some(n.as_str()),
+            _ => None,
+        };
+        let want_tmpl = want_name.and_then(|n| self.find_type(n, &self.crate_name));
         match value {
-            Some(t) => Ok((t.clone(), Some(t))),
+            Some(t) => {
+                if let Some(expected_i) = want_tmpl {
+                    let got_tmpl = match &t {
+                        Type::Struct(n) | Type::Enum(n) => {
+                            self.instances.get(n).map(|inst| inst.template)
+                        }
+                        _ => None,
+                    };
+                    if got_tmpl != Some(expected_i) {
+                        return Err(Self::error(
+                            self.span,
+                            "E_TYPE_MISMATCH",
+                            &format!(
+                                "expected instance of generic type '{}', found '{}'",
+                                written.display(),
+                                t.display()
+                            ),
+                        ));
+                    }
+                }
+                Ok((t.clone(), Some(t)))
+            }
             None => Err(Self::error(
                 self.span,
                 "E_MONO_INFER",
@@ -843,9 +902,15 @@ impl Mono<'_> {
                 let value = self.expr(value, declared.as_ref())?;
                 self.span = s.span;
                 let (ty, var) = self.let_types(ty, declared, value.ty)?;
-                self.declare(name, var);
+                self.declare(name, var.clone());
                 let refinement = match refinement {
-                    Some(r) => Some(self.contract(r)?),
+                    Some(r) => {
+                        self.scopes.push(HashMap::new());
+                        self.declare("v", var);
+                        let rewritten = self.contract(r);
+                        self.scopes.pop();
+                        Some(rewritten?)
+                    }
                     None => None,
                 };
                 StmtKind::Let {
@@ -866,16 +931,19 @@ impl Mono<'_> {
             } => {
                 let declared = self.annotation(ty)?;
                 let scrutinee = self.expr(scrutinee, None)?;
-                let expected = match &declared {
-                    Some(t) => Some(t.clone()),
-                    None => self.probe_arms(arms, scrutinee.ty.as_ref())?,
-                };
-                let arms = self.arms(arms, scrutinee.ty.as_ref(), expected.as_ref())?;
+                let (arms, inferred) =
+                    self.rewrite_let_match_arms(arms, scrutinee.ty.as_ref(), declared.as_ref())?;
                 self.span = s.span;
-                let (ty, var) = self.let_types(ty, declared, expected)?;
-                self.declare(name, var);
+                let (ty, var) = self.let_types(ty, declared, inferred)?;
+                self.declare(name, var.clone());
                 let refinement = match refinement {
-                    Some(r) => Some(self.contract(r)?),
+                    Some(r) => {
+                        self.scopes.push(HashMap::new());
+                        self.declare("v", var);
+                        let rewritten = self.contract(r);
+                        self.scopes.pop();
+                        Some(rewritten?)
+                    }
                     None => None,
                 };
                 StmtKind::LetMatch {
@@ -928,11 +996,18 @@ impl Mono<'_> {
                 cond,
                 then_body,
                 else_body,
-            } => StmtKind::If {
-                cond: self.contract(cond)?,
-                then_body: self.block(then_body, None)?,
-                else_body: self.block(else_body, None)?,
-            },
+            } => {
+                let cond = self.contract(cond)?;
+                let saved = self.scopes.clone();
+                let then_body = self.block(then_body, None)?;
+                self.scopes = saved;
+                let else_body = self.block(else_body, None)?;
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                }
+            }
             StmtKind::Match { scrutinee, arms } => {
                 let scrutinee = self.expr(scrutinee, None)?;
                 StmtKind::Match {
@@ -990,39 +1065,69 @@ impl Mono<'_> {
         scrutinee: Option<&Type>,
         tail: Option<&Type>,
     ) -> Result<Vec<MatchArm>, String> {
+        let saved = self.scopes.clone();
         let mut out = Vec::with_capacity(arms.len());
         for arm in arms {
+            self.scopes = saved.clone();
             out.push(self.arm(arm, scrutinee, tail)?.0);
         }
+        self.scopes = saved;
         Ok(out)
     }
 
-    fn probe_arms(
+    fn rewrite_let_match_arms(
         &mut self,
         arms: &[MatchArm],
         scrutinee: Option<&Type>,
-    ) -> Result<Option<Type>, String> {
-        let mut fallback = None;
-        let depth = self.scopes.len();
+        declared: Option<&Type>,
+    ) -> Result<(Vec<MatchArm>, Option<Type>), String> {
+        if let Some(exp) = declared {
+            let out = self.arms(arms, scrutinee, Some(exp))?;
+            return Ok((out, Some(exp.clone())));
+        }
+        let saved = self.scopes.clone();
+        let mut strong_ty: Option<Type> = None;
+        let mut fallback: Option<Type> = None;
+        let mut results: Vec<Option<(MatchArm, bool)>> = Vec::with_capacity(arms.len());
         for arm in arms {
-            if !matches!(arm.body.last().map(|s| &s.kind), Some(StmtKind::Expr(_))) {
-                continue;
-            }
-            let probed = self.arm(arm, scrutinee, None);
-            self.scopes.truncate(depth);
-            match probed {
-                Ok((_, Some(t))) => {
-                    if !t.weak && t.ty.is_some() {
-                        return Ok(t.ty);
+            self.scopes = saved.clone();
+            let hint = strong_ty.as_ref();
+            match self.arm(arm, scrutinee, hint) {
+                Ok((rewritten, typed)) => {
+                    let mut is_weak = false;
+                    if let Some(t) = typed {
+                        is_weak = t.weak;
+                        if strong_ty.is_none() && !t.weak && t.ty.is_some() {
+                            strong_ty = t.ty;
+                        } else if fallback.is_none() {
+                            fallback = t.ty;
+                        }
                     }
-                    fallback = fallback.or(t.ty);
+                    results.push(Some((rewritten, is_weak)));
                 }
-                Ok((_, None)) => {}
-                Err(e) if e.contains("E_MONO_INFER") => {}
-                Err(e) => return Err(e),
+                Err(e) if e.contains("E_MONO_INFER") => {
+                    results.push(None);
+                }
+                Err(e) => {
+                    self.scopes = saved;
+                    return Err(e);
+                }
             }
         }
-        Ok(fallback)
+        let expected = strong_ty.or(fallback);
+        let mut out = Vec::with_capacity(arms.len());
+        for (arm, prev) in arms.iter().zip(results) {
+            match prev {
+                Some((rewritten, false)) => out.push(rewritten),
+                Some((rewritten, true)) if expected.is_none() => out.push(rewritten),
+                _ => {
+                    self.scopes = saved.clone();
+                    out.push(self.arm(arm, scrutinee, expected.as_ref())?.0);
+                }
+            }
+        }
+        self.scopes = saved;
+        Ok((out, expected))
     }
 
     fn arm(
