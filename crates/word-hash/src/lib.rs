@@ -871,6 +871,459 @@ impl ProofUnitContext for Program {}
 impl ProofUnitContext for HashMap<String, String> {}
 impl ProofUnitContext for BTreeMap<String, String> {}
 
+/// Target pointer/address data-model class included in v2 proof cache keys so
+/// 32-bit targets (`wasm32`) can never reuse 64-bit proofs.
+pub fn target_data_model(target: &str) -> &'static str {
+    if target.starts_with("wasm32") {
+        "ptr32"
+    } else {
+        "ptr64"
+    }
+}
+
+/// Pre-indexed symbol table for a `Program`, built once per verification pass so
+/// hashing `F` functions runs in `O(F)` instead of rebuilding all symbol maps `F` times.
+pub struct ProgramIndex<'a> {
+    fn_by_name: BTreeMap<String, Vec<(&'a FnDecl, String)>>,
+    extern_by_name: BTreeMap<String, Vec<(&'a ExternFnDecl, String)>>,
+    drop_map: BTreeMap<&'a str, Vec<&'a DropDecl>>,
+    struct_map: BTreeMap<String, Vec<&'a StructDecl>>,
+    enum_map: BTreeMap<String, Vec<&'a EnumDecl>>,
+    resource_map: BTreeMap<String, Vec<&'a ResourceDecl>>,
+    const_map: BTreeMap<String, Vec<&'a ConstDecl>>,
+    alias_map: BTreeMap<String, Vec<&'a TypeAlias>>,
+}
+
+impl<'a> ProgramIndex<'a> {
+    pub fn new(prog: &'a Program) -> Self {
+        let mut fn_by_name: BTreeMap<String, Vec<(&'a FnDecl, String)>> = BTreeMap::new();
+        for func in &prog.functions {
+            let ch = contract_hash(func);
+            fn_by_name
+                .entry(func.name.clone())
+                .or_default()
+                .push((func, ch.clone()));
+            if !func.crate_name.is_empty() {
+                fn_by_name
+                    .entry(format!("{}::{}", func.crate_name, func.name))
+                    .or_default()
+                    .push((func, ch));
+            }
+        }
+        for matches in fn_by_name.values_mut() {
+            matches.sort_by(|(a, _), (b, _)| {
+                a.crate_name
+                    .cmp(&b.crate_name)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+        }
+
+        let mut extern_by_name: BTreeMap<String, Vec<(&'a ExternFnDecl, String)>> = BTreeMap::new();
+        for ext in &prog.extern_fns {
+            let ch = extern_contract_hash(ext);
+            extern_by_name
+                .entry(ext.name.clone())
+                .or_default()
+                .push((ext, ch.clone()));
+            if !ext.crate_name.is_empty() {
+                extern_by_name
+                    .entry(format!("{}::{}", ext.crate_name, ext.name))
+                    .or_default()
+                    .push((ext, ch));
+            }
+        }
+
+        let mut drop_map: BTreeMap<&'a str, Vec<&'a DropDecl>> = BTreeMap::new();
+        for d in &prog.drops {
+            drop_map
+                .entry(last_segment(&d.type_name))
+                .or_default()
+                .push(d);
+        }
+
+        let mut struct_map: BTreeMap<String, Vec<&'a StructDecl>> = BTreeMap::new();
+        for s in &prog.structs {
+            struct_map.entry(s.name.clone()).or_default().push(s);
+            if !s.crate_name.is_empty() {
+                struct_map
+                    .entry(format!("{}::{}", s.crate_name, s.name))
+                    .or_default()
+                    .push(s);
+            }
+        }
+        for decls in struct_map.values_mut() {
+            decls.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+        }
+
+        let mut enum_map: BTreeMap<String, Vec<&'a EnumDecl>> = BTreeMap::new();
+        for e in &prog.enums {
+            enum_map.entry(e.name.clone()).or_default().push(e);
+            if !e.crate_name.is_empty() {
+                enum_map
+                    .entry(format!("{}::{}", e.crate_name, e.name))
+                    .or_default()
+                    .push(e);
+            }
+        }
+        for decls in enum_map.values_mut() {
+            decls.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+        }
+
+        let mut resource_map: BTreeMap<String, Vec<&'a ResourceDecl>> = BTreeMap::new();
+        for r in &prog.resources {
+            resource_map.entry(r.name.clone()).or_default().push(r);
+            if !r.crate_name.is_empty() {
+                resource_map
+                    .entry(format!("{}::{}", r.crate_name, r.name))
+                    .or_default()
+                    .push(r);
+            }
+        }
+        for decls in resource_map.values_mut() {
+            decls.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+        }
+
+        let mut const_map: BTreeMap<String, Vec<&'a ConstDecl>> = BTreeMap::new();
+        for c in &prog.consts {
+            const_map.entry(c.name.clone()).or_default().push(c);
+            if !c.crate_name.is_empty() {
+                const_map
+                    .entry(format!("{}::{}", c.crate_name, c.name))
+                    .or_default()
+                    .push(c);
+            }
+        }
+        for decls in const_map.values_mut() {
+            decls.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+        }
+
+        let mut alias_map: BTreeMap<String, Vec<&'a TypeAlias>> = BTreeMap::new();
+        for ta in &prog.type_aliases {
+            alias_map.entry(ta.name.clone()).or_default().push(ta);
+            if !ta.crate_name.is_empty() {
+                alias_map
+                    .entry(format!("{}::{}", ta.crate_name, ta.name))
+                    .or_default()
+                    .push(ta);
+            }
+        }
+        for decls in alias_map.values_mut() {
+            decls.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
+        }
+
+        Self {
+            fn_by_name,
+            extern_by_name,
+            drop_map,
+            struct_map,
+            enum_map,
+            resource_map,
+            const_map,
+            alias_map,
+        }
+    }
+
+    fn expand_and_hash(&self, h: &mut DomainHasher, refs: &mut SymbolRefs, closure: Closure) {
+        let mut visited_callees: BTreeSet<String> = BTreeSet::new();
+        let mut visited_types: BTreeSet<String> = BTreeSet::new();
+        let mut drop_digests: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut template_digests: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut visited_consts: BTreeSet<String> = BTreeSet::new();
+        let mut visited_aliases: BTreeSet<String> = BTreeSet::new();
+        let mut ref_aliases: BTreeSet<String> = BTreeSet::new();
+
+        let mut ref_consts: BTreeSet<String> = refs.explicit_consts.clone();
+        for fv in &refs.free_vars {
+            if self.const_map.contains_key(fv.as_str()) {
+                ref_consts.insert(fv.clone());
+            }
+        }
+
+        let empty_env = HashMap::new();
+        loop {
+            let mut progressed = false;
+
+            let pending_callees: Vec<String> = refs
+                .callees
+                .iter()
+                .filter(|name| !visited_callees.contains(*name))
+                .cloned()
+                .collect();
+            for callee in pending_callees {
+                visited_callees.insert(callee.clone());
+                progressed = true;
+                if let Some(matches) = self.fn_by_name.get(&callee) {
+                    for (cf, _) in matches {
+                        collect_fn_sig_refs(cf, refs);
+                        if closure == Closure::Abi && !cf.type_params.is_empty() {
+                            let digest = fn_body_hash(cf, refs);
+                            template_digests.insert((callee.clone(), digest));
+                        }
+                    }
+                }
+                if let Some(matches) = self.extern_by_name.get(&callee) {
+                    for (ext, _) in matches {
+                        collect_extern_sig_refs(ext, refs);
+                    }
+                }
+            }
+
+            let pending_types: Vec<String> = refs
+                .types
+                .iter()
+                .filter(|name| !visited_types.contains(*name))
+                .cloned()
+                .collect();
+            for tname in pending_types {
+                visited_types.insert(tname.clone());
+                progressed = true;
+                if let Some(decls) = self.struct_map.get(tname.as_str()) {
+                    for s in decls {
+                        for (_, fty) in &s.fields {
+                            collect_type_refs(fty, refs);
+                        }
+                        for expr in s.defaults.iter().flatten() {
+                            collect_expr_refs(expr, &empty_env, refs);
+                        }
+                        let inv_env = field_env(s);
+                        for inv in &s.invariants {
+                            collect_expr_refs(inv, &inv_env, refs);
+                        }
+                    }
+                }
+                if let Some(decls) = self.enum_map.get(tname.as_str()) {
+                    for e in decls {
+                        for pty in e.variants.iter().filter_map(|v| v.payload.as_ref()) {
+                            collect_type_refs(pty, refs);
+                        }
+                    }
+                }
+                if let Some(drops) = self.drop_map.get(last_segment(&tname)) {
+                    for d in drops {
+                        let with_body = closure == Closure::Proof || !d.type_params.is_empty();
+                        refs.types.insert(d.type_name.clone());
+                        let digest = drop_decl_hash(d, with_body, refs);
+                        drop_digests.insert((d.type_name.clone(), digest));
+                    }
+                }
+                if self.alias_map.contains_key(tname.as_str()) {
+                    ref_aliases.insert(tname);
+                }
+            }
+
+            for ec in &refs.explicit_consts {
+                if ref_consts.insert(ec.clone()) {
+                    progressed = true;
+                }
+            }
+            for fv in &refs.free_vars {
+                if self.const_map.contains_key(fv.as_str()) && ref_consts.insert(fv.clone()) {
+                    progressed = true;
+                }
+            }
+
+            let pending_consts: Vec<String> = ref_consts
+                .iter()
+                .filter(|name| !visited_consts.contains(*name))
+                .cloned()
+                .collect();
+            for cname in pending_consts {
+                visited_consts.insert(cname.clone());
+                progressed = true;
+                if let Some(decls) = self.const_map.get(cname.as_str()) {
+                    for c in decls {
+                        collect_type_refs(&c.ty, refs);
+                        collect_expr_refs(&c.value, &empty_env, refs);
+                    }
+                }
+            }
+
+            let pending_aliases: Vec<String> = ref_aliases
+                .iter()
+                .filter(|name| !visited_aliases.contains(*name))
+                .cloned()
+                .collect();
+            for aname in pending_aliases {
+                visited_aliases.insert(aname.clone());
+                progressed = true;
+                if let Some(decls) = self.alias_map.get(aname.as_str()) {
+                    for ta in decls {
+                        collect_type_refs(&ta.base, refs);
+                        if let Some(r) = &ta.refinement {
+                            let mut renv = HashMap::new();
+                            renv.insert("v".to_string(), "$v".to_string());
+                            collect_expr_refs(r, &renv, refs);
+                        }
+                    }
+                }
+            }
+
+            if !progressed {
+                break;
+            }
+        }
+
+        h.write_tag("CALLEES");
+        h.write_u64(refs.callees.len() as u64);
+        for callee in &refs.callees {
+            if let Some(externs) = self.extern_by_name.get(callee) {
+                h.write_tag("callee_extern");
+                h.write_str(callee);
+                let digests: BTreeSet<&str> = externs.iter().map(|(_, d)| d.as_str()).collect();
+                h.write_u64(digests.len() as u64);
+                for digest in digests {
+                    h.write_str(digest);
+                }
+            }
+            if let Some(matches) = self.fn_by_name.get(callee) {
+                h.write_tag("callee_contract");
+                h.write_str(callee);
+                h.write_u64(matches.len() as u64);
+                for (_, ch) in matches {
+                    h.write_str(ch);
+                }
+            } else if self.extern_by_name.contains_key(callee) {
+                continue;
+            } else if is_builtin_callee(callee) {
+                h.write_tag("callee_builtin");
+                h.write_str(callee);
+            } else {
+                h.write_tag("callee_unresolved");
+                h.write_str(&format!("UNRESOLVED:{}", callee));
+            }
+        }
+
+        h.write_tag("REF_TYPES");
+        h.write_u64(refs.types.len() as u64);
+        for tname in &refs.types {
+            h.write_str(tname);
+            let structs = self.struct_map.get(tname.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            let enums = self.enum_map.get(tname.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            h.write_u64(structs.len() as u64);
+            for s in structs {
+                hash_struct_decl(h, s);
+            }
+            h.write_u64(enums.len() as u64);
+            for e in enums {
+                hash_enum_decl(h, e);
+            }
+            if structs.is_empty() && enums.is_empty() {
+                if self.alias_map.contains_key(tname.as_str()) {
+                    h.write_str("ALIAS");
+                } else {
+                    h.write_str(&format!("UNRESOLVED_TYPE:{}", tname));
+                }
+            }
+        }
+
+        for (tag, digests) in [
+            ("REF_DROPS", &drop_digests),
+            ("TEMPLATE_BODIES", &template_digests),
+        ] {
+            h.write_tag(tag);
+            h.write_u64(digests.len() as u64);
+            for (name, digest) in digests {
+                h.write_str(name);
+                h.write_str(digest);
+            }
+        }
+
+        h.write_tag("REF_RESOURCES");
+        h.write_u64(refs.resources.len() as u64);
+        for rname in &refs.resources {
+            h.write_str(rname);
+            if let Some(decls) = self.resource_map.get(rname.as_str()) {
+                h.write_bool(true);
+                h.write_u64(decls.len() as u64);
+                for r in decls {
+                    hash_resource_decl(h, r);
+                }
+            } else {
+                h.write_bool(false);
+                h.write_str(&format!("UNRESOLVED_RESOURCE:{}", rname));
+            }
+        }
+
+        h.write_tag("REF_CONSTS");
+        h.write_u64(ref_consts.len() as u64);
+        for cname in &ref_consts {
+            h.write_str(cname);
+            if let Some(decls) = self.const_map.get(cname.as_str()) {
+                h.write_bool(true);
+                h.write_u64(decls.len() as u64);
+                for c in decls {
+                    hash_const_decl(h, c);
+                }
+            } else {
+                h.write_bool(false);
+                h.write_str(&format!("UNRESOLVED_CONST:{}", cname));
+            }
+        }
+
+        h.write_tag("REF_TYPE_ALIASES");
+        h.write_u64(ref_aliases.len() as u64);
+        for aname in &ref_aliases {
+            h.write_str(aname);
+            if let Some(decls) = self.alias_map.get(aname.as_str()) {
+                h.write_u64(decls.len() as u64);
+                for ta in decls {
+                    hash_type_alias(h, ta);
+                }
+            }
+        }
+    }
+
+    pub fn proof_unit_hash(&self, f: &FnDecl) -> String {
+        let mut h = DomainHasher::new(DOMAIN_PROOF_V2);
+        h.write_tag("PROOF_UNIT");
+        h.write_str(&f.crate_name);
+        h.write_bool(f.is_pub);
+        h.write_str(&contract_hash(f));
+
+        let mut refs = SymbolRefs::default();
+        collect_fn_sig_refs(f, &mut refs);
+
+        let mut env = HashMap::new();
+        for (idx, p) in f.params.iter().enumerate() {
+            env.insert(p.name.clone(), format!("$p{}", idx));
+        }
+        let mut next_local = 0usize;
+
+        h.write_tag("BODY");
+        h.write_u64(f.body.len() as u64);
+        for stmt in &f.body {
+            hash_stmt(&mut h, stmt, &mut env, &mut next_local, &mut refs);
+        }
+
+        h.write_tag("context:program");
+        self.expand_and_hash(&mut h, &mut refs, Closure::Proof);
+        h.finish_hex()
+    }
+
+    pub fn proof_unit_hash_v2(
+        &self,
+        f: &FnDecl,
+        target: &str,
+        cap_hash: &str,
+        dep_abi_hashes: &BTreeMap<String, String>,
+    ) -> String {
+        let mut h = DomainHasher::new(DOMAIN_PROOF_V2);
+        h.write_tag("PROOF_UNIT_V2");
+        h.write_str(target);
+        h.write_str(target_data_model(target));
+        h.write_str(cap_hash);
+        h.write_tag("DEP_ABIS");
+        h.write_u64(dep_abi_hashes.len() as u64);
+        for (dep_crate, abi_hash) in dep_abi_hashes {
+            h.write_str(dep_crate);
+            h.write_str(abi_hash);
+        }
+        h.write_tag("UNIT_DIGEST");
+        h.write_str(&self.proof_unit_hash(f));
+        h.finish_hex()
+    }
+}
+
 fn hash_program_context(prog: &Program, h: &mut DomainHasher, refs: &mut SymbolRefs) {
     h.write_tag("context:program");
     expand_and_hash_symbol_refs(prog, h, refs, Closure::Proof);
@@ -882,357 +1335,7 @@ fn expand_and_hash_symbol_refs(
     refs: &mut SymbolRefs,
     closure: Closure,
 ) {
-    // Index functions and definitions by unqualified name AND qualified `crate::name`
-    // in deterministic BTreeMaps.
-    let mut fn_by_name: BTreeMap<String, Vec<&FnDecl>> = BTreeMap::new();
-    for func in &prog.functions {
-        fn_by_name.entry(func.name.clone()).or_default().push(func);
-        if !func.crate_name.is_empty() {
-            let qual = format!("{}::{}", func.crate_name, func.name);
-            fn_by_name.entry(qual).or_default().push(func);
-        }
-    }
-    let mut extern_by_name: BTreeMap<String, Vec<&ExternFnDecl>> = BTreeMap::new();
-    for ext in &prog.extern_fns {
-        extern_by_name
-            .entry(ext.name.clone())
-            .or_default()
-            .push(ext);
-        if !ext.crate_name.is_empty() {
-            let qual = format!("{}::{}", ext.crate_name, ext.name);
-            extern_by_name.entry(qual).or_default().push(ext);
-        }
-    }
-    let mut drop_map: BTreeMap<&str, Vec<&DropDecl>> = BTreeMap::new();
-    for d in &prog.drops {
-        drop_map
-            .entry(last_segment(&d.type_name))
-            .or_default()
-            .push(d);
-    }
-    let mut struct_map: BTreeMap<String, Vec<&StructDecl>> = BTreeMap::new();
-    for s in &prog.structs {
-        struct_map.entry(s.name.clone()).or_default().push(s);
-        if !s.crate_name.is_empty() {
-            struct_map
-                .entry(format!("{}::{}", s.crate_name, s.name))
-                .or_default()
-                .push(s);
-        }
-    }
-    let mut enum_map: BTreeMap<String, Vec<&EnumDecl>> = BTreeMap::new();
-    for e in &prog.enums {
-        enum_map.entry(e.name.clone()).or_default().push(e);
-        if !e.crate_name.is_empty() {
-            enum_map
-                .entry(format!("{}::{}", e.crate_name, e.name))
-                .or_default()
-                .push(e);
-        }
-    }
-    let mut resource_map: BTreeMap<String, Vec<&ResourceDecl>> = BTreeMap::new();
-    for r in &prog.resources {
-        resource_map.entry(r.name.clone()).or_default().push(r);
-        if !r.crate_name.is_empty() {
-            resource_map
-                .entry(format!("{}::{}", r.crate_name, r.name))
-                .or_default()
-                .push(r);
-        }
-    }
-    let mut const_map: BTreeMap<String, Vec<&ConstDecl>> = BTreeMap::new();
-    for c in &prog.consts {
-        const_map.entry(c.name.clone()).or_default().push(c);
-        if !c.crate_name.is_empty() {
-            const_map
-                .entry(format!("{}::{}", c.crate_name, c.name))
-                .or_default()
-                .push(c);
-        }
-    }
-    let mut alias_map: BTreeMap<String, Vec<&TypeAlias>> = BTreeMap::new();
-    for ta in &prog.type_aliases {
-        alias_map.entry(ta.name.clone()).or_default().push(ta);
-        if !ta.crate_name.is_empty() {
-            alias_map
-                .entry(format!("{}::{}", ta.crate_name, ta.name))
-                .or_default()
-                .push(ta);
-        }
-    }
-
-    // Complete transitive fixed-point closure over callees (contracts only, NEVER bodies!),
-    // structs (fields AND defaults — so callees inside struct defaults are collected BEFORE
-    // hashing `CALLEES`!), enums (variant payloads), consts, and type aliases.
-    let mut visited_callees: BTreeSet<String> = BTreeSet::new();
-    let mut visited_types: BTreeSet<String> = BTreeSet::new();
-    let mut drop_digests: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut template_digests: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut visited_consts: BTreeSet<String> = BTreeSet::new();
-    let mut visited_aliases: BTreeSet<String> = BTreeSet::new();
-    let mut ref_aliases: BTreeSet<String> = BTreeSet::new();
-
-    let mut ref_consts: BTreeSet<String> = refs.explicit_consts.clone();
-    for fv in &refs.free_vars {
-        if const_map.contains_key(fv.as_str()) {
-            ref_consts.insert(fv.clone());
-        }
-    }
-
-    let empty_env = HashMap::new();
-    loop {
-        let mut progressed = false;
-
-        let pending_callees: Vec<String> = refs
-            .callees
-            .iter()
-            .filter(|name| !visited_callees.contains(*name))
-            .cloned()
-            .collect();
-        for callee in pending_callees {
-            visited_callees.insert(callee.clone());
-            progressed = true;
-            if let Some(matches) = fn_by_name.get(&callee) {
-                for cf in matches {
-                    collect_fn_sig_refs(cf, refs);
-                    if closure == Closure::Abi && !cf.type_params.is_empty() {
-                        let digest = fn_body_hash(cf, refs);
-                        template_digests.insert((callee.clone(), digest));
-                    }
-                }
-            }
-            if let Some(matches) = extern_by_name.get(&callee) {
-                for ext in matches {
-                    collect_extern_sig_refs(ext, refs);
-                }
-            }
-        }
-
-        let pending_types: Vec<String> = refs
-            .types
-            .iter()
-            .filter(|name| !visited_types.contains(*name))
-            .cloned()
-            .collect();
-        for tname in pending_types {
-            visited_types.insert(tname.clone());
-            progressed = true;
-            if let Some(decls) = struct_map.get(tname.as_str()) {
-                for s in decls {
-                    for (_, fty) in &s.fields {
-                        collect_type_refs(fty, refs);
-                    }
-                    for expr in s.defaults.iter().flatten() {
-                        collect_expr_refs(expr, &empty_env, refs);
-                    }
-                    let inv_env = field_env(s);
-                    for inv in &s.invariants {
-                        collect_expr_refs(inv, &inv_env, refs);
-                    }
-                }
-            }
-            if let Some(decls) = enum_map.get(tname.as_str()) {
-                for e in decls {
-                    for pty in e.variants.iter().filter_map(|v| v.payload.as_ref()) {
-                        collect_type_refs(pty, refs);
-                    }
-                }
-            }
-            if let Some(drops) = drop_map.get(last_segment(&tname)) {
-                for d in drops {
-                    let with_body = closure == Closure::Proof || !d.type_params.is_empty();
-                    refs.types.insert(d.type_name.clone());
-                    let digest = drop_decl_hash(d, with_body, refs);
-                    drop_digests.insert((d.type_name.clone(), digest));
-                }
-            }
-            if alias_map.contains_key(tname.as_str()) {
-                ref_aliases.insert(tname);
-            }
-        }
-
-        for ec in &refs.explicit_consts {
-            if ref_consts.insert(ec.clone()) {
-                progressed = true;
-            }
-        }
-        for fv in &refs.free_vars {
-            if const_map.contains_key(fv.as_str()) && ref_consts.insert(fv.clone()) {
-                progressed = true;
-            }
-        }
-
-        let pending_consts: Vec<String> = ref_consts
-            .iter()
-            .filter(|name| !visited_consts.contains(*name))
-            .cloned()
-            .collect();
-        for cname in pending_consts {
-            visited_consts.insert(cname.clone());
-            progressed = true;
-            if let Some(decls) = const_map.get(cname.as_str()) {
-                for c in decls {
-                    collect_type_refs(&c.ty, refs);
-                    collect_expr_refs(&c.value, &empty_env, refs);
-                }
-            }
-        }
-
-        let pending_aliases: Vec<String> = ref_aliases
-            .iter()
-            .filter(|name| !visited_aliases.contains(*name))
-            .cloned()
-            .collect();
-        for aname in pending_aliases {
-            visited_aliases.insert(aname.clone());
-            progressed = true;
-            if let Some(decls) = alias_map.get(aname.as_str()) {
-                for ta in decls {
-                    collect_type_refs(&ta.base, refs);
-                    if let Some(r) = &ta.refinement {
-                        let mut renv = HashMap::new();
-                        renv.insert("v".to_string(), "$v".to_string());
-                        collect_expr_refs(r, &renv, refs);
-                    }
-                }
-            }
-        }
-
-        if !progressed {
-            break;
-        }
-    }
-
-    // Hash ALL transitively discovered callee contracts (including callees inside struct defaults,
-    // type alias refinements, const initializers, and transitive callee contracts).
-    // Fail-closed on unresolved non-builtin callees.
-    h.write_tag("CALLEES");
-    h.write_u64(refs.callees.len() as u64);
-    for callee in &refs.callees {
-        if let Some(externs) = extern_by_name.get(callee) {
-            h.write_tag("callee_extern");
-            h.write_str(callee);
-            let digests: BTreeSet<String> =
-                externs.iter().map(|e| extern_contract_hash(e)).collect();
-            h.write_u64(digests.len() as u64);
-            for digest in digests {
-                h.write_str(&digest);
-            }
-        }
-        if let Some(matches) = fn_by_name.get(callee) {
-            h.write_tag("callee_contract");
-            h.write_str(callee);
-            let mut sorted: Vec<&FnDecl> = matches.clone();
-            sorted.sort_by(|a, b| {
-                a.crate_name
-                    .cmp(&b.crate_name)
-                    .then_with(|| a.name.cmp(&b.name))
-            });
-            h.write_u64(sorted.len() as u64);
-            for cf in sorted {
-                h.write_str(&contract_hash(cf));
-            }
-        } else if extern_by_name.contains_key(callee) {
-            continue;
-        } else if is_builtin_callee(callee) {
-            h.write_tag("callee_builtin");
-            h.write_str(callee);
-        } else {
-            // Fail-closed sentinel: NEVER silently skip an unresolved callee!
-            h.write_tag("callee_unresolved");
-            h.write_str(&format!("UNRESOLVED:{}", callee));
-        }
-    }
-
-    h.write_tag("REF_TYPES");
-    h.write_u64(refs.types.len() as u64);
-    for tname in &refs.types {
-        h.write_str(tname);
-        let mut structs = struct_map.get(tname.as_str()).cloned().unwrap_or_default();
-        structs.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
-        let mut enums = enum_map.get(tname.as_str()).cloned().unwrap_or_default();
-        enums.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
-        h.write_u64(structs.len() as u64);
-        for s in &structs {
-            hash_struct_decl(h, s);
-        }
-        h.write_u64(enums.len() as u64);
-        for e in &enums {
-            hash_enum_decl(h, e);
-        }
-        if structs.is_empty() && enums.is_empty() {
-            if alias_map.contains_key(tname.as_str()) {
-                h.write_str("ALIAS");
-            } else {
-                h.write_str(&format!("UNRESOLVED_TYPE:{}", tname));
-            }
-        }
-    }
-
-    for (tag, digests) in [
-        ("REF_DROPS", &drop_digests),
-        ("TEMPLATE_BODIES", &template_digests),
-    ] {
-        h.write_tag(tag);
-        h.write_u64(digests.len() as u64);
-        for (name, digest) in digests {
-            h.write_str(name);
-            h.write_str(digest);
-        }
-    }
-
-    // Hash referenced resources.
-    h.write_tag("REF_RESOURCES");
-    h.write_u64(refs.resources.len() as u64);
-    for rname in &refs.resources {
-        h.write_str(rname);
-        if let Some(decls) = resource_map.get(rname.as_str()) {
-            let mut sorted = decls.clone();
-            sorted.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
-            h.write_bool(true);
-            h.write_u64(sorted.len() as u64);
-            for r in sorted {
-                hash_resource_decl(h, r);
-            }
-        } else {
-            h.write_bool(false);
-            h.write_str(&format!("UNRESOLVED_RESOURCE:{}", rname));
-        }
-    }
-
-    // Hash referenced consts.
-    h.write_tag("REF_CONSTS");
-    h.write_u64(ref_consts.len() as u64);
-    for cname in &ref_consts {
-        h.write_str(cname);
-        if let Some(decls) = const_map.get(cname.as_str()) {
-            let mut sorted = decls.clone();
-            sorted.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
-            h.write_bool(true);
-            h.write_u64(sorted.len() as u64);
-            for c in sorted {
-                hash_const_decl(h, c);
-            }
-        } else {
-            h.write_bool(false);
-            h.write_str(&format!("UNRESOLVED_CONST:{}", cname));
-        }
-    }
-
-    // Hash referenced type aliases.
-    h.write_tag("REF_TYPE_ALIASES");
-    h.write_u64(ref_aliases.len() as u64);
-    for aname in &ref_aliases {
-        h.write_str(aname);
-        if let Some(decls) = alias_map.get(aname.as_str()) {
-            let mut sorted = decls.clone();
-            sorted.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
-            h.write_u64(sorted.len() as u64);
-            for ta in sorted {
-                hash_type_alias(h, ta);
-            }
-        }
-    }
+    ProgramIndex::new(prog).expand_and_hash(h, refs, closure);
 }
 
 fn hash_contract_map_context<'a, F>(lookup: F, h: &mut DomainHasher, refs: &SymbolRefs)
@@ -1307,19 +1410,7 @@ pub fn proof_unit_hash_v2(
     cap_hash: &str,
     dep_abi_hashes: &BTreeMap<String, String>,
 ) -> String {
-    let mut h = DomainHasher::new(DOMAIN_PROOF_V2);
-    h.write_tag("PROOF_UNIT_V2");
-    h.write_str(target);
-    h.write_str(cap_hash);
-    h.write_tag("DEP_ABIS");
-    h.write_u64(dep_abi_hashes.len() as u64);
-    for (dep_crate, abi_hash) in dep_abi_hashes {
-        h.write_str(dep_crate);
-        h.write_str(abi_hash);
-    }
-    h.write_tag("UNIT_DIGEST");
-    h.write_str(&proof_unit_hash(f, prog));
-    h.finish_hex()
+    ProgramIndex::new(prog).proof_unit_hash_v2(f, target, cap_hash, dep_abi_hashes)
 }
 
 fn hash_stmt(
@@ -3854,5 +3945,29 @@ mod phase2_tests {
         ] {
             assert!(!is_builtin_callee(name), "{name}");
         }
+    }
+
+    #[test]
+    fn program_index_matches_direct_hash_and_distinguishes_data_model() {
+        let mut src = String::new();
+        for i in 0..200 {
+            src.push_str(&format!("fn f{i}(x: i64) -> i64 {{ ret x + {i}; }}\n"));
+        }
+        let prog = parse(&src);
+        let idx = ProgramIndex::new(&prog);
+        let deps = BTreeMap::new();
+        for f in &prog.functions[..5] {
+            assert_eq!(idx.proof_unit_hash(f), proof_unit_hash(f, &prog));
+            assert_eq!(
+                idx.proof_unit_hash_v2(f, "linux-x64", "cap", &deps),
+                proof_unit_hash_v2(f, &prog, "linux-x64", "cap", &deps)
+            );
+            assert_ne!(
+                idx.proof_unit_hash_v2(f, "linux-x64", "cap", &deps),
+                idx.proof_unit_hash_v2(f, "wasm32", "cap", &deps)
+            );
+        }
+        assert_eq!(target_data_model("wasm32"), "ptr32");
+        assert_eq!(target_data_model("linux-x64"), "ptr64");
     }
 }

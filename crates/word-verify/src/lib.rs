@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use word_ast::ast::*;
 use word_ast::SourceMap;
-use word_hash::{cap_policy_hash, proof_unit_hash_v2, CrateProofCache, ProofCache};
+use word_hash::{cap_policy_hash, CrateProofCache, ProgramIndex, ProofCache};
 
 use crate::cap::{compute_transitive_effects, fn_canonical_key};
 use crate::own::TypeTable;
@@ -46,10 +46,11 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "p3c";
+const RULES_VERSION: &str = "m1a";
 
 pub struct Verifier<'a> {
     program: &'a Program,
+    program_index: ProgramIndex<'a>,
     target: String,
     sourcemap: Option<SourceMap>,
     cap_policy: CrateCapPolicy,
@@ -209,6 +210,7 @@ impl<'a> Verifier<'a> {
         let call_graph = CallGraph::build(&items.shadow);
         Self {
             program,
+            program_index: ProgramIndex::new(program),
             target: target.to_string(),
             sourcemap: None,
             cap_policy: CrateCapPolicy::unrestricted(),
@@ -357,9 +359,8 @@ impl<'a> Verifier<'a> {
 
     fn proof_hash_for_fn(&self, f: &FnDecl) -> String {
         let cap_hash = self.cap_hash_for_fn(f);
-        proof_unit_hash_v2(
+        self.program_index.proof_unit_hash_v2(
             f,
-            self.program,
             &self.target,
             &cap_hash,
             &self.dep_abi_hashes,
