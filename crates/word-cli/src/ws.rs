@@ -437,6 +437,7 @@ fn verify_single_crate(
     let mut modular_verified = BTreeSet::new();
     if rc.own_program.functions.iter().any(|f| !f.type_params.is_empty())
         || !rc.own_program.iface_impls.is_empty()
+        || !rc.own_program.ifaces.is_empty()
     {
         let mut raw_resolved = rc.verify_program.clone();
         if word_ast::resolve_surface(&mut raw_resolved).is_ok() {

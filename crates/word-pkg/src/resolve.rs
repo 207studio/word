@@ -1183,6 +1183,21 @@ impl ResolvedWorkspace {
                             let mut rl = m_locals.clone();
                             rl.insert("v".to_string());
                             ctx.resolve_refinement_expr(r, &rl)?;
+                            if iface.is_pub {
+                                check_expr_visibility_for_pub(
+                                    r,
+                                    &rl,
+                                    &orig_name,
+                                    "iface",
+                                    r.span,
+                                    spec,
+                                    &local_symbols,
+                                    &global_type_vis,
+                                    &global_const_vis,
+                                    &global_fn_vis,
+                                    &source_map,
+                                )?;
+                            }
                         }
                     }
                     ctx.resolve_type(&mut m.ret_ty, m.span)?;
@@ -1202,17 +1217,77 @@ impl ResolvedWorkspace {
                         rl.insert("v".to_string());
                         rl.insert("ret".to_string());
                         ctx.resolve_refinement_expr(r, &rl)?;
+                        if iface.is_pub {
+                            check_expr_visibility_for_pub(
+                                r,
+                                &rl,
+                                &orig_name,
+                                "iface",
+                                r.span,
+                                spec,
+                                &local_symbols,
+                                &global_type_vis,
+                                &global_const_vis,
+                                &global_fn_vis,
+                                &source_map,
+                            )?;
+                        }
                     }
                     for req in &mut m.requires {
                         ctx.resolve_expr(req, &m_locals)?;
+                        if iface.is_pub {
+                            check_expr_visibility_for_pub(
+                                req,
+                                &m_locals,
+                                &orig_name,
+                                "iface",
+                                req.span,
+                                spec,
+                                &local_symbols,
+                                &global_type_vis,
+                                &global_const_vis,
+                                &global_fn_vis,
+                                &source_map,
+                            )?;
+                        }
                     }
                     let mut ens_locals = m_locals.clone();
                     ens_locals.insert("ret".to_string());
                     for ens in &mut m.ensures {
                         ctx.resolve_expr(ens, &ens_locals)?;
+                        if iface.is_pub {
+                            check_expr_visibility_for_pub(
+                                ens,
+                                &ens_locals,
+                                &orig_name,
+                                "iface",
+                                ens.span,
+                                spec,
+                                &local_symbols,
+                                &global_type_vis,
+                                &global_const_vis,
+                                &global_fn_vis,
+                                &source_map,
+                            )?;
+                        }
                     }
                     if let Some(ref mut dec) = m.decreases {
                         ctx.resolve_expr(dec, &m_locals)?;
+                        if iface.is_pub {
+                            check_expr_visibility_for_pub(
+                                dec,
+                                &m_locals,
+                                &orig_name,
+                                "iface",
+                                dec.span,
+                                spec,
+                                &local_symbols,
+                                &global_type_vis,
+                                &global_const_vis,
+                                &global_fn_vis,
+                                &source_map,
+                            )?;
+                        }
                     }
                 }
                 iface.name = mangled.clone();
@@ -2096,7 +2171,11 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                 if args.is_empty() || all_bare_tps {
                     String::new()
                 } else {
-                    format!("__a_{}", args.join("_"))
+                    let parts: Vec<String> = args
+                        .iter()
+                        .map(|a| format!("{}t{}", a.len(), a))
+                        .collect();
+                    format!("__a_{}", parts.join("_"))
                 }
             };
             let first_name = match tokens.get(i).map(|t| &t.kind) {

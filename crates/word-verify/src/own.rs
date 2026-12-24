@@ -35,11 +35,26 @@ pub(crate) struct Sig<'a> {
     pub(crate) projection: Ownership,
 }
 
+fn subst_ty_own(ty: &Type, map: &HashMap<String, Type>) -> Type {
+    match ty {
+        Type::TypeParam(p) => map.get(p).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Slice(e) => Type::Slice(Box::new(subst_ty_own(e, map))),
+        Type::Array(e, n) => Type::Array(Box::new(subst_ty_own(e, map)), *n),
+        Type::NamedArray(e, n) => Type::NamedArray(Box::new(subst_ty_own(e, map)), n.clone()),
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_ty_own(a, map)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
 pub(crate) struct TypeTable<'a> {
     pub(crate) info: DropInfo,
     structs: HashMap<String, &'a StructDecl>,
     enums: HashMap<String, &'a EnumDecl>,
     sigs: HashMap<String, Sig<'a>>,
+    iface_tps: HashMap<String, Vec<String>>,
     consts: HashMap<String, Type>,
 }
 
@@ -50,6 +65,7 @@ impl<'a> TypeTable<'a> {
             structs: HashMap::new(),
             enums: HashMap::new(),
             sigs: HashMap::new(),
+            iface_tps: HashMap::new(),
             consts: HashMap::new(),
         };
         for s in &p.structs {
@@ -76,13 +92,14 @@ impl<'a> TypeTable<'a> {
             for m in &iface.methods {
                 let key = format!("__iface::{}::{}", iface.name, m.name);
                 t.sigs.insert(
-                    key,
+                    key.clone(),
                     Sig {
                         params: &m.params,
                         ret_ty: &m.ret_ty,
                         projection: m.ret_ownership,
                     },
                 );
+                t.iface_tps.insert(key, iface.type_params.clone());
             }
         }
         for c in &p.consts {
@@ -702,19 +719,48 @@ impl<'t, 'a> Pass<'t, 'a> {
         let mut places: Vec<(Vec<String>, bool, Span)> = Vec::new();
         let mut any_from_drop = false;
         let mut any_derived = false;
+        let iface_subst: Option<HashMap<String, Type>> =
+            if callee.starts_with("__iface::") && !type_args.is_empty() {
+                let mut m = HashMap::new();
+                m.insert("Self".to_string(), type_args[0].clone());
+                if let Some(tps) = table.iface_tps.get(callee) {
+                    for (tp, ta) in tps.iter().zip(type_args.iter().skip(1)) {
+                        m.insert(tp.clone(), ta.clone());
+                    }
+                }
+                Some(m)
+            } else {
+                None
+            };
         for (i, arg) in args.iter().enumerate() {
             let Some(p) = sig.params.get(i) else {
                 self.value(arg, Use::Read);
                 continue;
+            };
+            let eff_param_ty = match &iface_subst {
+                Some(s) => subst_ty_own(&p.ty, s),
+                None => p.ty.clone(),
             };
             let arg_is_noncopy_tp = match &arg.kind {
                 ExprKind::Var(n) => self
                     .var(n)
                     .and_then(|v| v.ty.as_ref())
                     .is_some_and(|t| self.has_noncopy_type_param(t)),
+                ExprKind::Index(base, _) => {
+                    if let ExprKind::Var(n) = &base.kind {
+                        match self.var(n).and_then(|v| v.ty.as_ref()) {
+                            Some(Type::Slice(el) | Type::Array(el, _) | Type::NamedArray(el, _)) => {
+                                self.has_noncopy_type_param(el)
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
                 _ => false,
             };
-            let move_only = self.move_only(Some(&p.ty)) || arg_is_noncopy_tp;
+            let move_only = self.move_only(Some(&eff_param_ty)) || arg_is_noncopy_tp;
             let linear_self = self.self_name.clone().is_some_and(|s| {
                 matches!(&arg.kind, ExprKind::Var(n) if *n == s)
                     && matches!(&p.ty, Type::Struct(t) if table.has_linear_field(&self.crate_name, t))
@@ -1071,7 +1117,15 @@ impl<'t, 'a> Pass<'t, 'a> {
                 survivors.push(self.scopes.clone());
             }
         }
+        let bool_exhaustive = peek.ty == Some(Type::Bool)
+            && arms
+                .iter()
+                .any(|a| matches!(a.pattern.as_ref().map(|p| &p.kind), Some(ExprKind::Bool(true))))
+            && arms
+                .iter()
+                .any(|a| matches!(a.pattern.as_ref().map(|p| &p.kind), Some(ExprKind::Bool(false))));
         let exhaustive = arms.iter().any(|a| a.pattern.is_none())
+            || bool_exhaustive
             || enum_decl.is_some_and(|d| {
                 d.variants.iter().all(|v| {
                     arms.iter().any(|a| {

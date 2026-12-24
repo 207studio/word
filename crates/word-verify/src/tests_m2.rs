@@ -1049,4 +1049,168 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         "expected E_IFACE_UNKNOWN, got:\n{:#?}",
         unknown_bound
     );
+
+    assert_ok(
+        r#"
+        struct C { v: i64 }
+        struct D { c: C }
+        impl C {
+            fn add(inout self, n: i64) -> i64
+                req self.v >= 0 && self.v < 100 && n >= 0 && n < 100
+                ens self.v == old(self.v) + n && ret == self.v
+            {
+                self.v = self.v + n;
+                ret self.v;
+            }
+        }
+        fn set(inout x: i64, n: i64) -> i64
+            ens x == n && ret == 0
+        {
+            x = n;
+            ret 0;
+        }
+        fn bump(inout x: i64) -> i64
+            req x >= 0 && x < 100
+            ens x == old(x) + 1 && ret == x
+        {
+            x = x + 1;
+            ret x;
+        }
+        fn sub(a: i64, b: i64) -> i64
+            req a >= 0 && a < 100 && b >= 0 && b < 100
+            ens ret == a - b
+        {
+            ret a - b;
+        }
+        fn inout_place_preserved() -> i64
+            ens ret == 12
+        {
+            let c = C { v: 1 };
+            let r = set(c.v, if true { 5 } else { 0 });
+            let d = D { c: C { v: 2 } };
+            let r2 = d.c.add(if true { 5 } else { 0 });
+            ret c.v + d.c.v;
+        }
+        fn ltr_bare_var() -> i64
+            ens ret == 1
+        {
+            let x: i64 = 0;
+            ret x + (if true { bump(x) } else { 0 });
+        }
+        fn ltr_call_scalar_var() -> i64
+            ens ret == -1
+        {
+            let y: i64 = 0;
+            ret sub(y, if true { bump(y) } else { 0 });
+        }
+        "#,
+    );
+
+    assert_rejects(
+        r#"
+        struct B<A> { v: A }
+        pub iface C { fn c(view self) -> i64 ens ret >= 0; }
+        impl<A> C for B<A> { fn c(view self) -> i64 ens ret == 1 { ret 1; } }
+        impl C for B<bool> { fn c(view self) -> i64 ens ret == 2 { ret 2; } }
+        "#,
+        "E_IFACE_DUPLICATE_IMPL",
+    );
+
+    let struct_bound_err = Parser::new(
+        tokenize("struct Bad<T: Ord> { v: T }").unwrap(),
+    )
+    .parse_program();
+    assert!(struct_bound_err.is_err(), "struct type bounds must fail at parse time");
+
+    assert_ok(
+        r#"
+        struct A_B { x: i64 }
+        struct A { x: i64 }
+        struct B_C { x: i64 }
+        struct C { x: i64 }
+        struct P<X, Y> { x: X, y: Y }
+        pub iface I { fn f(view self) -> i64 ens ret >= 0; }
+        impl I for P<A_B, C> { fn f(view self) -> i64 ens ret == 1 { ret 1; } }
+        impl I for P<A, B_C> { fn f(view self) -> i64 ens ret == 2 { ret 2; } }
+        "#,
+    );
+
+    let generic_mut_liskov = verify_modular_src(
+        r#"
+        struct Box<T> { count: i64, val: T }
+        pub iface Mut<T> {
+            fn mutate(view self, inout b: Box<T>) -> i64
+                req b.count == 5
+                ens b.count == 5;
+        }
+        struct S { x: i64 }
+        impl<T> Mut<T> for S {
+            fn mutate(view self, inout b: Box<T>) -> i64
+                req b.count == 5
+            {
+                b.count = 0;
+                ret 0;
+            }
+        }
+        "#,
+    );
+    assert!(
+        generic_mut_liskov.iter().any(|d| d.code == "E_IFACE_LISKOV_ENS"),
+        "generic impl<T> inout Box<T> must havoc fields: {:#?}",
+        generic_mut_liskov
+    );
+
+    let dup_generic_impl = verify_modular_src(
+        r#"
+        struct Box<T> { val: T }
+        pub iface Show { fn show(view self) -> i64 ens ret > 0; }
+        impl<T> Show for Box<T> {
+            fn show(view self) -> i64 ens ret > 0 { ret 1; }
+            fn show(view self) -> i64 { ret -999; }
+        }
+        fn main() -> i64 { let b = Box<i64> { val: 1 }; ret b.show(); }
+        "#,
+    );
+    assert!(
+        dup_generic_impl.iter().any(|d| d.code == "E_DUPLICATE_FN"),
+        "duplicate method in generic impl<T> must emit E_DUPLICATE_FN pre-mono: {:#?}",
+        dup_generic_impl
+    );
+
+    let colliding_tp_own = verify_modular_src(
+        r#"
+        pub iface Consumer<T> { fn eat(view self, item: T) -> i64; }
+        pub fn dup<T: Copy, U: Consumer<U>>(view c: U, view s: Slice<U>) -> i64
+            req s.len >= 1
+        {
+            let a = c.eat(s[0]);
+            let b = c.eat(s[0]);
+            ret a + b;
+        }
+        "#,
+    );
+    assert!(
+        colliding_tp_own.iter().any(|d| d.code == "E_PARTIAL_MOVE"),
+        "iface type param name T must not inherit caller Copy bound: {:#?}",
+        colliding_tp_own
+    );
+
+    assert_ok(
+        r#"
+        struct Box<T> { val: T }
+        impl Box<i64> { fn tag(view self) -> i64 ens ret == 1 { ret 1; } }
+        impl Box<bool> { fn tag(view self) -> i64 ens ret == 2 { ret 2; } }
+        fn main() -> i64 ens ret == 3 {
+            let a = Box<i64> { val: 42 };
+            let b = Box<bool> { val: true };
+            ret a.tag() + b.tag();
+        }
+        "#,
+    );
+
+    let bad_extern = Parser::new(
+        tokenize("extern \"C\" fn Foo__i_Bar__m_baz() -> i64;").unwrap(),
+    )
+    .parse_program();
+    assert!(bad_extern.is_err(), "extern C fn must not use reserved mangling markers");
 }

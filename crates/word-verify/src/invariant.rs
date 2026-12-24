@@ -579,14 +579,17 @@ impl<'a> Verifier<'a> {
                     st.var_types.get(root).cloned()
                 };
                 for seg in parts {
-                    let Some(Type::Struct(sname)) = cur_ty.clone() else {
+                    let Some(Type::Struct(sname) | Type::Generic { name: sname, .. }) =
+                        cur_ty.clone()
+                    else {
                         break;
                     };
                     let Some(decl) = self.types.struct_decl(&f.crate_name, &sname) else {
                         break;
                     };
-                    if decl.models.iter().any(|m| m.name == seg) {
-                        break;
+                    if let Some(m) = decl.models.iter().find(|m| m.name == seg) {
+                        cur_ty = Some(m.ty.clone());
+                        continue;
                     }
                     if decl.is_opaque
                         && !decl.crate_name.is_empty()
@@ -912,14 +915,17 @@ impl<'a> Verifier<'a> {
                     .find(|(f, _)| f == root)
                     .map(|(_, t)| t.clone());
                 for seg in parts {
-                    let Some(Type::Struct(sname)) = cur_ty.clone() else {
+                    let Some(Type::Struct(sname) | Type::Generic { name: sname, .. }) =
+                        cur_ty.clone()
+                    else {
                         break;
                     };
                     let Some(decl) = self.types.struct_decl(&owner.crate_name, &sname) else {
                         break;
                     };
-                    if decl.models.iter().any(|m| m.name == seg) {
-                        break;
+                    if let Some(m) = decl.models.iter().find(|m| m.name == seg) {
+                        cur_ty = Some(m.ty.clone());
+                        continue;
                     }
                     if decl.is_opaque
                         && !decl.crate_name.is_empty()

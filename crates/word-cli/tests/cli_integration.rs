@@ -2194,5 +2194,76 @@ fn main() -> i64 { ret 0; }
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
     assert_eq!(code, Some(1), "self.hidden in foreign iface impl must fail: {}{}", out, err);
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::{Show, Secret}
+impl Show for Secret {
+    fn show(view self) -> i64 ens ret == 99 { ret 99; }
+}
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "cross-crate duplicate impl must fail: {}{}", out, err);
+    assert!(out.contains("E_IFACE_DUPLICATE_IMPL"), "{}", out);
+
+    write_file(
+        &dir.join("bool_match_build.word"),
+        r#"
+fn pick(b: bool) -> i64 ens ret >= 1 && ret <= 2 {
+    let y: i64 = match b { true => 1, false => 2, };
+    ret y;
+}
+fn tail(b: bool) -> i64 ens ret >= 1 && ret <= 2 {
+    match b {
+        true => { ret 1; }
+        false => { ret 2; }
+    }
+}
+fn main() -> i64 { ret pick(true) + tail(false); }
+"#,
+    );
+    let (code, out, err) = wordc_in(
+        &dir,
+        &["build", "bool_match_build.word", "--target=linux-x64", "-o", "bm", "--format=agent", "--no-cache"],
+    );
+    assert_eq!(code, Some(0), "exhaustive bool match must verify AND build: {}{}", out, err);
+
+    write_file(
+        &dir.join("crates/dep/src/lib.word"),
+        r#"
+pub opaque struct Secret<T> { raw: i64, val: T }
+inv raw >= 0
+pub opaque struct Outer { inner: Secret<i64> }
+model sec: Secret<i64> = inner
+"#,
+    );
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Secret
+pub iface LeakGen {
+    fn f(view self, view s: Secret<i64>) -> i64 req s.raw >= 0;
+}
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "generic opaque field in iface req must fail: {}{}", out, err);
+    assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Outer
+fn leak_chain(view o: Outer) -> i64 req o.sec.raw >= 0 { ret 0; }
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "model-chained opaque private field must fail: {}{}", out, err);
+    assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
     let _ = fs::remove_dir_all(&dir);
 }

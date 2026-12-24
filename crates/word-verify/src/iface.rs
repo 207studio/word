@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use word_ast::ast::*;
@@ -408,26 +408,157 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn types_unify_impl(
+        &self,
+        a: &Type,
+        b: &Type,
+        subst: &mut HashMap<String, Type>,
+        depth: usize,
+    ) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        let a = Self::resolve_unify_ty(a, subst, 0);
+        let b = Self::resolve_unify_ty(b, subst, 0);
+        if a == b {
+            return true;
+        }
+        match (&a, &b) {
+            (Type::TypeParam(p), other) | (other, Type::TypeParam(p)) => {
+                if Self::ty_mentions_param(other, p) {
+                    return false;
+                }
+                subst.insert(p.clone(), other.clone());
+                true
+            }
+            (Type::Slice(x), Type::Slice(y)) => self.types_unify_impl(x, y, subst, depth + 1),
+            (Type::Array(x, m), Type::Array(y, n)) => {
+                m == n && self.types_unify_impl(x, y, subst, depth + 1)
+            }
+            (Type::NamedArray(x, m), Type::NamedArray(y, n)) => {
+                m == n && self.types_unify_impl(x, y, subst, depth + 1)
+            }
+            (
+                Type::Generic { name: na, args: aa },
+                Type::Generic { name: nb, args: ab },
+            ) => {
+                aa.len() == ab.len()
+                    && (na == nb || short_name(na) == short_name(nb) && (na == nb || !na.contains("__") || !nb.contains("__")))
+                    && aa
+                        .iter()
+                        .zip(ab)
+                        .all(|(x, y)| self.types_unify_impl(x, y, subst, depth + 1))
+            }
+            (Type::Struct(na), Type::Struct(nb)) | (Type::Enum(na), Type::Enum(nb)) => na == nb,
+            (
+                Type::Resource { name: na, state: sa },
+                Type::Resource { name: nb, state: sb },
+            ) => na == nb && sa == sb,
+            _ => false,
+        }
+    }
+
+    fn resolve_unify_ty(ty: &Type, subst: &HashMap<String, Type>, depth: usize) -> Type {
+        if depth > 16 {
+            return ty.clone();
+        }
+        match ty {
+            Type::TypeParam(p) => match subst.get(p) {
+                Some(next) => Self::resolve_unify_ty(next, subst, depth + 1),
+                None => ty.clone(),
+            },
+            Type::Slice(e) => Type::Slice(Box::new(Self::resolve_unify_ty(e, subst, depth + 1))),
+            Type::Array(e, n) => {
+                Type::Array(Box::new(Self::resolve_unify_ty(e, subst, depth + 1)), *n)
+            }
+            Type::NamedArray(e, n) => {
+                Type::NamedArray(Box::new(Self::resolve_unify_ty(e, subst, depth + 1)), n.clone())
+            }
+            Type::Generic { name, args } => Type::Generic {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|a| Self::resolve_unify_ty(a, subst, depth + 1))
+                    .collect(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn ty_mentions_param(ty: &Type, p: &str) -> bool {
+        match ty {
+            Type::TypeParam(q) => q == p,
+            Type::Slice(e) | Type::Array(e, _) | Type::NamedArray(e, _) => {
+                Self::ty_mentions_param(e, p)
+            }
+            Type::Generic { args, .. } => args.iter().any(|a| Self::ty_mentions_param(a, p)),
+            _ => false,
+        }
+    }
+
+    fn tag_impl_ty(ty: &Type, tps: &[String], prefix: &str) -> Type {
+        match ty {
+            Type::TypeParam(p) if tps.contains(p) => Type::TypeParam(format!("{}:{}", prefix, p)),
+            Type::Slice(e) => Type::Slice(Box::new(Self::tag_impl_ty(e, tps, prefix))),
+            Type::Array(e, n) => Type::Array(Box::new(Self::tag_impl_ty(e, tps, prefix)), *n),
+            Type::NamedArray(e, n) => {
+                Type::NamedArray(Box::new(Self::tag_impl_ty(e, tps, prefix)), n.clone())
+            }
+            Type::Generic { name, args } => Type::Generic {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|a| Self::tag_impl_ty(a, tps, prefix))
+                    .collect(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn impls_overlap(&self, a: &IfaceImplDecl, b: &IfaceImplDecl) -> bool {
+        if a.iface_args.len() != b.iface_args.len() {
+            return false;
+        }
+        let a_target = Self::tag_impl_ty(&a.target_ty, &a.type_params, "$L");
+        let b_target = Self::tag_impl_ty(&b.target_ty, &b.type_params, "$R");
+        let mut subst = HashMap::new();
+        if !self.types_unify_impl(&a_target, &b_target, &mut subst, 0) {
+            return false;
+        }
+        for (aa, ba) in a.iface_args.iter().zip(&b.iface_args) {
+            let at = Self::tag_impl_ty(aa, &a.type_params, "$L");
+            let bt = Self::tag_impl_ty(ba, &b.type_params, "$R");
+            if !self.types_unify_impl(&at, &bt, &mut subst, 0) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn verify_iface_impls_inner(&mut self, only_crate: &str, pre_mono: bool) {
-        let mut seen_impls: HashSet<(String, String, String)> = HashSet::new();
+        let mut seen_impls: Vec<(String, IfaceImplDecl)> = Vec::new();
         let impls = self.program.iface_impls.clone();
 
         for imp in &impls {
-            if !only_crate.is_empty() && !imp.crate_name.is_empty() && imp.crate_name != only_crate
-            {
-                continue;
-            }
+            let is_local = only_crate.is_empty()
+                || imp.crate_name.is_empty()
+                || imp.crate_name == only_crate;
             let Some(iface) = self.find_iface_decl(&imp.iface_name).cloned() else {
-                self.emit_diag(
-                    "E_IFACE_UNKNOWN",
-                    &imp.target_base,
-                    &imp.crate_name,
-                    &imp.span,
-                    format!("unknown interface `{}` in `impl`", imp.iface_name),
-                    None,
-                    None,
-                    format!("declare `iface {}` or import it before implementing", imp.iface_name),
-                );
+                if is_local {
+                    self.emit_diag(
+                        "E_IFACE_UNKNOWN",
+                        &imp.target_base,
+                        &imp.crate_name,
+                        &imp.span,
+                        format!("unknown interface `{}` in `impl`", imp.iface_name),
+                        None,
+                        None,
+                        format!(
+                            "declare `iface {}` or import it before implementing",
+                            imp.iface_name
+                        ),
+                    );
+                }
                 continue;
             };
 
@@ -436,33 +567,36 @@ impl<'a> Verifier<'a> {
             } else {
                 format!("{}::{}", iface.crate_name, iface.name)
             };
-            let args_key = imp
-                .iface_args
-                .iter()
-                .map(|a| self.normalize_liskov_ty(a).display())
-                .collect::<Vec<_>>()
-                .join(",");
-            let target_key = self.normalize_liskov_ty(&imp.target_ty).display();
 
-            if !seen_impls.insert((iface_key, args_key, target_key)) {
-                self.emit_diag(
-                    "E_IFACE_DUPLICATE_IMPL",
-                    &imp.target_base,
-                    &imp.crate_name,
-                    &imp.span,
-                    format!(
-                        "duplicate implementation of interface `{}` for `{}`",
-                        imp.iface_name,
-                        imp.target_ty.display()
-                    ),
-                    None,
-                    None,
-                    format!(
-                        "keep at most one `impl {} for {}` block",
-                        imp.iface_name,
-                        imp.target_ty.display()
-                    ),
-                );
+            let overlaps = seen_impls
+                .iter()
+                .any(|(prev_iface, prev_imp)| prev_iface == &iface_key && self.impls_overlap(prev_imp, imp));
+            if overlaps {
+                if is_local {
+                    self.emit_diag(
+                        "E_IFACE_DUPLICATE_IMPL",
+                        &imp.target_base,
+                        &imp.crate_name,
+                        &imp.span,
+                        format!(
+                            "overlapping or duplicate implementation of interface `{}` for `{}`",
+                            imp.iface_name,
+                            imp.target_ty.display()
+                        ),
+                        None,
+                        None,
+                        format!(
+                            "keep at most one non-overlapping `impl {} for {}` block across crates",
+                            imp.iface_name,
+                            imp.target_ty.display()
+                        ),
+                    );
+                }
+                continue;
+            }
+            seen_impls.push((iface_key, imp.clone()));
+
+            if !is_local {
                 continue;
             }
 
@@ -696,7 +830,7 @@ impl<'a> Verifier<'a> {
                 st.slice_len_keys.insert(len_key.clone());
                 st.assume_slice_len_range(&len_key);
                 pre_subst.insert(len_key.clone(), LinExpr::var(&len_key));
-            } else if let Type::Struct(ref sname) = p_ty {
+            } else if let Type::Struct(ref sname) | Type::Generic { name: ref sname, .. } = p_ty {
                 self.register_struct_fields_ssa(&mut st, &p.name, sname, 0);
                 self.assume_invariants_at(&mut st, &p.name, sname, 0);
                 let mut fkeys = BTreeSet::new();
@@ -849,7 +983,7 @@ impl<'a> Verifier<'a> {
                         st.assume_slice_len_range(&post_len);
                     }
                 }
-                if let Type::Struct(ref sname) = p_ty {
+                if let Type::Struct(ref sname) | Type::Generic { name: ref sname, .. } = p_ty {
                     self.havoc_struct_fields(&mut st, pname, sname, 0);
                     self.assume_invariants_at(&mut st, pname, sname, 0);
                 }
@@ -864,7 +998,7 @@ impl<'a> Verifier<'a> {
             st.ssa_map.insert("ret.len".to_string(), "ret.len".to_string());
             st.slice_len_keys.insert("ret.len".to_string());
             st.assume_slice_len_range("ret.len");
-        } else if let Type::Struct(ref sname) = actual_ret {
+        } else if let Type::Struct(ref sname) | Type::Generic { name: ref sname, .. } = actual_ret {
             self.register_struct_fields_ssa(&mut st, "ret", sname, 0);
             self.assume_invariants_at(&mut st, "ret", sname, 0);
         }
@@ -1016,6 +1150,7 @@ impl<'a> Verifier<'a> {
         mut cache: ModCache<'_>,
     ) -> (Vec<String>, crate::VerifyReport) {
         self.ensure_consts_evaluated();
+        self.emit_item_diags(crate_filter);
         self.verify_iface_decls_and_bounds(crate_filter);
         self.verify_iface_impls_inner(crate_filter, true);
 

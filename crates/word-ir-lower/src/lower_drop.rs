@@ -326,6 +326,15 @@ impl<'a> FnLowerCtx<'a> {
         if arms.iter().any(|a| a.pattern.is_none()) {
             return true;
         }
+        if scrut_ty == Some(&Type::Bool) {
+            let has_true = arms
+                .iter()
+                .any(|a| matches!(a.pattern.as_ref().map(|p| &p.kind), Some(ExprKind::Bool(true))));
+            let has_false = arms
+                .iter()
+                .any(|a| matches!(a.pattern.as_ref().map(|p| &p.kind), Some(ExprKind::Bool(false))));
+            return has_true && has_false;
+        }
         let Some(Type::Enum(name)) = scrut_ty else {
             return false;
         };

@@ -77,7 +77,10 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
     let templates = pipeline::generic_templates(&program);
     let mut cache = ProofCache::load(".wordcache");
     let mut modular_verified = std::collections::BTreeSet::new();
-    if program.functions.iter().any(|f| !f.type_params.is_empty()) || !program.iface_impls.is_empty() {
+    if program.functions.iter().any(|f| !f.type_params.is_empty())
+        || !program.iface_impls.is_empty()
+        || !program.ifaces.is_empty()
+    {
         let mut raw_resolved = program.clone();
         if word_ast::resolve_surface(&mut raw_resolved).is_ok() {
             let (verified_fns, mod_report) = Verifier::new_for_target(&raw_resolved, req.target)

@@ -282,7 +282,14 @@ impl Parser {
     }
 
     fn parse_type_params(&mut self) -> Result<Vec<String>, String> {
-        let (params, _) = self.parse_type_params_with_bounds()?;
+        let (params, bounds) = self.parse_type_params_with_bounds()?;
+        if let Some((tp, bs)) = bounds.first() {
+            let sp = bs.first().map_or(self.peek().span, |b| b.span);
+            return Err(format!(
+                "line {}:{}: interface bounds on type parameter '{}' are only supported on `fn` and `impl` declarations",
+                sp.line, sp.col, tp
+            ));
+        }
         Ok(params)
     }
 
@@ -732,7 +739,8 @@ impl Parser {
 
     fn parse_struct(&mut self, is_pub: bool, is_opaque: bool) -> Result<StructDecl, String> {
         let tok = self.expect(TokenKind::Struct)?;
-        let (name, _) = self.expect_ident()?;
+        let (name, nspan) = self.expect_ident()?;
+        reject_reserved_ident(&name, nspan)?;
         let type_params = self.parse_type_params()?;
         self.type_params = type_params.clone();
         self.expect(TokenKind::LBrace)?;
@@ -810,7 +818,8 @@ impl Parser {
 
     fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, String> {
         let tok = self.expect(TokenKind::Enum)?;
-        let (name, _) = self.expect_ident()?;
+        let (name, nspan) = self.expect_ident()?;
+        reject_reserved_ident(&name, nspan)?;
         let type_params = self.parse_type_params()?;
         self.type_params = type_params.clone();
         self.expect(TokenKind::LBrace)?;
@@ -1313,7 +1322,8 @@ impl Parser {
 
     fn parse_iface(&mut self, is_pub: bool) -> Result<IfaceDecl, String> {
         let span = self.advance().span;
-        let (name, _) = self.expect_ident()?;
+        let (name, nspan) = self.expect_ident()?;
+        reject_reserved_ident(&name, nspan)?;
         let type_params = self.parse_type_params()?;
         let mut scoped_tps = type_params.clone();
         scoped_tps.push("Self".to_string());
@@ -1419,7 +1429,8 @@ impl Parser {
                 iface_header.is_some()
             };
             let fn_tok = self.expect(TokenKind::Fn)?;
-            let (mname, _) = self.expect_member_ident()?;
+            let (mname, mspan) = self.expect_member_ident()?;
+            reject_reserved_ident(&mname, mspan)?;
             let (fn_type_params, fn_type_bounds) = self.parse_type_params_with_bounds()?;
             let mut combined_tps = impl_type_params.clone();
             for tp in fn_type_params {
@@ -1450,7 +1461,13 @@ impl Parser {
             )?;
             f.ret_ownership = ret_ownership;
             f.type_bounds = combined_bounds;
-            f.method_of = Some(target_base.clone());
+            let specialized_inherent = iface_header.is_none()
+                && matches!(&target_ty, Type::Generic { args, .. } if !args.is_empty() && !args_are_distinct_tps(args, &impl_type_params));
+            f.method_of = Some(if specialized_inherent {
+                target_ty.display()
+            } else {
+                target_base.clone()
+            });
             f.method_name = Some(mname.clone());
             if iface_header.is_some() {
                 method_fns.push((mname, mangled));
@@ -1540,7 +1557,8 @@ impl Parser {
         functions: &mut Vec<FnDecl>,
     ) -> Result<(), String> {
         let span = self.expect(TokenKind::Fn)?.span;
-        let (name, _) = self.expect_ident()?;
+        let (name, nspan) = self.expect_ident()?;
+        reject_reserved_ident(&name, nspan)?;
         if self.peek().kind == TokenKind::Lt {
             return Err(format!(
                 "line {}:{}: extern \"C\" function '{}' cannot be generic",
@@ -3453,32 +3471,62 @@ fn mangle_ty_arg(ty: &Type) -> String {
     }
 }
 
-fn mangle_impl_target(target_ty: &Type, target_base: &str, impl_tps: &[String]) -> String {
-    let base = target_base.replace("::", "__");
-    if let Type::Generic { args, .. } = target_ty {
-        let all_bare_tps = !args.is_empty()
-            && args
-                .iter()
-                .all(|a| matches!(a, Type::TypeParam(p) if impl_tps.contains(p)));
-        if !args.is_empty() && !all_bare_tps {
-            let parts: Vec<String> = args.iter().map(mangle_ty_arg).collect();
-            return format!("{}__a_{}", base, parts.join("_"));
-        }
+fn reject_reserved_ident(name: &str, span: Span) -> Result<(), String> {
+    if name.starts_with("__iface") || name.contains("__i_") || name.contains("__m_") {
+        return Err(format!(
+            "line {}:{}: identifier '{}' uses reserved compiler mangling marker (`__iface`/`__i_`/`__m_`)",
+            span.line, span.col, name
+        ));
     }
-    base
+    Ok(())
+}
+
+fn args_are_distinct_tps(args: &[Type], impl_tps: &[String]) -> bool {
+    let mut seen: Vec<&str> = Vec::new();
+    for a in args {
+        let Type::TypeParam(p) = a else {
+            return false;
+        };
+        if !impl_tps.contains(p) || seen.contains(&p.as_str()) {
+            return false;
+        }
+        seen.push(p.as_str());
+    }
+    !args.is_empty()
+}
+
+fn mangle_impl_target(target_ty: &Type, target_base: &str, impl_tps: &[String]) -> String {
+    match target_ty {
+        Type::Generic { args, .. } => {
+            let base = target_base.replace("::", "__");
+            if !args.is_empty() && !args_are_distinct_tps(args, impl_tps) {
+                let parts: Vec<String> = args
+                    .iter()
+                    .map(|a| {
+                        let s = mangle_ty_arg(a);
+                        format!("{}t{}", s.len(), s)
+                    })
+                    .collect();
+                return format!("{}__a_{}", base, parts.join("_"));
+            }
+            base
+        }
+        Type::Struct(_) | Type::Enum(_) | Type::Resource { .. } => target_base.replace("::", "__"),
+        other => mangle_ty_arg(other),
+    }
 }
 
 fn mangle_impl_iface(iface_name: &str, iface_args: &[Type], impl_tps: &[String]) -> String {
     let base = iface_name.replace("::", "__");
-    if iface_args.is_empty() {
+    if iface_args.is_empty() || args_are_distinct_tps(iface_args, impl_tps) {
         return base;
     }
-    let all_bare_tps = iface_args
+    let parts: Vec<String> = iface_args
         .iter()
-        .all(|a| matches!(a, Type::TypeParam(p) if impl_tps.contains(p)));
-    if all_bare_tps {
-        return base;
-    }
-    let parts: Vec<String> = iface_args.iter().map(mangle_ty_arg).collect();
+        .map(|a| {
+            let s = mangle_ty_arg(a);
+            format!("{}t{}", s.len(), s)
+        })
+        .collect();
     format!("{}__a_{}", base, parts.join("_"))
 }

@@ -8,16 +8,135 @@ enum TryKind {
     Result,
 }
 
-struct ControlDesugar {
-    next_id: usize,
-    ret_try: Option<(TryKind, String)>,
+struct ParamPlaceMap {
+    /// Function name -> per-param flag: true iff param is a Copy scalar (safe to hoist places by value).
+    fn_copy_scalar: HashMap<String, Vec<bool>>,
+    /// Method name -> per-arg (after self) flag: true iff ALL methods with this name take a Copy scalar at this arg.
+    method_copy_scalar: HashMap<String, Vec<bool>>,
 }
 
-impl ControlDesugar {
-    fn new(ret_ty: &Type) -> Self {
+impl ParamPlaceMap {
+    fn from_program(program: &Program) -> Self {
+        let is_copy_scalar = |p: &Param| {
+            p.ownership == Ownership::Copy && (p.ty.is_numeric() || p.ty == Type::Bool)
+        };
+        let mut fn_copy_scalar: HashMap<String, Vec<bool>> = HashMap::new();
+        let mut method_copy_scalar: HashMap<String, Vec<bool>> = HashMap::new();
+        let mut record_fn = |name: &str, params: &[Param], method_name: Option<&str>| {
+            let flags: Vec<bool> = params.iter().map(is_copy_scalar).collect();
+            let merge = |entry: &mut Vec<bool>, next: &[bool]| {
+                if entry.len() != next.len() {
+                    entry.iter_mut().for_each(|v| *v = false);
+                } else {
+                    for (a, &b) in entry.iter_mut().zip(next) {
+                        *a &= b;
+                    }
+                }
+            };
+            fn_copy_scalar
+                .entry(name.to_string())
+                .and_modify(|e| merge(e, &flags))
+                .or_insert_with(|| flags.clone());
+            let short = strip_qualifier(name);
+            if short != name {
+                fn_copy_scalar
+                    .entry(short.to_string())
+                    .and_modify(|e| merge(e, &flags))
+                    .or_insert_with(|| flags.clone());
+            }
+            if let Some(mn) = method_name {
+                let mflags: Vec<bool> = params.iter().skip(1).map(is_copy_scalar).collect();
+                method_copy_scalar
+                    .entry(mn.to_string())
+                    .and_modify(|e| merge(e, &mflags))
+                    .or_insert(mflags);
+            }
+        };
+        for f in &program.functions {
+            record_fn(&f.name, &f.params, f.method_name.as_deref());
+        }
+        for f in &program.extern_fns {
+            record_fn(&f.name, &f.params, None);
+        }
+        for iface in &program.ifaces {
+            for m in &iface.methods {
+                let mflags: Vec<bool> = m.params.iter().skip(1).map(is_copy_scalar).collect();
+                method_copy_scalar
+                    .entry(m.name.clone())
+                    .and_modify(|e| {
+                        if e.len() != mflags.len() {
+                            e.iter_mut().for_each(|v| *v = false);
+                        } else {
+                            for (a, &b) in e.iter_mut().zip(&mflags) {
+                                *a &= b;
+                            }
+                        }
+                    })
+                    .or_insert(mflags);
+            }
+        }
+        Self {
+            fn_copy_scalar,
+            method_copy_scalar,
+        }
+    }
+
+    fn fn_arg_is_copy_scalar(&self, callee: &str, idx: usize) -> bool {
+        self.fn_copy_scalar
+            .get(callee)
+            .or_else(|| self.fn_copy_scalar.get(strip_qualifier(callee)))
+            .and_then(|v| v.get(idx))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn method_arg_is_copy_scalar(&self, method: &str, idx: usize) -> bool {
+        self.method_copy_scalar
+            .get(method)
+            .and_then(|v| v.get(idx))
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+struct ControlDesugar<'a> {
+    next_id: usize,
+    ret_try: Option<(TryKind, String)>,
+    places: &'a ParamPlaceMap,
+}
+
+impl<'a> ControlDesugar<'a> {
+    fn new(ret_ty: &Type, places: &'a ParamPlaceMap) -> Self {
         Self {
             next_id: 0,
             ret_try: classify_try_ret(ret_ty),
+            places,
+        }
+    }
+
+    fn hoist_place_indices(&mut self, expr: Expr, out: &mut Vec<Stmt>) -> Expr {
+        let span = expr.span;
+        match expr.kind {
+            ExprKind::Index(base, idx) => {
+                let base = self.hoist_place_indices(*base, out);
+                let idx = if needs_value_hoist(&idx) {
+                    self.hoist_expr(*idx, out)
+                } else {
+                    *idx
+                };
+                Expr {
+                    kind: ExprKind::Index(Box::new(base), Box::new(idx)),
+                    span,
+                }
+            }
+            ExprKind::FieldAccess(base, field) => {
+                let base = self.hoist_place_indices(*base, out);
+                Expr {
+                    kind: ExprKind::FieldAccess(Box::new(base), field),
+                    span,
+                }
+            }
+            other => Expr { kind: other, span },
         }
     }
 
@@ -177,7 +296,11 @@ impl ControlDesugar {
                 index,
                 value,
             } => {
-                let index = self.desugar_expr(index, out)?;
+                let v_ctrl = expr_has_control(&value);
+                let mut index = self.desugar_expr(index, out)?;
+                if v_ctrl && needs_value_hoist(&index) {
+                    index = self.hoist_expr(index, out);
+                }
                 let value = self.desugar_expr(value, out)?;
                 out.push(Stmt {
                     kind: StmtKind::IndexAssign {
@@ -535,7 +658,7 @@ impl ControlDesugar {
             ExprKind::BinOp(op, l, r) => {
                 let r_ctrl = expr_has_control(&r);
                 let mut l = self.desugar_expr(*l, out)?;
-                if r_ctrl && needs_eval_hoist(&l) {
+                if r_ctrl && needs_value_hoist(&l) {
                     l = self.hoist_expr(l, out);
                 }
                 let r = self.desugar_expr(*r, out)?;
@@ -567,8 +690,16 @@ impl ControlDesugar {
                 let mut new_args = Vec::with_capacity(args.len());
                 for (i, a) in args.into_iter().enumerate() {
                     let mut d = self.desugar_expr(a, out)?;
-                    if last_ctrl.is_some_and(|lc| i < lc) && needs_eval_hoist(&d) {
-                        d = self.hoist_expr(d, out);
+                    if last_ctrl.is_some_and(|lc| i < lc) {
+                        if is_place_expr(&d) {
+                            if self.places.fn_arg_is_copy_scalar(&callee, i) {
+                                d = self.hoist_expr(d, out);
+                            } else {
+                                d = self.hoist_place_indices(d, out);
+                            }
+                        } else if needs_value_hoist(&d) {
+                            d = self.hoist_expr(d, out);
+                        }
                     }
                     new_args.push(d);
                 }
@@ -589,14 +720,26 @@ impl ControlDesugar {
             } => {
                 let last_ctrl = args.iter().rposition(expr_has_control);
                 let mut receiver = self.desugar_expr(*receiver, out)?;
-                if last_ctrl.is_some() && needs_eval_hoist(&receiver) {
-                    receiver = self.hoist_expr(receiver, out);
+                if last_ctrl.is_some() {
+                    if is_place_expr(&receiver) {
+                        receiver = self.hoist_place_indices(receiver, out);
+                    } else if needs_value_hoist(&receiver) {
+                        receiver = self.hoist_expr(receiver, out);
+                    }
                 }
                 let mut new_args = Vec::with_capacity(args.len());
                 for (i, a) in args.into_iter().enumerate() {
                     let mut d = self.desugar_expr(a, out)?;
-                    if last_ctrl.is_some_and(|lc| i < lc) && needs_eval_hoist(&d) {
-                        d = self.hoist_expr(d, out);
+                    if last_ctrl.is_some_and(|lc| i < lc) {
+                        if is_place_expr(&d) {
+                            if self.places.method_arg_is_copy_scalar(&method, i) {
+                                d = self.hoist_expr(d, out);
+                            } else {
+                                d = self.hoist_place_indices(d, out);
+                            }
+                        } else if needs_value_hoist(&d) {
+                            d = self.hoist_expr(d, out);
+                        }
                     }
                     new_args.push(d);
                 }
@@ -615,7 +758,7 @@ impl ControlDesugar {
                 let mut new_elems = Vec::with_capacity(elems.len());
                 for (i, e) in elems.into_iter().enumerate() {
                     let mut d = self.desugar_expr(e, out)?;
-                    if last_ctrl.is_some_and(|lc| i < lc) && needs_eval_hoist(&d) {
+                    if last_ctrl.is_some_and(|lc| i < lc) && needs_value_hoist(&d) {
                         d = self.hoist_expr(d, out);
                     }
                     new_elems.push(d);
@@ -642,7 +785,7 @@ impl ControlDesugar {
             ExprKind::Index(a, i) => {
                 let i_ctrl = expr_has_control(&i);
                 let mut a = self.desugar_expr(*a, out)?;
-                if i_ctrl && needs_eval_hoist(&a) {
+                if i_ctrl && !is_place_expr(&a) && needs_value_hoist(&a) {
                     a = self.hoist_expr(a, out);
                 }
                 let i = self.desugar_expr(*i, out)?;
@@ -660,7 +803,7 @@ impl ControlDesugar {
                 let mut new_fields = Vec::with_capacity(fields.len());
                 for (i, (k, v)) in fields.into_iter().enumerate() {
                     let mut d = self.desugar_expr(v, out)?;
-                    if last_ctrl.is_some_and(|lc| i < lc) && needs_eval_hoist(&d) {
+                    if last_ctrl.is_some_and(|lc| i < lc) && needs_value_hoist(&d) {
                         d = self.hoist_expr(d, out);
                     }
                     new_fields.push((k, d));
@@ -739,7 +882,14 @@ fn classify_try_ret(ty: &Type) -> Option<(TryKind, String)> {
     }
 }
 
-fn needs_eval_hoist(e: &Expr) -> bool {
+fn is_place_expr(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Index(..)
+    )
+}
+
+fn needs_value_hoist(e: &Expr) -> bool {
     !matches!(
         e.kind,
         ExprKind::Int(_)
@@ -747,7 +897,6 @@ fn needs_eval_hoist(e: &Expr) -> bool {
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
             | ExprKind::Unit
-            | ExprKind::Var(_)
     )
 }
 
@@ -791,15 +940,21 @@ fn expr_has_control(e: &Expr) -> bool {
 }
 
 pub fn desugar_control_exprs(program: &mut Program) -> Result<(), String> {
+    let any_ctrl = program.functions.iter().any(|f| stmts_have_control(&f.body))
+        || program.drops.iter().any(|d| stmts_have_control(&d.body));
+    if !any_ctrl {
+        return Ok(());
+    }
+    let place_map = ParamPlaceMap::from_program(program);
     for f in &mut program.functions {
         if stmts_have_control(&f.body) {
-            let mut d = ControlDesugar::new(&f.ret_ty);
+            let mut d = ControlDesugar::new(&f.ret_ty, &place_map);
             f.body = d.desugar_stmts(std::mem::take(&mut f.body))?;
         }
     }
     for dcl in &mut program.drops {
         if stmts_have_control(&dcl.body) {
-            let mut d = ControlDesugar::new(&Type::Unit);
+            let mut d = ControlDesugar::new(&Type::Unit, &place_map);
             dcl.body = d.desugar_stmts(std::mem::take(&mut dcl.body))?;
         }
     }
@@ -882,8 +1037,10 @@ impl SurfaceResolver {
             fn_sigs.insert(f.name.clone(), sig);
             if let (Some(ref owner), Some(ref mname)) = (&f.method_of, &f.method_name) {
                 methods.insert((owner.clone(), mname.clone()), f.name.clone());
-                let short_owner = strip_qualifier(owner).to_string();
-                methods.entry((short_owner, mname.clone())).or_insert_with(|| f.name.clone());
+                if !owner.contains('<') {
+                    let short_owner = strip_qualifier(owner).to_string();
+                    methods.entry((short_owner, mname.clone())).or_insert_with(|| f.name.clone());
+                }
             } else {
                 free_fns.entry(f.name.clone()).or_default().push(f.name.clone());
                 let short = strip_qualifier(&f.name).to_string();
@@ -1491,6 +1648,10 @@ impl SurfaceResolver {
         crate_name: &str,
     ) -> Option<String> {
         if let Some(ty) = recv_ty {
+            let exact_disp = ty.display();
+            if let Some(m) = self.methods.get(&(exact_disp, method.to_string())) {
+                return Some(m.clone());
+            }
             if let Some(tname) = nominal_type_name(ty) {
                 if let Some(m) = self.methods.get(&(tname.to_string(), method.to_string())) {
                     return Some(m.clone());
