@@ -292,6 +292,13 @@ impl<'a> FnLowerCtx<'a> {
                 name
             )),
             ExprKind::Call { callee, args, .. } => self.lower_call_expr(expr, callee, args, hint),
+            ExprKind::MethodCall { .. }
+            | ExprKind::Try(_)
+            | ExprKind::IfExpr { .. }
+            | ExprKind::MatchExpr { .. } => Err(format!(
+                "lower: unresolved surface expression at line {}:{}",
+                expr.span.line, expr.span.col
+            )),
         }
     }
 

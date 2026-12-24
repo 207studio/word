@@ -55,6 +55,13 @@ impl Renamer {
             | ExprKind::Str(_)
             | ExprKind::Unit
             | ExprKind::NewResource { .. } => {}
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.expr(receiver);
+                args.iter_mut().for_each(|a| self.expr(a));
+            }
+            ExprKind::Try(x) => self.expr(x),
+            ExprKind::IfExpr { cond, .. } => self.expr(cond),
+            ExprKind::MatchExpr { scrutinee, .. } => self.expr(scrutinee),
         }
     }
 

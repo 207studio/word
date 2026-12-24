@@ -24,13 +24,8 @@ pub struct LowerOptions {
 
 /// Lowers a program to IR, monomorphizing it first if it still has generics.
 pub fn lower_program(program: &Program, opts: LowerOptions) -> Result<IrModule, String> {
-    let mono;
-    let program = if program.has_generics() {
-        mono = word_mono::monomorphize_program(program)?;
-        &mono
-    } else {
-        program
-    };
+    let mono = word_mono::monomorphize_program(program)?;
+    let program = &mono;
     validate_program_ast(program)?;
     let layouts = TypeLayouts::build(program)?;
     let mut enums = build_enum_map(program);
@@ -163,6 +158,8 @@ fn extern_signature(e: &ExternFnDecl) -> FnDecl {
         body: Vec::new(),
         type_params: Vec::new(),
         mono_origin: None,
+        method_of: None,
+        method_name: None,
         is_extern_c: true,
         span: e.span,
     }
@@ -413,7 +410,11 @@ fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>, layouts: &TypeL
         | ExprKind::Unit
         | ExprKind::Var(_)
         | ExprKind::EnumVariant { payload: None, .. }
-        | ExprKind::NewResource { .. } => {}
+        | ExprKind::NewResource { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Try(_)
+        | ExprKind::IfExpr { .. }
+        | ExprKind::MatchExpr { .. } => {}
     }
 }
 

@@ -782,6 +782,52 @@ fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &mut SymbolR
         ExprKind::NewResource { name, .. } => {
             refs.resources.insert(name.clone());
         }
+        ExprKind::MethodCall {
+            receiver,
+            args,
+            type_args,
+            ..
+        } => {
+            collect_expr_refs(receiver, env, refs);
+            for ty in type_args {
+                collect_type_refs(ty, refs);
+            }
+            for a in args {
+                collect_expr_refs(a, env, refs);
+            }
+        }
+        ExprKind::Try(x) => collect_expr_refs(x, env, refs),
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            collect_expr_refs(cond, env, refs);
+            let mut h_dummy = DomainHasher::new("DUMMY");
+            let mut env2 = env.clone();
+            let mut next = 0usize;
+            for s in then_body {
+                hash_stmt(&mut h_dummy, s, &mut env2, &mut next, refs);
+            }
+            let mut env3 = env.clone();
+            for s in else_body {
+                hash_stmt(&mut h_dummy, s, &mut env3, &mut next, refs);
+            }
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            collect_expr_refs(scrutinee, env, refs);
+            let mut h_dummy = DomainHasher::new("DUMMY");
+            let mut next = 0usize;
+            for a in arms {
+                if let Some(p) = &a.pattern {
+                    collect_expr_refs(p, env, refs);
+                }
+                let mut env2 = env.clone();
+                for s in &a.body {
+                    hash_stmt(&mut h_dummy, s, &mut env2, &mut next, refs);
+                }
+            }
+        }
     }
 }
 
@@ -1760,6 +1806,65 @@ fn hash_expr(h: &mut DomainHasher, e: &Expr, env: &HashMap<String, String>) {
             h.write_str(name);
             h.write_str(state);
         }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            type_args,
+        } => {
+            h.write_tag("expr:method_call");
+            hash_expr(h, receiver, env);
+            h.write_str(method);
+            hash_types(h, type_args);
+            h.write_u64(args.len() as u64);
+            for a in args {
+                hash_expr(h, a, env);
+            }
+        }
+        ExprKind::Try(x) => {
+            h.write_tag("expr:try");
+            hash_expr(h, x, env);
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            h.write_tag("expr:if_expr");
+            hash_expr(h, cond, env);
+            let mut refs = SymbolRefs::default();
+            let mut env2 = env.clone();
+            let mut next = 0usize;
+            h.write_u64(then_body.len() as u64);
+            for s in then_body {
+                hash_stmt(h, s, &mut env2, &mut next, &mut refs);
+            }
+            let mut env3 = env.clone();
+            h.write_u64(else_body.len() as u64);
+            for s in else_body {
+                hash_stmt(h, s, &mut env3, &mut next, &mut refs);
+            }
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            h.write_tag("expr:match_expr");
+            hash_expr(h, scrutinee, env);
+            let mut refs = SymbolRefs::default();
+            let mut next = 0usize;
+            h.write_u64(arms.len() as u64);
+            for a in arms {
+                if let Some(p) = &a.pattern {
+                    h.write_bool(true);
+                    hash_expr(h, p, env);
+                } else {
+                    h.write_bool(false);
+                }
+                let mut env2 = env.clone();
+                h.write_u64(a.body.len() as u64);
+                for s in &a.body {
+                    hash_stmt(h, s, &mut env2, &mut next, &mut refs);
+                }
+            }
+        }
     }
 }
 
@@ -1898,6 +2003,37 @@ fn collect_callees(e: &Expr, out: &mut BTreeSet<String>) {
         | ExprKind::Unit
         | ExprKind::Var(_)
         | ExprKind::NewResource { .. } => {}
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_callees(receiver, out);
+            for a in args {
+                collect_callees(a, out);
+            }
+        }
+        ExprKind::Try(x) => collect_callees(x, out),
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            collect_callees(cond, out);
+            for s in then_body {
+                collect_stmt_callees(s, out);
+            }
+            for s in else_body {
+                collect_stmt_callees(s, out);
+            }
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            collect_callees(scrutinee, out);
+            for a in arms {
+                if let Some(p) = &a.pattern {
+                    collect_callees(p, out);
+                }
+                for s in &a.body {
+                    collect_stmt_callees(s, out);
+                }
+            }
+        }
     }
 }
 
@@ -2213,6 +2349,8 @@ mod tests {
             body,
             type_params: Vec::new(),
             mono_origin: None,
+            method_of: None,
+            method_name: None,
             is_extern_c: false,
             span: sp(),
         }
@@ -2587,6 +2725,8 @@ mod tests {
             ],
             type_params: Vec::new(),
             mono_origin: None,
+            method_of: None,
+            method_name: None,
             is_extern_c: false,
             span: sp(),
         };

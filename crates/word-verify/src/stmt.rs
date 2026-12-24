@@ -784,7 +784,20 @@ impl<'a> Verifier<'a> {
                                 "bind payloads only on payload-carrying enum variant patterns".to_string(),
                             );
                         }
-                        if let (Some(ref sl), Some(pl)) = (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new())) {
+                        if matches!(pat.kind, ExprKind::Bool(_)) {
+                            let bool_mean = self
+                                .bool_meaning_of(scrutinee, st, &HashMap::new())
+                                .or_else(|| scr_lin.as_ref().map(|sl| st.bool_meaning(sl)));
+                            if let Some((yes, no)) = bool_mean {
+                                if matches!(pat.kind, ExprKind::Bool(true)) {
+                                    arm_st.path_conds.push(yes);
+                                    neg_pats.push(no);
+                                } else {
+                                    arm_st.path_conds.push(no);
+                                    neg_pats.push(yes);
+                                }
+                            }
+                        } else if let (Some(ref sl), Some(pl)) = (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new())) {
                             let eq_f = Formula::eq(sl.clone(), pl);
                             arm_st.path_conds.push(eq_f.clone());
                             neg_pats.push(Formula::not(eq_f));
@@ -1844,7 +1857,20 @@ impl<'a> Verifier<'a> {
                                 "bind payloads only on payload-carrying enum variant patterns".to_string(),
                             );
                         }
-                        if let (Some(ref sl), Some(pl)) = (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new())) {
+                        if matches!(pat.kind, ExprKind::Bool(_)) {
+                            let bool_mean = self
+                                .bool_meaning_of(scrutinee, st, &HashMap::new())
+                                .or_else(|| scr_lin.as_ref().map(|sl| st.bool_meaning(sl)));
+                            if let Some((yes, no)) = bool_mean {
+                                if matches!(pat.kind, ExprKind::Bool(true)) {
+                                    arm_st.path_conds.push(yes);
+                                    neg_pats.push(no);
+                                } else {
+                                    arm_st.path_conds.push(no);
+                                    neg_pats.push(yes);
+                                }
+                            }
+                        } else if let (Some(ref sl), Some(pl)) = (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new())) {
                             let eq_f = Formula::eq(sl.clone(), pl);
                             arm_st.path_conds.push(eq_f.clone());
                             neg_pats.push(Formula::not(eq_f));

@@ -369,6 +369,8 @@ pub struct FnDecl {
     pub body: Vec<Stmt>,
     pub type_params: Vec<String>,
     pub mono_origin: Option<String>,
+    pub method_of: Option<String>,
+    pub method_name: Option<String>,
     pub is_extern_c: bool,
     pub span: Span,
 }
@@ -597,6 +599,22 @@ pub enum ExprKind {
         args: Vec<Expr>,
         type_args: Vec<Type>,
     },
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+        type_args: Vec<Type>,
+    },
+    Try(Box<Expr>),
+    IfExpr {
+        cond: Box<Expr>,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+    },
+    MatchExpr {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
     ArrayLit(Vec<Expr>),
     ArrayRepeat(Box<Expr>, usize),
     ArrayRepeatConst(Box<Expr>, String),
@@ -743,6 +761,29 @@ impl Expr {
                 };
                 type_args_are_generic || args.iter().any(Expr::has_generics)
             }
+            ExprKind::MethodCall {
+                receiver,
+                args,
+                type_args,
+                ..
+            } => !type_args.is_empty() || receiver.has_generics() || args.iter().any(Expr::has_generics),
+            ExprKind::Try(inner) => inner.has_generics(),
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                cond.has_generics()
+                    || stmts_have_generics(then_body)
+                    || stmts_have_generics(else_body)
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                scrutinee.has_generics()
+                    || arms.iter().any(|a| {
+                        a.pattern.as_ref().is_some_and(Expr::has_generics)
+                            || stmts_have_generics(&a.body)
+                    })
+            }
             ExprKind::StructLit {
                 fields, type_args, ..
             } => !type_args.is_empty() || fields.iter().any(|(_, v)| v.has_generics()),
@@ -772,6 +813,18 @@ impl Expr {
                 let a: Vec<String> = args.iter().map(|x| x.to_source()).collect();
                 format!("{}{}({})", callee, turbofish(type_args), a.join(", "))
             }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                type_args,
+            } => {
+                let a: Vec<String> = args.iter().map(|x| x.to_source()).collect();
+                format!("{}.{}{}({})", receiver.to_source(), method, turbofish(type_args), a.join(", "))
+            }
+            ExprKind::Try(inner) => format!("{}?", inner.to_source()),
+            ExprKind::IfExpr { cond, .. } => format!("if {} {{ ... }} else {{ ... }}", cond.to_source()),
+            ExprKind::MatchExpr { scrutinee, .. } => format!("match {} {{ ... }}", scrutinee.to_source()),
             ExprKind::ArrayLit(elems) => {
                 let a: Vec<String> = elems.iter().map(|x| x.to_source()).collect();
                 format!("[{}]", a.join(", "))
@@ -794,7 +847,11 @@ impl Expr {
                 payload,
                 type_args,
             } => {
-                let base = format!("{}{}::{}", enum_name, turbofish(type_args), variant);
+                let base = if enum_name.is_empty() {
+                    format!(".{}", variant)
+                } else {
+                    format!("{}{}::{}", enum_name, turbofish(type_args), variant)
+                };
                 match payload {
                     Some(p) => format!("{}({})", base, p.to_source()),
                     None => base,

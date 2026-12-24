@@ -263,7 +263,13 @@ pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
         | ExprKind::Str(_)
         | ExprKind::Unit
         | ExprKind::Var(_)
-        | ExprKind::NewResource { .. } => Vec::new(),
+        | ExprKind::NewResource { .. }
+        | ExprKind::IfExpr { .. }
+        | ExprKind::MatchExpr { .. } => Vec::new(),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            std::iter::once(&**receiver).chain(args.iter()).collect()
+        }
+        ExprKind::Try(x) => vec![x],
     }
 }
 
@@ -608,6 +614,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                 Val::of(ty)
             }
             ExprKind::Call { callee, args, type_args } => self.call(e, callee, type_args, args),
+            ExprKind::MethodCall { .. }
+            | ExprKind::Try(_)
+            | ExprKind::IfExpr { .. }
+            | ExprKind::MatchExpr { .. } => Val::of(None),
         }
     }
 

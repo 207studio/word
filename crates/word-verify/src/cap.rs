@@ -805,7 +805,11 @@ fn collect_expr_direct_calls_and_effects(
         | ExprKind::Unit
         | ExprKind::Var(_)
         | ExprKind::EnumVariant { payload: None, .. }
-        | ExprKind::NewResource { .. } => {}
+        | ExprKind::NewResource { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Try(_)
+        | ExprKind::IfExpr { .. }
+        | ExprKind::MatchExpr { .. } => {}
     }
 }
 

@@ -122,11 +122,13 @@ pub(crate) struct Mono<'a> {
 }
 
 pub fn monomorphize_program(program: &Program) -> Result<Program, String> {
-    if !program.has_generics() {
-        return Ok(program.clone());
+    let mut resolved = program.clone();
+    word_ast::resolve_surface(&mut resolved)?;
+    if !resolved.has_generics() {
+        return Ok(resolved);
     }
     let builtins = builtin_os_result_enums();
-    Mono::new(program, &builtins).run()
+    Mono::new(&resolved, &builtins).run()
 }
 
 impl<'a> Mono<'a> {

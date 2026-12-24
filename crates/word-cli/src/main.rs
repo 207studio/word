@@ -1,3 +1,4 @@
+mod fmt;
 mod json;
 mod link;
 mod load;
@@ -43,6 +44,7 @@ fn usage() {
     eprintln!("  wordc run            <file.word> [--std=DIR] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc run --interp   <file.word> [--steps=N] [--leak-check] [--std=DIR] [--target=<t>]");
     eprintln!("  wordc ir             <file.word> [--no-opt] [--target=<t>] [--std=DIR]");
+    eprintln!("  wordc fmt            [--check] <file.word|dir>...");
     eprintln!("  wordc inspect        <file.word|dir> [--format=agent|human]");
     eprintln!("  wordc parallel-check <base.word> <agent_a.word> <agent_b.word> [--format=agent|human]");
     eprintln!("  wordc parallel-merge <base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--format=agent|human]");
@@ -271,6 +273,10 @@ fn main() {
             cmd_ir(&args[2..]);
             return;
         }
+        "fmt" => {
+            fmt::cmd_fmt(&args[2..]);
+            return;
+        }
         "verify" | "build" | "run" => {
             cmd_single_file(cmd, &args[2..]);
             return;
@@ -285,7 +291,7 @@ fn main() {
                 None,
                 None,
                 &format!("unknown command '{}'", other),
-                Some("supported commands: verify, build, run, ir, inspect, parallel-check, parallel-merge, ws"),
+                Some("supported commands: verify, build, run, ir, fmt, inspect, parallel-check, parallel-merge, ws"),
             );
             process::exit(2);
         }

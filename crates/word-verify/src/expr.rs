@@ -2540,6 +2540,30 @@ impl<'a> Verifier<'a> {
                     ExprInfo::none()
                 }
             }
+            ExprKind::MethodCall { method, .. } => {
+                self.emit_fn_diag(
+                    f,
+                    "E_UNKNOWN_FN",
+                    &expr.span,
+                    format!("unresolved method call `.{}()` (run surface resolution before verification)", method),
+                    None,
+                    None,
+                    "run `word_ast::resolve_surface` or `word_mono::monomorphize_program` before verification".to_string(),
+                );
+                ExprInfo::none()
+            }
+            ExprKind::Try(_) | ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. } => {
+                self.emit_fn_diag(
+                    f,
+                    "E_TYPE_MISMATCH",
+                    &expr.span,
+                    "unresolved control expression reached verifier".to_string(),
+                    None,
+                    None,
+                    "run `word_ast::desugar_control_exprs` before verification".to_string(),
+                );
+                ExprInfo::none()
+            }
         }
     }
 

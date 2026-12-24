@@ -459,6 +459,13 @@ impl<'a> Env<'a> {
             | ExprKind::Unit
             | ExprKind::Var(_)
             | ExprKind::NewResource { .. } => Ok(()),
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.expr(receiver, Mode::Read, locals)?;
+                args.iter().try_for_each(|a| self.expr(a, Mode::Read, locals))
+            }
+            ExprKind::Try(x) => self.expr(x, Mode::Read, locals),
+            ExprKind::IfExpr { cond, .. } => self.expr(cond, Mode::Read, locals),
+            ExprKind::MatchExpr { scrutinee, .. } => self.expr(scrutinee, Mode::Read, locals),
         }
     }
 

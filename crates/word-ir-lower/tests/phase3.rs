@@ -493,3 +493,75 @@ fn a_diverging_arm_of_an_aggregate_match_has_no_value() {
     );
     assert_eq!(r, 42);
 }
+
+#[test]
+fn m2a_methods_try_if_match_contextual_variants_execute() {
+    let (r, _) = run(
+        r#"
+        enum Result<T, E> {
+            Ok(T),
+            Err(E),
+        }
+
+        opaque struct Counter {
+            n: i64,
+        }
+        model val: i64 = n
+        inv val >= 0
+
+        impl Counter {
+            pub fn new() -> Self
+                ens ret.val == 0
+            {
+                ret Self { n: 0 };
+            }
+
+            pub fn add(inout self, d: i64)
+                req d >= 0 && d <= 100 && self.val <= 1000
+                ens self.val == old(self.val) + d
+            {
+                self.n = self.n + d;
+            }
+
+            pub fn get(view self) -> i64
+                ens ret == self.val
+            {
+                ret self.n;
+            }
+        }
+
+        fn checked_div(a: i64, b: i64) -> Result<i64, i64>
+            req a >= 0 && a <= 1000
+        {
+            if b <= 0 {
+                ret .Err(-1);
+            }
+            ret .Ok(a / b);
+        }
+
+        fn pipeline(x: i64, y: i64) -> Result<i64, i64> {
+            let a = checked_div(100, x)?;
+            if a < 0 || a > 1000 { ret .Err(-2); }
+            let b = checked_div(a, y)?;
+            if b > 1000 { ret .Err(-3); }
+            ret .Ok(b + 2);
+        }
+
+        fn main() -> i64 {
+            let c = Counter::new();
+            c.add(5);
+            let ok_val: i64 = match pipeline(c.get(), 2) {
+                .Ok(v) => v,
+                .Err(e) => e,
+            };
+            let err_val: i64 = match pipeline(c.get(), 0) {
+                .Ok(v) => v,
+                .Err(e) => e,
+            };
+            let bonus: i64 = if ok_val == 12 && err_val == -1 { 30 } else { 0 };
+            ret ok_val + bonus;
+        }
+        "#,
+    );
+    assert_eq!(r, 42);
+}

@@ -2674,6 +2674,8 @@ mod tests {
             ret_ownership: Ownership::Copy,
             type_params: Vec::new(),
             mono_origin: None,
+            method_of: None,
+            method_name: None,
             is_extern_c: false,
             is_pub,
             crate_name: "main".to_string(),

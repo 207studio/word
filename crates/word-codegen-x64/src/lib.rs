@@ -2020,6 +2020,8 @@ mod tests {
             functions: vec![FnDecl {
                 type_params: Vec::new(),
                 mono_origin: None,
+                method_of: None,
+                method_name: None,
                 is_extern_c: false,
                 is_pub: true,
                 crate_name: "main".to_string(),

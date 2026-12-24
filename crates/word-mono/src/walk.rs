@@ -237,6 +237,15 @@ impl Mono<'_> {
                     state: state.clone(),
                 }),
             ),
+            ExprKind::MethodCall { .. }
+            | ExprKind::Try(_)
+            | ExprKind::IfExpr { .. }
+            | ExprKind::MatchExpr { .. } => {
+                return Err(format!(
+                    "line {}:{}: unresolved surface expression reached monomorphization",
+                    e.span.line, e.span.col
+                ));
+            }
         })
     }
 

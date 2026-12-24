@@ -2353,3 +2353,41 @@ extern "C" fn f() -> i64;
         PkgErrorCode::VisibilityDenied
     );
 }
+
+#[test]
+fn test_m2a_cross_crate_impl_methods_and_contextual_variants() {
+    let td = TempDir::new("m2a_cross_crate_methods");
+    two_crate_ws(
+        &td,
+        r#"
+pub enum Result<T, E> { Ok(T), Err(E) }
+pub opaque struct Meter { n: i64 }
+model val: i64 = n
+inv val >= 0
+impl Meter {
+    pub fn new() -> Self ens ret.val == 0 { ret Self { n: 0 }; }
+    pub fn inc(inout self) req self.val < 100 ens self.val == old(self.val) + 1 { self.n = self.n + 1; }
+    pub fn get(view self) -> i64 ens ret == self.val { ret self.n; }
+}
+"#,
+        r#"
+use dep::*
+fn step(inout m: Meter, ok: bool) -> Result<i64, i64>
+    req m.val < 50
+{
+    if !ok { ret .Err(1); }
+    m.inc();
+    ret .Ok(m.get());
+}
+fn main() -> i64 {
+    let m = Meter::new();
+    let r = step(m, true);
+    ret match r { .Ok(v) => v, .Err(_) => 0 };
+}
+"#,
+    );
+    let ws = ResolvedWorkspace::load(td.path()).unwrap();
+    let linked = ws.linked_program("app", "linux-x64").unwrap();
+    assert!(linked.functions.iter().any(|f| f.name == "dep__Meter__m_inc"));
+    assert!(linked.functions.iter().any(|f| f.name == "main"));
+}

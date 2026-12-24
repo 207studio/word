@@ -1,0 +1,282 @@
+use crate::Verifier;
+use word_ast::lexer::tokenize;
+use word_ast::parser::Parser;
+use word_hash::ProofCache;
+
+fn verify_src(src: &str) -> Vec<crate::Diagnostic> {
+    let tokens = tokenize(src).expect("tokenize");
+    let prog = Parser::new(tokens)
+        .parse_program()
+        .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+    let mono = word_mono::monomorphize_program(&prog)
+        .unwrap_or_else(|e| panic!("mono/surface failed: {e}\n{src}"));
+    let dir = std::env::temp_dir().join(format!("word_m2_verify_{}", std::process::id()));
+    let mut cache = ProofCache::load(&dir.to_string_lossy());
+    Verifier::new(&mono).verify_program(&mut cache, false).diagnostics
+}
+
+fn assert_ok(src: &str) {
+    let diags = verify_src(src);
+    assert!(diags.is_empty(), "expected proof OK, got:\n{:#?}\nsource:\n{}", diags, src);
+}
+
+fn assert_rejects(src: &str, code: &str) {
+    let diags = verify_src(src);
+    assert!(
+        diags.iter().any(|d| d.code == code),
+        "expected {}, got:\n{:#?}\nsource:\n{}",
+        code,
+        diags,
+        src
+    );
+}
+
+#[test]
+fn m2a_implies_and_iff_in_contracts_and_match_no_conflict() {
+    assert_ok(
+        r#"
+        fn safe_div(flag: bool, x: i64, y: i64) -> i64
+            req flag => y > 0
+            ens (!flag) => ret == 0
+        {
+            if flag {
+                ret x / y;
+            }
+            ret 0;
+        }
+
+        fn is_zero(x: i64) -> bool
+            ens ret <=> (x == 0)
+        {
+            ret x == 0;
+        }
+
+        fn classify(x: i64) -> i64
+            ens (x == 0) => ret == 10
+        {
+            let v: i64 = match x {
+                0 => 10,
+                _ => 20,
+            };
+            ret v;
+        }
+        "#,
+    );
+}
+
+#[test]
+fn m2a_expression_oriented_if_and_match_preserve_smt_path_conditions() {
+    assert_ok(
+        r#"
+        fn abs_div(x: i64) -> i64
+            req x > -1000000
+            ens ret >= 0
+        {
+            let y: i64 = if x > 0 {
+                100 / x
+            } else if x < 0 {
+                100 / (-x)
+            } else {
+                0
+            };
+            ret y;
+        }
+
+        fn nested_exprs(a: bool, b: i64) -> i64
+            ens ret >= 1
+        {
+            ret (if a { 1 } else { 2 }) + (match b { 0 => 0, _ => 3 });
+        }
+        "#,
+    );
+
+    assert_rejects(
+        r#"
+        fn bad_div(x: i64) -> i64 {
+            let y: i64 = if x >= 0 { 100 / x } else { 0 };
+            ret y;
+        }
+        "#,
+        "E_DIV_BY_ZERO",
+    );
+}
+
+#[test]
+fn m2a_contextual_variants_and_try_operator() {
+    assert_ok(
+        r#"
+        enum Option<T> {
+            None,
+            Some(T),
+        }
+
+        enum Result<T, E> {
+            Ok(T),
+            Err(E),
+        }
+
+        fn checked_div(a: i64, b: i64) -> Result<i64, i64>
+            req a >= 0 && a <= 1000
+            ens (b <= 0) => ret == .Err(1)
+        {
+            if b <= 0 {
+                ret .Err(1);
+            }
+            ret .Ok(a / b);
+        }
+
+        fn chain_result(x: i64, y: i64) -> Result<i64, i64> {
+            let a = checked_div(100, x)?;
+            if a < 0 || a > 1000 { ret .Err(2); }
+            let b = checked_div(a, y)?;
+            if b > 1000 { ret .Err(3); }
+            ret .Ok(b + 1);
+        }
+
+        fn add_opts(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+            let x = a?;
+            let y = b?;
+            if x < -1000 || x > 1000 || y < -1000 || y > 1000 { ret .None; }
+            ret .Some(x + y);
+        }
+
+        fn unwrap_or(o: Option<i64>, fallback: i64) -> i64 {
+            ret match o {
+                .Some(v) => v,
+                .None => fallback,
+            };
+        }
+        "#,
+    );
+}
+
+#[test]
+fn m2a_try_early_return_enforces_opaque_invariant() {
+    assert_ok(
+        r#"
+        enum Result<T, E> {
+            Ok(T),
+            Err(E),
+        }
+
+        opaque struct Counter {
+            n: i64,
+        }
+        model val: i64 = n
+        inv val >= 0
+
+        fn fail_if_zero(x: i64) -> Result<i64, i64> {
+            if x == 0 { ret .Err(1); }
+            ret .Ok(x);
+        }
+
+        fn update_ok(inout c: Counter, x: i64) -> Result<i64, i64>
+            req c.val < 1000
+        {
+            c.n = c.n + 1;
+            let v = fail_if_zero(x)?;
+            ret .Ok(v);
+        }
+        "#,
+    );
+
+    assert_rejects(
+        r#"
+        enum Result<T, E> {
+            Ok(T),
+            Err(E),
+        }
+
+        opaque struct Counter {
+            n: i64,
+        }
+        inv n >= 0
+
+        fn fail_if_zero(x: i64) -> Result<i64, i64> {
+            if x == 0 { ret .Err(1); }
+            ret .Ok(x);
+        }
+
+        fn update_bad(inout c: Counter, x: i64) -> Result<i64, i64> {
+            c.n = -1;
+            let v = fail_if_zero(x)?;
+            c.n = 0;
+            ret .Ok(v);
+        }
+        "#,
+        "E_TYPE_INV",
+    );
+}
+
+#[test]
+fn m2a_impl_methods_generics_self_and_ufcs() {
+    assert_ok(
+        r#"
+        opaque struct Counter {
+            n: i64,
+        }
+        model val: i64 = n
+        inv val >= 0
+
+        impl Counter {
+            pub fn new() -> Self
+                ens ret.val == 0
+            {
+                ret Self { n: 0 };
+            }
+
+            pub fn inc(inout self)
+                req self.val < 100
+                ens self.val == old(self.val) + 1
+            {
+                self.n = self.n + 1;
+            }
+
+            pub fn get(view self) -> i64
+                ens ret == self.val
+            {
+                ret self.n;
+            }
+        }
+
+        struct Pair<T> {
+            first: T,
+            second: T,
+        }
+
+        impl<T> Pair<T> {
+            pub fn make(a: T, b: T) -> Self
+                ens ret.first == a && ret.second == b
+            {
+                ret Self { first: a, second: b };
+            }
+
+            pub fn left(view self) -> T
+                ens ret == self.first
+            {
+                ret self.first;
+            }
+        }
+
+        fn double(x: i64) -> i64
+            req x >= 0 && x <= 1000
+            ens ret == x * 2
+        {
+            ret x * 2;
+        }
+
+        fn use_all(view s: Slice<u8>) -> i64
+            ens ret >= 2
+        {
+            let c = Counter::new();
+            c.inc();
+            let p = Pair::<i64>::make(c.get(), 5);
+            let left = p.left();
+            let d = left.double();
+            let slen = s.len();
+            let empty = s.is_empty();
+            ret if empty { d } else { d + slen };
+        }
+        "#,
+    );
+}

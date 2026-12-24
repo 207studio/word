@@ -2,9 +2,11 @@ pub mod ast;
 pub mod lexer;
 pub mod parser;
 pub mod sourcemap;
+pub mod surface;
 
 pub use ast::*;
 pub use sourcemap::SourceMap;
+pub use surface::{desugar_control_exprs, resolve_surface};
 
 #[cfg(test)]
 mod tests {

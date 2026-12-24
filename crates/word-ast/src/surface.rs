@@ -1,0 +1,1724 @@
+use std::collections::HashMap;
+
+use crate::ast::*;
+
+#[derive(Clone, Copy)]
+enum TryKind {
+    Option,
+    Result,
+}
+
+struct ControlDesugar {
+    next_id: usize,
+    ret_try: Option<(TryKind, String)>,
+}
+
+impl ControlDesugar {
+    fn new(ret_ty: &Type) -> Self {
+        Self {
+            next_id: 0,
+            ret_try: classify_try_ret(ret_ty),
+        }
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("__{}_{}", prefix, id)
+    }
+
+    fn desugar_stmts(&mut self, stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
+        let mut out = Vec::with_capacity(stmts.len());
+        for stmt in stmts {
+            self.desugar_stmt(stmt, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn desugar_stmt(&mut self, stmt: Stmt, out: &mut Vec<Stmt>) -> Result<(), String> {
+        let span = stmt.span;
+        match stmt.kind {
+            StmtKind::Let {
+                name,
+                ownership,
+                ty,
+                refinement,
+                value,
+            } => match value.kind {
+                ExprKind::IfExpr {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let cond = self.desugar_expr(*cond, out)?;
+                    let then_body = self.desugar_stmts(then_body)?;
+                    let else_body = self.desugar_stmts(else_body)?;
+                    out.push(Stmt {
+                        kind: StmtKind::LetMatch {
+                            name,
+                            ownership,
+                            ty,
+                            refinement,
+                            scrutinee: cond,
+                            arms: bool_if_arms(then_body, else_body, span),
+                        },
+                        span,
+                    });
+                }
+                ExprKind::MatchExpr { scrutinee, arms } => {
+                    let scrutinee = self.desugar_expr(*scrutinee, out)?;
+                    let arms = self.desugar_arms(arms)?;
+                    out.push(Stmt {
+                        kind: StmtKind::LetMatch {
+                            name,
+                            ownership,
+                            ty,
+                            refinement,
+                            scrutinee,
+                            arms,
+                        },
+                        span,
+                    });
+                }
+                ExprKind::Try(inner) => {
+                    let scrutinee = self.desugar_expr(*inner, out)?;
+                    let arms = self.build_try_arms(span, true)?;
+                    out.push(Stmt {
+                        kind: StmtKind::LetMatch {
+                            name,
+                            ownership,
+                            ty,
+                            refinement,
+                            scrutinee,
+                            arms,
+                        },
+                        span,
+                    });
+                }
+                _ => {
+                    let value = self.desugar_expr(value, out)?;
+                    out.push(Stmt {
+                        kind: StmtKind::Let {
+                            name,
+                            ownership,
+                            ty,
+                            refinement,
+                            value,
+                        },
+                        span,
+                    });
+                }
+            },
+            StmtKind::LetMatch {
+                name,
+                ownership,
+                ty,
+                refinement,
+                scrutinee,
+                arms,
+            } => {
+                let scrutinee = self.desugar_expr(scrutinee, out)?;
+                let arms = self.desugar_arms(arms)?;
+                out.push(Stmt {
+                    kind: StmtKind::LetMatch {
+                        name,
+                        ownership,
+                        ty,
+                        refinement,
+                        scrutinee,
+                        arms,
+                    },
+                    span,
+                });
+            }
+            StmtKind::Assign { name, value } => {
+                let value = self.desugar_expr(value, out)?;
+                out.push(Stmt {
+                    kind: StmtKind::Assign { name, value },
+                    span,
+                });
+            }
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
+                let value = self.desugar_expr(value, out)?;
+                out.push(Stmt {
+                    kind: StmtKind::FieldAssign {
+                        target,
+                        fields,
+                        value,
+                    },
+                    span,
+                });
+            }
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
+                let index = self.desugar_expr(index, out)?;
+                let value = self.desugar_expr(value, out)?;
+                out.push(Stmt {
+                    kind: StmtKind::IndexAssign {
+                        array,
+                        index,
+                        value,
+                    },
+                    span,
+                });
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let cond = self.desugar_expr(cond, out)?;
+                let then_body = self.desugar_stmts(then_body)?;
+                let else_body = self.desugar_stmts(else_body)?;
+                out.push(Stmt {
+                    kind: StmtKind::If {
+                        cond,
+                        then_body,
+                        else_body,
+                    },
+                    span,
+                });
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let scrutinee = self.desugar_expr(scrutinee, out)?;
+                let arms = self.desugar_arms(arms)?;
+                out.push(Stmt {
+                    kind: StmtKind::Match { scrutinee, arms },
+                    span,
+                });
+            }
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                if expr_has_control(&cond) {
+                    return Err(format!(
+                        "line {}:{}: `if`, `match`, or `?` expression is not allowed directly inside a `while` condition",
+                        cond.span.line, cond.span.col
+                    ));
+                }
+                let body = self.desugar_stmts(body)?;
+                out.push(Stmt {
+                    kind: StmtKind::While {
+                        cond,
+                        invariants,
+                        decreases,
+                        body,
+                    },
+                    span,
+                });
+            }
+            StmtKind::Return(expr) => {
+                let expr = self.desugar_expr(expr, out)?;
+                out.push(Stmt {
+                    kind: StmtKind::Return(expr),
+                    span,
+                });
+            }
+            StmtKind::Expr(expr) => match expr.kind {
+                ExprKind::Try(inner) => {
+                    let scrutinee = self.desugar_expr(*inner, out)?;
+                    let arms = self.build_try_arms(span, false)?;
+                    out.push(Stmt {
+                        kind: StmtKind::Match { scrutinee, arms },
+                        span,
+                    });
+                }
+                _ => {
+                    let expr = self.desugar_expr(expr, out)?;
+                    out.push(Stmt {
+                        kind: StmtKind::Expr(expr),
+                        span,
+                    });
+                }
+            },
+            other @ (StmtKind::Break
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. }) => {
+                out.push(Stmt { kind: other, span });
+            }
+        }
+        Ok(())
+    }
+
+    fn desugar_arms(&mut self, arms: Vec<MatchArm>) -> Result<Vec<MatchArm>, String> {
+        let mut out = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let body = self.desugar_stmts(arm.body)?;
+            out.push(MatchArm {
+                pattern: arm.pattern,
+                binding: arm.binding,
+                body,
+            });
+        }
+        Ok(out)
+    }
+
+    fn build_try_arms(&mut self, span: Span, yield_value: bool) -> Result<Vec<MatchArm>, String> {
+        let Some((kind, enum_name)) = self.ret_try.clone() else {
+            return Err(format!(
+                "line {}:{}: `?` operator requires enclosing function to return `Option` or `Result`",
+                span.line, span.col
+            ));
+        };
+        let ok_var = self.fresh("try_ok");
+        let ok_body = if yield_value {
+            vec![Stmt {
+                kind: StmtKind::Expr(Expr {
+                    kind: ExprKind::Var(ok_var.clone()),
+                    span,
+                }),
+                span,
+            }]
+        } else {
+            Vec::new()
+        };
+        match kind {
+            TryKind::Option => Ok(vec![
+                MatchArm {
+                    pattern: Some(Expr {
+                        kind: ExprKind::EnumVariant {
+                            enum_name: enum_name.clone(),
+                            variant: "Some".to_string(),
+                            payload: None,
+                            type_args: Vec::new(),
+                        },
+                        span,
+                    }),
+                    binding: Some(ok_var),
+                    body: ok_body,
+                },
+                MatchArm {
+                    pattern: Some(Expr {
+                        kind: ExprKind::EnumVariant {
+                            enum_name: enum_name.clone(),
+                            variant: "None".to_string(),
+                            payload: None,
+                            type_args: Vec::new(),
+                        },
+                        span,
+                    }),
+                    binding: None,
+                    body: vec![Stmt {
+                        kind: StmtKind::Return(Expr {
+                            kind: ExprKind::EnumVariant {
+                                enum_name,
+                                variant: "None".to_string(),
+                                payload: None,
+                                type_args: Vec::new(),
+                            },
+                            span,
+                        }),
+                        span,
+                    }],
+                },
+            ]),
+            TryKind::Result => {
+                let err_var = self.fresh("try_err");
+                Ok(vec![
+                    MatchArm {
+                        pattern: Some(Expr {
+                            kind: ExprKind::EnumVariant {
+                                enum_name: enum_name.clone(),
+                                variant: "Ok".to_string(),
+                                payload: None,
+                                type_args: Vec::new(),
+                            },
+                            span,
+                        }),
+                        binding: Some(ok_var),
+                        body: ok_body,
+                    },
+                    MatchArm {
+                        pattern: Some(Expr {
+                            kind: ExprKind::EnumVariant {
+                                enum_name: enum_name.clone(),
+                                variant: "Err".to_string(),
+                                payload: None,
+                                type_args: Vec::new(),
+                            },
+                            span,
+                        }),
+                        binding: Some(err_var.clone()),
+                        body: vec![Stmt {
+                            kind: StmtKind::Return(Expr {
+                                kind: ExprKind::EnumVariant {
+                                    enum_name,
+                                    variant: "Err".to_string(),
+                                    payload: Some(Box::new(Expr {
+                                        kind: ExprKind::Var(err_var),
+                                        span,
+                                    })),
+                                    type_args: Vec::new(),
+                                },
+                                span,
+                            }),
+                            span,
+                        }],
+                    },
+                ])
+            }
+        }
+    }
+
+    fn desugar_expr(&mut self, expr: Expr, out: &mut Vec<Stmt>) -> Result<Expr, String> {
+        let span = expr.span;
+        match expr.kind {
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let cond = self.desugar_expr(*cond, out)?;
+                let then_body = self.desugar_stmts(then_body)?;
+                let else_body = self.desugar_stmts(else_body)?;
+                let tmp = self.fresh("if");
+                out.push(Stmt {
+                    kind: StmtKind::LetMatch {
+                        name: tmp.clone(),
+                        ownership: Ownership::Copy,
+                        ty: Type::Infer,
+                        refinement: None,
+                        scrutinee: cond,
+                        arms: bool_if_arms(then_body, else_body, span),
+                    },
+                    span,
+                });
+                Ok(Expr {
+                    kind: ExprKind::Var(tmp),
+                    span,
+                })
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                let scrutinee = self.desugar_expr(*scrutinee, out)?;
+                let arms = self.desugar_arms(arms)?;
+                let tmp = self.fresh("match");
+                out.push(Stmt {
+                    kind: StmtKind::LetMatch {
+                        name: tmp.clone(),
+                        ownership: Ownership::Copy,
+                        ty: Type::Infer,
+                        refinement: None,
+                        scrutinee,
+                        arms,
+                    },
+                    span,
+                });
+                Ok(Expr {
+                    kind: ExprKind::Var(tmp),
+                    span,
+                })
+            }
+            ExprKind::Try(inner) => {
+                let scrutinee = self.desugar_expr(*inner, out)?;
+                let arms = self.build_try_arms(span, true)?;
+                let tmp = self.fresh("try");
+                out.push(Stmt {
+                    kind: StmtKind::LetMatch {
+                        name: tmp.clone(),
+                        ownership: Ownership::Copy,
+                        ty: Type::Infer,
+                        refinement: None,
+                        scrutinee,
+                        arms,
+                    },
+                    span,
+                });
+                Ok(Expr {
+                    kind: ExprKind::Var(tmp),
+                    span,
+                })
+            }
+            ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), l, r) if expr_has_control(&r) => {
+                let l = self.desugar_expr(*l, out)?;
+                let mut rhs_stmts = Vec::new();
+                let r = self.desugar_expr(*r, &mut rhs_stmts)?;
+                rhs_stmts.push(Stmt {
+                    kind: StmtKind::Expr(r),
+                    span,
+                });
+                let short_val = Expr {
+                    kind: ExprKind::Bool(op == BinOp::Or),
+                    span,
+                };
+                let short_body = vec![Stmt {
+                    kind: StmtKind::Expr(short_val),
+                    span,
+                }];
+                let (then_body, else_body) = if op == BinOp::And {
+                    (rhs_stmts, short_body)
+                } else {
+                    (short_body, rhs_stmts)
+                };
+                let tmp = self.fresh("sc");
+                out.push(Stmt {
+                    kind: StmtKind::LetMatch {
+                        name: tmp.clone(),
+                        ownership: Ownership::Copy,
+                        ty: Type::Bool,
+                        refinement: None,
+                        scrutinee: l,
+                        arms: bool_if_arms(then_body, else_body, span),
+                    },
+                    span,
+                });
+                Ok(Expr {
+                    kind: ExprKind::Var(tmp),
+                    span,
+                })
+            }
+            ExprKind::BinOp(op, l, r) => {
+                let l = self.desugar_expr(*l, out)?;
+                let r = self.desugar_expr(*r, out)?;
+                Ok(Expr {
+                    kind: ExprKind::BinOp(op, Box::new(l), Box::new(r)),
+                    span,
+                })
+            }
+            ExprKind::UnOp(op, e) => {
+                let e = self.desugar_expr(*e, out)?;
+                Ok(Expr {
+                    kind: ExprKind::UnOp(op, Box::new(e)),
+                    span,
+                })
+            }
+            ExprKind::Cast(e, ty) => {
+                let e = self.desugar_expr(*e, out)?;
+                Ok(Expr {
+                    kind: ExprKind::Cast(Box::new(e), ty),
+                    span,
+                })
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
+                let mut new_args = Vec::with_capacity(args.len());
+                for a in args {
+                    new_args.push(self.desugar_expr(a, out)?);
+                }
+                Ok(Expr {
+                    kind: ExprKind::Call {
+                        callee,
+                        args: new_args,
+                        type_args,
+                    },
+                    span,
+                })
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                type_args,
+            } => {
+                let receiver = self.desugar_expr(*receiver, out)?;
+                let mut new_args = Vec::with_capacity(args.len());
+                for a in args {
+                    new_args.push(self.desugar_expr(a, out)?);
+                }
+                Ok(Expr {
+                    kind: ExprKind::MethodCall {
+                        receiver: Box::new(receiver),
+                        method,
+                        args: new_args,
+                        type_args,
+                    },
+                    span,
+                })
+            }
+            ExprKind::ArrayLit(elems) => {
+                let mut new_elems = Vec::with_capacity(elems.len());
+                for e in elems {
+                    new_elems.push(self.desugar_expr(e, out)?);
+                }
+                Ok(Expr {
+                    kind: ExprKind::ArrayLit(new_elems),
+                    span,
+                })
+            }
+            ExprKind::ArrayRepeat(v, n) => {
+                let v = self.desugar_expr(*v, out)?;
+                Ok(Expr {
+                    kind: ExprKind::ArrayRepeat(Box::new(v), n),
+                    span,
+                })
+            }
+            ExprKind::ArrayRepeatConst(v, c) => {
+                let v = self.desugar_expr(*v, out)?;
+                Ok(Expr {
+                    kind: ExprKind::ArrayRepeatConst(Box::new(v), c),
+                    span,
+                })
+            }
+            ExprKind::Index(a, i) => {
+                let a = self.desugar_expr(*a, out)?;
+                let i = self.desugar_expr(*i, out)?;
+                Ok(Expr {
+                    kind: ExprKind::Index(Box::new(a), Box::new(i)),
+                    span,
+                })
+            }
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } => {
+                let mut new_fields = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    new_fields.push((k, self.desugar_expr(v, out)?));
+                }
+                Ok(Expr {
+                    kind: ExprKind::StructLit {
+                        name,
+                        fields: new_fields,
+                        type_args,
+                    },
+                    span,
+                })
+            }
+            ExprKind::FieldAccess(base, field) => {
+                let base = self.desugar_expr(*base, out)?;
+                Ok(Expr {
+                    kind: ExprKind::FieldAccess(Box::new(base), field),
+                    span,
+                })
+            }
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                type_args,
+            } => {
+                let payload = match payload {
+                    Some(p) => Some(Box::new(self.desugar_expr(*p, out)?)),
+                    None => None,
+                };
+                Ok(Expr {
+                    kind: ExprKind::EnumVariant {
+                        enum_name,
+                        variant,
+                        payload,
+                        type_args,
+                    },
+                    span,
+                })
+            }
+            leaf => Ok(Expr { kind: leaf, span }),
+        }
+    }
+}
+
+fn bool_if_arms(then_body: Vec<Stmt>, else_body: Vec<Stmt>, span: Span) -> Vec<MatchArm> {
+    vec![
+        MatchArm {
+            pattern: Some(Expr {
+                kind: ExprKind::Bool(true),
+                span,
+            }),
+            binding: None,
+            body: then_body,
+        },
+        MatchArm {
+            pattern: None,
+            binding: None,
+            body: else_body,
+        },
+    ]
+}
+
+fn classify_try_ret(ty: &Type) -> Option<(TryKind, String)> {
+    let name = match ty {
+        Type::Enum(n) | Type::Generic { name: n, .. } => n.as_str(),
+        _ => return None,
+    };
+    let short = strip_qualifier(name);
+    if short == "Option" {
+        Some((TryKind::Option, name.to_string()))
+    } else if short == "Result" {
+        Some((TryKind::Result, name.to_string()))
+    } else {
+        None
+    }
+}
+
+fn strip_qualifier(name: &str) -> &str {
+    let s = name.rsplit("::").next().unwrap_or(name);
+    if let Some((_, tail)) = s.rsplit_once("__") {
+        tail
+    } else {
+        s
+    }
+}
+
+fn expr_has_control(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. } | ExprKind::Try(_) => true,
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+            expr_has_control(l) || expr_has_control(r)
+        }
+        ExprKind::UnOp(_, x)
+        | ExprKind::Cast(x, _)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatConst(x, _)
+        | ExprKind::FieldAccess(x, _) => expr_has_control(x),
+        ExprKind::Call { args, .. } => args.iter().any(expr_has_control),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_has_control(receiver) || args.iter().any(expr_has_control)
+        }
+        ExprKind::ArrayLit(xs) => xs.iter().any(expr_has_control),
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_has_control(v)),
+        ExprKind::EnumVariant { payload, .. } => {
+            payload.as_deref().is_some_and(expr_has_control)
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Unit
+        | ExprKind::Var(_)
+        | ExprKind::NewResource { .. } => false,
+    }
+}
+
+pub fn desugar_control_exprs(program: &mut Program) -> Result<(), String> {
+    for f in &mut program.functions {
+        if stmts_have_control(&f.body) {
+            let mut d = ControlDesugar::new(&f.ret_ty);
+            f.body = d.desugar_stmts(std::mem::take(&mut f.body))?;
+        }
+    }
+    for dcl in &mut program.drops {
+        if stmts_have_control(&dcl.body) {
+            let mut d = ControlDesugar::new(&Type::Unit);
+            dcl.body = d.desugar_stmts(std::mem::take(&mut dcl.body))?;
+        }
+    }
+    Ok(())
+}
+
+fn stmts_have_control(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Let { value, .. }
+        | StmtKind::Assign { value, .. }
+        | StmtKind::FieldAssign { value, .. } => expr_has_control(value),
+        StmtKind::IndexAssign { index, value, .. } => {
+            expr_has_control(index) || expr_has_control(value)
+        }
+        StmtKind::LetMatch {
+            scrutinee, arms, ..
+        }
+        | StmtKind::Match { scrutinee, arms } => {
+            expr_has_control(scrutinee) || arms.iter().any(|a| stmts_have_control(&a.body))
+        }
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_has_control(cond)
+                || stmts_have_control(then_body)
+                || stmts_have_control(else_body)
+        }
+        StmtKind::While { cond, body, .. } => expr_has_control(cond) || stmts_have_control(body),
+        StmtKind::Return(e) | StmtKind::Expr(e) => expr_has_control(e),
+        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
+    })
+}
+
+struct SurfaceResolver {
+    structs: HashMap<String, StructDecl>,
+    enums: HashMap<String, EnumDecl>,
+    fn_sigs: HashMap<String, FnSigInfo>,
+    methods: HashMap<(String, String), String>,
+    free_fns: HashMap<String, Vec<String>>,
+    consts: HashMap<String, Type>,
+}
+
+#[derive(Clone)]
+struct FnSigInfo {
+    type_params: Vec<String>,
+    param_tys: Vec<Type>,
+    ret_ty: Type,
+}
+
+impl SurfaceResolver {
+    fn new(program: &Program) -> Self {
+        let mut structs = HashMap::new();
+        for s in &program.structs {
+            structs.insert(s.name.clone(), s.clone());
+        }
+        let mut enums = HashMap::new();
+        for e in &program.enums {
+            enums.insert(e.name.clone(), e.clone());
+        }
+        let mut fn_sigs = HashMap::new();
+        let mut methods = HashMap::new();
+        let mut free_fns: HashMap<String, Vec<String>> = HashMap::new();
+        for f in &program.functions {
+            let sig = FnSigInfo {
+                type_params: f.type_params.clone(),
+                param_tys: f.params.iter().map(|p| p.ty.clone()).collect(),
+                ret_ty: f.ret_ty.clone(),
+            };
+            fn_sigs.insert(f.name.clone(), sig);
+            if let (Some(ref owner), Some(ref mname)) = (&f.method_of, &f.method_name) {
+                methods.insert((owner.clone(), mname.clone()), f.name.clone());
+                let short_owner = strip_qualifier(owner).to_string();
+                methods.entry((short_owner, mname.clone())).or_insert_with(|| f.name.clone());
+            } else {
+                free_fns.entry(f.name.clone()).or_default().push(f.name.clone());
+                let short = strip_qualifier(&f.name).to_string();
+                if short != f.name {
+                    free_fns.entry(short).or_default().push(f.name.clone());
+                }
+            }
+        }
+        for e in &program.extern_fns {
+            fn_sigs.insert(
+                e.name.clone(),
+                FnSigInfo {
+                    type_params: Vec::new(),
+                    param_tys: e.params.iter().map(|p| p.ty.clone()).collect(),
+                    ret_ty: e.ret_ty.clone(),
+                },
+            );
+            free_fns.entry(e.name.clone()).or_default().push(e.name.clone());
+        }
+        let mut consts = HashMap::new();
+        for c in &program.consts {
+            consts.insert(c.name.clone(), c.ty.clone());
+        }
+        Self {
+            structs,
+            enums,
+            fn_sigs,
+            methods,
+            free_fns,
+            consts,
+        }
+    }
+
+    fn resolve_program(&self, program: &mut Program) -> Result<(), String> {
+        for s in &mut program.structs {
+            let mut env = self.consts.clone();
+            for (fname, fty) in &s.fields {
+                env.insert(fname.clone(), fty.clone());
+            }
+            for inv in &mut s.invariants {
+                self.resolve_expr(inv, Some(&Type::Bool), &env, &s.crate_name)?;
+            }
+            for m in &mut s.models {
+                self.resolve_expr(&mut m.expr, Some(&m.ty), &env, &s.crate_name)?;
+            }
+        }
+        for f in &mut program.functions {
+            let mut env = self.consts.clone();
+            for p in &f.params {
+                env.insert(p.name.clone(), p.ty.clone());
+            }
+            for r in &mut f.requires {
+                self.resolve_expr(r, Some(&Type::Bool), &env, &f.crate_name)?;
+            }
+            let mut ens_env = env.clone();
+            ens_env.insert("ret".to_string(), f.ret_ty.clone());
+            ens_env.insert("v".to_string(), f.ret_ty.clone());
+            for e in &mut f.ensures {
+                self.resolve_expr(e, Some(&Type::Bool), &ens_env, &f.crate_name)?;
+            }
+            if let Some(ref mut rr) = f.ret_refinement {
+                self.resolve_expr(rr, Some(&Type::Bool), &ens_env, &f.crate_name)?;
+            }
+            if let Some(ref mut dec) = f.decreases {
+                self.resolve_expr(dec, None, &env, &f.crate_name)?;
+            }
+            self.resolve_stmts(&mut f.body, &mut env, &f.ret_ty, &f.crate_name)?;
+        }
+        for d in &mut program.drops {
+            let mut env = self.consts.clone();
+            let self_ty = if d.type_params.is_empty() {
+                Type::Struct(d.type_name.clone())
+            } else {
+                Type::Generic {
+                    name: d.type_name.clone(),
+                    args: d.type_params.iter().cloned().map(Type::TypeParam).collect(),
+                }
+            };
+            env.insert(d.self_name.clone(), self_ty);
+            self.resolve_stmts(&mut d.body, &mut env, &Type::Unit, &d.crate_name)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_stmts(
+        &self,
+        stmts: &mut [Stmt],
+        env: &mut HashMap<String, Type>,
+        ret_ty: &Type,
+        crate_name: &str,
+    ) -> Result<(), String> {
+        for stmt in stmts {
+            self.resolve_stmt(stmt, env, ret_ty, crate_name)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_stmt(
+        &self,
+        stmt: &mut Stmt,
+        env: &mut HashMap<String, Type>,
+        ret_ty: &Type,
+        crate_name: &str,
+    ) -> Result<(), String> {
+        match &mut stmt.kind {
+            StmtKind::Let {
+                name,
+                ty,
+                refinement,
+                value,
+                ..
+            } => {
+                let expected = if *ty == Type::Infer { None } else { Some(&*ty) };
+                self.resolve_expr(value, expected, env, crate_name)?;
+                let resolved_ty = if *ty == Type::Infer {
+                    self.infer_expr_ty(value, env).unwrap_or(Type::Infer)
+                } else {
+                    ty.clone()
+                };
+                env.insert(name.clone(), resolved_ty);
+                if let Some(ref mut r) = refinement {
+                    self.resolve_expr(r, Some(&Type::Bool), env, crate_name)?;
+                }
+            }
+            StmtKind::LetMatch {
+                name,
+                ty,
+                refinement,
+                scrutinee,
+                arms,
+                ..
+            } => {
+                self.resolve_expr(scrutinee, None, env, crate_name)?;
+                let scr_ty = self.infer_expr_ty(scrutinee, env);
+                let expected_arm = if *ty == Type::Infer { None } else { Some(ty.clone()) };
+                let mut inferred_arm_ty: Option<Type> = None;
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    if let Some(ref mut pat) = arm.pattern {
+                        self.resolve_expr(pat, scr_ty.as_ref(), &arm_env, crate_name)?;
+                        if let Some(ref bname) = arm.binding {
+                            if let Some(pty) = self.pattern_payload_ty(pat, scr_ty.as_ref()) {
+                                arm_env.insert(bname.clone(), pty);
+                            }
+                        }
+                    }
+                    self.resolve_match_arm_body(
+                        &mut arm.body,
+                        &mut arm_env,
+                        expected_arm.as_ref(),
+                        ret_ty,
+                        crate_name,
+                    )?;
+                    if inferred_arm_ty.is_none() {
+                        if let Some(last) = arm.body.last() {
+                            if let StmtKind::Expr(e) = &last.kind {
+                                inferred_arm_ty = self.infer_expr_ty(e, &arm_env);
+                            }
+                        }
+                    }
+                }
+                let final_ty = if *ty == Type::Infer {
+                    inferred_arm_ty.unwrap_or(Type::Infer)
+                } else {
+                    ty.clone()
+                };
+                env.insert(name.clone(), final_ty);
+                if let Some(ref mut r) = refinement {
+                    self.resolve_expr(r, Some(&Type::Bool), env, crate_name)?;
+                }
+            }
+            StmtKind::Assign { name, value } => {
+                let expected = env.get(name).cloned();
+                self.resolve_expr(value, expected.as_ref(), env, crate_name)?;
+            }
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
+                let expected = self.lookup_field_chain_ty(env.get(target), fields);
+                self.resolve_expr(value, expected.as_ref(), env, crate_name)?;
+            }
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
+                self.resolve_expr(index, None, env, crate_name)?;
+                let expected = env.get(array).and_then(elem_ty);
+                self.resolve_expr(value, expected.as_ref(), env, crate_name)?;
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.resolve_expr(cond, Some(&Type::Bool), env, crate_name)?;
+                let mut t_env = env.clone();
+                self.resolve_stmts(then_body, &mut t_env, ret_ty, crate_name)?;
+                let mut e_env = env.clone();
+                self.resolve_stmts(else_body, &mut e_env, ret_ty, crate_name)?;
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                self.resolve_expr(scrutinee, None, env, crate_name)?;
+                let scr_ty = self.infer_expr_ty(scrutinee, env);
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    if let Some(ref mut pat) = arm.pattern {
+                        self.resolve_expr(pat, scr_ty.as_ref(), &arm_env, crate_name)?;
+                        if let Some(ref bname) = arm.binding {
+                            if let Some(pty) = self.pattern_payload_ty(pat, scr_ty.as_ref()) {
+                                arm_env.insert(bname.clone(), pty);
+                            }
+                        }
+                    }
+                    self.resolve_stmts(&mut arm.body, &mut arm_env, ret_ty, crate_name)?;
+                }
+            }
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                self.resolve_expr(cond, Some(&Type::Bool), env, crate_name)?;
+                for inv in invariants {
+                    self.resolve_expr(inv, Some(&Type::Bool), env, crate_name)?;
+                }
+                if let Some(ref mut dec) = decreases {
+                    self.resolve_expr(dec, None, env, crate_name)?;
+                }
+                let mut b_env = env.clone();
+                self.resolve_stmts(body, &mut b_env, ret_ty, crate_name)?;
+            }
+            StmtKind::Return(expr) => {
+                self.resolve_expr(expr, Some(ret_ty), env, crate_name)?;
+            }
+            StmtKind::Expr(expr) => {
+                self.resolve_expr(expr, None, env, crate_name)?;
+            }
+            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn resolve_match_arm_body(
+        &self,
+        body: &mut [Stmt],
+        env: &mut HashMap<String, Type>,
+        expected_val: Option<&Type>,
+        ret_ty: &Type,
+        crate_name: &str,
+    ) -> Result<(), String> {
+        let len = body.len();
+        for (i, stmt) in body.iter_mut().enumerate() {
+            if i + 1 == len {
+                if let StmtKind::Expr(e) = &mut stmt.kind {
+                    self.resolve_expr(e, expected_val, env, crate_name)?;
+                    continue;
+                }
+            }
+            self.resolve_stmt(stmt, env, ret_ty, crate_name)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_expr(
+        &self,
+        expr: &mut Expr,
+        expected: Option<&Type>,
+        env: &HashMap<String, Type>,
+        crate_name: &str,
+    ) -> Result<(), String> {
+        let span = expr.span;
+        match &mut expr.kind {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                type_args,
+            } => {
+                self.resolve_expr(receiver, None, env, crate_name)?;
+                let recv_ty = self.infer_expr_ty(receiver, env);
+                if matches!(recv_ty, Some(Type::Slice(_))) && method == "len" && args.is_empty() {
+                    let r = std::mem::replace(
+                        receiver.as_mut(),
+                        Expr {
+                            kind: ExprKind::Unit,
+                            span,
+                        },
+                    );
+                    expr.kind = ExprKind::Call {
+                        callee: "slice.len".to_string(),
+                        args: vec![r],
+                        type_args: Vec::new(),
+                    };
+                    return Ok(());
+                }
+                if matches!(recv_ty, Some(Type::Slice(_)))
+                    && method == "is_empty"
+                    && args.is_empty()
+                {
+                    let r = std::mem::replace(
+                        receiver.as_mut(),
+                        Expr {
+                            kind: ExprKind::Unit,
+                            span,
+                        },
+                    );
+                    expr.kind = ExprKind::BinOp(
+                        BinOp::Eq,
+                        Box::new(Expr {
+                            kind: ExprKind::Call {
+                                callee: "slice.len".to_string(),
+                                args: vec![r],
+                                type_args: Vec::new(),
+                            },
+                            span,
+                        }),
+                        Box::new(Expr {
+                            kind: ExprKind::Int(0),
+                            span,
+                        }),
+                    );
+                    return Ok(());
+                }
+                let callee = self.lookup_method(recv_ty.as_ref(), method, crate_name).ok_or_else(
+                    || {
+                        let ty_disp = recv_ty
+                            .as_ref()
+                            .map(Type::display)
+                            .unwrap_or_else(|| "<unknown>".to_string());
+                        format!(
+                            "line {}:{}: no method `{}` found for receiver of type `{}`",
+                            span.line, span.col, method, ty_disp
+                        )
+                    },
+                )?;
+                let subst = self.callee_param_subst(&callee, recv_ty.as_ref(), type_args);
+                let param_tys = self.fn_sigs.get(&callee).map(|s| s.param_tys.clone());
+                for (i, a) in args.iter_mut().enumerate() {
+                    let exp = param_tys
+                        .as_ref()
+                        .and_then(|ps| ps.get(i + 1))
+                        .map(|t| substitute_type(t, &subst));
+                    self.resolve_expr(a, exp.as_ref(), env, crate_name)?;
+                }
+                let r = std::mem::replace(
+                    receiver.as_mut(),
+                    Expr {
+                        kind: ExprKind::Unit,
+                        span,
+                    },
+                );
+                let mut call_args = Vec::with_capacity(args.len() + 1);
+                call_args.push(r);
+                call_args.append(args);
+                let mut call_targs = Vec::new();
+                if !type_args.is_empty() {
+                    if let Some(Type::Generic { args: r_args, .. }) = &recv_ty {
+                        call_targs.extend(r_args.iter().cloned());
+                    }
+                    call_targs.append(type_args);
+                }
+                expr.kind = ExprKind::Call {
+                    callee,
+                    args: call_args,
+                    type_args: call_targs,
+                };
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
+                if let Some((type_part, method_part)) = callee.rsplit_once("::") {
+                    if let Some(resolved) = self.lookup_associated(type_part, method_part) {
+                        *callee = resolved;
+                    }
+                }
+                let sig = self.fn_sigs.get(callee);
+                let mut subst = HashMap::new();
+                if let Some(s) = sig {
+                    if !type_args.is_empty() && !s.type_params.is_empty() {
+                        for (tp, ta) in s.type_params.iter().zip(type_args.iter()) {
+                            subst.insert(tp.clone(), ta.clone());
+                        }
+                    }
+                }
+                for (i, a) in args.iter_mut().enumerate() {
+                    let exp = sig.and_then(|s| s.param_tys.get(i)).map(|t| {
+                        if subst.is_empty() {
+                            t.clone()
+                        } else {
+                            substitute_type(t, &subst)
+                        }
+                    });
+                    self.resolve_expr(a, exp.as_ref(), env, crate_name)?;
+                }
+            }
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                type_args,
+            } => {
+                if enum_name.is_empty() {
+                    let Some(exp) = expected else {
+                        return Err(format!(
+                            "line {}:{}: cannot infer enum type for contextual variant `.{}`; add a type annotation or explicit `Enum::{}`",
+                            span.line, span.col, variant, variant
+                        ));
+                    };
+                    let (ename, targs) = enum_name_and_args(exp).ok_or_else(|| {
+                        format!(
+                            "line {}:{}: contextual variant `.{}` requires an enum type, found `{}`",
+                            span.line,
+                            span.col,
+                            variant,
+                            exp.display()
+                        )
+                    })?;
+                    *enum_name = ename;
+                    if type_args.is_empty() && !targs.is_empty() {
+                        *type_args = targs;
+                    }
+                }
+                if let Some(p) = payload {
+                    let p_exp = self.variant_payload_ty(enum_name, variant, type_args, expected);
+                    self.resolve_expr(p, p_exp.as_ref(), env, crate_name)?;
+                }
+            }
+            ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), l, r) => {
+                let l_contextual = matches!(&l.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
+                let r_contextual = matches!(&r.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
+                if l_contextual && !r_contextual {
+                    self.resolve_expr(r, None, env, crate_name)?;
+                    let r_ty = self.infer_expr_ty(r, env);
+                    self.resolve_expr(l, r_ty.as_ref(), env, crate_name)?;
+                } else if r_contextual && !l_contextual {
+                    self.resolve_expr(l, None, env, crate_name)?;
+                    let l_ty = self.infer_expr_ty(l, env);
+                    self.resolve_expr(r, l_ty.as_ref(), env, crate_name)?;
+                } else {
+                    let _ = op;
+                    self.resolve_expr(l, None, env, crate_name)?;
+                    self.resolve_expr(r, None, env, crate_name)?;
+                }
+            }
+            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+                self.resolve_expr(l, None, env, crate_name)?;
+                self.resolve_expr(r, None, env, crate_name)?;
+            }
+            ExprKind::UnOp(_, inner)
+            | ExprKind::Cast(inner, _)
+            | ExprKind::FieldAccess(inner, _) => {
+                self.resolve_expr(inner, None, env, crate_name)?;
+            }
+            ExprKind::ArrayLit(elems) => {
+                let el_exp = expected.and_then(elem_ty);
+                for e in elems {
+                    self.resolve_expr(e, el_exp.as_ref(), env, crate_name)?;
+                }
+            }
+            ExprKind::ArrayRepeat(v, _) | ExprKind::ArrayRepeatConst(v, _) => {
+                let el_exp = expected.and_then(elem_ty);
+                self.resolve_expr(v, el_exp.as_ref(), env, crate_name)?;
+            }
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } => {
+                let decl = self.lookup_struct(name).cloned();
+                let mut subst = HashMap::new();
+                if let Some(ref s) = decl {
+                    for (tp, ta) in s.type_params.iter().zip(type_args.iter()) {
+                        subst.insert(tp.clone(), ta.clone());
+                    }
+                    if subst.is_empty() {
+                        if let Some(Type::Generic { args, .. }) = expected {
+                            for (tp, ta) in s.type_params.iter().zip(args.iter()) {
+                                subst.insert(tp.clone(), ta.clone());
+                            }
+                        }
+                    }
+                }
+                for (fname, val) in fields {
+                    let fexp = decl.as_ref().and_then(|s| {
+                        s.fields
+                            .iter()
+                            .find(|(k, _)| k == fname)
+                            .map(|(_, t)| substitute_type(t, &subst))
+                    });
+                    self.resolve_expr(val, fexp.as_ref(), env, crate_name)?;
+                }
+            }
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit
+            | ExprKind::Var(_)
+            | ExprKind::NewResource { .. } => {}
+            ExprKind::Try(_) | ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. } => {
+                return Err(format!(
+                    "line {}:{}: internal error: control expression was not desugared before surface resolution",
+                    span.line, span.col
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn lookup_associated(&self, type_part: &str, method_part: &str) -> Option<String> {
+        if let Some(m) = self
+            .methods
+            .get(&(type_part.to_string(), method_part.to_string()))
+        {
+            return Some(m.clone());
+        }
+        let mangled_type = type_part.replace("::", "__");
+        self.methods
+            .get(&(mangled_type, method_part.to_string()))
+            .cloned()
+    }
+
+    fn lookup_method(
+        &self,
+        recv_ty: Option<&Type>,
+        method: &str,
+        crate_name: &str,
+    ) -> Option<String> {
+        if let Some(ty) = recv_ty {
+            if let Some(tname) = nominal_type_name(ty) {
+                if let Some(m) = self.methods.get(&(tname.to_string(), method.to_string())) {
+                    return Some(m.clone());
+                }
+                let short = strip_qualifier(tname).to_string();
+                if let Some(m) = self.methods.get(&(short, method.to_string())) {
+                    return Some(m.clone());
+                }
+            }
+        }
+        if !crate_name.is_empty() {
+            let prefix = crate_name.replace('-', "_");
+            let qname = format!("{}__{}", prefix, method);
+            if self.fn_sigs.contains_key(&qname) {
+                return Some(qname);
+            }
+        }
+        if let Some(cands) = self.free_fns.get(method) {
+            if cands.len() == 1 {
+                return Some(cands[0].clone());
+            }
+        }
+        None
+    }
+
+    fn callee_param_subst(
+        &self,
+        callee: &str,
+        recv_ty: Option<&Type>,
+        method_targs: &[Type],
+    ) -> HashMap<String, Type> {
+        let mut subst = HashMap::new();
+        let Some(sig) = self.fn_sigs.get(callee) else {
+            return subst;
+        };
+        let mut all_targs = Vec::new();
+        if let Some(Type::Generic { args, .. }) = recv_ty {
+            all_targs.extend(args.iter().cloned());
+        }
+        all_targs.extend(method_targs.iter().cloned());
+        for (tp, ta) in sig.type_params.iter().zip(all_targs.iter()) {
+            subst.insert(tp.clone(), ta.clone());
+        }
+        subst
+    }
+
+    fn lookup_struct(&self, name: &str) -> Option<&StructDecl> {
+        self.structs.get(name).or_else(|| {
+            let short = strip_qualifier(name);
+            self.structs
+                .values()
+                .find(|s| strip_qualifier(&s.name) == short)
+        })
+    }
+
+    fn lookup_enum(&self, name: &str) -> Option<&EnumDecl> {
+        self.enums.get(name).or_else(|| {
+            let short = strip_qualifier(name);
+            self.enums
+                .values()
+                .find(|e| strip_qualifier(&e.name) == short)
+        })
+    }
+
+    fn lookup_field_chain_ty(&self, base: Option<&Type>, fields: &[String]) -> Option<Type> {
+        let mut cur = base?.clone();
+        for f in fields {
+            cur = self.lookup_field_ty(&cur, f)?;
+        }
+        Some(cur)
+    }
+
+    fn lookup_field_ty(&self, base: &Type, field: &str) -> Option<Type> {
+        if matches!(base, Type::Slice(_)) && field == "len" {
+            return Some(Type::I64);
+        }
+        let (sname, targs) = match base {
+            Type::Struct(n) => (n.as_str(), &[][..]),
+            Type::Generic { name, args } => (name.as_str(), args.as_slice()),
+            _ => return None,
+        };
+        let decl = self.lookup_struct(sname)?;
+        let mut subst = HashMap::new();
+        for (tp, ta) in decl.type_params.iter().zip(targs.iter()) {
+            subst.insert(tp.clone(), ta.clone());
+        }
+        if let Some((_, fty)) = decl.fields.iter().find(|(k, _)| k == field) {
+            return Some(substitute_type(fty, &subst));
+        }
+        if let Some(m) = decl.models.iter().find(|m| m.name == field) {
+            return Some(substitute_type(&m.ty, &subst));
+        }
+        None
+    }
+
+    fn variant_payload_ty(
+        &self,
+        enum_name: &str,
+        variant: &str,
+        type_args: &[Type],
+        expected: Option<&Type>,
+    ) -> Option<Type> {
+        let decl = self.lookup_enum(enum_name)?;
+        let v = decl.variants.iter().find(|v| v.name == variant)?;
+        let raw_pty = v.payload.as_ref()?;
+        let mut subst = HashMap::new();
+        let args = if !type_args.is_empty() {
+            type_args
+        } else if let Some(Type::Generic { args, .. }) = expected {
+            args.as_slice()
+        } else {
+            &[][..]
+        };
+        for (tp, ta) in decl.type_params.iter().zip(args.iter()) {
+            subst.insert(tp.clone(), ta.clone());
+        }
+        Some(substitute_type(raw_pty, &subst))
+    }
+
+    fn pattern_payload_ty(&self, pat: &Expr, scr_ty: Option<&Type>) -> Option<Type> {
+        let ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            type_args,
+            ..
+        } = &pat.kind
+        else {
+            return None;
+        };
+        self.variant_payload_ty(enum_name, variant, type_args, scr_ty)
+    }
+
+    fn infer_expr_ty(&self, expr: &Expr, env: &HashMap<String, Type>) -> Option<Type> {
+        match &expr.kind {
+            ExprKind::Int(_) => Some(Type::I64),
+            ExprKind::Float(_) => Some(Type::F64),
+            ExprKind::Bool(_) => Some(Type::Bool),
+            ExprKind::Str(_) => Some(Type::Slice(Box::new(Type::U8))),
+            ExprKind::Unit => Some(Type::Unit),
+            ExprKind::Var(n) => env.get(n).cloned(),
+            ExprKind::Cast(_, ty) => Some(ty.clone()),
+            ExprKind::UnOp(UnOp::Not, _) => Some(Type::Bool),
+            ExprKind::UnOp(UnOp::Neg, e) => self.infer_expr_ty(e, env),
+            ExprKind::BinOp(op, l, _) => match op {
+                BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or => Some(Type::Bool),
+                _ => self.infer_expr_ty(l, env),
+            },
+            ExprKind::Index(a, _) => self.infer_expr_ty(a, env).and_then(|t| elem_ty(&t)),
+            ExprKind::FieldAccess(base, field) => {
+                let bty = self.infer_expr_ty(base, env)?;
+                self.lookup_field_ty(&bty, field)
+            }
+            ExprKind::StructLit {
+                name, type_args, ..
+            } => {
+                if type_args.is_empty() {
+                    Some(Type::Struct(name.clone()))
+                } else {
+                    Some(Type::Generic {
+                        name: name.clone(),
+                        args: type_args.clone(),
+                    })
+                }
+            }
+            ExprKind::EnumVariant {
+                enum_name,
+                type_args,
+                ..
+            } => {
+                if enum_name.is_empty() {
+                    None
+                } else if type_args.is_empty() {
+                    Some(Type::Enum(enum_name.clone()))
+                } else {
+                    Some(Type::Generic {
+                        name: enum_name.clone(),
+                        args: type_args.clone(),
+                    })
+                }
+            }
+            ExprKind::NewResource { name, state } => Some(Type::Resource {
+                name: name.clone(),
+                state: state.clone(),
+            }),
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
+                if callee == "slice.from_str" {
+                    return Some(Type::Slice(Box::new(Type::U8)));
+                }
+                if callee == "slice.len" {
+                    return Some(Type::I64);
+                }
+                let sig = self.fn_sigs.get(callee)?;
+                let mut subst = HashMap::new();
+                for (tp, ta) in sig.type_params.iter().zip(type_args.iter()) {
+                    subst.insert(tp.clone(), ta.clone());
+                }
+                if subst.len() < sig.type_params.len() {
+                    for (pty, arg) in sig.param_tys.iter().zip(args.iter()) {
+                        if let Some(aty) = self.infer_expr_ty(arg, env) {
+                            unify_type_params(pty, &aty, &mut subst);
+                        }
+                    }
+                }
+                Some(substitute_type(&sig.ret_ty, &subst))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn nominal_type_name(ty: &Type) -> Option<&str> {
+    match ty {
+        Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => Some(n.as_str()),
+        Type::Resource { name, .. } => Some(name.as_str()),
+        Type::I64 => Some("i64"),
+        Type::I32 => Some("i32"),
+        Type::I16 => Some("i16"),
+        Type::I8 => Some("i8"),
+        Type::U64 => Some("u64"),
+        Type::U32 => Some("u32"),
+        Type::U16 => Some("u16"),
+        Type::U8 => Some("u8"),
+        Type::Usize => Some("usize"),
+        Type::F32 => Some("f32"),
+        Type::F64 => Some("f64"),
+        Type::Bool => Some("bool"),
+        _ => None,
+    }
+}
+
+fn enum_name_and_args(ty: &Type) -> Option<(String, Vec<Type>)> {
+    match ty {
+        Type::Enum(n) => Some((n.clone(), Vec::new())),
+        Type::Generic { name, args } => Some((name.clone(), args.clone())),
+        _ => None,
+    }
+}
+
+fn elem_ty(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => Some((**e).clone()),
+        _ => None,
+    }
+}
+
+fn unify_type_params(pat: &Type, actual: &Type, subst: &mut HashMap<String, Type>) {
+    match (pat, actual) {
+        (Type::TypeParam(p), t) if *t != Type::Infer => {
+            subst.entry(p.clone()).or_insert_with(|| t.clone());
+        }
+        (Type::Slice(a), Type::Slice(b))
+        | (Type::Array(a, _), Type::Array(b, _))
+        | (Type::NamedArray(a, _), Type::NamedArray(b, _)) => unify_type_params(a, b, subst),
+        (
+            Type::Generic {
+                name: n1,
+                args: a1,
+            },
+            Type::Generic {
+                name: n2,
+                args: a2,
+            },
+        ) if strip_qualifier(n1) == strip_qualifier(n2) && a1.len() == a2.len() => {
+            for (x, y) in a1.iter().zip(a2.iter()) {
+                unify_type_params(x, y, subst);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn substitute_type(ty: &Type, subst: &HashMap<String, Type>) -> Type {
+    if subst.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Type::TypeParam(p) => subst.get(p).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Slice(e) => Type::Slice(Box::new(substitute_type(e, subst))),
+        Type::Array(e, n) => Type::Array(Box::new(substitute_type(e, subst)), *n),
+        Type::NamedArray(e, n) => Type::NamedArray(Box::new(substitute_type(e, subst)), n.clone()),
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args.iter().map(|a| substitute_type(a, subst)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+pub fn resolve_surface(program: &mut Program) -> Result<(), String> {
+    desugar_control_exprs(program)?;
+    if !program_needs_surface_resolve(program) {
+        return Ok(());
+    }
+    let resolver = SurfaceResolver::new(program);
+    resolver.resolve_program(program)
+}
+
+fn program_needs_surface_resolve(program: &Program) -> bool {
+    if program.functions.iter().any(|f| f.method_of.is_some()) {
+        return true;
+    }
+    program.structs.iter().any(|s| {
+        s.invariants.iter().any(expr_needs_surface)
+            || s.models.iter().any(|m| expr_needs_surface(&m.expr))
+    }) || program.functions.iter().any(|f| {
+        f.requires.iter().any(expr_needs_surface)
+            || f.ensures.iter().any(expr_needs_surface)
+            || f.ret_refinement.as_ref().is_some_and(expr_needs_surface)
+            || f.decreases.as_ref().is_some_and(expr_needs_surface)
+            || stmts_need_surface(&f.body)
+    }) || program.drops.iter().any(|d| stmts_need_surface(&d.body))
+}
+
+fn stmts_need_surface(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Let {
+            value, refinement, ..
+        } => expr_needs_surface(value) || refinement.as_ref().is_some_and(expr_needs_surface),
+        StmtKind::LetMatch {
+            scrutinee,
+            arms,
+            refinement,
+            ..
+        } => {
+            expr_needs_surface(scrutinee)
+                || refinement.as_ref().is_some_and(expr_needs_surface)
+                || arms.iter().any(|a| {
+                    a.pattern.as_ref().is_some_and(expr_needs_surface)
+                        || stmts_need_surface(&a.body)
+                })
+        }
+        StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+            expr_needs_surface(value)
+        }
+        StmtKind::IndexAssign { index, value, .. } => {
+            expr_needs_surface(index) || expr_needs_surface(value)
+        }
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_needs_surface(cond)
+                || stmts_need_surface(then_body)
+                || stmts_need_surface(else_body)
+        }
+        StmtKind::Match { scrutinee, arms } => {
+            expr_needs_surface(scrutinee)
+                || arms.iter().any(|a| {
+                    a.pattern.as_ref().is_some_and(expr_needs_surface)
+                        || stmts_need_surface(&a.body)
+                })
+        }
+        StmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            body,
+        } => {
+            expr_needs_surface(cond)
+                || invariants.iter().any(expr_needs_surface)
+                || decreases.as_ref().is_some_and(expr_needs_surface)
+                || stmts_need_surface(body)
+        }
+        StmtKind::Return(e) | StmtKind::Expr(e) => expr_needs_surface(e),
+        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
+    })
+}
+
+fn expr_needs_surface(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::MethodCall { .. }
+        | ExprKind::Try(_)
+        | ExprKind::IfExpr { .. }
+        | ExprKind::MatchExpr { .. } => true,
+        ExprKind::EnumVariant {
+            enum_name, payload, ..
+        } => enum_name.is_empty() || payload.as_deref().is_some_and(expr_needs_surface),
+        ExprKind::Call { callee, args, .. } => {
+            callee.contains("::") || args.iter().any(expr_needs_surface)
+        }
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+            expr_needs_surface(l) || expr_needs_surface(r)
+        }
+        ExprKind::UnOp(_, x)
+        | ExprKind::Cast(x, _)
+        | ExprKind::FieldAccess(x, _)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatConst(x, _) => expr_needs_surface(x),
+        ExprKind::ArrayLit(xs) => xs.iter().any(expr_needs_surface),
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_needs_surface(v)),
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Unit
+        | ExprKind::Var(_)
+        | ExprKind::NewResource { .. } => false,
+    }
+}

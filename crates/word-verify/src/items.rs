@@ -53,6 +53,8 @@ fn synthetic(crate_name: &str, name: String, params: Vec<Param>, ret_ty: Type, e
         body,
         type_params: Vec::new(),
         mono_origin: None,
+        method_of: None,
+        method_name: None,
         is_extern_c: false,
         span,
     }
@@ -102,6 +104,13 @@ fn rewrite_expr(e: &mut Expr, self_name: &str, linear: &BTreeSet<String>) {
         | ExprKind::Unit
         | ExprKind::Var(_)
         | ExprKind::NewResource { .. } => {}
+        ExprKind::MethodCall { receiver, args, .. } => {
+            rewrite_expr(receiver, self_name, linear);
+            args.iter_mut().for_each(|a| rewrite_expr(a, self_name, linear));
+        }
+        ExprKind::Try(x) => rewrite_expr(x, self_name, linear),
+        ExprKind::IfExpr { cond, .. } => rewrite_expr(cond, self_name, linear),
+        ExprKind::MatchExpr { scrutinee, .. } => rewrite_expr(scrutinee, self_name, linear),
     }
 }
 

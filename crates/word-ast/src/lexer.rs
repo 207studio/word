@@ -62,6 +62,8 @@ pub enum TokenKind {
     At,
     Arrow,    // ->
     FatArrow, // =>
+    Iff,      // <=>
+    Question, // ?
     Plus,
     Minus,
     Star,
@@ -448,10 +450,19 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
             continue;
         }
 
-        // Three-character operators (`..=`)
+        // Three-character operators (`..=`, `<=>`)
         if ch == '.' && i + 2 < bytes.len() && bytes[i + 1] == b'.' && bytes[i + 2] == b'=' {
             tokens.push(Token {
                 kind: TokenKind::DotDotEq,
+                span,
+            });
+            i += 3;
+            col += 3;
+            continue;
+        }
+        if ch == '<' && i + 2 < bytes.len() && bytes[i + 1] == b'=' && bytes[i + 2] == b'>' {
+            tokens.push(Token {
+                kind: TokenKind::Iff,
                 span,
             });
             i += 3;
@@ -510,6 +521,7 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
             '!' => TokenKind::Bang,
             '<' => TokenKind::Lt,
             '>' => TokenKind::Gt,
+            '?' => TokenKind::Question,
             _ => return Err(format!("line {}:{}: unexpected character '{}'", line, col, ch)),
         };
         tokens.push(Token { kind: one, span });

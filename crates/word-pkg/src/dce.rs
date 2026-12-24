@@ -614,6 +614,45 @@ impl<'a> DceState<'a> {
             ExprKind::NewResource { name, .. } => {
                 self.mark_resource(name);
             }
+            ExprKind::MethodCall {
+                receiver,
+                args,
+                type_args,
+                ..
+            } => {
+                self.visit_expr(receiver, locals);
+                for t in type_args {
+                    self.visit_type(t);
+                }
+                for a in args {
+                    self.visit_expr(a, locals);
+                }
+            }
+            ExprKind::Try(x) => self.visit_expr(x, locals),
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.visit_expr(cond, locals);
+                let mut l1 = locals.clone();
+                self.visit_stmts(then_body, &mut l1);
+                let mut l2 = locals.clone();
+                self.visit_stmts(else_body, &mut l2);
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.visit_expr(scrutinee, locals);
+                for arm in arms {
+                    let mut l = locals.clone();
+                    if let Some(p) = &arm.pattern {
+                        self.visit_expr(p, locals);
+                    }
+                    if let Some(b) = &arm.binding {
+                        l.insert(b.clone());
+                    }
+                    self.visit_stmts(&arm.body, &mut l);
+                }
+            }
         }
     }
 }

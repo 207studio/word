@@ -1303,6 +1303,10 @@ pub fn infer_expr_type_with_env(
             name: name.clone(),
             state: state.clone(),
         }),
+        ExprKind::MethodCall { .. }
+        | ExprKind::Try(_)
+        | ExprKind::IfExpr { .. }
+        | ExprKind::MatchExpr { .. } => None,
         ExprKind::Var(name) => {
             if let Some(ty) = var_tys.get(name) {
                 return Some(ty.clone());

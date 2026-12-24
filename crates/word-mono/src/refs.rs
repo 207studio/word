@@ -60,6 +60,30 @@ impl Refs {
                     self.expr(x);
                 }
             }
+            ExprKind::MethodCall {
+                receiver,
+                args,
+                type_args,
+                ..
+            } => {
+                self.expr(receiver);
+                type_args.iter().for_each(|t| self.ty(t));
+                args.iter().for_each(|x| self.expr(x));
+            }
+            ExprKind::Try(x) => self.expr(x),
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.expr(cond);
+                self.stmts(then_body);
+                self.stmts(else_body);
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.expr(scrutinee);
+                self.arms(arms);
+            }
         }
     }
 

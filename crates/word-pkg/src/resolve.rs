@@ -931,6 +931,14 @@ impl ResolvedWorkspace {
 
                 ctx.resolve_stmts(&mut f.body, &mut bound_locals)?;
 
+                if let Some(ref mut owner) = f.method_of {
+                    if let Ok(resolved_ty) = ctx.resolve_type_name(owner, f.span) {
+                        match resolved_ty {
+                            Type::Struct(m) | Type::Enum(m) => *owner = m,
+                            _ => {}
+                        }
+                    }
+                }
                 f.name = mangled;
                 if f.is_pub {
                     let exported_name = if f.is_extern_c {
@@ -1230,6 +1238,8 @@ impl ResolvedWorkspace {
         }
 
         unify_foreign_symbols(&mut merged, &BTreeSet::new())?;
+        word_ast::resolve_surface(&mut merged)
+            .map_err(|msg| PkgError::new(PkgErrorCode::UnresolvedSymbol, msg))?;
         Ok(merged)
     }
 
@@ -1774,6 +1784,93 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
             } else if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::Fn) {
                 scan_raw_fn(tokens.get(i + 1), is_pub, catalog);
                 i += 2;
+            }
+            continue;
+        }
+
+        if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "impl") {
+            i += 1;
+            if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::Lt) {
+                let mut angle = 0usize;
+                while i < tokens.len() {
+                    match tokens[i].kind {
+                        TokenKind::Lt => angle += 1,
+                        TokenKind::Gt => {
+                            angle -= 1;
+                            i += 1;
+                            if angle == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            let target_base = match tokens.get(i).map(|t| &t.kind) {
+                Some(TokenKind::Ident(name)) => {
+                    i += 1;
+                    name.clone()
+                }
+                Some(TokenKind::I64) => {
+                    i += 1;
+                    "i64".to_string()
+                }
+                Some(TokenKind::Bool) => {
+                    i += 1;
+                    "bool".to_string()
+                }
+                _ => String::new(),
+            };
+            while i < tokens.len() && tokens[i].kind != TokenKind::LBrace {
+                i += 1;
+            }
+            if !target_base.is_empty() && tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::LBrace)
+            {
+                let mut depth = 0usize;
+                i += 1;
+                let mut m_pub = false;
+                while i < tokens.len() {
+                    match &tokens[i].kind {
+                        TokenKind::LBrace => {
+                            depth += 1;
+                            m_pub = false;
+                        }
+                        TokenKind::RBrace if depth == 0 => {
+                            i += 1;
+                            break;
+                        }
+                        TokenKind::RBrace => {
+                            depth -= 1;
+                            m_pub = false;
+                        }
+                        TokenKind::Pub if depth == 0 => {
+                            m_pub = true;
+                        }
+                        TokenKind::Fn if depth == 0 => {
+                            let mname = match tokens.get(i + 1).map(|t| &t.kind) {
+                                Some(TokenKind::Ident(s)) => Some(s.as_str()),
+                                Some(TokenKind::New) => Some("new"),
+                                _ => None,
+                            };
+                            if let Some(mname) = mname {
+                                let mangled = format!("{}__m_{}", target_base, mname);
+                                catalog
+                                    .symbols
+                                    .entry(mangled.clone())
+                                    .or_insert((RawSymKind::Fn, m_pub));
+                                catalog.fns.entry(mangled).or_insert(m_pub);
+                            }
+                            m_pub = false;
+                        }
+                        _ if depth == 0 => {
+                            m_pub = false;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
             }
             continue;
         }
@@ -3180,6 +3277,9 @@ impl<'a> ResolveCtx<'a> {
                 if let Some(p) = payload {
                     self.resolve_expr_inner(p, bound_locals, allow_expanded_mangled)?;
                 }
+                if enum_name.is_empty() {
+                    return Ok(());
+                }
                 // Case 1: 3-segment path `crate_ident::EnumName::Variant`
                 if let Some((crate_part, orig_enum)) = enum_name.split_once("::") {
                     let target_crate = self.resolve_target_crate(crate_part, span)?;
@@ -3447,6 +3547,28 @@ impl<'a> ResolveCtx<'a> {
                 *name = mangled;
                 Ok(())
             }
+            ExprKind::MethodCall {
+                receiver,
+                args,
+                type_args,
+                ..
+            } => {
+                self.resolve_expr_inner(receiver, bound_locals, allow_expanded_mangled)?;
+                for t in type_args {
+                    self.resolve_type(t, span)?;
+                }
+                for a in args {
+                    self.resolve_expr_inner(a, bound_locals, allow_expanded_mangled)?;
+                }
+                Ok(())
+            }
+            ExprKind::Try(x) => self.resolve_expr_inner(x, bound_locals, allow_expanded_mangled),
+            ExprKind::IfExpr { cond, .. } => {
+                self.resolve_expr_inner(cond, bound_locals, allow_expanded_mangled)
+            }
+            ExprKind::MatchExpr { scrutinee, .. } => {
+                self.resolve_expr_inner(scrutinee, bound_locals, allow_expanded_mangled)
+            }
         }
     }
 
@@ -3456,6 +3578,22 @@ impl<'a> ResolveCtx<'a> {
         span: Span,
         allow_expanded_mangled: bool,
     ) -> Result<(), PkgError> {
+        if let Some((type_part, method_name)) = callee.rsplit_once("::") {
+            if let Ok(Type::Struct(mangled_ty) | Type::Enum(mangled_ty)) =
+                self.resolve_type_name(type_part, span)
+            {
+                let cand = format!("{}__m_{}", mangled_ty, method_name);
+                if self.local.fns.contains_key(&format!("{}__m_{}", type_part, method_name)) {
+                    *callee = cand;
+                    return Ok(());
+                }
+                if let Some((owner_crate, orig_name, is_pub)) = self.fn_vis.get(&cand) {
+                    self.verify_mangled_crate_access(owner_crate, orig_name, *is_pub, span)?;
+                    *callee = cand;
+                    return Ok(());
+                }
+            }
+        }
         if let Some((crate_part, fn_name)) = callee.split_once("::") {
                     if fn_name.contains("::") {
                         return Err(span_error(
@@ -4484,6 +4622,78 @@ fn check_expr_visibility_for_pub(
             }
             Ok(())
         }
+        ExprKind::MethodCall {
+            receiver, args, ..
+        } => {
+            check_expr_visibility_for_pub(
+                receiver,
+                bound_locals,
+                pub_item_name,
+                pub_item_kind,
+                err_span,
+                spec,
+                local,
+                type_vis,
+                const_vis,
+                fn_vis,
+                source_map,
+            )?;
+            for a in args {
+                check_expr_visibility_for_pub(
+                    a,
+                    bound_locals,
+                    pub_item_name,
+                    pub_item_kind,
+                    err_span,
+                    spec,
+                    local,
+                    type_vis,
+                    const_vis,
+                    fn_vis,
+                    source_map,
+                )?;
+            }
+            Ok(())
+        }
+        ExprKind::Try(x) => check_expr_visibility_for_pub(
+            x,
+            bound_locals,
+            pub_item_name,
+            pub_item_kind,
+            err_span,
+            spec,
+            local,
+            type_vis,
+            const_vis,
+            fn_vis,
+            source_map,
+        ),
+        ExprKind::IfExpr { cond, .. } => check_expr_visibility_for_pub(
+            cond,
+            bound_locals,
+            pub_item_name,
+            pub_item_kind,
+            err_span,
+            spec,
+            local,
+            type_vis,
+            const_vis,
+            fn_vis,
+            source_map,
+        ),
+        ExprKind::MatchExpr { scrutinee, .. } => check_expr_visibility_for_pub(
+            scrutinee,
+            bound_locals,
+            pub_item_name,
+            pub_item_kind,
+            err_span,
+            spec,
+            local,
+            type_vis,
+            const_vis,
+            fn_vis,
+            source_map,
+        ),
     }
 }
 
@@ -4556,6 +4766,8 @@ fn build_verify_program(
         .map(|f| f.name.clone())
         .collect();
     unify_foreign_symbols(&mut prog, &own_imports)?;
+    word_ast::resolve_surface(&mut prog)
+        .map_err(|msg| PkgError::new(PkgErrorCode::UnresolvedSymbol, msg))?;
 
     Ok(prog)
 }
@@ -4718,6 +4930,17 @@ fn rename_callee_in_expr(expr: &mut Expr, old_name: &str, new_name: &str) {
         | ExprKind::Unit
         | ExprKind::Var(_)
         | ExprKind::NewResource { .. } => {}
+        ExprKind::MethodCall { receiver, args, .. } => {
+            rename_callee_in_expr(receiver, old_name, new_name);
+            for a in args {
+                rename_callee_in_expr(a, old_name, new_name);
+            }
+        }
+        ExprKind::Try(x) => rename_callee_in_expr(x, old_name, new_name),
+        ExprKind::IfExpr { cond, .. } => rename_callee_in_expr(cond, old_name, new_name),
+        ExprKind::MatchExpr { scrutinee, .. } => {
+            rename_callee_in_expr(scrutinee, old_name, new_name)
+        }
     }
 }
 
