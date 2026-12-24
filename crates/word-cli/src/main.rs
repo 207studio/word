@@ -132,7 +132,7 @@ fn load_recursive(
         parser_enums,
         file_id,
     );
-    let prog = parser.parse_program().map_err(LoadError::Parse)?;
+    let prog = parser.parse_program_raw().map_err(LoadError::Parse)?;
 
     for s in &prog.structs {
         struct_names.insert(s.name.clone());

@@ -328,6 +328,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         match ty {
             Type::TypeParam(p) => !self.copy_params.contains(p),
             Type::Array(e, _) | Type::NamedArray(e, _) => self.has_noncopy_type_param(e),
+            Type::Generic { args, .. } => args.iter().any(|a| self.has_noncopy_type_param(a)),
             _ => false,
         }
     }
@@ -763,7 +764,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             let move_only = self.move_only(Some(&eff_param_ty)) || arg_is_noncopy_tp;
             let linear_self = self.self_name.clone().is_some_and(|s| {
                 matches!(&arg.kind, ExprKind::Var(n) if *n == s)
-                    && matches!(&p.ty, Type::Struct(t) if table.has_linear_field(&self.crate_name, t))
+                    && matches!(&eff_param_ty, Type::Struct(t) if table.has_linear_field(&self.crate_name, t))
             });
             if linear_self {
                 self.diag(
@@ -787,9 +788,9 @@ impl<'t, 'a> Pass<'t, 'a> {
                 Ownership::Inout => self.check_inout_arg(arg),
                 Ownership::View => {}
                 Ownership::Own | Ownership::Copy => {
-                    if matches!(p.ty, Type::Struct(_)) && !move_only {
+                    if matches!(eff_param_ty, Type::Struct(_) | Type::Generic { .. }) && !move_only {
                         if let Some(root) = place_path(arg).and_then(|p| p.first().cloned()) {
-                            if self.var(&root).is_some_and(|v| v.inout) && self.contains_slice(Some(&p.ty)) {
+                            if self.var(&root).is_some_and(|v| v.inout) && self.contains_slice(Some(&eff_param_ty)) {
                                 self.diag(
                                     "E_STACK_ESCAPE",
                                     &arg.span,
@@ -801,7 +802,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     }
                 }
             }
-            let scalar = p.ty.is_numeric() || p.ty == Type::Bool;
+            let scalar = eff_param_ty.is_numeric() || eff_param_ty == Type::Bool;
             let mutates = p.ownership == Ownership::Inout || mode == Use::Move;
             if mutates || !scalar {
                 if let Some(path) = place_path(arg) {
@@ -836,7 +837,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                 "pass the other parameters as `view`",
             );
         }
-        let ret = sig.ret_ty.clone();
+        let ret = match &iface_subst {
+            Some(s) => subst_ty_own(sig.ret_ty, s),
+            None => sig.ret_ty.clone(),
+        };
         let derived = any_from_drop && !matches!(ret, Type::Unit) && self.contains_slice(Some(&ret));
         Val { ty: Some(ret), from_drop: derived, derived }
     }

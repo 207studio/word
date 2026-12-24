@@ -534,7 +534,9 @@ impl Parser {
 
     pub fn parse_program(&mut self) -> Result<Program, String> {
         let mut program = self.parse_program_raw()?;
-        crate::surface::desugar_control_exprs(&mut program)?;
+        if crate::surface::program_has_control_exprs(&program) {
+            crate::surface::resolve_surface(&mut program)?;
+        }
         Ok(program)
     }
 
@@ -1461,9 +1463,8 @@ impl Parser {
             )?;
             f.ret_ownership = ret_ownership;
             f.type_bounds = combined_bounds;
-            let specialized_inherent = iface_header.is_none()
-                && matches!(&target_ty, Type::Generic { args, .. } if !args.is_empty() && !args_are_distinct_tps(args, &impl_type_params));
-            f.method_of = Some(if specialized_inherent {
+            let specialized_target = matches!(&target_ty, Type::Generic { args, .. } if !args.is_empty() && !args_are_distinct_tps(args, &impl_type_params));
+            f.method_of = Some(if specialized_target {
                 target_ty.display()
             } else {
                 target_base.clone()
@@ -3459,12 +3460,27 @@ fn mangle_ty_arg(ty: &Type) -> String {
     match ty {
         Type::Struct(n) | Type::Enum(n) => n.replace("::", "__"),
         Type::Generic { name, args } => {
-            let parts: Vec<String> = args.iter().map(mangle_ty_arg).collect();
-            format!("{}__{}", name.replace("::", "__"), parts.join("__"))
+            let parts: Vec<String> = args
+                .iter()
+                .map(|a| {
+                    let s = mangle_ty_arg(a);
+                    format!("{}t{}", s.len(), s)
+                })
+                .collect();
+            format!("{}__g_{}", name.replace("::", "__"), parts.join("_"))
         }
-        Type::Slice(e) => format!("Slice__{}", mangle_ty_arg(e)),
-        Type::Array(e, n) => format!("Arr{}__{}", n, mangle_ty_arg(e)),
-        Type::NamedArray(e, n) => format!("Arr{}__{}", n, mangle_ty_arg(e)),
+        Type::Slice(e) => {
+            let s = mangle_ty_arg(e);
+            format!("Slice__{}t{}", s.len(), s)
+        }
+        Type::Array(e, n) => {
+            let s = mangle_ty_arg(e);
+            format!("Arr{}__{}t{}", n, s.len(), s)
+        }
+        Type::NamedArray(e, n) => {
+            let s = mangle_ty_arg(e);
+            format!("Arr{}__{}t{}", n, s.len(), s)
+        }
         Type::Resource { name, state } => format!("{}_{}", name.replace("::", "__"), state),
         Type::TypeParam(p) => p.clone(),
         other => other.display(),
@@ -3472,9 +3488,13 @@ fn mangle_ty_arg(ty: &Type) -> String {
 }
 
 fn reject_reserved_ident(name: &str, span: Span) -> Result<(), String> {
-    if name.starts_with("__iface") || name.contains("__i_") || name.contains("__m_") {
+    if name.starts_with("__iface")
+        || name.contains("__i_")
+        || name.contains("__m_")
+        || name.contains("__a_")
+    {
         return Err(format!(
-            "line {}:{}: identifier '{}' uses reserved compiler mangling marker (`__iface`/`__i_`/`__m_`)",
+            "line {}:{}: identifier '{}' uses reserved compiler mangling marker (`__iface`/`__i_`/`__m_`/`__a_`)",
             span.line, span.col, name
         ));
     }

@@ -2265,5 +2265,105 @@ fn main() -> i64 { ret 0; }
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
     assert_eq!(code, Some(1), "model-chained opaque private field must fail: {}{}", out, err);
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
+
+    write_file(
+        &dir.join("crates/dep/src/lib.word"),
+        r#"
+pub opaque struct Plain { hid: i64 }
+inv hid >= 0
+pub fn sub(a: i64, b: i64) -> i64
+    req a >= 0 && a < 100 && b >= 0 && b < 100
+    ens ret == a - b
+{
+    ret a - b;
+}
+pub fn bump(inout x: i64) -> i64
+    req x >= 0 && x < 100
+    ens x == old(x) + 1 && ret == x
+{
+    x = x + 1;
+    ret x;
+}
+"#,
+    );
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::{sub, bump}
+pub struct Bx<T> { val: T }
+impl Bx<i64> {
+    pub fn tag(view self) -> i64 ens ret == 1 { ret 1; }
+}
+fn main() -> i64 ens ret == 0 {
+    let y: i64 = 0;
+    let b = Bx<i64> { val: 4 };
+    ret sub(y, if true { bump(y) } else { 0 }) + b.tag();
+}
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(0), "workspace specialized impl + imported LTR order must verify: {}{}", out, err);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Plain
+pub struct Wrap<T> { inner: T }
+pub iface LeakWrap {
+    fn peek(view self, view w: Wrap<Plain>) -> i64 req w.inner.hid >= 0;
+}
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "Wrap<Plain>.inner.hid must fail: {}{}", out, err);
+    assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Plain
+pub iface LeakIdx {
+    fn f(view self, view s: [Plain; 2]) -> i64 req s[0].hid >= 0;
+}
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "indexed s[0].hid must fail: {}{}", out, err);
+    assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
+
+    let ddir = temp_dir("m2b_diamond_coherence");
+    write_file(&ddir.join("Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
+    write_file(&ddir.join("crates/base/Word.toml"), "[package]\nname = \"base\"\nkind = \"lib\"\n");
+    write_file(
+        &ddir.join("crates/base/src/lib.word"),
+        "pub iface Tag { fn tag(view self) -> i64 ens ret >= 0; }\n",
+    );
+    write_file(
+        &ddir.join("crates/dep_a/Word.toml"),
+        "[package]\nname = \"dep_a\"\nkind = \"lib\"\ndeps = [\"base\"]\n",
+    );
+    write_file(
+        &ddir.join("crates/dep_a/src/lib.word"),
+        "use base::Tag\nimpl Tag for i64 { fn tag(view self) -> i64 ens ret == 1 { ret 1; } }\n",
+    );
+    write_file(
+        &ddir.join("crates/dep_b/Word.toml"),
+        "[package]\nname = \"dep_b\"\nkind = \"lib\"\ndeps = [\"base\"]\n",
+    );
+    write_file(
+        &ddir.join("crates/dep_b/src/lib.word"),
+        "use base::Tag\nimpl Tag for i64 { fn tag(view self) -> i64 ens ret == 2 { ret 2; } }\n",
+    );
+    write_file(
+        &ddir.join("crates/app/Word.toml"),
+        "[package]\nname = \"app\"\nkind = \"bin\"\ndeps = [\"base\", \"dep_a\", \"dep_b\"]\n",
+    );
+    write_file(&ddir.join("crates/app/src/main.word"), "fn main() -> i64 { ret 0; }\n");
+    let (code, out, err) = wordc_in(&ddir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "diamond duplicate impl must fail: {}{}", out, err);
+    assert!(out.contains("E_IFACE_DUPLICATE_IMPL"), "{}", out);
+    let _ = fs::remove_dir_all(&ddir);
     let _ = fs::remove_dir_all(&dir);
 }

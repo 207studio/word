@@ -293,7 +293,7 @@ impl ResolvedWorkspace {
                     f_enums,
                     tf.file_id,
                 );
-                let prog = parser.parse_program().map_err(|e| {
+                let prog = parser.parse_program_raw().map_err(|e| {
                     syntax_error(&e, false, &spec.name, &tf.path.display().to_string())
                 })?;
                 parsed_files.push((file_idx, prog));
@@ -1005,12 +1005,7 @@ impl ResolvedWorkspace {
                 ctx.resolve_stmts(&mut f.body, &mut bound_locals)?;
 
                 if let Some(ref mut owner) = f.method_of {
-                    if let Ok(resolved_ty) = ctx.resolve_type_name(owner, f.span) {
-                        match resolved_ty {
-                            Type::Struct(m) | Type::Enum(m) => *owner = m,
-                            _ => {}
-                        }
-                    }
+                    *owner = resolve_method_owner(&ctx, owner, f.span);
                 }
                 f.name = mangled;
                 if f.is_pub {
@@ -1610,6 +1605,38 @@ fn mangle(crate_ident: &str, sym: &str) -> String {
     format!("{}__{}", crate_ident, sym)
 }
 
+fn resolve_method_owner(ctx: &ResolveCtx<'_>, raw: &str, span: Span) -> String {
+    let raw = raw.trim();
+    if let Some((head, rest)) = raw.split_once('<') {
+        if let Some(inner) = rest.strip_suffix('>') {
+            let resolved_head = resolve_method_owner(ctx, head, span);
+            let mut parts = Vec::new();
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            for (i, ch) in inner.char_indices() {
+                match ch {
+                    '<' | '[' => depth += 1,
+                    '>' | ']' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        parts.push(resolve_method_owner(ctx, &inner[start..i], span));
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            parts.push(resolve_method_owner(ctx, &inner[start..], span));
+            return format!("{}<{}>", resolved_head, parts.join(", "));
+        }
+    }
+    if let Ok(resolved_ty) = ctx.resolve_type_name(raw, span) {
+        match resolved_ty {
+            Type::Struct(m) | Type::Enum(m) => return m,
+            _ => {}
+        }
+    }
+    raw.to_string()
+}
+
 fn mangled_fn_name(spec: &CrateSpec, name: &str) -> String {
     if spec.kind == CrateKind::Bin && name == "main" {
         "main".to_string()
@@ -2167,8 +2194,12 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                     }
                     *i += 1;
                 }
-                let all_bare_tps = !args.is_empty() && args.iter().all(|a| impl_tps.contains(a));
-                if args.is_empty() || all_bare_tps {
+                let mut distinct_seen: BTreeSet<&str> = BTreeSet::new();
+                let all_distinct_tps = !args.is_empty()
+                    && args
+                        .iter()
+                        .all(|a| impl_tps.contains(a) && distinct_seen.insert(a.as_str()));
+                if args.is_empty() || all_distinct_tps {
                     String::new()
                 } else {
                     let parts: Vec<String> = args

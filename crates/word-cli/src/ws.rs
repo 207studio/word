@@ -504,6 +504,7 @@ fn verify_single_crate(
         .filter(|d| {
             d.crate_name.is_empty()
                 || d.crate_name == rc.name
+                || d.code == "E_IFACE_DUPLICATE_IMPL"
                 || program
                     .functions
                     .iter()

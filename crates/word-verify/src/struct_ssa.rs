@@ -701,16 +701,102 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn havoc_struct_fields(&self, st: &mut VerifyState, prefix: &str, sname: &str, depth: usize) {
+    fn struct_fields_substituted(
+        &self,
+        sname: &str,
+        type_args: &[Type],
+    ) -> Option<Vec<(String, Type, Option<Expr>)>> {
+        let fields = self.structs.get(sname)?;
+        if type_args.is_empty() {
+            return Some(fields.clone());
+        }
+        let decl = self.types.struct_decl("", sname)?;
+        if decl.type_params.is_empty() {
+            return Some(fields.clone());
+        }
+        let mut map = HashMap::new();
+        for (tp, ta) in decl.type_params.iter().zip(type_args.iter()) {
+            map.insert(tp.clone(), ta.clone());
+        }
+        Some(
+            fields
+                .iter()
+                .map(|(n, ty, def)| (n.clone(), subst_struct_ty(ty, &map), def.clone()))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn register_struct_fields_ssa_generic(
+        &self,
+        st: &mut VerifyState,
+        prefix: &str,
+        sname: &str,
+        type_args: &[Type],
+        depth: usize,
+    ) {
         if depth > 16 {
             return;
         }
-        if let Some(decl_fields) = self.structs.get(sname).cloned() {
+        if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
+            for (fname, fty, _) in decl_fields {
+                let key = format!("{}.{}", prefix, fname);
+                let ssa = if st.ssa_map.contains_key(&key) {
+                    st.fresh(&key)
+                } else {
+                    key.clone()
+                };
+                st.ssa_map.insert(key.clone(), ssa.clone());
+                match &fty {
+                    Type::Slice(_) => {
+                        let len_key = format!("{}.len", key);
+                        let len_ssa = if st.ssa_map.contains_key(&len_key) {
+                            st.fresh(&len_key)
+                        } else {
+                            len_key.clone()
+                        };
+                        st.ssa_map.insert(len_key.clone(), len_ssa.clone());
+                        st.slice_len_keys.insert(len_key);
+                        st.assume_slice_len_range(&len_ssa);
+                    }
+                    Type::Struct(sub) => {
+                        self.register_struct_fields_ssa_generic(st, &key, sub, &[], depth + 1);
+                    }
+                    Type::Generic { name: sub, args } => {
+                        self.register_struct_fields_ssa_generic(st, &key, sub, args, depth + 1);
+                    }
+                    _ => self.assume_range_for_type(st, &fty, &ssa),
+                }
+            }
+            if depth == 0 {
+                self.assume_invariants_at(st, prefix, sname, 0);
+            }
+        }
+    }
+
+    pub(crate) fn havoc_struct_fields(&self, st: &mut VerifyState, prefix: &str, sname: &str, depth: usize) {
+        self.havoc_struct_fields_generic(st, prefix, sname, &[], depth);
+    }
+
+    pub(crate) fn havoc_struct_fields_generic(
+        &self,
+        st: &mut VerifyState,
+        prefix: &str,
+        sname: &str,
+        type_args: &[Type],
+        depth: usize,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
             for (fname, fty, _) in decl_fields {
                 let key = format!("{}.{}", prefix, fname);
                 match &fty {
                     Type::Struct(sub) => {
-                        self.havoc_struct_fields(st, &key, sub, depth + 1);
+                        self.havoc_struct_fields_generic(st, &key, sub, &[], depth + 1);
+                    }
+                    Type::Generic { name: sub, args } => {
+                        self.havoc_struct_fields_generic(st, &key, sub, args, depth + 1);
                     }
                     Type::Slice(_) => {
                         let len_key = format!("{}.len", key);
@@ -723,6 +809,38 @@ impl<'a> Verifier<'a> {
                         let fssa = st.fresh(&key);
                         st.ssa_map.insert(key, fssa.clone());
                         self.assume_range_for_type(st, &fty, &fssa);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn collect_struct_field_keys_generic(
+        &self,
+        prefix: &str,
+        sname: &str,
+        type_args: &[Type],
+        out: &mut BTreeSet<String>,
+        depth: usize,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
+            for (fname, fty, _) in decl_fields {
+                let key = format!("{}.{}", prefix, fname);
+                match &fty {
+                    Type::Struct(sub) => {
+                        self.collect_struct_field_keys_generic(&key, sub, &[], out, depth + 1);
+                    }
+                    Type::Generic { name: sub, args } => {
+                        self.collect_struct_field_keys_generic(&key, sub, args, out, depth + 1);
+                    }
+                    Type::Slice(_) => {
+                        out.insert(format!("{}.len", key));
+                    }
+                    _ => {
+                        out.insert(key);
                     }
                 }
             }
@@ -811,6 +929,11 @@ impl<'a> Verifier<'a> {
                     let (_, fty, _) = decl.iter().find(|(n, _, _)| n == fld)?;
                     cur = fty.clone();
                 }
+                Type::Generic { ref name, ref args } => {
+                    let decl = self.struct_fields_substituted(name, args)?;
+                    let (_, fty, _) = decl.into_iter().find(|(n, _, _)| n == fld)?;
+                    cur = fty;
+                }
                 Type::Slice(_) if fld == "len" => {
                     cur = Type::I64;
                 }
@@ -832,6 +955,23 @@ impl<'a> Verifier<'a> {
             None
         }
     }
+}
+
+fn subst_struct_ty(ty: &Type, map: &HashMap<String, Type>) -> Type {
+    match ty {
+        Type::TypeParam(p) => map.get(p).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Slice(e) => Type::Slice(Box::new(subst_struct_ty(e, map))),
+        Type::Array(e, n) => Type::Array(Box::new(subst_struct_ty(e, map)), *n),
+        Type::NamedArray(e, n) => Type::NamedArray(Box::new(subst_struct_ty(e, map)), n.clone()),
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_struct_ty(a, map)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+impl<'a> Verifier<'a> {
 
     pub(crate) fn assume_range_for_ssa_key(&self, st: &mut VerifyState, key: &str, ssa: &str) {
         if st.slice_len_keys.contains(key) {

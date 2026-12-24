@@ -1213,4 +1213,127 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
     )
     .parse_program();
     assert!(bad_extern.is_err(), "extern C fn must not use reserved mangling markers");
+
+    let bad_a_marker = Parser::new(tokenize("struct Box__a_3ti64 { x: i64 }").unwrap()).parse_program();
+    assert!(bad_a_marker.is_err(), "struct must not use __a_ reserved marker");
+
+    assert_ok(
+        r#"
+        struct S { v: i64 }
+        impl S {
+            fn bump(inout x: i64, y: i64) -> i64
+                req x >= 0 && x < 100 && y >= 0 && y < 100
+                ens x == old(x) + y && ret == x
+            {
+                x = x + y;
+                ret x;
+            }
+        }
+        fn bump(x: i64, y: i64) -> i64
+            req x >= 0 && x < 100 && y >= 0 && y < 100
+            ens ret == x + y
+        {
+            ret x + y;
+        }
+        struct A { x: i64 }
+        struct B { x: i64 }
+        impl A {
+            fn inc(view self, y: i64, z: i64) -> i64
+                req y >= 0 && y < 100 && z >= 0 && z < 100
+                ens ret == y + z
+            {
+                ret y + z;
+            }
+        }
+        fn inc(view b: B, inout y: i64, z: i64) -> i64
+            req y >= 0 && y < 100 && z >= 0 && z < 100
+            ens y == old(y) + z && ret == y
+        {
+            y = y + z;
+            ret y;
+        }
+        fn test_place_collision_cases() -> i64
+            ens ret == 30
+        {
+            let x: i64 = 10;
+            let r1 = S::bump(x, if true { 5 } else { 0 });
+            let b = B { x: 0 };
+            let y: i64 = 10;
+            let r2 = b.inc(y, if true { 5 } else { 0 });
+            ret x + y;
+        }
+        fn test_hygienic_temps() -> i64
+            ens ret == 40
+        {
+            let __eval_0: i64 = 40;
+            let x: i64 = 1;
+            let y = x + (if true { 1 } else { 0 });
+            ret __eval_0;
+        }
+        "#,
+    );
+
+    let nested_generic_liskov = verify_modular_src(
+        r#"
+        struct Inner<T> { count: i64, val: T }
+        struct Outer<T> { inner: Inner<T> }
+        pub iface Mut<T> {
+            fn mutate(view self, inout o: Outer<T>) -> i64
+                req o.inner.count == 5
+                ens o.inner.count == 5;
+        }
+        struct S { x: i64 }
+        impl<T> Mut<T> for S {
+            fn mutate(view self, inout o: Outer<T>) -> i64
+                req o.inner.count == 5
+            {
+                o.inner.count = 0;
+                ret 0;
+            }
+        }
+        "#,
+    );
+    assert!(
+        nested_generic_liskov.iter().any(|d| d.code == "E_IFACE_LISKOV_ENS"),
+        "nested generic Outer<T>.inner.count must be havoced in Liskov: {:#?}",
+        nested_generic_liskov
+    );
+
+    let producer_ret_own = verify_modular_src(
+        r#"
+        pub iface Producer<T> { fn make(view self) -> T; }
+        pub fn dupe<T: Copy, U: Producer<U>>(view p: U) -> i64 {
+            let x = p.make();
+            let a = x;
+            let b = x;
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        producer_ret_own.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+        "Producer<U>::make() return type must substitute T->U: {:#?}",
+        producer_ret_own
+    );
+
+    let ambig_src = r#"
+        struct S { x: i64 }
+        pub iface G<T> { fn g(view self, a: T) -> i64 ens ret >= 0; }
+        impl G<i64> for S { fn g(view self, a: i64) -> i64 ens ret == 1 { ret 1; } }
+        impl G<i32> for S { fn g(view self, a: i32) -> i64 ens ret == 2 { ret 2; } }
+        fn main() -> i64 { let s = S { x: 1 }; ret s.g(3); }
+    "#;
+    let mut p_ambig = Parser::new(tokenize(ambig_src).unwrap()).parse_program_raw().unwrap();
+    let ambig_err = word_ast::resolve_surface(&mut p_ambig).unwrap_err();
+    assert!(ambig_err.contains("ambiguous method"), "expected ambiguous method error, got: {ambig_err}");
+
+    assert_rejects(
+        r#"
+        const N: i64 = 4;
+        pub iface Tag { fn tag(view self) -> i64 ens ret >= 0; }
+        impl Tag for [i64; 4] { fn tag(view self) -> i64 ens ret == 1 { ret 1; } }
+        impl Tag for [i64; N] { fn tag(view self) -> i64 ens ret == 2 { ret 2; } }
+        "#,
+        "E_IFACE_DUPLICATE_IMPL",
+    );
 }

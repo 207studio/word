@@ -560,6 +560,56 @@ impl<'a> Verifier<'a> {
         self.check_contract_opaque_privacy_with_v(f, st, ret_ty, None, expr);
     }
 
+    fn infer_contract_expr_ty(
+        &self,
+        crate_name: &str,
+        st: &VerifyState,
+        ret_ty: &Type,
+        v_ty: Option<&Type>,
+        expr: &Expr,
+    ) -> Option<Type> {
+        match &expr.kind {
+            ExprKind::Var(root) => {
+                if root == "v" {
+                    v_ty.cloned().or_else(|| st.var_types.get(root).cloned())
+                } else if root == "ret" {
+                    Some(ret_ty.clone())
+                } else {
+                    st.var_types.get(root).cloned()
+                }
+            }
+            ExprKind::Index(arr, _) => {
+                match self.infer_contract_expr_ty(crate_name, st, ret_ty, v_ty, arr)? {
+                    Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => Some(*e),
+                    _ => None,
+                }
+            }
+            ExprKind::FieldAccess(base, seg) => {
+                let bty = self.infer_contract_expr_ty(crate_name, st, ret_ty, v_ty, base)?;
+                let (sname, targs) = match bty {
+                    Type::Struct(n) => (n, Vec::new()),
+                    Type::Generic { name, args } => (name, args),
+                    _ => return None,
+                };
+                let decl = self.types.struct_decl(crate_name, &sname)?;
+                let map: HashMap<String, Type> = decl
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(targs.into_iter())
+                    .collect();
+                if let Some(m) = decl.models.iter().find(|m| m.name == *seg) {
+                    return Some(subst_inv_ty(&m.ty, &map));
+                }
+                decl.fields
+                    .iter()
+                    .find(|(n, _)| n == seg)
+                    .map(|(_, t)| subst_inv_ty(t, &map))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn check_contract_opaque_privacy_with_v(
         &mut self,
         f: &FnDecl,
@@ -579,16 +629,22 @@ impl<'a> Verifier<'a> {
                     st.var_types.get(root).cloned()
                 };
                 for seg in parts {
-                    let Some(Type::Struct(sname) | Type::Generic { name: sname, .. }) =
-                        cur_ty.clone()
-                    else {
-                        break;
+                    let (sname, targs) = match cur_ty.clone() {
+                        Some(Type::Struct(n)) => (n, Vec::new()),
+                        Some(Type::Generic { name, args }) => (name, args),
+                        _ => break,
                     };
                     let Some(decl) = self.types.struct_decl(&f.crate_name, &sname) else {
                         break;
                     };
+                    let map: HashMap<String, Type> = decl
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(targs.into_iter())
+                        .collect();
                     if let Some(m) = decl.models.iter().find(|m| m.name == seg) {
-                        cur_ty = Some(m.ty.clone());
+                        cur_ty = Some(subst_inv_ty(&m.ty, &map));
                         continue;
                     }
                     if decl.is_opaque
@@ -615,10 +671,43 @@ impl<'a> Verifier<'a> {
                         .fields
                         .iter()
                         .find(|(n, _)| n == seg)
-                        .map(|(_, t)| t.clone());
+                        .map(|(_, t)| subst_inv_ty(t, &map));
                 }
             }
             return;
+        }
+        if let ExprKind::FieldAccess(base, seg) = &expr.kind {
+            if let Some(bty) = self.infer_contract_expr_ty(&f.crate_name, st, ret_ty, v_ty, base) {
+                let sname = match bty {
+                    Type::Struct(n) | Type::Generic { name: n, .. } => Some(n),
+                    _ => None,
+                };
+                if let Some(sname) = sname {
+                    if let Some(decl) = self.types.struct_decl(&f.crate_name, &sname) {
+                        if !decl.models.iter().any(|m| m.name == *seg)
+                            && decl.is_opaque
+                            && !decl.crate_name.is_empty()
+                            && !f.crate_name.is_empty()
+                            && decl.crate_name != f.crate_name
+                            && decl.fields.iter().any(|(n, _)| n == seg)
+                        {
+                            self.emit_fn_diag(
+                                f,
+                                "E_OPAQUE_FIELD_IN_CONTRACT",
+                                &expr.span,
+                                format!(
+                                    "contract in '{}' accesses private field `{}` of opaque struct `{}` from crate `{}`",
+                                    f.name, seg, decl.name, decl.crate_name
+                                ),
+                                Some(format!("`{}` fields are private outside `{}`", decl.name, decl.crate_name)),
+                                None,
+                                format!("expose a `model` property on `{}` and reference it instead of `.{}`", decl.name, seg),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
         }
         for c in children(expr) {
             self.check_contract_opaque_privacy_with_v(f, st, ret_ty, v_ty, c);
@@ -833,6 +922,12 @@ impl<'a> Verifier<'a> {
         let mut errs = Vec::new();
         for s in &self.program.structs {
             if !s.type_params.is_empty() {
+                for m in &s.models {
+                    self.check_struct_expr_opaque_privacy(s, &m.expr, &mut errs);
+                }
+                for inv in &s.invariants {
+                    self.check_struct_expr_opaque_privacy(s, inv, &mut errs);
+                }
                 continue;
             }
             let mut seen_models = std::collections::HashSet::new();
@@ -915,16 +1010,22 @@ impl<'a> Verifier<'a> {
                     .find(|(f, _)| f == root)
                     .map(|(_, t)| t.clone());
                 for seg in parts {
-                    let Some(Type::Struct(sname) | Type::Generic { name: sname, .. }) =
-                        cur_ty.clone()
-                    else {
-                        break;
+                    let (sname, targs) = match cur_ty.clone() {
+                        Some(Type::Struct(n)) => (n, Vec::new()),
+                        Some(Type::Generic { name, args }) => (name, args),
+                        _ => break,
                     };
                     let Some(decl) = self.types.struct_decl(&owner.crate_name, &sname) else {
                         break;
                     };
+                    let map: HashMap<String, Type> = decl
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(targs.into_iter())
+                        .collect();
                     if let Some(m) = decl.models.iter().find(|m| m.name == seg) {
-                        cur_ty = Some(m.ty.clone());
+                        cur_ty = Some(subst_inv_ty(&m.ty, &map));
                         continue;
                     }
                     if decl.is_opaque
@@ -949,7 +1050,7 @@ impl<'a> Verifier<'a> {
                         .fields
                         .iter()
                         .find(|(n, _)| n == seg)
-                        .map(|(_, t)| t.clone());
+                        .map(|(_, t)| subst_inv_ty(t, &map));
                 }
             }
             return;
@@ -957,5 +1058,22 @@ impl<'a> Verifier<'a> {
         for c in children(expr) {
             self.check_struct_expr_opaque_privacy(owner, c, errs);
         }
+    }
+}
+
+fn subst_inv_ty(ty: &Type, map: &HashMap<String, Type>) -> Type {
+    if map.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Type::TypeParam(p) => map.get(p).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Slice(e) => Type::Slice(Box::new(subst_inv_ty(e, map))),
+        Type::Array(e, n) => Type::Array(Box::new(subst_inv_ty(e, map)), *n),
+        Type::NamedArray(e, n) => Type::NamedArray(Box::new(subst_inv_ty(e, map)), n.clone()),
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_inv_ty(a, map)).collect(),
+        },
+        other => other.clone(),
     }
 }

@@ -436,7 +436,24 @@ impl<'a> Verifier<'a> {
                 m == n && self.types_unify_impl(x, y, subst, depth + 1)
             }
             (Type::NamedArray(x, m), Type::NamedArray(y, n)) => {
-                m == n && self.types_unify_impl(x, y, subst, depth + 1)
+                let m_val = self.const_env.get(m).and_then(|v| match v {
+                    crate::state::ConstVal::Int(i) if *i >= 0 => Some(*i as usize),
+                    _ => None,
+                });
+                let n_val = self.const_env.get(n).and_then(|v| match v {
+                    crate::state::ConstVal::Int(i) if *i >= 0 => Some(*i as usize),
+                    _ => None,
+                });
+                let same_len = m == n || (m_val.is_some() && m_val == n_val);
+                same_len && self.types_unify_impl(x, y, subst, depth + 1)
+            }
+            (Type::Array(x, m), Type::NamedArray(y, n))
+            | (Type::NamedArray(x, n), Type::Array(y, m)) => {
+                let n_val = self.const_env.get(n).and_then(|v| match v {
+                    crate::state::ConstVal::Int(i) if *i >= 0 => Some(*i as usize),
+                    _ => None,
+                });
+                n_val == Some(*m) && self.types_unify_impl(x, y, subst, depth + 1)
             }
             (
                 Type::Generic { name: na, args: aa },
@@ -572,26 +589,29 @@ impl<'a> Verifier<'a> {
                 .iter()
                 .any(|(prev_iface, prev_imp)| prev_iface == &iface_key && self.impls_overlap(prev_imp, imp));
             if overlaps {
-                if is_local {
-                    self.emit_diag(
-                        "E_IFACE_DUPLICATE_IMPL",
-                        &imp.target_base,
-                        &imp.crate_name,
-                        &imp.span,
-                        format!(
-                            "overlapping or duplicate implementation of interface `{}` for `{}`",
-                            imp.iface_name,
-                            imp.target_ty.display()
-                        ),
-                        None,
-                        None,
-                        format!(
-                            "keep at most one non-overlapping `impl {} for {}` block across crates",
-                            imp.iface_name,
-                            imp.target_ty.display()
-                        ),
-                    );
-                }
+                let diag_crate = if is_local || only_crate.is_empty() {
+                    imp.crate_name.as_str()
+                } else {
+                    only_crate
+                };
+                self.emit_diag(
+                    "E_IFACE_DUPLICATE_IMPL",
+                    &imp.target_base,
+                    diag_crate,
+                    &imp.span,
+                    format!(
+                        "overlapping or duplicate implementation of interface `{}` for `{}`",
+                        imp.iface_name,
+                        imp.target_ty.display()
+                    ),
+                    None,
+                    None,
+                    format!(
+                        "keep at most one non-overlapping `impl {} for {}` block across crates",
+                        imp.iface_name,
+                        imp.target_ty.display()
+                    ),
+                );
                 continue;
             }
             seen_impls.push((iface_key, imp.clone()));
@@ -830,11 +850,20 @@ impl<'a> Verifier<'a> {
                 st.slice_len_keys.insert(len_key.clone());
                 st.assume_slice_len_range(&len_key);
                 pre_subst.insert(len_key.clone(), LinExpr::var(&len_key));
-            } else if let Type::Struct(ref sname) | Type::Generic { name: ref sname, .. } = p_ty {
-                self.register_struct_fields_ssa(&mut st, &p.name, sname, 0);
+            } else if let Type::Struct(ref sname) = p_ty {
+                self.register_struct_fields_ssa_generic(&mut st, &p.name, sname, &[], 0);
                 self.assume_invariants_at(&mut st, &p.name, sname, 0);
                 let mut fkeys = BTreeSet::new();
-                self.collect_struct_field_keys(&p.name, sname, &mut fkeys, 0);
+                self.collect_struct_field_keys_generic(&p.name, sname, &[], &mut fkeys, 0);
+                for fk in fkeys {
+                    let ssa = st.current_ssa(&fk);
+                    pre_subst.insert(fk, LinExpr::var(ssa));
+                }
+            } else if let Type::Generic { ref name, ref args } = p_ty {
+                self.register_struct_fields_ssa_generic(&mut st, &p.name, name, args, 0);
+                self.assume_invariants_at(&mut st, &p.name, name, 0);
+                let mut fkeys = BTreeSet::new();
+                self.collect_struct_field_keys_generic(&p.name, name, args, &mut fkeys, 0);
                 for fk in fkeys {
                     let ssa = st.current_ssa(&fk);
                     pre_subst.insert(fk, LinExpr::var(ssa));
@@ -983,9 +1012,12 @@ impl<'a> Verifier<'a> {
                         st.assume_slice_len_range(&post_len);
                     }
                 }
-                if let Type::Struct(ref sname) | Type::Generic { name: ref sname, .. } = p_ty {
-                    self.havoc_struct_fields(&mut st, pname, sname, 0);
+                if let Type::Struct(ref sname) = p_ty {
+                    self.havoc_struct_fields_generic(&mut st, pname, sname, &[], 0);
                     self.assume_invariants_at(&mut st, pname, sname, 0);
+                } else if let Type::Generic { ref name, ref args } = p_ty {
+                    self.havoc_struct_fields_generic(&mut st, pname, name, args, 0);
+                    self.assume_invariants_at(&mut st, pname, name, 0);
                 }
             }
         }
@@ -998,9 +1030,12 @@ impl<'a> Verifier<'a> {
             st.ssa_map.insert("ret.len".to_string(), "ret.len".to_string());
             st.slice_len_keys.insert("ret.len".to_string());
             st.assume_slice_len_range("ret.len");
-        } else if let Type::Struct(ref sname) | Type::Generic { name: ref sname, .. } = actual_ret {
-            self.register_struct_fields_ssa(&mut st, "ret", sname, 0);
+        } else if let Type::Struct(ref sname) = actual_ret {
+            self.register_struct_fields_ssa_generic(&mut st, "ret", sname, &[], 0);
             self.assume_invariants_at(&mut st, "ret", sname, 0);
+        } else if let Type::Generic { ref name, ref args } = actual_ret {
+            self.register_struct_fields_ssa_generic(&mut st, "ret", name, args, 0);
+            self.assume_invariants_at(&mut st, "ret", name, 0);
         }
 
         if let Some(ref rref) = impl_fn.ret_refinement {
