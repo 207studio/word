@@ -2391,3 +2391,75 @@ fn main() -> i64 {
     assert!(linked.functions.iter().any(|f| f.name == "dep__Meter__m_inc"));
     assert!(linked.functions.iter().any(|f| f.name == "main"));
 }
+
+#[test]
+fn test_m2b_audit_opaque_ufcs_mutation_and_cross_crate_iface_visibility() {
+    let td = TempDir::new("m2b_audit_opaque_ufcs");
+    two_crate_ws(
+        &td,
+        r#"
+pub opaque struct Vault { secret: i64 }
+model count: i64 = secret
+inv count >= 0
+impl Vault {
+    pub fn new() -> Self ens ret.count == 0 { ret Self { secret: 0 }; }
+}
+"#,
+        r#"
+use dep::Vault
+fn forge(inout x: i64) { x = -999; }
+fn main() -> i64 {
+    let v = Vault::new();
+    v.secret.forge();
+    ret 0;
+}
+"#,
+    );
+    let err = ResolvedWorkspace::load(td.path()).unwrap_err();
+    assert_eq!(err.code, PkgErrorCode::OpaqueViolation, "got: {:?}", err);
+
+    let td2 = TempDir::new("m2b_audit_iface_vis");
+    two_crate_ws(
+        &td2,
+        r#"
+pub iface PubOrd {
+    fn cmp(view self, view o: Self) -> i64;
+}
+iface PrivOrd {
+    fn cmp(view self, view o: Self) -> i64;
+}
+"#,
+        r#"
+use dep::PubOrd
+pub fn ok<T: PubOrd>(view a: T, view b: T) -> i64 {
+    ret a.cmp(b);
+}
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let ws = ResolvedWorkspace::load(td2.path()).expect("pub iface import should resolve");
+    assert!(ws.crates["app"]
+        .verify_program
+        .ifaces
+        .iter()
+        .any(|i| i.name == "dep__PubOrd"));
+
+    td2.write(
+        "app/src/main.word",
+        "pub fn bad<T: dep::PrivOrd>(view a: T, view b: T) -> i64 { ret 0; }\nfn main() -> i64 { ret 0; }\n",
+    );
+    let err_priv = ResolvedWorkspace::load(td2.path()).unwrap_err();
+    assert_eq!(err_priv.code, PkgErrorCode::VisibilityDenied, "got: {:?}", err_priv);
+
+    td2.write(
+        "dep/src/lib.word",
+        r#"
+const PRIV_K: i64 = 7;
+pub opaque struct BadModel { n: i64 }
+model m: i64 = n + PRIV_K
+"#,
+    );
+    td2.write("app/src/main.word", "fn main() -> i64 { ret 0; }\n");
+    let err_pip = ResolvedWorkspace::load(td2.path()).unwrap_err();
+    assert_eq!(err_pip.code, PkgErrorCode::PrivateInPublic, "got: {:?}", err_pip);
+}

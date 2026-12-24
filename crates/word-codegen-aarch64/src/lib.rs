@@ -2704,6 +2704,8 @@ mod tests {
             structs: Vec::new(),
             enums: Vec::new(),
             type_aliases: Vec::new(),
+            ifaces: Vec::new(),
+            iface_impls: Vec::new(),
             functions,
         }
     }
@@ -3074,6 +3076,8 @@ mod tests {
                 span: sp(),
             }],
             type_aliases: vec![],
+            ifaces: vec![],
+            iface_impls: vec![],
             functions: vec![
                 func(
                     true,

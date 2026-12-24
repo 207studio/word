@@ -290,6 +290,10 @@ fn verify_modular_src(src: &str) -> Vec<crate::Diagnostic> {
         .unwrap_or_else(|e| panic!("surface failed: {e}\n{src}"));
     let dir = std::env::temp_dir().join(format!("word_m2b_mod_{}", std::process::id()));
     let mut cache = ProofCache::load(&dir.to_string_lossy());
+    let (_, mod_rep) = Verifier::new(&prog).verify_modular_generics(&mut cache, false);
+    if !mod_rep.diagnostics.is_empty() {
+        return mod_rep.diagnostics;
+    }
     Verifier::new(&prog).verify_program(&mut cache, false).diagnostics
 }
 
@@ -525,4 +529,321 @@ fn m2b_generic_iface_dispatch_monomorphizes_and_checks_bounds() {
         err.contains("E_IFACE_NOT_IMPLEMENTED"),
         "expected E_IFACE_NOT_IMPLEMENTED, got: {err}"
     );
+}
+
+#[test]
+fn m2b_audit_bool_pattern_rejects_non_bool_scrutinee() {
+    assert_rejects(
+        r#"
+        fn exploit(x: i64) -> i64 {
+            let y: i64 = match x {
+                true => { ret 1 / 0; },
+                false => 0,
+            };
+            ret y;
+        }
+        "#,
+        "E_TYPE_MISMATCH",
+    );
+
+    assert_rejects(
+        r#"
+        fn exploit_stmt(x: i64) -> i64 {
+            match x {
+                true => { ret 1; },
+                false => { ret 0; },
+            }
+            ret 0;
+        }
+        "#,
+        "E_TYPE_MISMATCH",
+    );
+}
+
+#[test]
+fn m2b_audit_liskov_inout_old_undecidable_refinements_and_generic_impl() {
+    assert_ok(
+        r#"
+        pub struct Counter { v: i64 }
+        pub iface Stepper {
+            fn step(inout self)
+                req self.v >= 0 && self.v < 100
+                ens self.v == old(self.v) + 1;
+        }
+        impl Stepper for Counter {
+            fn step(inout self)
+                req self.v >= 0 && self.v < 100
+                ens self.v == old(self.v) + 1
+            {
+                self.v = self.v + 1;
+            }
+        }
+        "#,
+    );
+
+    assert_rejects(
+        r#"
+        pub struct Counter { v: i64 }
+        pub iface Stepper {
+            fn step(inout self)
+                req self.v >= 0 && self.v < 100
+                ens self.v == old(self.v) + 1;
+        }
+        impl Stepper for Counter {
+            fn step(inout self)
+                req self.v >= 0 && self.v < 100
+                ens self.v == old(self.v)
+            {
+                self.v = self.v;
+            }
+        }
+        "#,
+        "E_IFACE_LISKOV_ENS",
+    );
+
+    assert_rejects(
+        r#"
+        fn opaque_oracle(x: i64) -> i64 { ret x; }
+        pub iface Oracle {
+            fn check(view self, x: i64) -> i64
+                ens opaque_oracle(ret) == 0;
+        }
+        impl Oracle for i64 {
+            fn check(view self, x: i64) -> i64
+                ens ret == 1
+            {
+                ret 1;
+            }
+        }
+        "#,
+        "E_CONTRACT_UNDECIDABLE",
+    );
+
+    assert_rejects(
+        r#"
+        pub iface Refined {
+            fn eval(view self, x: i64 { v >= 0 }) -> i64 { v >= 0 };
+        }
+        impl Refined for i64 {
+            fn eval(view self, x: i64 { v >= 10 }) -> i64 { v >= 0 }
+            {
+                ret x;
+            }
+        }
+        "#,
+        "E_IFACE_LISKOV_REQ",
+    );
+
+    assert_rejects(
+        r#"
+        pub iface RefinedRet {
+            fn eval(view self, x: i64) -> i64 { v >= 10 };
+        }
+        impl RefinedRet for i64 {
+            fn eval(view self, x: i64) -> i64 { v >= 0 }
+            {
+                ret 0;
+            }
+        }
+        "#,
+        "E_IFACE_LISKOV_ENS",
+    );
+
+    let generic_impl_diags = verify_modular_src(
+        r#"
+        pub struct Boxed<T> { val: T }
+        pub iface Positive {
+            fn score(view self) -> i64
+                ens ret >= 1;
+        }
+        impl<T> Positive for Boxed<T> {
+            fn score(view self) -> i64
+                ens ret >= 0
+            {
+                ret 0;
+            }
+        }
+        "#,
+    );
+    assert!(
+        generic_impl_diags.iter().any(|d| d.code == "E_IFACE_LISKOV_ENS"),
+        "expected E_IFACE_LISKOV_ENS on generic impl, got:\n{:#?}",
+        generic_impl_diags
+    );
+}
+
+#[test]
+fn m2b_audit_iface_forgery_and_type_param_ownership() {
+    let parse_err = Parser::new(
+        tokenize("fn forge() -> i64 { ret __iface::Ord::cmp(1, 2); }").unwrap(),
+    )
+    .parse_program();
+    assert!(parse_err.is_err(), "user code must not parse __iface identifiers");
+
+    let call_double_move = verify_modular_src(
+        r#"
+        pub iface Sink {
+            fn drain(own self) -> i64;
+        }
+        pub fn bad_call_move<T: Sink>(own x: T) -> i64 {
+            let a = x.drain();
+            let b = x.drain();
+            ret a + b;
+        }
+        "#,
+    );
+    assert!(
+        call_double_move.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+        "expected E_USE_AFTER_MOVE on generic arg move, got:\n{:#?}",
+        call_double_move
+    );
+
+    let slice_partial_move = verify_modular_src(
+        r#"
+        pub fn bad_index_move<T>(view s: Slice<T>) -> T
+            req s.len > 0
+        {
+            let a = s[0];
+            ret a;
+        }
+        "#,
+    );
+    assert!(
+        slice_partial_move.iter().any(|d| d.code == "E_PARTIAL_MOVE"),
+        "expected E_PARTIAL_MOVE on moving non-Copy T out of Slice<T>, got:\n{:#?}",
+        slice_partial_move
+    );
+
+    let array_double_move = verify_modular_src(
+        r#"
+        pub fn bad_arr_move<T>(own a: [T; 2]) -> i64 {
+            let x = a;
+            let y = a;
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        array_double_move.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+        "expected E_USE_AFTER_MOVE on moving [T; 2] twice, got:\n{:#?}",
+        array_double_move
+    );
+}
+
+#[test]
+fn m2b_audit_model_cycle_opaque_contracts_and_empty_unit_unsat() {
+    assert_rejects(
+        r#"
+        opaque struct Cyclic { x: i64 }
+        model a: i64 = b
+        model b: i64 = a
+        fn ok(view c: Cyclic) -> i64 { ret 0; }
+        "#,
+        "E_CONTRACT_UNDECIDABLE",
+    );
+
+    assert_rejects(
+        r#"
+        fn empty_unsat(x: i64)
+            req x > 0 && x < 0
+        {
+        }
+        "#,
+        "E_REQ_UNSAT",
+    );
+
+    let cross_crate_while = r#"
+        pub opaque struct dep__Secret { hidden: i64 }
+        model pub_val: i64 = hidden
+        inv pub_val >= 0
+
+        fn use_opaque(view s: dep__Secret) -> i64 {
+            let i: i64 = 0;
+            while i < 1
+                inv s.hidden >= 0
+                dec 1 - i
+            {
+                i = i + 1;
+            }
+            ret i;
+        }
+    "#;
+    let mut app = Parser::new(tokenize(cross_crate_while).unwrap())
+        .parse_program()
+        .unwrap();
+    for s in &mut app.structs {
+        s.crate_name = "dep".to_string();
+    }
+    for f in &mut app.functions {
+        f.crate_name = "app".to_string();
+    }
+    let mut cache = ProofCache::load(&std::env::temp_dir().join("word_m2b_while_op").to_string_lossy());
+    let rep = Verifier::new(&app).verify_program(&mut cache, false);
+    assert!(
+        rep.diagnostics.iter().any(|d| d.code == "E_OPAQUE_FIELD_IN_CONTRACT"),
+        "expected E_OPAQUE_FIELD_IN_CONTRACT in while inv, got:\n{:#?}",
+        rep.diagnostics
+    );
+}
+
+#[test]
+fn m2b_audit_mono_iface_args_target_specialization_and_impl_bounds() {
+    let bad_iface_arg = r#"
+        pub iface Conv<U> {
+            fn convert(view self) -> U;
+        }
+        struct BoxA { x: i64 }
+        impl Conv<i64> for BoxA {
+            fn convert(view self) -> i64 { ret self.x; }
+        }
+        fn want_u8<T: Conv<u8>>(view t: T) -> u8 { ret t.convert(); }
+        fn main() -> i64 {
+            let a = BoxA { x: 1 };
+            let b: u8 = want_u8(a);
+            ret 0;
+        }
+    "#;
+    let p1 = Parser::new(tokenize(bad_iface_arg).unwrap()).parse_program().unwrap();
+    let e1 = word_mono::monomorphize_program(&p1).unwrap_err();
+    assert!(e1.contains("E_IFACE_NOT_IMPLEMENTED"), "expected E_IFACE_NOT_IMPLEMENTED, got: {e1}");
+
+    let bad_target_spec = r#"
+        pub iface Get {
+            fn get(view self) -> i64;
+        }
+        struct Pair<T> { v: T }
+        impl Get for Pair<i64> {
+            fn get(view self) -> i64 { ret self.v; }
+        }
+        fn read_g<T: Get>(view x: T) -> i64 { ret x.get(); }
+        fn main() -> i64 {
+            let p = Pair<u8> { v: 1 };
+            ret read_g(p);
+        }
+    "#;
+    let p2 = Parser::new(tokenize(bad_target_spec).unwrap()).parse_program().unwrap();
+    let e2 = word_mono::monomorphize_program(&p2).unwrap_err();
+    assert!(e2.contains("E_IFACE_NOT_IMPLEMENTED"), "expected E_IFACE_NOT_IMPLEMENTED, got: {e2}");
+
+    let bad_cond_bound = r#"
+        pub iface Ord {
+            fn cmp(view self, view o: Self) -> i64;
+        }
+        pub iface Tag {
+            fn tag(view self) -> i64;
+        }
+        struct Wrap<T> { inner: T }
+        struct NoOrd { x: i64 }
+        impl<T: Ord> Tag for Wrap<T> {
+            fn tag(view self) -> i64 { ret 1; }
+        }
+        fn use_tag<T: Tag>(view x: T) -> i64 { ret x.tag(); }
+        fn main() -> i64 {
+            let w = Wrap<NoOrd> { inner: NoOrd { x: 1 } };
+            ret use_tag(w);
+        }
+    "#;
+    let p3 = Parser::new(tokenize(bad_cond_bound).unwrap()).parse_program().unwrap();
+    let e3 = word_mono::monomorphize_program(&p3).unwrap_err();
+    assert!(e3.contains("E_IFACE_NOT_IMPLEMENTED"), "expected E_IFACE_NOT_IMPLEMENTED, got: {e3}");
 }

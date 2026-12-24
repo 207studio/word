@@ -536,8 +536,13 @@ impl Mono<'_> {
                 };
                 self.span = span;
                 let concrete_self = self.concrete_here(self_ty_raw)?;
-                let imp = self
-                    .find_iface_impl(iface_name, &concrete_self)
+                let mut concrete_iface_args = Vec::with_capacity(type_args.len().saturating_sub(1));
+                for a in type_args.iter().skip(1) {
+                    concrete_iface_args.push(self.concrete_here(a)?);
+                }
+                let ctx_crate = self.crate_name.clone();
+                let (imp, imp_subst) = self
+                    .find_iface_impl(iface_name, &concrete_iface_args, &concrete_self, &ctx_crate)
                     .ok_or_else(|| {
                         Self::error(
                             span,
@@ -566,7 +571,25 @@ impl Mono<'_> {
                             ),
                         )
                     })?;
-                return self.call(&impl_fn, args, &[], expected, span);
+                let imp_bounds = imp.type_bounds.clone();
+                let imp_crate = imp.crate_name.clone();
+                let imp_tps = imp.type_params.clone();
+                self.check_type_bounds_depth(&imp_bounds, &imp_subst, &imp_crate, span, 0)?;
+                let mut explicit_targs = Vec::new();
+                if !imp_tps.is_empty() {
+                    if let Some(fi) = self.fns.find(&impl_fn, &imp_crate) {
+                        if let FnRef::Fn(fdecl) = self.fns.items[fi].decl {
+                            if fdecl.type_params == imp_tps {
+                                for tp in &imp_tps {
+                                    if let Some(ct) = imp_subst.get(tp) {
+                                        explicit_targs.push(ct.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return self.call(&impl_fn, args, &explicit_targs, expected, span);
             }
         }
         let build = |callee: String, args: Vec<Expr>| ExprKind::Call {

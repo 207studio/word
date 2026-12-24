@@ -923,7 +923,7 @@ impl<'a> Verifier<'a> {
                 }
                 let mut expected: Vec<Type> = match self
                     .resolve_callee_sig(f, callee)
-                    .or_else(|| self.iface_method_sig(callee, type_args))
+                    .or_else(|| self.iface_method_sig_for_fn(f, callee, type_args))
                 {
                     Some(sig) => sig
                         .params
@@ -1882,7 +1882,7 @@ impl<'a> Verifier<'a> {
                 // Resolve user function callee (prefer same-crate match when unqualified)
                 let resolved_sig = self
                     .resolve_callee_sig(f, callee)
-                    .or_else(|| self.iface_method_sig(callee, type_args));
+                    .or_else(|| self.iface_method_sig_for_fn(f, callee, type_args));
 
                 if let Some(sig) = resolved_sig {
                     // Cross-crate visibility check (only when both caller & callee belong to named crates)

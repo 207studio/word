@@ -549,7 +549,7 @@ impl<'a> Mono<'a> {
             return Ok(());
         };
         let subst = zip_subst(&f.type_params, &inst.args);
-        self.check_type_bounds(&f.type_bounds, &subst, f.span)?;
+        self.check_type_bounds(&f.type_bounds, &subst, &f.crate_name, f.span)?;
         self.enter(&f.crate_name, f.span, inst.depth, subst);
         let mut out = self.function(f)?;
         out.name = name.to_string();
@@ -565,50 +565,198 @@ impl<'a> Mono<'a> {
         Ok(())
     }
 
-    pub(crate) fn find_iface_impl<'b>(
-        &'b self,
-        iface_name: &str,
-        concrete_ty: &Type,
-    ) -> Option<&'b IfaceImplDecl> {
-        let want_iface = iface_name.rsplit("::").next().unwrap_or(iface_name);
-        let want_iface_short = want_iface.rsplit_once("__").map_or(want_iface, |(_, t)| t);
-        let target_key = self.concrete_target_base(concrete_ty);
-        let target_short = target_key.rsplit_once("__").map_or(target_key.as_str(), |(_, t)| t);
-        self.program.iface_impls.iter().find(|imp| {
-            let imp_iface = imp.iface_name.rsplit("::").next().unwrap_or(&imp.iface_name);
-            let imp_iface_short = imp_iface.rsplit_once("__").map_or(imp_iface, |(_, t)| t);
-            let iface_ok = imp.iface_name == iface_name || imp_iface_short == want_iface_short;
-            let imp_short = imp
-                .target_base
-                .rsplit_once("__")
-                .map_or(imp.target_base.as_str(), |(_, t)| t);
-            iface_ok && (imp.target_base == target_key || imp_short == target_short)
-        })
-    }
-
-    fn concrete_target_base(&self, ty: &Type) -> String {
-        match ty {
-            Type::Struct(n) | Type::Enum(n) => {
-                if let Some(inst) = self.instances.get(n) {
-                    self.types.items[inst.template].name.clone()
-                } else {
-                    n.clone()
-                }
+    fn canonical_iface_name(&self, name: &str, context_crate: &str) -> String {
+        if self.program.ifaces.iter().any(|i| i.name == name) {
+            return name.to_string();
+        }
+        if name.contains("::") {
+            let mangled = name.replace("::", "__");
+            if self.program.ifaces.iter().any(|i| i.name == mangled) {
+                return mangled;
             }
-            Type::Generic { name, .. } => name.clone(),
-            Type::Resource { name, .. } => name.clone(),
-            other => other.display(),
+            return mangled;
+        }
+        if name.contains("__") {
+            return name.to_string();
+        }
+        if !context_crate.is_empty() {
+            let local = format!("{}__{}", context_crate.replace('-', "_"), name);
+            if self.program.ifaces.iter().any(|i| i.name == local) {
+                return local;
+            }
+        }
+        let matches: Vec<&str> = self
+            .program
+            .ifaces
+            .iter()
+            .filter(|i| {
+                let s = i.name.rsplit("::").next().unwrap_or(&i.name);
+                let short = s.rsplit_once("__").map_or(s, |(_, t)| t);
+                short == name
+            })
+            .map(|i| i.name.as_str())
+            .collect();
+        if matches.len() == 1 {
+            matches[0].to_string()
+        } else {
+            name.to_string()
         }
     }
 
-    fn check_type_bounds(
+    fn match_type_pattern(
         &self,
+        pattern: &Type,
+        concrete: &Type,
+        imp_crate: &str,
+        imp_tps: &[String],
+        bindings: &mut Subst,
+    ) -> bool {
+        if let Type::TypeParam(tp) = pattern {
+            if imp_tps.contains(tp) {
+                let norm = self.normalize(concrete);
+                if let Some(prev) = bindings.get(tp) {
+                    return self.normalize(prev) == norm;
+                }
+                bindings.insert(tp.clone(), norm);
+                return true;
+            }
+            return pattern == concrete;
+        }
+        match concrete {
+            Type::Struct(cn) | Type::Enum(cn) => {
+                if let Some(inst) = self.instances.get(cn) {
+                    let Type::Generic { name: pn, args: pargs } = pattern else {
+                        return false;
+                    };
+                    if self.types.find(pn, imp_crate) != Some(inst.template)
+                        || pargs.len() != inst.args.len()
+                    {
+                        return false;
+                    }
+                    return pargs.iter().zip(&inst.args).all(|(pa, ca)| {
+                        self.match_type_pattern(pa, ca, imp_crate, imp_tps, bindings)
+                    });
+                }
+                match pattern {
+                    Type::Struct(pn) | Type::Enum(pn) => {
+                        match (self.types.find(pn, imp_crate), self.types.find(cn, &self.crate_name)) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => pn == cn,
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            Type::Generic { name: cn, args: cargs } => {
+                let Type::Generic { name: pn, args: pargs } = pattern else {
+                    return false;
+                };
+                if pargs.len() != cargs.len() {
+                    return false;
+                }
+                let same_head = match (
+                    self.types.find(pn, imp_crate),
+                    self.types.find(cn, &self.crate_name),
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => pn == cn,
+                };
+                same_head
+                    && pargs.iter().zip(cargs).all(|(pa, ca)| {
+                        self.match_type_pattern(pa, ca, imp_crate, imp_tps, bindings)
+                    })
+            }
+            Type::Slice(ce) => match pattern {
+                Type::Slice(pe) => self.match_type_pattern(pe, ce, imp_crate, imp_tps, bindings),
+                _ => false,
+            },
+            Type::Array(ce, cn) => match pattern {
+                Type::Array(pe, pn) if pn == cn => {
+                    self.match_type_pattern(pe, ce, imp_crate, imp_tps, bindings)
+                }
+                _ => false,
+            },
+            Type::NamedArray(ce, cn) => match pattern {
+                Type::NamedArray(pe, pn) if pn == cn => {
+                    self.match_type_pattern(pe, ce, imp_crate, imp_tps, bindings)
+                }
+                _ => false,
+            },
+            Type::Resource { name: cn, state: cs } => match pattern {
+                Type::Resource { name: pn, state: ps } => pn == cn && ps == cs,
+                _ => false,
+            },
+            other => pattern == other,
+        }
+    }
+
+    pub(crate) fn find_iface_impl<'b>(
+        &'b self,
+        iface_name: &str,
+        concrete_iface_args: &[Type],
+        concrete_ty: &Type,
+        context_crate: &str,
+    ) -> Option<(&'b IfaceImplDecl, Subst)> {
+        let want_iface = self.canonical_iface_name(iface_name, context_crate);
+        for imp in &self.program.iface_impls {
+            let imp_iface = self.canonical_iface_name(&imp.iface_name, &imp.crate_name);
+            if imp_iface != want_iface {
+                continue;
+            }
+            if imp.iface_args.len() != concrete_iface_args.len() {
+                continue;
+            }
+            let mut bindings = Subst::new();
+            if !self.match_type_pattern(
+                &imp.target_ty,
+                concrete_ty,
+                &imp.crate_name,
+                &imp.type_params,
+                &mut bindings,
+            ) {
+                continue;
+            }
+            let args_ok = imp
+                .iface_args
+                .iter()
+                .zip(concrete_iface_args)
+                .all(|(pa, ca)| {
+                    self.match_type_pattern(pa, ca, &imp.crate_name, &imp.type_params, &mut bindings)
+                });
+            if args_ok {
+                return Some((imp, bindings));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn check_type_bounds(
+        &mut self,
         bounds: &[(String, Vec<TypeBound>)],
         subst: &Subst,
+        context_crate: &str,
         span: Span,
+    ) -> Result<(), String> {
+        self.check_type_bounds_depth(bounds, subst, context_crate, span, 0)
+    }
+
+    pub(crate) fn check_type_bounds_depth(
+        &mut self,
+        bounds: &[(String, Vec<TypeBound>)],
+        subst: &Subst,
+        context_crate: &str,
+        span: Span,
+        depth: usize,
     ) -> Result<(), String> {
         if bounds.is_empty() {
             return Ok(());
+        }
+        if depth > 16 {
+            return Err(Self::error(
+                span,
+                "E_MONO_RECURSION",
+                "recursive interface bound check exceeded depth limit",
+            ));
         }
         let drops = DropInfo::new(self.program);
         for (tp, bs) in bounds {
@@ -630,18 +778,34 @@ impl<'a> Mono<'a> {
                     }
                     continue;
                 }
-                if self.find_iface_impl(&b.iface, concrete).is_none() {
+                let mut concrete_args = Vec::with_capacity(b.args.len());
+                for a in &b.args {
+                    concrete_args.push(self.concretize(a, subst, context_crate)?);
+                }
+                let Some((imp, imp_subst)) =
+                    self.find_iface_impl(&b.iface, &concrete_args, concrete, context_crate)
+                else {
+                    let iface_disp = if concrete_args.is_empty() {
+                        b.iface.clone()
+                    } else {
+                        let args_s: Vec<String> =
+                            concrete_args.iter().map(Type::display).collect();
+                        format!("{}<{}>", b.iface, args_s.join(", "))
+                    };
                     return Err(Self::error(
                         span,
                         "E_IFACE_NOT_IMPLEMENTED",
                         &format!(
                             "type `{}` does not implement interface `{}` required for `{}`",
                             concrete.display(),
-                            b.iface,
+                            iface_disp,
                             tp
                         ),
                     ));
-                }
+                };
+                let imp_bounds = imp.type_bounds.clone();
+                let imp_crate = imp.crate_name.clone();
+                self.check_type_bounds_depth(&imp_bounds, &imp_subst, &imp_crate, span, depth + 1)?;
             }
         }
         Ok(())

@@ -168,6 +168,16 @@ impl ResolvedWorkspace {
                     RawSymKind::Resource,
                 )?;
             }
+            for (iname, &is_pub) in &cat.ifaces {
+                insert_type_vis(
+                    &mut global_type_vis,
+                    mangle(other_ident, iname),
+                    other_name.clone(),
+                    iname.clone(),
+                    is_pub,
+                    RawSymKind::Iface,
+                )?;
+            }
             for (cname_sym, &is_pub) in &cat.consts {
                 insert_sym_vis(
                     &mut global_const_vis,
@@ -307,6 +317,16 @@ impl ResolvedWorkspace {
                 raw_drops.extend(prog.drops.into_iter().map(|d| (file_idx, d)));
                 for mut iface in prog.ifaces {
                     iface.crate_name = spec.name.clone();
+                    if local_symbols.ifaces.insert(iface.name.clone(), iface.is_pub).is_some() {
+                        return Err(span_error(
+                            PkgErrorCode::DuplicateSymbol,
+                            format!("duplicate interface '{}' in crate '{}'", iface.name, spec.name),
+                            &spec.name,
+                            iface.span,
+                            &source_map,
+                            "rename or remove the duplicate interface declaration",
+                        ));
+                    }
                     raw_ifaces.push((file_idx, iface));
                 }
                 for mut imp in prog.iface_impls {
@@ -471,6 +491,16 @@ impl ResolvedWorkspace {
                     rname.clone(),
                     is_pub,
                     RawSymKind::Resource,
+                )?;
+            }
+            for (iname, &is_pub) in &local_symbols.ifaces {
+                insert_type_vis(
+                    &mut global_type_vis,
+                    mangle(&spec.ident, iname),
+                    spec.name.clone(),
+                    iname.clone(),
+                    is_pub,
+                    RawSymKind::Iface,
                 )?;
             }
             for (cname_sym, &is_pub) in &local_symbols.consts {
@@ -684,8 +714,39 @@ impl ResolvedWorkspace {
                         )?;
                     }
                 }
-                let field_locals: BTreeSet<String> =
+                let mut field_locals: BTreeSet<String> =
                     s.fields.iter().map(|(n, _)| n.clone()).collect();
+                for m in &mut s.models {
+                    ctx.resolve_type(&mut m.ty, m.span)?;
+                    if s.is_pub {
+                        check_type_visibility_for_pub(
+                            &m.ty,
+                            &orig_name,
+                            "struct",
+                            m.span,
+                            spec,
+                            &global_type_vis,
+                            &source_map,
+                        )?;
+                    }
+                    ctx.resolve_expr(&mut m.expr, &field_locals)?;
+                    if s.is_pub {
+                        check_expr_visibility_for_pub(
+                            &m.expr,
+                            &field_locals,
+                            &orig_name,
+                            "struct",
+                            m.span,
+                            spec,
+                            &local_symbols,
+                            &global_type_vis,
+                            &global_const_vis,
+                            &global_fn_vis,
+                            &source_map,
+                        )?;
+                    }
+                    field_locals.insert(m.name.clone());
+                }
                 for inv in &mut s.invariants {
                     ctx.resolve_expr(inv, &field_locals)?;
                     if s.is_pub {
@@ -807,6 +868,8 @@ impl ResolvedWorkspace {
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
                 };
+
+                ctx.resolve_type_bounds(&mut f.type_bounds, f.span, f.is_pub, &orig_name, "fn")?;
 
                 let mut bound_locals = BTreeSet::new();
                 for p in &mut f.params {
@@ -1085,6 +1148,8 @@ impl ResolvedWorkspace {
 
             let mut resolved_ifaces = Vec::with_capacity(raw_ifaces.len());
             for (file_idx, mut iface) in raw_ifaces {
+                let orig_name = iface.name.clone();
+                let mangled = mangle(&spec.ident, &orig_name);
                 let ctx = ResolveCtx {
                     spec,
                     scope: &file_scopes[file_idx],
@@ -1099,12 +1164,61 @@ impl ResolvedWorkspace {
                     source_map: &source_map,
                 };
                 for m in &mut iface.methods {
+                    let mut m_locals = BTreeSet::new();
                     for p in &mut m.params {
                         ctx.resolve_type(&mut p.ty, p.span)?;
+                        if iface.is_pub {
+                            check_type_visibility_for_pub(
+                                &p.ty,
+                                &orig_name,
+                                "iface",
+                                p.span,
+                                spec,
+                                &global_type_vis,
+                                &source_map,
+                            )?;
+                        }
+                        m_locals.insert(p.name.clone());
+                        if let Some(ref mut r) = p.refinement {
+                            let mut rl = m_locals.clone();
+                            rl.insert("v".to_string());
+                            ctx.resolve_refinement_expr(r, &rl)?;
+                        }
                     }
                     ctx.resolve_type(&mut m.ret_ty, m.span)?;
+                    if iface.is_pub {
+                        check_type_visibility_for_pub(
+                            &m.ret_ty,
+                            &orig_name,
+                            "iface",
+                            m.span,
+                            spec,
+                            &global_type_vis,
+                            &source_map,
+                        )?;
+                    }
+                    if let Some(ref mut r) = m.ret_refinement {
+                        let mut rl = m_locals.clone();
+                        rl.insert("v".to_string());
+                        rl.insert("ret".to_string());
+                        ctx.resolve_refinement_expr(r, &rl)?;
+                    }
+                    for req in &mut m.requires {
+                        ctx.resolve_expr(req, &m_locals)?;
+                    }
+                    let mut ens_locals = m_locals.clone();
+                    ens_locals.insert("ret".to_string());
+                    for ens in &mut m.ensures {
+                        ctx.resolve_expr(ens, &ens_locals)?;
+                    }
+                    if let Some(ref mut dec) = m.decreases {
+                        ctx.resolve_expr(dec, &m_locals)?;
+                    }
                 }
-                iface.name = mangle(&spec.ident, &iface.name);
+                iface.name = mangled.clone();
+                if iface.is_pub {
+                    exports.pub_ifaces.insert(orig_name, mangled);
+                }
                 resolved_ifaces.push(iface);
             }
 
@@ -1123,6 +1237,14 @@ impl ResolvedWorkspace {
                     fn_vis: &global_fn_vis,
                     source_map: &source_map,
                 };
+                imp.iface_name = ctx.resolve_iface_name(&imp.iface_name, imp.span)?;
+                ctx.resolve_type_bounds(
+                    &mut imp.type_bounds,
+                    imp.span,
+                    false,
+                    &imp.iface_name,
+                    "impl",
+                )?;
                 ctx.resolve_type(&mut imp.target_ty, imp.span)?;
                 if let Type::Struct(ref m) | Type::Enum(ref m) | Type::Generic { name: ref m, .. } =
                     imp.target_ty
@@ -1343,6 +1465,7 @@ enum RawSymKind {
     Resource,
     Const,
     TypeAlias,
+    Iface,
 }
 
 #[derive(Debug, Default)]
@@ -1353,6 +1476,7 @@ struct RawCatalog {
     resources: BTreeMap<String, bool>,
     consts: BTreeMap<String, bool>,
     type_aliases: BTreeMap<String, bool>,
+    ifaces: BTreeMap<String, bool>,
     fns: BTreeMap<String, bool>,
     raw_fns: BTreeSet<String>,
 }
@@ -1374,6 +1498,7 @@ struct LocalCrateSymbols {
     resources: BTreeMap<String, (bool, BTreeSet<String>)>,
     consts: BTreeMap<String, bool>,
     type_aliases: BTreeMap<String, bool>,
+    ifaces: BTreeMap<String, bool>,
     fns: BTreeMap<String, bool>,
     raw_fns: BTreeSet<String>,
 }
@@ -1403,6 +1528,7 @@ struct ResolvedExports {
     pub_resources: BTreeMap<String, (String, BTreeSet<String>)>,
     pub_consts: BTreeMap<String, String>,
     pub_type_aliases: BTreeMap<String, TypeAlias>,
+    pub_ifaces: BTreeMap<String, String>,
 }
 
 fn mangle(crate_ident: &str, sym: &str) -> String {
@@ -1858,6 +1984,13 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
         }
 
         if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "iface") {
+            if let Some(TokenKind::Ident(iname)) = tokens.get(i + 1).map(|t| &t.kind) {
+                catalog
+                    .symbols
+                    .entry(iname.clone())
+                    .or_insert((RawSymKind::Iface, is_pub));
+                catalog.ifaces.entry(iname.clone()).or_insert(is_pub);
+            }
             while i < tokens.len() && tokens[i].kind != TokenKind::LBrace {
                 i += 1;
             }
@@ -2061,6 +2194,9 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                     }
                     RawSymKind::TypeAlias => {
                         catalog.type_aliases.entry(name.clone()).or_insert(is_pub);
+                    }
+                    RawSymKind::Iface => {
+                        catalog.ifaces.entry(name.clone()).or_insert(is_pub);
                     }
                 }
                 i += 2;
@@ -2266,7 +2402,7 @@ fn augment_known_types_for_file(
                     }
                 }
             }
-            RawSymKind::Fn | RawSymKind::Const | RawSymKind::Resource => {}
+            RawSymKind::Fn | RawSymKind::Const | RawSymKind::Resource | RawSymKind::Iface => {}
         }
     }
 
@@ -2874,6 +3010,144 @@ impl<'a> ResolveCtx<'a> {
                 "reference a struct, enum, or type alias",
             )),
         }
+    }
+
+    fn resolve_iface_name(&self, raw_name: &str, span: Span) -> Result<String, PkgError> {
+        if let Some((crate_part, sym)) = raw_name.split_once("::") {
+            let target_crate = self.resolve_target_crate(crate_part, span)?;
+            if target_crate == self.spec.name {
+                if self.local.ifaces.contains_key(sym) {
+                    return Ok(mangle(&self.spec.ident, sym));
+                }
+                return Err(span_error(
+                    PkgErrorCode::UnresolvedSymbol,
+                    format!("unknown interface '{}' in crate '{}'", sym, self.spec.name),
+                    &self.spec.name,
+                    span,
+                    self.source_map,
+                    "check the interface name",
+                ));
+            }
+            let target_cat = &self.raw_catalogs[&target_crate];
+            if let Some(&is_pub) = target_cat.ifaces.get(sym) {
+                if !is_pub {
+                    return Err(self.vis_denied(&target_crate, sym, span));
+                }
+                return Ok(self.exports[&target_crate].pub_ifaces[sym].clone());
+            }
+            return Err(span_error(
+                PkgErrorCode::UnresolvedSymbol,
+                format!("interface '{}' not found in crate '{}'", sym, target_crate),
+                &self.spec.name,
+                span,
+                self.source_map,
+                &format!("check interface declarations in crate '{}'", target_crate),
+            ));
+        }
+
+        if self.local.ifaces.contains_key(raw_name) {
+            return Ok(mangle(&self.spec.ident, raw_name));
+        }
+        if let Some((dep_crate, orig_sym, RawSymKind::Iface)) = self.scope.explicit.get(raw_name) {
+            if dep_crate == &self.spec.name {
+                return Ok(mangle(&self.spec.ident, orig_sym));
+            }
+            return Ok(self.exports[dep_crate].pub_ifaces[orig_sym].clone());
+        }
+        if let Some(cands) = self.scope.wildcard.get(raw_name) {
+            if cands.len() == 1 && cands[0].2 == RawSymKind::Iface {
+                let (dep_crate, orig_sym, _) = &cands[0];
+                return Ok(self.exports[dep_crate].pub_ifaces[orig_sym].clone());
+            }
+        }
+        if let Some(dep_crate) = self.find_private_in_wildcards(raw_name, |cat| {
+            cat.ifaces.get(raw_name).copied()
+        }) {
+            return Err(self.vis_denied(&dep_crate, raw_name, span));
+        }
+        if let Some((owner_crate, orig_name, is_pub, RawSymKind::Iface)) =
+            self.type_vis.get(raw_name)
+        {
+            if owner_crate != &self.spec.name {
+                self.verify_mangled_crate_access(owner_crate, orig_name, *is_pub, span)?;
+                return Err(span_error(
+                    PkgErrorCode::VisibilityDenied,
+                    format!(
+                        "cannot reference internal mangled interface '{}' directly",
+                        raw_name
+                    ),
+                    &self.spec.name,
+                    span,
+                    self.source_map,
+                    &format!(
+                        "use '{}::{}' or `use {}::{};` instead",
+                        self.graph.crates[owner_crate].ident,
+                        orig_name,
+                        self.graph.crates[owner_crate].ident,
+                        orig_name
+                    ),
+                ));
+            }
+        }
+        Err(span_error(
+            PkgErrorCode::UnresolvedSymbol,
+            format!("unknown interface '{}'", raw_name),
+            &self.spec.name,
+            span,
+            self.source_map,
+            "declare the interface in this crate or import it with `use dep::Iface;`",
+        ))
+    }
+
+    fn resolve_type_bounds(
+        &self,
+        bounds: &mut [(String, Vec<TypeBound>)],
+        span: Span,
+        owner_is_pub: bool,
+        owner_name: &str,
+        owner_kind: &str,
+    ) -> Result<(), PkgError> {
+        for (_, bs) in bounds {
+            for b in bs {
+                if b.iface != "Copy" {
+                    b.iface = self.resolve_iface_name(&b.iface, b.span)?;
+                    if owner_is_pub {
+                        if let Some((owner_crate, orig_name, is_pub, RawSymKind::Iface)) =
+                            self.type_vis.get(&b.iface)
+                        {
+                            if owner_crate == &self.spec.name && !*is_pub {
+                                return Err(span_error(
+                                    PkgErrorCode::PrivateInPublic,
+                                    format!(
+                                        "private interface '{}' cannot appear in public {} '{}'",
+                                        orig_name, owner_kind, owner_name
+                                    ),
+                                    &self.spec.name,
+                                    b.span,
+                                    self.source_map,
+                                    &format!("mark `pub iface {}`", orig_name),
+                                ));
+                            }
+                        }
+                    }
+                }
+                for a in &mut b.args {
+                    self.resolve_type(a, span)?;
+                    if owner_is_pub {
+                        check_type_visibility_for_pub(
+                            a,
+                            owner_name,
+                            owner_kind,
+                            span,
+                            self.spec,
+                            self.type_vis,
+                            self.source_map,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn resolve_resource_name(
@@ -4886,6 +5160,8 @@ fn build_verify_program(
         upstream.structs.extend(dep_own.structs);
         upstream.enums.extend(dep_own.enums);
         upstream.type_aliases.extend(dep_own.type_aliases);
+        upstream.ifaces.extend(dep_own.ifaces.into_iter().filter(|i| i.is_pub));
+        upstream.iface_impls.extend(dep_own.iface_impls);
         upstream.functions.extend(dep_own.functions);
         upstream.drops.extend(dep_own.drops);
         upstream.extern_fns.extend(dep_own.extern_fns);

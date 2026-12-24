@@ -111,6 +111,14 @@ impl<'a> Verifier<'a> {
         let empty_subst = HashMap::new();
         let has_entry_contracts = !f.requires.is_empty()
             || f.params.iter().any(|p| p.refinement.is_some());
+        for p in &f.params {
+            if let Some(ref r) = p.refinement {
+                self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, r);
+            }
+        }
+        if let Some(ref rr) = f.ret_refinement {
+            self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, rr);
+        }
         for req in &f.requires {
             self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, req);
             match self.expr_to_formula(req, &st, &empty_subst) {
@@ -121,8 +129,12 @@ impl<'a> Verifier<'a> {
         for ens in &f.ensures {
             self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, ens);
         }
+        let is_external_stub = f.body.is_empty()
+            && !f.crate_name.is_empty()
+            && !self.cap_policy.crate_name.is_empty()
+            && f.crate_name != self.cap_policy.crate_name;
         if has_entry_contracts
-            && !f.body.is_empty()
+            && !is_external_stub
             && word_smt::prove_implication(&st.path_conds, &Formula::False).is_ok()
         {
             self.emit_fn_diag(
@@ -160,6 +172,7 @@ impl<'a> Verifier<'a> {
             );
         }
         if let Some(ref dec_expr) = f.decreases {
+            self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, dec_expr);
             if let Some(dec_lin) = self.expr_to_lin(dec_expr, &st, &empty_subst) {
                 let non_neg = Formula::ge(dec_lin.clone(), LinExpr::constant(0));
                 self.check_obligation(
@@ -785,16 +798,18 @@ impl<'a> Verifier<'a> {
                             );
                         }
                         if matches!(pat.kind, ExprKind::Bool(_)) {
-                            let bool_mean = self
-                                .bool_meaning_of(scrutinee, st, &HashMap::new())
-                                .or_else(|| scr_lin.as_ref().map(|sl| st.bool_meaning(sl)));
-                            if let Some((yes, no)) = bool_mean {
-                                if matches!(pat.kind, ExprKind::Bool(true)) {
-                                    arm_st.path_conds.push(yes);
-                                    neg_pats.push(no);
-                                } else {
-                                    arm_st.path_conds.push(no);
-                                    neg_pats.push(yes);
+                            if match_ty == Some(Type::Bool) {
+                                let bool_mean = self
+                                    .bool_meaning_of(scrutinee, st, &HashMap::new())
+                                    .or_else(|| scr_lin.as_ref().map(|sl| st.bool_meaning(sl)));
+                                if let Some((yes, no)) = bool_mean {
+                                    if matches!(pat.kind, ExprKind::Bool(true)) {
+                                        arm_st.path_conds.push(yes);
+                                        neg_pats.push(no);
+                                    } else {
+                                        arm_st.path_conds.push(no);
+                                        neg_pats.push(yes);
+                                    }
                                 }
                             }
                         } else if let (Some(ref sl), Some(pl)) = (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new())) {
@@ -1858,16 +1873,18 @@ impl<'a> Verifier<'a> {
                             );
                         }
                         if matches!(pat.kind, ExprKind::Bool(_)) {
-                            let bool_mean = self
-                                .bool_meaning_of(scrutinee, st, &HashMap::new())
-                                .or_else(|| scr_lin.as_ref().map(|sl| st.bool_meaning(sl)));
-                            if let Some((yes, no)) = bool_mean {
-                                if matches!(pat.kind, ExprKind::Bool(true)) {
-                                    arm_st.path_conds.push(yes);
-                                    neg_pats.push(no);
-                                } else {
-                                    arm_st.path_conds.push(no);
-                                    neg_pats.push(yes);
+                            if match_ty == Some(Type::Bool) {
+                                let bool_mean = self
+                                    .bool_meaning_of(scrutinee, st, &HashMap::new())
+                                    .or_else(|| scr_lin.as_ref().map(|sl| st.bool_meaning(sl)));
+                                if let Some((yes, no)) = bool_mean {
+                                    if matches!(pat.kind, ExprKind::Bool(true)) {
+                                        arm_st.path_conds.push(yes);
+                                        neg_pats.push(no);
+                                    } else {
+                                        arm_st.path_conds.push(no);
+                                        neg_pats.push(yes);
+                                    }
                                 }
                             }
                         } else if let (Some(ref sl), Some(pl)) = (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new())) {
@@ -2081,6 +2098,7 @@ impl<'a> Verifier<'a> {
                 let _ = self.verify_expr(f, cond, st);
 
                 for inv in invariants {
+                    self.check_contract_opaque_privacy(f, st, fn_ret_ty, inv);
                     match self.expr_to_formula(inv, st, &HashMap::new()) {
                         Some(inv_form) => {
                             self.check_obligation(
@@ -2098,6 +2116,9 @@ impl<'a> Verifier<'a> {
                     }
                 }
 
+                if let Some(ref dec_expr) = decreases {
+                    self.check_contract_opaque_privacy(f, st, fn_ret_ty, dec_expr);
+                }
                 if decreases.is_none() && !allows_diverge {
                     self.emit_fn_diag(
                         f,

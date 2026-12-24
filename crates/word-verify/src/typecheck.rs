@@ -174,6 +174,20 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn check_pattern(&mut self, f: &FnDecl, scrutinee: Option<&Type>, pattern: &Expr) {
+        if matches!(pattern.kind, ExprKind::Bool(_)) {
+            if matches!(scrutinee, Some(t) if *t != Type::Bool && *t != Type::Infer) {
+                self.type_mismatch(
+                    f,
+                    &pattern.span,
+                    format!(
+                        "boolean pattern `{}` requires a `bool` scrutinee, found `{}`",
+                        pattern.to_source(),
+                        scrutinee.unwrap().display()
+                    ),
+                );
+            }
+            return;
+        }
         let ExprKind::EnumVariant { enum_name, .. } = &pattern.kind else { return };
         let wrong = match scrutinee {
             Some(Type::Enum(name)) => {

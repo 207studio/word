@@ -127,6 +127,8 @@ mod tests {
             structs: Vec::new(),
             enums: Vec::new(),
             type_aliases: Vec::new(),
+            ifaces: Vec::new(),
+            iface_impls: Vec::new(),
             functions,
         }
     }
@@ -848,7 +850,6 @@ mod tests {
 
         prog.enums.push(EnumDecl {
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
             is_pub: true,
             crate_name: "main".to_string(),

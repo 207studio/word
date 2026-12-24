@@ -151,6 +151,8 @@ fn load_recursive(
     merged.structs.extend(prog.structs);
     merged.enums.extend(prog.enums);
     merged.type_aliases.extend(prog.type_aliases);
+    merged.ifaces.extend(prog.ifaces);
+    merged.iface_impls.extend(prog.iface_impls);
     merged.functions.extend(prog.functions);
     merged.drops.extend(prog.drops);
     merged.extern_fns.extend(prog.extern_fns);

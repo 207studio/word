@@ -2017,6 +2017,8 @@ mod tests {
             structs: Vec::new(),
             enums: Vec::new(),
             type_aliases: Vec::new(),
+            ifaces: Vec::new(),
+            iface_impls: Vec::new(),
             functions: vec![FnDecl {
                 type_params: Vec::new(),
                 type_bounds: Vec::new(),

@@ -2,8 +2,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use word_ast::ast::*;
-use word_smt::{Formula, LinExpr};
+use word_smt::LinExpr;
 
+use crate::old::{bind_old, rewrite_old};
 use crate::state::VerifyState;
 use crate::Verifier;
 
@@ -95,6 +96,19 @@ fn rename_vars_in_expr(expr: &Expr, map: &HashMap<String, String>) -> Expr {
     Expr { kind, span }
 }
 
+fn mangle_ty_suffix(ty: &Type) -> String {
+    match ty {
+        Type::Struct(n) | Type::Enum(n) => n.clone(),
+        Type::Generic { name, args } => {
+            let parts: Vec<String> = args.iter().map(mangle_ty_suffix).collect();
+            format!("{}__{}", name, parts.join("__"))
+        }
+        Type::Slice(e) => format!("Slice__{}", mangle_ty_suffix(e)),
+        Type::Array(e, n) => format!("Arr{}__{}", n, mangle_ty_suffix(e)),
+        other => other.display(),
+    }
+}
+
 impl<'a> Verifier<'a> {
     pub(crate) fn find_iface_decl(&self, name: &str) -> Option<&'a IfaceDecl> {
         self.program
@@ -102,19 +116,61 @@ impl<'a> Verifier<'a> {
             .iter()
             .find(|i| i.name == name)
             .or_else(|| {
-                let want = short_name(name);
-                self.program
+                if name.contains("::") || name.contains("__") {
+                    let mangled = name.replace("::", "__");
+                    return self.program.ifaces.iter().find(|i| i.name == mangled);
+                }
+                let matches: Vec<&'a IfaceDecl> = self
+                    .program
                     .ifaces
                     .iter()
-                    .find(|i| short_name(&i.name) == want)
+                    .filter(|i| short_name(&i.name) == name)
+                    .collect();
+                if matches.len() == 1 {
+                    Some(matches[0])
+                } else {
+                    None
+                }
             })
     }
 
-    pub(crate) fn iface_method_sig(
+    pub(crate) fn iface_method_sig_for_fn(
         &self,
+        caller: &FnDecl,
         callee: &str,
         type_args: &[Type],
     ) -> Option<Rc<FnDecl>> {
+        let rest = callee.strip_prefix("__iface::")?;
+        if caller.type_params.is_empty() {
+            return None;
+        }
+        let (iface_name, _method_name) = rest.rsplit_once("::")?;
+        let Some(Type::TypeParam(tp_name)) = type_args.first() else {
+            return None;
+        };
+        let has_bound = caller.type_bounds.iter().any(|(tp, bs)| {
+            tp == tp_name
+                && bs.iter().any(|b| {
+                    let iface_match = if b.iface.contains("::")
+                        || b.iface.contains("__")
+                        || iface_name.contains("::")
+                        || iface_name.contains("__")
+                    {
+                        b.iface == iface_name
+                            || b.iface.replace("::", "__") == iface_name.replace("::", "__")
+                    } else {
+                        short_name(&b.iface) == short_name(iface_name)
+                    };
+                    iface_match && b.args == type_args[1..]
+                })
+        });
+        if !has_bound {
+            return None;
+        }
+        self.iface_method_sig(callee, type_args)
+    }
+
+    fn iface_method_sig(&self, callee: &str, type_args: &[Type]) -> Option<Rc<FnDecl>> {
         let rest = callee.strip_prefix("__iface::")?;
         let (iface_name, method_name) = rest.rsplit_once("::")?;
         let iface = self.find_iface_decl(iface_name)?;
@@ -163,8 +219,34 @@ impl<'a> Verifier<'a> {
         }))
     }
 
+    fn normalize_liskov_ty(&self, ty: &Type) -> Type {
+        match ty {
+            Type::Generic { name, args } => {
+                let mangled = format!(
+                    "{}__{}",
+                    name,
+                    args.iter().map(mangle_ty_suffix).collect::<Vec<_>>().join("__")
+                );
+                if self.structs.contains_key(&mangled) {
+                    Type::Struct(mangled)
+                } else if self.enums.contains_key(&mangled) {
+                    Type::Enum(mangled)
+                } else {
+                    ty.clone()
+                }
+            }
+            Type::Slice(e) => Type::Slice(Box::new(self.normalize_liskov_ty(e))),
+            Type::Array(e, n) => Type::Array(Box::new(self.normalize_liskov_ty(e)), *n),
+            other => other.clone(),
+        }
+    }
+
     pub(crate) fn verify_iface_impls(&mut self, only_crate: &str) {
-        let mut seen_impls: HashSet<(String, String)> = HashSet::new();
+        self.verify_iface_impls_inner(only_crate, false);
+    }
+
+    fn verify_iface_impls_inner(&mut self, only_crate: &str, pre_mono: bool) {
+        let mut seen_impls: HashSet<(String, String, String)> = HashSet::new();
         let impls = self.program.iface_impls.clone();
 
         for imp in &impls {
@@ -172,30 +254,6 @@ impl<'a> Verifier<'a> {
             {
                 continue;
             }
-            let key = (
-                short_name(&imp.iface_name).to_string(),
-                short_name(&imp.target_base).to_string(),
-            );
-            if !seen_impls.insert(key) {
-                self.emit_diag(
-                    "E_IFACE_DUPLICATE_IMPL",
-                    &imp.target_base,
-                    &imp.crate_name,
-                    &imp.span,
-                    format!(
-                        "duplicate implementation of interface `{}` for `{}`",
-                        imp.iface_name, imp.target_base
-                    ),
-                    None,
-                    None,
-                    format!(
-                        "keep at most one `impl {} for {}` block",
-                        imp.iface_name, imp.target_base
-                    ),
-                );
-                continue;
-            }
-
             let Some(iface) = self.find_iface_decl(&imp.iface_name).cloned() else {
                 self.emit_diag(
                     "E_IFACE_UNKNOWN",
@@ -209,6 +267,41 @@ impl<'a> Verifier<'a> {
                 );
                 continue;
             };
+
+            let iface_key = if iface.crate_name.is_empty() {
+                iface.name.clone()
+            } else {
+                format!("{}::{}", iface.crate_name, iface.name)
+            };
+            let args_key = imp
+                .iface_args
+                .iter()
+                .map(|a| self.normalize_liskov_ty(a).display())
+                .collect::<Vec<_>>()
+                .join(",");
+            let target_key = self.normalize_liskov_ty(&imp.target_ty).display();
+
+            if !seen_impls.insert((iface_key, args_key, target_key)) {
+                self.emit_diag(
+                    "E_IFACE_DUPLICATE_IMPL",
+                    &imp.target_base,
+                    &imp.crate_name,
+                    &imp.span,
+                    format!(
+                        "duplicate implementation of interface `{}` for `{}`",
+                        imp.iface_name,
+                        imp.target_ty.display()
+                    ),
+                    None,
+                    None,
+                    format!(
+                        "keep at most one `impl {} for {}` block",
+                        imp.iface_name,
+                        imp.target_ty.display()
+                    ),
+                );
+                continue;
+            }
 
             let mut ty_subst = HashMap::new();
             ty_subst.insert("Self".to_string(), imp.target_ty.clone());
@@ -240,13 +333,30 @@ impl<'a> Verifier<'a> {
                     continue;
                 };
 
-                let Some(impl_fn) = self
+                let found_fn = self
                     .program
                     .functions
                     .iter()
                     .find(|f| f.name == impl_fn_name)
-                    .cloned()
-                else {
+                    .cloned();
+
+                let Some(impl_fn) = found_fn else {
+                    if !pre_mono && !imp.type_params.is_empty() {
+                        continue;
+                    }
+                    self.emit_diag(
+                        "E_IFACE_MISSING_METHOD",
+                        &imp.target_base,
+                        &imp.crate_name,
+                        &imp.span,
+                        format!(
+                            "`impl {} for {}` references missing method function `{}`",
+                            iface.name, imp.target_base, impl_fn_name
+                        ),
+                        None,
+                        None,
+                        format!("ensure `fn {}` is defined in `impl {} for {}`", im.name, iface.name, imp.target_base),
+                    );
                     continue;
                 };
 
@@ -285,14 +395,20 @@ impl<'a> Verifier<'a> {
 
         let mut param_rename = HashMap::new();
         for (ip, fp) in im.params.iter().zip(impl_fn.params.iter()) {
-            let expected_ty = self.resolve_type(
+            let expected_res = self.resolve_type(
                 &subst_type(&ip.ty, ty_subst),
                 &impl_fn.name,
                 &impl_fn.crate_name,
                 &impl_fn.span,
             );
-            let actual_ty =
-                self.resolve_type(&fp.ty, &impl_fn.name, &impl_fn.crate_name, &fp.span);
+            let expected_ty = self.normalize_liskov_ty(&expected_res);
+            let actual_res = self.resolve_type(
+                &fp.ty,
+                &impl_fn.name,
+                &impl_fn.crate_name,
+                &fp.span,
+            );
+            let actual_ty = self.normalize_liskov_ty(&actual_res);
             if ip.ownership != fp.ownership
                 || !self.assignable_in_crate(&impl_fn.crate_name, &expected_ty, &actual_ty)
                 || !self.assignable_in_crate(&impl_fn.crate_name, &actual_ty, &expected_ty)
@@ -323,18 +439,20 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        let expected_ret = self.resolve_type(
+        let expected_ret_res = self.resolve_type(
             &subst_type(&im.ret_ty, ty_subst),
             &impl_fn.name,
             &impl_fn.crate_name,
             &impl_fn.span,
         );
-        let actual_ret = self.resolve_type(
+        let expected_ret = self.normalize_liskov_ty(&expected_ret_res);
+        let actual_ret_res = self.resolve_type(
             &impl_fn.ret_ty,
             &impl_fn.name,
             &impl_fn.crate_name,
             &impl_fn.span,
         );
+        let actual_ret = self.normalize_liskov_ty(&actual_ret_res);
         if im.ret_ownership != impl_fn.ret_ownership
             || !self.assignable_in_crate(&impl_fn.crate_name, &expected_ret, &actual_ret)
             || !self.assignable_in_crate(&impl_fn.crate_name, &actual_ret, &expected_ret)
@@ -380,17 +498,30 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        if impl_fn.requires.is_empty() && im.ensures.is_empty() {
+        let has_req_checks = !impl_fn.requires.is_empty()
+            || impl_fn.params.iter().any(|p| p.refinement.is_some());
+        let has_ens_checks = !im.ensures.is_empty() || im.ret_refinement.is_some();
+        if !has_req_checks && !has_ens_checks {
             return;
         }
 
         let mut st = VerifyState::new();
         st.crate_name = impl_fn.crate_name.clone();
+        let mut pre_subst: HashMap<String, LinExpr> = HashMap::new();
+        let mut param_tys: Vec<(String, Ownership, Type)> = Vec::new();
+
         for p in &impl_fn.params {
-            let p_ty = self.resolve_type(&p.ty, &impl_fn.name, &impl_fn.crate_name, &p.span);
+            let p_res = self.resolve_type(
+                &p.ty,
+                &impl_fn.name,
+                &impl_fn.crate_name,
+                &p.span,
+            );
+            let p_ty = self.normalize_liskov_ty(&p_res);
             st.var_types.insert(p.name.clone(), p_ty.clone());
             st.var_ownership.insert(p.name.clone(), p.ownership);
             st.ssa_map.insert(p.name.clone(), p.name.clone());
+            pre_subst.insert(p.name.clone(), LinExpr::var(&p.name));
             if p_ty.is_numeric() || p_ty == Type::Bool {
                 self.assume_range_for_type(&mut st, &p_ty, &p.name);
             } else if matches!(p_ty, Type::Slice(_)) {
@@ -398,9 +529,28 @@ impl<'a> Verifier<'a> {
                 st.ssa_map.insert(len_key.clone(), len_key.clone());
                 st.slice_len_keys.insert(len_key.clone());
                 st.assume_slice_len_range(&len_key);
+                pre_subst.insert(len_key.clone(), LinExpr::var(&len_key));
             } else if let Type::Struct(ref sname) = p_ty {
                 self.register_struct_fields_ssa(&mut st, &p.name, sname, 0);
                 self.assume_invariants_at(&mut st, &p.name, sname, 0);
+                let mut fkeys = BTreeSet::new();
+                self.collect_struct_field_keys(&p.name, sname, &mut fkeys, 0);
+                for fk in fkeys {
+                    let ssa = st.current_ssa(&fk);
+                    pre_subst.insert(fk, LinExpr::var(ssa));
+                }
+            }
+            param_tys.push((p.name.clone(), p.ownership, p_ty));
+        }
+
+        for (ip, fp) in im.params.iter().zip(impl_fn.params.iter()) {
+            if let Some(ref pref) = ip.refinement {
+                let mut ref_map = param_rename.clone();
+                ref_map.insert("v".to_string(), fp.name.clone());
+                let renamed = rename_vars_in_expr(pref, &ref_map);
+                if let Some(f) = self.expr_to_formula(&renamed, &st, &HashMap::new()) {
+                    st.path_conds.push(f);
+                }
             }
         }
 
@@ -411,36 +561,87 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        for impl_req in &impl_fn.requires {
-            if let Some(goal) = self.expr_to_formula(impl_req, &st, &HashMap::new()) {
-                self.check_obligation(
-                    impl_fn,
-                    &mut st,
-                    &goal,
-                    "E_IFACE_LISKOV_REQ",
-                    &format!(
-                        "Liskov precondition violation: `impl {} for {}::{}` strengthens `req {}` beyond `iface {}`",
-                        iface.name,
-                        imp.target_base,
-                        im.name,
-                        impl_req.to_source(),
-                        iface.name
-                    ),
-                    Some(format!("iface.req => req {}", impl_req.to_source())),
-                    &impl_req.span,
-                    format!(
-                        "weaken `req {}` on `{}` so any caller satisfying `iface {}` can call it",
-                        impl_req.to_source(),
-                        im.name,
-                        iface.name
-                    )
-                    .as_str(),
-                );
+        for fp in &impl_fn.params {
+            if let Some(ref pref) = fp.refinement {
+                let mut vmap = HashMap::new();
+                vmap.insert("v".to_string(), fp.name.clone());
+                let renamed = rename_vars_in_expr(pref, &vmap);
+                match self.expr_to_formula(&renamed, &st, &HashMap::new()) {
+                    Some(goal) => {
+                        self.check_obligation(
+                            impl_fn,
+                            &mut st,
+                            &goal,
+                            "E_IFACE_LISKOV_REQ",
+                            &format!(
+                                "Liskov precondition violation: parameter `{}` refinement `{}` in `impl {} for {}::{}` is stronger than `iface {}`",
+                                fp.name,
+                                pref.to_source(),
+                                iface.name,
+                                imp.target_base,
+                                im.name,
+                                iface.name
+                            ),
+                            Some(format!("iface.req => {}", pref.to_source())),
+                            &pref.span,
+                            "weaken parameter refinement to match or generalize the interface",
+                        );
+                    }
+                    None => self.push_undecidable(impl_fn, pref),
+                }
             }
         }
 
-        if im.ensures.is_empty() {
+        for impl_req in &impl_fn.requires {
+            match self.expr_to_formula(impl_req, &st, &HashMap::new()) {
+                Some(goal) => {
+                    self.check_obligation(
+                        impl_fn,
+                        &mut st,
+                        &goal,
+                        "E_IFACE_LISKOV_REQ",
+                        &format!(
+                            "Liskov precondition violation: `impl {} for {}::{}` strengthens `req {}` beyond `iface {}`",
+                            iface.name,
+                            imp.target_base,
+                            im.name,
+                            impl_req.to_source(),
+                            iface.name
+                        ),
+                        Some(format!("iface.req => req {}", impl_req.to_source())),
+                        &impl_req.span,
+                        &format!(
+                            "weaken `req {}` on `{}` so any caller satisfying `iface {}` can call it",
+                            impl_req.to_source(),
+                            im.name,
+                            iface.name
+                        ),
+                    );
+                }
+                None => self.push_undecidable(impl_fn, impl_req),
+            }
+        }
+
+        if !has_ens_checks {
             return;
+        }
+
+        for (pname, own, p_ty) in &param_tys {
+            if *own == Ownership::Inout {
+                let post_ssa = st.fresh(&format!("{}_post", pname));
+                st.ssa_map.insert(pname.clone(), post_ssa.clone());
+                if p_ty.is_numeric() || *p_ty == Type::Bool {
+                    self.assume_range_for_type(&mut st, p_ty, &post_ssa);
+                } else if matches!(p_ty, Type::Slice(_)) {
+                    let len_key = format!("{}.len", pname);
+                    let post_len = st.fresh(&format!("{}_post.len", pname));
+                    st.ssa_map.insert(len_key, post_len.clone());
+                    st.assume_slice_len_range(&post_len);
+                } else if let Type::Struct(ref sname) = p_ty {
+                    self.havoc_struct_fields(&mut st, pname, sname, 0);
+                    self.assume_invariants_at(&mut st, pname, sname, 0);
+                }
+            }
         }
 
         st.var_types.insert("ret".to_string(), actual_ret.clone());
@@ -456,42 +657,111 @@ impl<'a> Verifier<'a> {
             self.assume_invariants_at(&mut st, "ret", sname, 0);
         }
 
-        for impl_ens in &impl_fn.ensures {
-            if let Some(f) = self.expr_to_formula(impl_ens, &st, &HashMap::new()) {
+        if let Some(ref rref) = impl_fn.ret_refinement {
+            let mut vmap = HashMap::new();
+            vmap.insert("v".to_string(), "ret".to_string());
+            let renamed = rename_vars_in_expr(rref, &vmap);
+            if let Some(f) = self.expr_to_formula(&renamed, &st, &HashMap::new()) {
                 st.path_conds.push(f);
+            }
+        }
+
+        for impl_ens in &impl_fn.ensures {
+            let mut old_paths = Vec::new();
+            let rewritten = rewrite_old(impl_ens, &mut old_paths);
+            let mut ens_subst = HashMap::new();
+            for path in &old_paths {
+                let before = self.resolve_pre_old_lin(&st, &actual_ret, &pre_subst, path, impl_ens.span);
+                if let Some(b) = before {
+                    bind_old(&mut ens_subst, path, b);
+                }
+            }
+            if let Some(f) = self.expr_to_formula(&rewritten, &st, &ens_subst) {
+                st.path_conds.push(f);
+            }
+        }
+
+        if let Some(ref rref) = im.ret_refinement {
+            let mut ref_map = param_rename.clone();
+            ref_map.insert("v".to_string(), "ret".to_string());
+            let renamed = rename_vars_in_expr(rref, &ref_map);
+            match self.expr_to_formula(&renamed, &st, &HashMap::new()) {
+                Some(goal) => {
+                    self.check_obligation(
+                        impl_fn,
+                        &mut st,
+                        &goal,
+                        "E_IFACE_LISKOV_ENS",
+                        &format!(
+                            "Liskov postcondition violation: `impl {} for {}::{}` does not imply `iface {}` return refinement `{}`",
+                            iface.name,
+                            imp.target_base,
+                            im.name,
+                            iface.name,
+                            rref.to_source()
+                        ),
+                        Some(format!("(iface.req && impl.ens) => {}", rref.to_source())),
+                        &impl_fn.span,
+                        &format!("strengthen `ens` on `{}` to guarantee `{}`", im.name, rref.to_source()),
+                    );
+                }
+                None => self.push_undecidable(impl_fn, rref),
             }
         }
 
         for iface_ens in &im.ensures {
             let renamed = rename_vars_in_expr(iface_ens, &param_rename);
-            if let Some(goal) = self.expr_to_formula(&renamed, &st, &HashMap::new()) {
-                self.check_obligation(
-                    impl_fn,
-                    &mut st,
-                    &goal,
-                    "E_IFACE_LISKOV_ENS",
-                    &format!(
-                        "Liskov postcondition violation: `impl {} for {}::{}` does not imply `iface {}` contract `ens {}`",
-                        iface.name,
-                        imp.target_base,
-                        im.name,
-                        iface.name,
-                        iface_ens.to_source()
-                    ),
-                    Some(format!("(iface.req && impl.ens) => ens {}", iface_ens.to_source())),
-                    &impl_fn.span,
-                    format!(
-                        "strengthen `ens` on `{}` to guarantee `{}`",
-                        im.name,
-                        iface_ens.to_source()
-                    )
-                    .as_str(),
-                );
-            } else {
-                let _ = Formula::True;
-                let _ = LinExpr::constant(0);
+            let mut old_paths = Vec::new();
+            let rewritten = rewrite_old(&renamed, &mut old_paths);
+            let mut ens_subst = HashMap::new();
+            for path in &old_paths {
+                let before = self.resolve_pre_old_lin(&st, &actual_ret, &pre_subst, path, iface_ens.span);
+                if let Some(b) = before {
+                    bind_old(&mut ens_subst, path, b);
+                }
+            }
+            match self.expr_to_formula(&rewritten, &st, &ens_subst) {
+                Some(goal) => {
+                    self.check_obligation(
+                        impl_fn,
+                        &mut st,
+                        &goal,
+                        "E_IFACE_LISKOV_ENS",
+                        &format!(
+                            "Liskov postcondition violation: `impl {} for {}::{}` does not imply `iface {}` contract `ens {}`",
+                            iface.name,
+                            imp.target_base,
+                            im.name,
+                            iface.name,
+                            iface_ens.to_source()
+                        ),
+                        Some(format!("(iface.req && impl.ens) => ens {}", iface_ens.to_source())),
+                        &impl_fn.span,
+                        &format!(
+                            "strengthen `ens` on `{}` to guarantee `{}`",
+                            im.name,
+                            iface_ens.to_source()
+                        ),
+                    );
+                }
+                None => self.push_undecidable(impl_fn, iface_ens),
             }
         }
+    }
+
+    fn resolve_pre_old_lin(
+        &self,
+        st: &VerifyState,
+        ret_ty: &Type,
+        pre_subst: &HashMap<String, LinExpr>,
+        path: &str,
+        span: Span,
+    ) -> Option<LinExpr> {
+        if let Some(lin) = pre_subst.get(path) {
+            return Some(lin.clone());
+        }
+        let (_, expanded) = self.resolve_model_path(st, Some(ret_ty), path, span)?;
+        self.expr_to_lin(&expanded, st, pre_subst)
     }
 
     pub(crate) fn can_verify_generic_modular(&self, f: &FnDecl) -> bool {
@@ -503,7 +773,10 @@ impl<'a> Verifier<'a> {
             .iter()
             .any(|p| contains_unresolved_generic_container(&p.ty))
             || contains_unresolved_generic_container(&f.ret_ty);
-        !has_unresolved_container
+        if has_unresolved_container {
+            return false;
+        }
+        !stmts_call_other_generic_or_container(&f.body, self)
     }
 
     pub fn verify_modular_generics(
@@ -511,7 +784,28 @@ impl<'a> Verifier<'a> {
         cache: &mut word_hash::ProofCache,
         use_cache: bool,
     ) -> (Vec<String>, crate::VerifyReport) {
+        let crate_filter = self.cap_policy.crate_name.clone();
+        self.verify_modular_generics_impl(&crate_filter, use_cache, ModCache::File(cache))
+    }
+
+    pub fn verify_modular_generics_with_crate_cache(
+        &mut self,
+        cache: &word_hash::CrateProofCache,
+        use_cache: bool,
+    ) -> (Vec<String>, crate::VerifyReport) {
+        let crate_filter = cache.crate_name().to_string();
+        self.verify_modular_generics_impl(&crate_filter, use_cache, ModCache::Crate(cache))
+    }
+
+    fn verify_modular_generics_impl(
+        &mut self,
+        crate_filter: &str,
+        use_cache: bool,
+        mut cache: ModCache<'_>,
+    ) -> (Vec<String>, crate::VerifyReport) {
         self.ensure_consts_evaluated();
+        self.verify_iface_impls_inner(crate_filter, true);
+
         let mut verified_names = Vec::new();
         let mut cached_hits = 0usize;
         let mut total_obligations = 0usize;
@@ -523,7 +817,12 @@ impl<'a> Verifier<'a> {
             .program
             .functions
             .iter()
-            .filter(|f| self.can_verify_generic_modular(f))
+            .filter(|f| {
+                (crate_filter.is_empty()
+                    || f.crate_name.is_empty()
+                    || f.crate_name == crate_filter)
+                    && self.can_verify_generic_modular(f)
+            })
             .cloned()
             .collect();
 
@@ -561,12 +860,145 @@ impl<'a> Verifier<'a> {
     }
 }
 
+enum ModCache<'c> {
+    File(&'c mut word_hash::ProofCache),
+    Crate(&'c word_hash::CrateProofCache),
+}
+
+impl ModCache<'_> {
+    fn is_verified(&self, hash: &str) -> bool {
+        match self {
+            Self::File(c) => c.is_verified(hash),
+            Self::Crate(c) => c.is_verified(hash),
+        }
+    }
+
+    fn mark_verified(&mut self, hash: String) {
+        match self {
+            Self::File(c) => c.mark_verified(hash),
+            Self::Crate(c) => {
+                let _ = c.mark_verified(&hash);
+            }
+        }
+    }
+}
+
 fn contains_unresolved_generic_container(ty: &Type) -> bool {
     match ty {
         Type::Generic { .. } => true,
         Type::Slice(e) | Type::Array(e, _) | Type::NamedArray(e, _) => {
             contains_unresolved_generic_container(e)
         }
+        _ => false,
+    }
+}
+
+fn stmts_call_other_generic_or_container(stmts: &[Stmt], v: &Verifier<'_>) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Let { ty, value, .. } => {
+            contains_unresolved_generic_container(ty) || expr_calls_generic_or_container(value, v)
+        }
+        StmtKind::LetMatch {
+            ty,
+            scrutinee,
+            arms,
+            ..
+        } => {
+            contains_unresolved_generic_container(ty)
+                || expr_calls_generic_or_container(scrutinee, v)
+                || arms
+                    .iter()
+                    .any(|a| stmts_call_other_generic_or_container(&a.body, v))
+        }
+        StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+            expr_calls_generic_or_container(value, v)
+        }
+        StmtKind::IndexAssign { index, value, .. } => {
+            expr_calls_generic_or_container(index, v) || expr_calls_generic_or_container(value, v)
+        }
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_calls_generic_or_container(cond, v)
+                || stmts_call_other_generic_or_container(then_body, v)
+                || stmts_call_other_generic_or_container(else_body, v)
+        }
+        StmtKind::Match { scrutinee, arms } => {
+            expr_calls_generic_or_container(scrutinee, v)
+                || arms
+                    .iter()
+                    .any(|a| stmts_call_other_generic_or_container(&a.body, v))
+        }
+        StmtKind::While { cond, body, .. } => {
+            expr_calls_generic_or_container(cond, v)
+                || stmts_call_other_generic_or_container(body, v)
+        }
+        StmtKind::Return(e) | StmtKind::Expr(e) => expr_calls_generic_or_container(e, v),
+        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
+    })
+}
+
+fn expr_calls_generic_or_container(e: &Expr, v: &Verifier<'_>) -> bool {
+    match &e.kind {
+        ExprKind::Call {
+            callee,
+            args,
+            type_args,
+        } => {
+            if !callee.starts_with("__iface::") && !callee.starts_with("mem.") {
+                if !type_args.is_empty() {
+                    return true;
+                }
+                if v.program
+                    .functions
+                    .iter()
+                    .any(|f| f.name == *callee && !f.type_params.is_empty())
+                {
+                    return true;
+                }
+            }
+            args.iter().any(|a| expr_calls_generic_or_container(a, v))
+        }
+        ExprKind::StructLit {
+            name,
+            fields,
+            type_args,
+        } => {
+            !type_args.is_empty()
+                || v.program
+                    .structs
+                    .iter()
+                    .any(|s| s.name == *name && !s.type_params.is_empty())
+                || fields
+                    .iter()
+                    .any(|(_, val)| expr_calls_generic_or_container(val, v))
+        }
+        ExprKind::EnumVariant {
+            enum_name,
+            payload,
+            type_args,
+            ..
+        } => {
+            !type_args.is_empty()
+                || v.program
+                    .enums
+                    .iter()
+                    .any(|en| en.name == *enum_name && !en.type_params.is_empty())
+                || payload
+                    .as_deref()
+                    .is_some_and(|p| expr_calls_generic_or_container(p, v))
+        }
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+            expr_calls_generic_or_container(l, v) || expr_calls_generic_or_container(r, v)
+        }
+        ExprKind::UnOp(_, x)
+        | ExprKind::Cast(x, _)
+        | ExprKind::FieldAccess(x, _)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatConst(x, _) => expr_calls_generic_or_container(x, v),
+        ExprKind::ArrayLit(xs) => xs.iter().any(|x| expr_calls_generic_or_container(x, v)),
         _ => false,
     }
 }

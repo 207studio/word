@@ -1935,12 +1935,18 @@ fn test_ws_generic_across_crates_verifies_builds_and_reports_instance_errors() {
     let dir = temp_dir("v3_ws_generic");
     generic_workspace(
         &dir,
-        "pub struct Cell<T> {\n  value: T\n}\npub fn keep<T>(x: T) -> T {\n  ret x\n}\npub fn never<T>(x: T) -> T {\n  ret x\n}\n",
+        "pub struct Cell<T> {\n  value: T\n}\npub struct UnusedBox<T> {\n  v: T\n}\npub fn keep<T>(x: T) -> T {\n  ret x\n}\npub fn never<T>(x: T) -> T {\n  ret x\n}\n",
         "use gen_lib::{Cell, keep}\nfn main() -> i64 {\n  let c = Cell<i64> { value: 42 }\n  ret keep::<i64>(c.value)\n}\n",
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
     assert_eq!(code, Some(0), "{}{}", out, err);
-    assert!(out.contains("gen_lib__never") && !out.contains("\"fn gen_lib__keep\""), "{}", out);
+    assert!(
+        out.contains("gen_lib__UnusedBox")
+            && !out.contains("\"fn gen_lib__never\"")
+            && !out.contains("\"fn gen_lib__keep\""),
+        "{}",
+        out
+    );
 
     let (code, out, err) = wordc_in(
         &dir,
@@ -1951,8 +1957,17 @@ fn test_ws_generic_across_crates_verifies_builds_and_reports_instance_errors() {
 
     generic_workspace(
         &dir,
-        "pub fn bump<T>(x: T) -> T {\n  ret x + 1\n}\n",
-        "use gen_lib::bump\nfn main() -> i64 {\n  let v: u8 = bump::<u8>(255)\n  ret 0\n}\n",
+        "pub fn bad_move<T>(own x: T) -> i64 {\n  let a = x\n  let b = x\n  ret 0\n}\n",
+        "fn main() -> i64 {\n  ret 0\n}\n",
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "buggy uninstantiated generic in ws crate must fail modular verification: {}{}", out, err);
+    assert!(out.contains("\"ok\": false") && out.contains("E_USE_AFTER_MOVE"), "{}", out);
+
+    generic_workspace(
+        &dir,
+        "pub struct Boxed<T> {\n  value: T\n}\npub fn bump<T>(b: Boxed<T>) -> T {\n  ret b.value + 1\n}\n",
+        "use gen_lib::{Boxed, bump}\nfn main() -> i64 {\n  let b = Boxed<u8> { value: 255 }\n  let v: u8 = bump::<u8>(b)\n  ret 0\n}\n",
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
     assert_eq!(code, Some(1), "{}{}", out, err);
@@ -2036,5 +2051,52 @@ fn test_all_shipped_examples_still_verify() {
     let path = repo_example("v1_soundness_regressions.word").to_string_lossy().into_owned();
     let (code, out, _err) = wordc_in(&dir, &["verify", &path, "--format=agent", "--no-cache"]);
     assert_ne!(code, Some(0), "v1_soundness_regressions.word must fail verification: {}", out);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_m2b_audit_single_file_and_import_enforce_iface_liskov() {
+    let dir = temp_dir("m2b_cli_liskov");
+    write_file(
+        &dir.join("bad_liskov.word"),
+        r#"
+pub iface Pos {
+    fn val(view self) -> i64 ens ret >= 1;
+}
+impl Pos for i64 {
+    fn val(view self) -> i64 ens ret >= 0 {
+        ret 0;
+    }
+}
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["verify", "bad_liskov.word", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "single-file Liskov violation must fail: {}{}", out, err);
+    assert!(out.contains("E_IFACE_LISKOV_ENS"), "{}", out);
+
+    write_file(
+        &dir.join("iface_def.word"),
+        r#"
+pub iface NonNeg {
+    fn score(view self) -> i64 ens ret >= 0;
+}
+"#,
+    );
+    write_file(
+        &dir.join("importer.word"),
+        r#"
+import "iface_def.word"
+impl NonNeg for i64 {
+    fn score(view self) -> i64 ens ret >= -5 {
+        ret -1;
+    }
+}
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["verify", "importer.word", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "imported iface Liskov violation must fail: {}{}", out, err);
+    assert!(out.contains("E_IFACE_LISKOV_ENS"), "{}", out);
     let _ = fs::remove_dir_all(&dir);
 }

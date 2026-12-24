@@ -47,7 +47,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m2b";
+const RULES_VERSION: &str = "m2b-hardened";
 
 pub struct Verifier<'a> {
     program: &'a Program,
@@ -122,27 +122,69 @@ fn contract_digest(program: &Program) -> String {
             let ps: Vec<String> = m
                 .params
                 .iter()
-                .map(|p| format!("{:?}:{}:{}", p.ownership, p.name, p.ty.display()))
+                .map(|p| {
+                    let ref_s = p
+                        .refinement
+                        .as_ref()
+                        .map_or_else(String::new, |r| format!("{{{}}}", r.to_source()));
+                    format!("{:?}:{}:{}{}", p.ownership, p.name, p.ty.display(), ref_s)
+                })
                 .collect();
+            let ret_ref = m
+                .ret_refinement
+                .as_ref()
+                .map_or_else(String::new, |r| format!("{{{}}}", r.to_source()));
             let reqs: Vec<String> = m.requires.iter().map(Expr::to_source).collect();
             let enss: Vec<String> = m.ensures.iter().map(Expr::to_source).collect();
+            let dec_s = m
+                .decreases
+                .as_ref()
+                .map_or_else(String::new, Expr::to_source);
             text.push_str(&format!(
-                "fn {}({})->{:?} {} eff[{}] req[{}] ens[{}];",
+                "fn {}({})->{:?} {}{} eff[{}] req[{}] ens[{}] dec[{}];",
                 m.name,
                 ps.join(","),
                 m.ret_ownership,
                 m.ret_ty.display(),
+                ret_ref,
                 m.effects.join(","),
                 reqs.join("&&"),
-                enss.join("&&")
+                enss.join("&&"),
+                dec_s
             ));
         }
         text.push_str("};");
     }
     for imp in &program.iface_impls {
+        let iargs: Vec<String> = imp.iface_args.iter().map(Type::display).collect();
+        let mfs: Vec<String> = imp
+            .method_fns
+            .iter()
+            .map(|(m, f)| format!("{}={}", m, f))
+            .collect();
+        let ibs: Vec<String> = imp
+            .type_bounds
+            .iter()
+            .map(|(tp, list)| {
+                let names: Vec<String> = list
+                    .iter()
+                    .map(|b| {
+                        let ba: Vec<String> = b.args.iter().map(Type::display).collect();
+                        format!("{}<{}>", b.iface, ba.join(","))
+                    })
+                    .collect();
+                format!("{}:{}", tp, names.join("+"))
+            })
+            .collect();
         text.push_str(&format!(
-            "impl {}::{} for {};",
-            imp.crate_name, imp.iface_name, imp.target_base
+            "impl<{}>[{}] {}::{}<{}> for {}[{}];",
+            imp.type_params.join(","),
+            ibs.join(","),
+            imp.crate_name,
+            imp.iface_name,
+            iargs.join(","),
+            imp.target_ty.display(),
+            mfs.join(",")
         ));
     }
     for f in &program.functions {
@@ -151,7 +193,13 @@ fn contract_digest(program: &Program) -> String {
                 .type_bounds
                 .iter()
                 .map(|(tp, list)| {
-                    let names: Vec<&str> = list.iter().map(|b| b.iface.as_str()).collect();
+                    let names: Vec<String> = list
+                        .iter()
+                        .map(|b| {
+                            let ba: Vec<String> = b.args.iter().map(Type::display).collect();
+                            format!("{}<{}>", b.iface, ba.join(","))
+                        })
+                        .collect();
                     format!("{}:{}", tp, names.join("+"))
                 })
                 .collect();
@@ -457,14 +505,18 @@ impl<'a> Verifier<'a> {
 
     fn emit_item_diags(&mut self, only_crate: &str) {
         let mut diags = std::mem::take(&mut self.item_diags);
-        diags.extend(self.invariant_item_errors().into_iter().map(|(item, crate_name, span, message)| {
+        diags.extend(self.invariant_item_errors().into_iter().map(|(code, item, crate_name, span, message)| {
             items::ItemDiag {
-                code: "E_CONTRACT_UNDECIDABLE",
+                code,
                 item,
                 crate_name,
                 span,
                 message,
-                hint: "express the invariant with linear arithmetic over fields",
+                hint: if code == "E_OPAQUE_FIELD_IN_CONTRACT" {
+                    "expose a `model` property on the opaque struct instead of accessing private fields"
+                } else {
+                    "express invariants and non-recursive models linearly over fields"
+                },
             }
         }));
         for d in &diags {

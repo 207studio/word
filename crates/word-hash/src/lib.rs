@@ -10,7 +10,7 @@ use word_ast::ast::*;
 
 /// Schema / verifier version baked into every v2 Merkle digest so soundness upgrades
 /// cleanly invalidate stale proof certificates.
-pub const SCHEMA_VERSION: &str = "word-v3.1";
+pub const SCHEMA_VERSION: &str = "word-v3.2";
 /// Domain separation tag for public ABI / contract digests.
 pub const DOMAIN_ABI_V2: &str = "WORD_ABI_V2";
 /// Domain separation tag for full proof-unit digests.
@@ -217,6 +217,19 @@ fn hash_var_ref(h: &mut DomainHasher, name: &str, env: &HashMap<String, String>)
 /// Computes the domain-separated SHA-256 contract-only Merkle hash of a function
 /// (visibility + crate + signature + req + ens + eff; excludes implementation body).
 /// Callers depend ONLY on the callee's contract hash, NOT its implementation body.
+fn hash_type_bounds(h: &mut DomainHasher, bounds: &[(String, Vec<TypeBound>)]) {
+    h.write_tag("TYPE_BOUNDS");
+    h.write_u64(bounds.len() as u64);
+    for (tp, bs) in bounds {
+        h.write_str(tp);
+        h.write_u64(bs.len() as u64);
+        for b in bs {
+            h.write_str(&b.iface);
+            hash_types(h, &b.args);
+        }
+    }
+}
+
 pub fn contract_hash(f: &FnDecl) -> String {
     let mut h = DomainHasher::new(DOMAIN_ABI_V2);
     h.write_tag("CONTRACT");
@@ -224,6 +237,7 @@ pub fn contract_hash(f: &FnDecl) -> String {
     h.write_bool(f.is_pub);
     h.write_str(&f.name);
     hash_strs(&mut h, &f.type_params);
+    hash_type_bounds(&mut h, &f.type_bounds);
     hash_opt_str(&mut h, f.mono_origin.as_deref());
     h.write_bool(f.is_extern_c);
 
@@ -466,6 +480,110 @@ fn hash_type_alias(h: &mut DomainHasher, ta: &TypeAlias) {
     }
 }
 
+fn hash_iface_decl(h: &mut DomainHasher, iface: &IfaceDecl) {
+    h.write_tag("decl:iface");
+    h.write_bool(iface.is_pub);
+    h.write_str(&iface.crate_name);
+    h.write_str(&iface.name);
+    hash_strs(h, &iface.type_params);
+    h.write_u64(iface.methods.len() as u64);
+    for m in &iface.methods {
+        h.write_str(&m.name);
+        let env = hash_params(h, &m.params);
+        hash_type(h, &m.ret_ty);
+        hash_ownership(h, m.ret_ownership);
+        if let Some(r) = &m.ret_refinement {
+            h.write_bool(true);
+            let mut renv = env.clone();
+            renv.insert("v".to_string(), "$ret".to_string());
+            renv.insert("ret".to_string(), "$ret".to_string());
+            hash_expr(h, r, &renv);
+        } else {
+            h.write_bool(false);
+        }
+        hash_effects(h, &m.effects);
+        h.write_u64(m.requires.len() as u64);
+        for req in &m.requires {
+            hash_expr(h, req, &env);
+        }
+        let mut ens_env = env.clone();
+        ens_env.insert("ret".to_string(), "$ret".to_string());
+        h.write_u64(m.ensures.len() as u64);
+        for ens in &m.ensures {
+            hash_expr(h, ens, &ens_env);
+        }
+        if let Some(dec) = &m.decreases {
+            h.write_bool(true);
+            hash_expr(h, dec, &env);
+        } else {
+            h.write_bool(false);
+        }
+    }
+}
+
+fn hash_iface_impl_decl(h: &mut DomainHasher, imp: &IfaceImplDecl) {
+    h.write_tag("decl:iface_impl");
+    h.write_str(&imp.crate_name);
+    hash_strs(h, &imp.type_params);
+    hash_type_bounds(h, &imp.type_bounds);
+    h.write_str(&imp.iface_name);
+    hash_types(h, &imp.iface_args);
+    hash_type(h, &imp.target_ty);
+    h.write_str(&imp.target_base);
+    h.write_u64(imp.method_fns.len() as u64);
+    for (m, f) in &imp.method_fns {
+        h.write_str(m);
+        h.write_str(f);
+    }
+}
+
+fn collect_iface_refs(iface: &IfaceDecl, refs: &mut SymbolRefs) {
+    for m in &iface.methods {
+        let mut env = HashMap::new();
+        for (idx, p) in m.params.iter().enumerate() {
+            let sym = format!("$p{}", idx);
+            env.insert(p.name.clone(), sym.clone());
+            collect_type_refs(&p.ty, refs);
+            if let Some(r) = &p.refinement {
+                let mut renv = env.clone();
+                renv.insert("v".to_string(), sym);
+                collect_expr_refs(r, &renv, refs);
+            }
+        }
+        collect_type_refs(&m.ret_ty, refs);
+        if let Some(r) = &m.ret_refinement {
+            let mut renv = env.clone();
+            renv.insert("v".to_string(), "$ret".to_string());
+            renv.insert("ret".to_string(), "$ret".to_string());
+            collect_expr_refs(r, &renv, refs);
+        }
+        for req in &m.requires {
+            collect_expr_refs(req, &env, refs);
+        }
+        if let Some(dec) = &m.decreases {
+            collect_expr_refs(dec, &env, refs);
+        }
+        let mut ens_env = env;
+        ens_env.insert("ret".to_string(), "$ret".to_string());
+        for ens in &m.ensures {
+            collect_expr_refs(ens, &ens_env, refs);
+        }
+    }
+}
+
+fn collect_type_bound_refs(bounds: &[(String, Vec<TypeBound>)], refs: &mut SymbolRefs) {
+    for (_, bs) in bounds {
+        for b in bs {
+            if b.iface != "Copy" {
+                refs.ifaces.insert(b.iface.clone());
+            }
+            for a in &b.args {
+                collect_type_refs(a, refs);
+            }
+        }
+    }
+}
+
 /// Computes the public ABI Merkle root for a crate in a mega-repo workspace.
 ///
 /// Hashes ONLY:
@@ -648,6 +766,50 @@ pub fn crate_abi_hash(
         }
     }
 
+    let mut pub_ifaces: BTreeMap<&str, Vec<&IfaceDecl>> = BTreeMap::new();
+    for iface in &prog.ifaces {
+        if iface.is_pub && belongs_to_crate(&iface.crate_name, crate_name) {
+            pub_ifaces.entry(iface.name.as_str()).or_default().push(iface);
+            collect_iface_refs(iface, &mut abi_refs);
+        }
+    }
+    h.write_tag("PUB_IFACES");
+    h.write_u64(pub_ifaces.len() as u64);
+    for (name, decls) in pub_ifaces {
+        h.write_str(name);
+        h.write_u64(decls.len() as u64);
+        for iface in decls {
+            hash_iface_decl(&mut h, iface);
+        }
+    }
+
+    let mut crate_impls: Vec<&IfaceImplDecl> = prog
+        .iface_impls
+        .iter()
+        .filter(|imp| belongs_to_crate(&imp.crate_name, crate_name))
+        .collect();
+    crate_impls.sort_by(|a, b| {
+        a.iface_name
+            .cmp(&b.iface_name)
+            .then_with(|| a.target_base.cmp(&b.target_base))
+            .then_with(|| a.target_ty.display().cmp(&b.target_ty.display()))
+            .then_with(|| a.method_fns.cmp(&b.method_fns))
+    });
+    h.write_tag("IFACE_IMPLS");
+    h.write_u64(crate_impls.len() as u64);
+    for imp in crate_impls {
+        hash_iface_impl_decl(&mut h, imp);
+        abi_refs.ifaces.insert(imp.iface_name.clone());
+        collect_type_bound_refs(&imp.type_bounds, &mut abi_refs);
+        collect_type_refs(&imp.target_ty, &mut abi_refs);
+        for a in &imp.iface_args {
+            collect_type_refs(a, &mut abi_refs);
+        }
+        for (_, fname) in &imp.method_fns {
+            abi_refs.callees.insert(fname.clone());
+        }
+    }
+
     h.write_tag("ABI_TRANSITIVE_REFS");
     expand_and_hash_symbol_refs(prog, &mut h, &mut abi_refs, Closure::Abi);
 
@@ -660,6 +822,7 @@ struct SymbolRefs {
     callees: BTreeSet<String>,
     types: BTreeSet<String>,
     resources: BTreeSet<String>,
+    ifaces: BTreeSet<String>,
     explicit_consts: BTreeSet<String>,
     free_vars: BTreeSet<String>,
 }
@@ -727,6 +890,11 @@ fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &mut SymbolR
             args,
             type_args,
         } => {
+            if let Some(rest) = callee.strip_prefix("__iface::") {
+                if let Some((iname, _)) = rest.rsplit_once("::") {
+                    refs.ifaces.insert(iname.to_string());
+                }
+            }
             refs.callees.insert(callee.clone());
             refs.callees.extend(spawn_target(callee, args));
             for ty in type_args {
@@ -832,6 +1000,7 @@ fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &mut SymbolR
 }
 
 fn collect_fn_sig_refs(f: &FnDecl, refs: &mut SymbolRefs) {
+    collect_type_bound_refs(&f.type_bounds, refs);
     let mut env = HashMap::new();
     for (idx, p) in f.params.iter().enumerate() {
         let sym = format!("$p{}", idx);
@@ -949,6 +1118,8 @@ pub struct ProgramIndex<'a> {
     resource_map: BTreeMap<String, Vec<&'a ResourceDecl>>,
     const_map: BTreeMap<String, Vec<&'a ConstDecl>>,
     alias_map: BTreeMap<String, Vec<&'a TypeAlias>>,
+    iface_map: BTreeMap<String, Vec<&'a IfaceDecl>>,
+    iface_impls: Vec<&'a IfaceImplDecl>,
 }
 
 impl<'a> ProgramIndex<'a> {
@@ -1068,6 +1239,40 @@ impl<'a> ProgramIndex<'a> {
             decls.sort_by(|a, b| a.crate_name.cmp(&b.crate_name));
         }
 
+        let mut iface_map: BTreeMap<String, Vec<&'a IfaceDecl>> = BTreeMap::new();
+        for iface in &prog.ifaces {
+            iface_map.entry(iface.name.clone()).or_default().push(iface);
+            if !iface.crate_name.is_empty() {
+                iface_map
+                    .entry(format!("{}::{}", iface.crate_name, iface.name))
+                    .or_default()
+                    .push(iface);
+            }
+            let short = iface
+                .name
+                .rsplit("::")
+                .next()
+                .unwrap_or(&iface.name);
+            let short = short.rsplit_once("__").map_or(short, |(_, t)| t);
+            if short != iface.name {
+                iface_map.entry(short.to_string()).or_default().push(iface);
+            }
+        }
+        for decls in iface_map.values_mut() {
+            decls.sort_by(|a, b| a.crate_name.cmp(&b.crate_name).then_with(|| a.name.cmp(&b.name)));
+            decls.dedup_by(|a, b| std::ptr::eq(*a, *b));
+        }
+
+        let mut iface_impls: Vec<&'a IfaceImplDecl> = prog.iface_impls.iter().collect();
+        iface_impls.sort_by(|a, b| {
+            a.crate_name
+                .cmp(&b.crate_name)
+                .then_with(|| a.iface_name.cmp(&b.iface_name))
+                .then_with(|| a.target_base.cmp(&b.target_base))
+                .then_with(|| a.target_ty.display().cmp(&b.target_ty.display()))
+                .then_with(|| a.method_fns.cmp(&b.method_fns))
+        });
+
         Self {
             fn_by_name,
             extern_by_name,
@@ -1077,6 +1282,8 @@ impl<'a> ProgramIndex<'a> {
             resource_map,
             const_map,
             alias_map,
+            iface_map,
+            iface_impls,
         }
     }
 
@@ -1087,6 +1294,7 @@ impl<'a> ProgramIndex<'a> {
         let mut template_digests: BTreeSet<(String, String)> = BTreeSet::new();
         let mut visited_consts: BTreeSet<String> = BTreeSet::new();
         let mut visited_aliases: BTreeSet<String> = BTreeSet::new();
+        let mut visited_ifaces: BTreeSet<String> = BTreeSet::new();
         let mut ref_aliases: BTreeSet<String> = BTreeSet::new();
 
         let mut ref_consts: BTreeSet<String> = refs.explicit_consts.clone();
@@ -1219,6 +1427,22 @@ impl<'a> ProgramIndex<'a> {
                 }
             }
 
+            let pending_ifaces: Vec<String> = refs
+                .ifaces
+                .iter()
+                .filter(|name| !visited_ifaces.contains(*name))
+                .cloned()
+                .collect();
+            for iname in pending_ifaces {
+                visited_ifaces.insert(iname.clone());
+                progressed = true;
+                if let Some(decls) = self.iface_map.get(iname.as_str()) {
+                    for iface in decls {
+                        collect_iface_refs(iface, refs);
+                    }
+                }
+            }
+
             if !progressed {
                 break;
             }
@@ -1330,6 +1554,30 @@ impl<'a> ProgramIndex<'a> {
                 for ta in decls {
                     hash_type_alias(h, ta);
                 }
+            }
+        }
+
+        h.write_tag("REF_IFACES");
+        h.write_u64(refs.ifaces.len() as u64);
+        for iname in &refs.ifaces {
+            h.write_str(iname);
+            if let Some(decls) = self.iface_map.get(iname.as_str()) {
+                h.write_bool(true);
+                h.write_u64(decls.len() as u64);
+                for iface in decls {
+                    hash_iface_decl(h, iface);
+                }
+            } else {
+                h.write_bool(false);
+                h.write_str(&format!("UNRESOLVED_IFACE:{}", iname));
+            }
+        }
+
+        if closure == Closure::Proof && !refs.ifaces.is_empty() {
+            h.write_tag("REF_IFACE_IMPLS");
+            h.write_u64(self.iface_impls.len() as u64);
+            for imp in &self.iface_impls {
+                hash_iface_impl_decl(h, imp);
             }
         }
     }
@@ -2321,6 +2569,8 @@ mod tests {
             structs: Vec::new(),
             enums: Vec::new(),
             type_aliases: Vec::new(),
+            ifaces: Vec::new(),
+            iface_impls: Vec::new(),
             functions: Vec::new(),
             drops: Vec::new(),
             extern_fns: Vec::new(),
@@ -2451,7 +2701,6 @@ mod tests {
             defaults: vec![Some(int_expr(0)), None],
             span: sp(),
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
         });
         prog.enums.push(EnumDecl {
@@ -2472,7 +2721,6 @@ mod tests {
             ],
             span: sp(),
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
         });
         prog.resources.push(ResourceDecl {
@@ -2616,7 +2864,6 @@ mod tests {
             ],
             span: sp(),
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
         });
         prog.structs.push(StructDecl {
@@ -2636,7 +2883,6 @@ mod tests {
             defaults: vec![None, None],
             span: sp(),
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
         });
 
@@ -2921,7 +3167,6 @@ mod tests {
             defaults: vec![None],
             span: sp(),
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
         });
         prog.structs.push(StructDecl {
@@ -2935,7 +3180,6 @@ mod tests {
             defaults: vec![None],
             span: sp(),
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
         });
 
@@ -3140,7 +3384,6 @@ mod tests {
             })],
             span: sp(),
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
         });
 
@@ -3211,7 +3454,6 @@ mod tests {
             ],
             span: sp(),
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
         });
         let helper = sample_fn(
@@ -3242,7 +3484,6 @@ mod tests {
             })],
             span: sp(),
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
         });
         let mut pub_fn = sample_fn(
@@ -3317,7 +3558,6 @@ mod tests {
             defaults: vec![Some(int_expr(0))],
             span: sp(),
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
         });
         prog.enums.push(EnumDecl {
@@ -3338,7 +3578,6 @@ mod tests {
             ],
             span: sp(),
             type_params: Vec::new(),
-            type_bounds: Vec::new(),
             mono_origin: None,
         });
 
@@ -4144,5 +4383,47 @@ mod phase2_tests {
         }
         assert_eq!(target_data_model("wasm32"), "ptr32");
         assert_eq!(target_data_model("linux-x64"), "ptr64");
+    }
+
+    #[test]
+    fn iface_bounds_and_impls_invalidate_contract_abi_and_proof_hashes() {
+        let bound_src = |bound: &str| {
+            format!(
+                "pub iface Ord {{ fn cmp(view self, view o: Self) -> i64; }}\n\
+                 pub iface Eq {{ fn eq(view self, view o: Self) -> bool; }}\n\
+                 pub fn f<T: {bound}>(view x: T) -> i64 {{ ret 0; }}"
+            )
+        };
+        let p_ord = parse(&bound_src("Ord"));
+        let p_eq = parse(&bound_src("Eq"));
+        assert_ne!(contract_hash(&p_ord.functions[0]), contract_hash(&p_eq.functions[0]));
+        assert_ne!(
+            crate_abi_hash("", &p_ord, &BTreeMap::new(), None),
+            crate_abi_hash("", &p_eq, &BTreeMap::new(), None)
+        );
+        assert_ne!(
+            proof_unit_hash(&p_ord.functions[0], &p_ord),
+            proof_unit_hash(&p_eq.functions[0], &p_eq)
+        );
+
+        let iface_src = |ens: &str| {
+            format!(
+                "pub iface Ord {{ fn cmp(view self, view o: Self) -> i64 ens {ens}; }}\n\
+                 pub fn main<T: Ord>(view a: T, view b: T) -> i64 {{ ret 0; }}"
+            )
+        };
+        assert_ne!(abi(&iface_src("ret >= -1")), abi(&iface_src("ret >= 0")));
+        assert_ne!(unit(&iface_src("ret >= -1")), unit(&iface_src("ret >= 0")));
+
+        let impl_src = |extra: &str| {
+            format!(
+                "pub iface Ord {{ fn cmp(view self, view o: Self) -> i64; }}\n\
+                 {extra}"
+            )
+        };
+        assert_ne!(
+            abi(&impl_src("")),
+            abi(&impl_src("impl Ord for i64 { fn cmp(view self, view o: i64) -> i64 { ret 0; } }"))
+        );
     }
 }

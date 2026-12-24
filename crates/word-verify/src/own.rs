@@ -307,11 +307,16 @@ impl<'t, 'a> Pass<'t, 'a> {
         ty.is_some_and(|t| self.table.info.needs_drop(t))
     }
 
-    fn move_only(&self, ty: Option<&Type>) -> bool {
-        ty.is_some_and(|t| match t {
+    fn has_noncopy_type_param(&self, ty: &Type) -> bool {
+        match ty {
             Type::TypeParam(p) => !self.copy_params.contains(p),
-            _ => self.table.info.is_move_only(t),
-        })
+            Type::Array(e, _) | Type::NamedArray(e, _) => self.has_noncopy_type_param(e),
+            _ => false,
+        }
+    }
+
+    fn move_only(&self, ty: Option<&Type>) -> bool {
+        ty.is_some_and(|t| self.has_noncopy_type_param(t) || self.table.info.is_move_only(t))
     }
 
     fn contains_slice(&self, ty: Option<&Type>) -> bool {
@@ -440,7 +445,7 @@ impl<'t, 'a> Pass<'t, 'a> {
     fn move_var(&mut self, name: &str, span: &Span) {
         let Some((i, j)) = self.find(name) else { return };
         let ty = self.scopes[i][j].ty.as_ref();
-        let is_noncopy_tp = matches!(ty, Some(Type::TypeParam(p)) if !self.copy_params.contains(p));
+        let is_noncopy_tp = ty.is_some_and(|t| self.has_noncopy_type_param(t));
         if !self.needs_drop(ty) && !is_noncopy_tp {
             return;
         }
@@ -553,9 +558,19 @@ impl<'t, 'a> Pass<'t, 'a> {
                 let av = self.value(a, Use::Read);
                 self.value(i, Use::Read);
                 let ty = match av.ty {
-                    Some(Type::Slice(t)) | Some(Type::Array(t, _)) => Some(*t),
+                    Some(Type::Slice(t))
+                    | Some(Type::Array(t, _))
+                    | Some(Type::NamedArray(t, _)) => Some(*t),
                     _ => None,
                 };
+                if mode == Use::Move && ty.as_ref().is_some_and(|t| self.has_noncopy_type_param(t)) {
+                    self.diag(
+                        "E_PARTIAL_MOVE",
+                        &e.span,
+                        format!("cannot move non-Copy generic element `{}` out of indexed container", e.to_source()),
+                        "borrow the element or add a `Copy` bound on the type parameter",
+                    );
+                }
                 let derived = av.from_drop && ty.as_ref().is_some_and(|t| self.contains_slice(Some(t)));
                 Val { ty, from_drop: av.from_drop, derived }
             }
@@ -659,7 +674,14 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.value(arg, Use::Read);
                 continue;
             };
-            let move_only = table.info.is_move_only(&p.ty);
+            let arg_is_noncopy_tp = match &arg.kind {
+                ExprKind::Var(n) => self
+                    .var(n)
+                    .and_then(|v| v.ty.as_ref())
+                    .is_some_and(|t| self.has_noncopy_type_param(t)),
+                _ => false,
+            };
+            let move_only = self.move_only(Some(&p.ty)) || arg_is_noncopy_tp;
             let linear_self = self.self_name.clone().is_some_and(|s| {
                 matches!(&arg.kind, ExprKind::Var(n) if *n == s)
                     && matches!(&p.ty, Type::Struct(t) if table.has_linear_field(&self.crate_name, t))

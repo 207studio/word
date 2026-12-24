@@ -430,7 +430,44 @@ fn verify_single_crate(
     policy.crate_budgets = all_budgets.clone();
     policy.sealed = sealed_sets(ws);
 
+    let mut proof_context = rc.dep_abi_hashes.clone();
+    proof_context.extend(target_source_hashes(ws, cname, target));
+
     let templates = pipeline::generic_templates(&rc.own_program);
+    let mut modular_verified = BTreeSet::new();
+    if rc.own_program.functions.iter().any(|f| !f.type_params.is_empty())
+        || !rc.own_program.iface_impls.is_empty()
+    {
+        let mut raw_resolved = rc.verify_program.clone();
+        if word_ast::resolve_surface(&mut raw_resolved).is_ok() {
+            let (verified_fns, mod_report) = Verifier::new_for_target(&raw_resolved, target)
+                .with_sourcemap(&ws.source_map)
+                .with_cap_policy(policy.clone())
+                .with_crate_budgets(all_budgets.clone())
+                .with_dep_abi_hashes(proof_context.clone())
+                .verify_modular_generics_with_crate_cache(&cache, use_cache);
+            if !mod_report.diagnostics.is_empty() {
+                return CrateVerifyResult {
+                    crate_name: rc.name.clone(),
+                    abi_hash: rc.crate_abi_hash.clone(),
+                    functions_verified: mod_report.total_functions,
+                    cache_hits: mod_report.cached_hits,
+                    proven_obligations: mod_report.proven_obligations,
+                    eliminated_bounds_checks: mod_report.eliminated_bounds_checks,
+                    eliminated_div_checks: mod_report.eliminated_div_checks,
+                    verify_us: t0.elapsed().as_micros(),
+                    diagnostics: mod_report.diagnostics,
+                    templates,
+                    instantiated: BTreeSet::new(),
+                };
+            }
+            for name in verified_fns {
+                let bare = name.rsplit("::").next().unwrap_or(&name);
+                modular_verified.insert(format!("fn {}", bare));
+            }
+        }
+    }
+
     let program = match pipeline::monomorphize(&rc.verify_program, "", &rc.name) {
         Ok(p) => p,
         Err(d) => {
@@ -449,9 +486,6 @@ fn verify_single_crate(
             };
         }
     };
-
-    let mut proof_context = rc.dep_abi_hashes.clone();
-    proof_context.extend(target_source_hashes(ws, cname, target));
 
     let mut verifier = Verifier::new_for_target(&program, target)
         .with_sourcemap(&ws.source_map)
@@ -479,6 +513,8 @@ fn verify_single_crate(
                     .any(|x| x.mono_origin.is_some() && d.function.ends_with(&x.type_name))
         })
         .collect();
+    let mut instantiated = pipeline::instantiated_templates(&program);
+    instantiated.extend(modular_verified);
     CrateVerifyResult {
         crate_name: rc.name.clone(),
         abi_hash: rc.crate_abi_hash.clone(),
@@ -490,7 +526,7 @@ fn verify_single_crate(
         verify_us: t0.elapsed().as_micros(),
         diagnostics: own_diags,
         templates,
-        instantiated: pipeline::instantiated_templates(&program),
+        instantiated,
     }
 }
 

@@ -1003,6 +1003,12 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 let id_span = self.advance().span;
+                if name.starts_with("__iface") {
+                    return Err(format!(
+                        "line {}:{}: identifier '{}' uses reserved compiler prefix `__iface`",
+                        id_span.line, id_span.col, name
+                    ));
+                }
                 if name == "u8" {
                     (Type::U8, None)
                 } else if name == "Slice" {
@@ -1110,7 +1116,13 @@ impl Parser {
 
     fn parse_fn(&mut self, is_pub: bool) -> Result<FnDecl, String> {
         let fn_tok = self.expect(TokenKind::Fn)?;
-        let (name, _) = self.expect_ident()?;
+        let (name, nspan) = self.expect_ident()?;
+        if name.starts_with("__iface") {
+            return Err(format!(
+                "line {}:{}: identifier '{}' uses reserved compiler prefix `__iface`",
+                nspan.line, nspan.col, name
+            ));
+        }
         let (type_params, type_bounds) = self.parse_type_params_with_bounds()?;
         self.type_params = type_params.clone();
         let params = self.parse_params()?;
@@ -1608,6 +1620,7 @@ impl Parser {
                             return matches!(
                                 after.kind,
                                 TokenKind::LBrace
+                                    | TokenKind::Semi
                                     | TokenKind::Req
                                     | TokenKind::Ens
                                     | TokenKind::Eff
@@ -2297,6 +2310,12 @@ impl Parser {
                 }])
             }
             TokenKind::Ident(name) => {
+                if name.starts_with("__iface") {
+                    return Err(format!(
+                        "line {}:{}: identifier '{}' uses reserved compiler prefix `__iface`",
+                        span.line, span.col, name
+                    ));
+                }
                 if let Some(next) = self.peek_next().cloned() {
                     if next.kind == TokenKind::Eq {
                         self.advance();
@@ -2775,6 +2794,12 @@ impl Parser {
                 })
             }
             TokenKind::Ident(name) => {
+                if name.starts_with("__iface") {
+                    return Err(format!(
+                        "line {}:{}: identifier '{}' uses reserved compiler prefix `__iface`",
+                        tok.span.line, tok.span.col, name
+                    ));
+                }
                 // Qualified path: `crate_name::func(args)`, `crate_name::MyStruct { ... }`,
                 // `EnumName::Variant`, `EnumName::Variant(payload)`, or `dep::EnumName::Variant(payload)`
                 let mut segments = vec![if name == "Self" {

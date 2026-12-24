@@ -1352,10 +1352,14 @@ impl SurfaceResolver {
     ) -> Option<(&IfaceDecl, Vec<Type>, &IfaceMethodDecl)> {
         let bs = bounds.get(tp_name)?;
         for b in bs {
-            let iface = self
-                .ifaces
-                .get(&b.iface)
-                .or_else(|| self.ifaces.get(strip_qualifier(&b.iface)))?;
+            let qualified = b.iface.contains("::") || b.iface.contains("__");
+            let iface = self.ifaces.get(&b.iface).or_else(|| {
+                if qualified {
+                    self.ifaces.get(&b.iface.replace("::", "__"))
+                } else {
+                    self.ifaces.get(strip_qualifier(&b.iface))
+                }
+            })?;
             if let Some(m) = iface.methods.iter().find(|m| m.name == method) {
                 return Some((iface, b.args.clone(), m));
             }
@@ -1387,9 +1391,10 @@ impl SurfaceResolver {
                 if let Some(m) = self.methods.get(&(tname.to_string(), method.to_string())) {
                     return Some(m.clone());
                 }
-                let short = strip_qualifier(tname).to_string();
-                if let Some(m) = self.methods.get(&(short, method.to_string())) {
-                    return Some(m.clone());
+                if !tname.contains("__") && !tname.contains("::") {
+                    if let Some(m) = self.methods.get(&(tname.to_string(), method.to_string())) {
+                        return Some(m.clone());
+                    }
                 }
             }
         }
@@ -1399,6 +1404,7 @@ impl SurfaceResolver {
             if self.fn_sigs.contains_key(&qname) {
                 return Some(qname);
             }
+            return None;
         }
         if let Some(cands) = self.free_fns.get(method) {
             if cands.len() == 1 {

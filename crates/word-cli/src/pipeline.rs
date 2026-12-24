@@ -16,6 +16,8 @@ fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) {
         ("E_MONO_INFER", "add explicit type arguments (`name::<T>(..)`) or a type annotation on the `let`"),
         ("E_MONO_RECURSION", "break the polymorphic recursion so the set of instantiations is finite"),
         ("E_MONO_COLLISION", "rename the declaration that collides with the mangled instance name"),
+        ("E_IFACE_NOT_IMPLEMENTED", "implement the required interface for this concrete type"),
+        ("E_IFACE_MISSING_METHOD", "implement all methods declared by the interface"),
     ];
     CODES
         .iter()
