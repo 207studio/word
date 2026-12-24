@@ -2367,3 +2367,111 @@ fn main() -> i64 { ret 0; }
     let _ = fs::remove_dir_all(&ddir);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_m2b_gate_v4_ws_regressions() {
+    let dir = temp_dir("m2b_gate_v4_ws");
+    write_file(&dir.join("Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
+    write_file(&dir.join("crates/dep/Word.toml"), "[package]\nname = \"dep\"\nkind = \"lib\"\n");
+    write_file(
+        &dir.join("crates/dep/src/lib.word"),
+        r#"
+pub struct Wr<T> { v: T }
+pub enum Opt<T> { No, Yes(T) }
+pub opaque struct Plain { hid: i64 }
+inv hid >= 0
+"#,
+    );
+    write_file(
+        &dir.join("crates/app/Word.toml"),
+        "[package]\nname = \"app\"\nkind = \"bin\"\ndeps = [\"dep\"]\n",
+    );
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Wr
+resource Handle [Open, Closed]
+fn main() -> i64 {
+    let own h: Handle@Open = new Handle@Open;
+    let w = Wr<Handle@Open> { v: h };
+    ret 0;
+}
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "mono struct Wr<Handle@Open> leak must fail: {}{}", out, err);
+    assert!(out.contains("E_RESOURCE_LEAK"), "{}", out);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Opt
+resource Handle [Open, Closed]
+fn main() -> i64 {
+    let own h: Handle@Open = new Handle@Open;
+    let o = Opt<Handle@Open>::Yes(h);
+    ret 0;
+}
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "mono enum Opt<Handle@Open> leak must fail: {}{}", out, err);
+    assert!(out.contains("E_UNSUPPORTED_DROP"), "{}", out);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Plain
+pub iface LeakIf {
+    fn f(view self, view p: Plain) -> i64 req if true { p.hid >= 0 } else { true };
+}
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "IfExpr opaque privacy leak must fail: {}{}", out, err);
+    assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Plain
+pub iface LeakOld {
+    fn f(view self, inout p: Plain) -> i64 ens old(p).hid >= 0;
+}
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "old(p).hid opaque privacy leak must fail: {}{}", out, err);
+    assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+use dep::Plain
+pub opaque struct LeakArr<T> { items: [Plain; 2], tag: T }
+model secret: i64 = items[0].hid
+fn main() -> i64 { ret 0; }
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(1), "generic struct items[0].hid model leak must fail: {}{}", out, err);
+    assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        r#"
+struct Local { hid: i64 }
+fn main() -> i64 ens ret == 3 {
+    let x = if true { Local { hid: 1 } } else { Local { hid: 2 } };
+    x.hid = 3;
+    ret x.hid;
+}
+"#,
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(0), "local non-opaque IfExpr mutation must pass: {}{}", out, err);
+
+    let _ = fs::remove_dir_all(&dir);
+}

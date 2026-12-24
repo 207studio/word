@@ -520,7 +520,26 @@ impl<'a> Verifier<'a> {
             }
         }));
         for d in &diags {
-            if only_crate.is_empty() || d.crate_name.is_empty() || d.crate_name == only_crate {
+            let is_mono_item = self
+                .program
+                .structs
+                .iter()
+                .any(|s| s.mono_origin.is_some() && s.name == d.item)
+                || self
+                    .program
+                    .enums
+                    .iter()
+                    .any(|e| e.mono_origin.is_some() && e.name == d.item)
+                || self
+                    .program
+                    .drops
+                    .iter()
+                    .any(|x| x.mono_origin.is_some() && d.item.ends_with(&x.type_name));
+            if only_crate.is_empty()
+                || d.crate_name.is_empty()
+                || d.crate_name == only_crate
+                || is_mono_item
+            {
                 self.emit_diag(
                     d.code,
                     &d.item,

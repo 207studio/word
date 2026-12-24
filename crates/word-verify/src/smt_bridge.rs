@@ -384,25 +384,6 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn collect_struct_field_keys(&self, prefix: &str, sname: &str, out: &mut BTreeSet<String>, depth: usize) {
-        if depth > 16 {
-            return;
-        }
-        if let Some(fields) = self.structs.get(sname) {
-            for (fname, fty, _) in fields {
-                let key = format!("{}.{}", prefix, fname);
-                out.insert(key.clone());
-                match fty {
-                    Type::Struct(sub) => self.collect_struct_field_keys(&key, sub, out, depth + 1),
-                    Type::Slice(_) => {
-                        out.insert(format!("{}.len", key));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
     pub(crate) fn collect_assigned_vars_deep(&self, f: &FnDecl, stmts: &[Stmt], out: &mut BTreeSet<String>) {
         for s in stmts {
             match &s.kind {
@@ -482,11 +463,11 @@ impl<'a> Verifier<'a> {
                     self.collect_expr_mutated_structs(f, fe, out);
                 }
             }
-            ExprKind::Call { callee, args, .. } => {
+            ExprKind::Call { callee, args, type_args } => {
                 for a in args {
                     self.collect_expr_mutated_structs(f, a, out);
                 }
-                let sig = self.resolve_callee_sig(f, callee);
+                let sig = self.resolve_call_sig(f, callee, type_args);
                 if let Some(sig) = sig.filter(|s| s.ret_ownership == Ownership::Copy) {
                     for (param, arg) in sig.params.iter().zip(args.iter()) {
                         if param.ownership == Ownership::Inout {
@@ -494,12 +475,18 @@ impl<'a> Verifier<'a> {
                                 out.insert(arg_path);
                             }
                         }
-                        if let Type::Struct(sname) = &param.ty {
-                            if param.ownership != Ownership::View {
+                        match &param.ty {
+                            Type::Struct(sname) if param.ownership != Ownership::View => {
                                 if let Some(arg_path) = field_path(arg) {
-                                    self.collect_struct_field_keys(&arg_path, sname, out, 0);
+                                    self.collect_struct_field_keys_generic(&arg_path, sname, &[], out, 0);
                                 }
                             }
+                            Type::Generic { name: sname, args: targs } if param.ownership != Ownership::View => {
+                                if let Some(arg_path) = field_path(arg) {
+                                    self.collect_struct_field_keys_generic(&arg_path, sname, targs, out, 0);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -688,7 +675,7 @@ impl<'a> Verifier<'a> {
                     self.collect_expr_freed_bufs(f, fe, out);
                 }
             }
-            ExprKind::Call { callee, args, .. } => {
+            ExprKind::Call { callee, args, type_args } => {
                 for a in args {
                     self.collect_expr_freed_bufs(f, a, out);
                 }
@@ -696,7 +683,7 @@ impl<'a> Verifier<'a> {
                     if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.first() {
                         out.insert(bname.clone());
                     }
-                } else if let Some(sig) = self.resolve_callee_sig(f, callee) {
+                } else if let Some(sig) = self.resolve_call_sig(f, callee, type_args) {
                     let ckey = fn_canonical_key(&sig);
                     if let Some(freed_idxs) = self.fn_frees_params.get(&ckey) {
                         for &idx in freed_idxs {

@@ -1939,7 +1939,7 @@ impl<'a> Verifier<'a> {
                     }
 
                     let mut seen_struct_args: Vec<(String, bool)> = Vec::new();
-                    let mut mutated_struct_args: Vec<(String, String, String, usize)> = Vec::new();
+                    let mut mutated_struct_args: Vec<(String, String, String, Vec<Type>, usize)> = Vec::new();
                     let mut any_view_slice_arg = false;
                     let mut any_view_struct_arg = false;
                     let mut any_view_enum_arg = false;
@@ -2017,7 +2017,13 @@ impl<'a> Verifier<'a> {
                                 subst.insert(format!("{}.len", param.name), slen);
                             }
                         }
-                        if let Type::Struct(sname) = &p_ty {
+                        if let Some((sname, sargs)) = match &p_ty {
+                            Type::Struct(s) => Some((s.clone(), Vec::new())),
+                            Type::Generic { name: s, args } if self.structs.contains_key(s) => {
+                                Some((s.clone(), args.clone()))
+                            }
+                            _ => None,
+                        } {
                             let is_mut_param = param.ownership != Ownership::View;
                             let arg_has_view = arg_infos[i].is_view || !arg_infos[i].ro_struct_fields.is_empty();
                             if arg_has_view {
@@ -2060,9 +2066,9 @@ impl<'a> Verifier<'a> {
                                 }
                                 seen_struct_args.push((arg_path.clone(), is_mut_param));
                                 if is_mut_param {
-                                    mutated_struct_args.push((arg_path.clone(), param.name.clone(), sname.clone(), i));
+                                    mutated_struct_args.push((arg_path.clone(), param.name.clone(), sname.clone(), sargs.clone(), i));
                                 }
-                                self.bind_struct_arg_subst(st, &arg_path, &param.name, sname, &mut subst, 0);
+                                self.bind_struct_arg_subst_generic(st, &arg_path, &param.name, &sname, &sargs, &mut subst, 0);
                             } else if let ExprKind::StructLit { name: lit_name, fields: lit_fields, .. } = &arg.kind {
                                 self.bind_struct_lit_subst(st, &param.name, lit_name, lit_fields, &mut subst, 0);
                             }
@@ -2339,9 +2345,9 @@ impl<'a> Verifier<'a> {
                         inout_args.clear();
                     }
                     let mut mutated_paths = Vec::new();
-                    for (av, param_name, sname, param_idx) in mutated_struct_args {
-                        self.havoc_struct_fields_with_subst(st, &av, &param_name, &sname, &mut ens_subst, 0);
-                        self.assume_invariants_at(st, &av, &sname, 0);
+                    for (av, param_name, sname, sargs, param_idx) in mutated_struct_args {
+                        self.havoc_struct_fields_with_subst_generic(st, &av, &param_name, &sname, &sargs, &mut ens_subst, 0);
+                        self.assume_invariants_at_generic(st, &av, &sname, &sargs);
                         mutated_paths.push(av.clone());
                         if let Some(ro_rels) = self
                             .fn_writes_ro_to_param_fields

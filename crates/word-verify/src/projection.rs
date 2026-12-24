@@ -37,11 +37,11 @@ fn variables(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
 
 impl<'a> Verifier<'a> {
     pub(crate) fn projection_kind(&self, f: &FnDecl, e: &Expr) -> Option<Ownership> {
-        let ExprKind::Call { callee, .. } = &e.kind else { return None };
+        let ExprKind::Call { callee, type_args, .. } = &e.kind else { return None };
         if callee == PLACE {
             return Some(Ownership::Inout);
         }
-        self.resolve_callee_sig(f, callee)
+        self.resolve_call_sig(f, callee, type_args)
             .map(|s| s.ret_ownership)
             .filter(|o| *o != Ownership::Copy)
     }
@@ -51,7 +51,7 @@ impl<'a> Verifier<'a> {
         if callee == PLACE {
             return type_args.first().cloned();
         }
-        self.resolve_callee_sig(f, callee).map(|s| s.ret_ty.clone())
+        self.resolve_call_sig(f, callee, type_args).map(|s| s.ret_ty.clone())
     }
 
     fn copyable_scalar(&self, ty: &Type) -> bool {
@@ -63,7 +63,7 @@ impl<'a> Verifier<'a> {
 
     fn check_use(&self, f: &FnDecl, e: &Expr, allow: Allow, out: &mut Vec<Finding>) {
         match &e.kind {
-            ExprKind::Call { callee, args, .. } => {
+            ExprKind::Call { callee, args, type_args } => {
                 if let Some(kind) = self.projection_kind(f, e) {
                     let permitted = match allow {
                         Allow::No => false,
@@ -78,7 +78,7 @@ impl<'a> Verifier<'a> {
                         );
                     }
                 }
-                let sig = self.resolve_callee_sig(f, callee);
+                let sig = self.resolve_call_sig(f, callee, type_args);
                 let borrows = self.projection_kind(f, e).is_some();
                 for (i, arg) in args.iter().enumerate() {
                     let param = sig.as_ref().and_then(|s| s.params.get(i));
@@ -117,14 +117,14 @@ impl<'a> Verifier<'a> {
     }
 
     fn borrowed_places(&self, f: &FnDecl, e: &Expr, out: &mut Vec<Vec<String>>) {
-        let ExprKind::Call { callee, args, .. } = &e.kind else { return };
+        let ExprKind::Call { callee, args, type_args } = &e.kind else { return };
         if callee == PLACE {
             if let Some(p) = args.first() {
                 variables(p, out);
             }
             return;
         }
-        let Some(sig) = self.resolve_callee_sig(f, callee) else {
+        let Some(sig) = self.resolve_call_sig(f, callee, type_args) else {
             for a in args {
                 match place_path(a) {
                     Some(path) => out.push(path),
@@ -145,21 +145,21 @@ impl<'a> Verifier<'a> {
 
     /// Whether the value of `e` still points into memory owned by one of its operands.
     fn yields_borrow(&self, f: &FnDecl, e: &Expr) -> bool {
-        let ExprKind::Call { callee, args, .. } = &e.kind else { return false };
+        let ExprKind::Call { callee, args, type_args } = &e.kind else { return false };
         if self.projection_kind(f, e).is_some() {
             return true;
         }
-        match self.resolve_callee_sig(f, callee) {
+        match self.resolve_call_sig(f, callee, type_args) {
             Some(sig) => self.types.contains_slice(&sig.crate_name, &sig.ret_ty, 0),
             None => callee == "mem.slice" || args.iter().any(|a| self.yields_borrow(f, a)),
         }
     }
 
     fn written_places(&self, f: &FnDecl, e: &Expr, out: &mut Vec<Vec<String>>) {
-        if let ExprKind::Call { callee, args, .. } = &e.kind {
-            if let Some(sig) = self.resolve_callee_sig(f, callee).filter(|s| s.ret_ownership == Ownership::Copy) {
+        if let ExprKind::Call { callee, args, type_args } = &e.kind {
+            if let Some(sig) = self.resolve_call_sig(f, callee, type_args).filter(|s| s.ret_ownership == Ownership::Copy) {
                 for (p, a) in sig.params.iter().zip(args) {
-                    let aggregate = matches!(p.ty, Type::Struct(_) | Type::Enum(_) | Type::Array(..));
+                    let aggregate = matches!(p.ty, Type::Struct(_) | Type::Enum(_) | Type::Array(..) | Type::Generic { .. });
                     let writes = p.ownership == Ownership::Inout || (p.ownership != Ownership::View && aggregate);
                     if writes {
                         out.extend(place_path(a));
@@ -175,8 +175,8 @@ impl<'a> Verifier<'a> {
     }
 
     fn check_call_aliasing(&self, f: &FnDecl, e: &Expr, out: &mut Vec<Finding>) {
-        if let ExprKind::Call { callee, args, .. } = &e.kind {
-            let sig = self.resolve_callee_sig(f, callee);
+        if let ExprKind::Call { callee, args, type_args } = &e.kind {
+            let sig = self.resolve_call_sig(f, callee, type_args);
             let mut held = Vec::new();
             let mut writes = Vec::new();
             for (i, a) in args.iter().enumerate() {
@@ -237,7 +237,7 @@ impl<'a> Verifier<'a> {
                 }
                 return Ok(());
             }
-            let Some(sig) = self.resolve_callee_sig(f, callee) else {
+            let Some(sig) = self.resolve_call_sig(f, callee, type_args) else {
                 return rejected("is not a borrow");
             };
             if sig.ret_ownership == Ownership::Copy || inout && sig.ret_ownership != Ownership::Inout {
@@ -336,11 +336,11 @@ impl<'a> Verifier<'a> {
     }
 
     fn check_projection_mutation(&self, f: &FnDecl, e: &Expr, out: &mut Vec<Finding>) {
-        if let ExprKind::Call { callee, args, .. } = &e.kind {
-            if let Some(sig) = self.resolve_callee_sig(f, callee).filter(|s| s.ret_ownership == Ownership::Copy) {
+        if let ExprKind::Call { callee, args, type_args } = &e.kind {
+            if let Some(sig) = self.resolve_call_sig(f, callee, type_args).filter(|s| s.ret_ownership == Ownership::Copy) {
                 for (p, a) in sig.params.iter().zip(args) {
                     let mutates = p.ownership == Ownership::Inout
-                        || p.ownership != Ownership::View && matches!(p.ty, Type::Struct(_) | Type::Array(..));
+                        || p.ownership != Ownership::View && matches!(p.ty, Type::Struct(_) | Type::Array(..) | Type::Generic { .. });
                     let rooted = field_root(a).is_some_and(|r| {
                         f.params
                             .iter()

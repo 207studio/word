@@ -149,6 +149,30 @@ impl<'a> TypeTable<'a> {
                     Vec::new()
                 }
             }
+            Type::Generic { name, args } => {
+                if let Some(s) = self.struct_decl(crate_name, name) {
+                    let map: HashMap<String, Type> = s
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    s.fields.iter().map(|(_, t)| subst_ty_own(t, &map)).collect()
+                } else if let Some(e) = self.enum_decl(crate_name, name) {
+                    let map: HashMap<String, Type> = e
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    e.variants
+                        .iter()
+                        .filter_map(|v| v.payload.as_ref().map(|p| subst_ty_own(p, &map)))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
             Type::Array(e, _) | Type::NamedArray(e, _) => vec![(**e).clone()],
             _ => Vec::new(),
         }
@@ -559,6 +583,21 @@ impl<'t, 'a> Pass<'t, 'a> {
                         .struct_decl(&self.crate_name, n)
                         .and_then(|s| s.fields.iter().find(|(f, _)| f == field))
                         .map(|(_, t)| t.clone()),
+                    Some(Type::Generic { name, args }) => self
+                        .table
+                        .struct_decl(&self.crate_name, name)
+                        .and_then(|s| {
+                            let map: HashMap<String, Type> = s
+                                .type_params
+                                .iter()
+                                .cloned()
+                                .zip(args.iter().cloned())
+                                .collect();
+                            s.fields
+                                .iter()
+                                .find(|(f, _)| f == field)
+                                .map(|(_, t)| subst_ty_own(t, &map))
+                        }),
                     _ => None,
                 };
                 if mode == Use::Move && self.move_only(ty.as_ref()) {
@@ -712,14 +751,6 @@ impl<'t, 'a> Pass<'t, 'a> {
         let Some(sig) = sig else {
             return self.intrinsic(callee, type_args, args);
         };
-        let mutable_aggregate = sig.params.iter().any(|p| {
-            !matches!(p.ownership, Ownership::View | Ownership::Inout)
-                && matches!(p.ty, Type::Struct(_))
-                && !table.info.is_move_only(&p.ty)
-        });
-        let mut places: Vec<(Vec<String>, bool, Span)> = Vec::new();
-        let mut any_from_drop = false;
-        let mut any_derived = false;
         let iface_subst: Option<HashMap<String, Type>> =
             if callee.starts_with("__iface::") && !type_args.is_empty() {
                 let mut m = HashMap::new();
@@ -733,6 +764,18 @@ impl<'t, 'a> Pass<'t, 'a> {
             } else {
                 None
             };
+        let mutable_aggregate = sig.params.iter().any(|p| {
+            let eff_ty = match &iface_subst {
+                Some(s) => subst_ty_own(&p.ty, s),
+                None => p.ty.clone(),
+            };
+            !matches!(p.ownership, Ownership::View | Ownership::Inout)
+                && matches!(eff_ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_))
+                && !table.info.is_move_only(&eff_ty)
+        });
+        let mut places: Vec<(Vec<String>, bool, Span)> = Vec::new();
+        let mut any_from_drop = false;
+        let mut any_derived = false;
         for (i, arg) in args.iter().enumerate() {
             let Some(p) = sig.params.get(i) else {
                 self.value(arg, Use::Read);
@@ -1008,9 +1051,22 @@ impl<'t, 'a> Pass<'t, 'a> {
         let on_self = matches!(&scrutinee.kind, ExprKind::Var(n) if self.self_name.as_deref() == Some(n.as_str()));
         let peek = self.value(scrutinee, if is_place(scrutinee) { Use::Read } else { Use::Move });
         let droppable = self.needs_drop(peek.ty.as_ref());
-        let enum_decl = match peek.ty.as_ref() {
-            Some(Type::Enum(n)) => self.table.enum_decl(&self.crate_name, n),
-            _ => None,
+        let (enum_decl, enum_subst) = match peek.ty.as_ref() {
+            Some(Type::Enum(n)) => (self.table.enum_decl(&self.crate_name, n), HashMap::new()),
+            Some(Type::Generic { name, args }) => {
+                let d = self.table.enum_decl(&self.crate_name, name);
+                let map = d
+                    .map(|decl| {
+                        decl.type_params
+                            .iter()
+                            .cloned()
+                            .zip(args.iter().cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (d, map)
+            }
+            _ => (None, HashMap::new()),
         };
         let borrowed_root = place_path(scrutinee)
             .and_then(|p| p.first().cloned())
@@ -1053,6 +1109,13 @@ impl<'t, 'a> Pass<'t, 'a> {
                     format!("`match` would consume the linear field `{}`", scrutinee.to_source()),
                     "consume it inside the owner's `drop`",
                 );
+            } else if !on_self
+                && !peek.ty.as_ref().is_some_and(Type::is_linear)
+                && arms.iter().any(|a| a.binding.is_some())
+            {
+                if let ExprKind::Var(n) = &scrutinee.kind {
+                    self.move_var(n, &scrutinee.span);
+                }
             }
         }
         let before = self.scopes.clone();
@@ -1070,7 +1133,14 @@ impl<'t, 'a> Pass<'t, 'a> {
                 d.variants
                     .iter()
                     .find(|v| Some(&v.name) == variant.as_ref())
-                    .and_then(|v| v.payload.clone())
+                    .and_then(|v| v.payload.as_ref())
+                    .map(|p| {
+                        if enum_subst.is_empty() {
+                            p.clone()
+                        } else {
+                            subst_ty_own(p, &enum_subst)
+                        }
+                    })
             });
             if let Some(b) = &arm.binding {
                 let own = if on_self { Ownership::View } else { Ownership::Copy };
@@ -1251,6 +1321,21 @@ impl<'t, 'a> Pass<'t, 'a> {
                             .struct_decl(&self.crate_name, &n)
                             .and_then(|d| d.fields.iter().find(|(x, _)| x == f))
                             .map(|(_, t)| t.clone()),
+                        Some(Type::Generic { name, args }) => self
+                            .table
+                            .struct_decl(&self.crate_name, &name)
+                            .and_then(|d| {
+                                let map: HashMap<String, Type> = d
+                                    .type_params
+                                    .iter()
+                                    .cloned()
+                                    .zip(args.iter().cloned())
+                                    .collect();
+                                d.fields
+                                    .iter()
+                                    .find(|(x, _)| x == f)
+                                    .map(|(_, t)| subst_ty_own(t, &map))
+                            }),
                         _ => None,
                     };
                 }

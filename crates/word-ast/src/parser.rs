@@ -3492,9 +3492,10 @@ fn reject_reserved_ident(name: &str, span: Span) -> Result<(), String> {
         || name.contains("__i_")
         || name.contains("__m_")
         || name.contains("__a_")
+        || name.contains("__g_")
     {
         return Err(format!(
-            "line {}:{}: identifier '{}' uses reserved compiler mangling marker (`__iface`/`__i_`/`__m_`/`__a_`)",
+            "line {}:{}: identifier '{}' uses reserved compiler mangling marker (`__iface`/`__i_`/`__m_`/`__a_`/`__g_`)",
             span.line, span.col, name
         ));
     }

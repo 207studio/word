@@ -366,8 +366,163 @@ impl<'a> Env<'a> {
                 Type::Array(Box::new(self.type_of(e, locals)), elems.len())
             }),
             ExprKind::ArrayRepeat(e, n) => Type::Array(Box::new(self.type_of(e, locals)), *n),
+            ExprKind::IfExpr {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let t = self.block_tail_type(then_body, locals);
+                if t != Type::Infer {
+                    t
+                } else {
+                    self.block_tail_type(else_body, locals)
+                }
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                let scr_ty = self.type_of(scrutinee, locals);
+                for arm in arms {
+                    let mut arm_locals = locals.clone();
+                    if let (Some(bind), Some(pat)) = (&arm.binding, &arm.pattern) {
+                        if let ExprKind::EnumVariant { variant, .. } = &pat.kind {
+                            let pty = self.variant_payload_type(&scr_ty, variant);
+                            arm_locals.insert(bind.clone(), pty);
+                        }
+                    }
+                    let t = self.block_tail_type(&arm.body, &arm_locals);
+                    if t != Type::Infer {
+                        return t;
+                    }
+                }
+                Type::Infer
+            }
+            ExprKind::Try(inner) => match self.expand(&self.type_of(inner, locals)) {
+                Type::Generic { name, args }
+                    if matches!(
+                        name.rsplit("::").next().unwrap_or(&name).rsplit_once("__").map_or(name.as_str(), |(_, s)| s),
+                        "Option" | "Result"
+                    ) =>
+                {
+                    args.into_iter().next().unwrap_or(Type::Infer)
+                }
+                _ => Type::Infer,
+            },
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                type_args,
+            } => {
+                let recv_ty = self.expand(&self.type_of(receiver, locals));
+                let suffix = format!("__m_{}", method);
+                let mut found: Option<Type> = None;
+                for (fname, sig) in &self.fns {
+                    if !fname.ends_with(&suffix) {
+                        continue;
+                    }
+                    let Some((pty0, _)) = sig.params.first() else {
+                        continue;
+                    };
+                    let mut map = bind(&sig.type_params, type_args);
+                    let mut probe = map.clone();
+                    unify(pty0, &recv_ty, &mut probe);
+                    let head_match = match (&recv_ty, pty0) {
+                        (Type::Struct(a), Type::Struct(b))
+                        | (Type::Enum(a), Type::Enum(b))
+                        | (Type::Generic { name: a, .. }, Type::Generic { name: b, .. }) => a == b,
+                        (a, b) if a == b => true,
+                        (_, Type::TypeParam(_)) => true,
+                        _ => false,
+                    };
+                    if !head_match {
+                        continue;
+                    }
+                    map = probe;
+                    for ((pty, _), arg) in sig.params.iter().skip(1).zip(args) {
+                        unify(pty, &self.type_of(arg, locals), &mut map);
+                    }
+                    let ret = substitute(&sig.ret, &map);
+                    if found.is_some() {
+                        return Type::Infer;
+                    }
+                    found = Some(ret);
+                }
+                found.unwrap_or(Type::Infer)
+            }
             _ => Type::Infer,
         }
+    }
+
+    fn block_tail_type(&self, body: &[Stmt], locals: &Locals) -> Type {
+        let mut local = locals.clone();
+        let len = body.len();
+        for (i, stmt) in body.iter().enumerate() {
+            if i + 1 == len {
+                if let StmtKind::Expr(e) = &stmt.kind {
+                    return self.type_of(e, &local);
+                }
+                return Type::Infer;
+            }
+            match &stmt.kind {
+                StmtKind::Let { name, ty, value, .. } => {
+                    let t = if *ty == Type::Infer {
+                        self.type_of(value, &local)
+                    } else {
+                        ty.clone()
+                    };
+                    local.insert(name.clone(), t);
+                }
+                StmtKind::LetMatch {
+                    name,
+                    ty,
+                    scrutinee,
+                    arms,
+                    ..
+                } => {
+                    let t = if *ty == Type::Infer {
+                        let scr_ty = self.type_of(scrutinee, &local);
+                        let mut res = Type::Infer;
+                        for arm in arms {
+                            let mut a_local = local.clone();
+                            if let (Some(bind), Some(pat)) = (&arm.binding, &arm.pattern) {
+                                if let ExprKind::EnumVariant { variant, .. } = &pat.kind {
+                                    let pty = self.variant_payload_type(&scr_ty, variant);
+                                    a_local.insert(bind.clone(), pty);
+                                }
+                            }
+                            let bt = self.block_tail_type(&arm.body, &a_local);
+                            if bt != Type::Infer {
+                                res = bt;
+                                break;
+                            }
+                        }
+                        res
+                    } else {
+                        ty.clone()
+                    };
+                    local.insert(name.clone(), t);
+                }
+                _ => {}
+            }
+        }
+        Type::Infer
+    }
+
+    fn variant_payload_type(&self, enum_ty: &Type, variant: &str) -> Type {
+        let (ename, targs) = match self.expand(enum_ty) {
+            Type::Enum(n) => (n, Vec::new()),
+            Type::Generic { name, args } => (name, args),
+            _ => return Type::Infer,
+        };
+        let Some(decl) = self.enums.get(ename.as_str()) else {
+            return Type::Infer;
+        };
+        let map = bind(&decl.type_params, &targs);
+        decl.variants
+            .iter()
+            .find(|v| v.name == variant)
+            .and_then(|v| v.payload.as_ref())
+            .map(|p| substitute(p, &map))
+            .unwrap_or(Type::Infer)
     }
 
     /// Checks every field step of a place chain such as `v.buf.cap`.

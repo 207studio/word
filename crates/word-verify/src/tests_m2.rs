@@ -1337,3 +1337,249 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         "E_IFACE_DUPLICATE_IMPL",
     );
 }
+
+#[test]
+fn test_m2b_gate_v4_regressions() {
+    assert_rejects(
+        r#"
+        struct D0 { x: i64 }
+        struct D1 { d: D0 }
+        struct D2 { d: D1 }
+        struct D3 { d: D2 }
+        struct D4 { d: D3 }
+        struct D5 { d: D4 }
+        struct D6 { d: D5 }
+        struct D7 { d: D6 }
+        struct D8 { d: D7 }
+        struct D9 { d: D8 }
+        struct D10 { d: D9 }
+        struct D11 { d: D10 }
+        struct D12 { d: D11 }
+        struct D13 { d: D12 }
+        struct D14 { d: D13 }
+        struct D15 { d: D14 }
+        struct D16 { d: D15 }
+        struct D17 { d: D16 }
+        fn clobber(inout b: D17) -> i64 { b.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.x = 0; ret 0; }
+        fn use_it(inout b: D17) -> i64
+            req b.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.x == 5
+            ens ret == 5
+        {
+            let _ = clobber(b);
+            ret b.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.x;
+        }
+        "#,
+        "E_POSTCOND_FAIL",
+    );
+
+    assert_rejects(
+        r#"
+        struct D0 { x: i64 }
+        struct D1 { d: D0 }
+        struct D2 { d: D1 }
+        struct D3 { d: D2 }
+        struct D4 { d: D3 }
+        struct D5 { d: D4 }
+        struct D6 { d: D5 }
+        struct D7 { d: D6 }
+        struct D8 { d: D7 }
+        struct D9 { d: D8 }
+        struct D10 { d: D9 }
+        struct D11 { d: D10 }
+        struct D12 { d: D11 }
+        struct D13 { d: D12 }
+        struct D14 { d: D13 }
+        struct D15 { d: D14 }
+        struct D16 { d: D15 }
+        struct D17 { d: D16 }
+        struct S { q: i64 }
+        pub iface M {
+            fn m(view self, inout b: D17) -> i64
+                req b.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.x == 5
+                ens b.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.x == 5;
+        }
+        impl M for S {
+            fn m(view self, inout b: D17) -> i64
+                req b.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.x == 5
+            {
+                b.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.d.x = 0;
+                ret 0;
+            }
+        }
+        "#,
+        "E_IFACE_LISKOV_ENS",
+    );
+
+    let loop_iface_mut = verify_modular_src(
+        r#"
+        pub iface Mut { fn mutate(view self, inout x: i64) -> i64; }
+        pub fn bad_loop<U: Mut>(view u: U) -> i64 ens ret == 5 {
+            let x: i64 = 5;
+            let i: i64 = 0;
+            while i < 1
+                inv i >= 0 && i <= 1
+                dec 1 - i
+            {
+                let _ = u.mutate(x);
+                i = i + 1;
+            }
+            ret x;
+        }
+        "#,
+    );
+    assert!(
+        loop_iface_mut.iter().any(|d| d.code == "E_POSTCOND_FAIL"),
+        "while loop must havoc __iface:: inout args: {:#?}",
+        loop_iface_mut
+    );
+
+    let concrete_generic_havoc = verify_modular_src(
+        r#"
+        struct Inner<T> { count: i64, val: T }
+        struct Concrete { inner: Inner<i64> }
+        pub iface MutC {
+            fn mutate(view self, inout c: Concrete) -> i64 req c.inner.count == 5;
+        }
+        pub fn bad<U: MutC>(view u: U, inout c: Concrete) -> i64
+            req c.inner.count == 5
+            ens c.inner.count == 5
+        {
+            let _ = u.mutate(c);
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        concrete_generic_havoc.iter().any(|d| d.code == "E_POSTCOND_FAIL"),
+        "Concrete.inner<i64>.count must be havoced across call: {:#?}",
+        concrete_generic_havoc
+    );
+
+    let generic_inv_break = verify_modular_src(
+        r#"
+        pub opaque struct PosBox<T> { count: i64, val: T }
+        inv count >= 0
+        struct Concrete { inner: PosBox<i64> }
+        pub fn break_inv<U>(view u: U, inout c: Concrete) -> i64 {
+            c.inner.count = -1;
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        generic_inv_break.iter().any(|d| d.code == "E_TYPE_INV"),
+        "mutating PosBox<i64>.count inside Concrete must trigger E_TYPE_INV: {:#?}",
+        generic_inv_break
+    );
+
+    let steal_field = verify_modular_src(
+        r#"
+        struct Wrap<T> { val: T }
+        pub iface Maker<T> { fn make(view self) -> Wrap<T>; }
+        pub fn steal<U: Maker<U>>(view m: U) -> i64 {
+            let w = m.make();
+            let a = w.val;
+            let b = w.val;
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        steal_field.iter().any(|d| d.code == "E_PARTIAL_MOVE"),
+        "Wrap<U>.val partial move must fail: {:#?}",
+        steal_field
+    );
+
+    let dupe_opt = verify_modular_src(
+        r#"
+        enum Opt<T> { Some(T), None }
+        pub iface OptMaker<T> { fn get(view self) -> Opt<T>; }
+        pub fn dupe_opt<U: OptMaker<U>>(view m: U) -> i64 {
+            let o = m.get();
+            match o {
+                Opt::Some(x) => {
+                    let a = x;
+                    let b = x;
+                    ret 0;
+                }
+                _ => { ret 0; }
+            }
+        }
+        "#,
+    );
+    assert!(
+        dupe_opt.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+        "Opt<U> match payload use-after-move must fail: {:#?}",
+        dupe_opt
+    );
+
+    assert_ok(
+        r#"
+        struct P { x: i64 }
+        fn take(a: P, b: i64) -> i64 ens a.x == old(a.x) && ret == a.x { ret a.x; }
+        fn take_view(view a: P, b: i64) -> i64 ens ret == a.x { ret a.x; }
+        fn bump(inout x: i64) -> i64
+            req x >= 0 && x < 100
+            ens x == old(x) + 1 && ret == x
+        { x = x + 1; ret x; }
+        fn first<T: Copy>(a: T, b: i64) -> T ens ret == a { ret a; }
+        fn check_order() -> i64 ens ret == 2 {
+            let p = P { x: 1 };
+            let r1 = take(p, if true { p.x = 9; 0 } else { 0 });
+            let q = P { x: 1 };
+            let r1v = take_view(q, if true { q.x = 9; 0 } else { 0 });
+            let y: i64 = 0;
+            let r2 = first<i64>(y, if true { bump(y) } else { 0 });
+            ret r1 + r1v + r2;
+        }
+        "#,
+    );
+
+    assert_ok(
+        r#"
+        enum Opt { Some(i64), None }
+        struct S { x: i64 }
+        impl S { fn get(view self) -> i64 ens ret == self.x { ret self.x; } }
+        impl i32 { fn tag(view self) -> i64 ens ret == 32 { ret 32; } }
+        impl i64 { fn tag(view self) -> i64 ens ret == 64 { ret 64; } }
+        struct Wrap<T> { v: T }
+        struct Bx<T> { v: T }
+        impl Bx<i64> {
+            fn mk(x: i64) -> Bx<i64> ens ret.v == x { ret Bx<i64> { v: x }; }
+        }
+        impl<T> Bx<Wrap<T>> {
+            fn wtag(view self) -> i64 ens ret == 7 { ret 7; }
+        }
+        struct Pr<A, B> { a: A, b: B }
+        impl<T> Pr<i64, T> {
+            fn conv<U>(view self, u: U) -> U ens ret == u { ret u; }
+        }
+        struct RevPr<A, B> { a: A, b: B }
+        impl<X, Y> RevPr<Y, X> {
+            fn rconv<Z>(view self, z: Z) -> Z ens ret == z { ret z; }
+        }
+        fn early_ret_ctx(cond: bool) -> Opt {
+            let x: i64 = if cond { ret .None; } else { 42 };
+            ret .Some(x);
+        }
+        fn infer_cases(c: bool, x: i32) -> i64
+            req x >= 0 && x < 100
+            ens ret == 32 + 2 + 2 + 7 + 3 + 5 + 4
+        {
+            let a = (1 + x).tag();
+            let s1 = if c { let t = S { x: 2 }; t } else { S { x: 2 } };
+            let s2 = if c { ret 55; } else { S { x: 2 } };
+            let bw = Bx<Wrap<i64>> { v: Wrap<i64> { v: 0 } };
+            let bx = Bx::<i64>::mk(3);
+            let pr = Pr<i64, i32> { a: 1, b: 2 };
+            let cv = pr.conv::<i64>(5);
+            let rp = RevPr<i32, i64> { a: 1, b: 2 };
+            let rv = rp.rconv::<i64>(4);
+            ret a + s1.get() + s2.get() + bw.wtag() + bx.v + cv + rv;
+        }
+        "#,
+    );
+
+    let bad_g = Parser::new(tokenize("struct Box__g_3ti64 { x: i64 }").unwrap()).parse_program_raw();
+    assert!(bad_g.is_err(), "reserved __g_ identifier must be rejected");
+}

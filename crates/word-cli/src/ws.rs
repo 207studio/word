@@ -436,6 +436,7 @@ fn verify_single_crate(
     let templates = pipeline::generic_templates(&rc.own_program);
     let mut modular_verified = BTreeSet::new();
     if rc.own_program.functions.iter().any(|f| !f.type_params.is_empty())
+        || rc.own_program.structs.iter().any(|s| !s.type_params.is_empty())
         || !rc.own_program.iface_impls.is_empty()
         || !rc.own_program.ifaces.is_empty()
     {
@@ -509,6 +510,14 @@ fn verify_single_crate(
                     .functions
                     .iter()
                     .any(|f| f.mono_origin.is_some() && f.name == d.function)
+                || program
+                    .structs
+                    .iter()
+                    .any(|s| s.mono_origin.is_some() && s.name == d.function)
+                || program
+                    .enums
+                    .iter()
+                    .any(|e| e.mono_origin.is_some() && e.name == d.function)
                 || program
                     .drops
                     .iter()

@@ -562,7 +562,7 @@ impl<'a> Verifier<'a> {
 
     fn infer_contract_expr_ty(
         &self,
-        crate_name: &str,
+        f: &FnDecl,
         st: &VerifyState,
         ret_ty: &Type,
         v_ty: Option<&Type>,
@@ -579,19 +579,136 @@ impl<'a> Verifier<'a> {
                 }
             }
             ExprKind::Index(arr, _) => {
-                match self.infer_contract_expr_ty(crate_name, st, ret_ty, v_ty, arr)? {
+                match self.infer_contract_expr_ty(f, st, ret_ty, v_ty, arr)? {
                     Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => Some(*e),
                     _ => None,
                 }
             }
+            ExprKind::Call { callee, args, type_args } => {
+                if callee == "old" {
+                    return args
+                        .first()
+                        .and_then(|a| self.infer_contract_expr_ty(f, st, ret_ty, v_ty, a));
+                }
+                if callee == "slice.get" {
+                    return match args
+                        .first()
+                        .and_then(|a| self.infer_contract_expr_ty(f, st, ret_ty, v_ty, a))?
+                    {
+                        Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => Some(*e),
+                        _ => None,
+                    };
+                }
+                let sig = self.resolve_call_sig(f, callee, type_args)?;
+                let map: HashMap<String, Type> = sig
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(type_args.iter().cloned())
+                    .collect();
+                Some(subst_inv_ty(&sig.ret_ty, &map))
+            }
+            ExprKind::IfExpr { then_body, else_body, .. } => {
+                let tail = |body: &[Stmt]| match body.last().map(|s| &s.kind) {
+                    Some(StmtKind::Expr(e)) => self.infer_contract_expr_ty(f, st, ret_ty, v_ty, e),
+                    _ => None,
+                };
+                tail(then_body).or_else(|| tail(else_body))
+            }
+            ExprKind::MatchExpr { arms, .. } => arms.iter().find_map(|a| {
+                if let Some(StmtKind::Expr(e)) = a.body.last().map(|s| &s.kind) {
+                    self.infer_contract_expr_ty(f, st, ret_ty, v_ty, e)
+                } else {
+                    None
+                }
+            }),
             ExprKind::FieldAccess(base, seg) => {
-                let bty = self.infer_contract_expr_ty(crate_name, st, ret_ty, v_ty, base)?;
+                let bty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, base)?;
                 let (sname, targs) = match bty {
                     Type::Struct(n) => (n, Vec::new()),
                     Type::Generic { name, args } => (name, args),
                     _ => return None,
                 };
-                let decl = self.types.struct_decl(crate_name, &sname)?;
+                let decl = self.types.struct_decl(&f.crate_name, &sname)?;
+                let map: HashMap<String, Type> = decl
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(targs.into_iter())
+                    .collect();
+                if let Some(m) = decl.models.iter().find(|m| m.name == *seg) {
+                    return Some(subst_inv_ty(&m.ty, &map));
+                }
+                decl.fields
+                    .iter()
+                    .find(|(n, _)| n == seg)
+                    .map(|(_, t)| subst_inv_ty(t, &map))
+            }
+            _ => None,
+        }
+    }
+
+    fn infer_struct_expr_ty(&self, owner: &StructDecl, expr: &Expr) -> Option<Type> {
+        match &expr.kind {
+            ExprKind::Var(root) => owner
+                .fields
+                .iter()
+                .find(|(f, _)| f == root)
+                .map(|(_, t)| t.clone()),
+            ExprKind::Index(arr, _) => match self.infer_struct_expr_ty(owner, arr)? {
+                Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => Some(*e),
+                _ => None,
+            },
+            ExprKind::Call { callee, args, type_args } => {
+                if callee == "old" {
+                    return args.first().and_then(|a| self.infer_struct_expr_ty(owner, a));
+                }
+                if callee == "slice.get" {
+                    return match args
+                        .first()
+                        .and_then(|a| self.infer_struct_expr_ty(owner, a))?
+                    {
+                        Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => Some(*e),
+                        _ => None,
+                    };
+                }
+                let sig = if !callee.contains("::") && !owner.crate_name.is_empty() {
+                    self.fn_sigs
+                        .get(&format!("{}::{}", owner.crate_name, callee))
+                        .or_else(|| self.fn_sigs.get(callee))
+                } else {
+                    self.fn_sigs.get(callee)
+                }?;
+                let map: HashMap<String, Type> = sig
+                    .type_params
+                    .iter()
+                    .cloned()
+                    .zip(type_args.iter().cloned())
+                    .collect();
+                Some(subst_inv_ty(&sig.ret_ty, &map))
+            }
+            ExprKind::IfExpr { then_body, else_body, .. } => {
+                let tail = |body: &[Stmt]| match body.last().map(|s| &s.kind) {
+                    Some(StmtKind::Expr(e)) => self.infer_struct_expr_ty(owner, e),
+                    _ => None,
+                };
+                tail(then_body).or_else(|| tail(else_body))
+            }
+            ExprKind::MatchExpr { arms, .. } => arms.iter().find_map(|a| {
+                if let Some(StmtKind::Expr(e)) = a.body.last().map(|s| &s.kind) {
+                    self.infer_struct_expr_ty(owner, e)
+                } else {
+                    None
+                }
+            }),
+            ExprKind::FieldAccess(base, seg) => {
+                let bty = self.infer_struct_expr_ty(owner, base)?;
+                let (sname, targs) = match bty {
+                    Type::Struct(n) => (n, Vec::new()),
+                    Type::Generic { name, args } => (name, args),
+                    _ => return None,
+                };
+                let decl = self.types.struct_decl(&owner.crate_name, &sname)?;
                 let map: HashMap<String, Type> = decl
                     .type_params
                     .iter()
@@ -677,7 +794,7 @@ impl<'a> Verifier<'a> {
             return;
         }
         if let ExprKind::FieldAccess(base, seg) = &expr.kind {
-            if let Some(bty) = self.infer_contract_expr_ty(&f.crate_name, st, ret_ty, v_ty, base) {
+            if let Some(bty) = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, base) {
                 let sname = match bty {
                     Type::Struct(n) | Type::Generic { name: n, .. } => Some(n),
                     _ => None,
@@ -709,7 +826,9 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
-        for c in children(expr) {
+        let mut sub = Vec::new();
+        contract_child_exprs(expr, &mut sub);
+        for c in sub {
             self.check_contract_opaque_privacy_with_v(f, st, ret_ty, v_ty, c);
         }
     }
@@ -805,17 +924,48 @@ impl<'a> Verifier<'a> {
         st.path_conds.extend(facts.into_iter().flatten().map(|(_, f)| f));
     }
 
-    /// Assumes the invariants of the value stored at `prefix` and of everything nested in it.
-    pub(crate) fn assume_invariants_at(&self, st: &mut VerifyState, prefix: &str, sname: &str, depth: usize) {
-        if depth > DEPTH_LIMIT {
+    pub(crate) fn assume_invariants_at(&self, st: &mut VerifyState, prefix: &str, sname: &str, _depth: usize) {
+        self.assume_invariants_at_generic(st, prefix, sname, &[]);
+    }
+
+    pub(crate) fn assume_invariants_at_generic(&self, st: &mut VerifyState, prefix: &str, sname: &str, type_args: &[Type]) {
+        let mut visiting = Vec::new();
+        self.assume_invariants_at_inner(st, prefix, sname, type_args, &mut visiting);
+    }
+
+    fn assume_invariants_at_inner(
+        &self,
+        st: &mut VerifyState,
+        prefix: &str,
+        sname: &str,
+        type_args: &[Type],
+        visiting: &mut Vec<String>,
+    ) {
+        let tkey = if type_args.is_empty() {
+            sname.to_string()
+        } else {
+            let args: Vec<String> = type_args.iter().map(Type::display).collect();
+            format!("{}<{}>", sname, args.join(","))
+        };
+        if visiting.contains(&tkey) {
             return;
         }
-        for (field, ty) in self.struct_fields_of(sname) {
-            if let Type::Struct(sub) = &ty {
-                self.assume_invariants_at(st, &join(prefix, &field), sub, depth + 1);
+        visiting.push(tkey);
+        if let Some(fields) = self.struct_fields_substituted(sname, type_args) {
+            for (field, ty, _) in fields {
+                match &ty {
+                    Type::Struct(sub) => {
+                        self.assume_invariants_at_inner(st, &join(prefix, &field), sub, &[], visiting);
+                    }
+                    Type::Generic { name: sub, args } => {
+                        self.assume_invariants_at_inner(st, &join(prefix, &field), sub, args, visiting);
+                    }
+                    _ => {}
+                }
             }
         }
         self.push_path_invariants(st, prefix, sname);
+        visiting.pop();
     }
 
     fn assume_invariants_in(
@@ -907,7 +1057,11 @@ impl<'a> Verifier<'a> {
         let segments: Vec<&str> = path.split('.').collect();
         for end in (1..segments.len()).rev() {
             let prefix = segments[..end].join(".");
-            if let Some(Type::Struct(sname)) = self.resolve_ssa_key_type(st, &prefix) {
+            let sname_opt = match self.resolve_ssa_key_type(st, &prefix) {
+                Some(Type::Struct(sname)) | Some(Type::Generic { name: sname, .. }) => Some(sname),
+                _ => None,
+            };
+            if let Some(sname) = sname_opt {
                 let value = |st: &VerifyState, rel: &str| Some(LinExpr::var(st.current_ssa(&join(&prefix, rel))));
                 self.prove_invariants(f, st, &sname, &value, what, span);
             }
@@ -1055,9 +1209,123 @@ impl<'a> Verifier<'a> {
             }
             return;
         }
-        for c in children(expr) {
+        if let ExprKind::FieldAccess(base, seg) = &expr.kind {
+            if let Some(bty) = self.infer_struct_expr_ty(owner, base) {
+                let sname = match bty {
+                    Type::Struct(n) | Type::Generic { name: n, .. } => Some(n),
+                    _ => None,
+                };
+                if let Some(sname) = sname {
+                    if let Some(decl) = self.types.struct_decl(&owner.crate_name, &sname) {
+                        if !decl.models.iter().any(|m| m.name == *seg)
+                            && decl.is_opaque
+                            && !decl.crate_name.is_empty()
+                            && !owner.crate_name.is_empty()
+                            && decl.crate_name != owner.crate_name
+                            && decl.fields.iter().any(|(n, _)| n == seg)
+                        {
+                            errs.push((
+                                "E_OPAQUE_FIELD_IN_CONTRACT",
+                                owner.name.clone(),
+                                owner.crate_name.clone(),
+                                expr.span,
+                                format!(
+                                    "struct `{}` contract/model accesses private field `{}` of opaque struct `{}` from crate `{}`",
+                                    owner.name, seg, decl.name, decl.crate_name
+                                ),
+                            ));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let mut sub = Vec::new();
+        contract_child_exprs(expr, &mut sub);
+        for c in sub {
             self.check_struct_expr_opaque_privacy(owner, c, errs);
         }
+    }
+}
+
+fn contract_stmt_exprs<'b>(stmts: &'b [Stmt], out: &mut Vec<&'b Expr>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Let { value, refinement, .. } => {
+                out.push(value);
+                if let Some(r) = refinement {
+                    out.push(r);
+                }
+            }
+            StmtKind::LetMatch { scrutinee, arms, refinement, .. } => {
+                out.push(scrutinee);
+                if let Some(r) = refinement {
+                    out.push(r);
+                }
+                for a in arms {
+                    if let Some(p) = &a.pattern {
+                        out.push(p);
+                    }
+                    contract_stmt_exprs(&a.body, out);
+                }
+            }
+            StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => out.push(value),
+            StmtKind::IndexAssign { index, value, .. } => {
+                out.push(index);
+                out.push(value);
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                out.push(cond);
+                contract_stmt_exprs(then_body, out);
+                contract_stmt_exprs(else_body, out);
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                out.push(scrutinee);
+                for a in arms {
+                    if let Some(p) = &a.pattern {
+                        out.push(p);
+                    }
+                    contract_stmt_exprs(&a.body, out);
+                }
+            }
+            StmtKind::While { cond, invariants, decreases, body } => {
+                out.push(cond);
+                for inv in invariants {
+                    out.push(inv);
+                }
+                if let Some(dec) = decreases {
+                    out.push(dec);
+                }
+                contract_stmt_exprs(body, out);
+            }
+            StmtKind::Return(e) | StmtKind::Expr(e) => out.push(e),
+            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        }
+    }
+}
+
+fn contract_child_exprs<'b>(expr: &'b Expr, out: &mut Vec<&'b Expr>) {
+    match &expr.kind {
+        ExprKind::IfExpr { cond, then_body, else_body } => {
+            out.push(cond);
+            contract_stmt_exprs(then_body, out);
+            contract_stmt_exprs(else_body, out);
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            out.push(scrutinee);
+            for a in arms {
+                if let Some(p) = &a.pattern {
+                    out.push(p);
+                }
+                contract_stmt_exprs(&a.body, out);
+            }
+        }
+        ExprKind::Try(inner) => out.push(inner),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            out.push(receiver);
+            out.extend(args.iter());
+        }
+        _ => out.extend(children(expr)),
     }
 }
 

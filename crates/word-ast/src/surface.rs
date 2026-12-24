@@ -12,11 +12,189 @@ struct ParamPlaceMap {
     fn_copy_scalar: HashMap<String, Vec<bool>>,
 }
 
+fn collect_non_pod_types(program: &Program) -> HashSet<String> {
+    let mut non_pod: HashSet<String> = HashSet::new();
+    for d in &program.drops {
+        non_pod.insert(d.type_name.clone());
+        non_pod.insert(strip_qualifier(&d.type_name).to_string());
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for s in &program.structs {
+            if non_pod.contains(&s.name) {
+                continue;
+            }
+            if s.fields.iter().any(|(_, ty)| !is_pod_hoistable_ty(ty, &non_pod)) {
+                non_pod.insert(s.name.clone());
+                non_pod.insert(strip_qualifier(&s.name).to_string());
+                changed = true;
+            }
+        }
+        for e in &program.enums {
+            if non_pod.contains(&e.name) {
+                continue;
+            }
+            if e.variants
+                .iter()
+                .filter_map(|v| v.payload.as_ref())
+                .any(|ty| !is_pod_hoistable_ty(ty, &non_pod))
+            {
+                non_pod.insert(e.name.clone());
+                non_pod.insert(strip_qualifier(&e.name).to_string());
+                changed = true;
+            }
+        }
+    }
+    non_pod
+}
+
+fn is_pod_hoistable_ty(ty: &Type, non_pod: &HashSet<String>) -> bool {
+    match ty {
+        Type::Bool | Type::Unit => true,
+        t if t.is_numeric() => true,
+        Type::Resource { .. } | Type::Slice(_) | Type::TypeParam(_) | Type::Infer => false,
+        Type::Array(e, _) | Type::NamedArray(e, _) => is_pod_hoistable_ty(e, non_pod),
+        Type::Struct(n) | Type::Enum(n) => {
+            !non_pod.contains(n) && !non_pod.contains(strip_qualifier(n))
+        }
+        Type::Generic { name, args } => {
+            !non_pod.contains(name)
+                && !non_pod.contains(strip_qualifier(name))
+                && args.iter().all(|a| is_pod_hoistable_ty(a, non_pod))
+        }
+        _ => false,
+    }
+}
+
+fn expr_mutates_or_passes_var(expr: &Expr, name: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Call { args, .. } => {
+            args.iter().any(|a| {
+                matches!(&a.kind, ExprKind::Var(v) if v == name)
+                    || place_root_name(a) == Some(name)
+                    || expr_mutates_or_passes_var(a, name)
+            })
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            place_root_name(receiver) == Some(name)
+                || expr_mutates_or_passes_var(receiver, name)
+                || args.iter().any(|a| {
+                    place_root_name(a) == Some(name) || expr_mutates_or_passes_var(a, name)
+                })
+        }
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+            expr_mutates_or_passes_var(l, name) || expr_mutates_or_passes_var(r, name)
+        }
+        ExprKind::UnOp(_, e)
+        | ExprKind::Cast(e, _)
+        | ExprKind::FieldAccess(e, _)
+        | ExprKind::Try(e)
+        | ExprKind::ArrayRepeat(e, _)
+        | ExprKind::ArrayRepeatConst(e, _) => expr_mutates_or_passes_var(e, name),
+        ExprKind::ArrayLit(es) => es.iter().any(|e| expr_mutates_or_passes_var(e, name)),
+        ExprKind::StructLit { fields, .. } => {
+            fields.iter().any(|(_, e)| expr_mutates_or_passes_var(e, name))
+        }
+        ExprKind::EnumVariant { payload, .. } => payload
+            .as_ref()
+            .is_some_and(|p| expr_mutates_or_passes_var(p, name)),
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_mutates_or_passes_var(cond, name)
+                || stmts_mutate_var(then_body, name)
+                || stmts_mutate_var(else_body, name)
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            expr_mutates_or_passes_var(scrutinee, name)
+                || arms.iter().any(|a| stmts_mutate_var(&a.body, name))
+        }
+        _ => false,
+    }
+}
+
+fn place_root_name(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Var(n) => Some(n.as_str()),
+        ExprKind::FieldAccess(b, _) | ExprKind::Index(b, _) => place_root_name(b),
+        _ => None,
+    }
+}
+
+fn stmts_mutate_var(stmts: &[Stmt], name: &str) -> bool {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Assign { name: t, value } => {
+                if t == name || expr_mutates_or_passes_var(value, name) {
+                    return true;
+                }
+            }
+            StmtKind::FieldAssign { target, value, .. } => {
+                if target == name || expr_mutates_or_passes_var(value, name) {
+                    return true;
+                }
+            }
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
+                if array == name
+                    || expr_mutates_or_passes_var(index, name)
+                    || expr_mutates_or_passes_var(value, name)
+                {
+                    return true;
+                }
+            }
+            StmtKind::Let { value, .. } | StmtKind::Return(value) | StmtKind::Expr(value) => {
+                if expr_mutates_or_passes_var(value, name) {
+                    return true;
+                }
+            }
+            StmtKind::LetMatch {
+                scrutinee, arms, ..
+            }
+            | StmtKind::Match { scrutinee, arms } => {
+                if expr_mutates_or_passes_var(scrutinee, name)
+                    || arms.iter().any(|a| stmts_mutate_var(&a.body, name))
+                {
+                    return true;
+                }
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                if expr_mutates_or_passes_var(cond, name)
+                    || stmts_mutate_var(then_body, name)
+                    || stmts_mutate_var(else_body, name)
+                {
+                    return true;
+                }
+            }
+            StmtKind::While { cond, body, .. } => {
+                if expr_mutates_or_passes_var(cond, name) || stmts_mutate_var(body, name) {
+                    return true;
+                }
+            }
+            StmtKind::Transition { var, .. } | StmtKind::Consume { var } => {
+                if var == name {
+                    return true;
+                }
+            }
+            StmtKind::Break => {}
+        }
+    }
+    false
+}
+
 impl ParamPlaceMap {
     fn from_program(program: &Program) -> Self {
-        let is_copy_scalar = |p: &Param| {
-            p.ownership == Ownership::Copy && (p.ty.is_numeric() || p.ty == Type::Bool)
-        };
+        let non_pod = collect_non_pod_types(program);
         let mut fn_copy_scalar: HashMap<String, Vec<bool>> = HashMap::new();
         for builtin in [
             "min",
@@ -28,8 +206,7 @@ impl ParamPlaceMap {
         ] {
             fn_copy_scalar.insert(builtin.to_string(), vec![true, true]);
         }
-        let mut record_fn = |name: &str, params: &[Param]| {
-            let flags: Vec<bool> = params.iter().map(is_copy_scalar).collect();
+        let mut record_flags = |name: &str, flags: Vec<bool>| {
             let merge = |entry: &mut Vec<bool>, next: &[bool]| {
                 if entry.len() != next.len() {
                     entry.iter_mut().for_each(|v| *v = false);
@@ -44,16 +221,52 @@ impl ParamPlaceMap {
                 .and_modify(|e| merge(e, &flags))
                 .or_insert(flags);
         };
+        let is_scalar_or_tp = |p: &Param| {
+            p.ownership == Ownership::Copy
+                && (p.ty.is_numeric()
+                    || p.ty == Type::Bool
+                    || matches!(p.ty, Type::TypeParam(_)))
+        };
         for f in &program.functions {
-            record_fn(&f.name, &f.params);
+            let flags: Vec<bool> = f
+                .params
+                .iter()
+                .map(|p| {
+                    if is_scalar_or_tp(p) {
+                        true
+                    } else if f.ret_ownership == Ownership::Copy
+                        && is_pod_hoistable_ty(&p.ty, &non_pod)
+                    {
+                        match p.ownership {
+                            Ownership::View => true,
+                            Ownership::Copy => !f.body.is_empty() && !stmts_mutate_var(&f.body, &p.name),
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                })
+                .collect();
+            record_flags(&f.name, flags);
         }
         for f in &program.extern_fns {
-            record_fn(&f.name, &f.params);
+            let flags: Vec<bool> = f.params.iter().map(is_scalar_or_tp).collect();
+            record_flags(&f.name, flags);
         }
         for iface in &program.ifaces {
             for m in &iface.methods {
                 let key = format!("__iface::{}::{}", iface.name, m.name);
-                record_fn(&key, &m.params);
+                let flags: Vec<bool> = m
+                    .params
+                    .iter()
+                    .map(|p| {
+                        is_scalar_or_tp(p)
+                            || (m.ret_ownership == Ownership::Copy
+                                && p.ownership == Ownership::View
+                                && is_pod_hoistable_ty(&p.ty, &non_pod))
+                    })
+                    .collect();
+                record_flags(&key, flags);
             }
         }
         Self { fn_copy_scalar }
@@ -578,43 +791,6 @@ impl<'a> ControlDesugar<'a> {
                     (short_body, rhs_stmts)
                 };
                 let tmp = self.fresh("sc");
-                out.push(Stmt {
-                    kind: StmtKind::LetMatch {
-                        name: tmp.clone(),
-                        ownership: Ownership::Copy,
-                        ty: Type::Bool,
-                        refinement: None,
-                        scrutinee: l,
-                        arms: bool_if_arms(then_body, else_body, span),
-                    },
-                    span,
-                });
-                Ok(Expr {
-                    kind: ExprKind::Var(tmp),
-                    span,
-                })
-            }
-            ExprKind::BinOp(op, l, r) if matches!(op, BinOp::And | BinOp::Or) && expr_has_control(&r) => {
-                let l = self.desugar_expr(*l, out)?;
-                let tmp = self.fresh("sc");
-                let mut r_stmts = Vec::new();
-                let r_val = self.desugar_expr(*r, &mut r_stmts)?;
-                r_stmts.push(Stmt {
-                    kind: StmtKind::Expr(r_val),
-                    span,
-                });
-                let short_val = vec![Stmt {
-                    kind: StmtKind::Expr(Expr {
-                        kind: ExprKind::Bool(op == BinOp::Or),
-                        span,
-                    }),
-                    span,
-                }];
-                let (then_body, else_body) = if op == BinOp::And {
-                    (r_stmts, short_val)
-                } else {
-                    (short_val, r_stmts)
-                };
                 out.push(Stmt {
                     kind: StmtKind::LetMatch {
                         name: tmp.clone(),
@@ -1159,7 +1335,8 @@ impl SurfaceResolver {
             };
             fn_sigs.insert(f.name.clone(), sig);
             if let (Some(ref owner), Some(ref mname)) = (&f.method_of, &f.method_name) {
-                let is_partial_pat = owner.contains('<') && !f.type_params.is_empty();
+                let is_partial_pat =
+                    (owner.contains('<') || owner.starts_with('[')) && !f.type_params.is_empty();
                 if is_partial_pat {
                     pattern_methods.push((
                         owner.clone(),
@@ -1225,10 +1402,10 @@ impl SurfaceResolver {
                 env.insert(fname.clone(), fty.clone());
             }
             for inv in &mut s.invariants {
-                self.resolve_expr(inv, Some(&Type::Bool), &env, &no_bounds, &s.crate_name)?;
+                self.resolve_expr(inv, Some(&Type::Bool), &Type::Bool, &env, &no_bounds, &s.crate_name)?;
             }
             for m in &mut s.models {
-                self.resolve_expr(&mut m.expr, Some(&m.ty), &env, &no_bounds, &s.crate_name)?;
+                self.resolve_expr(&mut m.expr, Some(&m.ty), &m.ty, &env, &no_bounds, &s.crate_name)?;
             }
         }
         for f in &mut program.functions {
@@ -1238,19 +1415,19 @@ impl SurfaceResolver {
             }
             let bounds_map: HashMap<String, Vec<TypeBound>> = f.type_bounds.iter().cloned().collect();
             for r in &mut f.requires {
-                self.resolve_expr(r, Some(&Type::Bool), &env, &bounds_map, &f.crate_name)?;
+                self.resolve_expr(r, Some(&Type::Bool), &f.ret_ty, &env, &bounds_map, &f.crate_name)?;
             }
             let mut ens_env = env.clone();
             ens_env.insert("ret".to_string(), f.ret_ty.clone());
             ens_env.insert("v".to_string(), f.ret_ty.clone());
             for e in &mut f.ensures {
-                self.resolve_expr(e, Some(&Type::Bool), &ens_env, &bounds_map, &f.crate_name)?;
+                self.resolve_expr(e, Some(&Type::Bool), &f.ret_ty, &ens_env, &bounds_map, &f.crate_name)?;
             }
             if let Some(ref mut rr) = f.ret_refinement {
-                self.resolve_expr(rr, Some(&Type::Bool), &ens_env, &bounds_map, &f.crate_name)?;
+                self.resolve_expr(rr, Some(&Type::Bool), &f.ret_ty, &ens_env, &bounds_map, &f.crate_name)?;
             }
             if let Some(ref mut dec) = f.decreases {
-                self.resolve_expr(dec, None, &env, &bounds_map, &f.crate_name)?;
+                self.resolve_expr(dec, None, &f.ret_ty, &env, &bounds_map, &f.crate_name)?;
             }
             self.resolve_stmts(&mut f.body, &mut env, &bounds_map, &f.ret_ty, &f.crate_name)?;
         }
@@ -1301,7 +1478,7 @@ impl SurfaceResolver {
                 ..
             } => {
                 let expected = if *ty == Type::Infer { None } else { Some(&*ty) };
-                self.resolve_expr(value, expected, env, bounds, crate_name)?;
+                self.resolve_expr(value, expected, ret_ty, env, bounds, crate_name)?;
                 let resolved_ty = if *ty == Type::Infer {
                     self.infer_expr_ty(value, env).unwrap_or(Type::Infer)
                 } else {
@@ -1309,7 +1486,7 @@ impl SurfaceResolver {
                 };
                 env.insert(name.clone(), resolved_ty);
                 if let Some(ref mut r) = refinement {
-                    self.resolve_expr(r, Some(&Type::Bool), env, bounds, crate_name)?;
+                    self.resolve_expr(r, Some(&Type::Bool), ret_ty, env, bounds, crate_name)?;
                 }
             }
             StmtKind::LetMatch {
@@ -1320,14 +1497,14 @@ impl SurfaceResolver {
                 arms,
                 ..
             } => {
-                self.resolve_expr(scrutinee, None, env, bounds, crate_name)?;
+                self.resolve_expr(scrutinee, None, ret_ty, env, bounds, crate_name)?;
                 let scr_ty = self.infer_expr_ty(scrutinee, env);
                 let expected_arm = if *ty == Type::Infer { None } else { Some(ty.clone()) };
                 let mut inferred_arm_ty: Option<Type> = None;
                 for arm in arms {
                     let mut arm_env = env.clone();
                     if let Some(ref mut pat) = arm.pattern {
-                        self.resolve_expr(pat, scr_ty.as_ref(), &arm_env, bounds, crate_name)?;
+                        self.resolve_expr(pat, scr_ty.as_ref(), ret_ty, &arm_env, bounds, crate_name)?;
                         if let Some(ref bname) = arm.binding {
                             if let Some(pty) = self.pattern_payload_ty(pat, scr_ty.as_ref()) {
                                 arm_env.insert(bname.clone(), pty);
@@ -1357,12 +1534,12 @@ impl SurfaceResolver {
                 };
                 env.insert(name.clone(), final_ty);
                 if let Some(ref mut r) = refinement {
-                    self.resolve_expr(r, Some(&Type::Bool), env, bounds, crate_name)?;
+                    self.resolve_expr(r, Some(&Type::Bool), ret_ty, env, bounds, crate_name)?;
                 }
             }
             StmtKind::Assign { name, value } => {
                 let expected = env.get(name).cloned();
-                self.resolve_expr(value, expected.as_ref(), env, bounds, crate_name)?;
+                self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
             }
             StmtKind::FieldAssign {
                 target,
@@ -1370,35 +1547,35 @@ impl SurfaceResolver {
                 value,
             } => {
                 let expected = self.lookup_field_chain_ty(env.get(target), fields);
-                self.resolve_expr(value, expected.as_ref(), env, bounds, crate_name)?;
+                self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
             }
             StmtKind::IndexAssign {
                 array,
                 index,
                 value,
             } => {
-                self.resolve_expr(index, None, env, bounds, crate_name)?;
+                self.resolve_expr(index, None, ret_ty, env, bounds, crate_name)?;
                 let expected = env.get(array).and_then(elem_ty);
-                self.resolve_expr(value, expected.as_ref(), env, bounds, crate_name)?;
+                self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
             }
             StmtKind::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                self.resolve_expr(cond, Some(&Type::Bool), env, bounds, crate_name)?;
+                self.resolve_expr(cond, Some(&Type::Bool), ret_ty, env, bounds, crate_name)?;
                 let mut t_env = env.clone();
                 self.resolve_stmts(then_body, &mut t_env, bounds, ret_ty, crate_name)?;
                 let mut e_env = env.clone();
                 self.resolve_stmts(else_body, &mut e_env, bounds, ret_ty, crate_name)?;
             }
             StmtKind::Match { scrutinee, arms } => {
-                self.resolve_expr(scrutinee, None, env, bounds, crate_name)?;
+                self.resolve_expr(scrutinee, None, ret_ty, env, bounds, crate_name)?;
                 let scr_ty = self.infer_expr_ty(scrutinee, env);
                 for arm in arms {
                     let mut arm_env = env.clone();
                     if let Some(ref mut pat) = arm.pattern {
-                        self.resolve_expr(pat, scr_ty.as_ref(), &arm_env, bounds, crate_name)?;
+                        self.resolve_expr(pat, scr_ty.as_ref(), ret_ty, &arm_env, bounds, crate_name)?;
                         if let Some(ref bname) = arm.binding {
                             if let Some(pty) = self.pattern_payload_ty(pat, scr_ty.as_ref()) {
                                 arm_env.insert(bname.clone(), pty);
@@ -1414,21 +1591,21 @@ impl SurfaceResolver {
                 decreases,
                 body,
             } => {
-                self.resolve_expr(cond, Some(&Type::Bool), env, bounds, crate_name)?;
+                self.resolve_expr(cond, Some(&Type::Bool), ret_ty, env, bounds, crate_name)?;
                 for inv in invariants {
-                    self.resolve_expr(inv, Some(&Type::Bool), env, bounds, crate_name)?;
+                    self.resolve_expr(inv, Some(&Type::Bool), ret_ty, env, bounds, crate_name)?;
                 }
                 if let Some(ref mut dec) = decreases {
-                    self.resolve_expr(dec, None, env, bounds, crate_name)?;
+                    self.resolve_expr(dec, None, ret_ty, env, bounds, crate_name)?;
                 }
                 let mut b_env = env.clone();
                 self.resolve_stmts(body, &mut b_env, bounds, ret_ty, crate_name)?;
             }
             StmtKind::Return(expr) => {
-                self.resolve_expr(expr, Some(ret_ty), env, bounds, crate_name)?;
+                self.resolve_expr(expr, Some(ret_ty), ret_ty, env, bounds, crate_name)?;
             }
             StmtKind::Expr(expr) => {
-                self.resolve_expr(expr, None, env, bounds, crate_name)?;
+                self.resolve_expr(expr, None, ret_ty, env, bounds, crate_name)?;
             }
             StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
         }
@@ -1448,7 +1625,7 @@ impl SurfaceResolver {
         for (i, stmt) in body.iter_mut().enumerate() {
             if i + 1 == len {
                 if let StmtKind::Expr(e) = &mut stmt.kind {
-                    self.resolve_expr(e, expected_val, env, bounds, crate_name)?;
+                    self.resolve_expr(e, expected_val, ret_ty, env, bounds, crate_name)?;
                     continue;
                 }
             }
@@ -1461,6 +1638,7 @@ impl SurfaceResolver {
         &self,
         expr: &mut Expr,
         expected: Option<&Type>,
+        fn_ret_ty: &Type,
         env: &HashMap<String, Type>,
         bounds: &HashMap<String, Vec<TypeBound>>,
         crate_name: &str,
@@ -1473,7 +1651,7 @@ impl SurfaceResolver {
                 args,
                 type_args,
             } => {
-                self.resolve_expr(receiver, None, env, bounds, crate_name)?;
+                self.resolve_expr(receiver, None, fn_ret_ty, env, bounds, crate_name)?;
                 let recv_ty = self.infer_expr_ty(receiver, env);
                 if let Some(Type::TypeParam(ref tp_name)) = recv_ty {
                     if let Some((iface_decl, iface_args, method_decl)) =
@@ -1489,7 +1667,7 @@ impl SurfaceResolver {
                                 .params
                                 .get(i + 1)
                                 .map(|p| substitute_type(&p.ty, &subst));
-                            self.resolve_expr(a, exp.as_ref(), env, bounds, crate_name)?;
+                            self.resolve_expr(a, exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                         }
                         let r = std::mem::replace(
                             receiver.as_mut(),
@@ -1573,7 +1751,7 @@ impl SurfaceResolver {
                         .as_ref()
                         .and_then(|ps| ps.get(i + 1))
                         .map(|t| substitute_type(t, &subst));
-                    self.resolve_expr(a, exp.as_ref(), env, bounds, crate_name)?;
+                    self.resolve_expr(a, exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                 }
                 let r = std::mem::replace(
                     receiver.as_mut(),
@@ -1587,10 +1765,26 @@ impl SurfaceResolver {
                 call_args.append(args);
                 let mut call_targs = Vec::new();
                 if !type_args.is_empty() {
-                    if let Some(Type::Generic { args: r_args, .. }) = &recv_ty {
-                        call_targs.extend(r_args.iter().cloned());
+                    if let Some(sig) = self.fn_sigs.get(&callee) {
+                        let resolved: Option<Vec<Type>> = sig
+                            .type_params
+                            .iter()
+                            .map(|tp| subst.get(tp).cloned())
+                            .collect();
+                        if let Some(ordered) = resolved {
+                            call_targs = ordered;
+                        } else {
+                            if let Some(Type::Generic { args: r_args, .. }) = &recv_ty {
+                                call_targs.extend(r_args.iter().cloned());
+                            }
+                            call_targs.append(type_args);
+                        }
+                    } else {
+                        if let Some(Type::Generic { args: r_args, .. }) = &recv_ty {
+                            call_targs.extend(r_args.iter().cloned());
+                        }
+                        call_targs.append(type_args);
                     }
-                    call_targs.append(type_args);
                 }
                 expr.kind = ExprKind::Call {
                     callee,
@@ -1604,7 +1798,17 @@ impl SurfaceResolver {
                 type_args,
             } => {
                 if let Some((type_part, method_part)) = callee.rsplit_once("::") {
-                    if let Some(resolved) = self.lookup_associated(type_part, method_part) {
+                    if !type_args.is_empty() {
+                        if let Some((resolved, rem_targs)) =
+                            self.lookup_specialized_associated(type_part, type_args, method_part)
+                        {
+                            *callee = resolved;
+                            *type_args = rem_targs;
+                        } else if let Some(resolved) = self.lookup_associated(type_part, method_part)
+                        {
+                            *callee = resolved;
+                        }
+                    } else if let Some(resolved) = self.lookup_associated(type_part, method_part) {
                         *callee = resolved;
                     }
                 }
@@ -1625,7 +1829,7 @@ impl SurfaceResolver {
                             substitute_type(t, &subst)
                         }
                     });
-                    self.resolve_expr(a, exp.as_ref(), env, bounds, crate_name)?;
+                    self.resolve_expr(a, exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                 }
             }
             ExprKind::EnumVariant {
@@ -1657,44 +1861,44 @@ impl SurfaceResolver {
                 }
                 if let Some(p) = payload {
                     let p_exp = self.variant_payload_ty(enum_name, variant, type_args, expected);
-                    self.resolve_expr(p, p_exp.as_ref(), env, bounds, crate_name)?;
+                    self.resolve_expr(p, p_exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                 }
             }
             ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), l, r) => {
                 let l_contextual = matches!(&l.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
                 let r_contextual = matches!(&r.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
                 if l_contextual && !r_contextual {
-                    self.resolve_expr(r, None, env, bounds, crate_name)?;
+                    self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
                     let r_ty = self.infer_expr_ty(r, env);
-                    self.resolve_expr(l, r_ty.as_ref(), env, bounds, crate_name)?;
+                    self.resolve_expr(l, r_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                 } else if r_contextual && !l_contextual {
-                    self.resolve_expr(l, None, env, bounds, crate_name)?;
+                    self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
                     let l_ty = self.infer_expr_ty(l, env);
-                    self.resolve_expr(r, l_ty.as_ref(), env, bounds, crate_name)?;
+                    self.resolve_expr(r, l_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                 } else {
                     let _ = op;
-                    self.resolve_expr(l, None, env, bounds, crate_name)?;
-                    self.resolve_expr(r, None, env, bounds, crate_name)?;
+                    self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
+                    self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
                 }
             }
             ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
-                self.resolve_expr(l, None, env, bounds, crate_name)?;
-                self.resolve_expr(r, None, env, bounds, crate_name)?;
+                self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
+                self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
             }
             ExprKind::UnOp(_, inner)
             | ExprKind::Cast(inner, _)
             | ExprKind::FieldAccess(inner, _) => {
-                self.resolve_expr(inner, None, env, bounds, crate_name)?;
+                self.resolve_expr(inner, None, fn_ret_ty, env, bounds, crate_name)?;
             }
             ExprKind::ArrayLit(elems) => {
                 let el_exp = expected.and_then(elem_ty);
                 for e in elems {
-                    self.resolve_expr(e, el_exp.as_ref(), env, bounds, crate_name)?;
+                    self.resolve_expr(e, el_exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                 }
             }
             ExprKind::ArrayRepeat(v, _) | ExprKind::ArrayRepeatConst(v, _) => {
                 let el_exp = expected.and_then(elem_ty);
-                self.resolve_expr(v, el_exp.as_ref(), env, bounds, crate_name)?;
+                self.resolve_expr(v, el_exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
             }
             ExprKind::StructLit {
                 name,
@@ -1722,7 +1926,7 @@ impl SurfaceResolver {
                             .find(|(k, _)| k == fname)
                             .map(|(_, t)| substitute_type(t, &subst))
                     });
-                    self.resolve_expr(val, fexp.as_ref(), env, bounds, crate_name)?;
+                    self.resolve_expr(val, fexp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                 }
             }
             ExprKind::Int(_)
@@ -1733,25 +1937,39 @@ impl SurfaceResolver {
             | ExprKind::Var(_)
             | ExprKind::NewResource { .. } => {}
             ExprKind::Try(inner) => {
-                self.resolve_expr(inner, None, env, bounds, crate_name)?;
+                self.resolve_expr(inner, None, fn_ret_ty, env, bounds, crate_name)?;
             }
             ExprKind::IfExpr {
                 cond,
                 then_body,
                 else_body,
             } => {
-                self.resolve_expr(cond, Some(&Type::Bool), env, bounds, crate_name)?;
+                self.resolve_expr(cond, Some(&Type::Bool), fn_ret_ty, env, bounds, crate_name)?;
                 let mut env_then = env.clone();
-                self.resolve_stmts_with_tail(then_body, expected, &mut env_then, bounds, crate_name)?;
+                self.resolve_match_arm_body(
+                    then_body,
+                    &mut env_then,
+                    bounds,
+                    expected,
+                    fn_ret_ty,
+                    crate_name,
+                )?;
                 let mut env_else = env.clone();
-                self.resolve_stmts_with_tail(else_body, expected, &mut env_else, bounds, crate_name)?;
+                self.resolve_match_arm_body(
+                    else_body,
+                    &mut env_else,
+                    bounds,
+                    expected,
+                    fn_ret_ty,
+                    crate_name,
+                )?;
             }
             ExprKind::MatchExpr { scrutinee, arms } => {
-                self.resolve_expr(scrutinee, None, env, bounds, crate_name)?;
+                self.resolve_expr(scrutinee, None, fn_ret_ty, env, bounds, crate_name)?;
                 let scr_ty = self.infer_expr_ty(scrutinee, env);
                 for arm in arms {
                     if let Some(pat) = &mut arm.pattern {
-                        self.resolve_expr(pat, scr_ty.as_ref(), env, bounds, crate_name)?;
+                        self.resolve_expr(pat, scr_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                     }
                     let mut arm_env = env.clone();
                     if let (Some(bind), Some(pat)) = (&arm.binding, &arm.pattern) {
@@ -1759,11 +1977,12 @@ impl SurfaceResolver {
                             arm_env.insert(bind.clone(), pty);
                         }
                     }
-                    self.resolve_stmts_with_tail(
+                    self.resolve_match_arm_body(
                         &mut arm.body,
-                        expected,
                         &mut arm_env,
                         bounds,
+                        expected,
+                        fn_ret_ty,
                         crate_name,
                     )?;
                 }
@@ -1795,6 +2014,76 @@ impl SurfaceResolver {
             };
             if let Some(m) = iface.methods.iter().find(|m| m.name == method) {
                 return Some((iface, b.args.clone(), m));
+            }
+        }
+        None
+    }
+
+    fn lookup_specialized_associated(
+        &self,
+        type_part: &str,
+        type_args: &[Type],
+        method_part: &str,
+    ) -> Option<(String, Vec<Type>)> {
+        let arg_disps: Vec<String> = type_args.iter().map(Type::display).collect();
+        let owner_cand = format!("{}<{}>", type_part, arg_disps.join(", "));
+        let mangled_cand = format!("{}<{}>", type_part.replace("::", "__"), arg_disps.join(", "));
+        for cand in [&owner_cand, &mangled_cand] {
+            if let Some(ms) = self.methods.get(&(cand.clone(), method_part.to_string())) {
+                if ms.len() == 1 {
+                    let fname = ms[0].clone();
+                    let keep = self
+                        .fn_sigs
+                        .get(&fname)
+                        .map(|s| s.type_params.len())
+                        .unwrap_or(0);
+                    let rem = if keep == 0 {
+                        Vec::new()
+                    } else if keep == type_args.len() {
+                        type_args.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    return Some((fname, rem));
+                }
+            }
+            let mut pat_matches = Vec::new();
+            for (pat_owner, mname, tps, fname) in &self.pattern_methods {
+                if mname == method_part && match_owner_pattern(pat_owner, cand, tps) {
+                    if !pat_matches.contains(fname) {
+                        pat_matches.push(fname.clone());
+                    }
+                }
+            }
+            if pat_matches.len() == 1 {
+                let fname = pat_matches.remove(0);
+                let mut rem = Vec::new();
+                if let Some(sig) = self.fn_sigs.get(&fname) {
+                    if let Some((_, _, tps, _)) = self
+                        .pattern_methods
+                        .iter()
+                        .find(|(_, mname, _, fn_n)| mname == method_part && fn_n == &fname)
+                    {
+                        let mut bmap = HashMap::new();
+                        if let Some((pat_owner, _, _, _)) = self
+                            .pattern_methods
+                            .iter()
+                            .find(|(_, mname, _, fn_n)| mname == method_part && fn_n == &fname)
+                        {
+                            let _ = match_owner_pattern_bindings(pat_owner, cand, tps, &mut bmap);
+                        }
+                        if sig.type_params.len() == bmap.len() {
+                            for tp in &sig.type_params {
+                                if let Some(v) = bmap.get(tp) {
+                                    if let Some(t) = type_args.iter().find(|ta| ta.display() == *v) {
+                                        rem.push(t.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Some((fname, rem));
             }
         }
         None
@@ -1880,33 +2169,6 @@ impl SurfaceResolver {
         Ok(None)
     }
 
-    fn resolve_stmts_with_tail(
-        &self,
-        stmts: &mut [Stmt],
-        tail_expected: Option<&Type>,
-        env: &mut HashMap<String, Type>,
-        bounds: &HashMap<String, Vec<TypeBound>>,
-        crate_name: &str,
-    ) -> Result<(), String> {
-        let len = stmts.len();
-        for (idx, stmt) in stmts.iter_mut().enumerate() {
-            if idx + 1 == len {
-                if let StmtKind::Expr(ref mut e) = stmt.kind {
-                    self.resolve_expr(e, tail_expected, env, bounds, crate_name)?;
-                    continue;
-                }
-            }
-            self.resolve_stmt(
-                stmt,
-                env,
-                bounds,
-                tail_expected.unwrap_or(&Type::Unit),
-                crate_name,
-            )?;
-        }
-        Ok(())
-    }
-
     fn callee_param_subst(
         &self,
         callee: &str,
@@ -1917,13 +2179,16 @@ impl SurfaceResolver {
         let Some(sig) = self.fn_sigs.get(callee) else {
             return subst;
         };
-        let mut all_targs = Vec::new();
-        if let Some(Type::Generic { args, .. }) = recv_ty {
-            all_targs.extend(args.iter().cloned());
+        if let (Some(self_param_ty), Some(rty)) = (sig.param_tys.first(), recv_ty) {
+            unify_type_params(self_param_ty, rty, &mut subst);
         }
-        all_targs.extend(method_targs.iter().cloned());
-        for (tp, ta) in sig.type_params.iter().zip(all_targs.iter()) {
-            subst.insert(tp.clone(), ta.clone());
+        let mut m_iter = method_targs.iter();
+        for tp in &sig.type_params {
+            if !subst.contains_key(tp) {
+                if let Some(ta) = m_iter.next() {
+                    subst.insert(tp.clone(), ta.clone());
+                }
+            }
         }
         subst
     }
@@ -2025,7 +2290,7 @@ impl SurfaceResolver {
             ExprKind::Cast(_, ty) => Some(ty.clone()),
             ExprKind::UnOp(UnOp::Not, _) => Some(Type::Bool),
             ExprKind::UnOp(UnOp::Neg, e) => self.infer_expr_ty(e, env),
-            ExprKind::BinOp(op, l, _) => match op {
+            ExprKind::BinOp(op, l, r) => match op {
                 BinOp::Eq
                 | BinOp::Ne
                 | BinOp::Lt
@@ -2034,7 +2299,24 @@ impl SurfaceResolver {
                 | BinOp::Ge
                 | BinOp::And
                 | BinOp::Or => Some(Type::Bool),
-                _ => self.infer_expr_ty(l, env),
+                _ => {
+                    let l_is_int_lit = matches!(&l.kind, ExprKind::Int(_))
+                        || matches!(&l.kind, ExprKind::UnOp(UnOp::Neg, inner) if matches!(&inner.kind, ExprKind::Int(_)));
+                    let l_is_float_lit = matches!(&l.kind, ExprKind::Float(_))
+                        || matches!(&l.kind, ExprKind::UnOp(UnOp::Neg, inner) if matches!(&inner.kind, ExprKind::Float(_)));
+                    let r_ty = self.infer_expr_ty(r, env);
+                    if l_is_int_lit {
+                        if let Some(rt) = r_ty.as_ref().filter(|t| t.is_integer()) {
+                            return Some(rt.clone());
+                        }
+                    }
+                    if l_is_float_lit {
+                        if let Some(rt) = r_ty.as_ref().filter(|t| t.is_float()) {
+                            return Some(rt.clone());
+                        }
+                    }
+                    self.infer_expr_ty(l, env).or(r_ty)
+                }
             },
             ExprKind::Index(a, _) => self.infer_expr_ty(a, env).and_then(|t| elem_ty(&t)),
             ExprKind::FieldAccess(base, field) => {
@@ -2115,28 +2397,25 @@ impl SurfaceResolver {
                 }
                 Some(substitute_type(&sig.ret_ty, &subst))
             }
-            ExprKind::IfExpr { then_body, .. } => {
-                if let Some(Stmt {
-                    kind: StmtKind::Expr(e),
-                    ..
-                }) = then_body.last()
-                {
-                    self.infer_expr_ty(e, env)
-                } else {
-                    None
-                }
+            ExprKind::IfExpr {
+                then_body,
+                else_body,
+                ..
+            } => self
+                .infer_block_tail_ty(then_body, env)
+                .or_else(|| self.infer_block_tail_ty(else_body, env)),
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                let scr_ty = self.infer_expr_ty(scrutinee, env);
+                arms.iter().find_map(|a| {
+                    let mut arm_env = env.clone();
+                    if let (Some(bind), Some(pat)) = (&a.binding, &a.pattern) {
+                        if let Some(pty) = self.pattern_payload_ty(pat, scr_ty.as_ref()) {
+                            arm_env.insert(bind.clone(), pty);
+                        }
+                    }
+                    self.infer_block_tail_ty(&a.body, &arm_env)
+                })
             }
-            ExprKind::MatchExpr { arms, .. } => arms.iter().find_map(|a| {
-                if let Some(Stmt {
-                    kind: StmtKind::Expr(e),
-                    ..
-                }) = a.body.last()
-                {
-                    self.infer_expr_ty(e, env)
-                } else {
-                    None
-                }
-            }),
             ExprKind::Try(inner) => match self.infer_expr_ty(inner, env) {
                 Some(Type::Generic { name, args })
                     if matches!(strip_qualifier(&name), "Option" | "Result") =>
@@ -2148,46 +2427,128 @@ impl SurfaceResolver {
             _ => None,
         }
     }
+
+    fn infer_block_tail_ty(&self, body: &[Stmt], env: &HashMap<String, Type>) -> Option<Type> {
+        let mut local_env = env.clone();
+        let len = body.len();
+        for (idx, stmt) in body.iter().enumerate() {
+            if idx + 1 == len {
+                if let StmtKind::Expr(e) = &stmt.kind {
+                    return self.infer_expr_ty(e, &local_env);
+                }
+                return None;
+            }
+            match &stmt.kind {
+                StmtKind::Let { name, ty, value, .. } => {
+                    let t = if *ty == Type::Infer {
+                        self.infer_expr_ty(value, &local_env).unwrap_or(Type::Infer)
+                    } else {
+                        ty.clone()
+                    };
+                    local_env.insert(name.clone(), t);
+                }
+                StmtKind::LetMatch {
+                    name,
+                    ty,
+                    scrutinee,
+                    arms,
+                    ..
+                } => {
+                    let t = if *ty == Type::Infer {
+                        let scr_ty = self.infer_expr_ty(scrutinee, &local_env);
+                        arms.iter()
+                            .find_map(|a| {
+                                let mut a_env = local_env.clone();
+                                if let (Some(bind), Some(pat)) = (&a.binding, &a.pattern) {
+                                    if let Some(pty) =
+                                        self.pattern_payload_ty(pat, scr_ty.as_ref())
+                                    {
+                                        a_env.insert(bind.clone(), pty);
+                                    }
+                                }
+                                self.infer_block_tail_ty(&a.body, &a_env)
+                            })
+                            .unwrap_or(Type::Infer)
+                    } else {
+                        ty.clone()
+                    };
+                    local_env.insert(name.clone(), t);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
 }
 
 fn match_owner_pattern(pat: &str, actual: &str, tps: &[String]) -> bool {
-    let Some((phead, prest)) = pat.split_once('<') else {
-        return pat == actual;
-    };
-    let Some((ahead, arest)) = actual.split_once('<') else {
-        return false;
-    };
-    if phead != ahead {
-        return false;
+    let mut bindings = HashMap::new();
+    match_owner_pattern_bindings(pat, actual, tps, &mut bindings)
+}
+
+fn match_owner_pattern_bindings(
+    pat: &str,
+    actual: &str,
+    tps: &[String],
+    bindings: &mut HashMap<String, String>,
+) -> bool {
+    let pat = pat.trim();
+    let actual = actual.trim();
+    if tps.iter().any(|tp| tp == pat) {
+        if let Some(prev) = bindings.get(pat) {
+            return prev == actual;
+        }
+        bindings.insert(pat.to_string(), actual.to_string());
+        return true;
     }
-    let Some(pinner) = prest.strip_suffix('>') else {
-        return false;
-    };
-    let Some(ainner) = arest.strip_suffix('>') else {
-        return false;
-    };
-    let pargs = split_top_level_commas(pinner);
-    let aargs = split_top_level_commas(ainner);
-    if pargs.len() != aargs.len() {
-        return false;
-    }
-    let mut bindings: HashMap<String, String> = HashMap::new();
-    for (pa, aa) in pargs.into_iter().zip(aargs) {
-        let pa = pa.trim();
-        let aa = aa.trim();
-        if tps.iter().any(|tp| tp == pa) {
-            if let Some(prev) = bindings.get(pa) {
-                if prev != aa {
-                    return false;
-                }
-            } else {
-                bindings.insert(pa.to_string(), aa.to_string());
+    if let (Some(p_in), Some(a_in)) = (
+        pat.strip_prefix('[').and_then(|s| s.strip_suffix(']')),
+        actual.strip_prefix('[').and_then(|s| s.strip_suffix(']')),
+    ) {
+        let p_semi = split_top_level_semi(p_in);
+        let a_semi = split_top_level_semi(a_in);
+        return match (p_semi, a_semi) {
+            (Some((pe, pn)), Some((ae, an))) => {
+                pn.trim() == an.trim() && match_owner_pattern_bindings(pe, ae, tps, bindings)
             }
-        } else if pa != aa {
+            (None, None) => match_owner_pattern_bindings(p_in, a_in, tps, bindings),
+            _ => false,
+        };
+    }
+    if let (Some((phead, prest)), Some((ahead, arest))) =
+        (pat.split_once('<'), actual.split_once('<'))
+    {
+        if phead.trim() != ahead.trim() {
             return false;
         }
+        let (Some(pinner), Some(ainner)) = (prest.strip_suffix('>'), arest.strip_suffix('>'))
+        else {
+            return false;
+        };
+        let pargs = split_top_level_commas(pinner);
+        let aargs = split_top_level_commas(ainner);
+        if pargs.len() != aargs.len() {
+            return false;
+        }
+        return pargs
+            .into_iter()
+            .zip(aargs)
+            .all(|(pa, aa)| match_owner_pattern_bindings(pa, aa, tps, bindings));
     }
-    true
+    pat == actual
+}
+
+fn split_top_level_semi(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '<' | '[' => depth += 1,
+            '>' | ']' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => return Some((&s[..i], &s[i + 1..])),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {

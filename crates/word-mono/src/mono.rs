@@ -674,10 +674,24 @@ impl<'a> Mono<'a> {
                 Type::Array(pe, pn) if pn == cn => {
                     self.match_type_pattern(pe, ce, imp_crate, imp_tps, bindings)
                 }
+                Type::NamedArray(pe, pn)
+                    if self.const_ints.get(pn).copied() == Some(*cn as i64) =>
+                {
+                    self.match_type_pattern(pe, ce, imp_crate, imp_tps, bindings)
+                }
                 _ => false,
             },
             Type::NamedArray(ce, cn) => match pattern {
-                Type::NamedArray(pe, pn) if pn == cn => {
+                Type::NamedArray(pe, pn)
+                    if pn == cn
+                        || (self.const_ints.get(pn).is_some()
+                            && self.const_ints.get(pn) == self.const_ints.get(cn)) =>
+                {
+                    self.match_type_pattern(pe, ce, imp_crate, imp_tps, bindings)
+                }
+                Type::Array(pe, pn)
+                    if self.const_ints.get(cn).copied() == Some(*pn as i64) =>
+                {
                     self.match_type_pattern(pe, ce, imp_crate, imp_tps, bindings)
                 }
                 _ => false,

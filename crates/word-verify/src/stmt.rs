@@ -66,6 +66,9 @@ impl<'a> Verifier<'a> {
                 Type::Struct(sname) => {
                     self.register_struct_fields_ssa(&mut st, &p.name, sname, 0);
                 }
+                Type::Generic { name: sname, args } if self.structs.contains_key(sname) => {
+                    self.register_struct_fields_ssa_generic(&mut st, &p.name, sname, args, 0);
+                }
                 Type::Resource { name, state } => {
                     if let Some(valid_states) = self.resource_states.get(name) {
                         if !valid_states.contains(state) {
@@ -532,8 +535,8 @@ impl<'a> Verifier<'a> {
                     }
                     ns.clone()
                 }
-                ExprKind::Call { callee, .. } => {
-                    if let Some(sig) = self.resolve_callee_sig(f, callee) {
+                ExprKind::Call { callee, type_args, .. } => {
+                    if let Some(sig) = self.resolve_call_sig(f, callee, type_args) {
                         if let Type::Resource { state: rs, .. } = &sig.ret_ty {
                             rs.clone()
                         } else {
@@ -700,7 +703,7 @@ impl<'a> Verifier<'a> {
                             _ => None,
                         },
                         ExprKind::EnumVariant { enum_name, .. } => Some(enum_name.clone()),
-                        ExprKind::Call { callee, .. } => match self.resolve_callee_sig(f, callee).map(|s| s.ret_ty.clone()) {
+                        ExprKind::Call { callee, type_args, .. } => match self.resolve_call_sig(f, callee, type_args).map(|s| s.ret_ty.clone()) {
                             Some(Type::Enum(en)) => Some(en),
                             _ => None,
                         },
@@ -1784,7 +1787,7 @@ impl<'a> Verifier<'a> {
                             _ => None,
                         },
                         ExprKind::EnumVariant { enum_name, .. } => Some(enum_name.clone()),
-                        ExprKind::Call { callee, .. } => match self.resolve_callee_sig(f, callee).map(|s| s.ret_ty.clone()) {
+                        ExprKind::Call { callee, type_args, .. } => match self.resolve_call_sig(f, callee, type_args).map(|s| s.ret_ty.clone()) {
                             Some(Type::Enum(en)) => Some(en),
                             _ => None,
                         },
