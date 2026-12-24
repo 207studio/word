@@ -159,7 +159,15 @@ impl<'a> Verifier<'a> {
         if let ExprKind::Call { callee, args, type_args } = &e.kind {
             if let Some(sig) = self.resolve_call_sig(f, callee, type_args).filter(|s| s.ret_ownership == Ownership::Copy) {
                 for (p, a) in sig.params.iter().zip(args) {
-                    let aggregate = matches!(p.ty, Type::Struct(_) | Type::Enum(_) | Type::Array(..) | Type::Generic { .. });
+                    let aggregate = matches!(
+                        p.ty,
+                        Type::Struct(_)
+                            | Type::Enum(_)
+                            | Type::Array(..)
+                            | Type::NamedArray(..)
+                            | Type::Generic { .. }
+                            | Type::TypeParam(_)
+                    );
                     let writes = p.ownership == Ownership::Inout || (p.ownership != Ownership::View && aggregate);
                     if writes {
                         out.extend(place_path(a));
@@ -191,7 +199,16 @@ impl<'a> Verifier<'a> {
                 } else if let Some(path) = place_path(a) {
                     if borrowed || slice_param {
                         held.push(Held { path, mutable, projected: false, arg: i });
-                    } else if let Some((_, Type::Struct(_) | Type::Enum(_) | Type::Array(..))) = mode {
+                    } else if let Some((
+                        _,
+                        Type::Struct(_)
+                        | Type::Enum(_)
+                        | Type::Array(..)
+                        | Type::NamedArray(..)
+                        | Type::Generic { .. }
+                        | Type::TypeParam(_),
+                    )) = mode
+                    {
                         writes.push((path, i));
                     }
                 }
@@ -340,7 +357,15 @@ impl<'a> Verifier<'a> {
             if let Some(sig) = self.resolve_call_sig(f, callee, type_args).filter(|s| s.ret_ownership == Ownership::Copy) {
                 for (p, a) in sig.params.iter().zip(args) {
                     let mutates = p.ownership == Ownership::Inout
-                        || p.ownership != Ownership::View && matches!(p.ty, Type::Struct(_) | Type::Array(..) | Type::Generic { .. });
+                        || p.ownership != Ownership::View
+                            && matches!(
+                                p.ty,
+                                Type::Struct(_)
+                                    | Type::Array(..)
+                                    | Type::NamedArray(..)
+                                    | Type::Generic { .. }
+                                    | Type::TypeParam(_)
+                            );
                     let rooted = field_root(a).is_some_and(|r| {
                         f.params
                             .iter()

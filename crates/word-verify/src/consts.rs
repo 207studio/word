@@ -595,6 +595,16 @@ impl<'a> Verifier<'a> {
                 let re = self.resolve_type(elem, fn_name, crate_hint, span);
                 Type::Slice(Box::new(re))
             }
+            Type::Generic { name, args } => {
+                let resolved_args = args
+                    .iter()
+                    .map(|a| self.resolve_type(a, fn_name, crate_hint, span))
+                    .collect();
+                Type::Generic {
+                    name: name.clone(),
+                    args: resolved_args,
+                }
+            }
             Type::NamedArray(elem, const_name) => {
                 let re = self.resolve_type(elem, fn_name, crate_hint, span);
                 match self.const_env.get(const_name) {

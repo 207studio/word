@@ -13,11 +13,23 @@ pub(crate) fn collect_all_struct_slice_fields(
     prefix: &str,
     structs: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
     out: &mut BTreeSet<String>,
-    depth: usize,
+    _depth: usize,
 ) {
-    if depth > 16 {
+    let mut visiting = Vec::new();
+    collect_all_struct_slice_fields_inner(sname, prefix, structs, out, &mut visiting);
+}
+
+fn collect_all_struct_slice_fields_inner(
+    sname: &str,
+    prefix: &str,
+    structs: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
+    out: &mut BTreeSet<String>,
+    visiting: &mut Vec<String>,
+) {
+    if visiting.iter().any(|s| s == sname) {
         return;
     }
+    visiting.push(sname.to_string());
     if let Some(fields) = structs.get(sname) {
         for (fname, fty, _) in fields {
             let rel = if prefix.is_empty() {
@@ -29,13 +41,14 @@ pub(crate) fn collect_all_struct_slice_fields(
                 Type::Slice(_) | Type::Enum(_) => {
                     out.insert(rel);
                 }
-                Type::Struct(sub) => {
-                    collect_all_struct_slice_fields(sub, &rel, structs, out, depth + 1);
+                Type::Struct(sub) | Type::Generic { name: sub, .. } => {
+                    collect_all_struct_slice_fields_inner(sub, &rel, structs, out, visiting);
                 }
                 _ => {}
             }
         }
     }
+    visiting.pop();
 }
 
 pub(crate) fn enum_may_contain_slice(

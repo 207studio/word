@@ -2475,3 +2475,65 @@ fn main() -> i64 ens ret == 3 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_m2b_gate_v5_ws_regressions() {
+    let dir = temp_dir("m2b_gate_v5_ws");
+    write_file(&dir.join("Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
+    write_file(&dir.join("crates/dep/Word.toml"), "[package]\nname = \"dep\"\nkind = \"lib\"\n");
+    write_file(
+        &dir.join("crates/dep/src/lib.word"),
+        r#"
+pub iface Foo<A> { fn f(view self) -> i64 ens ret >= 0; }
+pub struct Bar<T> { x: T }
+impl<T: Foo<i64>> Bar<T> {
+    pub fn g(view self) -> i64 ens ret == 0 { ret 0; }
+}
+pub fn exported_after() -> i64 ens ret == 1 { ret 1; }
+pub enum Opt<T> { No, Yes(T) }
+pub opaque struct Plain { hid: i64 }
+inv hid >= 0
+"#,
+    );
+    write_file(
+        &dir.join("crates/app/Word.toml"),
+        "[package]\nname = \"app\"\nkind = \"bin\"\ndeps = [\"dep\"]\n",
+    );
+
+    write_file(
+        &dir.join("crates/app/src/main.word"),
+        "use dep::exported_after\nfn main() -> i64 ens ret == 1 { ret exported_after(); }\n",
+    );
+    let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+    assert_eq!(code, Some(0), ">> in impl header must not swallow subsequent exports: {}{}", out, err);
+
+    for (label, src) in [
+        (
+            "if_let_opaque",
+            "use dep::Plain\npub iface L { fn f(view self, view p: Plain) -> i64 req if true { let tmp = p; tmp.hid >= 0 } else { true }; }\nfn main() -> i64 { ret 0; }\n",
+        ),
+        (
+            "match_arm_opaque",
+            "use dep::{Plain, Opt}\npub iface L { fn f(view self, view o: Opt<Plain>) -> i64 req match o { Opt::Yes(p) => p.hid >= 0, Opt::No => true }; }\nfn main() -> i64 { ret 0; }\n",
+        ),
+        (
+            "struct_lit_opaque",
+            "use dep::Plain\npub struct LW { p: Plain }\npub iface L { fn f(view self, view p: Plain) -> i64 req (LW { p: p }).p.hid >= 0; }\nfn main() -> i64 { ret 0; }\n",
+        ),
+        (
+            "arr_lit_model_opaque",
+            "use dep::Plain\npub opaque struct LA<T> { p: Plain, tag: T }\nmodel s: i64 = [p][0].hid\nfn main() -> i64 { ret 0; }\n",
+        ),
+        (
+            "renamed_self_if_opaque",
+            "use dep::Plain\npub iface Peek { fn peek(view self) -> i64 req if true { self.hid >= 0 } else { true }; }\nimpl Peek for Plain { fn peek(view s: Plain) -> i64 { ret 0; } }\nfn main() -> i64 { ret 0; }\n",
+        ),
+    ] {
+        write_file(&dir.join("crates/app/src/main.word"), src);
+        let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
+        assert_eq!(code, Some(1), "{label} must fail: {}{}", out, err);
+        assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{label}: {}", out);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

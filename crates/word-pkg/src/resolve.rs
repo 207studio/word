@@ -1005,7 +1005,7 @@ impl ResolvedWorkspace {
                 ctx.resolve_stmts(&mut f.body, &mut bound_locals)?;
 
                 if let Some(ref mut owner) = f.method_of {
-                    *owner = resolve_method_owner(&ctx, owner, f.span);
+                    *owner = resolve_method_owner(&ctx, owner, &f.type_params, f.span);
                 }
                 f.name = mangled;
                 if f.is_pub {
@@ -1605,17 +1605,36 @@ fn mangle(crate_ident: &str, sym: &str) -> String {
     format!("{}__{}", crate_ident, sym)
 }
 
-fn resolve_method_owner(ctx: &ResolveCtx<'_>, raw: &str, span: Span) -> String {
+fn resolve_method_owner(
+    ctx: &ResolveCtx<'_>,
+    raw: &str,
+    type_params: &[String],
+    span: Span,
+) -> String {
     let raw = raw.trim();
+    if type_params.iter().any(|tp| tp == raw) {
+        return raw.to_string();
+    }
     if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         if let Some((elem, len)) = split_array_owner(inner) {
-            return format!("[{}; {}]", resolve_method_owner(ctx, elem, span), len.trim());
+            let len_s = len.trim();
+            let resolved_len = if len_s.chars().all(|c| c.is_ascii_digit()) {
+                len_s.to_string()
+            } else {
+                ctx.resolve_const_name(len_s, span)
+                    .unwrap_or_else(|_| len_s.to_string())
+            };
+            return format!(
+                "[{}; {}]",
+                resolve_method_owner(ctx, elem, type_params, span),
+                resolved_len
+            );
         }
-        return format!("[{}]", resolve_method_owner(ctx, inner, span));
+        return format!("[{}]", resolve_method_owner(ctx, inner, type_params, span));
     }
     if let Some((head, rest)) = raw.split_once('<') {
         if let Some(inner) = rest.strip_suffix('>') {
-            let resolved_head = resolve_method_owner(ctx, head, span);
+            let resolved_head = resolve_method_owner(ctx, head, type_params, span);
             let mut parts = Vec::new();
             let mut depth = 0usize;
             let mut start = 0usize;
@@ -1624,13 +1643,13 @@ fn resolve_method_owner(ctx: &ResolveCtx<'_>, raw: &str, span: Span) -> String {
                     '<' | '[' => depth += 1,
                     '>' | ']' => depth = depth.saturating_sub(1),
                     ',' if depth == 0 => {
-                        parts.push(resolve_method_owner(ctx, &inner[start..i], span));
+                        parts.push(resolve_method_owner(ctx, &inner[start..i], type_params, span));
                         start = i + 1;
                     }
                     _ => {}
                 }
             }
-            parts.push(resolve_method_owner(ctx, &inner[start..], span));
+            parts.push(resolve_method_owner(ctx, &inner[start..], type_params, span));
             return format!("{}<{}>", resolved_head, parts.join(", "));
         }
     }
@@ -2149,7 +2168,15 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                             }
                         }
                         TokenKind::Gt => {
-                            angle -= 1;
+                            angle = angle.saturating_sub(1);
+                            i += 1;
+                            if angle == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        TokenKind::Shr => {
+                            angle = angle.saturating_sub(2);
                             i += 1;
                             if angle == 0 {
                                 break;
@@ -2171,11 +2198,36 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                     i += 1;
                 }
             }
-            fn scan_one_mangled_type(tokens: &[Token], i: &mut usize) -> String {
+            fn consume_gt(tokens: &[Token], i: &mut usize, pending_gt: &mut bool) -> bool {
+                if *pending_gt {
+                    *pending_gt = false;
+                    return true;
+                }
+                match tokens.get(*i).map(|t| &t.kind) {
+                    Some(TokenKind::Gt) => {
+                        *i += 1;
+                        true
+                    }
+                    Some(TokenKind::Shr) => {
+                        *i += 1;
+                        *pending_gt = true;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            fn at_gt(tokens: &[Token], i: usize, pending_gt: bool) -> bool {
+                pending_gt
+                    || matches!(
+                        tokens.get(i).map(|t| &t.kind),
+                        Some(TokenKind::Gt | TokenKind::Shr)
+                    )
+            }
+            fn scan_one_mangled_type(tokens: &[Token], i: &mut usize, pending_gt: &mut bool) -> String {
                 match tokens.get(*i).map(|t| &t.kind) {
                     Some(TokenKind::LBracket) => {
                         *i += 1;
-                        let elem = scan_one_mangled_type(tokens, i);
+                        let elem = scan_one_mangled_type(tokens, i, pending_gt);
                         let mut len_str = String::new();
                         if tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::Semi) {
                             *i += 1;
@@ -2219,26 +2271,24 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                                 *i += 1;
                             }
                         }
-                        if tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::Lt) {
+                        if !*pending_gt && tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::Lt) {
                             *i += 1;
                             let mut sub_args = Vec::new();
                             while *i < tokens.len()
-                                && tokens[*i].kind != TokenKind::Gt
+                                && !at_gt(tokens, *i, *pending_gt)
                                 && tokens[*i].kind != TokenKind::Eof
                             {
-                                let a = scan_one_mangled_type(tokens, i);
+                                let a = scan_one_mangled_type(tokens, i, pending_gt);
                                 if !a.is_empty() {
                                     sub_args.push(a);
                                 }
-                                if tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::Comma) {
+                                if !*pending_gt && tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::Comma) {
                                     *i += 1;
                                 } else {
                                     break;
                                 }
                             }
-                            if tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::Gt) {
-                                *i += 1;
-                            }
+                            let _ = consume_gt(tokens, i, pending_gt);
                             if base == "Slice" && sub_args.len() == 1 {
                                 format!("Slice__{}t{}", sub_args[0].len(), sub_args[0])
                             } else {
@@ -2255,28 +2305,57 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                     _ => String::new(),
                 }
             }
-            let scan_type_args = |tokens: &[Token], i: &mut usize, impl_tps: &BTreeSet<String>| -> String {
+            let scan_impl_head = |tokens: &[Token], i: &mut usize, impl_tps: &BTreeSet<String>| -> String {
+                let mut pending_gt = false;
+                if tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::LBracket) {
+                    return scan_one_mangled_type(tokens, i, &mut pending_gt);
+                }
+                let base = match tokens.get(*i).map(|t| &t.kind) {
+                    Some(TokenKind::Ident(name)) => {
+                        *i += 1;
+                        let mut full = name.clone();
+                        while tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::ColonColon) {
+                            *i += 1;
+                            if let Some(TokenKind::Ident(seg)) = tokens.get(*i).map(|t| &t.kind) {
+                                full.push_str("__");
+                                full.push_str(seg);
+                                *i += 1;
+                            }
+                        }
+                        full
+                    }
+                    Some(TokenKind::I64) => {
+                        *i += 1;
+                        "i64".to_string()
+                    }
+                    Some(TokenKind::Bool) => {
+                        *i += 1;
+                        "bool".to_string()
+                    }
+                    _ => return String::new(),
+                };
                 if tokens.get(*i).map(|t| &t.kind) != Some(&TokenKind::Lt) {
-                    return String::new();
+                    return base;
                 }
                 *i += 1;
                 let mut args: Vec<String> = Vec::new();
                 while *i < tokens.len()
-                    && tokens[*i].kind != TokenKind::Gt
+                    && !at_gt(tokens, *i, pending_gt)
                     && tokens[*i].kind != TokenKind::Eof
                 {
-                    let a = scan_one_mangled_type(tokens, i);
+                    let a = scan_one_mangled_type(tokens, i, &mut pending_gt);
                     if !a.is_empty() {
                         args.push(a);
                     }
-                    if tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::Comma) {
+                    if !pending_gt && tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::Comma) {
                         *i += 1;
                     } else {
                         break;
                     }
                 }
-                if tokens.get(*i).map(|t| &t.kind) == Some(&TokenKind::Gt) {
-                    *i += 1;
+                let _ = consume_gt(tokens, i, &mut pending_gt);
+                if base == "Slice" && args.len() == 1 {
+                    return format!("Slice__{}t{}", args[0].len(), args[0]);
                 }
                 let mut distinct_seen: BTreeSet<&str> = BTreeSet::new();
                 let all_distinct_tps = !args.is_empty()
@@ -2284,73 +2363,22 @@ fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<Use
                         .iter()
                         .all(|a| impl_tps.contains(a) && distinct_seen.insert(a.as_str()));
                 if args.is_empty() || all_distinct_tps {
-                    String::new()
+                    base
                 } else {
                     let parts: Vec<String> = args
                         .iter()
                         .map(|a| format!("{}t{}", a.len(), a))
                         .collect();
-                    format!("__a_{}", parts.join("_"))
+                    format!("{}__a_{}", base, parts.join("_"))
                 }
             };
-            let first_name = match tokens.get(i).map(|t| &t.kind) {
-                Some(TokenKind::Ident(name)) => {
-                    i += 1;
-                    let mut full = name.clone();
-                    while tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::ColonColon) {
-                        i += 1;
-                        if let Some(TokenKind::Ident(seg)) = tokens.get(i).map(|t| &t.kind) {
-                            full.push_str("__");
-                            full.push_str(seg);
-                            i += 1;
-                        }
-                    }
-                    full
-                }
-                Some(TokenKind::I64) => {
-                    i += 1;
-                    "i64".to_string()
-                }
-                Some(TokenKind::Bool) => {
-                    i += 1;
-                    "bool".to_string()
-                }
-                _ => String::new(),
-            };
-            let first_args_suffix = scan_type_args(tokens, &mut i, &impl_tps);
+            let first_full = scan_impl_head(tokens, &mut i, &impl_tps);
             let (iface_name, target_base) = if tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::For) {
                 i += 1;
-                let tbase = match tokens.get(i).map(|t| &t.kind) {
-                    Some(TokenKind::Ident(name)) => {
-                        i += 1;
-                        let mut full = name.clone();
-                        while tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::ColonColon) {
-                            i += 1;
-                            if let Some(TokenKind::Ident(seg)) = tokens.get(i).map(|t| &t.kind) {
-                                full.push_str("__");
-                                full.push_str(seg);
-                                i += 1;
-                            }
-                        }
-                        full
-                    }
-                    Some(TokenKind::I64) => {
-                        i += 1;
-                        "i64".to_string()
-                    }
-                    Some(TokenKind::Bool) => {
-                        i += 1;
-                        "bool".to_string()
-                    }
-                    _ => String::new(),
-                };
-                let target_args_suffix = scan_type_args(tokens, &mut i, &impl_tps);
-                (
-                    Some(format!("{}{}", first_name, first_args_suffix)),
-                    format!("{}{}", tbase, target_args_suffix),
-                )
+                let tfull = scan_impl_head(tokens, &mut i, &impl_tps);
+                (Some(first_full), tfull)
             } else {
-                (None, format!("{}{}", first_name, first_args_suffix))
+                (None, first_full)
             };
             while i < tokens.len() && tokens[i].kind != TokenKind::LBrace {
                 i += 1;

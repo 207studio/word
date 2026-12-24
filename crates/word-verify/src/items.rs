@@ -436,13 +436,14 @@ fn contains_itself(table: &TypeTable<'_>, crate_name: &str, ty: &Type, target: &
     let mut pending = table.members(crate_name, ty);
     while let Some(member) = pending.pop() {
         match &member {
-            Type::Struct(n) | Type::Enum(n) => {
+            Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
                 let key = table.type_key(crate_name, n);
                 if key == target {
                     return true;
                 }
                 if seen.insert(key.clone()) {
-                    pending.extend(table.members(crate_name, &member));
+                    pending.extend(table.members(crate_name, &Type::Struct(n.clone())));
+                    pending.extend(table.members(crate_name, &Type::Enum(n.clone())));
                 }
             }
             Type::Array(e, _) | Type::NamedArray(e, _) => pending.push((**e).clone()),

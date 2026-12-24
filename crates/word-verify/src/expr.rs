@@ -439,6 +439,31 @@ impl<'a> Verifier<'a> {
                                 ..ExprInfo::none()
                             };
                         }
+                        Some(Type::Generic { name: sname, args }) if self.structs.contains_key(&sname) => {
+                            let mut ro_struct_fields = st.collect_struct_ro_fields(&full_path);
+                            if root_is_view {
+                                collect_all_struct_slice_fields(
+                                    &sname,
+                                    "",
+                                    &self.structs,
+                                    &mut ro_struct_fields,
+                                    0,
+                                );
+                            }
+                            let (buf_origins, is_freed_slice) =
+                                st.collect_struct_buf_origins(&full_path);
+                            let stack_struct_fields = st.collect_struct_stack_fields(&full_path);
+                            return ExprInfo {
+                                lin: Some(LinExpr::var(st.current_ssa(&full_path))),
+                                ty: Some(Type::Generic { name: sname, args }),
+                                is_view: root_is_view,
+                                ro_struct_fields,
+                                buf_origins,
+                                is_freed_slice,
+                                stack_struct_fields,
+                                ..ExprInfo::none()
+                            };
+                        }
                         Some(Type::Enum(en)) => {
                             let buf_origins = st
                                 .slice_buf_origin
@@ -1940,6 +1965,7 @@ impl<'a> Verifier<'a> {
 
                     let mut seen_struct_args: Vec<(String, bool)> = Vec::new();
                     let mut mutated_struct_args: Vec<(String, String, String, Vec<Type>, usize)> = Vec::new();
+                    let mut mutated_tp_args: Vec<(String, String)> = Vec::new();
                     let mut any_view_slice_arg = false;
                     let mut any_view_struct_arg = false;
                     let mut any_view_enum_arg = false;
@@ -2069,8 +2095,53 @@ impl<'a> Verifier<'a> {
                                     mutated_struct_args.push((arg_path.clone(), param.name.clone(), sname.clone(), sargs.clone(), i));
                                 }
                                 self.bind_struct_arg_subst_generic(st, &arg_path, &param.name, &sname, &sargs, &mut subst, 0);
-                            } else if let ExprKind::StructLit { name: lit_name, fields: lit_fields, .. } = &arg.kind {
-                                self.bind_struct_lit_subst(st, &param.name, lit_name, lit_fields, &mut subst, 0);
+                            } else if let ExprKind::StructLit { name: lit_name, fields: lit_fields, type_args: lit_targs } = &arg.kind {
+                                let eff_args = if lit_targs.is_empty() { sargs.as_slice() } else { lit_targs.as_slice() };
+                                self.bind_struct_lit_subst_generic(st, &param.name, lit_name, eff_args, lit_fields, &mut subst, 0);
+                            }
+                        } else if matches!(&p_ty, Type::TypeParam(_)) {
+                            let is_mut_param = param.ownership != Ownership::View;
+                            let arg_is_view = arg_infos[i].is_view
+                                || field_root(arg).is_some_and(|r| st.var_ownership.get(r) == Some(&Ownership::View));
+                            if is_mut_param && arg_is_view && callee.starts_with("__iface::") {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_VIEW_MUTATE",
+                                    &arg.span,
+                                    format!(
+                                        "cannot pass read-only `view` generic value `{}` into mutable parameter `{}` of `{}`",
+                                        arg.to_source(),
+                                        param.name,
+                                        callee
+                                    ),
+                                    Some(format!("view {}", arg.to_source())),
+                                    None,
+                                    format!("mark parameter `{}` in `{}` as `view`", param.name, callee),
+                                );
+                            }
+                            if let Some(arg_path) = field_path(arg) {
+                                let mut alias_conflict = false;
+                                for (prev_path, prev_mut) in &seen_struct_args {
+                                    if paths_overlap(prev_path, &arg_path) && (*prev_mut || is_mut_param) {
+                                        alias_conflict = true;
+                                        break;
+                                    }
+                                }
+                                if alias_conflict && callee.starts_with("__iface::") {
+                                    self.emit_fn_diag(
+                                        f,
+                                        "E_ALIAS_CONFLICT",
+                                        &arg.span,
+                                        format!("mutable generic alias conflict: `{}` aliases another argument passed to `{}`", arg_path, callee),
+                                        Some(format!("no mutable aliasing of {}", arg_path)),
+                                        None,
+                                        format!("mark read-only parameters of `{}` as `view` or pass disjoint values", callee),
+                                    );
+                                }
+                                seen_struct_args.push((arg_path.clone(), is_mut_param));
+                                if is_mut_param && callee.starts_with("__iface::") {
+                                    mutated_tp_args.push((arg_path, param.name.clone()));
+                                }
                             }
                         }
                         if let Type::Enum(_) = &p_ty {
@@ -2342,7 +2413,13 @@ impl<'a> Verifier<'a> {
                     let is_projection = sig.ret_ownership != Ownership::Copy;
                     if is_projection {
                         mutated_struct_args.clear();
+                        mutated_tp_args.clear();
                         inout_args.clear();
+                    }
+                    for (av, param_name) in mutated_tp_args {
+                        let fresh = st.fresh(&av);
+                        st.ssa_map.insert(av, fresh.clone());
+                        ens_subst.insert(param_name, LinExpr::var(&fresh));
                     }
                     let mut mutated_paths = Vec::new();
                     for (av, param_name, sname, sargs, param_idx) in mutated_struct_args {
@@ -2409,19 +2486,36 @@ impl<'a> Verifier<'a> {
                         None
                     };
 
-                    // Opus #3: Bind `ret.<field>` SSAs for struct-returning calls so callers inherit `ens ret.<field>`!
                     let mut ret_struct_field_ssas = BTreeMap::new();
-                    if let Type::Struct(ref ret_sname) = callee_ret_ty {
-                        self.create_ret_struct_field_ssas(
-                            st,
-                            &ret_var,
-                            "",
-                            ret_sname,
-                            &mut ens_subst,
-                            &mut ret_struct_field_ssas,
-                            0,
-                        );
-                        self.assume_invariants_of(st, ret_sname, &ret_struct_field_ssas);
+                    match &callee_ret_ty {
+                        Type::Struct(ret_sname) => {
+                            self.create_ret_struct_field_ssas(
+                                st,
+                                &ret_var,
+                                "",
+                                ret_sname,
+                                &mut ens_subst,
+                                &mut ret_struct_field_ssas,
+                                0,
+                            );
+                            self.assume_invariants_of(st, ret_sname, &ret_struct_field_ssas);
+                        }
+                        Type::Generic { name: ret_sname, args: ret_sargs }
+                            if self.structs.contains_key(ret_sname) =>
+                        {
+                            self.create_ret_struct_field_ssas_generic(
+                                st,
+                                &ret_var,
+                                "",
+                                ret_sname,
+                                ret_sargs,
+                                &mut ens_subst,
+                                &mut ret_struct_field_ssas,
+                                0,
+                            );
+                            self.assume_invariants_of_generic(st, ret_sname, ret_sargs, &ret_struct_field_ssas);
+                        }
+                        _ => {}
                     }
 
                     let mut sig_param_tys = HashMap::new();
@@ -2690,11 +2784,20 @@ impl<'a> Verifier<'a> {
         key: &str,
         ty: &Type,
         subst: &mut HashMap<String, LinExpr>,
-        depth: usize,
+        _depth: usize,
     ) {
-        if depth > 16 {
-            return;
-        }
+        let mut visiting = Vec::new();
+        self.bind_unbound_inner(st, key, ty, subst, &mut visiting);
+    }
+
+    fn bind_unbound_inner(
+        &self,
+        st: &mut VerifyState,
+        key: &str,
+        ty: &Type,
+        subst: &mut HashMap<String, LinExpr>,
+        visiting: &mut Vec<String>,
+    ) {
         if !subst.contains_key(key) {
             let fresh = st.fresh("unbound");
             self.assume_range_for_type(st, ty, &fresh);
@@ -2710,9 +2813,25 @@ impl<'a> Verifier<'a> {
                 }
             }
             Type::Struct(sname) => {
-                for (fname, fty, _) in self.structs.get(sname).cloned().unwrap_or_default() {
-                    self.bind_unbound(st, &format!("{}.{}", key, fname), &fty, subst, depth + 1);
+                if visiting.iter().any(|k| k == sname) {
+                    return;
                 }
+                visiting.push(sname.clone());
+                for (fname, fty, _) in self.struct_fields_substituted(sname, &[]).unwrap_or_default() {
+                    self.bind_unbound_inner(st, &format!("{}.{}", key, fname), &fty, subst, visiting);
+                }
+                visiting.pop();
+            }
+            Type::Generic { name: sname, args } if self.structs.contains_key(sname) => {
+                let tkey = ty.display();
+                if visiting.iter().any(|k| k == &tkey) {
+                    return;
+                }
+                visiting.push(tkey);
+                for (fname, fty, _) in self.struct_fields_substituted(sname, args).unwrap_or_default() {
+                    self.bind_unbound_inner(st, &format!("{}.{}", key, fname), &fty, subst, visiting);
+                }
+                visiting.pop();
             }
             _ => {}
         }

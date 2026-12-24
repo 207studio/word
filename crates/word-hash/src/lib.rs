@@ -10,7 +10,7 @@ use word_ast::ast::*;
 
 /// Schema / verifier version baked into every v2 Merkle digest so soundness upgrades
 /// cleanly invalidate stale proof certificates.
-pub const SCHEMA_VERSION: &str = "word-v3.2";
+pub const SCHEMA_VERSION: &str = "word-v3.3";
 /// Domain separation tag for public ABI / contract digests.
 pub const DOMAIN_ABI_V2: &str = "WORD_ABI_V2";
 /// Domain separation tag for full proof-unit digests.

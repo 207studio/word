@@ -469,13 +469,24 @@ impl<'a> Verifier<'a> {
                 }
                 let sig = self.resolve_call_sig(f, callee, type_args);
                 if let Some(sig) = sig.filter(|s| s.ret_ownership == Ownership::Copy) {
+                    let tp_map: HashMap<String, Type> = sig
+                        .type_params
+                        .iter()
+                        .cloned()
+                        .zip(type_args.iter().cloned())
+                        .collect();
                     for (param, arg) in sig.params.iter().zip(args.iter()) {
                         if param.ownership == Ownership::Inout {
                             if let Some(arg_path) = field_path(arg) {
                                 out.insert(arg_path);
                             }
                         }
-                        match &param.ty {
+                        let eff_ty = if tp_map.is_empty() {
+                            param.ty.clone()
+                        } else {
+                            subst_bridge_ty(&param.ty, &tp_map)
+                        };
+                        match &eff_ty {
                             Type::Struct(sname) if param.ownership != Ownership::View => {
                                 if let Some(arg_path) = field_path(arg) {
                                     self.collect_struct_field_keys_generic(&arg_path, sname, &[], out, 0);
@@ -484,6 +495,11 @@ impl<'a> Verifier<'a> {
                             Type::Generic { name: sname, args: targs } if param.ownership != Ownership::View => {
                                 if let Some(arg_path) = field_path(arg) {
                                     self.collect_struct_field_keys_generic(&arg_path, sname, targs, out, 0);
+                                }
+                            }
+                            Type::TypeParam(_) if param.ownership != Ownership::View && callee.starts_with("__iface::") => {
+                                if let Some(arg_path) = field_path(arg) {
+                                    out.insert(arg_path);
                                 }
                             }
                             _ => {}
@@ -699,5 +715,19 @@ impl<'a> Verifier<'a> {
             }
             _ => {}
         }
+    }
+}
+
+fn subst_bridge_ty(ty: &Type, map: &HashMap<String, Type>) -> Type {
+    match ty {
+        Type::TypeParam(p) => map.get(p).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Slice(e) => Type::Slice(Box::new(subst_bridge_ty(e, map))),
+        Type::Array(e, n) => Type::Array(Box::new(subst_bridge_ty(e, map)), *n),
+        Type::NamedArray(e, n) => Type::NamedArray(Box::new(subst_bridge_ty(e, map)), n.clone()),
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_bridge_ty(a, map)).collect(),
+        },
+        other => other.clone(),
     }
 }

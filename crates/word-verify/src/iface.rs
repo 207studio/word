@@ -91,9 +91,173 @@ fn rename_vars_in_expr(expr: &Expr, map: &HashMap<String, String>) -> Expr {
         ExprKind::ArrayRepeatConst(x, c) => {
             ExprKind::ArrayRepeatConst(Box::new(rename_vars_in_expr(x, map)), c.clone())
         }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            type_args,
+        } => ExprKind::MethodCall {
+            receiver: Box::new(rename_vars_in_expr(receiver, map)),
+            method: method.clone(),
+            args: args.iter().map(|a| rename_vars_in_expr(a, map)).collect(),
+            type_args: type_args.clone(),
+        },
+        ExprKind::Try(x) => ExprKind::Try(Box::new(rename_vars_in_expr(x, map))),
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => ExprKind::IfExpr {
+            cond: Box::new(rename_vars_in_expr(cond, map)),
+            then_body: rename_vars_in_stmts(then_body, map),
+            else_body: rename_vars_in_stmts(else_body, map),
+        },
+        ExprKind::MatchExpr { scrutinee, arms } => ExprKind::MatchExpr {
+            scrutinee: Box::new(rename_vars_in_expr(scrutinee, map)),
+            arms: arms
+                .iter()
+                .map(|a| {
+                    let mut arm_map = map.clone();
+                    if let Some(ref b) = a.binding {
+                        arm_map.remove(b);
+                    }
+                    MatchArm {
+                        pattern: a.pattern.as_ref().map(|p| rename_vars_in_expr(p, map)),
+                        binding: a.binding.clone(),
+                        body: rename_vars_in_stmts(&a.body, &arm_map),
+                    }
+                })
+                .collect(),
+        },
         other => other.clone(),
     };
     Expr { kind, span }
+}
+
+fn rename_vars_in_stmts(stmts: &[Stmt], map: &HashMap<String, String>) -> Vec<Stmt> {
+    let mut cur = map.clone();
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        let kind = match &s.kind {
+            StmtKind::Let {
+                name,
+                ownership,
+                ty,
+                refinement,
+                value,
+            } => {
+                let v = rename_vars_in_expr(value, &cur);
+                cur.remove(name);
+                StmtKind::Let {
+                    name: name.clone(),
+                    ownership: *ownership,
+                    ty: ty.clone(),
+                    refinement: refinement.as_ref().map(|r| rename_vars_in_expr(r, &cur)),
+                    value: v,
+                }
+            }
+            StmtKind::LetMatch {
+                name,
+                ownership,
+                ty,
+                refinement,
+                scrutinee,
+                arms,
+            } => {
+                let scr = rename_vars_in_expr(scrutinee, &cur);
+                let new_arms = arms
+                    .iter()
+                    .map(|a| {
+                        let mut arm_map = cur.clone();
+                        if let Some(ref b) = a.binding {
+                            arm_map.remove(b);
+                        }
+                        MatchArm {
+                            pattern: a.pattern.as_ref().map(|p| rename_vars_in_expr(p, &cur)),
+                            binding: a.binding.clone(),
+                            body: rename_vars_in_stmts(&a.body, &arm_map),
+                        }
+                    })
+                    .collect();
+                cur.remove(name);
+                StmtKind::LetMatch {
+                    name: name.clone(),
+                    ownership: *ownership,
+                    ty: ty.clone(),
+                    refinement: refinement.as_ref().map(|r| rename_vars_in_expr(r, &cur)),
+                    scrutinee: scr,
+                    arms: new_arms,
+                }
+            }
+            StmtKind::Assign { name, value } => StmtKind::Assign {
+                name: cur.get(name).cloned().unwrap_or_else(|| name.clone()),
+                value: rename_vars_in_expr(value, &cur),
+            },
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => StmtKind::FieldAssign {
+                target: cur.get(target).cloned().unwrap_or_else(|| target.clone()),
+                fields: fields.clone(),
+                value: rename_vars_in_expr(value, &cur),
+            },
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => StmtKind::IndexAssign {
+                array: cur.get(array).cloned().unwrap_or_else(|| array.clone()),
+                index: rename_vars_in_expr(index, &cur),
+                value: rename_vars_in_expr(value, &cur),
+            },
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => StmtKind::If {
+                cond: rename_vars_in_expr(cond, &cur),
+                then_body: rename_vars_in_stmts(then_body, &cur),
+                else_body: rename_vars_in_stmts(else_body, &cur),
+            },
+            StmtKind::Match { scrutinee, arms } => StmtKind::Match {
+                scrutinee: rename_vars_in_expr(scrutinee, &cur),
+                arms: arms
+                    .iter()
+                    .map(|a| {
+                        let mut arm_map = cur.clone();
+                        if let Some(ref b) = a.binding {
+                            arm_map.remove(b);
+                        }
+                        MatchArm {
+                            pattern: a.pattern.as_ref().map(|p| rename_vars_in_expr(p, &cur)),
+                            binding: a.binding.clone(),
+                            body: rename_vars_in_stmts(&a.body, &arm_map),
+                        }
+                    })
+                    .collect(),
+            },
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => StmtKind::While {
+                cond: rename_vars_in_expr(cond, &cur),
+                invariants: invariants
+                    .iter()
+                    .map(|i| rename_vars_in_expr(i, &cur))
+                    .collect(),
+                decreases: decreases.as_ref().map(|d| rename_vars_in_expr(d, &cur)),
+                body: rename_vars_in_stmts(body, &cur),
+            },
+            StmtKind::Return(e) => StmtKind::Return(rename_vars_in_expr(e, &cur)),
+            StmtKind::Expr(e) => StmtKind::Expr(rename_vars_in_expr(e, &cur)),
+            other => other.clone(),
+        };
+        out.push(Stmt { kind, span: s.span });
+    }
+    out
 }
 
 fn mangle_ty_suffix(ty: &Type) -> String {
@@ -1017,7 +1181,7 @@ impl<'a> Verifier<'a> {
                     self.assume_invariants_at(&mut st, pname, sname, 0);
                 } else if let Type::Generic { ref name, ref args } = p_ty {
                     self.havoc_struct_fields_generic(&mut st, pname, name, args, 0);
-                    self.assume_invariants_at(&mut st, pname, name, 0);
+                    self.assume_invariants_at_generic(&mut st, pname, name, args);
                 }
             }
         }
@@ -1186,6 +1350,20 @@ impl<'a> Verifier<'a> {
     ) -> (Vec<String>, crate::VerifyReport) {
         self.ensure_consts_evaluated();
         self.emit_item_diags(crate_filter);
+        if self.diagnostics.iter().any(|d| d.code == "E_RECURSIVE_TYPE") {
+            return (
+                Vec::new(),
+                crate::VerifyReport {
+                    total_functions: 0,
+                    cached_hits: 0,
+                    proven_obligations: 0,
+                    eliminated_bounds_checks: 0,
+                    eliminated_div_checks: 0,
+                    proof_hashes: std::collections::BTreeMap::new(),
+                    diagnostics: self.diagnostics.clone(),
+                },
+            );
+        }
         self.verify_iface_decls_and_bounds(crate_filter);
         self.verify_iface_impls_inner(crate_filter, true);
 

@@ -99,7 +99,12 @@ impl<'a> Verifier<'a> {
         st.ssa_map.insert(bname.to_string(), ssa.clone());
         let own = if pty.is_linear() {
             Ownership::Own
-        } else if scr_is_view && matches!(pty, Type::Slice(_) | Type::Struct(_) | Type::Enum(_)) {
+        } else if scr_is_view
+            && matches!(
+                pty,
+                Type::Slice(_) | Type::Struct(_) | Type::Enum(_) | Type::Generic { .. }
+            )
+        {
             Ownership::View
         } else {
             Ownership::Copy
@@ -185,6 +190,30 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
+            Type::Generic { name: sname, args } if self.structs.contains_key(sname) => {
+                st.clear_struct_prefix_meta(bname);
+                self.register_struct_fields_ssa_generic(st, bname, sname, args, 0);
+                if scr_is_view || !scr_buf_origins.is_empty() || scr_is_freed_slice || scr_is_stack_slice {
+                    let mut all_slices = BTreeSet::new();
+                    collect_all_struct_slice_fields(sname, "", &self.structs, &mut all_slices, 0);
+                    for rel in all_slices {
+                        let fkey = format!("{}.{}", bname, rel);
+                        if scr_is_view {
+                            st.view_fields.insert(fkey.clone());
+                        }
+                        if !scr_buf_origins.is_empty() {
+                            st.slice_buf_origin
+                                .insert(fkey.clone(), scr_buf_origins.clone());
+                        }
+                        if scr_is_freed_slice {
+                            st.freed_slices.insert(fkey.clone());
+                        }
+                        if scr_is_stack_slice {
+                            st.stack_slices.insert(fkey);
+                        }
+                    }
+                }
+            }
             Type::Resource { name, state } => {
                 st.linear_state.insert(
                     bname.to_string(),
@@ -197,18 +226,6 @@ impl<'a> Verifier<'a> {
 
     pub(crate) fn register_struct_fields_ssa(&self, st: &mut VerifyState, prefix: &str, sname: &str, depth: usize) {
         self.register_struct_fields_ssa_generic(st, prefix, sname, &[], depth);
-    }
-
-    pub(crate) fn copy_struct_fields_ssa(
-        &self,
-        st: &mut VerifyState,
-        dst_prefix: &str,
-        src_prefix: &str,
-        sname: &str,
-        _depth: usize,
-    ) {
-        let mut visiting = Vec::new();
-        self.copy_struct_fields_ssa_inner(st, dst_prefix, src_prefix, sname, &[], &mut visiting);
     }
 
     fn copy_struct_fields_ssa_inner(
@@ -318,19 +335,6 @@ impl<'a> Verifier<'a> {
             }
         }
         visiting.pop();
-    }
-
-    pub(crate) fn bind_struct_lit_ssa(
-        &self,
-        f: &FnDecl,
-        st: &mut VerifyState,
-        prefix: &str,
-        sname: &str,
-        provided: &[(String, Expr)],
-        _depth: usize,
-    ) {
-        let mut visiting = Vec::new();
-        self.bind_struct_lit_ssa_inner(f, st, prefix, sname, &[], provided, &mut visiting);
     }
 
     fn bind_struct_lit_ssa_inner(
@@ -448,25 +452,37 @@ impl<'a> Verifier<'a> {
         value: &Expr,
         val_info: &ExprInfo,
     ) {
+        self.bind_struct_value_ssa_generic(f, st, dst_prefix, sname, &[], value, val_info);
+    }
+
+    pub(crate) fn bind_struct_value_ssa_generic(
+        &self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        dst_prefix: &str,
+        sname: &str,
+        type_args: &[Type],
+        value: &Expr,
+        val_info: &ExprInfo,
+    ) {
         let same_path_copy = field_path(value).as_deref() == Some(dst_prefix);
         if !same_path_copy {
-            // Snapshot src metadata before clearing dst_prefix (only clears dst_prefix.*).
             if let ExprKind::StructLit {
                 name: lit_name,
-                fields: lit_fields, .. } = &value.kind
+                fields: lit_fields,
+                type_args: lit_targs,
+            } = &value.kind
             {
+                let eff_args = if lit_targs.is_empty() { type_args } else { lit_targs.as_slice() };
                 st.clear_struct_prefix_meta(dst_prefix);
                 let facts = st.path_conds.len();
-                self.bind_struct_lit_ssa(f, st, dst_prefix, lit_name, lit_fields, 0);
-                // Field expressions may read the destination, so only values captured while the
-                // literal was evaluated may constrain it.
+                let mut visiting = Vec::new();
+                self.bind_struct_lit_ssa_inner(f, st, dst_prefix, lit_name, eff_args, lit_fields, &mut visiting);
                 st.path_conds.truncate(facts);
-                self.bind_evaluated_fields(st, dst_prefix, sname, val_info);
+                self.bind_evaluated_fields_generic(st, dst_prefix, sname, eff_args, val_info);
             } else if !val_info.struct_field_ssas.is_empty() {
                 st.clear_struct_prefix_meta(dst_prefix);
-                // First register/havoc all struct fields so every field has a valid SSA entry,
-                // then equate each field with its proven return SSA from `val_info.struct_field_ssas`.
-                self.havoc_struct_fields(st, dst_prefix, sname, 0);
+                self.havoc_struct_fields_generic(st, dst_prefix, sname, type_args, 0);
                 for (rel_key, ret_ssa) in &val_info.struct_field_ssas {
                     let dst_key = format!("{}.{}", dst_prefix, rel_key);
                     let fssa = st.fresh(&dst_key);
@@ -481,35 +497,34 @@ impl<'a> Verifier<'a> {
                         .push(Formula::eq(LinExpr::var(&fssa), LinExpr::var(ret_ssa)));
                 }
             } else if let Some(src_path) = field_path(value) {
-                // Copy fields before clearing if dst doesn't overlap src; copy_struct_fields_ssa
-                // reads src_key before writing dst_key.
-                self.copy_struct_fields_ssa(st, dst_prefix, &src_path, sname, 0);
+                let mut visiting = Vec::new();
+                self.copy_struct_fields_ssa_inner(st, dst_prefix, &src_path, sname, type_args, &mut visiting);
             } else {
                 st.clear_struct_prefix_meta(dst_prefix);
-                self.havoc_struct_fields(st, dst_prefix, sname, 0);
+                self.havoc_struct_fields_generic(st, dst_prefix, sname, type_args, 0);
             }
         }
-        // Propagate read-only view slice fields from `val_info.ro_struct_fields`!
         for rel in &val_info.ro_struct_fields {
             st.view_fields.insert(format!("{}.{}", dst_prefix, rel));
         }
         for rel in &val_info.stack_struct_fields {
             st.stack_slices.insert(format!("{}.{}", dst_prefix, rel));
         }
-        self.assume_invariants_at(st, dst_prefix, sname, 0);
+        self.assume_invariants_at_generic(st, dst_prefix, sname, type_args);
     }
 
-    pub(crate) fn bind_struct_lit_subst(
+    pub(crate) fn bind_struct_lit_subst_generic(
         &self,
         st: &VerifyState,
         prefix: &str,
         sname: &str,
+        type_args: &[Type],
         provided: &[(String, Expr)],
         subst: &mut HashMap<String, LinExpr>,
         _depth: usize,
     ) {
         let mut visiting = Vec::new();
-        self.bind_struct_lit_subst_inner(st, prefix, sname, &[], provided, subst, &mut visiting);
+        self.bind_struct_lit_subst_inner(st, prefix, sname, type_args, provided, subst, &mut visiting);
     }
 
     fn bind_struct_lit_subst_inner(
@@ -573,8 +588,15 @@ impl<'a> Verifier<'a> {
         visiting.pop();
     }
 
-    fn bind_evaluated_fields(&self, st: &mut VerifyState, prefix: &str, sname: &str, value: &ExprInfo) {
-        self.havoc_struct_fields(st, prefix, sname, 0);
+    fn bind_evaluated_fields_generic(
+        &self,
+        st: &mut VerifyState,
+        prefix: &str,
+        sname: &str,
+        type_args: &[Type],
+        value: &ExprInfo,
+    ) {
+        self.havoc_struct_fields_generic(st, prefix, sname, type_args, 0);
         for (rel, source) in &value.struct_field_ssas {
             let key = format!("{}.{}", prefix, rel);
             let ssa = st.fresh(&key);
@@ -599,14 +621,18 @@ impl<'a> Verifier<'a> {
             out.insert(key, ssa);
         };
         match ty {
-            Type::Struct(sub) => {
+            Type::Struct(sub) | Type::Generic { name: sub, .. } if self.structs.contains_key(sub) => {
+                let sub_args: &[Type] = match ty {
+                    Type::Generic { args, .. } => args,
+                    _ => &[],
+                };
                 let place = source.and_then(field_path);
                 let ssas = if !info.struct_field_ssas.is_empty() {
                     info.struct_field_ssas.clone()
                 } else if let Some(path) = place {
                     let mut unused = HashMap::new();
                     let mut shape = BTreeMap::new();
-                    self.create_ret_struct_field_ssas(st, "lit", "", sub, &mut unused, &mut shape, 0);
+                    self.create_ret_struct_field_ssas_generic(st, "lit", "", sub, sub_args, &mut unused, &mut shape, 0);
                     shape
                         .into_keys()
                         .map(|rel| {
@@ -615,7 +641,7 @@ impl<'a> Verifier<'a> {
                         })
                         .collect()
                 } else {
-                    self.fresh_struct_ssas(st, "lit", sub)
+                    self.fresh_struct_ssas_generic(st, "lit", sub, sub_args)
                 };
                 for (rel, ssa) in ssas {
                     out.insert(format!("{}.{}", field, rel), ssa);
@@ -646,10 +672,42 @@ impl<'a> Verifier<'a> {
         sname: &str,
         ens_subst: &mut HashMap<String, LinExpr>,
         out_field_ssas: &mut BTreeMap<String, String>,
+        depth: usize,
+    ) {
+        self.create_ret_struct_field_ssas_generic(
+            st,
+            ret_var,
+            rel_prefix,
+            sname,
+            &[],
+            ens_subst,
+            out_field_ssas,
+            depth,
+        );
+    }
+
+    pub(crate) fn create_ret_struct_field_ssas_generic(
+        &self,
+        st: &mut VerifyState,
+        ret_var: &str,
+        rel_prefix: &str,
+        sname: &str,
+        type_args: &[Type],
+        ens_subst: &mut HashMap<String, LinExpr>,
+        out_field_ssas: &mut BTreeMap<String, String>,
         _depth: usize,
     ) {
         let mut visiting = Vec::new();
-        self.create_ret_struct_field_ssas_inner(st, ret_var, rel_prefix, sname, &[], ens_subst, out_field_ssas, &mut visiting);
+        self.create_ret_struct_field_ssas_inner(
+            st,
+            ret_var,
+            rel_prefix,
+            sname,
+            type_args,
+            ens_subst,
+            out_field_ssas,
+            &mut visiting,
+        );
     }
 
     fn create_ret_struct_field_ssas_inner(

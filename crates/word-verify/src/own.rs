@@ -196,7 +196,7 @@ impl<'a> TypeTable<'a> {
         if depth > DEPTH_LIMIT {
             return true;
         }
-        if let Type::Struct(n) | Type::Enum(n) = ty {
+        if let Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } = ty {
             if let Some(d) = self.info.decl(n) {
                 if d.effects.iter().any(|e| e == "mem" || e == "raw_mem") {
                     return true;
@@ -846,7 +846,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
             }
             let scalar = eff_param_ty.is_numeric() || eff_param_ty == Type::Bool;
-            let mutates = p.ownership == Ownership::Inout || mode == Use::Move;
+            let iface_mut_tp = callee.starts_with("__iface::")
+                && p.ownership != Ownership::View
+                && matches!(eff_param_ty, Type::TypeParam(_));
+            let mutates = p.ownership == Ownership::Inout || mode == Use::Move || iface_mut_tp;
             if mutates || !scalar {
                 if let Some(path) = place_path(arg) {
                     places.push((path, mutates, arg.span));
@@ -1072,7 +1075,10 @@ impl<'t, 'a> Pass<'t, 'a> {
             .and_then(|p| p.first().cloned())
             .is_some_and(|r| self.var(&r).is_some_and(|v| v.borrow));
         if droppable && !on_self {
-            if matches!(peek.ty.as_ref(), Some(Type::Enum(n)) if self.table.info.decl(n).is_some()) {
+            if matches!(
+                peek.ty.as_ref(),
+                Some(Type::Enum(n) | Type::Generic { name: n, .. }) if self.table.info.decl(n).is_some()
+            ) {
                 self.diag(
                     "E_UNSUPPORTED_DROP",
                     &scrutinee.span,
@@ -1102,12 +1108,12 @@ impl<'t, 'a> Pass<'t, 'a> {
                 _ => {}
             }
         } else if !droppable && is_place(scrutinee) && self.move_only(peek.ty.as_ref()) {
-            if matches!(scrutinee.kind, ExprKind::FieldAccess(..)) {
+            if matches!(scrutinee.kind, ExprKind::FieldAccess(..) | ExprKind::Index(..)) {
                 self.diag(
                     "E_PARTIAL_MOVE",
                     &scrutinee.span,
-                    format!("`match` would consume the linear field `{}`", scrutinee.to_source()),
-                    "consume it inside the owner's `drop`",
+                    format!("`match` would consume the non-Copy place `{}`", scrutinee.to_source()),
+                    "move the whole owner first or borrow instead",
                 );
             } else if !on_self
                 && !peek.ty.as_ref().is_some_and(Type::is_linear)
@@ -1152,7 +1158,19 @@ impl<'t, 'a> Pass<'t, 'a> {
             } else if droppable && !on_self {
                 if arm.pattern.is_none() {
                     let all: Vec<Type> = enum_decl
-                        .map(|d| d.variants.iter().filter_map(|v| v.payload.clone()).collect())
+                        .map(|d| {
+                            d.variants
+                                .iter()
+                                .filter_map(|v| v.payload.as_ref())
+                                .map(|p| {
+                                    if enum_subst.is_empty() {
+                                        p.clone()
+                                    } else {
+                                        subst_ty_own(p, &enum_subst)
+                                    }
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default();
                     for t in all {
                         self.record_drop(Some(&t), &scrutinee.span);

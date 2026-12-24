@@ -396,13 +396,14 @@ impl<'a> Env<'a> {
                 Type::Infer
             }
             ExprKind::Try(inner) => match self.expand(&self.type_of(inner, locals)) {
-                Type::Generic { name, args }
-                    if matches!(
-                        name.rsplit("::").next().unwrap_or(&name).rsplit_once("__").map_or(name.as_str(), |(_, s)| s),
-                        "Option" | "Result"
-                    ) =>
-                {
-                    args.into_iter().next().unwrap_or(Type::Infer)
+                Type::Generic { name, args } => {
+                    let base = name.rsplit("::").next().unwrap_or(&name);
+                    let short = base.rsplit_once("__").map_or(base, |(_, s)| s);
+                    if matches!(short, "Option" | "Result") {
+                        args.into_iter().next().unwrap_or(Type::Infer)
+                    } else {
+                        Type::Infer
+                    }
                 }
                 _ => Type::Infer,
             },
@@ -430,7 +431,7 @@ impl<'a> Env<'a> {
                         | (Type::Enum(a), Type::Enum(b))
                         | (Type::Generic { name: a, .. }, Type::Generic { name: b, .. }) => a == b,
                         (a, b) if a == b => true,
-                        (_, Type::TypeParam(_)) => true,
+                        (Type::TypeParam(_), Type::TypeParam(_)) => true,
                         _ => false,
                     };
                     if !head_match {

@@ -559,6 +559,17 @@ impl<'a> Verifier<'a> {
         self.ensure_consts_evaluated();
 
         self.emit_item_diags("");
+        if self.diagnostics.iter().any(|d| d.code == "E_RECURSIVE_TYPE") {
+            return VerifyReport {
+                total_functions: 0,
+                cached_hits: 0,
+                proven_obligations: 0,
+                eliminated_bounds_checks: 0,
+                eliminated_div_checks: 0,
+                proof_hashes: BTreeMap::new(),
+                diagnostics: self.diagnostics.clone(),
+            };
+        }
         self.verify_iface_impls("");
 
         let mut cached_hits = 0usize;
@@ -621,6 +632,17 @@ impl<'a> Verifier<'a> {
 
         let crate_name = cache.crate_name();
         self.emit_item_diags(crate_name);
+        if self.diagnostics.iter().any(|d| d.code == "E_RECURSIVE_TYPE") {
+            return VerifyReport {
+                total_functions: 0,
+                cached_hits: 0,
+                proven_obligations: 0,
+                eliminated_bounds_checks: 0,
+                eliminated_div_checks: 0,
+                proof_hashes: BTreeMap::new(),
+                diagnostics: self.diagnostics.clone(),
+            };
+        }
         self.verify_iface_impls(crate_name);
         let mut total_functions = 0usize;
         let mut cached_hits = 0usize;

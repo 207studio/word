@@ -440,9 +440,14 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        // Track per-field SSA, struct copy `view_fields`, and call-return `ens ret.<field>`
-        if let Type::Struct(ref sname) = eff_ty {
-            self.bind_struct_value_ssa(f, st, name, sname, value, &val_info);
+        match &eff_ty {
+            Type::Struct(sname) => {
+                self.bind_struct_value_ssa(f, st, name, sname, value, &val_info);
+            }
+            Type::Generic { name: sname, args } if self.structs.contains_key(sname) => {
+                self.bind_struct_value_ssa_generic(f, st, name, sname, args, value, &val_info);
+            }
+            _ => {}
         }
 
         if let Some(ref_expr) = refinement {
@@ -695,19 +700,30 @@ impl<'a> Verifier<'a> {
                 let pre_breaks = st.break_states.len();
                 let pre_path_len = st.path_conds.len();
 
-                let scr_enum_name: Option<String> = match scr_info.ty {
-                    Some(Type::Enum(en)) => Some(en),
+                let (scr_enum_name, scr_enum_args): (Option<String>, Vec<Type>) = match &scr_info.ty {
+                    Some(Type::Enum(en)) => (Some(en.clone()), Vec::new()),
+                    Some(Type::Generic { name: en, args }) if self.enums.contains_key(en) => {
+                        (Some(en.clone()), args.clone())
+                    }
                     _ => match &scrutinee.kind {
                         ExprKind::Var(v) => match st.var_types.get(v) {
-                            Some(Type::Enum(en)) => Some(en.clone()),
-                            _ => None,
+                            Some(Type::Enum(en)) => (Some(en.clone()), Vec::new()),
+                            Some(Type::Generic { name: en, args }) if self.enums.contains_key(en) => {
+                                (Some(en.clone()), args.clone())
+                            }
+                            _ => (None, Vec::new()),
                         },
-                        ExprKind::EnumVariant { enum_name, .. } => Some(enum_name.clone()),
+                        ExprKind::EnumVariant { enum_name, type_args, .. } => {
+                            (Some(enum_name.clone()), type_args.clone())
+                        }
                         ExprKind::Call { callee, type_args, .. } => match self.resolve_call_sig(f, callee, type_args).map(|s| s.ret_ty.clone()) {
-                            Some(Type::Enum(en)) => Some(en),
-                            _ => None,
+                            Some(Type::Enum(en)) => (Some(en), Vec::new()),
+                            Some(Type::Generic { name: en, args }) if self.enums.contains_key(&en) => {
+                                (Some(en), args)
+                            }
+                            _ => (None, Vec::new()),
                         },
-                        _ => None,
+                        _ => (None, Vec::new()),
                     },
                 };
                 let mut covered_variants: HashSet<String> = HashSet::new();
@@ -732,7 +748,8 @@ impl<'a> Verifier<'a> {
                                 }
                                 if let Some(ref bname) = arm.binding {
                                     if let Some(ref raw_pty) = vdecl.payload {
-                                        let pty = self.resolve_type(raw_pty, &f.name, &f.crate_name, &pat.span);
+                                        let sub_pty = self.subst_enum_payload(&f.crate_name, enum_name, &scr_enum_args, raw_pty);
+                                        let pty = self.resolve_type(&sub_pty, &f.name, &f.crate_name, &pat.span);
                                         self.bind_match_payload(
                                             &mut arm_st,
                                             bname,
@@ -760,7 +777,8 @@ impl<'a> Verifier<'a> {
                                         );
                                     }
                                 } else if let Some(ref raw_pty) = vdecl.payload {
-                                    let pty = self.resolve_type(raw_pty, &f.name, &f.crate_name, &pat.span);
+                                    let sub_pty = self.subst_enum_payload(&f.crate_name, enum_name, &scr_enum_args, raw_pty);
+                                    let pty = self.resolve_type(&sub_pty, &f.name, &f.crate_name, &pat.span);
                                     if pty.is_linear() {
                                         self.emit_fn_diag(
                                             f,
@@ -1241,6 +1259,9 @@ impl<'a> Verifier<'a> {
                     Some(Type::Struct(sname)) => {
                         self.bind_struct_value_ssa(f, st, name, sname, value, &val_info);
                     }
+                    Some(Type::Generic { name: sname, args }) if self.structs.contains_key(sname) => {
+                        self.bind_struct_value_ssa_generic(f, st, name, sname, args, value, &val_info);
+                    }
                     Some(Type::Enum(ename)) => {
                         self.assume_enum_range(st, &ssa, ename);
                         if val_info.is_view {
@@ -1321,6 +1342,28 @@ impl<'a> Verifier<'a> {
                                         None,
                                         format!("declare `struct {}` before mutating its fields", sname),
                                     );
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            Type::Generic { ref name, ref args } if self.structs.contains_key(name) => {
+                                if let Some(decl_fields) = self.struct_fields_substituted(name, args) {
+                                    if let Some((_, fty, _)) = decl_fields.into_iter().find(|(n, _, _)| n == fld) {
+                                        cur = fty;
+                                    } else {
+                                        self.emit_fn_diag(
+                                            f,
+                                            "E_UNKNOWN_FIELD",
+                                            &stmt.span,
+                                            format!("struct `{}` has no field `{}` in assignment `{}`", name, fld, full_path),
+                                            None,
+                                            None,
+                                            format!("check declared fields of struct `{}`", name),
+                                        );
+                                        ok = false;
+                                        break;
+                                    }
+                                } else {
                                     ok = false;
                                     break;
                                 }
@@ -1430,6 +1473,9 @@ impl<'a> Verifier<'a> {
                     }
                     Some(Type::Struct(sub_sname)) => {
                         self.bind_struct_value_ssa(f, st, &full_path, sub_sname, value, &val_info);
+                    }
+                    Some(Type::Generic { name: sub_sname, args }) if self.structs.contains_key(sub_sname) => {
+                        self.bind_struct_value_ssa_generic(f, st, &full_path, sub_sname, args, value, &val_info);
                     }
                     Some(Type::Enum(ename)) => {
                         self.assume_enum_range(st, &ssa, ename);
@@ -1779,19 +1825,30 @@ impl<'a> Verifier<'a> {
                 let pre_breaks = st.break_states.len();
                 let pre_path_len = st.path_conds.len();
 
-                let scr_enum_name: Option<String> = match scr_info.ty {
-                    Some(Type::Enum(en)) => Some(en),
+                let (scr_enum_name, scr_enum_args): (Option<String>, Vec<Type>) = match &scr_info.ty {
+                    Some(Type::Enum(en)) => (Some(en.clone()), Vec::new()),
+                    Some(Type::Generic { name: en, args }) if self.enums.contains_key(en) => {
+                        (Some(en.clone()), args.clone())
+                    }
                     _ => match &scrutinee.kind {
                         ExprKind::Var(v) => match st.var_types.get(v) {
-                            Some(Type::Enum(en)) => Some(en.clone()),
-                            _ => None,
+                            Some(Type::Enum(en)) => (Some(en.clone()), Vec::new()),
+                            Some(Type::Generic { name: en, args }) if self.enums.contains_key(en) => {
+                                (Some(en.clone()), args.clone())
+                            }
+                            _ => (None, Vec::new()),
                         },
-                        ExprKind::EnumVariant { enum_name, .. } => Some(enum_name.clone()),
+                        ExprKind::EnumVariant { enum_name, type_args, .. } => {
+                            (Some(enum_name.clone()), type_args.clone())
+                        }
                         ExprKind::Call { callee, type_args, .. } => match self.resolve_call_sig(f, callee, type_args).map(|s| s.ret_ty.clone()) {
-                            Some(Type::Enum(en)) => Some(en),
-                            _ => None,
+                            Some(Type::Enum(en)) => (Some(en), Vec::new()),
+                            Some(Type::Generic { name: en, args }) if self.enums.contains_key(&en) => {
+                                (Some(en), args)
+                            }
+                            _ => (None, Vec::new()),
                         },
-                        _ => None,
+                        _ => (None, Vec::new()),
                     },
                 };
                 let mut covered_variants: HashSet<String> = HashSet::new();
@@ -1816,7 +1873,8 @@ impl<'a> Verifier<'a> {
                                 }
                                 if let Some(ref bname) = arm.binding {
                                     if let Some(ref raw_pty) = vdecl.payload {
-                                        let pty = self.resolve_type(raw_pty, &f.name, &f.crate_name, &pat.span);
+                                        let sub_pty = self.subst_enum_payload(&f.crate_name, enum_name, &scr_enum_args, raw_pty);
+                                        let pty = self.resolve_type(&sub_pty, &f.name, &f.crate_name, &pat.span);
                                         self.bind_match_payload(
                                             &mut arm_st,
                                             bname,
@@ -2677,6 +2735,22 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn subst_enum_payload(&self, crate_name: &str, enum_name: &str, type_args: &[Type], raw_pty: &Type) -> Type {
+        if type_args.is_empty() {
+            return raw_pty.clone();
+        }
+        let Some(decl) = self.types.enum_decl(crate_name, enum_name) else {
+            return raw_pty.clone();
+        };
+        let map: HashMap<String, Type> = decl
+            .type_params
+            .iter()
+            .cloned()
+            .zip(type_args.iter().cloned())
+            .collect();
+        subst_stmt_ty(raw_pty, &map)
+    }
+
     pub(crate) fn havoc_assigned_set(&self, st: &mut VerifyState, assigned: &BTreeSet<String>) {
         for v in assigned {
             let hv = st.fresh(v);
@@ -2695,6 +2769,9 @@ impl<'a> Verifier<'a> {
                     }
                     Type::Struct(sname) => {
                         self.havoc_struct_fields(st, v, &sname, 0);
+                    }
+                    Type::Generic { name: sname, args } if self.structs.contains_key(&sname) => {
+                        self.havoc_struct_fields_generic(st, v, &sname, &args, 0);
                     }
                     _ => {}
                 }
@@ -2981,19 +3058,34 @@ impl<'a> Verifier<'a> {
                     subst.insert("v.len".to_string(), rlen.clone());
                 }
                 if let Some(path) = field_path(expr) {
-                    if let Some(Type::Struct(sname)) = self.resolve_ssa_key_type(st, &path) {
-                        self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst, 0);
-                        self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst, 0);
+                    match self.resolve_ssa_key_type(st, &path) {
+                        Some(Type::Struct(sname)) => {
+                            self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst, 0);
+                            self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst, 0);
+                        }
+                        Some(Type::Generic { name: sname, args }) if self.structs.contains_key(&sname) => {
+                            self.bind_struct_arg_subst_generic(st, &path, "ret", &sname, &args, &mut subst, 0);
+                            self.bind_struct_arg_subst_generic(st, &path, "v", &sname, &args, &mut subst, 0);
+                        }
+                        _ => {}
                     }
-                } else if let Some(sname) = match &expr.kind {
-                    ExprKind::StructLit { name, fields, .. } if ret_info.struct_field_ssas.is_empty() => {
-                        Some((name, fields))
+                } else if let ExprKind::StructLit { name, fields, type_args } = &expr.kind {
+                    if ret_info.struct_field_ssas.is_empty() {
+                        let targs = if !type_args.is_empty() {
+                            type_args.as_slice()
+                        } else if let Type::Generic { args, .. } = fn_ret_ty {
+                            args.as_slice()
+                        } else {
+                            &[]
+                        };
+                        self.bind_struct_lit_subst_generic(st, "ret", name, targs, fields, &mut subst, 0);
+                        self.bind_struct_lit_subst_generic(st, "v", name, targs, fields, &mut subst, 0);
+                    } else {
+                        for (rel_key, fssa) in &ret_info.struct_field_ssas {
+                            subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
+                            subst.insert(format!("v.{}", rel_key), LinExpr::var(fssa));
+                        }
                     }
-                    _ => None,
-                } {
-                    let (sname, fields) = sname;
-                    self.bind_struct_lit_subst(st, "ret", sname, fields, &mut subst, 0);
-                    self.bind_struct_lit_subst(st, "v", sname, fields, &mut subst, 0);
                 } else if !ret_info.struct_field_ssas.is_empty() {
                     for (rel_key, fssa) in &ret_info.struct_field_ssas {
                         subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
@@ -3003,7 +3095,9 @@ impl<'a> Verifier<'a> {
 
                 let has_verifiable_ret = !subst.is_empty() || *fn_ret_ty == Type::Unit;
                 for p in &f.params {
-                    if p.ownership != Ownership::Inout && !matches!(p.ty, Type::Struct(_)) {
+                    if p.ownership != Ownership::Inout
+                        && !matches!(p.ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_))
+                    {
                         let len_key = format!("{}.len", p.name);
                         subst.entry(p.name.clone()).or_insert_with(|| LinExpr::var(&p.name));
                         if matches!(p.ty, Type::Slice(_)) {
@@ -3096,4 +3190,18 @@ fn merge_buf_cap(st: &mut VerifyState, branches: &[&VerifyState], var: &str) {
 
 pub(crate) fn has_call(e: &Expr) -> bool {
     matches!(e.kind, ExprKind::Call { .. }) || crate::own::children(e).into_iter().any(has_call)
+}
+
+fn subst_stmt_ty(ty: &Type, map: &HashMap<String, Type>) -> Type {
+    match ty {
+        Type::TypeParam(p) => map.get(p).cloned().unwrap_or_else(|| ty.clone()),
+        Type::Slice(e) => Type::Slice(Box::new(subst_stmt_ty(e, map))),
+        Type::Array(e, n) => Type::Array(Box::new(subst_stmt_ty(e, map)), *n),
+        Type::NamedArray(e, n) => Type::NamedArray(Box::new(subst_stmt_ty(e, map)), n.clone()),
+        Type::Generic { name, args } => Type::Generic {
+            name: name.clone(),
+            args: args.iter().map(|a| subst_stmt_ty(a, map)).collect(),
+        },
+        other => other.clone(),
+    }
 }

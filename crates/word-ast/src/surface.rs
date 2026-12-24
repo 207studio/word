@@ -53,7 +53,8 @@ fn is_pod_hoistable_ty(ty: &Type, non_pod: &HashSet<String>) -> bool {
     match ty {
         Type::Bool | Type::Unit => true,
         t if t.is_numeric() => true,
-        Type::Resource { .. } | Type::Slice(_) | Type::TypeParam(_) | Type::Infer => false,
+        Type::Slice(_) => true,
+        Type::Resource { .. } | Type::TypeParam(_) | Type::Infer => false,
         Type::Array(e, _) | Type::NamedArray(e, _) => is_pod_hoistable_ty(e, non_pod),
         Type::Struct(n) | Type::Enum(n) => {
             !non_pod.contains(n) && !non_pod.contains(strip_qualifier(n))
@@ -221,25 +222,32 @@ impl ParamPlaceMap {
                 .and_modify(|e| merge(e, &flags))
                 .or_insert(flags);
         };
-        let is_scalar_or_tp = |p: &Param| {
-            p.ownership == Ownership::Copy
-                && (p.ty.is_numeric()
-                    || p.ty == Type::Bool
-                    || matches!(p.ty, Type::TypeParam(_)))
+        let is_scalar = |p: &Param| {
+            p.ownership == Ownership::Copy && (p.ty.is_numeric() || p.ty == Type::Bool)
+        };
+        let has_copy_bound = |bounds: &[(String, Vec<TypeBound>)], tp: &str| {
+            bounds
+                .iter()
+                .any(|(t, bs)| t == tp && bs.iter().any(|b| b.iface == "Copy"))
         };
         for f in &program.functions {
             let flags: Vec<bool> = f
                 .params
                 .iter()
                 .map(|p| {
-                    if is_scalar_or_tp(p) {
+                    if is_scalar(p) {
                         true
-                    } else if f.ret_ownership == Ownership::Copy
-                        && is_pod_hoistable_ty(&p.ty, &non_pod)
-                    {
-                        match p.ownership {
-                            Ownership::View => true,
-                            Ownership::Copy => !f.body.is_empty() && !stmts_mutate_var(&f.body, &p.name),
+                    } else if f.ret_ownership == Ownership::Copy {
+                        match (&p.ty, p.ownership) {
+                            (Type::TypeParam(tp), Ownership::Copy) => {
+                                has_copy_bound(&f.type_bounds, tp)
+                                    && !f.body.is_empty()
+                                    && !stmts_mutate_var(&f.body, &p.name)
+                            }
+                            (ty, Ownership::View) if is_pod_hoistable_ty(ty, &non_pod) => true,
+                            (ty, Ownership::Copy) if is_pod_hoistable_ty(ty, &non_pod) => {
+                                !f.body.is_empty() && !stmts_mutate_var(&f.body, &p.name)
+                            }
                             _ => false,
                         }
                     } else {
@@ -250,7 +258,7 @@ impl ParamPlaceMap {
             record_flags(&f.name, flags);
         }
         for f in &program.extern_fns {
-            let flags: Vec<bool> = f.params.iter().map(is_scalar_or_tp).collect();
+            let flags: Vec<bool> = f.params.iter().map(is_scalar).collect();
             record_flags(&f.name, flags);
         }
         for iface in &program.ifaces {
@@ -260,7 +268,7 @@ impl ParamPlaceMap {
                     .params
                     .iter()
                     .map(|p| {
-                        is_scalar_or_tp(p)
+                        is_scalar(p)
                             || (m.ret_ownership == Ownership::Copy
                                 && p.ownership == Ownership::View
                                 && is_pod_hoistable_ty(&p.ty, &non_pod))
@@ -1655,7 +1663,7 @@ impl SurfaceResolver {
                 let recv_ty = self.infer_expr_ty(receiver, env);
                 if let Some(Type::TypeParam(ref tp_name)) = recv_ty {
                     if let Some((iface_decl, iface_args, method_decl)) =
-                        self.lookup_bound_method(tp_name, method, bounds)
+                        self.lookup_bound_method(tp_name, method, bounds, span)?
                     {
                         let mut subst = HashMap::new();
                         subst.insert("Self".to_string(), Type::TypeParam(tp_name.clone()));
@@ -1996,8 +2004,12 @@ impl SurfaceResolver {
         tp_name: &str,
         method: &str,
         bounds: &HashMap<String, Vec<TypeBound>>,
-    ) -> Option<(&IfaceDecl, Vec<Type>, &IfaceMethodDecl)> {
-        let bs = bounds.get(tp_name)?;
+        span: Span,
+    ) -> Result<Option<(&IfaceDecl, Vec<Type>, &IfaceMethodDecl)>, String> {
+        let Some(bs) = bounds.get(tp_name) else {
+            return Ok(None);
+        };
+        let mut found: Vec<(&IfaceDecl, Vec<Type>, &IfaceMethodDecl)> = Vec::new();
         for b in bs {
             if b.iface == "Copy" {
                 continue;
@@ -2013,10 +2025,25 @@ impl SurfaceResolver {
                 continue;
             };
             if let Some(m) = iface.methods.iter().find(|m| m.name == method) {
-                return Some((iface, b.args.clone(), m));
+                if !found.iter().any(|(prev, prev_args, _)| {
+                    prev.name == iface.name && prev_args == &b.args
+                }) {
+                    found.push((iface, b.args.clone(), m));
+                }
             }
         }
-        None
+        if found.len() > 1 {
+            let names: Vec<String> = found.iter().map(|(i, _, _)| i.name.clone()).collect();
+            return Err(format!(
+                "line {}:{}: ambiguous method `{}` on bounded type parameter `{}` (declared in: {})",
+                span.line,
+                span.col,
+                method,
+                tp_name,
+                names.join(", ")
+            ));
+        }
+        Ok(found.into_iter().next())
     }
 
     fn lookup_specialized_associated(
@@ -2028,7 +2055,18 @@ impl SurfaceResolver {
         let arg_disps: Vec<String> = type_args.iter().map(Type::display).collect();
         let owner_cand = format!("{}<{}>", type_part, arg_disps.join(", "));
         let mangled_cand = format!("{}<{}>", type_part.replace("::", "__"), arg_disps.join(", "));
-        for cand in [&owner_cand, &mangled_cand] {
+        let actual_owner_ty = Type::Generic {
+            name: type_part.to_string(),
+            args: type_args.to_vec(),
+        };
+        let actual_mangled_ty = Type::Generic {
+            name: type_part.replace("::", "__"),
+            args: type_args.to_vec(),
+        };
+        for (cand, actual_ty) in [
+            (&owner_cand, &actual_owner_ty),
+            (&mangled_cand, &actual_mangled_ty),
+        ] {
             if let Some(ms) = self.methods.get(&(cand.clone(), method_part.to_string())) {
                 if ms.len() == 1 {
                     let fname = ms[0].clone();
@@ -2047,43 +2085,28 @@ impl SurfaceResolver {
                     return Some((fname, rem));
                 }
             }
-            let mut pat_matches = Vec::new();
+            let mut pat_matches: Vec<(&str, &[String], &str)> = Vec::new();
             for (pat_owner, mname, tps, fname) in &self.pattern_methods {
                 if mname == method_part && match_owner_pattern(pat_owner, cand, tps) {
-                    if !pat_matches.contains(fname) {
-                        pat_matches.push(fname.clone());
+                    if !pat_matches.iter().any(|(_, _, prev)| *prev == fname.as_str()) {
+                        pat_matches.push((pat_owner.as_str(), tps.as_slice(), fname.as_str()));
                     }
                 }
             }
             if pat_matches.len() == 1 {
-                let fname = pat_matches.remove(0);
+                let (pat_owner, tps, fname) = pat_matches[0];
                 let mut rem = Vec::new();
-                if let Some(sig) = self.fn_sigs.get(&fname) {
-                    if let Some((_, _, tps, _)) = self
-                        .pattern_methods
-                        .iter()
-                        .find(|(_, mname, _, fn_n)| mname == method_part && fn_n == &fname)
-                    {
-                        let mut bmap = HashMap::new();
-                        if let Some((pat_owner, _, _, _)) = self
-                            .pattern_methods
-                            .iter()
-                            .find(|(_, mname, _, fn_n)| mname == method_part && fn_n == &fname)
-                        {
-                            let _ = match_owner_pattern_bindings(pat_owner, cand, tps, &mut bmap);
-                        }
-                        if sig.type_params.len() == bmap.len() {
-                            for tp in &sig.type_params {
-                                if let Some(v) = bmap.get(tp) {
-                                    if let Some(t) = type_args.iter().find(|ta| ta.display() == *v) {
-                                        rem.push(t.clone());
-                                    }
-                                }
+                if let Some(sig) = self.fn_sigs.get(fname) {
+                    let mut subst: HashMap<String, Type> = HashMap::new();
+                    if unify_owner_pattern_types(pat_owner, actual_ty, tps, &mut subst) {
+                        for tp in &sig.type_params {
+                            if let Some(t) = subst.get(tp) {
+                                rem.push(t.clone());
                             }
                         }
                     }
                 }
-                return Some((fname, rem));
+                return Some((fname.to_string(), rem));
             }
         }
         None
@@ -2484,6 +2507,55 @@ impl SurfaceResolver {
 fn match_owner_pattern(pat: &str, actual: &str, tps: &[String]) -> bool {
     let mut bindings = HashMap::new();
     match_owner_pattern_bindings(pat, actual, tps, &mut bindings)
+}
+
+fn unify_owner_pattern_types(
+    pat: &str,
+    actual: &Type,
+    tps: &[String],
+    subst: &mut HashMap<String, Type>,
+) -> bool {
+    let pat = pat.trim();
+    if tps.iter().any(|tp| tp == pat) {
+        if let Some(prev) = subst.get(pat) {
+            return prev == actual;
+        }
+        subst.insert(pat.to_string(), actual.clone());
+        return true;
+    }
+    if let Some(p_in) = pat.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return match (split_top_level_semi(p_in), actual) {
+            (Some((pe, pn)), Type::Array(ae, an)) => {
+                pn.trim() == an.to_string() && unify_owner_pattern_types(pe, ae, tps, subst)
+            }
+            (Some((pe, pn)), Type::NamedArray(ae, an)) => {
+                pn.trim() == an.as_str() && unify_owner_pattern_types(pe, ae, tps, subst)
+            }
+            (None, Type::Slice(ae)) => unify_owner_pattern_types(p_in, ae, tps, subst),
+            _ => false,
+        };
+    }
+    if let Some((phead, prest)) = pat.split_once('<') {
+        let Some(pinner) = prest.strip_suffix('>') else {
+            return false;
+        };
+        let pargs = split_top_level_commas(pinner);
+        return match actual {
+            Type::Generic { name, args }
+                if phead.trim() == name.as_str() && pargs.len() == args.len() =>
+            {
+                pargs
+                    .into_iter()
+                    .zip(args.iter())
+                    .all(|(pa, aa)| unify_owner_pattern_types(pa, aa, tps, subst))
+            }
+            Type::Slice(ae) if phead.trim() == "Slice" && pargs.len() == 1 => {
+                unify_owner_pattern_types(pargs[0], ae, tps, subst)
+            }
+            _ => false,
+        };
+    }
+    pat == actual.display()
 }
 
 fn match_owner_pattern_bindings(

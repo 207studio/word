@@ -7,7 +7,6 @@ use crate::state::VerifyState;
 use crate::summary::{field_path, field_root};
 use crate::Verifier;
 
-const DEPTH_LIMIT: usize = 16;
 const DEFINITION_LIMIT: usize = 8;
 
 fn join(prefix: &str, field: &str) -> String {
@@ -584,6 +583,89 @@ impl<'a> Verifier<'a> {
                     _ => None,
                 }
             }
+            ExprKind::StructLit { name, fields, type_args } => {
+                if !type_args.is_empty() {
+                    Some(Type::Generic {
+                        name: name.clone(),
+                        args: type_args.clone(),
+                    })
+                } else if let Some(decl) = self.types.struct_decl(&f.crate_name, name) {
+                    if decl.type_params.is_empty() {
+                        Some(Type::Struct(name.clone()))
+                    } else {
+                        let mut map = HashMap::new();
+                        for (fname, fexpr) in fields {
+                            if let (Some((_, fty)), Some(aty)) = (
+                                decl.fields.iter().find(|(n, _)| n == fname),
+                                self.infer_contract_expr_ty(f, st, ret_ty, v_ty, fexpr),
+                            ) {
+                                unify_inv_ty(fty, &aty, &mut map);
+                            }
+                        }
+                        let args: Vec<Type> = decl
+                            .type_params
+                            .iter()
+                            .map(|tp| map.get(tp).cloned().unwrap_or(Type::TypeParam(tp.clone())))
+                            .collect();
+                        Some(Type::Generic {
+                            name: name.clone(),
+                            args,
+                        })
+                    }
+                } else {
+                    Some(Type::Struct(name.clone()))
+                }
+            }
+            ExprKind::EnumVariant { enum_name, variant, payload, type_args } => {
+                if !type_args.is_empty() {
+                    Some(Type::Generic {
+                        name: enum_name.clone(),
+                        args: type_args.clone(),
+                    })
+                } else if let Some(decl) = self.types.enum_decl(&f.crate_name, enum_name) {
+                    if decl.type_params.is_empty() {
+                        Some(Type::Enum(enum_name.clone()))
+                    } else {
+                        let mut map = HashMap::new();
+                        if let (Some(pexpr), Some(pty)) = (
+                            payload.as_ref(),
+                            decl.variants
+                                .iter()
+                                .find(|v| v.name == *variant)
+                                .and_then(|v| v.payload.as_ref()),
+                        ) {
+                            if let Some(aty) = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, pexpr) {
+                                unify_inv_ty(pty, &aty, &mut map);
+                            }
+                        }
+                        let args: Vec<Type> = decl
+                            .type_params
+                            .iter()
+                            .map(|tp| map.get(tp).cloned().unwrap_or(Type::TypeParam(tp.clone())))
+                            .collect();
+                        Some(Type::Generic {
+                            name: enum_name.clone(),
+                            args,
+                        })
+                    }
+                } else {
+                    Some(Type::Enum(enum_name.clone()))
+                }
+            }
+            ExprKind::ArrayLit(elems) => elems
+                .first()
+                .and_then(|e| self.infer_contract_expr_ty(f, st, ret_ty, v_ty, e))
+                .map(|t| Type::Array(Box::new(t), elems.len())),
+            ExprKind::ArrayRepeat(e, n) => self
+                .infer_contract_expr_ty(f, st, ret_ty, v_ty, e)
+                .map(|t| Type::Array(Box::new(t), *n)),
+            ExprKind::ArrayRepeatConst(e, c) => self
+                .infer_contract_expr_ty(f, st, ret_ty, v_ty, e)
+                .map(|t| Type::NamedArray(Box::new(t), c.clone())),
+            ExprKind::Try(inner) => match self.infer_contract_expr_ty(f, st, ret_ty, v_ty, inner)? {
+                Type::Generic { args, .. } => args.into_iter().next(),
+                _ => None,
+            },
             ExprKind::Call { callee, args, type_args } => {
                 if callee == "old" {
                     return args
@@ -600,28 +682,32 @@ impl<'a> Verifier<'a> {
                     };
                 }
                 let sig = self.resolve_call_sig(f, callee, type_args)?;
-                let map: HashMap<String, Type> = sig
+                let mut map: HashMap<String, Type> = sig
                     .type_params
                     .iter()
                     .cloned()
                     .zip(type_args.iter().cloned())
                     .collect();
+                if map.len() < sig.type_params.len() {
+                    for (p, a) in sig.params.iter().zip(args.iter()) {
+                        if let Some(aty) = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, a) {
+                            unify_inv_ty(&p.ty, &aty, &mut map);
+                        }
+                    }
+                }
                 Some(subst_inv_ty(&sig.ret_ty, &map))
             }
-            ExprKind::IfExpr { then_body, else_body, .. } => {
-                let tail = |body: &[Stmt]| match body.last().map(|s| &s.kind) {
-                    Some(StmtKind::Expr(e)) => self.infer_contract_expr_ty(f, st, ret_ty, v_ty, e),
-                    _ => None,
-                };
-                tail(then_body).or_else(|| tail(else_body))
+            ExprKind::IfExpr { then_body, else_body, .. } => self
+                .infer_contract_block_ty(f, st, ret_ty, v_ty, then_body)
+                .or_else(|| self.infer_contract_block_ty(f, st, ret_ty, v_ty, else_body)),
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                let scr_ty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, scrutinee);
+                arms.iter().find_map(|a| {
+                    let mut arm_st = st.clone();
+                    self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
+                    self.infer_contract_block_ty(f, &arm_st, ret_ty, v_ty, &a.body)
+                })
             }
-            ExprKind::MatchExpr { arms, .. } => arms.iter().find_map(|a| {
-                if let Some(StmtKind::Expr(e)) = a.body.last().map(|s| &s.kind) {
-                    self.infer_contract_expr_ty(f, st, ret_ty, v_ty, e)
-                } else {
-                    None
-                }
-            }),
             ExprKind::FieldAccess(base, seg) => {
                 let bty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, base)?;
                 let (sname, targs) = match bty {
@@ -648,25 +734,158 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn infer_struct_expr_ty(&self, owner: &StructDecl, expr: &Expr) -> Option<Type> {
+    fn bind_contract_arm_payload(
+        &self,
+        crate_name: &str,
+        var_types: &mut HashMap<String, Type>,
+        scr_ty: Option<&Type>,
+        arm: &MatchArm,
+    ) {
+        let (Some(bname), Some(pat)) = (&arm.binding, &arm.pattern) else {
+            return;
+        };
+        let ExprKind::EnumVariant { enum_name, variant, type_args, .. } = &pat.kind else {
+            return;
+        };
+        let (ename, targs) = match scr_ty {
+            Some(Type::Enum(n)) => (n.as_str(), Vec::new()),
+            Some(Type::Generic { name, args }) => (name.as_str(), args.clone()),
+            _ => (enum_name.as_str(), type_args.clone()),
+        };
+        let Some(decl) = self.types.enum_decl(crate_name, ename) else {
+            return;
+        };
+        let map: HashMap<String, Type> = decl
+            .type_params
+            .iter()
+            .cloned()
+            .zip(targs.into_iter())
+            .collect();
+        if let Some(pty) = decl
+            .variants
+            .iter()
+            .find(|v| v.name == *variant)
+            .and_then(|v| v.payload.as_ref())
+        {
+            var_types.insert(bname.clone(), subst_inv_ty(pty, &map));
+        }
+    }
+
+    fn infer_contract_block_ty(
+        &self,
+        f: &FnDecl,
+        st: &VerifyState,
+        ret_ty: &Type,
+        v_ty: Option<&Type>,
+        body: &[Stmt],
+    ) -> Option<Type> {
+        let mut local_st = st.clone();
+        let len = body.len();
+        for (i, s) in body.iter().enumerate() {
+            if i + 1 == len {
+                if let StmtKind::Expr(e) = &s.kind {
+                    return self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, e);
+                }
+                return None;
+            }
+            if let StmtKind::Let { name, ty, value, .. } = &s.kind {
+                let eff = if *ty == Type::Infer {
+                    self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, value)
+                        .unwrap_or(Type::Infer)
+                } else {
+                    ty.clone()
+                };
+                local_st.var_types.insert(name.clone(), eff);
+            }
+        }
+        None
+    }
+
+    fn infer_struct_expr_ty(
+        &self,
+        owner: &StructDecl,
+        locals: &HashMap<String, Type>,
+        expr: &Expr,
+    ) -> Option<Type> {
         match &expr.kind {
-            ExprKind::Var(root) => owner
-                .fields
-                .iter()
-                .find(|(f, _)| f == root)
-                .map(|(_, t)| t.clone()),
-            ExprKind::Index(arr, _) => match self.infer_struct_expr_ty(owner, arr)? {
+            ExprKind::Var(root) => locals.get(root).cloned().or_else(|| {
+                owner
+                    .fields
+                    .iter()
+                    .find(|(f, _)| f == root)
+                    .map(|(_, t)| t.clone())
+            }),
+            ExprKind::Index(arr, _) => match self.infer_struct_expr_ty(owner, locals, arr)? {
                 Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => Some(*e),
+                _ => None,
+            },
+            ExprKind::StructLit { name, fields, type_args } => {
+                if !type_args.is_empty() {
+                    Some(Type::Generic {
+                        name: name.clone(),
+                        args: type_args.clone(),
+                    })
+                } else if let Some(decl) = self.types.struct_decl(&owner.crate_name, name) {
+                    if decl.type_params.is_empty() {
+                        Some(Type::Struct(name.clone()))
+                    } else {
+                        let mut map = HashMap::new();
+                        for (fname, fexpr) in fields {
+                            if let (Some((_, fty)), Some(aty)) = (
+                                decl.fields.iter().find(|(n, _)| n == fname),
+                                self.infer_struct_expr_ty(owner, locals, fexpr),
+                            ) {
+                                unify_inv_ty(fty, &aty, &mut map);
+                            }
+                        }
+                        let args: Vec<Type> = decl
+                            .type_params
+                            .iter()
+                            .map(|tp| map.get(tp).cloned().unwrap_or(Type::TypeParam(tp.clone())))
+                            .collect();
+                        Some(Type::Generic {
+                            name: name.clone(),
+                            args,
+                        })
+                    }
+                } else {
+                    Some(Type::Struct(name.clone()))
+                }
+            }
+            ExprKind::EnumVariant { enum_name, type_args, .. } => {
+                if !type_args.is_empty() {
+                    Some(Type::Generic {
+                        name: enum_name.clone(),
+                        args: type_args.clone(),
+                    })
+                } else {
+                    Some(Type::Enum(enum_name.clone()))
+                }
+            }
+            ExprKind::ArrayLit(elems) => elems
+                .first()
+                .and_then(|e| self.infer_struct_expr_ty(owner, locals, e))
+                .map(|t| Type::Array(Box::new(t), elems.len())),
+            ExprKind::ArrayRepeat(e, n) => self
+                .infer_struct_expr_ty(owner, locals, e)
+                .map(|t| Type::Array(Box::new(t), *n)),
+            ExprKind::ArrayRepeatConst(e, c) => self
+                .infer_struct_expr_ty(owner, locals, e)
+                .map(|t| Type::NamedArray(Box::new(t), c.clone())),
+            ExprKind::Try(inner) => match self.infer_struct_expr_ty(owner, locals, inner)? {
+                Type::Generic { args, .. } => args.into_iter().next(),
                 _ => None,
             },
             ExprKind::Call { callee, args, type_args } => {
                 if callee == "old" {
-                    return args.first().and_then(|a| self.infer_struct_expr_ty(owner, a));
+                    return args
+                        .first()
+                        .and_then(|a| self.infer_struct_expr_ty(owner, locals, a));
                 }
                 if callee == "slice.get" {
                     return match args
                         .first()
-                        .and_then(|a| self.infer_struct_expr_ty(owner, a))?
+                        .and_then(|a| self.infer_struct_expr_ty(owner, locals, a))?
                     {
                         Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => Some(*e),
                         _ => None,
@@ -679,30 +898,34 @@ impl<'a> Verifier<'a> {
                 } else {
                     self.fn_sigs.get(callee)
                 }?;
-                let map: HashMap<String, Type> = sig
+                let mut map: HashMap<String, Type> = sig
                     .type_params
                     .iter()
                     .cloned()
                     .zip(type_args.iter().cloned())
                     .collect();
+                if map.len() < sig.type_params.len() {
+                    for (p, a) in sig.params.iter().zip(args.iter()) {
+                        if let Some(aty) = self.infer_struct_expr_ty(owner, locals, a) {
+                            unify_inv_ty(&p.ty, &aty, &mut map);
+                        }
+                    }
+                }
                 Some(subst_inv_ty(&sig.ret_ty, &map))
             }
-            ExprKind::IfExpr { then_body, else_body, .. } => {
-                let tail = |body: &[Stmt]| match body.last().map(|s| &s.kind) {
-                    Some(StmtKind::Expr(e)) => self.infer_struct_expr_ty(owner, e),
-                    _ => None,
-                };
-                tail(then_body).or_else(|| tail(else_body))
+            ExprKind::IfExpr { then_body, else_body, .. } => self
+                .infer_struct_block_ty(owner, locals, then_body)
+                .or_else(|| self.infer_struct_block_ty(owner, locals, else_body)),
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                let scr_ty = self.infer_struct_expr_ty(owner, locals, scrutinee);
+                arms.iter().find_map(|a| {
+                    let mut arm_locals = locals.clone();
+                    self.bind_contract_arm_payload(&owner.crate_name, &mut arm_locals, scr_ty.as_ref(), a);
+                    self.infer_struct_block_ty(owner, &arm_locals, &a.body)
+                })
             }
-            ExprKind::MatchExpr { arms, .. } => arms.iter().find_map(|a| {
-                if let Some(StmtKind::Expr(e)) = a.body.last().map(|s| &s.kind) {
-                    self.infer_struct_expr_ty(owner, e)
-                } else {
-                    None
-                }
-            }),
             ExprKind::FieldAccess(base, seg) => {
-                let bty = self.infer_struct_expr_ty(owner, base)?;
+                let bty = self.infer_struct_expr_ty(owner, locals, base)?;
                 let (sname, targs) = match bty {
                     Type::Struct(n) => (n, Vec::new()),
                     Type::Generic { name, args } => (name, args),
@@ -725,6 +948,34 @@ impl<'a> Verifier<'a> {
             }
             _ => None,
         }
+    }
+
+    fn infer_struct_block_ty(
+        &self,
+        owner: &StructDecl,
+        locals: &HashMap<String, Type>,
+        body: &[Stmt],
+    ) -> Option<Type> {
+        let mut local = locals.clone();
+        let len = body.len();
+        for (i, s) in body.iter().enumerate() {
+            if i + 1 == len {
+                if let StmtKind::Expr(e) = &s.kind {
+                    return self.infer_struct_expr_ty(owner, &local, e);
+                }
+                return None;
+            }
+            if let StmtKind::Let { name, ty, value, .. } = &s.kind {
+                let eff = if *ty == Type::Infer {
+                    self.infer_struct_expr_ty(owner, &local, value)
+                        .unwrap_or(Type::Infer)
+                } else {
+                    ty.clone()
+                };
+                local.insert(name.clone(), eff);
+            }
+        }
+        None
     }
 
     pub(crate) fn check_contract_opaque_privacy_with_v(
@@ -826,10 +1077,123 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
+        match &expr.kind {
+            ExprKind::IfExpr { cond, then_body, else_body } => {
+                self.check_contract_opaque_privacy_with_v(f, st, ret_ty, v_ty, cond);
+                self.check_contract_stmts_opaque_privacy(f, st, ret_ty, v_ty, then_body);
+                self.check_contract_stmts_opaque_privacy(f, st, ret_ty, v_ty, else_body);
+                return;
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.check_contract_opaque_privacy_with_v(f, st, ret_ty, v_ty, scrutinee);
+                let scr_ty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, scrutinee);
+                for a in arms {
+                    if let Some(p) = &a.pattern {
+                        self.check_contract_opaque_privacy_with_v(f, st, ret_ty, v_ty, p);
+                    }
+                    let mut arm_st = st.clone();
+                    self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
+                    self.check_contract_stmts_opaque_privacy(f, &arm_st, ret_ty, v_ty, &a.body);
+                }
+                return;
+            }
+            _ => {}
+        }
         let mut sub = Vec::new();
         contract_child_exprs(expr, &mut sub);
         for c in sub {
             self.check_contract_opaque_privacy_with_v(f, st, ret_ty, v_ty, c);
+        }
+    }
+
+    fn check_contract_stmts_opaque_privacy(
+        &mut self,
+        f: &FnDecl,
+        st: &VerifyState,
+        ret_ty: &Type,
+        v_ty: Option<&Type>,
+        stmts: &[Stmt],
+    ) {
+        let mut local_st = st.clone();
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Let { name, ty, refinement, value, .. } => {
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
+                    let eff = if *ty == Type::Infer {
+                        self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, value)
+                            .unwrap_or(Type::Infer)
+                    } else {
+                        ty.clone()
+                    };
+                    local_st.var_types.insert(name.clone(), eff.clone());
+                    if let Some(r) = refinement {
+                        self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, Some(&eff), r);
+                    }
+                }
+                StmtKind::LetMatch { name, ty, refinement, scrutinee, arms, .. } => {
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, scrutinee);
+                    let scr_ty = self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, scrutinee);
+                    let mut inferred = None;
+                    for a in arms {
+                        if let Some(p) = &a.pattern {
+                            self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, p);
+                        }
+                        let mut arm_st = local_st.clone();
+                        self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
+                        self.check_contract_stmts_opaque_privacy(f, &arm_st, ret_ty, v_ty, &a.body);
+                        if inferred.is_none() {
+                            inferred = self.infer_contract_block_ty(f, &arm_st, ret_ty, v_ty, &a.body);
+                        }
+                    }
+                    let eff = if *ty == Type::Infer {
+                        inferred.unwrap_or(Type::Infer)
+                    } else {
+                        ty.clone()
+                    };
+                    local_st.var_types.insert(name.clone(), eff.clone());
+                    if let Some(r) = refinement {
+                        self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, Some(&eff), r);
+                    }
+                }
+                StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
+                }
+                StmtKind::IndexAssign { index, value, .. } => {
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, index);
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
+                }
+                StmtKind::If { cond, then_body, else_body } => {
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, cond);
+                    self.check_contract_stmts_opaque_privacy(f, &local_st, ret_ty, v_ty, then_body);
+                    self.check_contract_stmts_opaque_privacy(f, &local_st, ret_ty, v_ty, else_body);
+                }
+                StmtKind::Match { scrutinee, arms } => {
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, scrutinee);
+                    let scr_ty = self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, scrutinee);
+                    for a in arms {
+                        if let Some(p) = &a.pattern {
+                            self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, p);
+                        }
+                        let mut arm_st = local_st.clone();
+                        self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
+                        self.check_contract_stmts_opaque_privacy(f, &arm_st, ret_ty, v_ty, &a.body);
+                    }
+                }
+                StmtKind::While { cond, invariants, decreases, body } => {
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, cond);
+                    for inv in invariants {
+                        self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, inv);
+                    }
+                    if let Some(dec) = decreases {
+                        self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, dec);
+                    }
+                    self.check_contract_stmts_opaque_privacy(f, &local_st, ret_ty, v_ty, body);
+                }
+                StmtKind::Return(e) | StmtKind::Expr(e) => {
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, e);
+                }
+                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            }
         }
     }
 
@@ -910,13 +1274,6 @@ impl<'a> Verifier<'a> {
             .collect()
     }
 
-    fn struct_fields_of(&self, sname: &str) -> Vec<(String, Type)> {
-        self.structs
-            .get(sname)
-            .map(|fs| fs.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect())
-            .unwrap_or_default()
-    }
-
     fn push_path_invariants(&self, st: &mut VerifyState, prefix: &str, sname: &str) {
         let crate_name = st.crate_name.clone();
         let Some(decl) = self.invariant_decl(&crate_name, sname) else { return };
@@ -968,51 +1325,92 @@ impl<'a> Verifier<'a> {
         visiting.pop();
     }
 
-    fn assume_invariants_in(
+    fn assume_invariants_in_inner(
         &self,
         st: &mut VerifyState,
         sname: &str,
+        type_args: &[Type],
         ssas: &BTreeMap<String, String>,
         prefix: &str,
-        depth: usize,
+        visiting: &mut Vec<String>,
     ) {
-        if depth > DEPTH_LIMIT {
+        let tkey = if type_args.is_empty() {
+            sname.to_string()
+        } else {
+            let args: Vec<String> = type_args.iter().map(Type::display).collect();
+            format!("{}<{}>", sname, args.join(","))
+        };
+        if visiting.contains(&tkey) {
             return;
         }
-        for (field, ty) in self.struct_fields_of(sname) {
-            if let Type::Struct(sub) = &ty {
-                self.assume_invariants_in(st, sub, ssas, &join(prefix, &field), depth + 1);
+        visiting.push(tkey);
+        if let Some(fields) = self.struct_fields_substituted(sname, type_args) {
+            for (field, ty, _) in fields {
+                match &ty {
+                    Type::Struct(sub) => {
+                        self.assume_invariants_in_inner(st, sub, &[], ssas, &join(prefix, &field), visiting);
+                    }
+                    Type::Generic { name: sub, args } => {
+                        self.assume_invariants_in_inner(st, sub, args, ssas, &join(prefix, &field), visiting);
+                    }
+                    _ => {}
+                }
             }
         }
         let crate_name = st.crate_name.clone();
-        let Some(decl) = self.invariant_decl(&crate_name, sname) else { return };
-        let facts = self.invariant_formulas(decl, &|rel| ssas.get(&join(prefix, rel)).map(LinExpr::var));
-        st.path_conds.extend(facts.into_iter().flatten().map(|(_, f)| f));
+        if let Some(decl) = self.invariant_decl(&crate_name, sname) {
+            let facts = self.invariant_formulas(decl, &|rel| ssas.get(&join(prefix, rel)).map(LinExpr::var));
+            st.path_conds.extend(facts.into_iter().flatten().map(|(_, f)| f));
+        }
+        visiting.pop();
     }
 
     pub(crate) fn assume_invariants_of(&self, st: &mut VerifyState, sname: &str, ssas: &BTreeMap<String, String>) {
-        self.assume_invariants_in(st, sname, ssas, "", 0);
+        self.assume_invariants_of_generic(st, sname, &[], ssas);
     }
 
-    pub(crate) fn fresh_struct_ssas(&self, st: &mut VerifyState, stem: &str, sname: &str) -> BTreeMap<String, String> {
+    pub(crate) fn assume_invariants_of_generic(
+        &self,
+        st: &mut VerifyState,
+        sname: &str,
+        type_args: &[Type],
+        ssas: &BTreeMap<String, String>,
+    ) {
+        let mut visiting = Vec::new();
+        self.assume_invariants_in_inner(st, sname, type_args, ssas, "", &mut visiting);
+    }
+
+    pub(crate) fn fresh_struct_ssas_generic(
+        &self,
+        st: &mut VerifyState,
+        stem: &str,
+        sname: &str,
+        type_args: &[Type],
+    ) -> BTreeMap<String, String> {
         let mut unused = HashMap::new();
         let mut fields = BTreeMap::new();
-        self.create_ret_struct_field_ssas(st, stem, "", sname, &mut unused, &mut fields, 0);
-        self.assume_invariants_of(st, sname, &fields);
+        self.create_ret_struct_field_ssas_generic(st, stem, "", sname, type_args, &mut unused, &mut fields, 0);
+        self.assume_invariants_of_generic(st, sname, type_args, &fields);
         fields
     }
 
-    /// Re-establishes what is known after `key` was havoced: every value on the path still satisfies its type.
     pub(crate) fn assume_invariants_along(&self, st: &mut VerifyState, key: &str) {
         let segments: Vec<&str> = key.split('.').collect();
         for end in 1..segments.len() {
             let prefix = segments[..end].join(".");
-            if let Some(Type::Struct(sname)) = self.resolve_ssa_key_type(st, &prefix) {
-                self.push_path_invariants(st, &prefix, &sname);
+            match self.resolve_ssa_key_type(st, &prefix) {
+                Some(Type::Struct(sname)) | Some(Type::Generic { name: sname, .. }) => {
+                    self.push_path_invariants(st, &prefix, &sname);
+                }
+                _ => {}
             }
         }
-        if let Some(Type::Struct(sname)) = self.resolve_ssa_key_type(st, key) {
-            self.assume_invariants_at(st, key, &sname, 0);
+        match self.resolve_ssa_key_type(st, key) {
+            Some(Type::Struct(sname)) => self.assume_invariants_at(st, key, &sname, 0),
+            Some(Type::Generic { name: sname, args }) => {
+                self.assume_invariants_at_generic(st, key, &sname, &args);
+            }
+            _ => {}
         }
     }
 
@@ -1155,14 +1553,26 @@ impl<'a> Verifier<'a> {
         expr: &Expr,
         errs: &mut Vec<(&'static str, String, String, Span, String)>,
     ) {
+        self.check_struct_expr_opaque_privacy_with_locals(owner, &HashMap::new(), expr, errs);
+    }
+
+    fn check_struct_expr_opaque_privacy_with_locals(
+        &self,
+        owner: &StructDecl,
+        locals: &HashMap<String, Type>,
+        expr: &Expr,
+        errs: &mut Vec<(&'static str, String, String, Span, String)>,
+    ) {
         if let Some(path) = field_path(expr) {
             let mut parts = path.split('.');
             if let Some(root) = parts.next() {
-                let mut cur_ty = owner
-                    .fields
-                    .iter()
-                    .find(|(f, _)| f == root)
-                    .map(|(_, t)| t.clone());
+                let mut cur_ty = locals.get(root).cloned().or_else(|| {
+                    owner
+                        .fields
+                        .iter()
+                        .find(|(f, _)| f == root)
+                        .map(|(_, t)| t.clone())
+                });
                 for seg in parts {
                     let (sname, targs) = match cur_ty.clone() {
                         Some(Type::Struct(n)) => (n, Vec::new()),
@@ -1210,7 +1620,7 @@ impl<'a> Verifier<'a> {
             return;
         }
         if let ExprKind::FieldAccess(base, seg) = &expr.kind {
-            if let Some(bty) = self.infer_struct_expr_ty(owner, base) {
+            if let Some(bty) = self.infer_struct_expr_ty(owner, locals, base) {
                 let sname = match bty {
                     Type::Struct(n) | Type::Generic { name: n, .. } => Some(n),
                     _ => None,
@@ -1240,11 +1650,141 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
+        match &expr.kind {
+            ExprKind::IfExpr { cond, then_body, else_body } => {
+                self.check_struct_expr_opaque_privacy_with_locals(owner, locals, cond, errs);
+                self.check_struct_stmts_opaque_privacy(owner, locals, then_body, errs);
+                self.check_struct_stmts_opaque_privacy(owner, locals, else_body, errs);
+                return;
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.check_struct_expr_opaque_privacy_with_locals(owner, locals, scrutinee, errs);
+                let scr_ty = self.infer_struct_expr_ty(owner, locals, scrutinee);
+                for a in arms {
+                    if let Some(p) = &a.pattern {
+                        self.check_struct_expr_opaque_privacy_with_locals(owner, locals, p, errs);
+                    }
+                    let mut arm_locals = locals.clone();
+                    self.bind_contract_arm_payload(&owner.crate_name, &mut arm_locals, scr_ty.as_ref(), a);
+                    self.check_struct_stmts_opaque_privacy(owner, &arm_locals, &a.body, errs);
+                }
+                return;
+            }
+            _ => {}
+        }
         let mut sub = Vec::new();
         contract_child_exprs(expr, &mut sub);
         for c in sub {
-            self.check_struct_expr_opaque_privacy(owner, c, errs);
+            self.check_struct_expr_opaque_privacy_with_locals(owner, locals, c, errs);
         }
+    }
+
+    fn check_struct_stmts_opaque_privacy(
+        &self,
+        owner: &StructDecl,
+        locals: &HashMap<String, Type>,
+        stmts: &[Stmt],
+        errs: &mut Vec<(&'static str, String, String, Span, String)>,
+    ) {
+        let mut local = locals.clone();
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Let { name, ty, refinement, value, .. } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
+                    let eff = if *ty == Type::Infer {
+                        self.infer_struct_expr_ty(owner, &local, value).unwrap_or(Type::Infer)
+                    } else {
+                        ty.clone()
+                    };
+                    local.insert(name.clone(), eff);
+                    if let Some(r) = refinement {
+                        self.check_struct_expr_opaque_privacy_with_locals(owner, &local, r, errs);
+                    }
+                }
+                StmtKind::LetMatch { name, ty, refinement, scrutinee, arms, .. } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, scrutinee, errs);
+                    let scr_ty = self.infer_struct_expr_ty(owner, &local, scrutinee);
+                    let mut inferred = None;
+                    for a in arms {
+                        if let Some(p) = &a.pattern {
+                            self.check_struct_expr_opaque_privacy_with_locals(owner, &local, p, errs);
+                        }
+                        let mut arm_locals = local.clone();
+                        self.bind_contract_arm_payload(&owner.crate_name, &mut arm_locals, scr_ty.as_ref(), a);
+                        self.check_struct_stmts_opaque_privacy(owner, &arm_locals, &a.body, errs);
+                        if inferred.is_none() {
+                            inferred = self.infer_struct_block_ty(owner, &arm_locals, &a.body);
+                        }
+                    }
+                    let eff = if *ty == Type::Infer {
+                        inferred.unwrap_or(Type::Infer)
+                    } else {
+                        ty.clone()
+                    };
+                    local.insert(name.clone(), eff);
+                    if let Some(r) = refinement {
+                        self.check_struct_expr_opaque_privacy_with_locals(owner, &local, r, errs);
+                    }
+                }
+                StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
+                }
+                StmtKind::IndexAssign { index, value, .. } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, index, errs);
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
+                }
+                StmtKind::If { cond, then_body, else_body } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, cond, errs);
+                    self.check_struct_stmts_opaque_privacy(owner, &local, then_body, errs);
+                    self.check_struct_stmts_opaque_privacy(owner, &local, else_body, errs);
+                }
+                StmtKind::Match { scrutinee, arms } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, scrutinee, errs);
+                    let scr_ty = self.infer_struct_expr_ty(owner, &local, scrutinee);
+                    for a in arms {
+                        if let Some(p) = &a.pattern {
+                            self.check_struct_expr_opaque_privacy_with_locals(owner, &local, p, errs);
+                        }
+                        let mut arm_locals = local.clone();
+                        self.bind_contract_arm_payload(&owner.crate_name, &mut arm_locals, scr_ty.as_ref(), a);
+                        self.check_struct_stmts_opaque_privacy(owner, &arm_locals, &a.body, errs);
+                    }
+                }
+                StmtKind::While { cond, invariants, decreases, body } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, cond, errs);
+                    for inv in invariants {
+                        self.check_struct_expr_opaque_privacy_with_locals(owner, &local, inv, errs);
+                    }
+                    if let Some(dec) = decreases {
+                        self.check_struct_expr_opaque_privacy_with_locals(owner, &local, dec, errs);
+                    }
+                    self.check_struct_stmts_opaque_privacy(owner, &local, body, errs);
+                }
+                StmtKind::Return(e) | StmtKind::Expr(e) => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, e, errs);
+                }
+                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            }
+        }
+    }
+}
+
+fn unify_inv_ty(pat: &Type, actual: &Type, map: &mut HashMap<String, Type>) {
+    match (pat, actual) {
+        (Type::TypeParam(tp), _) => {
+            map.entry(tp.clone()).or_insert_with(|| actual.clone());
+        }
+        (Type::Slice(a), Type::Slice(b))
+        | (Type::Array(a, _), Type::Array(b, _))
+        | (Type::NamedArray(a, _), Type::NamedArray(b, _)) => unify_inv_ty(a, b, map),
+        (Type::Generic { name: pa, args: pargs }, Type::Generic { name: aa, args: aargs })
+            if pa == aa && pargs.len() == aargs.len() =>
+        {
+            for (p, a) in pargs.iter().zip(aargs.iter()) {
+                unify_inv_ty(p, a, map);
+            }
+        }
+        _ => {}
     }
 }
 

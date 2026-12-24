@@ -1128,12 +1128,7 @@ impl Parser {
     fn parse_fn(&mut self, is_pub: bool) -> Result<FnDecl, String> {
         let fn_tok = self.expect(TokenKind::Fn)?;
         let (name, nspan) = self.expect_ident()?;
-        if name.starts_with("__iface") || name.contains("__i_") || name.contains("__m_") {
-            return Err(format!(
-                "line {}:{}: identifier '{}' uses reserved compiler mangling marker (`__iface`/`__i_`/`__m_`)",
-                nspan.line, nspan.col, name
-            ));
-        }
+        reject_reserved_ident(&name, nspan)?;
         let (type_params, type_bounds) = self.parse_type_params_with_bounds()?;
         self.type_params = type_params.clone();
         let params = self.parse_params()?;
@@ -1895,7 +1890,8 @@ impl Parser {
                     }
                     _ => Ownership::Copy,
                 };
-                let (name, _) = self.expect_ident()?;
+                let (name, nspan) = self.expect_ident()?;
+                reject_reserved_ident(&name, nspan)?;
                 let (explicit_ty, refinement) = if self.peek().kind == TokenKind::Colon {
                     self.advance();
                     let (t, r) = self.parse_type_with_opt_refinement(true)?;

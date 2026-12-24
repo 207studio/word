@@ -1583,3 +1583,271 @@ fn test_m2b_gate_v4_regressions() {
     let bad_g = Parser::new(tokenize("struct Box__g_3ti64 { x: i64 }").unwrap()).parse_program_raw();
     assert!(bad_g.is_err(), "reserved __g_ identifier must be rejected");
 }
+
+#[test]
+fn test_m2b_gate_v5_regressions() {
+    let swap_q = verify_modular_src(
+        r#"
+        struct Bx<T> { v: T, n: i64 }
+        struct C { q: Bx<i64> }
+        pub fn swap_q<U>(view u: U, inout c: C, d: C) -> i64
+            req c.q.n == 1 && d.q.n == 2
+            ens c.q.n == 1
+        {
+            c.q = d.q;
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        swap_q.iter().any(|d| d.code == "E_POSTCOND_FAIL"),
+        "FieldAssign on generic struct field must refresh subfields: {:#?}",
+        swap_q
+    );
+
+    let inv_wrap = verify_modular_src(
+        r#"
+        struct Bx<T> { val: i64, tag: T }
+        struct Raw { b: Bx<i64> }
+        pub opaque struct PosWrap { b: Bx<i64> }
+        inv b.val >= 0
+        pub fn break_wrap_inv<U>(w: PosWrap, r: Raw, view _u: U) -> i64
+            req r.b.val == -1
+        {
+            w.b = r.b;
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        inv_wrap.iter().any(|d| d.code == "E_TYPE_INV"),
+        "assigning invalid generic field into opaque struct must trigger E_TYPE_INV: {:#?}",
+        inv_wrap
+    );
+
+    let rebind_div = verify_modular_src(
+        r#"
+        struct Bx<T> { v: T, n: i64 }
+        pub iface MkB { fn mk(view self) -> Bx<i64>; }
+        pub fn dv<U: MkB>(view u: U) -> i64 {
+            let b = u.mk();
+            if b.n != 3 { ret 0; } else {}
+            b = u.mk();
+            ret 10 / b.n;
+        }
+        "#,
+    );
+    assert_eq!(
+        rebind_div.iter().map(|d| d.code).collect::<Vec<_>>(),
+        vec!["E_DIV_BY_ZERO"],
+        "reassigning generic struct local must havoc subfields: {:#?}",
+        rebind_div
+    );
+
+    let poly_rec = verify_modular_src(
+        r#"
+        struct Node<T> { v: T, a: Deep<T> }
+        struct Deep<T> { x: Node<Node<T>> }
+        struct C { n: Node<i64> }
+        pub fn g<U>(view u: U, c: C) -> i64 { ret 0; }
+        "#,
+    );
+    assert!(
+        poly_rec.iter().any(|d| d.code == "E_RECURSIVE_TYPE"),
+        "polymorphic recursive struct must return E_RECURSIVE_TYPE cleanly: {:#?}",
+        poly_rec
+    );
+
+    let ok_field_assign = verify_modular_src(
+        r#"
+        struct Bx<T> { v: T, n: i64 }
+        struct C { q: Bx<i64> }
+        pub fn ok<U>(view u: U, inout c: C) -> i64 ens c.q.n == 5 {
+            c.q.n = 5;
+            ret 0;
+        }
+        "#,
+    );
+    assert!(
+        ok_field_assign.is_empty(),
+        "valid generic nested FieldAssign must verify cleanly: {:#?}",
+        ok_field_assign
+    );
+
+    let ok_generic_match = verify_modular_src(
+        r#"
+        enum Opt<T> { Some(T), None }
+        pub iface G { fn get(view self) -> Opt<i64>; }
+        pub fn g<U: G>(view u: U) -> i64 {
+            match u.get() {
+                Opt::Some(x) => { ret x; }
+                _ => { ret 0; }
+            }
+        }
+        "#,
+    );
+    assert!(
+        ok_generic_match.is_empty(),
+        "valid match on iface-returned Opt<i64> must verify cleanly: {:#?}",
+        ok_generic_match
+    );
+
+    let arr_dup = verify_modular_src(
+        r#"
+        enum Opt<T> { Some(T), None }
+        pub iface ArrMaker<T> { fn get(view self) -> [Opt<T>; 2]; }
+        pub fn dup_noncopy<U: ArrMaker<U>>(view m: U) -> i64 {
+            let arr = m.get();
+            match arr[0] {
+                Opt::Some(a) => {
+                    match arr[0] {
+                        Opt::Some(b) => { ret 0; }
+                        _ => { ret 0; }
+                    }
+                }
+                _ => { ret 0; }
+            }
+        }
+        "#,
+    );
+    assert!(
+        arr_dup.iter().any(|d| d.code == "E_PARTIAL_MOVE"),
+        "matching non-Copy indexed Opt<U> must fail with E_PARTIAL_MOVE: {:#?}",
+        arr_dup
+    );
+
+    let bad_view = verify_modular_src(
+        r#"
+        pub iface Mut { fn bump(self) -> i64; }
+        pub fn bad_view<T: Copy + Mut>(view x: T) -> i64 { ret x.bump(); }
+        "#,
+    );
+    assert!(
+        bad_view.iter().any(|d| d.code == "E_VIEW_MUTATE"),
+        "non-view iface method on view T: Copy must fail with E_VIEW_MUTATE: {:#?}",
+        bad_view
+    );
+
+    let bad_alias = verify_modular_src(
+        r#"
+        pub iface Mut2 { fn touch(self, view other: Self) -> i64; }
+        pub fn bad_alias<T: Copy + Mut2>(x: T) -> i64 { ret x.touch(x); }
+        "#,
+    );
+    assert!(
+        bad_alias.iter().any(|d| d.code == "E_ALIAS_CONFLICT"),
+        "mutable aliasing on T: Copy + Mut2 must fail with E_ALIAS_CONFLICT: {:#?}",
+        bad_alias
+    );
+
+    let bad_havoc = verify_modular_src(
+        r#"
+        pub iface Mut { fn bump(self) -> i64; }
+        pub fn bad_havoc<T: Copy + Mut>(x: T, y: T) -> T
+            req x == y
+            ens ret == y
+        {
+            let _ = x.bump();
+            ret x;
+        }
+        "#,
+    );
+    assert!(
+        bad_havoc.iter().any(|d| d.code == "E_POSTCOND_FAIL"),
+        "non-view iface method on T: Copy must havoc x: {:#?}",
+        bad_havoc
+    );
+
+    assert_ok(
+        r#"
+        struct P { x: i64, s: Slice<u8> }
+        fn pv(view p: P, k: i64) -> i64 ens ret == p.x { ret p.x; }
+        fn slice_view_order() -> i64 ens ret == 1 {
+            let p = P { x: 1, s: "ab" };
+            ret pv(p, if true { p.x = 9; 0 } else { 0 });
+        }
+        "#,
+    );
+
+    let run_mut_src = r#"
+        opaque struct Counter { n: i64 }
+        inv n >= 0 && n < 100
+        iface Bump {
+            fn bump(self, delta: i64) -> i64
+                req delta >= 0 && delta < 10
+                ens ret >= 0;
+        }
+        impl Bump for Counter {
+            fn bump(self, delta: i64) -> i64
+                req delta >= 0 && delta < 10
+                ens ret >= 0
+            {
+                if self.n < 90 {
+                    self.n = self.n + delta;
+                }
+                ret self.n;
+            }
+        }
+        fn run<T: Bump>(c: T, flag: bool) -> i64 {
+            ret c.bump(if flag { 1 } else { 2 });
+        }
+        fn main_check() -> i64 {
+            let c = Counter { n: 10 };
+            ret run<Counter>(c, true);
+        }
+    "#;
+    assert_ok(run_mut_src);
+    let parsed_run = Parser::new(tokenize(run_mut_src).unwrap()).parse_program().unwrap();
+    let run_fn = parsed_run.functions.iter().find(|f| f.name == "run").unwrap();
+    let has_eval_hoist = run_fn.body.iter().any(|s| {
+        matches!(&s.kind, word_ast::ast::StmtKind::Let { name, .. } if name.starts_with("__eval_"))
+    });
+    assert!(
+        !has_eval_hoist,
+        "non-Copy / iface TypeParam arg `c` must not be hoisted by ControlDesugar: {:#?}",
+        run_fn.body
+    );
+
+    assert_ok(
+        r#"
+        struct Wrap<T> { v: T }
+        struct Pr<A, B> { a: A, b: B }
+        impl<A, B> Pr<B, Wrap<A>> {
+            fn mk(x: B, y: A) -> i64 ens ret == 5 { ret 5; }
+        }
+        struct Inner<T> { x: T }
+        struct Outer<A> { inner: A }
+        impl<T> Outer<Inner<T>> {
+            fn zero() -> i64 ens ret == 0 { ret 0; }
+        }
+        fn check_assoc() -> i64 ens ret == 5 {
+            let y: i32 = 3;
+            let q = Pr::<i64, Wrap<i32>>::mk(1, y);
+            let z = Outer::<Inner<i64>>::zero();
+            ret q + z;
+        }
+        "#,
+    );
+
+    assert!(
+        Parser::new(tokenize("fn foo__g_3ti64() -> i64 { ret 0; }").unwrap())
+            .parse_program_raw()
+            .is_err(),
+        "fn name with __g_ must be rejected"
+    );
+    assert!(
+        Parser::new(tokenize("fn f() -> i64 { let x__g_1: i64 = 0; ret x__g_1; }").unwrap())
+            .parse_program_raw()
+            .is_err(),
+        "let name with __g_ must be rejected"
+    );
+
+    let ambig_bound = r#"
+        pub iface A { fn m(view self) -> i64 ens ret == 1; }
+        pub iface B { fn m(view self) -> i64 ens ret == 2; }
+        pub fn g<U: A + B>(view u: U) -> i64 { ret u.m(); }
+    "#;
+    let mut p_ab = Parser::new(tokenize(ambig_bound).unwrap()).parse_program_raw().unwrap();
+    let ab_err = word_ast::resolve_surface(&mut p_ab).unwrap_err();
+    assert!(ab_err.contains("ambiguous method"), "expected ambiguous bound method error, got: {ab_err}");
+}

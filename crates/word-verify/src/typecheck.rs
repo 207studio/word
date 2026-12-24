@@ -194,6 +194,10 @@ impl<'a> Verifier<'a> {
                 self.canonical_enum_id(&f.crate_name, name)
                     != self.canonical_enum_id(&f.crate_name, enum_name)
             }
+            Some(Type::Generic { name, .. }) => {
+                self.canonical_enum_id(&f.crate_name, name)
+                    != self.canonical_enum_id(&f.crate_name, enum_name)
+            }
             Some(Type::Infer) | None => false,
             Some(_) => true,
         };
