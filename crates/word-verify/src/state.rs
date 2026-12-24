@@ -145,7 +145,7 @@ pub(crate) struct VerifyState {
     pub(crate) path_conds: Vec<Formula>,
     pub(crate) mul_terms: Vec<(LinExpr, LinExpr, String)>,
     pub(crate) break_states: Vec<BreakExitState>,
-    pub(crate) active_loop_invs: Vec<Vec<Expr>>,
+    pub(crate) active_loop_invs: Vec<(Vec<Expr>, HashSet<String>)>,
     pub(crate) ssa_counter: usize,
     pub(crate) proven_obligations: usize,
     pub(crate) eliminated_bounds_checks: usize,
@@ -244,6 +244,19 @@ impl VerifyState {
             .get(var)
             .cloned()
             .unwrap_or_else(|| var.to_string())
+    }
+
+    pub(crate) fn scoped_for_contract(&self, allowed_roots: &HashSet<String>) -> VerifyState {
+        let mut view = self.clone();
+        view.var_types.retain(|k, _| {
+            let root = k.split('.').next().unwrap_or(k.as_str());
+            allowed_roots.contains(root)
+        });
+        view.ssa_map.retain(|k, _| {
+            let root = k.split('.').next().unwrap_or(k.as_str());
+            allowed_roots.contains(root)
+        });
+        view
     }
 
     pub(crate) fn mark_buf_freed(&mut self, buf: &str) {

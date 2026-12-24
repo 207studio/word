@@ -181,7 +181,8 @@ impl Mono<'_> {
             }
             ExprKind::ArrayLit(elems) => {
                 let mut elem = element(expected);
-                let mut fallback = None;
+                let has_explicit_elem = elem.is_some();
+                let mut fallback: Option<Type> = None;
                 let mut weak = true;
                 let mut out = Vec::with_capacity(elems.len());
                 let mut weak_indices = Vec::new();
@@ -191,7 +192,12 @@ impl Mono<'_> {
                     if t.weak {
                         weak_indices.push((idx, t.ty.clone()));
                     } else if elem.is_none() {
-                        elem = t.ty.clone();
+                        let keep_first_numeric = !has_explicit_elem
+                            && fallback.as_ref().is_some_and(Type::is_numeric)
+                            && t.ty.as_ref().is_some_and(Type::is_numeric);
+                        if !keep_first_numeric {
+                            elem = t.ty.clone();
+                        }
                     }
                     fallback = fallback.or(t.ty);
                     out.push(t.expr);
@@ -206,7 +212,7 @@ impl Mono<'_> {
                     }
                 }
                 let len = out.len();
-                let elem = if weak { fallback } else { elem };
+                let elem = elem.or(fallback);
                 Walked {
                     kind: ExprKind::ArrayLit(out),
                     ty: elem.map(|t| Type::Array(Box::new(t), len)),
@@ -300,6 +306,7 @@ impl Mono<'_> {
             unreachable!()
         };
         let is_logic = |op: BinOp| matches!(op, BinOp::And | BinOp::Or);
+        let is_shift = |op: BinOp| matches!(op, BinOp::Shl | BinOp::Shr);
         let is_arith = |op: BinOp| {
             matches!(
                 op,
@@ -313,6 +320,37 @@ impl Mono<'_> {
                     | BinOp::BitXor
             )
         };
+        if is_shift(*top_op) {
+            let mut steps: Vec<(BinOp, &Expr, Span)> = Vec::new();
+            let mut cur = root;
+            while let ExprKind::BinOp(op, left, right) = &cur.kind {
+                if !is_shift(*op) {
+                    break;
+                }
+                steps.push((*op, right.as_ref(), cur.span));
+                cur = left.as_ref();
+            }
+            let hint = expected.filter(|t| t.is_numeric());
+            let mut acc = self.expr(cur, hint)?;
+            for (op, rhs, span) in steps.into_iter().rev() {
+                let b = self.expr(rhs, None)?;
+                let ty = legacy_let(acc.ty.clone());
+                let weak = acc.weak;
+                acc = Typed {
+                    expr: Expr {
+                        kind: ExprKind::BinOp(op, Box::new(acc.expr), Box::new(b.expr)),
+                        span,
+                    },
+                    ty,
+                    weak,
+                };
+            }
+            return Ok(Walked {
+                kind: acc.expr.kind,
+                ty: acc.ty,
+                weak: acc.weak,
+            });
+        }
         if is_logic(*top_op) {
             let mut steps: Vec<(BinOp, &Expr, Span)> = Vec::new();
             let mut cur = root;
@@ -358,72 +396,85 @@ impl Mono<'_> {
                 return self.binop(*top_op, l, r, expected);
             }
             let mut hint = expected.filter(|t| t.is_numeric()).cloned();
-            let mut retried = false;
-            loop {
-                let mut acc = match self.expr(cur, hint.as_ref()) {
-                    Ok(t) => t,
-                    Err(err) if !retried && hint.is_none() && err.contains("E_MONO_INFER") => {
-                        let mut found = None;
-                        for &(_, rhs, _) in steps.iter().rev() {
-                            if !self.needs_context(rhs) {
-                                if let Ok(probe) = self.expr(rhs, None) {
-                                    if !probe.weak
-                                        && probe.ty.as_ref().is_some_and(Type::is_numeric)
-                                    {
-                                        found = probe.ty;
-                                        break;
-                                    }
+            let ordered: Vec<(BinOp, &Expr, Span)> = steps.into_iter().rev().collect();
+            let mut acc = match self.expr(cur, hint.as_ref()) {
+                Ok(t) => t,
+                Err(err) if hint.is_none() && err.contains("E_MONO_INFER") => {
+                    let mut found = None;
+                    for &(_, rhs, _) in &ordered {
+                        if !self.needs_context(rhs) {
+                            if let Ok(probe) = self.expr(rhs, None) {
+                                if !probe.weak
+                                    && probe.ty.as_ref().is_some_and(Type::is_numeric)
+                                {
+                                    found = probe.ty;
+                                    break;
                                 }
                             }
                         }
-                        if let Some(nh) = found {
-                            hint = Some(nh);
-                            retried = true;
-                            continue;
-                        }
+                    }
+                    if let Some(nh) = found {
+                        hint = Some(nh);
+                        self.expr(cur, hint.as_ref())?
+                    } else {
                         return Err(err);
                     }
-                    Err(err) => return Err(err),
+                }
+                Err(err) => return Err(err),
+            };
+            let mut upgraded = false;
+            for (idx, &(op, rhs, span)) in ordered.iter().enumerate() {
+                let next = if acc.weak {
+                    hint.clone()
+                } else {
+                    acc.ty.clone().or_else(|| hint.clone())
                 };
-                let mut restart_hint: Option<Type> = None;
-                for &(op, rhs, span) in steps.iter().rev() {
-                    let next = if acc.weak {
-                        hint.clone()
-                    } else {
-                        acc.ty.clone().or_else(|| hint.clone())
-                    };
-                    let b = self.expr(rhs, next.as_ref())?;
-                    if acc.weak
-                        && !b.weak
-                        && !retried
-                        && b.ty != acc.ty
-                        && b.ty.as_ref().is_some_and(Type::is_numeric)
-                    {
-                        restart_hint = b.ty.clone();
-                        break;
+                let b = self.expr(rhs, next.as_ref())?;
+                if acc.weak
+                    && !b.weak
+                    && !upgraded
+                    && b.ty != acc.ty
+                    && b.ty.as_ref().is_some_and(Type::is_numeric)
+                {
+                    let nh = b.ty.clone();
+                    hint = nh.clone();
+                    upgraded = true;
+                    let mut re_acc = self.expr(cur, nh.as_ref())?;
+                    for &(prev_op, prev_rhs, prev_span) in &ordered[..idx] {
+                        let prev_b = self.expr(prev_rhs, nh.as_ref())?;
+                        let ty = arithmetic(&re_acc, &prev_b);
+                        let weak = re_acc.weak && prev_b.weak;
+                        re_acc = Typed {
+                            expr: Expr {
+                                kind: ExprKind::BinOp(
+                                    prev_op,
+                                    Box::new(re_acc.expr),
+                                    Box::new(prev_b.expr),
+                                ),
+                                span: prev_span,
+                            },
+                            ty,
+                            weak,
+                        };
                     }
-                    let ty = arithmetic(&acc, &b);
-                    let weak = acc.weak && b.weak;
-                    acc = Typed {
-                        expr: Expr {
-                            kind: ExprKind::BinOp(op, Box::new(acc.expr), Box::new(b.expr)),
-                            span,
-                        },
-                        ty,
-                        weak,
-                    };
+                    acc = re_acc;
                 }
-                if let Some(nh) = restart_hint {
-                    hint = Some(nh);
-                    retried = true;
-                    continue;
-                }
-                return Ok(Walked {
-                    kind: acc.expr.kind,
-                    ty: acc.ty,
-                    weak: acc.weak,
-                });
+                let ty = arithmetic(&acc, &b);
+                let weak = acc.weak && b.weak;
+                acc = Typed {
+                    expr: Expr {
+                        kind: ExprKind::BinOp(op, Box::new(acc.expr), Box::new(b.expr)),
+                        span,
+                    },
+                    ty,
+                    weak,
+                };
             }
+            return Ok(Walked {
+                kind: acc.expr.kind,
+                ty: acc.ty,
+                weak: acc.weak,
+            });
         }
         self.binop(*top_op, l, r, expected)
     }
@@ -436,6 +487,7 @@ impl Mono<'_> {
         expected: Option<&Type>,
     ) -> Result<Walked, String> {
         let logic = matches!(op, BinOp::And | BinOp::Or);
+        let shift = matches!(op, BinOp::Shl | BinOp::Shr);
         let compare = matches!(
             op,
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
@@ -447,6 +499,15 @@ impl Mono<'_> {
         } else {
             expected.filter(|t| t.is_numeric()).cloned()
         };
+        if shift {
+            let a = self.expr(l, hint.as_ref())?;
+            let b = self.expr(r, None)?;
+            return Ok(Walked {
+                kind: ExprKind::BinOp(op, Box::new(a.expr), Box::new(b.expr)),
+                ty: legacy_let(a.ty),
+                weak: a.weak,
+            });
+        }
         let swap = self.needs_context(l) && !self.needs_context(r);
         let (first, second) = if swap { (r, l) } else { (l, r) };
         let mut a = self.expr(first, hint.as_ref())?;
@@ -1318,7 +1379,11 @@ impl Mono<'_> {
                     match self.expr(value, hint) {
                         Ok(t) => {
                             if strong_ty.is_none() && !t.weak && t.ty.is_some() {
-                                strong_ty = t.ty.clone();
+                                let keep_first_numeric = fallback.as_ref().is_some_and(Type::is_numeric)
+                                    && t.ty.as_ref().is_some_and(Type::is_numeric);
+                                if !keep_first_numeric {
+                                    strong_ty = t.ty.clone();
+                                }
                             } else if fallback.is_none() && t.ty.is_some() {
                                 fallback = t.ty.clone();
                             }

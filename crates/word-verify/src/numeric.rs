@@ -3,7 +3,7 @@ use word_ast::ast::*;
 use word_smt::{prove_implication, Formula, LinExpr};
 
 use crate::typecheck::known_type;
-use crate::smt_bridge::{bool_equality, comparison};
+use crate::smt_bridge::{bool_equality, comparison, formula_size};
 use crate::interval::extract_lin_bounds;
 use crate::state::{ConstVal, ExprInfo, VerifyState};
 use crate::summary::field_path;
@@ -472,8 +472,17 @@ impl<'a> Verifier<'a> {
             }
             let meaning = match (&li.lin, &ri.lin) {
                 (Some(a), Some(b)) if li.ty == Some(Type::Bool) && ri.ty == Some(Type::Bool) => {
-                    matches!(op, BinOp::Eq | BinOp::Ne)
-                        .then(|| bool_equality(op, st.bool_meaning(a), st.bool_meaning(b)))
+                    matches!(op, BinOp::Eq | BinOp::Ne).then(|| {
+                        let ma = st.bool_meaning(a);
+                        let mb = st.bool_meaning(b);
+                        if formula_size(&ma.0) + formula_size(&mb.0) > 64 {
+                            let same = Formula::eq(a.clone(), b.clone());
+                            let differ = Formula::not(same.clone());
+                            if op == BinOp::Eq { (same, differ) } else { (differ, same) }
+                        } else {
+                            bool_equality(op, ma, mb)
+                        }
+                    })
                 }
                 (Some(a), Some(b)) => comparison(op, a.clone(), b.clone()).map(|yes| (yes.clone(), Formula::not(yes))),
                 _ => self

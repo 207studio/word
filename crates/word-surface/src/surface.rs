@@ -1062,6 +1062,7 @@ impl<'a> ControlDesugar<'a> {
     }
 
     fn desugar_value_stmts(&mut self, stmts: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
+        let saved = self.var_tys.clone();
         let len = stmts.len();
         let mut out = Vec::with_capacity(len);
         for (idx, stmt) in stmts.into_iter().enumerate() {
@@ -1078,6 +1079,7 @@ impl<'a> ControlDesugar<'a> {
             }
             self.desugar_stmt(stmt, &mut out)?;
         }
+        self.var_tys = saved;
         Ok(out)
     }
 
@@ -1136,13 +1138,11 @@ impl<'a> ControlDesugar<'a> {
                 refinement,
                 value,
             } => {
-                if ty != Type::Infer {
-                    self.var_tys.insert(name.clone(), ty.clone());
-                } else if let Some(inferred) = self.infer_value_ty(&value) {
-                    self.var_tys.insert(name.clone(), inferred);
+                let next_ty = if ty != Type::Infer {
+                    Some(ty.clone())
                 } else {
-                    self.var_tys.remove(&name);
-                }
+                    self.infer_value_ty(&value)
+                };
                 match value.kind {
                     ExprKind::IfExpr {
                         cond,
@@ -1154,7 +1154,7 @@ impl<'a> ControlDesugar<'a> {
                         let else_body = self.desugar_value_stmts(else_body)?;
                         out.push(Stmt {
                             kind: StmtKind::LetMatch {
-                                name,
+                                name: name.clone(),
                                 ownership,
                                 ty,
                                 refinement,
@@ -1170,7 +1170,7 @@ impl<'a> ControlDesugar<'a> {
                         let arms = self.desugar_value_arms(scr_ty.as_ref(), arms)?;
                         out.push(Stmt {
                             kind: StmtKind::LetMatch {
-                                name,
+                                name: name.clone(),
                                 ownership,
                                 ty,
                                 refinement,
@@ -1185,7 +1185,7 @@ impl<'a> ControlDesugar<'a> {
                         let arms = self.build_try_arms(span, true)?;
                         out.push(Stmt {
                             kind: StmtKind::LetMatch {
-                                name,
+                                name: name.clone(),
                                 ownership,
                                 ty,
                                 refinement,
@@ -1199,7 +1199,7 @@ impl<'a> ControlDesugar<'a> {
                         let value = self.desugar_expr(value, out)?;
                         out.push(Stmt {
                             kind: StmtKind::Let {
-                                name,
+                                name: name.clone(),
                                 ownership,
                                 ty,
                                 refinement,
@@ -1208,6 +1208,11 @@ impl<'a> ControlDesugar<'a> {
                             span,
                         });
                     }
+                }
+                if let Some(nt) = next_ty {
+                    self.var_tys.insert(name, nt);
+                } else {
+                    self.var_tys.remove(&name);
                 }
             }
             StmtKind::LetMatch {
@@ -1218,17 +1223,13 @@ impl<'a> ControlDesugar<'a> {
                 scrutinee,
                 arms,
             } => {
-                if ty != Type::Infer {
-                    self.var_tys.insert(name.clone(), ty.clone());
-                } else {
-                    self.var_tys.remove(&name);
-                }
+                let next_ty = if ty != Type::Infer { Some(ty.clone()) } else { None };
                 let scr_ty = self.infer_value_ty(&scrutinee);
                 let scrutinee = self.desugar_expr(scrutinee, out)?;
                 let arms = self.desugar_value_arms(scr_ty.as_ref(), arms)?;
                 out.push(Stmt {
                     kind: StmtKind::LetMatch {
-                        name,
+                        name: name.clone(),
                         ownership,
                         ty,
                         refinement,
@@ -1237,6 +1238,11 @@ impl<'a> ControlDesugar<'a> {
                     },
                     span,
                 });
+                if let Some(nt) = next_ty {
+                    self.var_tys.insert(name, nt);
+                } else {
+                    self.var_tys.remove(&name);
+                }
             }
             StmtKind::Assign { name, value } => {
                 let value = self.desugar_expr(value, out)?;
@@ -1286,8 +1292,11 @@ impl<'a> ControlDesugar<'a> {
                 else_body,
             } => {
                 let cond = self.desugar_expr(cond, out)?;
+                let saved = self.var_tys.clone();
                 let then_body = self.desugar_stmts(then_body)?;
+                self.var_tys = saved.clone();
                 let else_body = self.desugar_stmts(else_body)?;
+                self.var_tys = saved;
                 out.push(Stmt {
                     kind: StmtKind::If {
                         cond,
@@ -1318,7 +1327,9 @@ impl<'a> ControlDesugar<'a> {
                         cond.span.line, cond.span.col
                     ));
                 }
+                let saved = self.var_tys.clone();
                 let body = self.desugar_stmts(body)?;
+                self.var_tys = saved;
                 out.push(Stmt {
                     kind: StmtKind::While {
                         cond,
@@ -1558,69 +1569,62 @@ impl<'a> ControlDesugar<'a> {
                     span,
                 })
             }
-            ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), l, r) if expr_has_control(&r) => {
-                let l = self.desugar_expr(*l, out)?;
-                let mut rhs_stmts = Vec::new();
-                let r = self.desugar_expr(*r, &mut rhs_stmts)?;
-                rhs_stmts.push(Stmt {
-                    kind: StmtKind::Expr(r),
-                    span,
-                });
-                let short_val = Expr {
-                    kind: ExprKind::Bool(op == BinOp::Or),
-                    span,
-                };
-                let short_body = vec![Stmt {
-                    kind: StmtKind::Expr(short_val),
-                    span,
-                }];
-                let (then_body, else_body) = if op == BinOp::And {
-                    (rhs_stmts, short_body)
-                } else {
-                    (short_body, rhs_stmts)
-                };
-                let tmp = self.fresh("sc");
-                out.push(Stmt {
-                    kind: StmtKind::LetMatch {
-                        name: tmp.clone(),
-                        ownership: Ownership::Copy,
-                        ty: Type::Bool,
-                        refinement: None,
-                        scrutinee: l,
-                        arms: bool_if_arms(then_body, else_body, span),
-                    },
-                    span,
-                });
-                Ok(Expr {
-                    kind: ExprKind::Var(tmp),
-                    span,
-                })
-            }
             ExprKind::BinOp(op, l, r) => {
                 let mut steps: Vec<(BinOp, Span, Expr)> = vec![(op, span, *r)];
                 let mut cur = *l;
                 while let ExprKind::BinOp(op2, l2, r2) = cur.kind {
-                    if matches!(op2, BinOp::And | BinOp::Or) && expr_has_control(&r2) {
-                        cur = Expr {
-                            kind: ExprKind::BinOp(op2, l2, r2),
-                            span: cur.span,
-                        };
-                        break;
-                    }
                     steps.push((op2, cur.span, *r2));
                     cur = *l2;
                 }
                 let mut acc = self.desugar_expr(cur, out)?;
                 for (step_op, step_span, rhs) in steps.into_iter().rev() {
                     let r_ctrl = expr_has_control(&rhs);
-                    if r_ctrl && needs_value_hoist(&acc) {
-                        acc = self.hoist_expr(acc, out);
+                    if matches!(step_op, BinOp::And | BinOp::Or) && r_ctrl {
+                        let mut rhs_stmts = Vec::new();
+                        let r = self.desugar_expr(rhs, &mut rhs_stmts)?;
+                        rhs_stmts.push(Stmt {
+                            kind: StmtKind::Expr(r),
+                            span: step_span,
+                        });
+                        let short_val = Expr {
+                            kind: ExprKind::Bool(step_op == BinOp::Or),
+                            span: step_span,
+                        };
+                        let short_body = vec![Stmt {
+                            kind: StmtKind::Expr(short_val),
+                            span: step_span,
+                        }];
+                        let (then_body, else_body) = if step_op == BinOp::And {
+                            (rhs_stmts, short_body)
+                        } else {
+                            (short_body, rhs_stmts)
+                        };
+                        let tmp = self.fresh("sc");
+                        out.push(Stmt {
+                            kind: StmtKind::LetMatch {
+                                name: tmp.clone(),
+                                ownership: Ownership::Copy,
+                                ty: Type::Bool,
+                                refinement: None,
+                                scrutinee: acc,
+                                arms: bool_if_arms(then_body, else_body, step_span),
+                            },
+                            span: step_span,
+                        });
+                        acc = Expr {
+                            kind: ExprKind::Var(tmp),
+                            span: step_span,
+                        };
+                    } else {
+                        if r_ctrl && needs_value_hoist(&acc) {
+                            acc = self.hoist_expr(acc, out);
+                        }
+                        let rhs = self.desugar_expr(rhs, out)?;
+                        acc = Expr {
+                            kind: ExprKind::BinOp(step_op, Box::new(acc), Box::new(rhs)),
+                            span: step_span,
+                        };
                     }
-                    let rhs = self.desugar_expr(rhs, out)?;
-                    acc = Expr {
-                        kind: ExprKind::BinOp(step_op, Box::new(acc), Box::new(rhs)),
-                        span: step_span,
-                    };
                 }
                 Ok(acc)
             }
@@ -2241,7 +2245,7 @@ impl SurfaceResolver {
                         entry.push(f.name.clone());
                     }
                     if !owner.contains('<') {
-                        let short_owner = strip_qualifier(owner).to_string();
+                        let short_owner = strip_module_path(owner).to_string();
                         if short_owner != *owner {
                             let se = methods.entry((short_owner, mname.clone())).or_default();
                             if !se.contains(&f.name) {
@@ -2252,7 +2256,7 @@ impl SurfaceResolver {
                 }
             } else {
                 free_fns.entry(f.name.clone()).or_default().push(f.name.clone());
-                let short = strip_qualifier(&f.name).to_string();
+                let short = strip_module_path(&f.name).to_string();
                 if short != f.name {
                     free_fns.entry(short).or_default().push(f.name.clone());
                 }
@@ -2828,12 +2832,12 @@ impl SurfaceResolver {
                             *callee = resolved;
                             *type_args = rem_targs;
                         } else if let Some(resolved) =
-                            self.lookup_associated(type_part, method_part, crate_name)
+                            self.lookup_associated(type_part, method_part, crate_name, span)?
                         {
                             *callee = resolved;
                         }
                     } else if let Some(resolved) =
-                        self.lookup_associated(type_part, method_part, crate_name)
+                        self.lookup_associated(type_part, method_part, crate_name, span)?
                     {
                         *callee = resolved;
                     }
@@ -2896,33 +2900,37 @@ impl SurfaceResolver {
                     self.resolve_expr(p, p_exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
                 }
             }
-            ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), l, r) => {
-                let l_contextual = matches!(&l.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
-                let r_contextual = matches!(&r.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
-                if l_contextual && !r_contextual {
-                    self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
-                    let r_ty = self.infer_expr_ty(r, env);
-                    self.resolve_expr(l, r_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
-                } else if r_contextual && !l_contextual {
-                    self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
-                    let l_ty = self.infer_expr_ty(l, env);
-                    self.resolve_expr(r, l_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
-                } else {
-                    let _ = op;
-                    self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
-                    self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
-                }
-            }
             ExprKind::BinOp(_, _, _) => {
                 let mut stack: Vec<&mut Expr> = vec![expr];
                 while let Some(cur) = stack.pop() {
-                    if matches!(&cur.kind, ExprKind::BinOp(op, _, _) if !matches!(op, BinOp::Eq | BinOp::Ne)) {
-                        if let ExprKind::BinOp(_, l, r) = &mut cur.kind {
-                            stack.push(r.as_mut());
-                            stack.push(l.as_mut());
-                        }
-                    } else {
+                    if !matches!(&cur.kind, ExprKind::BinOp(_, _, _)) {
                         self.resolve_expr(cur, None, fn_ret_ty, env, bounds, crate_name)?;
+                        continue;
+                    }
+                    let is_ctx_eq = matches!(
+                        &cur.kind,
+                        ExprKind::BinOp(BinOp::Eq | BinOp::Ne, l, r)
+                            if matches!(&l.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty())
+                                || matches!(&r.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty())
+                    );
+                    if let ExprKind::BinOp(_, l, r) = &mut cur.kind {
+                        if is_ctx_eq {
+                            let l_ctx = matches!(&l.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
+                            let r_ctx = matches!(&r.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
+                            if l_ctx && !r_ctx {
+                                self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
+                                let r_ty = self.infer_expr_ty(r, env);
+                                self.resolve_expr(l, r_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                                continue;
+                            } else if r_ctx && !l_ctx {
+                                self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
+                                let l_ty = self.infer_expr_ty(l, env);
+                                self.resolve_expr(r, l_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                                continue;
+                            }
+                        }
+                        stack.push(r.as_mut());
+                        stack.push(l.as_mut());
                     }
                 }
             }
@@ -3178,29 +3186,29 @@ impl SurfaceResolver {
         type_part: &str,
         method_part: &str,
         crate_name: &str,
-    ) -> Option<String> {
-        if let Some(ms) = self
-            .methods
-            .get(&(type_part.to_string(), method_part.to_string()))
-        {
-            let vis: Vec<&String> = ms
-                .iter()
-                .filter(|m| self.fn_visible_from(m, crate_name))
-                .collect();
-            if vis.len() == 1 {
-                return Some(vis[0].clone());
+        span: Span,
+    ) -> Result<Option<String>, String> {
+        let mut matched: Vec<String> = Vec::new();
+        for key in [type_part.to_string(), type_part.replace("::", "__")] {
+            if let Some(ms) = self.methods.get(&(key, method_part.to_string())) {
+                for m in ms {
+                    if self.fn_visible_from(m, crate_name) && !matched.contains(m) {
+                        matched.push(m.clone());
+                    }
+                }
             }
         }
-        let mangled_type = type_part.replace("::", "__");
-        self.methods
-            .get(&(mangled_type, method_part.to_string()))
-            .and_then(|ms| {
-                let vis: Vec<&String> = ms
-                    .iter()
-                    .filter(|m| self.fn_visible_from(m, crate_name))
-                    .collect();
-                (vis.len() == 1).then(|| vis[0].clone())
-            })
+        if matched.len() > 1 {
+            return Err(format!(
+                "line {}:{}: ambiguous associated method `{}::{}` (matches: {})",
+                span.line,
+                span.col,
+                type_part,
+                method_part,
+                matched.join(", ")
+            ));
+        }
+        Ok(matched.into_iter().next())
     }
 
     fn lookup_method(
@@ -3404,7 +3412,7 @@ impl SurfaceResolver {
             ExprKind::Cast(_, ty) => Some(ty.clone()),
             ExprKind::UnOp(UnOp::Not, _) => Some(Type::Bool),
             ExprKind::UnOp(UnOp::Neg, e) => self.infer_expr_ty(e, env),
-            ExprKind::BinOp(op, l, r) => match op {
+            ExprKind::BinOp(op, _, _) => match op {
                 BinOp::Eq
                 | BinOp::Ne
                 | BinOp::Lt
@@ -3414,22 +3422,53 @@ impl SurfaceResolver {
                 | BinOp::And
                 | BinOp::Or => Some(Type::Bool),
                 _ => {
-                    let l_is_int_lit = matches!(&l.kind, ExprKind::Int(_))
-                        || matches!(&l.kind, ExprKind::UnOp(UnOp::Neg, inner) if matches!(&inner.kind, ExprKind::Int(_)));
-                    let l_is_float_lit = matches!(&l.kind, ExprKind::Float(_))
-                        || matches!(&l.kind, ExprKind::UnOp(UnOp::Neg, inner) if matches!(&inner.kind, ExprKind::Float(_)));
-                    let r_ty = self.infer_expr_ty(r, env);
-                    if l_is_int_lit {
-                        if let Some(rt) = r_ty.as_ref().filter(|t| t.is_integer()) {
-                            return Some(rt.clone());
+                    let mut steps: Vec<&Expr> = Vec::new();
+                    let mut cur = expr;
+                    while let ExprKind::BinOp(cop, nl, nr) = &cur.kind {
+                        if matches!(
+                            cop,
+                            BinOp::Eq
+                                | BinOp::Ne
+                                | BinOp::Lt
+                                | BinOp::Le
+                                | BinOp::Gt
+                                | BinOp::Ge
+                                | BinOp::And
+                                | BinOp::Or
+                        ) {
+                            return Some(Type::Bool);
+                        }
+                        steps.push(nr.as_ref());
+                        cur = nl.as_ref();
+                    }
+                    let mut acc_ty = self.infer_expr_ty(cur, env);
+                    let mut acc_weak_int = matches!(&cur.kind, ExprKind::Int(_))
+                        || matches!(&cur.kind, ExprKind::UnOp(UnOp::Neg, inner) if matches!(&inner.kind, ExprKind::Int(_)));
+                    let mut acc_weak_float = matches!(&cur.kind, ExprKind::Float(_))
+                        || matches!(&cur.kind, ExprKind::UnOp(UnOp::Neg, inner) if matches!(&inner.kind, ExprKind::Float(_)));
+                    for r in steps.into_iter().rev() {
+                        let r_ty = self.infer_expr_ty(r, env);
+                        if acc_weak_int {
+                            if let Some(rt) = r_ty.as_ref().filter(|t| t.is_integer()) {
+                                acc_ty = Some(rt.clone());
+                                acc_weak_int = false;
+                                continue;
+                            }
+                        }
+                        if acc_weak_float {
+                            if let Some(rt) = r_ty.as_ref().filter(|t| t.is_float()) {
+                                acc_ty = Some(rt.clone());
+                                acc_weak_float = false;
+                                continue;
+                            }
+                        }
+                        if acc_ty.is_none() {
+                            acc_ty = r_ty;
+                            acc_weak_int = false;
+                            acc_weak_float = false;
                         }
                     }
-                    if l_is_float_lit {
-                        if let Some(rt) = r_ty.as_ref().filter(|t| t.is_float()) {
-                            return Some(rt.clone());
-                        }
-                    }
-                    self.infer_expr_ty(l, env).or(r_ty)
+                    acc_ty
                 }
             },
             ExprKind::Index(a, _) => self.infer_expr_ty(a, env).and_then(|t| elem_ty(&t)),
@@ -3925,10 +3964,32 @@ fn eval_simple_const_lit(e: &Expr, known: &HashMap<String, ExprKind>) -> Option<
         ExprKind::Int(n) => Some(ExprKind::Int(*n)),
         ExprKind::Bool(b) => Some(ExprKind::Bool(*b)),
         ExprKind::Float(bits) => Some(ExprKind::Float(*bits)),
-        ExprKind::Var(n) => known.get(n).cloned(),
+        ExprKind::Var(n) => match known.get(n)? {
+            ExprKind::Cast(inner, _) => Some(inner.kind.clone()),
+            other => Some(other.clone()),
+        },
+        ExprKind::Cast(inner, ty) => match eval_simple_const_lit(inner, known)? {
+            ExprKind::Int(v) if ty.is_integer() => {
+                let (lo, hi) = ty.int_bounds()?;
+                (lo..=hi).contains(&i128::from(v)).then_some(ExprKind::Int(v))
+            }
+            ExprKind::Int(v) if ty.is_float() => {
+                let fv = if *ty == Type::F32 { (v as f32) as f64 } else { v as f64 };
+                fv.is_finite().then(|| ExprKind::Float(fv.to_bits()))
+            }
+            ExprKind::Float(bits) if ty.is_float() => {
+                let v = f64::from_bits(bits);
+                let fv = if *ty == Type::F32 { (v as f32) as f64 } else { v };
+                fv.is_finite().then(|| ExprKind::Float(fv.to_bits()))
+            }
+            _ => None,
+        },
         ExprKind::UnOp(UnOp::Neg, x) => match eval_simple_const_lit(x, known)? {
             ExprKind::Int(n) => n.checked_neg().map(ExprKind::Int),
-            ExprKind::Float(b) => Some(ExprKind::Float((-f64::from_bits(b)).to_bits())),
+            ExprKind::Float(b) => {
+                let v = -f64::from_bits(b);
+                v.is_finite().then(|| ExprKind::Float(v.to_bits()))
+            }
             _ => None,
         },
         ExprKind::UnOp(UnOp::Not, x) => match eval_simple_const_lit(x, known)? {
@@ -3945,6 +4006,15 @@ fn eval_simple_const_lit(e: &Expr, known: &HashMap<String, ExprKind>) -> Option<
                 BinOp::Mul => a.checked_mul(b).map(ExprKind::Int),
                 BinOp::Div if b != 0 => a.checked_div(b).map(ExprKind::Int),
                 BinOp::Mod if b != 0 => a.checked_rem(b).map(ExprKind::Int),
+                BinOp::BitAnd => Some(ExprKind::Int(a & b)),
+                BinOp::BitOr => Some(ExprKind::Int(a | b)),
+                BinOp::BitXor => Some(ExprKind::Int(a ^ b)),
+                BinOp::Shl => u32::try_from(b)
+                    .ok()
+                    .and_then(|s| (s < 64).then(|| ExprKind::Int(a.wrapping_shl(s)))),
+                BinOp::Shr => u32::try_from(b)
+                    .ok()
+                    .and_then(|s| (s < 64).then(|| ExprKind::Int(a.wrapping_shr(s)))),
                 BinOp::Eq => Some(ExprKind::Bool(a == b)),
                 BinOp::Ne => Some(ExprKind::Bool(a != b)),
                 BinOp::Lt => Some(ExprKind::Bool(a < b)),
@@ -3953,6 +4023,22 @@ fn eval_simple_const_lit(e: &Expr, known: &HashMap<String, ExprKind>) -> Option<
                 BinOp::Ge => Some(ExprKind::Bool(a >= b)),
                 _ => None,
             },
+            (ExprKind::Float(ab), ExprKind::Float(bb)) => {
+                let (a, b) = (f64::from_bits(ab), f64::from_bits(bb));
+                match op {
+                    BinOp::Add => { let v = a + b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
+                    BinOp::Sub => { let v = a - b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
+                    BinOp::Mul => { let v = a * b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
+                    BinOp::Div if b != 0.0 => { let v = a / b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
+                    BinOp::Eq => Some(ExprKind::Bool(a == b)),
+                    BinOp::Ne => Some(ExprKind::Bool(a != b)),
+                    BinOp::Lt => Some(ExprKind::Bool(a < b)),
+                    BinOp::Le => Some(ExprKind::Bool(a <= b)),
+                    BinOp::Gt => Some(ExprKind::Bool(a > b)),
+                    BinOp::Ge => Some(ExprKind::Bool(a >= b)),
+                    _ => None,
+                }
+            }
             (ExprKind::Bool(a), ExprKind::Bool(b)) => match op {
                 BinOp::And => Some(ExprKind::Bool(a && b)),
                 BinOp::Or => Some(ExprKind::Bool(a || b)),
@@ -4090,7 +4176,7 @@ fn substitute_consts_in_struct_defaults(program: &mut Program) {
         return;
     }
     let mut known: HashMap<String, ExprKind> = HashMap::new();
-    for _ in 0..8 {
+    loop {
         let before = known.len();
         for c in &program.consts {
             if known.contains_key(&c.name) {

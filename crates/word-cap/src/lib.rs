@@ -733,7 +733,7 @@ fn collect_default_expr_effects(
     ctx: &mut CapCollectCtx<'_>,
     callees: &mut BTreeSet<String>,
     intrinsic_effs: &mut BTreeSet<String>,
-    seen: &mut BTreeSet<String>,
+    seen: &mut BTreeSet<(String, String)>,
 ) {
     let mut stack: Vec<&Expr> = vec![expr];
     while let Some(cur) = stack.pop() {
@@ -744,21 +744,26 @@ fn collect_default_expr_effects(
                     provided.insert(fname.as_str());
                     stack.push(v);
                 }
-                if seen.insert(name.clone()) {
-                    let qual = if !ctx.fn_crate.is_empty() && !name.contains("::") {
-                        Some(format!("{}::{}", ctx.fn_crate, name))
+                let qual = if !ctx.fn_crate.is_empty() && !name.contains("::") {
+                    Some(format!("{}::{}", ctx.fn_crate, name))
+                } else {
+                    None
+                };
+                let (key_name, defs) = if let Some(q) = qual.as_deref() {
+                    if let Some(d) = ctx.struct_defaults.get(q) {
+                        (q.to_string(), Some(d))
                     } else {
-                        None
-                    };
-                    let defs = qual
-                        .as_deref()
-                        .and_then(|q| ctx.struct_defaults.get(q))
-                        .or_else(|| ctx.struct_defaults.get(name.as_str()));
-                    if let Some(defs) = defs {
-                        for (fname, def_expr) in defs {
-                            if !provided.contains(fname.as_str()) {
-                                stack.push(def_expr);
-                            }
+                        (name.clone(), ctx.struct_defaults.get(name.as_str()))
+                    }
+                } else {
+                    (name.clone(), ctx.struct_defaults.get(name.as_str()))
+                };
+                if let Some(defs) = defs {
+                    for (fname, def_expr) in defs {
+                        if !provided.contains(fname.as_str())
+                            && seen.insert((key_name.clone(), fname.clone()))
+                        {
+                            stack.push(def_expr);
                         }
                     }
                 }
@@ -862,15 +867,21 @@ fn collect_expr_direct_calls_and_effects(
             } else {
                 None
             };
-            let defs = qual
-                .as_deref()
-                .and_then(|q| ctx.struct_defaults.get(q))
-                .or_else(|| ctx.struct_defaults.get(name.as_str()));
+            let (key_name, defs) = if let Some(q) = qual.as_deref() {
+                if let Some(d) = ctx.struct_defaults.get(q) {
+                    (q.to_string(), Some(d))
+                } else {
+                    (name.clone(), ctx.struct_defaults.get(name.as_str()))
+                }
+            } else {
+                (name.clone(), ctx.struct_defaults.get(name.as_str()))
+            };
             if let Some(defs) = defs {
                 let mut seen = BTreeSet::new();
-                seen.insert(name.clone());
                 for (fname, def_expr) in defs {
-                    if !provided.contains(fname.as_str()) {
+                    if !provided.contains(fname.as_str())
+                        && seen.insert((key_name.clone(), fname.clone()))
+                    {
                         collect_default_expr_effects(
                             def_expr,
                             ctx,

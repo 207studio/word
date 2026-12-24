@@ -17,6 +17,7 @@ pub struct Parser {
     generic_fns: HashSet<String>,
     type_params: Vec<String>,
     local_consts: BTreeMap<String, i64>,
+    local_const_exprs: BTreeMap<String, ExprKind>,
     desugar_counter: usize,
     allow_struct_lit: bool,
     allow_implies: bool,
@@ -47,6 +48,7 @@ impl Parser {
             generic_fns,
             type_params: Vec::new(),
             local_consts: BTreeMap::new(),
+            local_const_exprs: BTreeMap::new(),
             desugar_counter: 0,
             allow_struct_lit: true,
             allow_implies: true,
@@ -87,6 +89,7 @@ impl Parser {
             generic_fns,
             type_params: Vec::new(),
             local_consts: BTreeMap::new(),
+            local_const_exprs: BTreeMap::new(),
             desugar_counter: 0,
             allow_struct_lit: true,
             allow_implies: true,
@@ -561,13 +564,131 @@ impl Parser {
         self.predeclare_aliases(aliases, &pre_consts);
     }
 
-    fn scan_predeclared_consts(&mut self, mut pending: Vec<usize>) -> BTreeMap<String, i64> {
+    fn eval_const_expr_kind(&self, expr: &Expr, target_ty: &Type) -> Option<ExprKind> {
+        let raw = self.eval_const_raw(expr)?;
+        Some(match (target_ty, raw) {
+            (ty, ExprKind::Int(n)) if ty.is_integer() => {
+                if *ty == Type::I64 {
+                    ExprKind::Int(n)
+                } else {
+                    ExprKind::Cast(
+                        Box::new(Expr {
+                            kind: ExprKind::Int(n),
+                            span: expr.span,
+                        }),
+                        ty.clone(),
+                    )
+                }
+            }
+            (ty, ExprKind::Float(bits)) if ty.is_float() => ExprKind::Cast(
+                Box::new(Expr {
+                    kind: ExprKind::Float(bits),
+                    span: expr.span,
+                }),
+                ty.clone(),
+            ),
+            (_, other) => other,
+        })
+    }
+
+    fn eval_const_raw(&self, expr: &Expr) -> Option<ExprKind> {
+        match &expr.kind {
+            ExprKind::Int(n) => Some(ExprKind::Int(*n)),
+            ExprKind::Bool(b) => Some(ExprKind::Bool(*b)),
+            ExprKind::Float(bits) => Some(ExprKind::Float(*bits)),
+            ExprKind::Var(name) => match self.local_const_exprs.get(name)? {
+                ExprKind::Cast(inner, _) => Some(inner.kind.clone()),
+                other => Some(other.clone()),
+            },
+            ExprKind::UnOp(UnOp::Neg, e) => match self.eval_const_raw(e)? {
+                ExprKind::Int(n) => n.checked_neg().map(ExprKind::Int),
+                ExprKind::Float(bits) => {
+                    let v = -f64::from_bits(bits);
+                    v.is_finite().then(|| ExprKind::Float(v.to_bits()))
+                }
+                _ => None,
+            },
+            ExprKind::UnOp(UnOp::Not, e) => match self.eval_const_raw(e)? {
+                ExprKind::Bool(b) => Some(ExprKind::Bool(!b)),
+                _ => None,
+            },
+            ExprKind::Cast(e, ty) => match self.eval_const_raw(e)? {
+                ExprKind::Int(v) if ty.is_integer() => {
+                    let (lo, hi) = ty.int_bounds()?;
+                    (lo..=hi).contains(&i128::from(v)).then_some(ExprKind::Int(v))
+                }
+                ExprKind::Int(v) if ty.is_float() => {
+                    let fv = if *ty == Type::F32 { (v as f32) as f64 } else { v as f64 };
+                    fv.is_finite().then(|| ExprKind::Float(fv.to_bits()))
+                }
+                ExprKind::Float(bits) if ty.is_float() => {
+                    let v = f64::from_bits(bits);
+                    let fv = if *ty == Type::F32 { (v as f32) as f64 } else { v };
+                    fv.is_finite().then(|| ExprKind::Float(fv.to_bits()))
+                }
+                _ => None,
+            },
+            ExprKind::BinOp(op, l, r) => match (self.eval_const_raw(l)?, self.eval_const_raw(r)?) {
+                (ExprKind::Int(lv), ExprKind::Int(rv)) => match op {
+                    BinOp::Add => lv.checked_add(rv).map(ExprKind::Int),
+                    BinOp::Sub => lv.checked_sub(rv).map(ExprKind::Int),
+                    BinOp::Mul => lv.checked_mul(rv).map(ExprKind::Int),
+                    BinOp::Div if rv != 0 => lv.checked_div(rv).map(ExprKind::Int),
+                    BinOp::Mod if rv != 0 => lv.checked_rem(rv).map(ExprKind::Int),
+                    BinOp::BitAnd => Some(ExprKind::Int(lv & rv)),
+                    BinOp::BitOr => Some(ExprKind::Int(lv | rv)),
+                    BinOp::BitXor => Some(ExprKind::Int(lv ^ rv)),
+                    BinOp::Shl => u32::try_from(rv)
+                        .ok()
+                        .and_then(|s| (s < 64).then(|| ExprKind::Int(lv.wrapping_shl(s)))),
+                    BinOp::Shr => u32::try_from(rv)
+                        .ok()
+                        .and_then(|s| (s < 64).then(|| ExprKind::Int(lv.wrapping_shr(s)))),
+                    BinOp::Eq => Some(ExprKind::Bool(lv == rv)),
+                    BinOp::Ne => Some(ExprKind::Bool(lv != rv)),
+                    BinOp::Lt => Some(ExprKind::Bool(lv < rv)),
+                    BinOp::Le => Some(ExprKind::Bool(lv <= rv)),
+                    BinOp::Gt => Some(ExprKind::Bool(lv > rv)),
+                    BinOp::Ge => Some(ExprKind::Bool(lv >= rv)),
+                    _ => None,
+                },
+                (ExprKind::Bool(a), ExprKind::Bool(b)) => match op {
+                    BinOp::And => Some(ExprKind::Bool(a && b)),
+                    BinOp::Or => Some(ExprKind::Bool(a || b)),
+                    BinOp::Eq => Some(ExprKind::Bool(a == b)),
+                    BinOp::Ne => Some(ExprKind::Bool(a != b)),
+                    _ => None,
+                },
+                (ExprKind::Float(ab), ExprKind::Float(bb)) => {
+                    let (a, b) = (f64::from_bits(ab), f64::from_bits(bb));
+                    match op {
+                        BinOp::Add => { let v = a + b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
+                        BinOp::Sub => { let v = a - b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
+                        BinOp::Mul => { let v = a * b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
+                        BinOp::Div if b != 0.0 => { let v = a / b; v.is_finite().then(|| ExprKind::Float(v.to_bits())) }
+                        BinOp::Eq => Some(ExprKind::Bool(a == b)),
+                        BinOp::Ne => Some(ExprKind::Bool(a != b)),
+                        BinOp::Lt => Some(ExprKind::Bool(a < b)),
+                        BinOp::Le => Some(ExprKind::Bool(a <= b)),
+                        BinOp::Gt => Some(ExprKind::Bool(a > b)),
+                        BinOp::Ge => Some(ExprKind::Bool(a >= b)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn scan_predeclared_consts(&mut self, mut pending: Vec<usize>) -> BTreeMap<String, ExprKind> {
         let mut out = BTreeMap::new();
         if pending.is_empty() {
             return out;
         }
         let tokens = self.tokens.clone();
         let saved_consts = self.local_consts.clone();
+        let saved_exprs = self.local_const_exprs.clone();
         let (pos, counter, allow) = (self.pos, self.desugar_counter, self.allow_struct_lit);
         for _ in 0..8 {
             let before = pending.len();
@@ -581,7 +702,10 @@ impl Parser {
                     Ok(c) => {
                         if let Some(v) = self.eval_const_i64(&c.value) {
                             self.local_consts.insert(c.name.clone(), v);
-                            out.insert(c.name, v);
+                        }
+                        if let Some(ek) = self.eval_const_expr_kind(&c.value, &c.ty) {
+                            self.local_const_exprs.insert(c.name.clone(), ek.clone());
+                            out.insert(c.name, ek);
                             return false;
                         }
                         true
@@ -594,13 +718,14 @@ impl Parser {
             }
         }
         self.local_consts = saved_consts;
+        self.local_const_exprs = saved_exprs;
         self.pos = pos;
         self.desugar_counter = counter;
         self.allow_struct_lit = allow;
         out
     }
 
-    fn predeclare_aliases(&mut self, mut pending: Vec<usize>, pre_consts: &BTreeMap<String, i64>) {
+    fn predeclare_aliases(&mut self, mut pending: Vec<usize>, pre_consts: &BTreeMap<String, ExprKind>) {
         if pending.is_empty() {
             return;
         }
@@ -747,7 +872,7 @@ impl Parser {
                     let alias = self.parse_type_alias(is_pub)?;
                     let mut expanded_ref = alias.refinement.clone();
                     if let Some(ref mut ref_expr) = expanded_ref {
-                        subst_local_consts_in_expr(ref_expr, &self.local_consts);
+                        subst_local_consts_in_expr(ref_expr, &self.local_const_exprs);
                     }
                     self.aliases
                         .insert(alias.name.clone(), (alias.base.clone(), expanded_ref));
@@ -842,6 +967,9 @@ impl Parser {
         self.eat_optional_semi();
         if let Some(v) = self.eval_const_i64(&value) {
             self.local_consts.insert(name.clone(), v);
+        }
+        if let Some(ek) = self.eval_const_expr_kind(&value, &ty) {
+            self.local_const_exprs.insert(name.clone(), ek);
         }
         Ok(ConstDecl {
             is_pub,
@@ -4177,7 +4305,7 @@ fn mangle_impl_iface(iface_name: &str, iface_args: &[Type], impl_tps: &[String])
     format!("{}__a_{}", base, parts.join("_"))
 }
 
-fn subst_local_consts_in_expr(expr: &mut Expr, consts: &BTreeMap<String, i64>) {
+fn subst_local_consts_in_expr(expr: &mut Expr, consts: &BTreeMap<String, ExprKind>) {
     if consts.is_empty() {
         return;
     }
@@ -4185,8 +4313,8 @@ fn subst_local_consts_in_expr(expr: &mut Expr, consts: &BTreeMap<String, i64>) {
     while let Some(cur) = stack.pop() {
         if let ExprKind::Var(n) = &cur.kind {
             if n != "v" {
-                if let Some(&val) = consts.get(n) {
-                    cur.kind = ExprKind::Int(val);
+                if let Some(val) = consts.get(n) {
+                    cur.kind = val.clone();
                     continue;
                 }
             }

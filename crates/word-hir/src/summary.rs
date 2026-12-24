@@ -28,7 +28,10 @@ pub struct FnSummary {
     pub ret_ro: RoReturn,
     pub param_ro_writes: BTreeMap<usize, RoWrite>,
     pub frees_params: BTreeSet<usize>,
+    pub frees_param_fields: BTreeMap<usize, Option<BTreeSet<String>>>,
     pub explicit_frees: BTreeSet<usize>,
+    pub replaces_params: BTreeSet<usize>,
+    pub param_stores: BTreeMap<(usize, String), BTreeSet<usize>>,
     pub returns_params: BTreeSet<usize>,
     pub mutates_params: BTreeSet<usize>,
     pub direct_effects: BTreeSet<String>,
@@ -68,7 +71,25 @@ impl FnSummary {
             }
         }
         push_usize_set(&mut out, &self.frees_params);
+        push_usize(&mut out, self.frees_param_fields.len());
+        for (idx, fs) in &self.frees_param_fields {
+            push_usize(&mut out, *idx);
+            match fs {
+                None => out.push(0),
+                Some(set) => {
+                    out.push(1);
+                    push_str_set(&mut out, set);
+                }
+            }
+        }
         push_usize_set(&mut out, &self.explicit_frees);
+        push_usize_set(&mut out, &self.replaces_params);
+        push_usize(&mut out, self.param_stores.len());
+        for ((dst, fld), srcs) in &self.param_stores {
+            push_usize(&mut out, *dst);
+            push_str(&mut out, fld);
+            push_usize_set(&mut out, srcs);
+        }
         push_usize_set(&mut out, &self.mutates_params);
         push_str_set(&mut out, &self.direct_effects);
         push_str_set(&mut out, &self.transitive_effects);
@@ -214,6 +235,7 @@ impl SummaryStore {
                     for (i, p) in f.params.iter().enumerate() {
                         if matches!(p.ty, Type::I64) {
                             sum.frees_params.insert(i);
+                            sum.frees_param_fields.insert(i, None);
                             sum.explicit_frees.insert(i);
                         }
                     }
@@ -318,24 +340,37 @@ impl SummaryStore {
                     }
                 }
                 for &(caller, f) in &scc_fns {
-                    let (mut frees, mut explicit_frees, mut ret_params) = scan_param_frees(
-                        f,
-                        &drop_info,
-                        &struct_fields,
-                        &enum_payloads,
-                        &store.name_to_key,
-                        &store.by_key,
-                    );
+                    let (mut frees, mut frees_fields, mut explicit_frees, replaces_params, mut param_stores, mut ret_params) =
+                        scan_param_frees(
+                            f,
+                            &drop_info,
+                            &struct_fields,
+                            &enum_payloads,
+                            &store.name_to_key,
+                            &store.by_key,
+                        );
                     frees.extend(store.by_key[caller].frees_params.iter().copied());
+                    for (&pi, prev_fs) in &store.by_key[caller].frees_param_fields {
+                        merge_freed_fields_entry(&mut frees_fields, pi, prev_fs);
+                    }
                     explicit_frees.extend(store.by_key[caller].explicit_frees.iter().copied());
+                    for (dst, srcs) in &store.by_key[caller].param_stores {
+                        param_stores.entry(dst.clone()).or_default().extend(srcs.iter().copied());
+                    }
                     ret_params.extend(store.by_key[caller].returns_params.iter().copied());
                     if frees != store.by_key[caller].frees_params
+                        || frees_fields != store.by_key[caller].frees_param_fields
                         || explicit_frees != store.by_key[caller].explicit_frees
+                        || replaces_params != store.by_key[caller].replaces_params
+                        || param_stores != store.by_key[caller].param_stores
                         || ret_params != store.by_key[caller].returns_params
                     {
                         let entry = store.by_key.get_mut(caller).unwrap();
                         entry.frees_params = frees;
+                        entry.frees_param_fields = frees_fields;
                         entry.explicit_frees = explicit_frees;
+                        entry.replaces_params = replaces_params;
+                        entry.param_stores = param_stores;
                         entry.returns_params = ret_params;
                         changed = true;
                     }
@@ -912,6 +947,89 @@ fn collect_expr_drop_nodes(
     }
 }
 
+fn record_freed_field(
+    map: &mut BTreeMap<usize, Option<BTreeSet<String>>>,
+    pi: usize,
+    field: Option<String>,
+) {
+    match field {
+        None => {
+            map.insert(pi, None);
+        }
+        Some(fld) if fld.is_empty() => {
+            map.insert(pi, None);
+        }
+        Some(fld) => match map.get_mut(&pi) {
+            Some(None) => {}
+            Some(Some(set)) => {
+                set.insert(fld);
+            }
+            None => {
+                let mut set = BTreeSet::new();
+                set.insert(fld);
+                map.insert(pi, Some(set));
+            }
+        },
+    }
+}
+
+fn merge_freed_fields_entry(
+    dst: &mut BTreeMap<usize, Option<BTreeSet<String>>>,
+    pi: usize,
+    src: &Option<BTreeSet<String>>,
+) {
+    match src {
+        None => {
+            dst.insert(pi, None);
+        }
+        Some(fs) => {
+            for f in fs {
+                record_freed_field(dst, pi, Some(f.clone()));
+            }
+        }
+    }
+}
+
+fn compose_field_path(base: &str, segs: &[String], rel: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if !base.is_empty() {
+        parts.push(base);
+    }
+    for s in segs {
+        if !s.is_empty() {
+            parts.push(s.as_str());
+        }
+    }
+    if !rel.is_empty() {
+        parts.push(rel);
+    }
+    parts.join(".")
+}
+
+fn path_param_provenance(
+    path: &str,
+    aliases: &HashMap<String, BTreeSet<usize>>,
+) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    if let Some(ps) = aliases.get(path) {
+        out.extend(ps.iter().copied());
+    }
+    let mut p = path;
+    while let Some((parent, _)) = p.rsplit_once('.') {
+        if let Some(ps) = aliases.get(parent) {
+            out.extend(ps.iter().copied());
+        }
+        p = parent;
+    }
+    let prefix = format!("{}.", path);
+    for (k, ps) in aliases {
+        if k.starts_with(&prefix) {
+            out.extend(ps.iter().copied());
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_param_frees(
     f: &FnDecl,
@@ -920,7 +1038,20 @@ fn scan_param_frees(
     enum_payloads: &HashMap<String, Vec<Type>>,
     name_to_key: &BTreeMap<String, String>,
     summaries: &BTreeMap<String, FnSummary>,
-) -> (BTreeSet<usize>, BTreeSet<usize>, BTreeSet<usize>) {
+) -> (
+    BTreeSet<usize>,
+    BTreeMap<usize, Option<BTreeSet<String>>>,
+    BTreeSet<usize>,
+    BTreeSet<usize>,
+    BTreeMap<(usize, String), BTreeSet<usize>>,
+    BTreeSet<usize>,
+) {
+    let param_idx: HashMap<&str, usize> = f
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.as_str(), i))
+        .collect();
     let mut aliases: HashMap<String, BTreeSet<usize>> = f
         .params
         .iter()
@@ -931,64 +1062,127 @@ fn scan_param_frees(
             (p.name.clone(), s)
         })
         .collect();
+    let returned_vars = collect_definitely_returned_vars(&f.body);
+    let mut local_droppable: HashMap<String, bool> = HashMap::new();
+    let mut field_aliases: HashMap<String, (usize, String)> = HashMap::new();
+    let mut freed_param_fields: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    let mut frees_fields: BTreeMap<usize, Option<BTreeSet<String>>> = BTreeMap::new();
+    let mut unreplaced_frees = BTreeSet::new();
     let mut frees = BTreeSet::new();
+    for (i, p) in f.params.iter().enumerate() {
+        if !matches!(p.ownership, Ownership::View | Ownership::Inout)
+            && !returned_vars.contains(&p.name)
+            && drop_info.needs_drop(&p.ty)
+            && drop_may_free(&p.ty, &f.crate_name, drop_info, struct_fields, enum_payloads, 0)
+        {
+            frees.insert(i);
+            unreplaced_frees.insert(i);
+            record_freed_field(&mut frees_fields, i, None);
+        }
+    }
     let mut explicit = BTreeSet::new();
+    let mut param_stores: BTreeMap<(usize, String), BTreeSet<usize>> = BTreeMap::new();
     let mut ret_params = BTreeSet::new();
+    let count_frees_fields = |m: &BTreeMap<usize, Option<BTreeSet<String>>>| -> (usize, usize) {
+        let mut nones = 0usize;
+        let mut lens = 0usize;
+        for v in m.values() {
+            match v {
+                None => nones += 1,
+                Some(s) => lens += s.len(),
+            }
+        }
+        (nones, lens)
+    };
     loop {
         let prev_a: usize = aliases.values().map(BTreeSet::len).sum();
         let prev_f = frees.len();
         let prev_e = explicit.len();
+        let prev_u = unreplaced_frees.len();
+        let prev_ps: usize = param_stores.values().map(BTreeSet::len).sum();
         let prev_r = ret_params.len();
+        let prev_ff: usize = freed_param_fields.values().map(BTreeSet::len).sum();
+        let prev_fsf = count_frees_fields(&frees_fields);
         scan_stmts_frees(
             &f.body,
             &f.crate_name,
+            &param_idx,
+            &returned_vars,
             drop_info,
             struct_fields,
             enum_payloads,
             name_to_key,
             summaries,
+            &mut local_droppable,
+            &mut field_aliases,
+            &mut freed_param_fields,
+            &mut frees_fields,
+            &mut unreplaced_frees,
             &mut aliases,
             &mut frees,
             &mut explicit,
+            &mut param_stores,
             &mut ret_params,
         );
         let cur_a: usize = aliases.values().map(BTreeSet::len).sum();
-        if cur_a == prev_a && frees.len() == prev_f && explicit.len() == prev_e && ret_params.len() == prev_r {
+        let cur_ps: usize = param_stores.values().map(BTreeSet::len).sum();
+        let cur_ff: usize = freed_param_fields.values().map(BTreeSet::len).sum();
+        let cur_fsf = count_frees_fields(&frees_fields);
+        if cur_a == prev_a
+            && frees.len() == prev_f
+            && explicit.len() == prev_e
+            && unreplaced_frees.len() == prev_u
+            && cur_ps == prev_ps
+            && ret_params.len() == prev_r
+            && cur_ff == prev_ff
+            && cur_fsf == prev_fsf
+        {
             break;
         }
     }
+    let mut replaces = BTreeSet::new();
     for (i, p) in f.params.iter().enumerate() {
-        if p.ownership == Ownership::Inout
+        if frees.contains(&i)
+            && !unreplaced_frees.contains(&i)
+            && p.ownership == Ownership::Inout
             && matches!(p.ty, Type::Struct(_) | Type::Generic { .. })
-            && stmts_reassign_var_or_field(&f.body, &p.name)
         {
-            frees.remove(&i);
-            explicit.remove(&i);
+            let all_direct_reassigned = freed_param_fields.get(&i).is_none_or(|fields| {
+                fields.iter().all(|fld| {
+                    !fld.is_empty() && stmts_reassign_exact_field(&f.body, &p.name, fld)
+                })
+            });
+            if all_direct_reassigned {
+                replaces.insert(i);
+            }
         }
     }
-    (frees, explicit, ret_params)
+    (frees, frees_fields, explicit, replaces, param_stores, ret_params)
 }
 
-fn stmts_reassign_var_or_field(stmts: &[Stmt], name: &str) -> bool {
+fn stmts_reassign_exact_field(stmts: &[Stmt], name: &str, field: &str) -> bool {
     for s in stmts {
         match &s.kind {
-            StmtKind::Assign { name: t, .. } | StmtKind::FieldAssign { target: t, .. } if t == name => {
+            StmtKind::Assign { name: t, .. } if t == name => return true,
+            StmtKind::FieldAssign { target: t, fields, .. }
+                if t == name && fields.join(".") == field =>
+            {
                 return true;
             }
             StmtKind::If { then_body, else_body, .. } => {
-                if stmts_reassign_var_or_field(then_body, name)
-                    || stmts_reassign_var_or_field(else_body, name)
+                if stmts_reassign_exact_field(then_body, name, field)
+                    || stmts_reassign_exact_field(else_body, name, field)
                 {
                     return true;
                 }
             }
             StmtKind::While { body, .. } => {
-                if stmts_reassign_var_or_field(body, name) {
+                if stmts_reassign_exact_field(body, name, field) {
                     return true;
                 }
             }
             StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
-                if arms.iter().any(|a| stmts_reassign_var_or_field(&a.body, name)) {
+                if arms.iter().any(|a| stmts_reassign_exact_field(&a.body, name, field)) {
                     return true;
                 }
             }
@@ -996,6 +1190,41 @@ fn stmts_reassign_var_or_field(stmts: &[Stmt], name: &str) -> bool {
         }
     }
     false
+}
+
+fn expr_droppable_free(
+    ty: &Type,
+    value: &Expr,
+    crate_name: &str,
+    drop_info: &DropInfo,
+    struct_fields: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
+    enum_payloads: &HashMap<String, Vec<Type>>,
+) -> bool {
+    if *ty != Type::Infer {
+        return drop_info.needs_drop(ty)
+            && drop_may_free(ty, crate_name, drop_info, struct_fields, enum_payloads, 0);
+    }
+    match &value.kind {
+        ExprKind::StructLit { name, type_args, .. } => {
+            let sty = if type_args.is_empty() {
+                Type::Struct(name.clone())
+            } else {
+                Type::Generic { name: name.clone(), args: type_args.clone() }
+            };
+            drop_info.needs_drop(&sty)
+                && drop_may_free(&sty, crate_name, drop_info, struct_fields, enum_payloads, 0)
+        }
+        ExprKind::EnumVariant { enum_name, type_args, .. } => {
+            let ety = if type_args.is_empty() {
+                Type::Enum(enum_name.clone())
+            } else {
+                Type::Generic { name: enum_name.clone(), args: type_args.clone() }
+            };
+            drop_info.needs_drop(&ety)
+                && drop_may_free(&ety, crate_name, drop_info, struct_fields, enum_payloads, 0)
+        }
+        _ => false,
+    }
 }
 
 fn expr_param_provenance(
@@ -1121,54 +1350,202 @@ fn expr_param_provenance(
     out
 }
 
+fn collect_moved_vars_in_ret(e: &Expr, out: &mut BTreeSet<String>) {
+    match &e.kind {
+        ExprKind::Var(v) => {
+            out.insert(v.clone());
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_moved_vars_in_ret(v, out);
+            }
+        }
+        ExprKind::EnumVariant { payload: Some(p), .. } => {
+            collect_moved_vars_in_ret(p, out);
+        }
+        ExprKind::ArrayLit(xs) => {
+            for x in xs {
+                collect_moved_vars_in_ret(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_return_sets(stmts: &[Stmt], out: &mut Vec<BTreeSet<String>>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Return(e) => {
+                let mut vs = BTreeSet::new();
+                collect_moved_vars_in_ret(e, &mut vs);
+                out.push(vs);
+            }
+            StmtKind::If { then_body, else_body, .. } => {
+                collect_return_sets(then_body, out);
+                collect_return_sets(else_body, out);
+            }
+            StmtKind::While { body, .. } => collect_return_sets(body, out),
+            StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
+                for a in arms {
+                    collect_return_sets(&a.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stmts_always_return(stmts: &[Stmt]) -> bool {
+    let Some(last) = stmts.last() else {
+        return false;
+    };
+    match &last.kind {
+        StmtKind::Return(_) => true,
+        StmtKind::If { then_body, else_body, .. } => {
+            !else_body.is_empty()
+                && stmts_always_return(then_body)
+                && stmts_always_return(else_body)
+        }
+        StmtKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| stmts_always_return(&a.body))
+        }
+        _ => false,
+    }
+}
+
+fn collect_definitely_returned_vars(stmts: &[Stmt]) -> BTreeSet<String> {
+    if !stmts_always_return(stmts) {
+        return BTreeSet::new();
+    }
+    let mut ret_sets = Vec::new();
+    collect_return_sets(stmts, &mut ret_sets);
+    let Some(first) = ret_sets.first() else {
+        return BTreeSet::new();
+    };
+    let mut inter = first.clone();
+    for s in &ret_sets[1..] {
+        inter.retain(|v| s.contains(v));
+    }
+    inter
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_stmts_frees(
     stmts: &[Stmt],
     crate_name: &str,
+    param_idx: &HashMap<&str, usize>,
+    returned_vars: &BTreeSet<String>,
     drop_info: &DropInfo,
     struct_fields: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
     enum_payloads: &HashMap<String, Vec<Type>>,
     name_to_key: &BTreeMap<String, String>,
     summaries: &BTreeMap<String, FnSummary>,
+    local_droppable: &mut HashMap<String, bool>,
+    field_aliases: &mut HashMap<String, (usize, String)>,
+    freed_param_fields: &mut BTreeMap<usize, BTreeSet<String>>,
+    frees_fields: &mut BTreeMap<usize, Option<BTreeSet<String>>>,
+    unreplaced_frees: &mut BTreeSet<usize>,
     aliases: &mut HashMap<String, BTreeSet<usize>>,
     frees: &mut BTreeSet<usize>,
     explicit: &mut BTreeSet<usize>,
+    param_stores: &mut BTreeMap<(usize, String), BTreeSet<usize>>,
     ret_params: &mut BTreeSet<usize>,
 ) {
     for s in stmts {
         match &s.kind {
-            StmtKind::Let { name, value, .. } | StmtKind::Assign { name, value } => {
-                scan_expr_frees(value, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+            StmtKind::Let { name, ty, value, .. } => {
+                let will_return = returned_vars.contains(name);
+                scan_expr_frees(value, crate_name, param_idx, returned_vars, will_return, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
+                let is_drop = !will_return
+                    && expr_droppable_free(ty, value, crate_name, drop_info, struct_fields, enum_payloads);
+                local_droppable.insert(name.clone(), is_drop);
+                if let Some((root, segs)) = extract_field_path(value) {
+                    if !segs.is_empty() {
+                        if let Some(&pi) = param_idx.get(root.as_str()) {
+                            field_aliases.insert(name.clone(), (pi, segs.join(".")));
+                        }
+                    }
+                }
                 let prov = expr_param_provenance(value, crate_name, name_to_key, summaries, aliases);
                 if !prov.is_empty() {
-                    aliases.entry(name.clone()).or_default().extend(prov);
+                    aliases.entry(name.clone()).or_default().extend(prov.iter().copied());
+                    if is_drop {
+                        for &pi in &prov {
+                            record_freed_field(frees_fields, pi, None);
+                        }
+                        unreplaced_frees.extend(prov.iter().copied());
+                        frees.extend(prov);
+                    }
+                }
+            }
+            StmtKind::Assign { name, value } => {
+                scan_expr_frees(value, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
+                let prov = expr_param_provenance(value, crate_name, name_to_key, summaries, aliases);
+                if !prov.is_empty() {
+                    aliases.entry(name.clone()).or_default().extend(prov.iter().copied());
+                    if let Some(&pi) = param_idx.get(name.as_str()) {
+                        for &src in &prov {
+                            if src != pi {
+                                param_stores.entry((pi, String::new())).or_default().insert(src);
+                            }
+                        }
+                    }
+                    if local_droppable.get(name) == Some(&true) {
+                        for &pi in &prov {
+                            record_freed_field(frees_fields, pi, None);
+                        }
+                        unreplaced_frees.extend(prov.iter().copied());
+                        frees.extend(prov);
+                    }
                 }
             }
             StmtKind::FieldAssign { target, fields, value } => {
-                scan_expr_frees(value, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(value, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
                 let prov = expr_param_provenance(value, crate_name, name_to_key, summaries, aliases);
                 if !prov.is_empty() {
-                    let key = if fields.is_empty() {
+                    let rel = fields.join(".");
+                    let key = if rel.is_empty() {
                         target.clone()
                     } else {
-                        format!("{}.{}", target, fields.join("."))
+                        format!("{}.{}", target, rel)
                     };
-                    aliases.entry(key).or_default().extend(prov);
+                    aliases.entry(key).or_default().extend(prov.iter().copied());
+                    if let Some(&pi) = param_idx.get(target.as_str()) {
+                        for &src in &prov {
+                            if src != pi {
+                                param_stores.entry((pi, rel.clone())).or_default().insert(src);
+                            }
+                        }
+                    }
+                    if local_droppable.get(target) == Some(&true) {
+                        for &pi in &prov {
+                            record_freed_field(frees_fields, pi, None);
+                        }
+                        unreplaced_frees.extend(prov.iter().copied());
+                        frees.extend(prov);
+                    }
                 }
             }
             StmtKind::Return(value) => {
-                scan_expr_frees(value, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(value, crate_name, param_idx, returned_vars, true, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
                 ret_params.extend(expr_param_provenance(value, crate_name, name_to_key, summaries, aliases));
             }
             StmtKind::Expr(value) => {
-                scan_expr_frees(value, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(value, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             }
             StmtKind::IndexAssign { array, index, value } => {
-                scan_expr_frees(index, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
-                scan_expr_frees(value, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(index, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
+                scan_expr_frees(value, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
                 let prov = expr_param_provenance(value, crate_name, name_to_key, summaries, aliases);
                 if !prov.is_empty() {
-                    aliases.entry(array.clone()).or_default().extend(prov);
+                    aliases.entry(array.clone()).or_default().extend(prov.iter().copied());
+                    if let Some(&pi) = param_idx.get(array.as_str()) {
+                        for &src in &prov {
+                            if src != pi {
+                                param_stores.entry((pi, String::new())).or_default().insert(src);
+                            }
+                        }
+                    }
                 }
             }
             StmtKind::If {
@@ -1176,16 +1553,16 @@ fn scan_stmts_frees(
                 then_body,
                 else_body,
             } => {
-                scan_expr_frees(cond, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
-                scan_stmts_frees(then_body, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
-                scan_stmts_frees(else_body, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(cond, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
+                scan_stmts_frees(then_body, crate_name, param_idx, returned_vars, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
+                scan_stmts_frees(else_body, crate_name, param_idx, returned_vars, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             }
             StmtKind::While { cond, body, .. } => {
-                scan_expr_frees(cond, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
-                scan_stmts_frees(body, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(cond, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
+                scan_stmts_frees(body, crate_name, param_idx, returned_vars, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             }
             StmtKind::Match { scrutinee, arms } => {
-                scan_expr_frees(scrutinee, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(scrutinee, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
                 let scr_prov = expr_param_provenance(scrutinee, crate_name, name_to_key, summaries, aliases);
                 for a in arms {
                     if !scr_prov.is_empty() {
@@ -1193,11 +1570,16 @@ fn scan_stmts_frees(
                             aliases.entry(b.clone()).or_default().extend(scr_prov.iter().copied());
                         }
                     }
-                    scan_stmts_frees(&a.body, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                    scan_stmts_frees(&a.body, crate_name, param_idx, returned_vars, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
                 }
             }
-            StmtKind::LetMatch { name, scrutinee, arms, .. } => {
-                scan_expr_frees(scrutinee, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+            StmtKind::LetMatch { name, ty, scrutinee, arms, .. } => {
+                scan_expr_frees(scrutinee, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
+                let is_drop = !returned_vars.contains(name)
+                    && *ty != Type::Infer
+                    && drop_info.needs_drop(ty)
+                    && drop_may_free(ty, crate_name, drop_info, struct_fields, enum_payloads, 0);
+                local_droppable.insert(name.clone(), is_drop);
                 let scr_prov = expr_param_provenance(scrutinee, crate_name, name_to_key, summaries, aliases);
                 for a in arms {
                     if !scr_prov.is_empty() {
@@ -1205,11 +1587,18 @@ fn scan_stmts_frees(
                             aliases.entry(b.clone()).or_default().extend(scr_prov.iter().copied());
                         }
                     }
-                    scan_stmts_frees(&a.body, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                    scan_stmts_frees(&a.body, crate_name, param_idx, returned_vars, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
                     if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = a.body.last() {
                         let prov = expr_param_provenance(ve, crate_name, name_to_key, summaries, aliases);
                         if !prov.is_empty() {
-                            aliases.entry(name.clone()).or_default().extend(prov);
+                            aliases.entry(name.clone()).or_default().extend(prov.iter().copied());
+                            if is_drop {
+                                for &pi in &prov {
+                                    record_freed_field(frees_fields, pi, None);
+                                }
+                                unreplaced_frees.extend(prov.iter().copied());
+                                frees.extend(prov);
+                            }
                         }
                     }
                 }
@@ -1223,14 +1612,23 @@ fn scan_stmts_frees(
 fn scan_expr_frees(
     e: &Expr,
     crate_name: &str,
+    param_idx: &HashMap<&str, usize>,
+    returned_vars: &BTreeSet<String>,
+    is_returned: bool,
     drop_info: &DropInfo,
     struct_fields: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
     enum_payloads: &HashMap<String, Vec<Type>>,
     name_to_key: &BTreeMap<String, String>,
     summaries: &BTreeMap<String, FnSummary>,
+    local_droppable: &mut HashMap<String, bool>,
+    field_aliases: &mut HashMap<String, (usize, String)>,
+    freed_param_fields: &mut BTreeMap<usize, BTreeSet<String>>,
+    frees_fields: &mut BTreeMap<usize, Option<BTreeSet<String>>>,
+    unreplaced_frees: &mut BTreeSet<usize>,
     aliases: &mut HashMap<String, BTreeSet<usize>>,
     frees: &mut BTreeSet<usize>,
     explicit: &mut BTreeSet<usize>,
+    param_stores: &mut BTreeMap<(usize, String), BTreeSet<usize>>,
     ret_params: &mut BTreeSet<usize>,
 ) {
     match &e.kind {
@@ -1238,30 +1636,114 @@ fn scan_expr_frees(
             if callee == "mem.free" {
                 if let Some(a0) = args.first() {
                     let prov = expr_param_provenance(a0, crate_name, name_to_key, summaries, aliases);
+                    let exact_field = extract_field_path(a0).and_then(|(root, segs)| {
+                        if !segs.is_empty() {
+                            param_idx.get(root.as_str()).map(|&pi| (pi, segs.join(".")))
+                        } else {
+                            field_aliases.get(&root).cloned()
+                        }
+                    });
+                    for &pi in &prov {
+                        if let Some((fpi, ref fld)) = exact_field {
+                            if fpi == pi {
+                                freed_param_fields.entry(pi).or_default().insert(fld.clone());
+                                record_freed_field(frees_fields, pi, Some(fld.clone()));
+                                continue;
+                            }
+                        }
+                        unreplaced_frees.insert(pi);
+                        record_freed_field(frees_fields, pi, None);
+                    }
                     frees.extend(prov.iter().copied());
                     explicit.extend(prov);
                 }
             } else if let Some(ck) = resolve_callee_key(crate_name, callee, name_to_key) {
                 if let Some(csum) = summaries.get(&ck) {
+                    for (&(dst_idx, ref dst_rel), src_idxs) in &csum.param_stores {
+                        let mut src_prov = BTreeSet::new();
+                        for &si in src_idxs {
+                            if let Some(sa) = args.get(si) {
+                                src_prov.extend(expr_param_provenance(sa, crate_name, name_to_key, summaries, aliases));
+                            }
+                        }
+                        if !src_prov.is_empty() {
+                            if let Some(dst_arg) = args.get(dst_idx) {
+                                if let Some((root, segs)) = extract_field_path(dst_arg) {
+                                    let key = compose_field_path(&root, &segs, dst_rel);
+                                    aliases.entry(key).or_default().extend(src_prov.iter().copied());
+                                    if let Some(&pi) = param_idx.get(root.as_str()) {
+                                        let rel = compose_field_path("", &segs, dst_rel);
+                                        for &sp in &src_prov {
+                                            if sp != pi {
+                                                param_stores.entry((pi, rel.clone())).or_default().insert(sp);
+                                            }
+                                        }
+                                    }
+                                    if local_droppable.get(&root) == Some(&true) {
+                                        for &sp in &src_prov {
+                                            record_freed_field(frees_fields, sp, None);
+                                        }
+                                        unreplaced_frees.extend(src_prov.iter().copied());
+                                        frees.extend(src_prov.iter().copied());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for &pidx in &csum.frees_params {
                         if let Some(arg) = args.get(pidx) {
-                            let prov = expr_param_provenance(arg, crate_name, name_to_key, summaries, aliases);
-                            frees.extend(prov.iter().copied());
-                            if csum.explicit_frees.contains(&pidx) {
-                                explicit.extend(prov);
+                            let is_replaced = csum.replaces_params.contains(&pidx);
+                            let is_explicit = csum.explicit_frees.contains(&pidx);
+                            let precise = csum
+                                .frees_param_fields
+                                .get(&pidx)
+                                .and_then(|o| o.as_ref())
+                                .zip(extract_field_path(arg));
+                            if let Some((rel_fields, (root, segs))) = precise {
+                                for rel in rel_fields {
+                                    let full = compose_field_path(&root, &segs, rel);
+                                    let prov = path_param_provenance(&full, aliases);
+                                    if !is_replaced {
+                                        unreplaced_frees.extend(prov.iter().copied());
+                                    }
+                                    frees.extend(prov.iter().copied());
+                                    if is_explicit {
+                                        explicit.extend(prov.iter().copied());
+                                    }
+                                    for &pi in &prov {
+                                        if param_idx.get(root.as_str()) == Some(&pi) {
+                                            let p_rel = compose_field_path("", &segs, rel);
+                                            record_freed_field(frees_fields, pi, Some(p_rel));
+                                        } else {
+                                            record_freed_field(frees_fields, pi, None);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let prov = expr_param_provenance(arg, crate_name, name_to_key, summaries, aliases);
+                                if !is_replaced {
+                                    unreplaced_frees.extend(prov.iter().copied());
+                                }
+                                frees.extend(prov.iter().copied());
+                                if is_explicit {
+                                    explicit.extend(prov.iter().copied());
+                                }
+                                for &pi in &prov {
+                                    record_freed_field(frees_fields, pi, None);
+                                }
                             }
                         }
                     }
                 }
             }
             for a in args {
-                scan_expr_frees(a, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(a, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             }
         }
         ExprKind::MethodCall { receiver, args, .. } => {
-            scan_expr_frees(receiver, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+            scan_expr_frees(receiver, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             for a in args {
-                scan_expr_frees(a, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(a, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             }
         }
         ExprKind::BinOp(_, _, _) => {
@@ -1271,14 +1753,14 @@ fn scan_expr_frees(
                 rights.push(r.as_ref());
                 cur = l;
             }
-            scan_expr_frees(cur, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+            scan_expr_frees(cur, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             for r in rights.into_iter().rev() {
-                scan_expr_frees(r, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(r, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             }
         }
         ExprKind::Index(l, r) => {
-            scan_expr_frees(l, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
-            scan_expr_frees(r, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+            scan_expr_frees(l, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
+            scan_expr_frees(r, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
         }
         ExprKind::UnOp(_, x)
         | ExprKind::Cast(x, _)
@@ -1286,11 +1768,11 @@ fn scan_expr_frees(
         | ExprKind::Try(x)
         | ExprKind::ArrayRepeat(x, _)
         | ExprKind::ArrayRepeatConst(x, _) => {
-            scan_expr_frees(x, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+            scan_expr_frees(x, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
         }
         ExprKind::ArrayLit(xs) => {
             for x in xs {
-                scan_expr_frees(x, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(x, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             }
         }
         ExprKind::StructLit { name, fields, type_args } => {
@@ -1299,13 +1781,19 @@ fn scan_expr_frees(
             } else {
                 Type::Generic { name: name.clone(), args: type_args.clone() }
             };
-            let frees_via_drop = drop_info.needs_drop(&ty)
+            let frees_via_drop = !is_returned
+                && drop_info.needs_drop(&ty)
                 && drop_may_free(&ty, crate_name, drop_info, struct_fields, enum_payloads, 0);
             for (_, v) in fields {
                 if frees_via_drop {
-                    frees.extend(expr_param_provenance(v, crate_name, name_to_key, summaries, aliases));
+                    let prov = expr_param_provenance(v, crate_name, name_to_key, summaries, aliases);
+                    for &pi in &prov {
+                        record_freed_field(frees_fields, pi, None);
+                    }
+                    unreplaced_frees.extend(prov.iter().copied());
+                    frees.extend(prov);
                 }
-                scan_expr_frees(v, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_expr_frees(v, crate_name, param_idx, returned_vars, is_returned, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             }
         }
         ExprKind::EnumVariant { enum_name, payload: Some(p), type_args, .. } => {
@@ -1314,22 +1802,28 @@ fn scan_expr_frees(
             } else {
                 Type::Generic { name: enum_name.clone(), args: type_args.clone() }
             };
-            if drop_info.needs_drop(&ty)
+            if !is_returned
+                && drop_info.needs_drop(&ty)
                 && drop_may_free(&ty, crate_name, drop_info, struct_fields, enum_payloads, 0)
             {
-                frees.extend(expr_param_provenance(p, crate_name, name_to_key, summaries, aliases));
+                let prov = expr_param_provenance(p, crate_name, name_to_key, summaries, aliases);
+                for &pi in &prov {
+                    record_freed_field(frees_fields, pi, None);
+                }
+                unreplaced_frees.extend(prov.iter().copied());
+                frees.extend(prov);
             }
-            scan_expr_frees(p, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+            scan_expr_frees(p, crate_name, param_idx, returned_vars, is_returned, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
         }
         ExprKind::IfExpr { cond, then_body, else_body } => {
-            scan_expr_frees(cond, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
-            scan_stmts_frees(then_body, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
-            scan_stmts_frees(else_body, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+            scan_expr_frees(cond, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
+            scan_stmts_frees(then_body, crate_name, param_idx, returned_vars, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
+            scan_stmts_frees(else_body, crate_name, param_idx, returned_vars, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
         }
         ExprKind::MatchExpr { scrutinee, arms } => {
-            scan_expr_frees(scrutinee, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+            scan_expr_frees(scrutinee, crate_name, param_idx, returned_vars, false, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             for a in arms {
-                scan_stmts_frees(&a.body, crate_name, drop_info, struct_fields, enum_payloads, name_to_key, summaries, aliases, frees, explicit, ret_params);
+                scan_stmts_frees(&a.body, crate_name, param_idx, returned_vars, drop_info, struct_fields, enum_payloads, name_to_key, summaries, local_droppable, field_aliases, freed_param_fields, frees_fields, unreplaced_frees, aliases, frees, explicit, param_stores, ret_params);
             }
         }
         _ => {}
@@ -1738,11 +2232,8 @@ fn scan_ro_expr_calls(
             if callee == "slice.set" && args.len() == 3 {
                 let elem_is_scalar = expr_ty_cannot_hold_slice(&args[2], crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key);
                 if !elem_is_scalar {
-                    let (rf, widened) = expr_ro_fields_ex(&args[2], crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-                    if widened
-                        || !rf.is_empty()
-                        || expr_is_ro(&args[2], crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-                    {
+                    let (rf, whole) = expr_ro_info(&args[2], crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    if whole || !rf.is_empty() {
                         apply_ro_write_to_arg(&args[0], &RoWrite::Whole, param_idx, ro_vars, ro_fields, param_writes);
                     }
                 }
@@ -1801,13 +2292,19 @@ fn scan_ro_expr_calls(
         }
         ExprKind::IfExpr { cond, then_body, else_body } => {
             scan_ro_expr_calls(cond, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
-            scan_ro_stmts(then_body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
-            scan_ro_stmts(else_body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
+            let mut then_tys = var_tys.clone();
+            scan_ro_stmts(then_body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, &mut then_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
+            let mut else_tys = var_tys.clone();
+            scan_ro_stmts(else_body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, &mut else_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
         }
         ExprKind::MatchExpr { scrutinee, arms } => {
             scan_ro_expr_calls(scrutinee, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
             for a in arms {
-                scan_ro_stmts(&a.body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
+                let mut arm_tys = var_tys.clone();
+                if let Some(ref b) = a.binding {
+                    arm_tys.remove(b);
+                }
+                scan_ro_stmts(&a.body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, &mut arm_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
             }
         }
         _ => {}
@@ -1914,6 +2411,8 @@ fn scan_ro_stmts(
                 };
                 if let Some(rt) = resolved_ty {
                     var_tys.insert(name.clone(), rt);
+                } else {
+                    var_tys.remove(name);
                 }
                 if let ExprKind::Call { callee, args, .. } = &value.kind {
                     if callee == "slice.from_array" {
@@ -1923,11 +2422,8 @@ fn scan_ro_stmts(
                         }
                     }
                 }
-                let (rf, widened) = expr_ro_fields_ex(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-                if *ownership == Ownership::View
-                    || widened
-                    || expr_is_ro(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-                {
+                let (rf, whole) = expr_ro_info(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                if *ownership == Ownership::View || whole {
                     ro_vars.insert(name.clone());
                 }
                 for path in rf {
@@ -1944,9 +2440,7 @@ fn scan_ro_stmts(
                         }
                     }
                 }
-                let (rf, widened) = expr_ro_fields_ex(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-                let whole = widened
-                    || expr_is_ro(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                let (rf, whole) = expr_ro_info(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
                 if whole {
                     ro_vars.insert(name.clone());
                     if let Some(&pi) = param_idx.get(name.as_str()) {
@@ -1977,9 +2471,7 @@ fn scan_ro_stmts(
             StmtKind::FieldAssign { target, fields, value } => {
                 scan_ro_expr_calls(value, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
                 let rel = fields.join(".");
-                let (rf, widened) = expr_ro_fields_ex(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-                let is_ro = widened
-                    || expr_is_ro(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                let (rf, is_ro) = expr_ro_info(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
                 if is_ro {
                     push_ro_field(ro_vars, ro_fields, target, rel.clone());
                     if let Some(&pi) = param_idx.get(target.as_str()) {
@@ -2026,11 +2518,8 @@ fn scan_ro_stmts(
                     _ => false,
                 });
                 if !arr_elem_is_scalar {
-                    let (rf, widened) = expr_ro_fields_ex(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-                    if widened
-                        || !rf.is_empty()
-                        || expr_is_ro(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-                    {
+                    let (rf, whole) = expr_ro_info(value, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    if whole || !rf.is_empty() {
                         ro_vars.insert(array.clone());
                         if let Some(&pi) = param_idx.get(array.as_str()) {
                             merge_ro_write(param_writes.entry(pi).or_default(), RoWrite::Whole);
@@ -2043,46 +2532,47 @@ fn scan_ro_stmts(
             }
             StmtKind::If { cond, then_body, else_body } => {
                 scan_ro_expr_calls(cond, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
-                scan_ro_stmts(then_body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
-                scan_ro_stmts(else_body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
+                let mut then_tys = var_tys.clone();
+                scan_ro_stmts(then_body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, &mut then_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
+                let mut else_tys = var_tys.clone();
+                scan_ro_stmts(else_body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, &mut else_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
             }
             StmtKind::While { cond, body, .. } => {
                 scan_ro_expr_calls(cond, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
-                scan_ro_stmts(body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
+                let mut body_tys = var_tys.clone();
+                scan_ro_stmts(body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, &mut body_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
             }
             StmtKind::Match { scrutinee, arms } => {
                 scan_ro_expr_calls(scrutinee, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
-                let scr_ro = expr_is_ro(scrutinee, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                let (scr_rf, scr_whole) = expr_ro_info(scrutinee, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                let scr_ro = scr_whole || !scr_rf.is_empty();
                 for a in arms {
-                    if scr_ro {
-                        if let Some(ref b) = a.binding {
+                    let mut arm_tys = var_tys.clone();
+                    if let Some(ref b) = a.binding {
+                        arm_tys.remove(b);
+                        if scr_ro {
                             ro_vars.insert(b.clone());
                         }
                     }
-                    scan_ro_stmts(&a.body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
+                    scan_ro_stmts(&a.body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, &mut arm_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
                 }
             }
             StmtKind::LetMatch { name, ownership, ty, scrutinee, arms, .. } => {
                 scan_ro_expr_calls(scrutinee, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
-                if *ty != Type::Infer {
-                    var_tys.insert(name.clone(), ty.clone());
-                }
-                if *ownership == Ownership::View {
-                    ro_vars.insert(name.clone());
-                }
-                let scr_ro = expr_is_ro(scrutinee, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                let (scr_rf, scr_whole) = expr_ro_info(scrutinee, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                let scr_ro = scr_whole || !scr_rf.is_empty();
                 for a in arms {
-                    if scr_ro {
-                        if let Some(ref b) = a.binding {
+                    let mut arm_tys = var_tys.clone();
+                    if let Some(ref b) = a.binding {
+                        arm_tys.remove(b);
+                        if scr_ro {
                             ro_vars.insert(b.clone());
                         }
                     }
-                    scan_ro_stmts(&a.body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
+                    scan_ro_stmts(&a.body, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, &mut arm_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
                     if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = a.body.last() {
-                        let (rf, widened) = expr_ro_fields_ex(ve, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-                        if widened
-                            || expr_is_ro(ve, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-                        {
+                        let (rf, whole) = expr_ro_info(ve, crate_name, &arm_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                        if whole {
                             ro_vars.insert(name.clone());
                         }
                         for path in rf {
@@ -2090,31 +2580,29 @@ fn scan_ro_stmts(
                         }
                     }
                 }
+                if *ty != Type::Infer {
+                    var_tys.insert(name.clone(), ty.clone());
+                } else {
+                    var_tys.remove(name);
+                }
+                if *ownership == Ownership::View {
+                    ro_vars.insert(name.clone());
+                }
             }
             StmtKind::Return(expr) => {
                 scan_ro_expr_calls(expr, crate_name, ret_ty, param_idx, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, arr_aliases, ret_ro, param_writes);
                 let is_struct_ret = matches!(ret_ty, Type::Struct(_))
                     || matches!(ret_ty, Type::Generic { name, .. } if struct_fields.contains_key(name));
                 if is_struct_ret {
-                    let (mut rf, widened) = expr_ro_fields_ex(expr, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-                    if widened {
+                    let (rf, whole) = expr_ro_info(expr, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    if whole {
                         merge_ro_return(ret_ro, RoReturn::Whole);
-                    } else {
-                        if expr_is_ro(expr, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields) {
-                            if let Type::Struct(sn) | Type::Generic { name: sn, .. } = ret_ty {
-                                collect_struct_slice_paths(sn, "", struct_fields, enum_payloads, &mut rf, &mut Vec::new());
-                            }
-                        }
-                        if !rf.is_empty() {
-                            merge_ro_return(ret_ro, RoReturn::StructFields(rf));
-                        }
+                    } else if !rf.is_empty() {
+                        merge_ro_return(ret_ro, RoReturn::StructFields(rf));
                     }
                 } else if ty_may_contain_slice(ret_ty, struct_fields, enum_payloads, &mut Vec::new()) {
-                    let (rf, widened) = expr_ro_fields_ex(expr, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-                    if widened
-                        || !rf.is_empty()
-                        || expr_is_ro(expr, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-                    {
+                    let (rf, whole) = expr_ro_info(expr, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    if whole || !rf.is_empty() {
                         merge_ro_return(ret_ro, RoReturn::Whole);
                     }
                 }
@@ -2125,97 +2613,7 @@ fn scan_ro_stmts(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn expr_is_ro(
-    e: &Expr,
-    crate_name: &str,
-    var_tys: &HashMap<String, Type>,
-    struct_fields: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
-    enum_payloads: &HashMap<String, Vec<Type>>,
-    fn_ret_tys: &HashMap<String, Type>,
-    name_to_key: &BTreeMap<String, String>,
-    summaries: &BTreeMap<String, FnSummary>,
-    ro_vars: &BTreeSet<String>,
-    ro_fields: &BTreeMap<String, BTreeSet<String>>,
-) -> bool {
-    if expr_ty_cannot_hold_slice(e, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key) {
-        return false;
-    }
-    match &e.kind {
-        ExprKind::Str(_) => true,
-        ExprKind::Var(v) => ro_vars.contains(v),
-        ExprKind::FieldAccess(base, field) => {
-            if expr_is_ro(base, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields) {
-                return true;
-            }
-            let (base_fields, widened) = expr_ro_fields_ex(base, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-            if widened {
-                return true;
-            }
-            let prefix = format!("{}.", field);
-            base_fields.contains(field) || base_fields.iter().any(|f| f.starts_with(&prefix))
-        }
-        ExprKind::Index(base, _) => {
-            let (bf, widened) = expr_ro_fields_ex(base, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-            widened
-                || !bf.is_empty()
-                || expr_is_ro(base, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-        }
-        ExprKind::ArrayLit(xs) => xs.iter().any(|x| {
-            let (rf, w) = expr_ro_fields_ex(x, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-            w || !rf.is_empty() || expr_is_ro(x, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-        }),
-        ExprKind::ArrayRepeat(x, _) | ExprKind::ArrayRepeatConst(x, _) => {
-            let (rf, w) = expr_ro_fields_ex(x, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-            w || !rf.is_empty() || expr_is_ro(x, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-        }
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
-            let (rf, w) = expr_ro_fields_ex(p, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-            w || !rf.is_empty() || expr_is_ro(p, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-        }
-        ExprKind::StructLit { .. } => {
-            let (_, w) = expr_ro_fields_ex(e, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-            w
-        }
-        ExprKind::IfExpr { then_body, else_body, .. } => {
-            let tail_ro = |body: &[Stmt]| {
-                matches!(body.last(), Some(Stmt { kind: StmtKind::Expr(ve), .. })
-                    if expr_is_ro(ve, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields))
-            };
-            tail_ro(then_body) || tail_ro(else_body)
-        }
-        ExprKind::MatchExpr { arms, .. } => arms.iter().any(|a| {
-            matches!(a.body.last(), Some(Stmt { kind: StmtKind::Expr(ve), .. })
-                if expr_is_ro(ve, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields))
-        }),
-        ExprKind::Call { callee, args, .. } => match callee.as_str() {
-            "slice.from_str" | "os.env" | "os.argv" => true,
-            "slice.sub" | "slice.subslice" | "slice.from_array" | "slice.get" => args.first().is_some_and(|a| {
-                let (rf, w) = expr_ro_fields_ex(a, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-                w || !rf.is_empty() || expr_is_ro(a, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-            }),
-            _ => {
-                if callee.starts_with("__iface::") {
-                    return true;
-                }
-                if let Some(ck) = resolve_callee_key(crate_name, callee, name_to_key) {
-                    if let Some(csum) = summaries.get(&ck) {
-                        if matches!(csum.ret_ro, RoReturn::Whole) {
-                            return true;
-                        }
-                    }
-                }
-                args.iter().any(|a| {
-                    let (rf, w) = expr_ro_fields_ex(a, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-                    w || !rf.is_empty() || expr_is_ro(a, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-                })
-            }
-        },
-        _ => false,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn expr_ro_fields_ex(
+fn expr_ro_info(
     e: &Expr,
     crate_name: &str,
     var_tys: &HashMap<String, Type>,
@@ -2227,25 +2625,75 @@ fn expr_ro_fields_ex(
     ro_vars: &BTreeSet<String>,
     ro_fields: &BTreeMap<String, BTreeSet<String>>,
 ) -> (BTreeSet<String>, bool) {
-    let mut out = BTreeSet::new();
-    let mut widened = false;
+    if expr_ty_cannot_hold_slice(e, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key) {
+        return (BTreeSet::new(), false);
+    }
     match &e.kind {
-        ExprKind::Var(v) => {
-            if let Some(s) = ro_fields.get(v) {
-                out.extend(s.iter().cloned());
+        ExprKind::Str(_) => (BTreeSet::new(), true),
+        ExprKind::Var(v) => (
+            ro_fields.get(v).cloned().unwrap_or_default(),
+            ro_vars.contains(v),
+        ),
+        ExprKind::FieldAccess(base, field) => {
+            let (bfs, bwhole) = expr_ro_info(base, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+            if bwhole {
+                return (BTreeSet::new(), true);
             }
+            let dot = format!("{}.", field);
+            let mut out = BTreeSet::new();
+            for rel in &bfs {
+                if let Some(rest) = rel.strip_prefix(&dot) {
+                    out.insert(rest.to_string());
+                }
+            }
+            (out, bfs.contains(field))
+        }
+        ExprKind::Index(base, _) => {
+            let (bf, bw) = expr_ro_info(base, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+            (BTreeSet::new(), bw || !bf.is_empty())
+        }
+        ExprKind::ArrayLit(xs) => {
+            let any = xs.iter().any(|x| {
+                let (rf, w) = expr_ro_info(x, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                w || !rf.is_empty()
+            });
+            (BTreeSet::new(), any)
+        }
+        ExprKind::ArrayRepeat(x, _) | ExprKind::ArrayRepeatConst(x, _) => {
+            let (rf, w) = expr_ro_info(x, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+            (BTreeSet::new(), w || !rf.is_empty())
+        }
+        ExprKind::EnumVariant { payload: Some(p), .. } => {
+            let (rf, w) = expr_ro_info(p, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+            (BTreeSet::new(), w || !rf.is_empty())
         }
         ExprKind::StructLit { name, fields, .. } => {
+            let mut out = BTreeSet::new();
+            let mut widened = false;
             let pmap: HashMap<&str, &Expr> = fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
             if let Some(decl) = struct_fields.get(name) {
                 for (fname, fty, def_opt) in decl {
                     if let Some(init) = pmap.get(fname.as_str()).copied().or(def_opt.as_ref()) {
+                        let (sub_fs, sub_w) = expr_ro_info(init, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
                         let is_sub_struct = matches!(fty, Type::Struct(_))
                             || matches!(fty, Type::Generic { name: sub, .. } if struct_fields.contains_key(sub));
                         if is_sub_struct {
-                            let (sub_fs, sub_w) = expr_ro_fields_ex(init, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
                             if sub_w {
-                                widened = true;
+                                if matches!(init.kind, ExprKind::StructLit { .. }) {
+                                    widened = true;
+                                } else if let Type::Struct(sn) | Type::Generic { name: sn, .. } = fty {
+                                    let mut collected = BTreeSet::new();
+                                    collect_struct_slice_paths(sn, fname, struct_fields, enum_payloads, &mut collected, &mut Vec::new());
+                                    if collected.is_empty()
+                                        || collected.iter().any(|p| p.bytes().filter(|&b| b == b'.').count() >= MAX_RO_FIELD_DEPTH)
+                                    {
+                                        widened = true;
+                                    } else {
+                                        out.extend(collected);
+                                    }
+                                } else {
+                                    widened = true;
+                                }
                             }
                             for sub in sub_fs {
                                 let p = format!("{}.{}", fname, sub);
@@ -2255,71 +2703,80 @@ fn expr_ro_fields_ex(
                                     widened = true;
                                 }
                             }
-                            if expr_is_ro(init, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields) {
-                                if let Type::Struct(sn) | Type::Generic { name: sn, .. } = fty {
-                                    collect_struct_slice_paths(sn, fname, struct_fields, enum_payloads, &mut out, &mut Vec::new());
-                                    if out.iter().any(|p| p.bytes().filter(|&b| b == b'.').count() >= MAX_RO_FIELD_DEPTH) {
-                                        widened = true;
-                                    }
-                                }
-                            }
-                        } else {
-                            let (sub_fs, sub_w) = expr_ro_fields_ex(init, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-                            if sub_w
-                                || !sub_fs.is_empty()
-                                || expr_is_ro(init, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields)
-                            {
-                                out.insert(fname.clone());
-                            }
+                        } else if sub_w || !sub_fs.is_empty() {
+                            out.insert(fname.clone());
                         }
                     }
                 }
             }
-        }
-        ExprKind::FieldAccess(base, field) => {
-            let dot = format!("{}.", field);
-            let (bfs, bw) = expr_ro_fields_ex(base, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
-            if bw {
-                widened = true;
-            }
-            for rel in bfs {
-                if let Some(rest) = rel.strip_prefix(&dot) {
-                    out.insert(rest.to_string());
-                }
-            }
+            (out, widened)
         }
         ExprKind::IfExpr { then_body, else_body, .. } => {
+            let mut out = BTreeSet::new();
+            let mut whole = false;
             for body in [then_body, else_body] {
                 if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = body.last() {
-                    let (fs, w) = expr_ro_fields_ex(ve, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    let (fs, w) = expr_ro_info(ve, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
                     out.extend(fs);
-                    widened |= w;
+                    whole |= w;
                 }
             }
+            (out, whole)
         }
         ExprKind::MatchExpr { arms, .. } => {
+            let mut out = BTreeSet::new();
+            let mut whole = false;
             for a in arms {
+                let mut arm_tys = var_tys.clone();
+                if let Some(ref b) = a.binding {
+                    arm_tys.remove(b);
+                }
                 if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = a.body.last() {
-                    let (fs, w) = expr_ro_fields_ex(ve, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    let (fs, w) = expr_ro_info(ve, crate_name, &arm_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
                     out.extend(fs);
-                    widened |= w;
+                    whole |= w;
                 }
             }
+            (out, whole)
         }
-        ExprKind::Call { callee, .. } => {
-            if let Some(ck) = resolve_callee_key(crate_name, callee, name_to_key) {
-                if let Some(csum) = summaries.get(&ck) {
-                    match &csum.ret_ro {
-                        RoReturn::StructFields(fs) => out.extend(fs.iter().cloned()),
-                        RoReturn::Whole => widened = true,
-                        RoReturn::None => {}
+        ExprKind::Call { callee, args, .. } => match callee.as_str() {
+            "slice.from_str" | "os.env" | "os.argv" => (BTreeSet::new(), true),
+            "slice.sub" | "slice.subslice" | "slice.from_array" | "slice.get" => {
+                let any = args.first().is_some_and(|a| {
+                    let (rf, w) = expr_ro_info(a, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    w || !rf.is_empty()
+                });
+                (BTreeSet::new(), any)
+            }
+            _ => {
+                if callee.starts_with("__iface::") {
+                    return (BTreeSet::new(), true);
+                }
+                let mut out = BTreeSet::new();
+                let mut whole = false;
+                if let Some(ck) = resolve_callee_key(crate_name, callee, name_to_key) {
+                    if let Some(csum) = summaries.get(&ck) {
+                        match &csum.ret_ro {
+                            RoReturn::StructFields(fs) => out.extend(fs.iter().cloned()),
+                            RoReturn::Whole => whole = true,
+                            RoReturn::None => {}
+                        }
                     }
                 }
+                if !whole {
+                    let any_arg_ro = args.iter().any(|a| {
+                        let (rf, w) = expr_ro_info(a, crate_name, var_tys, struct_fields, enum_payloads, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                        w || !rf.is_empty()
+                    });
+                    if any_arg_ro {
+                        whole = true;
+                    }
+                }
+                (out, whole)
             }
-        }
-        _ => {}
+        },
+        _ => (BTreeSet::new(), false),
     }
-    (out, widened)
 }
 
 fn root_var(e: &Expr) -> Option<&str> {

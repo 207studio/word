@@ -14,22 +14,37 @@ pub(crate) fn rewrite_old(e: &Expr, paths: &mut Vec<String>) -> Expr {
     out
 }
 
-fn replace(e: &mut Expr, paths: &mut Vec<String>) {
-    match &mut e.kind {
-        ExprKind::Call { callee, args, .. } if callee == "old" && args.len() == 1 => {
-            if let Some(path) = field_path(&args[0]) {
-                let name = format!("{}{}", PREFIX, path);
-                paths.push(path);
-                e.kind = ExprKind::Var(name);
+fn replace(root: &mut Expr, paths: &mut Vec<String>) {
+    let mut stack: Vec<&mut Expr> = vec![root];
+    while let Some(e) = stack.pop() {
+        let old_path = match &e.kind {
+            ExprKind::Call { callee, args, .. } if callee == "old" && args.len() == 1 => {
+                field_path(&args[0])
             }
+            _ => None,
+        };
+        if let Some(path) = old_path {
+            let name = format!("{}{}", PREFIX, path);
+            paths.push(path);
+            e.kind = ExprKind::Var(name);
+            continue;
         }
-        ExprKind::Call { args, .. } => args.iter_mut().for_each(|a| replace(a, paths)),
-        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
-            replace(l, paths);
-            replace(r, paths);
+        match &mut e.kind {
+            ExprKind::Call { callee, args, .. } if callee == "old" && args.len() == 1 => {}
+            ExprKind::Call { args, .. } => {
+                for a in args.iter_mut().rev() {
+                    stack.push(a);
+                }
+            }
+            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+                stack.push(r.as_mut());
+                stack.push(l.as_mut());
+            }
+            ExprKind::UnOp(_, x) | ExprKind::Cast(x, _) | ExprKind::FieldAccess(x, _) => {
+                stack.push(x.as_mut());
+            }
+            _ => {}
         }
-        ExprKind::UnOp(_, x) | ExprKind::Cast(x, _) | ExprKind::FieldAccess(x, _) => replace(x, paths),
-        _ => {}
     }
 }
 
@@ -41,13 +56,15 @@ pub(crate) fn bind_old(
     subst.insert(format!("{}{}", PREFIX, path), value);
 }
 
-fn find_old<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
-    if matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "old") {
-        out.push(e);
-        return;
-    }
-    for c in crate::own::children(e) {
-        find_old(c, out);
+fn find_old<'e>(root: &'e Expr, out: &mut Vec<&'e Expr>) {
+    let mut stack: Vec<&'e Expr> = vec![root];
+    while let Some(e) = stack.pop() {
+        if matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "old") {
+            out.push(e);
+            continue;
+        }
+        let kids = crate::own::children(e);
+        stack.extend(kids.into_iter().rev());
     }
 }
 

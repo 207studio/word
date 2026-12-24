@@ -41,7 +41,38 @@ fn summarize_known_bounds(f: &FnDecl, st: &VerifyState) -> Vec<String> {
     out
 }
 
+pub(crate) fn formula_size(f: &Formula) -> usize {
+    let mut stack = vec![f];
+    let mut n = 0usize;
+    while let Some(cur) = stack.pop() {
+        n += 1;
+        if n > 128 {
+            return n;
+        }
+        match cur {
+            Formula::And(xs) | Formula::Or(xs) => stack.extend(xs.iter()),
+            Formula::Not(x) => stack.push(x),
+            _ => {}
+        }
+    }
+    n
+}
+
 pub(crate) fn bool_equality(op: BinOp, a: (Formula, Formula), b: (Formula, Formula)) -> (Formula, Formula) {
+    let is_true = |(y, n): &(Formula, Formula)| matches!((y, n), (Formula::True, Formula::False));
+    let is_false = |(y, n): &(Formula, Formula)| matches!((y, n), (Formula::False, Formula::True));
+    if is_true(&b) {
+        return if op == BinOp::Eq { a } else { (a.1, a.0) };
+    }
+    if is_false(&b) {
+        return if op == BinOp::Eq { (a.1, a.0) } else { a };
+    }
+    if is_true(&a) {
+        return if op == BinOp::Eq { b } else { (b.1, b.0) };
+    }
+    if is_false(&a) {
+        return if op == BinOp::Eq { (b.1, b.0) } else { b };
+    }
     let same = Formula::Or(vec![
         Formula::And(vec![a.0.clone(), b.0.clone()]),
         Formula::And(vec![a.1.clone(), b.1.clone()]),
@@ -376,9 +407,25 @@ impl<'a> Verifier<'a> {
             ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), l, r)
                 if self.is_bool_expr(l, st, subst) || self.is_bool_expr(r, st, subst) =>
             {
-                let a = self.bool_meaning_of(l, st, subst)?;
-                let b = self.bool_meaning_of(r, st, subst)?;
-                Some(bool_equality(*op, a, b))
+                let mut cur = e;
+                let mut steps = Vec::new();
+                while let ExprKind::BinOp(cop @ (BinOp::Eq | BinOp::Ne), nl, nr) = &cur.kind {
+                    if !(self.is_bool_expr(nl, st, subst) || self.is_bool_expr(nr, st, subst)) {
+                        break;
+                    }
+                    steps.push((*cop, nr.as_ref()));
+                    cur = nl.as_ref();
+                }
+                let mut acc = self.bool_meaning_of(cur, st, subst)?;
+                for (cop, nr) in steps.into_iter().rev() {
+                    let b = self.bool_meaning_of(nr, st, subst)?;
+                    if formula_size(&acc.0) + formula_size(&b.0) > 64 {
+                        return None;
+                    }
+                    acc = bool_equality(cop, acc, b);
+                }
+                let _ = (op, l, r);
+                Some(acc)
             }
             ExprKind::BinOp(op, l, r) => {
                 let a = self.expr_to_lin(l, st, subst)?;
@@ -776,7 +823,11 @@ impl<'a> Verifier<'a> {
                 } else if let Some(sig) = self.resolve_call_sig(f, callee, type_args) {
                     let ckey = fn_canonical_key(&sig);
                     if let Some(freed_idxs) = self.fn_frees_params.get(&ckey) {
+                        let replaces = self.fn_replaces_params.get(&ckey);
                         for &idx in freed_idxs {
+                            if replaces.is_some_and(|r| r.contains(&idx)) {
+                                continue;
+                            }
                             if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.get(idx) {
                                 out.insert(bname.clone());
                             }

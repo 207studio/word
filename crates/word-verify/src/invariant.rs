@@ -1046,76 +1046,40 @@ impl<'a> Verifier<'a> {
         st: &VerifyState,
         ret_ty: &Type,
         v_ty: Option<&Type>,
-        expr: &Expr,
+        root_expr: &Expr,
     ) {
-        if let Some(path) = field_path(expr) {
-            let mut parts = path.split('.');
-            if let Some(root) = parts.next() {
-                let mut cur_ty = if root == "v" {
-                    v_ty.cloned().or_else(|| st.var_types.get(root).cloned())
-                } else if root == "ret" {
-                    Some(ret_ty.clone())
-                } else {
-                    st.var_types.get(root).cloned()
-                };
-                for seg in parts {
-                    let (sname, targs) = match cur_ty.clone() {
-                        Some(Type::Struct(n)) => (n, Vec::new()),
-                        Some(Type::Generic { name, args }) => (name, args),
-                        _ => break,
+        let mut work: Vec<&Expr> = vec![root_expr];
+        while let Some(expr) = work.pop() {
+            if let Some(path) = field_path(expr) {
+                let mut parts = path.split('.');
+                if let Some(root) = parts.next() {
+                    let mut cur_ty = if root == "v" {
+                        v_ty.cloned().or_else(|| st.var_types.get(root).cloned())
+                    } else if root == "ret" {
+                        Some(ret_ty.clone())
+                    } else {
+                        st.var_types.get(root).cloned()
                     };
-                    let Some(decl) = self.types.struct_decl(&f.crate_name, &sname) else {
-                        break;
-                    };
-                    let map: HashMap<String, Type> = decl
-                        .type_params
-                        .iter()
-                        .cloned()
-                        .zip(targs.into_iter())
-                        .collect();
-                    if let Some(m) = decl.models.iter().find(|m| m.name == seg) {
-                        cur_ty = Some(subst_inv_ty(&m.ty, &map));
-                        continue;
-                    }
-                    if decl.is_opaque
-                        && !decl.crate_name.is_empty()
-                        && !f.crate_name.is_empty()
-                        && decl.crate_name != f.crate_name
-                        && decl.fields.iter().any(|(n, _)| n == seg)
-                    {
-                        self.emit_fn_diag(
-                            f,
-                            "E_OPAQUE_FIELD_IN_CONTRACT",
-                            &expr.span,
-                            format!(
-                                "contract in '{}' accesses private field `{}` of opaque struct `{}` from crate `{}`",
-                                f.name, seg, decl.name, decl.crate_name
-                            ),
-                            Some(format!("`{}` fields are private outside `{}`", decl.name, decl.crate_name)),
-                            None,
-                            format!("expose a `model` property on `{}` and reference it instead of `.{}`", decl.name, seg),
-                        );
-                        return;
-                    }
-                    cur_ty = decl
-                        .fields
-                        .iter()
-                        .find(|(n, _)| n == seg)
-                        .map(|(_, t)| subst_inv_ty(t, &map));
-                }
-            }
-            return;
-        }
-        if let ExprKind::FieldAccess(base, seg) = &expr.kind {
-            if let Some(bty) = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, base) {
-                let sname = match bty {
-                    Type::Struct(n) | Type::Generic { name: n, .. } => Some(n),
-                    _ => None,
-                };
-                if let Some(sname) = sname {
-                    if let Some(decl) = self.types.struct_decl(&f.crate_name, &sname) {
-                        if !decl.models.iter().any(|m| m.name == *seg)
-                            && decl.is_opaque
+                    for seg in parts {
+                        let (sname, targs) = match cur_ty.clone() {
+                            Some(Type::Struct(n)) => (n, Vec::new()),
+                            Some(Type::Generic { name, args }) => (name, args),
+                            _ => break,
+                        };
+                        let Some(decl) = self.types.struct_decl(&f.crate_name, &sname) else {
+                            break;
+                        };
+                        let map: HashMap<String, Type> = decl
+                            .type_params
+                            .iter()
+                            .cloned()
+                            .zip(targs.into_iter())
+                            .collect();
+                        if let Some(m) = decl.models.iter().find(|m| m.name == seg) {
+                            cur_ty = Some(subst_inv_ty(&m.ty, &map));
+                            continue;
+                        }
+                        if decl.is_opaque
                             && !decl.crate_name.is_empty()
                             && !f.crate_name.is_empty()
                             && decl.crate_name != f.crate_name
@@ -1133,38 +1097,74 @@ impl<'a> Verifier<'a> {
                                 None,
                                 format!("expose a `model` property on `{}` and reference it instead of `.{}`", decl.name, seg),
                             );
-                            return;
+                            break;
+                        }
+                        cur_ty = decl
+                            .fields
+                            .iter()
+                            .find(|(n, _)| n == seg)
+                            .map(|(_, t)| subst_inv_ty(t, &map));
+                    }
+                }
+                continue;
+            }
+            if let ExprKind::FieldAccess(base, seg) = &expr.kind {
+                if let Some(bty) = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, base) {
+                    let sname = match bty {
+                        Type::Struct(n) | Type::Generic { name: n, .. } => Some(n),
+                        _ => None,
+                    };
+                    if let Some(sname) = sname {
+                        if let Some(decl) = self.types.struct_decl(&f.crate_name, &sname) {
+                            if !decl.models.iter().any(|m| m.name == *seg)
+                                && decl.is_opaque
+                                && !decl.crate_name.is_empty()
+                                && !f.crate_name.is_empty()
+                                && decl.crate_name != f.crate_name
+                                && decl.fields.iter().any(|(n, _)| n == seg)
+                            {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_OPAQUE_FIELD_IN_CONTRACT",
+                                    &expr.span,
+                                    format!(
+                                        "contract in '{}' accesses private field `{}` of opaque struct `{}` from crate `{}`",
+                                        f.name, seg, decl.name, decl.crate_name
+                                    ),
+                                    Some(format!("`{}` fields are private outside `{}`", decl.name, decl.crate_name)),
+                                    None,
+                                    format!("expose a `model` property on `{}` and reference it instead of `.{}`", decl.name, seg),
+                                );
+                                continue;
+                            }
                         }
                     }
                 }
             }
-        }
-        match &expr.kind {
-            ExprKind::IfExpr { cond, then_body, else_body } => {
-                self.check_contract_opaque_privacy_with_v(f, st, ret_ty, v_ty, cond);
-                self.check_contract_stmts_opaque_privacy(f, st, ret_ty, v_ty, then_body);
-                self.check_contract_stmts_opaque_privacy(f, st, ret_ty, v_ty, else_body);
-                return;
-            }
-            ExprKind::MatchExpr { scrutinee, arms } => {
-                self.check_contract_opaque_privacy_with_v(f, st, ret_ty, v_ty, scrutinee);
-                let scr_ty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, scrutinee);
-                for a in arms {
-                    if let Some(p) = &a.pattern {
-                        self.check_contract_opaque_privacy_with_v(f, st, ret_ty, v_ty, p);
-                    }
-                    let mut arm_st = st.clone();
-                    self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
-                    self.check_contract_stmts_opaque_privacy(f, &arm_st, ret_ty, v_ty, &a.body);
+            match &expr.kind {
+                ExprKind::IfExpr { cond, then_body, else_body } => {
+                    work.push(cond);
+                    self.check_contract_stmts_opaque_privacy(f, st, ret_ty, v_ty, then_body);
+                    self.check_contract_stmts_opaque_privacy(f, st, ret_ty, v_ty, else_body);
                 }
-                return;
+                ExprKind::MatchExpr { scrutinee, arms } => {
+                    work.push(scrutinee);
+                    let scr_ty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, scrutinee);
+                    for a in arms {
+                        if let Some(p) = &a.pattern {
+                            work.push(p);
+                        }
+                        let mut arm_st = st.clone();
+                        self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
+                        self.check_contract_stmts_opaque_privacy(f, &arm_st, ret_ty, v_ty, &a.body);
+                    }
+                }
+                _ => {
+                    let mut sub = Vec::new();
+                    contract_child_exprs(expr, &mut sub);
+                    work.extend(sub.into_iter().rev());
+                }
             }
-            _ => {}
-        }
-        let mut sub = Vec::new();
-        contract_child_exprs(expr, &mut sub);
-        for c in sub {
-            self.check_contract_opaque_privacy_with_v(f, st, ret_ty, v_ty, c);
         }
     }
 

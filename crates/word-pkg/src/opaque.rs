@@ -206,78 +206,65 @@ impl<'a> Env<'a> {
     }
 
     fn mentions_foreign_opaque(&self, ty: &Type) -> Option<String> {
-        let mut visiting = BTreeSet::new();
-        self.mentions_foreign_opaque_rec(ty, &mut visiting)
-    }
-
-    fn mentions_foreign_opaque_rec(
-        &self,
-        ty: &Type,
-        visiting: &mut BTreeSet<String>,
-    ) -> Option<String> {
-        let ty = self.expand(ty);
-        if let Some(name) = head(&ty) {
-            if self.foreign_opaque(name) {
-                return Some(name.to_string());
+        let mut visiting: BTreeSet<String> = BTreeSet::new();
+        let mut stack: Vec<Type> = vec![ty.clone()];
+        while let Some(cur) = stack.pop() {
+            let expanded = self.expand(&cur);
+            if let Some(name) = head(&expanded) {
+                if self.foreign_opaque(name) {
+                    return Some(name.to_string());
+                }
+            }
+            match expanded {
+                Type::Slice(e) | Type::Array(e, _) | Type::NamedArray(e, _) => {
+                    stack.push(*e);
+                }
+                Type::Struct(name) => {
+                    if !visiting.insert(name.clone()) {
+                        continue;
+                    }
+                    if let Some(s) = self.structs.get(name.as_str()) {
+                        for (_, fty) in &s.fields {
+                            stack.push(fty.clone());
+                        }
+                    }
+                }
+                Type::Enum(name) => {
+                    if !visiting.insert(name.clone()) {
+                        continue;
+                    }
+                    if let Some(e) = self.enums.get(name.as_str()) {
+                        for v in &e.variants {
+                            if let Some(pty) = &v.payload {
+                                stack.push(pty.clone());
+                            }
+                        }
+                    }
+                }
+                Type::Generic { name, args } => {
+                    for a in args {
+                        stack.push(a);
+                    }
+                    if !visiting.insert(name.clone()) {
+                        continue;
+                    }
+                    if let Some(s) = self.structs.get(name.as_str()) {
+                        for (_, fty) in &s.fields {
+                            stack.push(fty.clone());
+                        }
+                    }
+                    if let Some(e) = self.enums.get(name.as_str()) {
+                        for v in &e.variants {
+                            if let Some(pty) = &v.payload {
+                                stack.push(pty.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        match &ty {
-            Type::Slice(e) | Type::Array(e, _) | Type::NamedArray(e, _) => {
-                self.mentions_foreign_opaque_rec(e, visiting)
-            }
-            Type::Struct(name) => {
-                if !visiting.insert(name.clone()) {
-                    return None;
-                }
-                self.structs.get(name.as_str()).and_then(|s| {
-                    s.fields
-                        .iter()
-                        .find_map(|(_, fty)| self.mentions_foreign_opaque_rec(fty, visiting))
-                })
-            }
-            Type::Enum(name) => {
-                if !visiting.insert(name.clone()) {
-                    return None;
-                }
-                self.enums.get(name.as_str()).and_then(|e| {
-                    e.variants.iter().find_map(|v| {
-                        v.payload
-                            .as_ref()
-                            .and_then(|pty| self.mentions_foreign_opaque_rec(pty, visiting))
-                    })
-                })
-            }
-            Type::Generic { name, args } => {
-                if let Some(found) = args
-                    .iter()
-                    .find_map(|a| self.mentions_foreign_opaque_rec(a, visiting))
-                {
-                    return Some(found);
-                }
-                let key = ty.display();
-                if !visiting.insert(key) {
-                    return None;
-                }
-                if let Some(s) = self.structs.get(name.as_str()) {
-                    let map = bind(&s.type_params, args);
-                    return s.fields.iter().find_map(|(_, fty)| {
-                        let cty = substitute(fty, &map);
-                        self.mentions_foreign_opaque_rec(&cty, visiting)
-                    });
-                }
-                if let Some(e) = self.enums.get(name.as_str()) {
-                    let map = bind(&e.type_params, args);
-                    return e.variants.iter().find_map(|v| {
-                        v.payload.as_ref().and_then(|pty| {
-                            let cty = substitute(pty, &map);
-                            self.mentions_foreign_opaque_rec(&cty, visiting)
-                        })
-                    });
-                }
-                None
-            }
-            _ => None,
-        }
+        None
     }
 
     /// Why `field` of a value of type `base` may not be mutated here, if it may not.

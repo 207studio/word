@@ -349,6 +349,11 @@ impl<'a> Verifier<'a> {
                             let source = provided_map.get(dfname.as_str()).copied().or(default_opt.as_ref());
                             self.record_literal_field(st, dfname, dfty, source, &finfo, &mut field_ssas);
                             buf_origins.extend(finfo.buf_origins.iter().cloned());
+                            if let Some(Expr { kind: ExprKind::Var(bv), .. }) = source {
+                                if st.buf_caps.contains_key(bv) || st.freed_bufs.contains(bv) {
+                                    buf_origins.insert(bv.clone());
+                                }
+                            }
                             if finfo.is_freed_slice {
                                 is_freed_slice = true;
                             }
@@ -1427,6 +1432,14 @@ impl<'a> Verifier<'a> {
                                     );
                                 }
                                 // Invalidate tracked buffer capacity AND every derived slice!
+                                let aliases: Vec<String> = st
+                                    .slice_buf_origin
+                                    .get(ptr_var)
+                                    .map(|s| s.iter().cloned().collect())
+                                    .unwrap_or_default();
+                                for orig in aliases {
+                                    st.mark_buf_freed(&orig);
+                                }
                                 st.mark_buf_freed(ptr_var);
                             }
                         }
@@ -2641,34 +2654,72 @@ impl<'a> Verifier<'a> {
                         }
                     }
 
-                    // Invalidate any buffer argument that the callee frees via `mem.free`.
                     if let Some(freed_idxs) = self.fn_frees_params.get(&callee_key).cloned() {
                         let explicit = self.fn_explicit_frees.get(&callee_key).cloned();
+                        let replaces = self.fn_replaces_params.get(&callee_key).cloned();
                         for idx in freed_idxs {
-                            if let Some(Expr { kind: ExprKind::Var(bname), span: aspan }) = args.get(idx) {
-                                // A plain number that is not a tracked buffer is only released by an
-                                // explicit `mem.free`; keeping it in a droppable struct is not one.
-                                let plain = st.var_types.get(bname).is_some_and(Type::is_numeric)
-                                    && !st.buf_caps.contains_key(bname)
-                                    && !st.freed_bufs.contains(bname);
-                                if plain && !explicit.as_ref().is_some_and(|e| e.contains(&idx)) {
-                                    continue;
+                            if let Some(arg_expr) = args.get(idx) {
+                                let is_replaced = replaces.as_ref().is_some_and(|r| r.contains(&idx));
+                                let mut origs = BTreeSet::new();
+                                if let Some(ai) = arg_infos.get(idx) {
+                                    origs.extend(ai.buf_origins.iter().cloned());
                                 }
-                                if st.freed_bufs.contains(bname) {
-                                    self.emit_fn_diag(
-                                        f,
-                                        "E_USE_AFTER_FREE",
-                                        aspan,
-                                        format!(
-                                            "double-free / use-after-free: buffer `{}` already freed before calling `{}`",
-                                            bname, callee
-                                        ),
-                                        Some(format!("`{}` live before {}", bname, callee)),
-                                        None,
-                                        format!("do not pass already-freed buffer `{}` to `{}`", bname, callee),
-                                    );
+                                if let ExprKind::Var(bname) = &arg_expr.kind {
+                                    if let Some(s) = st.slice_buf_origin.get(bname) {
+                                        origs.extend(s.iter().cloned());
+                                    }
+                                    let (struct_origs, _) = st.collect_struct_buf_origins(bname);
+                                    origs.extend(struct_origs);
+                                    let plain = st.var_types.get(bname).is_some_and(Type::is_numeric)
+                                        && !st.buf_caps.contains_key(bname)
+                                        && !st.freed_bufs.contains(bname)
+                                        && origs.is_empty();
+                                    if plain && !explicit.as_ref().is_some_and(|e| e.contains(&idx)) {
+                                        continue;
+                                    }
+                                    for orig in &origs {
+                                        st.mark_buf_freed(orig);
+                                    }
+                                    if is_replaced {
+                                        let pfx = format!("{}.", bname);
+                                        st.slice_buf_origin.remove(bname);
+                                        st.slice_buf_origin.retain(|k, _| !k.starts_with(&pfx));
+                                    } else {
+                                        if st.freed_bufs.contains(bname) {
+                                            self.emit_fn_diag(
+                                                f,
+                                                "E_USE_AFTER_FREE",
+                                                &arg_expr.span,
+                                                format!(
+                                                    "double-free / use-after-free: buffer `{}` already freed before calling `{}`",
+                                                    bname, callee
+                                                ),
+                                                Some(format!("`{}` live before {}", bname, callee)),
+                                                None,
+                                                format!("do not pass already-freed buffer `{}` to `{}`", bname, callee),
+                                            );
+                                        }
+                                        st.mark_buf_freed(bname);
+                                    }
+                                } else {
+                                    for orig in &origs {
+                                        if !is_replaced && st.freed_bufs.contains(orig) {
+                                            self.emit_fn_diag(
+                                                f,
+                                                "E_USE_AFTER_FREE",
+                                                &arg_expr.span,
+                                                format!(
+                                                    "double-free / use-after-free: buffer `{}` already freed before calling `{}`",
+                                                    orig, callee
+                                                ),
+                                                Some(format!("`{}` live before {}", orig, callee)),
+                                                None,
+                                                format!("do not pass already-freed buffer `{}` to `{}`", orig, callee),
+                                            );
+                                        }
+                                        st.mark_buf_freed(orig);
+                                    }
                                 }
-                                st.mark_buf_freed(bname);
                             }
                         }
                     }
@@ -2978,6 +3029,8 @@ impl<'a> Verifier<'a> {
                     let ret_is_view = sig.ret_ownership == Ownership::View
                         || ret_borrows_view
                         || (ret_may_borrow
+                            && self.fn_returns_ro_slice.get(&callee_key) == Some(&true))
+                        || (ret_may_borrow
                             && matches!(
                                 callee_ret_ty,
                                 Type::Slice(_)
@@ -3062,6 +3115,22 @@ impl<'a> Verifier<'a> {
 
                     let ret_buf_origins = if ret_may_borrow {
                         all_arg_buf_origins
+                    } else if let Some(ret_idxs) = self.fn_returns_params.get(&callee_key) {
+                        let mut out = BTreeSet::new();
+                        for &pidx in ret_idxs {
+                            if let Some(ai) = arg_infos.get(pidx) {
+                                out.extend(ai.buf_origins.iter().cloned());
+                            }
+                            if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.get(pidx) {
+                                if st.buf_caps.contains_key(bname) || st.freed_bufs.contains(bname) {
+                                    out.insert(bname.clone());
+                                }
+                                if let Some(s) = st.slice_buf_origin.get(bname) {
+                                    out.extend(s.iter().cloned());
+                                }
+                            }
+                        }
+                        out
                     } else {
                         BTreeSet::new()
                     };

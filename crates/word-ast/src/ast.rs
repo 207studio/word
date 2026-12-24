@@ -847,7 +847,19 @@ impl Expr {
             ExprKind::Str(s) => format!("\"{}\"", s),
             ExprKind::Unit => "()".to_string(),
             ExprKind::Var(s) => s.clone(),
-            ExprKind::BinOp(op, l, r) => format!("({} {} {})", l.to_source(), op.sym(), r.to_source()),
+            ExprKind::BinOp(_, _, _) => {
+                let mut cur = self;
+                let mut steps: Vec<(BinOp, &Expr)> = Vec::new();
+                while let ExprKind::BinOp(op, l, r) = &cur.kind {
+                    steps.push((*op, r.as_ref()));
+                    cur = l.as_ref();
+                }
+                let mut out = cur.to_source();
+                for (op, r) in steps.into_iter().rev() {
+                    out = format!("({} {} {})", out, op.sym(), r.to_source());
+                }
+                out
+            }
             ExprKind::UnOp(UnOp::Neg, e) => format!("(-{})", e.to_source()),
             ExprKind::UnOp(UnOp::Not, e) => format!("(!{})", e.to_source()),
             ExprKind::Float(bits) => float_source(*bits),

@@ -902,108 +902,108 @@ impl<'a> Mono<'a> {
 
     fn is_concrete_copy(
         &self,
-        ty: &Type,
-        context_crate: &str,
-        visiting: &mut HashSet<String>,
+        root_ty: &Type,
+        root_crate: &str,
+        _visiting: &mut HashSet<String>,
         memo: &mut HashMap<String, bool>,
-        depth: usize,
+        _depth: usize,
     ) -> bool {
-        if depth > 256 {
-            return false;
-        }
-        match ty {
-            Type::Resource { .. } => false,
-            Type::Slice(_) | Type::Bool | Type::Unit | Type::Infer => true,
-            t if t.is_numeric() => true,
-            Type::Array(e, _) | Type::NamedArray(e, _) => {
-                self.is_concrete_copy(e, context_crate, visiting, memo, depth + 1)
-            }
-            Type::Struct(n) | Type::Enum(n) => {
-                if let Some(&res) = memo.get(n) {
-                    return res;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut stack: Vec<(Type, String)> = vec![(root_ty.clone(), root_crate.to_string())];
+        while let Some((ty, context_crate)) = stack.pop() {
+            match ty {
+                Type::Resource { .. } => return false,
+                Type::Slice(_) | Type::Bool | Type::Unit | Type::Infer => {}
+                t if t.is_numeric() => {}
+                Type::Array(e, _) | Type::NamedArray(e, _) => {
+                    stack.push((*e, context_crate));
                 }
-                if !visiting.insert(n.clone()) {
-                    return true;
-                }
-                let res = if let Some(inst) = self.instances.get(n) {
-                    let i = inst.template;
-                    if !self.drops_of(i).is_empty() {
-                        false
-                    } else {
+                Type::Struct(n) | Type::Enum(n) => {
+                    if let Some(&res) = memo.get(&n) {
+                        if !res {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if !seen.insert(n.clone()) {
+                        continue;
+                    }
+                    if let Some(inst) = self.instances.get(&n) {
+                        let i = inst.template;
+                        if !self.drops_of(i).is_empty() {
+                            memo.insert(n, false);
+                            return false;
+                        }
                         let subst = zip_subst(self.type_params(i), &inst.args);
-                        let decl_crate = &self.types.items[i].crate_name;
+                        let decl_crate = self.types.items[i].crate_name.clone();
                         match self.types.items[i].decl {
-                            TypeDecl::Struct(s) => s.fields.iter().all(|(_, fty)| {
-                                let cty = Self::subst_type_pure(fty, &subst);
-                                self.is_concrete_copy(&cty, decl_crate, visiting, memo, depth + 1)
-                            }),
-                            TypeDecl::Enum(e) => e.variants.iter().all(|v| {
-                                v.payload.as_ref().is_none_or(|pty| {
-                                    let cty = Self::subst_type_pure(pty, &subst);
-                                    self.is_concrete_copy(&cty, decl_crate, visiting, memo, depth + 1)
-                                })
-                            }),
+                            TypeDecl::Struct(s) => {
+                                for (_, fty) in &s.fields {
+                                    stack.push((Self::subst_type_pure(fty, &subst), decl_crate.clone()));
+                                }
+                            }
+                            TypeDecl::Enum(e) => {
+                                for v in &e.variants {
+                                    if let Some(pty) = &v.payload {
+                                        stack.push((Self::subst_type_pure(pty, &subst), decl_crate.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(i) = self.types.find(&n, &context_crate) {
+                        if !self.drops_of(i).is_empty() {
+                            memo.insert(n, false);
+                            return false;
+                        }
+                        let decl_crate = self.types.items[i].crate_name.clone();
+                        match self.types.items[i].decl {
+                            TypeDecl::Struct(s) => {
+                                for (_, fty) in &s.fields {
+                                    stack.push((fty.clone(), decl_crate.clone()));
+                                }
+                            }
+                            TypeDecl::Enum(e) => {
+                                for v in &e.variants {
+                                    if let Some(pty) = &v.payload {
+                                        stack.push((pty.clone(), decl_crate.clone()));
+                                    }
+                                }
+                            }
                         }
                     }
-                } else if let Some(i) = self.types.find(n, context_crate) {
-                    if !self.drops_of(i).is_empty() {
-                        false
-                    } else {
-                        let decl_crate = &self.types.items[i].crate_name;
-                        match self.types.items[i].decl {
-                            TypeDecl::Struct(s) => s.fields.iter().all(|(_, fty)| {
-                                self.is_concrete_copy(fty, decl_crate, visiting, memo, depth + 1)
-                            }),
-                            TypeDecl::Enum(e) => e.variants.iter().all(|v| {
-                                v.payload.as_ref().is_none_or(|pty| {
-                                    self.is_concrete_copy(pty, decl_crate, visiting, memo, depth + 1)
-                                })
-                            }),
-                        }
-                    }
-                } else {
-                    true
-                };
-                visiting.remove(n);
-                memo.insert(n.clone(), res);
-                res
-            }
-            Type::Generic { name, args } => {
-                let key = ty.display();
-                if let Some(&res) = memo.get(&key) {
-                    return res;
                 }
-                if !visiting.insert(key.clone()) {
-                    return true;
-                }
-                let res = if let Some(i) = self.types.find(name, context_crate) {
-                    if !self.drops_of(i).is_empty() {
-                        false
-                    } else {
-                        let subst = zip_subst(self.type_params(i), args);
-                        let decl_crate = &self.types.items[i].crate_name;
+                Type::Generic { name, args } => {
+                    for a in &args {
+                        stack.push((a.clone(), context_crate.clone()));
+                    }
+                    if !seen.insert(name.clone()) {
+                        continue;
+                    }
+                    if let Some(i) = self.types.find(&name, &context_crate) {
+                        if !self.drops_of(i).is_empty() {
+                            return false;
+                        }
+                        let decl_crate = self.types.items[i].crate_name.clone();
                         match self.types.items[i].decl {
-                            TypeDecl::Struct(s) => s.fields.iter().all(|(_, fty)| {
-                                let cty = Self::subst_type_pure(fty, &subst);
-                                self.is_concrete_copy(&cty, decl_crate, visiting, memo, depth + 1)
-                            }),
-                            TypeDecl::Enum(e) => e.variants.iter().all(|v| {
-                                v.payload.as_ref().is_none_or(|pty| {
-                                    let cty = Self::subst_type_pure(pty, &subst);
-                                    self.is_concrete_copy(&cty, decl_crate, visiting, memo, depth + 1)
-                                })
-                            }),
+                            TypeDecl::Struct(s) => {
+                                for (_, fty) in &s.fields {
+                                    stack.push((fty.clone(), decl_crate.clone()));
+                                }
+                            }
+                            TypeDecl::Enum(e) => {
+                                for v in &e.variants {
+                                    if let Some(pty) = &v.payload {
+                                        stack.push((pty.clone(), decl_crate.clone()));
+                                    }
+                                }
+                            }
                         }
                     }
-                } else {
-                    true
-                };
-                visiting.remove(&key);
-                memo.insert(key, res);
-                res
+                }
+                _ => {}
             }
-            _ => true,
         }
+        true
     }
 
     fn run(mut self) -> Result<Program, String> {

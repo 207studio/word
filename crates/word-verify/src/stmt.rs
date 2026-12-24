@@ -434,6 +434,12 @@ impl<'a> Verifier<'a> {
         } else {
             st.ro_enum_vars.remove(name);
             st.stack_slices.remove(name);
+            if !val_info.buf_origins.is_empty() {
+                st.slice_buf_origin
+                    .insert(name.to_string(), val_info.buf_origins.clone());
+            } else {
+                st.slice_buf_origin.remove(name);
+            }
         }
         {
             let mut embedded = BTreeSet::new();
@@ -1387,7 +1393,15 @@ impl<'a> Verifier<'a> {
                             val_info.is_freed_slice,
                         );
                     }
-                    Some(ty) => self.assume_range_for_type(st, ty, &ssa),
+                    Some(ty) => {
+                        self.assume_range_for_type(st, ty, &ssa);
+                        if !val_info.buf_origins.is_empty() {
+                            st.slice_buf_origin
+                                .insert(name.clone(), val_info.buf_origins.clone());
+                        } else {
+                            st.slice_buf_origin.remove(name);
+                        }
+                    }
                     None => st.assume_i64_range(&ssa),
                 }
                 false
@@ -2412,26 +2426,33 @@ impl<'a> Verifier<'a> {
                 let mut assigned = BTreeSet::new();
                 self.collect_expr_mutated_structs(f, cond, &mut assigned);
                 self.collect_assigned_vars_deep(f, body, &mut assigned);
-                let mut freed_in_loop = BTreeSet::new();
-                self.collect_expr_freed_bufs(f, cond, &mut freed_in_loop);
+                let mut freed_in_cond = BTreeSet::new();
+                self.collect_expr_freed_bufs(f, cond, &mut freed_in_cond);
+                let mut freed_in_loop = freed_in_cond.clone();
                 self.collect_freed_bufs_deep(f, body, &mut freed_in_loop);
+                let body_can_repeat = !stmts_always_exit_loop(body);
 
                 let pre_linear = st.linear_state.clone();
                 let pre_linear_keys: HashSet<String> = pre_linear.keys().cloned().collect();
+                let pre_loop_roots: HashSet<String> = st.var_types.keys().cloned().collect();
 
                 let mut body_st = st.clone();
                 body_st.break_states.clear();
-                body_st.active_loop_invs.push(invariants.to_vec());
+                body_st.active_loop_invs.push((invariants.to_vec(), pre_loop_roots.clone()));
                 self.havoc_assigned_set(&mut body_st, &assigned);
-                // Mythos #2: Any outer buffer freed anywhere in `cond` or `body` MUST be invalidated
-                // BEFORE checking the loop body (to catch iteration-N UAF/double-free)!
-                for b in &freed_in_loop {
+                let pre_body_freed = if body_can_repeat {
+                    &freed_in_loop
+                } else {
+                    &freed_in_cond
+                };
+                for b in pre_body_freed {
                     if st.var_types.contains_key(b) || st.buf_caps.contains_key(b) {
                         body_st.mark_buf_freed(b);
                     }
                 }
-                // Pre-scan `body` for 2nd-iteration `view`/rodata laundering AND loop-local UAF escape!
-                self.prescan_while_body_taint(f, body, st, &freed_in_loop, &mut body_st);
+                if body_can_repeat {
+                    self.prescan_while_body_taint(f, body, st, &freed_in_loop, &mut body_st);
+                }
 
                 for inv in invariants {
                     if let Some(inv_form) = self.expr_to_formula(inv, &body_st, &HashMap::new()) {
@@ -2486,8 +2507,9 @@ impl<'a> Verifier<'a> {
                         }
                     }
 
+                    let loop_scope_st = body_st.scoped_for_contract(&pre_loop_roots);
                     for inv in invariants {
-                        if let Some(inv_form) = self.expr_to_formula(inv, &body_st, &HashMap::new()) {
+                        if let Some(inv_form) = self.expr_to_formula(inv, &loop_scope_st, &HashMap::new()) {
                             self.check_obligation(
                                 f,
                                 &mut body_st,
@@ -2502,7 +2524,7 @@ impl<'a> Verifier<'a> {
                     }
 
                     if let (Some(d_expr), Some(d_before)) = (decreases, dec_before) {
-                        if let Some(d_after) = self.expr_to_lin(d_expr, &body_st, &HashMap::new()) {
+                        if let Some(d_after) = self.expr_to_lin(d_expr, &loop_scope_st, &HashMap::new()) {
                             let dec_goal = Formula::And(vec![
                                 Formula::lt(d_after.clone(), d_before),
                                 Formula::ge(d_after, LinExpr::constant(0)),
@@ -2668,9 +2690,10 @@ impl<'a> Verifier<'a> {
                 false
             }
             StmtKind::Break => {
-                if let Some(invs) = st.active_loop_invs.last().cloned() {
+                if let Some((invs, pre_loop_roots)) = st.active_loop_invs.last().cloned() {
+                    let loop_scope_st = st.scoped_for_contract(&pre_loop_roots);
                     for inv in &invs {
-                        if let Some(inv_form) = self.expr_to_formula(inv, st, &HashMap::new()) {
+                        if let Some(inv_form) = self.expr_to_formula(inv, &loop_scope_st, &HashMap::new()) {
                             self.check_obligation(
                                 f,
                                 st,
@@ -3314,8 +3337,15 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 if has_verifiable_ret {
+                    let mut post_roots: HashSet<String> =
+                        f.params.iter().map(|p| p.name.clone()).collect();
+                    post_roots.insert("ret".to_string());
+                    post_roots.insert("v".to_string());
+                    let mut post_st = st.scoped_for_contract(&post_roots);
+                    post_st.var_types.insert("ret".to_string(), fn_ret_ty.clone());
+
                     if let Some(ref_expr) = &f.ret_refinement {
-                        match self.expr_to_formula(ref_expr, st, &subst) {
+                        match self.expr_to_formula(ref_expr, &post_st, &subst) {
                             Some(goal) => {
                                 self.check_obligation(
                                     f,
@@ -3360,16 +3390,16 @@ impl<'a> Verifier<'a> {
                         }
                         for path in &old_paths {
                             let val = if let Some((_, expanded)) =
-                                self.resolve_model_path(st, Some(&fn_ret_ty), path, *span)
+                                self.resolve_model_path(&post_st, Some(&fn_ret_ty), path, *span)
                             {
-                                self.expr_to_lin(&expanded, st, &entry_subst)
+                                self.expr_to_lin(&expanded, &post_st, &entry_subst)
                                     .unwrap_or_else(|| LinExpr::var(self.entry_ssa.get(path).unwrap_or(path)))
                             } else {
                                 LinExpr::var(self.entry_ssa.get(path).unwrap_or(path))
                             };
                             bind_old(&mut ens_subst, path, val);
                         }
-                        match self.expr_to_formula(&rewritten, st, &ens_subst) {
+                        match self.expr_to_formula(&rewritten, &post_st, &ens_subst) {
                             Some(goal) => {
                                 self.check_obligation(
                                     f,
@@ -3414,6 +3444,29 @@ fn merge_buf_cap(st: &mut VerifyState, branches: &[&VerifyState], var: &str) {
 
 pub(crate) fn has_call(e: &Expr) -> bool {
     matches!(e.kind, ExprKind::Call { .. }) || crate::own::children(e).into_iter().any(has_call)
+}
+
+fn stmts_always_exit_loop(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Return(_) | StmtKind::Break => return true,
+            StmtKind::If { then_body, else_body, .. } => {
+                if !else_body.is_empty()
+                    && stmts_always_exit_loop(then_body)
+                    && stmts_always_exit_loop(else_body)
+                {
+                    return true;
+                }
+            }
+            StmtKind::Match { arms, .. } => {
+                if !arms.is_empty() && arms.iter().all(|a| stmts_always_exit_loop(&a.body)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn subst_stmt_ty(ty: &Type, map: &HashMap<String, Type>) -> Type {

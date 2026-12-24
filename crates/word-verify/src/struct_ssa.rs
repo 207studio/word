@@ -642,6 +642,9 @@ impl<'a> Verifier<'a> {
                 self.havoc_struct_fields_generic(st, dst_prefix, sname, type_args, 0);
             }
         }
+        if val_info.is_view {
+            st.view_fields.insert(dst_prefix.to_string());
+        }
         for rel in &val_info.ro_struct_fields {
             st.view_fields.insert(format!("{}.{}", dst_prefix, rel));
         }
@@ -649,6 +652,12 @@ impl<'a> Verifier<'a> {
             st.stack_slices.insert(format!("{}.{}", dst_prefix, rel));
         }
         if !val_info.buf_origins.is_empty() || val_info.is_freed_slice {
+            if !val_info.buf_origins.is_empty() {
+                st.slice_buf_origin
+                    .entry(dst_prefix.to_string())
+                    .or_default()
+                    .extend(val_info.buf_origins.iter().cloned());
+            }
             let mut all_slices = BTreeSet::new();
             self.collect_all_struct_slice_fields_generic(sname, type_args, "", &mut all_slices);
             for rel in all_slices {

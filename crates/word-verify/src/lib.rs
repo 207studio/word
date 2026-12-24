@@ -47,7 +47,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m2b-hir-v6";
+const RULES_VERSION: &str = "m2b-hir-v7";
 
 pub struct Verifier<'a> {
     program: &'a Program,
@@ -78,8 +78,9 @@ pub struct Verifier<'a> {
     fn_name_to_key: BTreeMap<String, String>,
     /// Conservative fixed-point summary: parameter indices freed via `mem.free` inside a function.
     fn_frees_params: BTreeMap<String, BTreeSet<usize>>,
-    /// The subset of `fn_frees_params` that reaches a written `mem.free`.
     fn_explicit_frees: BTreeMap<String, BTreeSet<usize>>,
+    fn_replaces_params: BTreeMap<String, BTreeSet<usize>>,
+    fn_returns_params: BTreeMap<String, BTreeSet<usize>>,
     call_graph: CallGraph,
     resource_states: HashMap<String, HashSet<String>>,
     structs: HashMap<String, Vec<(String, Type, Option<Expr>)>>,
@@ -304,6 +305,8 @@ impl<'a> Verifier<'a> {
             BTreeMap::new();
         let mut fn_frees_params: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
         let mut fn_explicit_frees: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        let mut fn_replaces_params: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        let mut fn_returns_params: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
         for f in &program.functions {
             let key = fn_canonical_key(f);
             if let Some(s) = hir_summaries.by_key.get(&key) {
@@ -312,7 +315,14 @@ impl<'a> Verifier<'a> {
                 fn_returns_ro_enum.insert(key.clone(), whole_ro);
                 let ro_fields = match &s.ret_ro {
                     word_hir::RoReturn::StructFields(fs) => fs.clone(),
-                    _ => BTreeSet::new(),
+                    word_hir::RoReturn::Whole => {
+                        let mut sf = BTreeSet::new();
+                        if let Type::Struct(ref sn) | Type::Generic { name: ref sn, .. } = f.ret_ty {
+                            collect_all_struct_slice_fields(sn, "", &structs, &mut sf, 0);
+                        }
+                        sf
+                    }
+                    word_hir::RoReturn::None => BTreeSet::new(),
                 };
                 fn_returns_ro_struct_fields.insert(key.clone(), ro_fields);
                 let mut pw_map: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
@@ -338,6 +348,8 @@ impl<'a> Verifier<'a> {
                 fn_writes_ro_to_param_fields.insert(key.clone(), pw_map);
                 fn_frees_params.insert(key.clone(), s.frees_params.clone());
                 fn_explicit_frees.insert(key.clone(), s.explicit_frees.clone());
+                fn_replaces_params.insert(key.clone(), s.replaces_params.clone());
+                fn_returns_params.insert(key.clone(), s.returns_params.clone());
             }
         }
         let mut fn_name_to_key: BTreeMap<String, String> = BTreeMap::new();
@@ -367,6 +379,8 @@ impl<'a> Verifier<'a> {
             fn_name_to_key,
             fn_frees_params,
             fn_explicit_frees,
+            fn_replaces_params,
+            fn_returns_params,
             call_graph,
             resource_states,
             structs,

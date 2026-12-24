@@ -1454,6 +1454,8 @@ impl<'a> ProgramIndex<'a> {
             }
         }
 
+        let tracks_buf_returns =
+            refs.callees.contains("mem.alloc") || refs.callees.contains("mem.free");
         h.write_tag("CALLEES");
         h.write_u64(refs.callees.len() as u64);
         for callee in &refs.callees {
@@ -1477,6 +1479,12 @@ impl<'a> ProgramIndex<'a> {
                         if let Some(sum) = self.summaries.by_key.get(&key) {
                             h.write_tag("callee_summary");
                             h.write_bytes(&sum.canonical_bytes());
+                            if tracks_buf_returns {
+                                h.write_u64(sum.returns_params.len() as u64);
+                                for &pidx in &sum.returns_params {
+                                    h.write_u64(pidx as u64);
+                                }
+                            }
                         }
                     }
                 }

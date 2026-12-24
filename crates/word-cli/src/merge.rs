@@ -154,6 +154,18 @@ fn is_top_level_decl_start(src: &str, pos: usize) -> bool {
     is_top_level_decl_start_after_pub(src, pos)
 }
 
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn scan_ident_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    i
+}
+
 fn is_top_level_decl_start_after_pub(src: &str, pos: usize) -> bool {
     if pos >= src.len() || !src.is_char_boundary(pos) {
         return false;
@@ -172,12 +184,63 @@ fn is_top_level_decl_start_after_pub(src: &str, pos: usize) -> bool {
             && next < src.len()
             && (bytes[next] == b'"' || starts_with_word_kw(&src[next..], "fn"));
     }
+    if starts_with_word_kw(rem, "drop") {
+        let next = skip_ws_and_comments(bytes, pos + 4);
+        if next <= pos + 4 || next >= src.len() {
+            return false;
+        }
+        if bytes[next] == b'<' {
+            return true;
+        }
+        if !is_ident_start(bytes[next]) {
+            return false;
+        }
+        let id_end = scan_ident_end(bytes, next);
+        if &src[next..id_end] == "as" {
+            return false;
+        }
+        let after = skip_ws_and_comments(bytes, id_end);
+        return after < src.len() && matches!(bytes[after], b'(' | b'<');
+    }
+    if starts_with_word_kw(rem, "iface") {
+        let next = skip_ws_and_comments(bytes, pos + 5);
+        if next <= pos + 5 || next >= src.len() || !is_ident_start(bytes[next]) {
+            return false;
+        }
+        let id_end = scan_ident_end(bytes, next);
+        if &src[next..id_end] == "as" {
+            return false;
+        }
+        let after = skip_ws_and_comments(bytes, id_end);
+        return after < src.len() && matches!(bytes[after], b'{' | b'<');
+    }
+    if starts_with_word_kw(rem, "impl") {
+        let next = skip_ws_and_comments(bytes, pos + 4);
+        if next <= pos + 4 || next >= src.len() {
+            return false;
+        }
+        if matches!(bytes[next], b'<' | b'[') {
+            return true;
+        }
+        if !is_ident_start(bytes[next]) {
+            return false;
+        }
+        let id_end = scan_ident_end(bytes, next);
+        if &src[next..id_end] == "as" {
+            return false;
+        }
+        let after = skip_ws_and_comments(bytes, id_end);
+        if after >= src.len() {
+            return false;
+        }
+        return matches!(bytes[after], b'{' | b'<')
+            || src[after..].starts_with("::")
+            || starts_with_word_kw(&src[after..], "for")
+            || starts_with_word_kw(&src[after..], "where");
+    }
     starts_with_word_kw(rem, "fn")
         || starts_with_word_kw(rem, "struct")
         || starts_with_word_kw(rem, "enum")
-        || starts_with_word_kw(rem, "iface")
-        || starts_with_word_kw(rem, "impl")
-        || starts_with_word_kw(rem, "drop")
         || starts_with_word_kw(rem, "const")
         || starts_with_word_kw(rem, "resource")
         || starts_with_word_kw(rem, "type")

@@ -2333,7 +2333,34 @@ fn cmd_ws_audit(args: &[String]) {
         process::exit(2);
     }
 
-    let report = audit_program_effects_sealed(&combined, &budgets, &sealed_sets(&ws));
+    let audited = match word_mono::monomorphize_program(&combined) {
+        Ok(mut mono) => {
+            let instantiated: BTreeSet<String> = mono
+                .functions
+                .iter()
+                .filter_map(|f| f.mono_origin.clone())
+                .collect();
+            for f in &combined.functions {
+                if !f.type_params.is_empty() && !instantiated.contains(&f.name) {
+                    mono.functions.push(f.clone());
+                }
+            }
+            mono
+        }
+        Err(e) => {
+            if agent_fmt {
+                println!(
+                    "{{\"command\": \"ws audit\", \"ok\": false, \"diagnostics\": [{{\"code\": \"E_MONO\", \"message\": {}}}]}}",
+                    json_str(&e)
+                );
+            } else {
+                eprintln!("[E_MONO] {}", e);
+            }
+            process::exit(2);
+        }
+    };
+
+    let report = audit_program_effects_sealed(&audited, &budgets, &sealed_sets(&ws));
     let raw_mem_crates: Vec<&str> = report.raw_mem_crates.iter().map(String::as_str).collect();
     let elapsed_us = t0.elapsed().as_micros();
     let ok = report.is_clean();

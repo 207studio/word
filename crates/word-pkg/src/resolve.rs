@@ -4460,30 +4460,8 @@ impl<'a> ResolveCtx<'a> {
             if let Ok(Type::Struct(mangled_ty) | Type::Enum(mangled_ty)) =
                 self.resolve_type_name(type_part, span)
             {
-                let cand = format!("{}__m_{}", mangled_ty, method_name);
-                if self.local.fns.contains_key(&format!("{}__m_{}", type_part, method_name)) {
-                    *callee = cand;
-                    return Ok(());
-                }
-                if let Some((owner_crate, orig_name, is_pub)) = self.fn_vis.get(&cand) {
-                    self.verify_mangled_crate_access(owner_crate, orig_name, *is_pub, span)?;
-                    *callee = cand;
-                    return Ok(());
-                }
-                let iface_prefix = format!("{}__i_", mangled_ty);
-                let iface_suffix = format!("__m_{}", method_name);
-                let mut iface_hits: Vec<(&String, &String, &String, bool)> = Vec::new();
-                for (fn_key, (owner_crate, orig_name, is_pub)) in self.fn_vis {
-                    if fn_key.starts_with(&iface_prefix) && fn_key.ends_with(&iface_suffix) {
-                        if *is_pub || owner_crate == &self.spec.name {
-                            iface_hits.push((fn_key, owner_crate, orig_name, *is_pub));
-                        }
-                    }
-                }
-                if iface_hits.len() == 1 {
-                    let (fn_key, owner_crate, orig_name, is_pub) = iface_hits[0];
-                    self.verify_mangled_crate_access(owner_crate, orig_name, is_pub, span)?;
-                    *callee = fn_key.clone();
+                if type_part.contains("::") || self.resolve_target_crate(type_part, span).is_err() {
+                    *callee = format!("{}::{}", mangled_ty, method_name);
                     return Ok(());
                 }
             }
