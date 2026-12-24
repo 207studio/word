@@ -40,8 +40,8 @@ pub fn compile_to_ir(program: &Program, opts: LowerOptions) -> Result<IrModule, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use word_ast::lexer::tokenize;
-    use word_ast::parser::Parser;
+    use word_parse::lexer::tokenize;
+    use word_parse::parser::Parser;
     use word_ir::format_module;
     use word_ir_interp::{interpret_entry, InterpResult, InterpVal};
 

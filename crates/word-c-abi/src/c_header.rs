@@ -726,7 +726,7 @@ mod tests {
     use super::generate_c_header;
     use std::fs;
     use std::process::Command;
-    use word_ast::{lexer, parser};
+    use word_parse::{lexer, parser};
 
     #[test]
     fn test_main_prototype_is_c11_compliant_under_cc() {

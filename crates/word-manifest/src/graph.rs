@@ -200,7 +200,7 @@ impl WorkspaceGraph {
         })
     }
 
-    pub(crate) fn assemble(parts: Assembly) -> Result<Self, PkgError> {
+    pub fn assemble(parts: Assembly) -> Result<Self, PkgError> {
         let Assembly {
             root_dir,
             manifest_path: root_manifest_path,
@@ -477,9 +477,9 @@ impl WorkspaceGraph {
     }
 }
 
-pub(crate) const DEFAULT_TARGET: &str = "linux-x64";
+pub const DEFAULT_TARGET: &str = "linux-x64";
 
-pub(crate) struct Assembly {
+pub struct Assembly {
     pub root_dir: PathBuf,
     pub manifest_path: PathBuf,
     pub canon_root: PathBuf,
@@ -491,7 +491,7 @@ pub(crate) struct Assembly {
     pub target: String,
 }
 
-pub(crate) fn check_target_name(target: &str) -> Result<(), PkgError> {
+pub fn check_target_name(target: &str) -> Result<(), PkgError> {
     if TARGET_NAMES.contains(&target) {
         return Ok(());
     }
@@ -522,7 +522,7 @@ pub fn find_std_root(start: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
 }
 
 /// Maps normalized identifier to directory name for every crate under `<std_root>/crates`.
-pub(crate) fn std_crate_dirs(std_root: &Path) -> Result<BTreeMap<String, String>, PkgError> {
+pub fn std_crate_dirs(std_root: &Path) -> Result<BTreeMap<String, String>, PkgError> {
     let crates_dir = std_root.join("crates");
     let fail = |e: std::io::Error| {
         PkgError::new(

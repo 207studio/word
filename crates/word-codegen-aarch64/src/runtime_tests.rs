@@ -952,8 +952,8 @@ fn main() -> i64 eff { mem, thread, sync, raw_mem, os, io } {
 
 #[test]
 fn source_program_threads_atomics_env_and_exit() {
-    let tokens = word_ast::lexer::tokenize(SOURCE).expect("tokenize");
-    let prog = word_ast::parser::Parser::new(tokens)
+    let tokens = word_parse::lexer::tokenize(SOURCE).expect("tokenize");
+    let prog = word_parse::parser::Parser::new(tokens)
         .parse_program()
         .expect("parse");
     let module = |keep_pub_exports| {

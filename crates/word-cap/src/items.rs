@@ -1,34 +1,34 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
 
-use crate::cap::{fn_canonical_key, Generics};
-use crate::own::{analyze, children, drop_node_name, OwnReport, TypeTable};
+use crate::{fn_canonical_key, Generics};
+use word_own::{analyze, children, drop_node_name, OwnReport, TypeTable};
 
-pub(crate) struct ItemDiag {
-    pub(crate) code: &'static str,
-    pub(crate) item: String,
-    pub(crate) crate_name: String,
-    pub(crate) span: Span,
-    pub(crate) message: String,
-    pub(crate) hint: &'static str,
+pub struct ItemDiag {
+    pub code: &'static str,
+    pub item: String,
+    pub crate_name: String,
+    pub span: Span,
+    pub message: String,
+    pub hint: &'static str,
 }
 
-pub(crate) struct DropUnit {
-    pub(crate) key: String,
-    pub(crate) type_name: String,
-    pub(crate) linear_fields: Vec<(String, Type)>,
-    pub(crate) function: FnDecl,
+pub struct DropUnit {
+    pub key: String,
+    pub type_name: String,
+    pub linear_fields: Vec<(String, Type)>,
+    pub function: FnDecl,
 }
 
-pub(crate) struct Items {
-    pub(crate) units: Vec<DropUnit>,
-    pub(crate) externs: Vec<FnDecl>,
-    pub(crate) own: BTreeMap<String, OwnReport>,
-    pub(crate) shadow: Program,
-    pub(crate) generics: Generics,
+pub struct Items {
+    pub units: Vec<DropUnit>,
+    pub externs: Vec<FnDecl>,
+    pub own: BTreeMap<String, OwnReport>,
+    pub shadow: Program,
+    pub generics: Generics,
 }
 
-pub(crate) fn type_key(crate_name: &str, name: &str) -> String {
+pub fn type_key(crate_name: &str, name: &str) -> String {
     if crate_name.is_empty() || name.contains("::") {
         name.to_string()
     } else {
@@ -180,7 +180,7 @@ fn spawn_calls(stmts: &[Stmt], out: &mut Vec<Stmt>) {
     }
 }
 
-pub(crate) fn for_each_stmt_expr<'e>(s: &'e Stmt, visit: &mut dyn FnMut(&'e Expr)) {
+pub fn for_each_stmt_expr<'e>(s: &'e Stmt, visit: &mut dyn FnMut(&'e Expr)) {
     match &s.kind {
         StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
             visit(value)
@@ -196,7 +196,7 @@ pub(crate) fn for_each_stmt_expr<'e>(s: &'e Stmt, visit: &mut dyn FnMut(&'e Expr
     }
 }
 
-pub(crate) fn child_blocks(s: &Stmt) -> Vec<&[Stmt]> {
+pub fn child_blocks(s: &Stmt) -> Vec<&[Stmt]> {
     match &s.kind {
         StmtKind::LetMatch { arms, .. } | StmtKind::Match { arms, .. } => arms.iter().map(|a| &a.body[..]).collect(),
         StmtKind::If { then_body, else_body, .. } => vec![then_body, else_body],
@@ -522,7 +522,7 @@ fn check_types(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDia
             );
         }
     }
-    for r in program.resources.iter().filter(|r| r.name == crate::thread::THREAD) {
+    for r in program.resources.iter().filter(|r| r.name == "Thread") {
         push(
             "E_RESOURCE_DUPLICATE",
             r.name.clone(),
@@ -596,7 +596,7 @@ fn check_duplicate_fns(program: &Program, diags: &mut Vec<ItemDiag>) {
     }
 }
 
-pub(crate) fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
+pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
     let table = TypeTable::new(program);
     let mut diags = Vec::new();
     check_duplicate_fns(program, &mut diags);
@@ -653,7 +653,7 @@ pub(crate) fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
         let mut spawned = Vec::new();
         spawn_calls(&f.body, &mut spawned);
         stub.body.extend(spawned);
-        own.insert(crate::cap::fn_canonical_key(f), report);
+        own.insert(crate::fn_canonical_key(f), report);
         functions.push(stub);
     }
     functions.extend(externs.iter().cloned());

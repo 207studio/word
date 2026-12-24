@@ -1972,8 +1972,8 @@ fn wrap_elf64_pie_wx(payload: &[u8], with_bss: bool, bss_vaddr: u64) -> Vec<u8> 
 #[cfg(test)]
 mod tests {
     use super::CodegenX64;
-    use word_ast::lexer::tokenize;
-    use word_ast::parser::Parser;
+    use word_parse::lexer::tokenize;
+    use word_parse::parser::Parser;
 
     fn parse(src: &str) -> word_ast::ast::Program {
         let tokens = tokenize(src).expect("tokenize");

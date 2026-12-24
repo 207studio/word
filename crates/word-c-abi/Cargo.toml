@@ -7,3 +7,6 @@ edition = "2021"
 word-ast = { path = "../word-ast" }
 word-mono = { path = "../word-mono" }
 word-ir = { path = "../word-ir" }
+
+[dev-dependencies]
+word-parse = { path = "../word-parse" }

@@ -5,8 +5,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use word_ast::ast::Program;
-use word_ast::lexer::tokenize;
-use word_ast::parser::Parser;
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 use word_codegen_pe64::compile_to_pe64_bytes;
 use word_ir_interp::{
     interpret_entry_with_hosts, interpret_fn_with_hosts, HostRegistry, InterpVal,

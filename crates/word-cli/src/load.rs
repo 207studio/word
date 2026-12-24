@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use word_ast::lexer::{self, TokenKind};
+use word_parse::lexer::{self, TokenKind};
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::{find_std_root, normalize_crate_ident, PkgError, PkgErrorCode};
 

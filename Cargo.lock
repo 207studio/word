@@ -13,6 +13,15 @@ dependencies = [
  "word-ast",
  "word-ir",
  "word-mono",
+ "word-parse",
+]
+
+[[package]]
+name = "word-cap"
+version = "2.2.0"
+dependencies = [
+ "word-ast",
+ "word-own",
 ]
 
 [[package]]
@@ -20,14 +29,18 @@ name = "word-cli"
 version = "2.2.0"
 dependencies = [
  "word-ast",
+ "word-cap",
  "word-codegen",
  "word-hash",
  "word-ir",
  "word-ir-interp",
  "word-ir-lower",
  "word-ir-opt",
+ "word-manifest",
  "word-mono",
+ "word-parse",
  "word-pkg",
+ "word-surface",
  "word-verify",
 ]
 
@@ -44,6 +57,7 @@ dependencies = [
  "word-ir",
  "word-ir-interp",
  "word-ir-lower",
+ "word-parse",
 ]
 
 [[package]]
@@ -55,6 +69,7 @@ dependencies = [
  "word-ir",
  "word-ir-interp",
  "word-ir-lower",
+ "word-parse",
 ]
 
 [[package]]
@@ -66,6 +81,7 @@ dependencies = [
  "word-ir",
  "word-ir-interp",
  "word-ir-lower",
+ "word-parse",
 ]
 
 [[package]]
@@ -77,6 +93,7 @@ dependencies = [
  "word-ir",
  "word-ir-interp",
  "word-ir-lower",
+ "word-parse",
 ]
 
 [[package]]
@@ -88,6 +105,7 @@ dependencies = [
  "word-ir",
  "word-ir-interp",
  "word-ir-lower",
+ "word-parse",
 ]
 
 [[package]]
@@ -96,6 +114,7 @@ version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-hir",
+ "word-parse",
 ]
 
 [[package]]
@@ -103,6 +122,7 @@ name = "word-hir"
 version = "0.1.0"
 dependencies = [
  "word-ast",
+ "word-parse",
 ]
 
 [[package]]
@@ -129,6 +149,7 @@ dependencies = [
  "word-ir-interp",
  "word-ir-opt",
  "word-mono",
+ "word-parse",
 ]
 
 [[package]]
@@ -139,11 +160,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "word-manifest"
+version = "2.2.0"
+
+[[package]]
 name = "word-mono"
 version = "3.0.0"
 dependencies = [
  "word-ast",
  "word-hir",
+ "word-parse",
+ "word-surface",
+]
+
+[[package]]
+name = "word-own"
+version = "2.2.0"
+dependencies = [
+ "word-ast",
+]
+
+[[package]]
+name = "word-parse"
+version = "2.2.0"
+dependencies = [
+ "word-ast",
+ "word-surface",
 ]
 
 [[package]]
@@ -153,6 +195,9 @@ dependencies = [
  "word-ast",
  "word-hash",
  "word-hir",
+ "word-manifest",
+ "word-parse",
+ "word-surface",
 ]
 
 [[package]]
@@ -160,13 +205,24 @@ name = "word-smt"
 version = "2.2.0"
 
 [[package]]
+name = "word-surface"
+version = "2.2.0"
+dependencies = [
+ "word-ast",
+]
+
+[[package]]
 name = "word-verify"
 version = "2.2.0"
 dependencies = [
  "word-ast",
+ "word-cap",
  "word-hash",
  "word-hir",
  "word-ir",
  "word-mono",
+ "word-own",
+ "word-parse",
  "word-smt",
+ "word-surface",
 ]

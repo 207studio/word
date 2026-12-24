@@ -12,8 +12,8 @@ use word_ir_lower::{compile_to_ir, LowerOptions};
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn parse(src: &str) -> Program {
-    let tokens = word_ast::lexer::tokenize(src).expect("tokenize");
-    word_ast::parser::Parser::new(tokens)
+    let tokens = word_parse::lexer::tokenize(src).expect("tokenize");
+    word_parse::parser::Parser::new(tokens)
         .parse_program()
         .expect("parse")
 }

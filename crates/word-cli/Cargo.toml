@@ -8,7 +8,11 @@ name = "wordc"
 path = "src/main.rs"
 
 [dependencies]
+word-manifest = { path = "../word-manifest" }
 word-ast = { path = "../word-ast" }
+word-parse = { path = "../word-parse" }
+word-surface = { path = "../word-surface" }
+word-cap = { path = "../word-cap" }
 word-hash = { path = "../word-hash" }
 word-ir = { path = "../word-ir" }
 word-ir-interp = { path = "../word-ir-interp" }

@@ -1,6 +1,6 @@
 use crate::Verifier;
-use word_ast::lexer::tokenize;
-use word_ast::parser::Parser;
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 use word_hash::ProofCache;
 
 fn verify_src(src: &str) -> Vec<crate::Diagnostic> {
@@ -286,7 +286,7 @@ fn verify_modular_src(src: &str) -> Vec<crate::Diagnostic> {
     let mut prog = Parser::new(tokens)
         .parse_program()
         .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
-    word_ast::resolve_surface(&mut prog)
+    word_surface::resolve_surface(&mut prog)
         .unwrap_or_else(|e| panic!("surface failed: {e}\n{src}"));
     let dir = std::env::temp_dir().join(format!("word_m2b_mod_{}", std::process::id()));
     let mut cache = ProofCache::load(&dir.to_string_lossy());
@@ -1324,7 +1324,7 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         fn main() -> i64 { let s = S { x: 1 }; ret s.g(3); }
     "#;
     let mut p_ambig = Parser::new(tokenize(ambig_src).unwrap()).parse_program_raw().unwrap();
-    let ambig_err = word_ast::resolve_surface(&mut p_ambig).unwrap_err();
+    let ambig_err = word_surface::resolve_surface(&mut p_ambig).unwrap_err();
     assert!(ambig_err.contains("ambiguous method"), "expected ambiguous method error, got: {ambig_err}");
 
     assert_rejects(
@@ -1848,7 +1848,7 @@ fn test_m2b_gate_v5_regressions() {
         pub fn g<U: A + B>(view u: U) -> i64 { ret u.m(); }
     "#;
     let mut p_ab = Parser::new(tokenize(ambig_bound).unwrap()).parse_program_raw().unwrap();
-    let ab_err = word_ast::resolve_surface(&mut p_ab).unwrap_err();
+    let ab_err = word_surface::resolve_surface(&mut p_ab).unwrap_err();
     assert!(ab_err.contains("ambiguous method"), "expected ambiguous bound method error, got: {ab_err}");
 }
 

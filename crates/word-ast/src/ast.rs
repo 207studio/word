@@ -89,7 +89,7 @@ impl Type {
         }
     }
 
-    pub(crate) fn from_contextual_numeric(name: &str) -> Option<Type> {
+    pub fn from_contextual_numeric(name: &str) -> Option<Type> {
         Some(match name {
             "i8" => Type::I8,
             "i16" => Type::I16,

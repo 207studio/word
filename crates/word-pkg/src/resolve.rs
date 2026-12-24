@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use word_ast::ast::*;
-use word_ast::lexer::{tokenize_with_file, Token, TokenKind};
-use word_ast::parser::Parser;
+use word_parse::lexer::{tokenize_with_file, Token, TokenKind};
+use word_parse::parser::Parser;
 use word_ast::sourcemap::SourceMap;
 
 use crate::dce::{eliminate_dead_code, reachable, retain_live, DceStats};
@@ -1544,7 +1544,7 @@ impl ResolvedWorkspace {
         }
 
         unify_foreign_symbols(&mut merged, &BTreeSet::new())?;
-        word_ast::resolve_surface(&mut merged)
+        word_surface::resolve_surface(&mut merged)
             .map_err(|msg| PkgError::new(PkgErrorCode::UnresolvedSymbol, msg))?;
         Ok(merged)
     }
@@ -6187,7 +6187,7 @@ fn build_verify_program(
         .map(|f| f.name.clone())
         .collect();
     unify_foreign_symbols(&mut prog, &own_imports)?;
-    word_ast::resolve_surface(&mut prog).map_err(|msg| {
+    word_surface::resolve_surface(&mut prog).map_err(|msg| {
         PkgError::new(PkgErrorCode::UnresolvedSymbol, msg).with_crate(target_crate)
     })?;
     opaque::check_resolved_program(&prog, &own_program.extern_fns, target_crate, source_map)?;

@@ -133,7 +133,7 @@ pub(crate) struct Mono<'a> {
 
 pub fn monomorphize_program(program: &Program) -> Result<Program, String> {
     let mut resolved = program.clone();
-    word_ast::resolve_surface(&mut resolved)?;
+    word_surface::resolve_surface(&mut resolved)?;
     if !resolved.has_generics() {
         return Ok(resolved);
     }

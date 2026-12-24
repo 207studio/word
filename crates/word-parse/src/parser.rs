@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use crate::ast::*;
+use word_ast::ast::*;
 use crate::lexer::{Token, TokenKind};
 
 const MAX_PARSE_DEPTH: usize = 48;
@@ -641,8 +641,8 @@ impl Parser {
                 .structs
                 .iter()
                 .any(|s| s.defaults.iter().any(Option::is_some));
-        if crate::surface::program_has_control_exprs(&program) || has_const_defaults {
-            crate::surface::resolve_surface(&mut program)?;
+        if word_surface::program_has_control_exprs(&program) || has_const_defaults {
+            word_surface::resolve_surface(&mut program)?;
         }
         Ok(program)
     }

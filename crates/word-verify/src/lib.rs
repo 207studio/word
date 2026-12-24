@@ -1,4 +1,4 @@
-pub mod cap;
+pub use word_cap as cap;
 mod borrow;
 mod consts;
 pub mod diag;
@@ -12,10 +12,10 @@ mod scope;
 mod shadow;
 mod thread;
 mod typecheck;
-mod items;
+pub(crate) use word_cap::items;
 mod numeric;
 mod old;
-mod own;
+pub(crate) use word_own as own;
 mod slice;
 mod smt_bridge;
 mod state;

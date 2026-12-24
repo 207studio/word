@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
 
-use word_ast::{ast, lexer, parser, SourceMap};
+use word_ast::{ast, SourceMap};
+use word_parse::{lexer, parser};
 use word_hash::sha256_hex;
 
 use crate::json::{

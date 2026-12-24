@@ -1,6 +1,6 @@
 use word_ast::ast::Program;
-use word_ast::lexer::tokenize;
-use word_ast::parser::Parser;
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 use word_codegen_x64::CodegenX64;
 
 fn parse(src: &str) -> Program {

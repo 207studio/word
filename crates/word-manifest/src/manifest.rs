@@ -294,7 +294,7 @@ fn parse_target_section(
 }
 
 /// Returns `true` iff `p` is a relative path containing no `..`, root dir, or platform prefix.
-pub(crate) fn is_safe_relative_subpath(p: &Path) -> bool {
+pub fn is_safe_relative_subpath(p: &Path) -> bool {
     if p.is_absolute() {
         return false;
     }

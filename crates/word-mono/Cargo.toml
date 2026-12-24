@@ -5,4 +5,8 @@ edition = "2021"
 
 [dependencies]
 word-ast = { path = "../word-ast" }
+word-surface = { path = "../word-surface" }
 word-hir = { path = "../word-hir" }
+
+[dev-dependencies]
+word-parse = { path = "../word-parse" }

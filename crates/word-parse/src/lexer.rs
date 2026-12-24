@@ -1,4 +1,4 @@
-use crate::ast::Span;
+use word_ast::ast::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {

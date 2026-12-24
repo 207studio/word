@@ -1,11 +1,9 @@
 use word_ast::ast::*;
 
 use crate::items::{child_blocks, for_each_stmt_expr};
-use crate::own::{children, overlaps, place_path};
+use crate::own::{children, overlaps, place_path, PLACE};
 use crate::summary::{field_path, field_root};
 use crate::Verifier;
-
-pub(crate) const PLACE: &str = "mem.place";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Allow {

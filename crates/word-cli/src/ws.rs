@@ -443,7 +443,7 @@ fn verify_single_crate(
         || !rc.own_program.ifaces.is_empty()
     {
         let mut raw_resolved = rc.verify_program.clone();
-        if word_ast::resolve_surface(&mut raw_resolved).is_ok() {
+        if word_surface::resolve_surface(&mut raw_resolved).is_ok() {
             let (verified_fns, mod_report) = Verifier::new_for_target(&raw_resolved, target)
                 .with_sourcemap(&ws.source_map)
                 .with_cap_policy(policy.clone())
@@ -2321,7 +2321,7 @@ fn cmd_ws_audit(args: &[String]) {
             .extern_fns
             .extend(rc.own_program.extern_fns.clone());
     }
-    if let Err(e) = word_ast::resolve_surface(&mut combined) {
+    if let Err(e) = word_surface::resolve_surface(&mut combined) {
         if agent_fmt {
             println!(
                 "{{\"command\": \"ws audit\", \"ok\": false, \"diagnostics\": [{{\"code\": \"E_PARSE\", \"message\": {}}}]}}",

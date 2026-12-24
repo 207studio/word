@@ -1,5 +1,5 @@
-use word_ast::lexer::tokenize;
-use word_ast::parser::Parser;
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 use word_hash::ProofCache;
 
 use crate::{DiagCause, Diagnostic, Verifier};

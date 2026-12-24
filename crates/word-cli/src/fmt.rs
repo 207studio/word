@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use word_ast::{lexer, parser};
+use word_parse::{lexer, parser};
 
 pub fn cmd_fmt(args: &[String]) {
     let mut check_only = false;

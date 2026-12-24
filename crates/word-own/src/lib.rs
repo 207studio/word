@@ -3,7 +3,7 @@ use word_ast::ast::*;
 
 const DEPTH_LIMIT: usize = 24;
 
-pub(crate) fn drop_node_name(type_key: &str) -> String {
+pub fn drop_node_name(type_key: &str) -> String {
     format!("drop${}", type_key.replace("::", "$"))
 }
 
@@ -15,24 +15,24 @@ fn qualified(crate_name: &str, name: &str) -> String {
     }
 }
 
-pub(crate) struct OwnDiag {
-    pub(crate) code: &'static str,
-    pub(crate) span: Span,
-    pub(crate) message: String,
-    pub(crate) hint: &'static str,
+pub struct OwnDiag {
+    pub code: &'static str,
+    pub span: Span,
+    pub message: String,
+    pub hint: &'static str,
 }
 
 #[derive(Default)]
-pub(crate) struct OwnReport {
-    pub(crate) diags: Vec<OwnDiag>,
-    pub(crate) drops: Vec<(String, Span)>,
-    pub(crate) freed_vars: Vec<String>,
+pub struct OwnReport {
+    pub diags: Vec<OwnDiag>,
+    pub drops: Vec<(String, Span)>,
+    pub freed_vars: Vec<String>,
 }
 
-pub(crate) struct Sig<'a> {
-    pub(crate) params: &'a [Param],
-    pub(crate) ret_ty: &'a Type,
-    pub(crate) projection: Ownership,
+pub struct Sig<'a> {
+    pub params: &'a [Param],
+    pub ret_ty: &'a Type,
+    pub projection: Ownership,
 }
 
 fn subst_ty_own(ty: &Type, map: &HashMap<String, Type>) -> Type {
@@ -49,8 +49,8 @@ fn subst_ty_own(ty: &Type, map: &HashMap<String, Type>) -> Type {
     }
 }
 
-pub(crate) struct TypeTable<'a> {
-    pub(crate) info: DropInfo,
+pub struct TypeTable<'a> {
+    pub info: DropInfo,
     structs: HashMap<String, &'a StructDecl>,
     enums: HashMap<String, &'a EnumDecl>,
     sigs: HashMap<String, Sig<'a>>,
@@ -59,7 +59,7 @@ pub(crate) struct TypeTable<'a> {
 }
 
 impl<'a> TypeTable<'a> {
-    pub(crate) fn new(p: &'a Program) -> Self {
+    pub fn new(p: &'a Program) -> Self {
         let mut t = TypeTable {
             info: DropInfo::new(p),
             structs: HashMap::new(),
@@ -108,27 +108,27 @@ impl<'a> TypeTable<'a> {
         t
     }
 
-    pub(crate) fn struct_decl(&self, crate_name: &str, name: &str) -> Option<&'a StructDecl> {
+    pub fn struct_decl(&self, crate_name: &str, name: &str) -> Option<&'a StructDecl> {
         self.structs
             .get(&qualified(crate_name, name))
             .or_else(|| self.structs.get(name))
             .copied()
     }
 
-    pub(crate) fn enum_decl(&self, crate_name: &str, name: &str) -> Option<&'a EnumDecl> {
+    pub fn enum_decl(&self, crate_name: &str, name: &str) -> Option<&'a EnumDecl> {
         self.enums
             .get(&qualified(crate_name, name))
             .or_else(|| self.enums.get(name))
             .copied()
     }
 
-    pub(crate) fn sig(&self, crate_name: &str, name: &str) -> Option<&Sig<'a>> {
+    pub fn sig(&self, crate_name: &str, name: &str) -> Option<&Sig<'a>> {
         self.sigs
             .get(&qualified(crate_name, name))
             .or_else(|| self.sigs.get(name))
     }
 
-    pub(crate) fn type_key(&self, crate_name: &str, name: &str) -> String {
+    pub fn type_key(&self, crate_name: &str, name: &str) -> String {
         if let Some(s) = self.struct_decl(crate_name, name) {
             qualified(&s.crate_name, &s.name)
         } else if let Some(e) = self.enum_decl(crate_name, name) {
@@ -138,7 +138,7 @@ impl<'a> TypeTable<'a> {
         }
     }
 
-    pub(crate) fn members(&self, crate_name: &str, ty: &Type) -> Vec<Type> {
+    pub fn members(&self, crate_name: &str, ty: &Type) -> Vec<Type> {
         match ty {
             Type::Struct(n) | Type::Enum(n) => {
                 if let Some(s) = self.struct_decl(crate_name, n) {
@@ -178,7 +178,7 @@ impl<'a> TypeTable<'a> {
         }
     }
 
-    pub(crate) fn contains_slice(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
+    pub fn contains_slice(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
         if matches!(ty, Type::Slice(_)) || depth > DEPTH_LIMIT {
             return true;
         }
@@ -187,7 +187,7 @@ impl<'a> TypeTable<'a> {
             .any(|m| self.contains_slice(crate_name, m, depth + 1))
     }
 
-    pub(crate) fn contains_slice_or_tp(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
+    pub fn contains_slice_or_tp(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
         if matches!(ty, Type::Slice(_) | Type::TypeParam(_)) || depth > DEPTH_LIMIT {
             return true;
         }
@@ -196,7 +196,7 @@ impl<'a> TypeTable<'a> {
             .any(|m| self.contains_slice_or_tp(crate_name, m, depth + 1))
     }
 
-    pub(crate) fn contains_slice_of_slice(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
+    pub fn contains_slice_of_slice(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
         if depth > DEPTH_LIMIT {
             return true;
         }
@@ -208,12 +208,12 @@ impl<'a> TypeTable<'a> {
             .any(|m| self.contains_slice_of_slice(crate_name, m, depth + 1))
     }
 
-    pub(crate) fn has_linear_field(&self, crate_name: &str, name: &str) -> bool {
+    pub fn has_linear_field(&self, crate_name: &str, name: &str) -> bool {
         self.struct_decl(crate_name, name)
             .is_some_and(|s| s.fields.iter().any(|(_, t)| t.is_linear()))
     }
 
-    pub(crate) fn drop_may_free(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
+    pub fn drop_may_free(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
         if depth > DEPTH_LIMIT {
             return true;
         }
@@ -300,7 +300,7 @@ fn is_place(e: &Expr) -> bool {
     }
 }
 
-pub(crate) fn place_path(e: &Expr) -> Option<Vec<String>> {
+pub fn place_path(e: &Expr) -> Option<Vec<String>> {
     match &e.kind {
         ExprKind::Var(n) => Some(vec![n.clone()]),
         ExprKind::FieldAccess(b, f) => {
@@ -317,11 +317,11 @@ pub(crate) fn place_path(e: &Expr) -> Option<Vec<String>> {
     }
 }
 
-pub(crate) fn overlaps(a: &[String], b: &[String]) -> bool {
+pub fn overlaps(a: &[String], b: &[String]) -> bool {
     a.iter().zip(b).all(|(x, y)| x == y)
 }
 
-pub(crate) fn children(e: &Expr) -> Vec<&Expr> {
+pub fn children(e: &Expr) -> Vec<&Expr> {
     match &e.kind {
         ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => vec![l, r],
         ExprKind::UnOp(_, x)
@@ -543,7 +543,7 @@ impl<'t, 'a> Pass<'t, 'a> {
 
     fn is_borrow_call(&self, e: &Expr) -> bool {
         let ExprKind::Call { callee, .. } = &e.kind else { return false };
-        callee == crate::projection::PLACE
+        callee == PLACE
             || self.table.sig(&self.crate_name, callee).is_some_and(|s| s.projection != Ownership::Copy)
     }
 
@@ -1215,7 +1215,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             }
             let mut diverged = false;
             let split = match (bind_value, arm.body.last()) {
-                (true, Some(Stmt { kind: StmtKind::Expr(e), .. })) if !crate::borrow::diverges(e) => {
+                (true, Some(Stmt { kind: StmtKind::Expr(e), .. })) if !diverges(e) => {
                     Some((&arm.body[..arm.body.len() - 1], e))
                 }
                 _ => None,
@@ -1480,14 +1480,14 @@ impl<'t, 'a> Pass<'t, 'a> {
             StmtKind::Expr(e) => {
                 self.check_inout_position(e, false);
                 self.value(e, Use::Discard);
-                crate::borrow::diverges(e)
+                diverges(e)
             }
             StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
         }
     }
 }
 
-pub(crate) fn analyze<'a>(table: &TypeTable<'a>, f: &FnDecl, self_name: Option<&str>) -> OwnReport {
+pub fn analyze<'a>(table: &TypeTable<'a>, f: &FnDecl, self_name: Option<&str>) -> OwnReport {
     let copy_params: BTreeSet<String> = f
         .type_bounds
         .iter()
@@ -1520,4 +1520,10 @@ pub(crate) fn analyze<'a>(table: &TypeTable<'a>, f: &FnDecl, self_name: Option<&
         pass.drop_scopes_from(0, &f.span);
     }
     pass.report
+}
+
+pub const PLACE: &str = "mem.place";
+
+fn diverges(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit")
 }

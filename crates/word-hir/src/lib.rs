@@ -22,8 +22,8 @@ pub fn compute_summaries(program: &word_ast::ast::Program) -> SummaryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use word_ast::lexer::tokenize;
-    use word_ast::parser::Parser;
+    use word_parse::lexer::tokenize;
+    use word_parse::parser::Parser;
 
     fn parse(src: &str) -> word_ast::ast::Program {
         Parser::new(tokenize(src).unwrap()).parse_program().unwrap()

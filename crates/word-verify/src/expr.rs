@@ -3101,7 +3101,7 @@ impl<'a> Verifier<'a> {
                     format!("unresolved method call `.{}()` (run surface resolution before verification)", method),
                     None,
                     None,
-                    "run `word_ast::resolve_surface` or `word_mono::monomorphize_program` before verification".to_string(),
+                    "run `word_surface::resolve_surface` or `word_mono::monomorphize_program` before verification".to_string(),
                 );
                 ExprInfo::none()
             }
@@ -3113,7 +3113,7 @@ impl<'a> Verifier<'a> {
                     "unresolved control expression reached verifier".to_string(),
                     None,
                     None,
-                    "run `word_ast::desugar_control_exprs` before verification".to_string(),
+                    "run `word_surface::desugar_control_exprs` before verification".to_string(),
                 );
                 ExprInfo::none()
             }

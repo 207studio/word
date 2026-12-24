@@ -3595,8 +3595,8 @@ mod tests {
                 ret p.a + p.b + big[0] + big[4999] + mlen + s10 + sat;
             }
         "#;
-        let tokens = word_ast::lexer::tokenize(src).expect("tokenize");
-        let mut parser = word_ast::parser::Parser::new(tokens);
+        let tokens = word_parse::lexer::tokenize(src).expect("tokenize");
+        let mut parser = word_parse::parser::Parser::new(tokens);
         let prog = parser.parse_program().expect("parse");
 
         let obj_path = temp_path("_e2e.o");
@@ -3646,8 +3646,8 @@ mod tests {
             "../../examples/v2_1_showcase.word",
         ] {
             let src = fs::read_to_string(path).expect(path);
-            let tokens = word_ast::lexer::tokenize(&src).expect("tokenize");
-            let mut parser = word_ast::parser::Parser::new(tokens);
+            let tokens = word_parse::lexer::tokenize(&src).expect("tokenize");
+            let mut parser = word_parse::parser::Parser::new(tokens);
             let prog = parser.parse_program().expect("parse");
             let elf1 = compile_to_elf_arm64_bytes(&prog)
                 .unwrap_or_else(|e| panic!("failed elf arm64 compile {}: {}", path, e));

@@ -1963,8 +1963,8 @@ mod tests {
     use std::collections::BTreeSet;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use word_ast::lexer::tokenize;
-    use word_ast::parser::Parser;
+    use word_parse::lexer::tokenize;
+    use word_parse::parser::Parser;
     use word_ir::{BasicBlock, BlockId, ConstEnv, IrType, TypeLayouts};
 
     static PE_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);

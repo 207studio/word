@@ -4017,10 +4017,10 @@ mod tests {
 #[cfg(test)]
 mod phase2_tests {
     use super::*;
-    use word_ast::parser::Parser;
+    use word_parse::parser::Parser;
 
     fn parse(src: &str) -> Program {
-        word_ast::lexer::tokenize(src)
+        word_parse::lexer::tokenize(src)
             .and_then(|tokens| Parser::new(tokens).parse_program())
             .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"))
     }
@@ -4501,12 +4501,12 @@ mod phase2_tests {
         );
 
         let p_if1 = Parser::new(
-            word_ast::lexer::tokenize("fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; y } else { 0 }; }").unwrap(),
+            word_parse::lexer::tokenize("fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; y } else { 0 }; }").unwrap(),
         )
         .parse_program_raw()
         .unwrap();
         let p_if2 = Parser::new(
-            word_ast::lexer::tokenize("fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; a } else { 0 }; }").unwrap(),
+            word_parse::lexer::tokenize("fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; a } else { 0 }; }").unwrap(),
         )
         .parse_program_raw()
         .unwrap();

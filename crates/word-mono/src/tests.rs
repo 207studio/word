@@ -1,6 +1,6 @@
 use word_ast::ast::{ExprKind, FnDecl, Ownership, Program, StmtKind, Type};
-use word_ast::lexer::tokenize;
-use word_ast::parser::Parser;
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 
 use crate::monomorphize_program;
 

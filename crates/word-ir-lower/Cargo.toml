@@ -10,5 +10,6 @@ word-ir = { path = "../word-ir" }
 word-ir-opt = { path = "../word-ir-opt" }
 
 [dev-dependencies]
+word-parse = { path = "../word-parse" }
 word-ir-interp = { path = "../word-ir-interp" }
 word-c-abi = { path = "../word-c-abi" }

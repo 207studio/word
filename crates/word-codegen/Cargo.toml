@@ -13,5 +13,6 @@ word-codegen-pe64 = { path = "../word-codegen-pe64" }
 word-codegen-wasm = { path = "../word-codegen-wasm" }
 
 [dev-dependencies]
+word-parse = { path = "../word-parse" }
 word-ir-lower = { path = "../word-ir-lower" }
 word-ir-interp = { path = "../word-ir-interp" }

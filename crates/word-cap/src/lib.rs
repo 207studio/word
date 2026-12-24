@@ -1,3 +1,5 @@
+pub mod items;
+
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
 
@@ -15,7 +17,7 @@ pub struct CrateCapPolicy {
 
 impl CrateCapPolicy {
     /// True when `eff` is sealed by `callee_crate` and therefore invisible to `caller_crate`.
-    pub(crate) fn hides(&self, caller_crate: &str, callee_crate: &str, eff: &str) -> bool {
+    pub fn hides(&self, caller_crate: &str, callee_crate: &str, eff: &str) -> bool {
         let named = |c: &str| if c.is_empty() { self.crate_name.clone() } else { c.to_string() };
         sealed_across(&self.sealed, &named(caller_crate), &named(callee_crate), eff)
     }
@@ -126,27 +128,27 @@ impl EffectAuditReport {
 /// One capability a function needs: where it originates and, when it only enters through the drop
 /// of a generic type argument, that argument's type.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct EffectSource {
-    pub(crate) effect: String,
-    pub(crate) origin: String,
-    pub(crate) via_type: Option<String>,
+pub struct EffectSource {
+    pub effect: String,
+    pub origin: String,
+    pub via_type: Option<String>,
 }
 
 /// Effect sources of one function, each with the first callee that introduced it.
-pub(crate) type FnEffects = BTreeMap<EffectSource, Option<String>>;
+pub type FnEffects = BTreeMap<EffectSource, Option<String>>;
 
 /// Which functions are monomorphic instances, and which are drop glue.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Generics {
+pub struct Generics {
     /// Function key -> mangled instance name (generic function or drop of a generic type).
-    pub(crate) instances: BTreeMap<String, String>,
+    pub instances: BTreeMap<String, String>,
     /// Drop glue function key -> dropped type key.
-    pub(crate) drop_types: BTreeMap<String, String>,
+    pub drop_types: BTreeMap<String, String>,
 }
 
 impl Generics {
     /// True when `type_key` is (part of) a type argument of the instance `fn_key`.
-    pub(crate) fn is_type_argument(&self, fn_key: &str, type_key: &str) -> bool {
+    pub fn is_type_argument(&self, fn_key: &str, type_key: &str) -> bool {
         let Some(instance) = self.instances.get(fn_key) else { return false };
         let instance = instance.rsplit_once("::").map_or(instance.as_str(), |(_, n)| n);
         let Some(start) = instance.find("__") else { return false };
@@ -171,13 +173,13 @@ impl Generics {
     }
 
     /// True when `source` is charged to the users of the instance `fn_key` rather than to it.
-    pub(crate) fn inherited(&self, fn_key: &str, source: &EffectSource) -> bool {
+    pub fn inherited(&self, fn_key: &str, source: &EffectSource) -> bool {
         source.via_type.as_deref().is_some_and(|t| self.is_type_argument(fn_key, t))
     }
 }
 
 /// Canonical unique key for a function inside a (possibly multi-crate) `Program`.
-pub(crate) fn fn_canonical_key(f: &FnDecl) -> String {
+pub fn fn_canonical_key(f: &FnDecl) -> String {
     if f.crate_name.is_empty() {
         f.name.clone()
     } else {
@@ -186,7 +188,7 @@ pub(crate) fn fn_canonical_key(f: &FnDecl) -> String {
 }
 
 /// Intrinsic capabilities required by a direct built-in call (used for effect auditing).
-pub(crate) fn intrinsic_required_effects(callee: &str) -> &'static [&'static str] {
+pub fn intrinsic_required_effects(callee: &str) -> &'static [&'static str] {
     match callee {
         "io.println" | "io.print" | "io.write_str" | "io.write_slice" | "io.write"
         | "io.print_i64" => &["io"],
@@ -506,7 +508,7 @@ fn collect_stmt_direct_calls_and_effects(
                 }
                 let arm_diverges = match arm.body.last().map(|s| &s.kind) {
                     Some(StmtKind::Return(_) | StmtKind::Break) => true,
-                    Some(StmtKind::Expr(e)) => crate::borrow::diverges(e),
+                    Some(StmtKind::Expr(e)) => diverges(e),
                     _ => false,
                 };
                 if !arm_diverges {
@@ -678,7 +680,7 @@ fn collect_stmt_direct_calls_and_effects(
                 }
                 let arm_diverges = match arm.body.last().map(|s| &s.kind) {
                     Some(StmtKind::Return(_) | StmtKind::Break) => true,
-                    Some(StmtKind::Expr(e)) => crate::borrow::diverges(e),
+                    Some(StmtKind::Expr(e)) => diverges(e),
                     _ => false,
                 };
                 if !arm_diverges {
@@ -906,7 +908,7 @@ fn collect_expr_direct_calls_and_effects(
 ///
 /// Each function is indexed by its canonical key (`crate::name` when `crate_name` is non-empty,
 /// else `name`) as well as its unqualified `name` when unambiguous.
-pub(crate) fn compute_transitive_effects(
+pub fn compute_transitive_effects(
     prog: &Program,
     sealed: &BTreeMap<String, BTreeSet<String>>,
     root_crate: &str,
@@ -1214,4 +1216,8 @@ pub fn audit_program_effects_sealed(
         fn_transitive_effects,
         violations: all_violations,
     }
+}
+
+fn diverges(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit")
 }

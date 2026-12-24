@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
-use word_ast::lexer::tokenize;
-use word_ast::parser::Parser;
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 use word_hash::ProofCache;
 
 use crate::{audit_program_effects_sealed, CrateCapPolicy, Diagnostic, Verifier};

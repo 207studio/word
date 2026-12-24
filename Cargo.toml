@@ -1,7 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/word-manifest",
     "crates/word-ast",
+    "crates/word-parse",
+    "crates/word-surface",
+    "crates/word-cap",
+    "crates/word-own",
     "crates/word-hir",
     "crates/word-smt",
     "crates/word-mono",

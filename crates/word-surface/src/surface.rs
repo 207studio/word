@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::ast::*;
+use word_ast::ast::*;
 
 #[derive(Clone, Copy)]
 enum TryKind {

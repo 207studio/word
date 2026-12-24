@@ -4,6 +4,9 @@ version = "2.2.0"
 edition = "2021"
 
 [dependencies]
+word-manifest = { path = "../word-manifest" }
 word-ast = { path = "../word-ast" }
+word-parse = { path = "../word-parse" }
+word-surface = { path = "../word-surface" }
 word-hir = { path = "../word-hir" }
 word-hash = { path = "../word-hash" }
