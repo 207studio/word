@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+BENCH = Path(__file__).resolve().parent
+ROOT = BENCH.parent
+KERNELS = ("sum", "bsearch", "collections")
+DEFAULT_VARIANTS = ("word-fast", "word", "cc-O0", "cc-O2")
+SPREAD_LIMIT = 0.20
+
+
+def capture(cmd, **kw):
+    done = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if done.returncode != 0:
+        sys.exit(f"FAIL: {' '.join(map(str, cmd))} exited {done.returncode}\n{done.stdout}{done.stderr}")
+    return done.stdout
+
+
+def find_wordc(explicit):
+    if explicit:
+        path = Path(explicit).resolve()
+    else:
+        meta = json.loads(capture(["cargo", "metadata", "--format-version", "1", "--no-deps"], cwd=ROOT))
+        capture(["cargo", "build", "--release", "-p", "word-cli"], cwd=ROOT)
+        path = (Path(meta["target_directory"]) / "release" / "wordc").resolve()
+    if not path.is_file():
+        sys.exit(f"FAIL: wordc not found at {path}")
+    return path
+
+
+def find_blood(explicit):
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        return p if p.is_file() else None
+    found = shutil.which("blood")
+    if found:
+        return Path(found).resolve()
+    home_bin = Path.home() / ".blood" / "bin" / "blood"
+    return home_bin.resolve() if home_bin.is_file() else None
+
+
+def build(wordc, blood, variants, out):
+    binaries = {}
+    build_times = {}
+    blood_dir = BENCH / "kernels" / "blood"
+    for kernel in KERNELS:
+        for variant in variants:
+            binary = out / f"{kernel}-{variant}"
+            cwd = None
+            if variant == "word":
+                cmd = [wordc, "build", BENCH / "kernels" / f"{kernel}.word", "--target=macos-arm64",
+                       "--release", "--no-cache", f"--std={ROOT / 'std' / 'word-std'}", "-o", binary]
+            elif variant == "word-fast":
+                cmd = [wordc, "build", BENCH / "kernels" / f"{kernel}.word", "--target=macos-arm64",
+                       "--no-cache", f"--std={ROOT / 'std' / 'word-std'}", "-o", binary]
+            elif variant == "blood-release":
+                cmd = [blood, "build", "--release", f"bench_kernels.{kernel}.main", "-o", binary]
+                cwd = blood_dir
+            elif variant == "blood-dev":
+                cmd = [blood, "build", "--dev", f"bench_kernels.{kernel}.main", "-o", binary]
+                cwd = blood_dir
+            else:
+                cmd = ["cc", variant[2:], "-Wall", "-Wextra", "-Werror", BENCH / "kernels" / f"{kernel}.c", "-o", binary]
+            t0 = time.perf_counter()
+            capture(cmd, cwd=cwd)
+            build_times[f"{kernel}-{variant}"] = time.perf_counter() - t0
+            binaries[kernel, variant] = binary
+    return binaries, build_times
+
+
+def text_bytes(binary):
+    for line in capture(["size", "-m", binary]).splitlines():
+        if line.strip().startswith("Section __text:"):
+            return int(line.split(":")[1])
+    sys.exit(f"FAIL: no __text section in {binary}")
+
+
+def run_once(binary):
+    start = time.perf_counter()
+    done = subprocess.run(["/usr/bin/time", "-l", str(binary)], capture_output=True, text=True, timeout=300)
+    wall = time.perf_counter() - start
+    if done.returncode != 0:
+        sys.exit(f"FAIL: {binary} exited {done.returncode}\n{done.stdout}{done.stderr}")
+    lines = done.stdout.split()
+    if len(lines) != 2:
+        sys.exit(f"FAIL: {binary} printed {lines!r}, expected result and nanoseconds")
+    m = re.search(r"(\d+)\s+maximum resident set size", done.stderr)
+    rss = int(m.group(1)) if m else 0
+    return lines[0], int(lines[1]) / 1e9, wall, rss
+
+
+def stats(samples):
+    median = statistics.median(samples)
+    return {"median": median, "min": min(samples), "max": max(samples),
+            "spread": (max(samples) - min(samples)) / median if median else 0.0, "samples": samples}
+
+
+def measure(binaries, kernels, variants, runs):
+    cells = [(k, v) for k in kernels for v in variants]
+    samples = {c: ([], [], []) for c in cells}
+    results = {k: set() for k in kernels}
+    for i in range(runs):
+        shift = i % len(cells)
+        for cell in cells[shift:] + cells[:shift]:
+            result, inner, wall, rss = run_once(binaries[cell])
+            results[cell[0]].add((cell[1], result))
+            samples[cell][0].append(inner)
+            samples[cell][1].append(wall)
+            samples[cell][2].append(rss)
+    out = {}
+    for kernel in kernels:
+        values = {r for _, r in results[kernel]}
+        if len(values) != 1:
+            sys.exit(f"FAIL: {kernel} result mismatch: {sorted(results[kernel])}")
+        out[kernel] = {"result": values.pop(), "variants": {
+            v: {
+                "kernel_s": stats(samples[kernel, v][0]),
+                "process_s": stats(samples[kernel, v][1]),
+                "rss_bytes": int(statistics.median(samples[kernel, v][2])),
+            }
+            for v in variants}}
+    return out
+
+
+def worst_spread(entry):
+    return max(v["kernel_s"]["spread"] for v in entry["variants"].values())
+
+
+def machine():
+    def sysctl(key):
+        return capture(["sysctl", "-n", key]).strip()
+    return {"cpu": sysctl("machdep.cpu.brand_string"), "cpus": int(sysctl("hw.ncpu")),
+            "memory_bytes": int(sysctl("hw.memsize")), "arch": platform.machine(),
+            "os": "macOS " + capture(["sw_vers", "-productVersion"]).strip(),
+            "cc": capture(["cc", "--version"]).splitlines()[0]}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--json", required=True, help="where to write the JSON report")
+    parser.add_argument("--runs", type=int, default=7)
+    parser.add_argument("--attempts", type=int, default=3, help="max measurement rounds per kernel")
+    parser.add_argument("--wordc", help="prebuilt wordc; default: release build")
+    parser.add_argument("--blood", help="prebuilt blood compiler path")
+    parser.add_argument("--include-blood", action="store_true", help="include blood-release variant")
+    parser.add_argument("--variants", help="comma-separated variants override")
+    args = parser.parse_args()
+    if args.runs < 3 or args.attempts < 1:
+        parser.error("--runs must be >= 3 and --attempts >= 1")
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        sys.exit("FAIL: this benchmark only runs on macOS arm64")
+
+    blood = find_blood(args.blood)
+    if args.variants:
+        variants = tuple(v.strip() for v in args.variants.split(",") if v.strip())
+    else:
+        variants = DEFAULT_VARIANTS + (("blood-release",) if (args.include_blood and blood) else ())
+    if any(v.startswith("blood") for v in variants) and not blood:
+        sys.exit("FAIL: blood variant requested but blood binary not found")
+
+    report = {"date": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+              "machine": machine(), "runs": args.runs, "variants": list(variants)}
+    wordc = find_wordc(args.wordc)
+    report["wordc"] = {"path": str(wordc), "bytes": wordc.stat().st_size,
+                       "sha256": hashlib.sha256(wordc.read_bytes()).hexdigest(),
+                       "git_head": capture(["git", "rev-parse", "HEAD"], cwd=ROOT).strip(),
+                       "tree_dirty": bool(capture(["git", "status", "--porcelain", "--", "crates", "std"], cwd=ROOT).strip())}
+    if blood and any(v.startswith("blood") for v in variants):
+        report["blood"] = {"path": str(blood), "version": capture([blood, "--version"]).strip()}
+
+    with tempfile.TemporaryDirectory() as tmp:
+        binaries, build_times = build(wordc, blood, variants, Path(tmp))
+        sizes = {f"{k}-{v}": {"file": b.stat().st_size, "text": text_bytes(b)} for (k, v), b in binaries.items()}
+        for binary in binaries.values():
+            run_once(binary)
+        load_before = os.getloadavg()[0]
+        first = measure(binaries, KERNELS, variants, args.runs)
+        kernels = {}
+        for name in KERNELS:
+            tries = [first[name]]
+            while worst_spread(tries[-1]) > SPREAD_LIMIT and len(tries) < args.attempts:
+                print(f"{name}: spread {worst_spread(tries[-1]):.0%} > {SPREAD_LIMIT:.0%}, rerunning", file=sys.stderr)
+                tries.append(measure(binaries, (name,), variants, args.runs)[name])
+            best = min(tries, key=worst_spread)
+            if best["result"] != first[name]["result"]:
+                sys.exit(f"FAIL: {name} result changed between attempts")
+            kernels[name] = dict(best, attempts=tries, attempt_spreads=[worst_spread(t) for t in tries],
+                                 noisy=worst_spread(best) > SPREAD_LIMIT)
+        report.update(load_1m_before=load_before, load_1m_after=os.getloadavg()[0],
+                      build_s=build_times, sizes=sizes, kernels=kernels)
+
+    Path(args.json).write_text(json.dumps(report, indent=2) + "\n")
+    m = report["machine"]
+    print(f"{m['cpu']}, {m['cpus']} CPUs, {m['os']} {m['arch']}; {m['cc']}")
+    w = report["wordc"]
+    print(f"wordc {w['bytes']} B, sha256 {w['sha256'][:16]}, git {w['git_head'][:7]}, dirty: {w['tree_dirty']}")
+    if "blood" in report:
+        print(f"blood: {report['blood']['version']}")
+    print(f"load: {report['load_1m_before']:.2f} -> {report['load_1m_after']:.2f}; {args.runs} runs/cell\n")
+    print("| kernel | build | kernel_s (median [min,max]) | spread | vs cc-O2 | build_s | peak RSS | file B | __text B |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for name, entry in kernels.items():
+        o2 = entry["variants"].get("cc-O2", {}).get("kernel_s", {}).get("median")
+        for variant, v in entry["variants"].items():
+            k = v["kernel_s"]
+            ratio = f"{k['median'] / o2:.2f}x" if o2 else "-"
+            size = sizes[f"{name}-{variant}"]
+            bt = build_times[f"{name}-{variant}"]
+            rss_kb = v["rss_bytes"] // 1024
+            print(f"| {name} | {variant} | {k['median']:.3f} [{k['min']:.3f}, {k['max']:.3f}] | {k['spread']:.0%} "
+                  f"| {ratio} | {bt:.3f}s | {rss_kb} KB | {size['file']} | {size['text']} |")
+    print()
+    for name, entry in kernels.items():
+        history = ", ".join(f"{s:.0%}" for s in entry["attempt_spreads"])
+        verdict = "NOISY (spread still > 20%)" if entry["noisy"] else "ok"
+        print(f"{name}: result {entry['result']} identical in all builds; worst spread {history}; {verdict}")
+
+
+if __name__ == "__main__":
+    main()

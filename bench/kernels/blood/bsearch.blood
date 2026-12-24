@@ -1,0 +1,45 @@
+namespace bench_kernels.bsearch
+
+fn search(s: [i64], key: i64) -> i64 {
+    let lo: u64 = 0u64
+    let hi: u64 = s.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if s[mid] < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo.to_i64()
+}
+
+fn run_kernel(s: [i64], seed: i64, queries: i64) -> i64 {
+    let state: i64 = seed
+    let acc: i64 = 0
+    let q: i64 = 0
+    while q < queries {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let key: i64 = ((state.to_u64() >> 33u64) & 4194303u64).to_i64()
+        acc = acc.wrapping_mul(31).wrapping_add(search(s, key))
+        q = q + 1
+    }
+    acc
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let count: i64 = 1048576i64.black_box()
+    let seed: i64 = 12345i64.black_box()
+    let queries: i64 = 1500000i64.black_box()
+    let data: Vec<i64> = Vec.new<i64>()
+    let i: i64 = 0
+    while i < count {
+        data.push(i * 4 + 1)
+        i = i + 1
+    }
+    let t0: u64 = std.perf.now_ns()
+    let res: i64 = run_kernel(data.view_of(), seed, queries)
+    let t1: u64 = std.perf.now_ns()
+    let dt: u64 = t1.wrapping_sub(t0)
+    std.sys.Stdio.write_out("$res\n$dt\n")?
+}

@@ -2,6 +2,8 @@
 **/target/
 .wordcache/
 **/.wordcache/
+.blood/
+**/.blood/
 /word-aether/
 /word-hstn/
 /eval-bench/

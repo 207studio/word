@@ -1,0 +1,24 @@
+namespace bench_kernels.sum
+
+fn run_kernel(seed: i64, iters: i64) -> i64 {
+    let state: i64 = seed
+    let acc: i64 = 0
+    let i: i64 = 0
+    while i < iters {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let term: i64 = ((state.to_u64() >> 33u64) ^ (acc.to_u64() >> 7u64)).to_i64()
+        acc = acc.wrapping_add(term)
+        i = i + 1
+    }
+    acc
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let seed: i64 = 12345i64.black_box()
+    let iters: i64 = 150000000i64.black_box()
+    let t0: u64 = std.perf.now_ns()
+    let res: i64 = run_kernel(seed, iters)
+    let t1: u64 = std.perf.now_ns()
+    let dt: u64 = t1.wrapping_sub(t0)
+    std.sys.Stdio.write_out("$res\n$dt\n")?
+}

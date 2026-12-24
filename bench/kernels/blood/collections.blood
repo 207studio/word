@@ -1,0 +1,44 @@
+namespace bench_kernels.collections
+
+fn run_kernel(count: i64, rounds: i64) -> i64 {
+    let keys: Vec<i64> = Vec.new<i64>()
+    let i: i64 = 0
+    while i < count {
+        keys.push(i.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407))
+        i = i + 1
+    }
+    let m: Map<i64, i64> = Map.new<i64, i64>()
+    let acc: i64 = 0
+    let j: u64 = 0u64
+    let n: u64 = count.to_u64()
+    while j < n {
+        let _ = m.insert(keys[j], j.to_i64())
+        j = j + 1u64
+    }
+    let r: i64 = 0
+    while r < rounds {
+        let k: u64 = 0u64
+        while k < n {
+            let key: i64 = keys[k].wrapping_add(r & 1)
+            try {
+                let v: i64 = m.get(key)?
+                acc = acc.wrapping_mul(31).wrapping_add(v)
+            } catch {
+                std.NotFound {} => { acc = acc.wrapping_add(1) }
+            }
+            k = k + 1u64
+        }
+        r = r + 1
+    }
+    acc.wrapping_mul(1000003).wrapping_add(m.len().to_i64())
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let count: i64 = 200000i64.black_box()
+    let rounds: i64 = 16i64.black_box()
+    let t0: u64 = std.perf.now_ns()
+    let res: i64 = run_kernel(count, rounds)
+    let t1: u64 = std.perf.now_ns()
+    let dt: u64 = t1.wrapping_sub(t0)
+    std.sys.Stdio.write_out("$res\n$dt\n")?
+}
