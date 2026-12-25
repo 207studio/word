@@ -8,21 +8,22 @@ on:
 
 jobs:
   test-and-verify:
-    runs-on: [self-hosted, macOS, mac-mini]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: 207studio-oss/houston@v1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: Workspace Unit & Integration Tests (-D warnings)
         env:
           RUSTFLAGS: "-D warnings"
-          CARGO_BUILD_JOBS: "2"
         run: hstn cargo test --workspace --no-fail-fast
 
       - name: Release Build (-D warnings)
         env:
           RUSTFLAGS: "-D warnings"
-          CARGO_BUILD_JOBS: "2"
         run: hstn cargo build --release --bin wordc
 
       - name: Verify Soundness Regressions, Std, UI & Selfhost
@@ -30,7 +31,17 @@ jobs:
           ./target/release/wordc verify examples/v2_1_showcase.word --no-cache
           ./target/release/wordc verify examples/http_loopback_demo.word --no-cache
           ./target/release/wordc ws verify std/word-std --no-cache
-          ./target/release/wordc ws verify std/word-ui --std=std/word-std --no-cache
-          ./target/release/wordc ws audit std/word-ui --std=std/word-std
+          ./target/release/wordc ws verify std/word-ui --no-cache
+          ./target/release/wordc ws audit std/word-ui
           ./target/release/wordc verify selfhost/wordc_bootstrap.word --no-cache
           ! ./target/release/wordc verify examples/v1_soundness_regressions.word --no-cache
+
+      - name: 3-Stage Self-Hosting Bootstrap Fixed-Point
+        run: |
+          ./target/release/wordc build selfhost/wordc_bootstrap.word --release -o /tmp/wordc_s1
+          /tmp/wordc_s1 selfhost/wordc_bootstrap.word /tmp/wordc_s2 && chmod +x /tmp/wordc_s2
+          /tmp/wordc_s2 selfhost/wordc_bootstrap.word /tmp/wordc_s3 && chmod +x /tmp/wordc_s3
+          cmp /tmp/wordc_s2 /tmp/wordc_s3
+
+      - name: Differential Fuzzing (linux-x64 == wasm32 + Adversarial Soundness)
+        run: python3 tools/diff_fuzz.py --cases=100 --mutations=60 --seed=2026
