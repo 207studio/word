@@ -1150,6 +1150,13 @@ fn os_hosts() -> HostRegistry {
 }
 
 #[test]
+fn io_output_interpreter() {
+    let out = interpret_entry_with_hosts(&lower(IO_SRC), &HostRegistry::new()).expect("interp io");
+    assert_eq!(out.ret, InterpVal::Scalar(3));
+    assert_eq!(out.stdout, b"alpha\n-42\n9223372036854775807");
+}
+
+#[test]
 fn os_env_and_exit_interpreter() {
     let out = interpret_entry_with_hosts(&lower(OS_SRC), &os_hosts()).expect("interp os");
     assert_eq!(out.ret, InterpVal::Scalar(42));
