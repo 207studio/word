@@ -111,7 +111,6 @@ impl<'a> Verifier<'a> {
             span,
             message,
             None,
-            None,
             "write `old(param)` or `old(param.field)` inside an `ens` clause".to_string(),
         );
     }

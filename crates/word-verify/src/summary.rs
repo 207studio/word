@@ -1,3 +1,4 @@
+use crate::StructDecls;
 use crate::shapes::{ShapeSource, Shapes, SLICE_PATH_LIMIT};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
@@ -96,7 +97,7 @@ pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
 
 fn ty_may_contain_slice(
     ty: &Type,
-    structs: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
+    structs: &StructDecls,
     _visiting: &mut Vec<String>,
 ) -> bool {
     match ty {
@@ -115,7 +116,7 @@ fn ty_may_contain_slice(
 pub(crate) fn collect_all_struct_slice_fields(
     sname: &str,
     prefix: &str,
-    structs: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
+    structs: &StructDecls,
     out: &mut BTreeSet<String>,
     shapes: &Shapes,
 ) {
@@ -129,7 +130,7 @@ pub(crate) fn collect_all_struct_slice_fields(
 fn collect_all_struct_slice_fields_inner(
     sname: &str,
     prefix: &str,
-    structs: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
+    structs: &StructDecls,
     out: &mut BTreeSet<String>,
     visiting: &mut Vec<String>,
     shapes: (&Shapes, &ShapeSource<'_>),
@@ -183,7 +184,7 @@ fn collect_all_struct_slice_fields_inner(
 
 pub(crate) fn enum_may_contain_slice(
     ename: &str,
-    structs: &HashMap<String, Vec<(String, Type, Option<Expr>)>>,
+    structs: &StructDecls,
     enums: &HashMap<String, HashMap<String, EnumVariantDecl>>,
     depth: usize,
 ) -> bool {
@@ -416,7 +417,7 @@ pub(crate) fn scan_stmts_loop_uaf_escape(
 
 pub(crate) struct RoSummaryCtx<'a> {
     pub(crate) caller_crate: &'a str,
-    pub(crate) structs: &'a HashMap<String, Vec<(String, Type, Option<Expr>)>>,
+    pub(crate) structs: &'a StructDecls,
     pub(crate) enums: &'a HashMap<String, HashMap<String, EnumVariantDecl>>,
     pub(crate) var_types: &'a HashMap<String, Type>,
     pub(crate) name_to_key: &'a BTreeMap<String, String>,
@@ -1184,10 +1185,10 @@ pub(crate) fn stmts_contain_break(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
-                if arms.iter().any(|a| stmts_contain_break(&a.body)) {
-                    return true;
-                }
+            StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. }
+                if arms.iter().any(|a| stmts_contain_break(&a.body)) =>
+            {
+                return true;
             }
             _ => {}
         }

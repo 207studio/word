@@ -788,16 +788,15 @@ fn forward_local_stores(func: &mut IrFunc) -> bool {
                                                 continue;
                                             }
                                         }
-                                        _ if natural => {
-                                            if resolved != dst
-                                                && value_type(func, dst).is_some()
-                                                && value_type(func, dst)
-                                                    == value_type(func, resolved)
-                                            {
-                                                alias.insert(dst, resolved);
-                                                changed = true;
-                                                continue;
-                                            }
+                                        _ if natural
+                                            && resolved != dst
+                                            && value_type(func, dst).is_some()
+                                            && value_type(func, dst)
+                                                == value_type(func, resolved) =>
+                                        {
+                                            alias.insert(dst, resolved);
+                                            changed = true;
+                                            continue;
                                         }
                                         _ => {}
                                     }
@@ -1045,7 +1044,7 @@ fn merge_single_pred_blocks(func: &mut IrFunc) -> bool {
             };
 
             let b_params = std::mem::take(&mut func.blocks[b].params);
-            for (arg, (param, _)) in args.into_iter().zip(b_params.into_iter()) {
+            for (arg, (param, _)) in args.into_iter().zip(b_params) {
                 let resolved = resolve_alias(&alias, arg);
                 alias.insert(param, resolved);
             }

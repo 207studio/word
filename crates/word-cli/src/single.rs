@@ -11,6 +11,7 @@ use crate::json::{emit_human_diag, emit_pkg_error};
 use crate::link::{linked_target_program, LinkError};
 use crate::link::CacheDir;
 use crate::load::{self, LoadedWorkspace};
+use crate::trust::Trust;
 use crate::ws::{default_jobs, verify_workspace_crates};
 use crate::{load_program_with_imports, pipeline, LoadError};
 
@@ -39,6 +40,7 @@ pub struct Checked {
     pub std_used: Option<String>,
     pub parse_us: u128,
     pub verify_us: u128,
+    pub trust: Trust,
 }
 
 pub enum Failure {
@@ -101,12 +103,13 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
             }
         }
     }
+    let declared = program;
     let program =
-        pipeline::monomorphize(&program, pipeline::diag_file(&program, req.file), "")
+        pipeline::monomorphize(&declared, pipeline::diag_file(&declared, req.file), "")
             .map_err(|d| rejected(vec![*d]))?;
     let mut covered = pipeline::instantiated_templates(&program);
     covered.extend(modular_verified);
-    let unverified = templates.difference(&covered).cloned().collect();
+    let unverified: Vec<String> = templates.difference(&covered).cloned().collect();
     let report = Verifier::new_for_target(&program, req.target)
         .with_sourcemap(&source_map)
         .verify_program(&mut cache, req.use_cache);
@@ -116,7 +119,11 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
     if req.use_cache {
         let _ = cache.save();
     }
+    let trust = Trust::of_program(&declared)
+        .union(Trust::of_program(&program))
+        .with_unverified(&unverified);
     Ok(Checked {
+        trust,
         verify_us: t_ver.elapsed().as_micros(),
         report: Stats {
             total_functions: report.total_functions,
@@ -166,7 +173,7 @@ fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<C
         report.eliminated_bounds_checks += r.eliminated_bounds_checks;
         report.eliminated_div_checks += r.eliminated_div_checks;
     }
-    let unverified = summary
+    let unverified: Vec<String> = summary
         .results
         .iter()
         .find(|r| r.crate_name == "root")
@@ -194,7 +201,9 @@ fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<C
     } else {
         ast::Program::default()
     };
+    let trust = Trust::of_crates(&ws, &closure).with_unverified(&unverified);
     Ok(Checked {
+        trust,
         program,
         report,
         unverified,

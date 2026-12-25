@@ -1,6 +1,6 @@
 # WORD `word-ui` Native macOS Metal Host (`macos-host`)
 
-Production SwiftPM + Metal host package that links WORD's compiled **Mach-O 64-bit ARM64** object (`libword_ui.macos.arm64.o`, **4,160 B**) and auto-generated **C11 ABI header** (`libword_ui.macos.arm64.h`, **1,223 B**) directly — **zero C transpilation** and **zero layout math in Swift**.
+Production SwiftPM + Metal host package that links WORD's compiled **Mach-O 64-bit ARM64** object (`libword_ui.macos.arm64.o`, **4,176 B**) and auto-generated **C11 ABI header** (`libword_ui.macos.arm64.h`, **1,237 B**) directly — **zero C transpilation** and **zero layout math in Swift**.
 
 ## Architecture
 
@@ -8,8 +8,8 @@ Production SwiftPM + Metal host package that links WORD's compiled **Mach-O 64-b
 std/word-ui/web-shell/word_ui_web.word
         │
         ▼  wordc build --release --target=macos-arm64
-Sources/CWordUI/libword_ui.macos.arm64.o   (4,160 B Mach-O 64-bit arm64 object)
-Sources/CWordUI/libword_ui.macos.arm64.h   (1,223 B C11 ABI header)
+Sources/CWordUI/libword_ui.macos.arm64.o   (4,176 B Mach-O 64-bit arm64 object)
+Sources/CWordUI/libword_ui.macos.arm64.h   (1,237 B C11 ABI header)
         │
         ▼  Sources/CWordUI/include/module.modulemap (module CWordUI)
 Sources/WordUIMacos/WordUIMetalApp.swift   (AppKit NSWindow + MTKView + inline MSL SDF shader)

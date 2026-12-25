@@ -16,6 +16,11 @@ jobs:
         with:
           node-version: 22
 
+      - name: Clippy (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: hstn cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Workspace Unit & Integration Tests (-D warnings)
         env:
           RUSTFLAGS: "-D warnings"
@@ -31,6 +36,7 @@ jobs:
           ./target/release/wordc verify examples/v2_1_showcase.word --no-cache
           ./target/release/wordc verify examples/http_loopback_demo.word --no-cache
           ./target/release/wordc ws verify std/word-std --no-cache
+          ./target/release/wordc ws audit std/word-std
           ./target/release/wordc ws verify std/word-ui --no-cache
           ./target/release/wordc ws audit std/word-ui
           ./target/release/wordc verify selfhost/wordc_bootstrap.word --no-cache
@@ -43,5 +49,5 @@ jobs:
           /tmp/wordc_s2 selfhost/wordc_bootstrap.word /tmp/wordc_s3 && chmod +x /tmp/wordc_s3
           cmp /tmp/wordc_s2 /tmp/wordc_s3
 
-      - name: Differential Fuzzing (linux-x64 == wasm32 + Adversarial Soundness)
-        run: python3 tools/diff_fuzz.py --cases=100 --mutations=60 --seed=2026
+      - name: Differential Fuzzing (interp == fast == release on linux-x64 & wasm32 + Adversarial Soundness)
+        run: python3 tools/diff_fuzz.py --cases=100 --mutations=60 --seed=2026 --release --require-oracle linux-x64,wasm32

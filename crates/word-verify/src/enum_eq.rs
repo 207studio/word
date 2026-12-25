@@ -73,7 +73,7 @@ fn link(f: &Formula, carriers: &BTreeSet<&str>) -> Formula {
     match f {
         Formula::And(fs) => Formula::And(fs.iter().map(|g| link(g, carriers)).collect()),
         Formula::Or(fs) => Formula::Or(fs.iter().map(|g| link(g, carriers)).collect()),
-        Formula::Not(g) => Formula::not(link(g, carriers)),
+        Formula::Not(g) => Formula::negation(link(g, carriers)),
         other => other.clone(),
     }
 }
@@ -116,7 +116,7 @@ impl<'a> Verifier<'a> {
     pub(crate) fn payload_enum_ctor<'e>(&self, e: &'e Expr) -> Option<(&'e str, &'e str, Option<&'e Expr>, &'e [Type])> {
         let ExprKind::EnumVariant { enum_name, variant, payload, type_args } = &e.kind else { return None };
         self.is_payload_enum(enum_name)
-            .then(|| (enum_name.as_str(), variant.as_str(), payload.as_deref(), type_args.as_slice()))
+            .then_some((enum_name.as_str(), variant.as_str(), payload.as_deref(), type_args.as_slice()))
     }
 
     pub(crate) fn enum_comparison_error(
@@ -210,7 +210,7 @@ impl<'a> Verifier<'a> {
             Some(p) => Formula::And(vec![tags, p]),
             None => tags,
         };
-        (yes.clone(), Formula::not(yes))
+        (yes.clone(), Formula::negation(yes))
     }
 
     fn static_type_of(&self, e: &Expr, st: &VerifyState) -> Option<Type> {

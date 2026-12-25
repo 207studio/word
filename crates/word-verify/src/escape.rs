@@ -33,7 +33,6 @@ impl<'a> Verifier<'a> {
             span,
             format!("stack escape: cannot store a local stack-backed slice into caller parameter `{}`", root),
             Some("stack-backed slice does not escape via parameter mutation".to_string()),
-            None,
             "use a caller-provided slice or heap buffer instead of `slice.from_array`".to_string(),
         );
     }

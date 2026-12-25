@@ -1,6 +1,8 @@
 mod drops;
+mod flow;
 pub mod items;
 
+use flow::{enum_variants, EnumVariants, Exits};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
@@ -224,6 +226,22 @@ struct DefaultQueue<'a> {
     pending: Vec<&'a Expr>,
 }
 
+#[derive(Clone, Default)]
+struct MayFacts {
+    slice_vars: BTreeSet<String>,
+    var_structs: BTreeMap<String, String>,
+}
+
+impl MayFacts {
+    fn union_into(self, slice_vars: &mut BTreeSet<String>, var_structs: &mut BTreeMap<String, String>) {
+        slice_vars.extend(self.slice_vars);
+        for (k, v) in self.var_structs {
+            var_structs.entry(k).or_insert(v);
+        }
+    }
+}
+
+#[derive(Clone)]
 struct CapCollectCtx<'a> {
     fn_crate: &'a str,
     fn_declares_raw_mem: bool,
@@ -234,13 +252,58 @@ struct CapCollectCtx<'a> {
     enum_struct_variants: &'a BTreeMap<(String, String), String>,
     struct_fields: &'a BTreeMap<String, BTreeMap<String, Type>>,
     struct_defaults: &'a BTreeMap<String, Vec<(String, Expr)>>,
+    enum_variants: &'a EnumVariants,
     default_queue: &'a RefCell<DefaultQueue<'a>>,
     slice_vars: BTreeSet<String>,
     var_structs: BTreeMap<String, String>,
     alloc_vars: BTreeSet<String>,
+    shadowed_allocs: BTreeMap<String, bool>,
+    breaks: MayFacts,
 }
 
 impl<'a> CapCollectCtx<'a> {
+    fn exits(&self) -> Exits<'a> {
+        Exits { enums: self.enum_variants, fn_crate: self.fn_crate }
+    }
+
+    fn enter_branch(&self) -> Self {
+        let mut branch = self.clone();
+        branch.shadowed_allocs.clear();
+        branch
+    }
+
+    fn shadow_alloc(&mut self, name: &str) {
+        self.shadowed_allocs
+            .entry(name.to_string())
+            .or_insert_with(|| self.alloc_vars.contains(name));
+    }
+
+    fn join(&mut self, branches: Vec<(Self, &[Stmt])>, may_skip_all: bool) {
+        let mut merged = may_skip_all.then(|| self.alloc_vars.clone());
+        for (mut branch, body) in branches {
+            std::mem::take(&mut branch.breaks).union_into(&mut self.breaks.slice_vars, &mut self.breaks.var_structs);
+            if self.exits().definitely_exits(body) {
+                continue;
+            }
+            for (name, outer_live) in &branch.shadowed_allocs {
+                if *outer_live {
+                    branch.alloc_vars.insert(name.clone());
+                } else {
+                    branch.alloc_vars.remove(name);
+                }
+            }
+            merged = Some(match merged {
+                Some(prev) => prev.intersection(&branch.alloc_vars).cloned().collect(),
+                None => branch.alloc_vars,
+            });
+            let facts = MayFacts { slice_vars: branch.slice_vars, var_structs: branch.var_structs };
+            facts.union_into(&mut self.slice_vars, &mut self.var_structs);
+        }
+        if let Some(alloc_vars) = merged {
+            self.alloc_vars = alloc_vars;
+        }
+    }
+
     fn lookup_struct_field(&self, sname: &str, field: &str) -> Option<&Type> {
         if let Some(fields) = self.struct_fields.get(sname) {
             return fields.get(field);
@@ -329,7 +392,10 @@ impl<'a> CapCollectCtx<'a> {
     }
 }
 
-fn collect_stmts_invalidated_allocs(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+fn collect_stmts_invalidated_allocs(stmts: &[Stmt], exits: &Exits<'_>, out: &mut BTreeSet<String>) {
+    if exits.never_continues(stmts) {
+        return;
+    }
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::Let { value, .. } => collect_expr_freed_allocs(value, out),
@@ -338,7 +404,7 @@ fn collect_stmts_invalidated_allocs(stmts: &[Stmt], out: &mut BTreeSet<String>) 
             } => {
                 collect_expr_freed_allocs(scrutinee, out);
                 for arm in arms {
-                    collect_stmts_invalidated_allocs(&arm.body, out);
+                    collect_stmts_invalidated_allocs(&arm.body, exits, out);
                 }
             }
             StmtKind::Assign { name, value } => {
@@ -356,18 +422,18 @@ fn collect_stmts_invalidated_allocs(stmts: &[Stmt], out: &mut BTreeSet<String>) 
                 else_body,
             } => {
                 collect_expr_freed_allocs(cond, out);
-                collect_stmts_invalidated_allocs(then_body, out);
-                collect_stmts_invalidated_allocs(else_body, out);
+                collect_stmts_invalidated_allocs(then_body, exits, out);
+                collect_stmts_invalidated_allocs(else_body, exits, out);
             }
             StmtKind::Match { scrutinee, arms } => {
                 collect_expr_freed_allocs(scrutinee, out);
                 for arm in arms {
-                    collect_stmts_invalidated_allocs(&arm.body, out);
+                    collect_stmts_invalidated_allocs(&arm.body, exits, out);
                 }
             }
             StmtKind::While { cond, body, .. } => {
                 collect_expr_freed_allocs(cond, out);
-                collect_stmts_invalidated_allocs(body, out);
+                collect_stmts_invalidated_allocs(body, exits, out);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => collect_expr_freed_allocs(e, out),
             StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
@@ -451,6 +517,7 @@ fn collect_stmt_direct_calls_and_effects(
             } else {
                 ctx.var_structs.remove(name);
             }
+            ctx.shadow_alloc(name);
             if CapCollectCtx::is_mem_alloc_expr(value) {
                 ctx.alloc_vars.insert(name.clone());
             } else {
@@ -469,34 +536,23 @@ fn collect_stmt_direct_calls_and_effects(
             if let Some(r) = refinement {
                 collect_expr_direct_calls_and_effects(r, ctx, callees, intrinsic_effs);
             }
-            let base_allocs = ctx.alloc_vars.clone();
-            let base_slices = ctx.slice_vars.clone();
-            let base_structs = ctx.var_structs.clone();
-            let mut merged_allocs: Option<BTreeSet<String>> = None;
+            let mut branches = Vec::new();
             let mut any_arm_slice = matches!(ty, Type::Slice(_));
             let mut inferred_struct = match ty {
                 Type::Struct(s) => Some(s.clone()),
                 _ => None,
             };
+            let mut any_falling_arm = false;
+            let mut all_arms_alloc = true;
             for arm in arms {
                 if let Some(p) = &arm.pattern {
                     collect_expr_direct_calls_and_effects(p, ctx, callees, intrinsic_effs);
                 }
-                let mut arm_ctx = CapCollectCtx {
-                    fn_crate: ctx.fn_crate,
-                    fn_declares_raw_mem: ctx.fn_declares_raw_mem,
-                    fn_ret_is_slice: ctx.fn_ret_is_slice,
-                    fn_ret_struct: ctx.fn_ret_struct,
-                    name_to_key: ctx.name_to_key,
-                    enum_slice_variants: ctx.enum_slice_variants,
-                    enum_struct_variants: ctx.enum_struct_variants,
-                    struct_fields: ctx.struct_fields,
-                    struct_defaults: ctx.struct_defaults,
-                    default_queue: ctx.default_queue,
-                    slice_vars: base_slices.clone(),
-                    var_structs: base_structs.clone(),
-                    alloc_vars: base_allocs.clone(),
-                };
+                let mut arm_ctx = ctx.enter_branch();
+                if let Some(bname) = &arm.binding {
+                    arm_ctx.shadow_alloc(bname);
+                    arm_ctx.alloc_vars.remove(bname);
+                }
                 if let (
                     Some(Expr {
                         kind: ExprKind::EnumVariant { enum_name, variant, .. },
@@ -516,12 +572,8 @@ fn collect_stmt_direct_calls_and_effects(
                 for s in &arm.body {
                     collect_stmt_direct_calls_and_effects(s, &mut arm_ctx, callees, intrinsic_effs);
                 }
-                let arm_diverges = match arm.body.last().map(|s| &s.kind) {
-                    Some(StmtKind::Return(_) | StmtKind::Break) => true,
-                    Some(StmtKind::Expr(e)) => diverges(e),
-                    _ => false,
-                };
-                if !arm_diverges {
+                if !ctx.exits().definitely_exits(&arm.body) {
+                    any_falling_arm = true;
                     if let Some(Stmt {
                         kind: StmtKind::Expr(val_e),
                         ..
@@ -533,19 +585,23 @@ fn collect_stmt_direct_calls_and_effects(
                         if inferred_struct.is_none() {
                             inferred_struct = arm_ctx.expr_struct_name(val_e);
                         }
-                        if CapCollectCtx::is_mem_alloc_expr(val_e) {
-                            arm_ctx.alloc_vars.insert(name.clone());
-                        } else {
-                            arm_ctx.alloc_vars.remove(name);
+                        if !CapCollectCtx::is_mem_alloc_expr(val_e) {
+                            all_arms_alloc = false;
                         }
+                    } else {
+                        all_arms_alloc = false;
                     }
-                    merged_allocs = Some(match merged_allocs {
-                        Some(prev) => prev.intersection(&arm_ctx.alloc_vars).cloned().collect(),
-                        None => arm_ctx.alloc_vars,
-                    });
                 }
+                branches.push((arm_ctx, arm.body.as_slice()));
             }
-            ctx.alloc_vars = merged_allocs.unwrap_or(base_allocs);
+            let may_skip = !ctx.exits().is_exhaustive(arms);
+            ctx.join(branches, may_skip);
+            ctx.shadow_alloc(name);
+            if !may_skip && any_falling_arm && all_arms_alloc {
+                ctx.alloc_vars.insert(name.clone());
+            } else {
+                ctx.alloc_vars.remove(name);
+            }
             if any_arm_slice {
                 ctx.slice_vars.insert(name.clone());
             } else {
@@ -591,87 +647,28 @@ fn collect_stmt_direct_calls_and_effects(
             else_body,
         } => {
             collect_expr_direct_calls_and_effects(cond, ctx, callees, intrinsic_effs);
-            let base_allocs = ctx.alloc_vars.clone();
-            let base_slices = ctx.slice_vars.clone();
-            let base_structs = ctx.var_structs.clone();
-
-            let mut then_ctx = CapCollectCtx {
-                fn_crate: ctx.fn_crate,
-                fn_declares_raw_mem: ctx.fn_declares_raw_mem,
-                fn_ret_is_slice: ctx.fn_ret_is_slice,
-                fn_ret_struct: ctx.fn_ret_struct,
-                name_to_key: ctx.name_to_key,
-                enum_slice_variants: ctx.enum_slice_variants,
-                enum_struct_variants: ctx.enum_struct_variants,
-                struct_fields: ctx.struct_fields,
-                struct_defaults: ctx.struct_defaults,
-                default_queue: ctx.default_queue,
-                slice_vars: base_slices.clone(),
-                var_structs: base_structs.clone(),
-                alloc_vars: base_allocs.clone(),
-            };
+            let mut then_ctx = ctx.enter_branch();
             for s in then_body {
                 collect_stmt_direct_calls_and_effects(s, &mut then_ctx, callees, intrinsic_effs);
             }
-
-            let mut else_ctx = CapCollectCtx {
-                fn_crate: ctx.fn_crate,
-                fn_declares_raw_mem: ctx.fn_declares_raw_mem,
-                fn_ret_is_slice: ctx.fn_ret_is_slice,
-                fn_ret_struct: ctx.fn_ret_struct,
-                name_to_key: ctx.name_to_key,
-                enum_slice_variants: ctx.enum_slice_variants,
-                enum_struct_variants: ctx.enum_struct_variants,
-                struct_fields: ctx.struct_fields,
-                struct_defaults: ctx.struct_defaults,
-                default_queue: ctx.default_queue,
-                slice_vars: base_slices,
-                var_structs: base_structs,
-                alloc_vars: base_allocs,
-            };
+            let mut else_ctx = ctx.enter_branch();
             for s in else_body {
                 collect_stmt_direct_calls_and_effects(s, &mut else_ctx, callees, intrinsic_effs);
             }
-
-            ctx.alloc_vars = then_ctx
-                .alloc_vars
-                .intersection(&else_ctx.alloc_vars)
-                .cloned()
-                .collect();
-            ctx.slice_vars.extend(then_ctx.slice_vars);
-            ctx.slice_vars.extend(else_ctx.slice_vars);
-            for (k, v) in then_ctx.var_structs {
-                ctx.var_structs.entry(k).or_insert(v);
-            }
-            for (k, v) in else_ctx.var_structs {
-                ctx.var_structs.entry(k).or_insert(v);
-            }
+            ctx.join(vec![(then_ctx, then_body), (else_ctx, else_body)], false);
         }
         StmtKind::Match { scrutinee, arms } => {
             collect_expr_direct_calls_and_effects(scrutinee, ctx, callees, intrinsic_effs);
-            let base_allocs = ctx.alloc_vars.clone();
-            let base_slices = ctx.slice_vars.clone();
-            let base_structs = ctx.var_structs.clone();
-            let mut merged_allocs: Option<BTreeSet<String>> = None;
+            let mut branches = Vec::new();
             for arm in arms {
                 if let Some(p) = &arm.pattern {
                     collect_expr_direct_calls_and_effects(p, ctx, callees, intrinsic_effs);
                 }
-                let mut arm_ctx = CapCollectCtx {
-                    fn_crate: ctx.fn_crate,
-                    fn_declares_raw_mem: ctx.fn_declares_raw_mem,
-                    fn_ret_is_slice: ctx.fn_ret_is_slice,
-                    fn_ret_struct: ctx.fn_ret_struct,
-                    name_to_key: ctx.name_to_key,
-                    enum_slice_variants: ctx.enum_slice_variants,
-                    enum_struct_variants: ctx.enum_struct_variants,
-                    struct_fields: ctx.struct_fields,
-                    struct_defaults: ctx.struct_defaults,
-                    default_queue: ctx.default_queue,
-                    slice_vars: base_slices.clone(),
-                    var_structs: base_structs.clone(),
-                    alloc_vars: base_allocs.clone(),
-                };
+                let mut arm_ctx = ctx.enter_branch();
+                if let Some(bname) = &arm.binding {
+                    arm_ctx.shadow_alloc(bname);
+                    arm_ctx.alloc_vars.remove(bname);
+                }
                 if let (
                     Some(Expr {
                         kind: ExprKind::EnumVariant { enum_name, variant, .. },
@@ -691,20 +688,9 @@ fn collect_stmt_direct_calls_and_effects(
                 for s in &arm.body {
                     collect_stmt_direct_calls_and_effects(s, &mut arm_ctx, callees, intrinsic_effs);
                 }
-                let arm_diverges = match arm.body.last().map(|s| &s.kind) {
-                    Some(StmtKind::Return(_) | StmtKind::Break) => true,
-                    Some(StmtKind::Expr(e)) => diverges(e),
-                    _ => false,
-                };
-                if !arm_diverges {
-                    merged_allocs = Some(match merged_allocs {
-                        Some(prev) => prev.intersection(&arm_ctx.alloc_vars).cloned().collect(),
-                        None => arm_ctx.alloc_vars,
-                    });
-                }
-                ctx.slice_vars.extend(arm_ctx.slice_vars);
+                branches.push((arm_ctx, arm.body.as_slice()));
             }
-            ctx.alloc_vars = merged_allocs.unwrap_or(base_allocs);
+            ctx.join(branches, !ctx.exits().is_exhaustive(arms));
         }
         StmtKind::While {
             cond,
@@ -712,13 +698,14 @@ fn collect_stmt_direct_calls_and_effects(
             decreases,
             body,
         } => {
-            // Conservatively invalidate any buffer freed or reassigned inside the loop before auditing body!
             let mut invalidated = BTreeSet::new();
             collect_expr_freed_allocs(cond, &mut invalidated);
-            collect_stmts_invalidated_allocs(body, &mut invalidated);
+            collect_stmts_invalidated_allocs(body, &ctx.exits(), &mut invalidated);
             for b in &invalidated {
                 ctx.alloc_vars.remove(b);
             }
+            let entry_allocs = ctx.alloc_vars.clone();
+            let outer_breaks = std::mem::take(&mut ctx.breaks);
 
             collect_expr_direct_calls_and_effects(cond, ctx, callees, intrinsic_effs);
             for inv in invariants {
@@ -730,14 +717,18 @@ fn collect_stmt_direct_calls_and_effects(
             for s in body {
                 collect_stmt_direct_calls_and_effects(s, ctx, callees, intrinsic_effs);
             }
-            for b in &invalidated {
-                ctx.alloc_vars.remove(b);
-            }
+            ctx.alloc_vars = entry_allocs;
+            let breaks = std::mem::replace(&mut ctx.breaks, outer_breaks);
+            breaks.union_into(&mut ctx.slice_vars, &mut ctx.var_structs);
         }
         StmtKind::Return(e) | StmtKind::Expr(e) => {
             collect_expr_direct_calls_and_effects(e, ctx, callees, intrinsic_effs);
         }
-        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        StmtKind::Break => {
+            let facts = MayFacts { slice_vars: ctx.slice_vars.clone(), var_structs: ctx.var_structs.clone() };
+            facts.union_into(&mut ctx.breaks.slice_vars, &mut ctx.breaks.var_structs);
+        }
+        StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
     }
 }
 
@@ -952,6 +943,7 @@ pub fn compute_transitive_effects(
         }
     }
 
+    let enum_variants = enum_variants(prog);
     let mut direct_effs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut direct_callees: BTreeMap<String, BTreeSet<(String, bool)>> = BTreeMap::new();
     let mut instances_of: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -985,10 +977,13 @@ pub fn compute_transitive_effects(
             enum_struct_variants: &enum_struct_variants,
             struct_fields: &struct_fields,
             struct_defaults: &struct_defaults,
+            enum_variants: &enum_variants,
             default_queue: &default_queue,
             slice_vars,
             var_structs,
             alloc_vars: BTreeSet::new(),
+            shadowed_allocs: BTreeMap::new(),
+            breaks: MayFacts::default(),
         };
         for s in &f.body {
             collect_stmt_direct_calls_and_effects(s, &mut ctx, &mut raw_callees, &mut effs);
@@ -1245,10 +1240,6 @@ pub fn audit_program_effects_sealed(
         fn_transitive_effects,
         violations: all_violations,
     }
-}
-
-fn diverges(e: &Expr) -> bool {
-    matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit")
 }
 
 #[cfg(test)]

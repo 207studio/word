@@ -411,3 +411,202 @@ fn nested_defaults_cost_one_visit_per_definition() {
     assert_eq!(reached(&program, "f"), set(&["clock", "io"]));
     assert!(start.elapsed() < Duration::from_secs(5));
 }
+
+fn bind(name: &str, value: Expr) -> Stmt {
+    stmt(StmtKind::Let { name: name.to_string(), ownership: Ownership::Copy, ty: Type::Infer, refinement: None, value })
+}
+
+fn assign(name: &str, value: Expr) -> Stmt {
+    stmt(StmtKind::Assign { name: name.to_string(), value })
+}
+
+fn run(callee: &str, args: Vec<Expr>) -> Stmt {
+    stmt(StmtKind::Expr(call(callee, args, Vec::new())))
+}
+
+fn alloc() -> Expr {
+    call("mem.alloc", vec![int(8)], Vec::new())
+}
+
+fn free(name: &str) -> Stmt {
+    run("mem.free", vec![var(name), int(8)])
+}
+
+fn when(then_body: Vec<Stmt>, else_body: Vec<Stmt>) -> Stmt {
+    stmt(StmtKind::If { cond: var("c"), then_body, else_body })
+}
+
+fn repeat(body: Vec<Stmt>) -> Stmt {
+    stmt(StmtKind::While { cond: var("c"), invariants: Vec::new(), decreases: None, body })
+}
+
+fn variant(name: &str) -> Option<Expr> {
+    Some(expr(ExprKind::EnumVariant {
+        enum_name: "Status".to_string(),
+        variant: name.to_string(),
+        payload: None,
+        type_args: Vec::new(),
+    }))
+}
+
+fn arm(pattern: Option<Expr>, body: Vec<Stmt>) -> MatchArm {
+    MatchArm { pattern, binding: None, body }
+}
+
+fn matching(arms: Vec<MatchArm>) -> Stmt {
+    stmt(StmtKind::Match { scrutinee: var("s"), arms })
+}
+
+fn let_matching(name: &str, arms: Vec<MatchArm>) -> Stmt {
+    stmt(StmtKind::LetMatch {
+        name: name.to_string(),
+        ownership: Ownership::Copy,
+        ty: Type::I64,
+        refinement: None,
+        scrutinee: var("s"),
+        arms,
+    })
+}
+
+fn direct_effects(body: Vec<Stmt>) -> BTreeSet<String> {
+    let mut status = enumeration("app", "Status", &[], Type::I64);
+    status.variants[0].name = "Ok".to_string();
+    status.variants[1].name = "Err".to_string();
+    let params = vec![("c", Ownership::Copy, Type::Bool), ("s", Ownership::Copy, Type::I64), ("q", Ownership::Copy, Type::I64)];
+    let program = Program {
+        enums: vec![status],
+        functions: vec![function("app", "f", params, Type::I64, body)],
+        ..Program::default()
+    };
+    audit_program_effects(&program, &BTreeMap::new()).fn_direct_effects["app::f"].clone()
+}
+
+fn assert_owned(label: &str, body: Vec<Stmt>) {
+    let effects = direct_effects(body);
+    assert!(effects.contains("mem") && !effects.contains("raw_mem"), "{label}: {effects:?}");
+}
+
+fn assert_raw(label: &str, body: Vec<Stmt>) {
+    let effects = direct_effects(body);
+    assert!(effects.contains("raw_mem"), "{label}: {effects:?}");
+}
+
+#[test]
+fn error_branch_that_frees_and_returns_keeps_the_buffer_tracked() {
+    let chunk = call("slice.from_buf", vec![var("p"), int(0), int(8)], Vec::new());
+    assert_owned(
+        "stream_read",
+        vec![
+            bind("p", alloc()),
+            bind("chunk", chunk),
+            bind("got", call("net.recv", vec![var("s"), var("chunk")], Vec::new())),
+            when(vec![free("p"), ret(var("got"))], Vec::new()),
+            when(vec![run("consume", vec![var("chunk")])], Vec::new()),
+            free("p"),
+            ret(var("got")),
+        ],
+    );
+    assert_owned(
+        "else exits",
+        vec![bind("p", alloc()), when(Vec::new(), vec![free("p"), ret(int(1))]), free("p")],
+    );
+}
+
+#[test]
+fn diverging_and_nested_exits_leave_the_merge() {
+    for callee in ["rt.trap", "os.exit"] {
+        assert_owned(callee, vec![bind("p", alloc()), when(vec![free("p"), run(callee, Vec::new())], Vec::new()), free("p")]);
+    }
+    let nested = when(vec![ret(int(1))], vec![run("rt.trap", Vec::new())]);
+    assert_owned("nested if", vec![bind("p", alloc()), when(vec![free("p"), nested], Vec::new()), free("p")]);
+    let both = matching(vec![arm(variant("Ok"), vec![ret(int(1))]), arm(variant("Err"), vec![ret(int(2))])]);
+    assert_owned("nested match", vec![bind("p", alloc()), when(vec![free("p"), both], Vec::new()), free("p")]);
+    let value = stmt(StmtKind::Expr(expr(ExprKind::IfExpr {
+        cond: Box::new(var("c")),
+        then_body: vec![ret(int(1))],
+        else_body: vec![run("rt.trap", Vec::new())],
+    })));
+    assert_owned("tail if value", vec![bind("p", alloc()), when(vec![free("p"), value], Vec::new()), free("p")]);
+}
+
+#[test]
+fn returning_match_arms_leave_the_merge() {
+    let failing = || arm(variant("Err"), vec![free("p"), ret(int(1))]);
+    assert_owned(
+        "match",
+        vec![bind("p", alloc()), matching(vec![arm(variant("Ok"), Vec::new()), failing()]), free("p")],
+    );
+    let value = arm(variant("Ok"), vec![stmt(StmtKind::Expr(int(2)))]);
+    assert_owned("let match", vec![bind("p", alloc()), let_matching("n", vec![value, failing()]), free("p")]);
+}
+
+#[test]
+fn freeing_on_a_path_that_falls_through_still_requires_raw_mem() {
+    assert_raw("if", vec![bind("p", alloc()), when(vec![free("p")], Vec::new()), free("p")]);
+    assert_raw(
+        "conditional return",
+        vec![bind("p", alloc()), when(vec![free("p"), when(vec![ret(int(1))], Vec::new())], Vec::new()), free("p")],
+    );
+    let arms = vec![arm(variant("Ok"), vec![free("p")]), arm(variant("Err"), vec![ret(int(1))])];
+    assert_raw("match", vec![bind("p", alloc()), matching(arms), free("p")]);
+    assert_raw("double free", vec![bind("p", alloc()), free("p"), free("p")]);
+    assert_raw(
+        "use after free",
+        vec![bind("p", alloc()), free("p"), run("mem.load_u8", vec![var("p")])],
+    );
+}
+
+#[test]
+fn freeing_a_pointer_that_is_not_a_direct_allocation_requires_raw_mem() {
+    let exit = || when(vec![ret(int(1))], Vec::new());
+    assert_raw("parameter", vec![exit(), free("q")]);
+    assert_raw("alias", vec![bind("p", alloc()), bind("alias", var("p")), exit(), free("alias")]);
+    assert_raw("reassigned", vec![bind("p", alloc()), assign("p", var("q")), exit(), free("p")]);
+    assert_raw("branch local", vec![when(vec![bind("q", alloc()), free("q")], vec![ret(int(1))]), free("q")]);
+}
+
+#[test]
+fn a_match_that_can_fall_through_keeps_the_state_before_it() {
+    let partial = vec![arm(variant("Ok"), vec![assign("q", alloc())])];
+    assert_raw("partial", vec![matching(partial), free("q")]);
+    let returning = vec![arm(variant("Ok"), vec![ret(int(1))])];
+    assert_owned("partial exit", vec![bind("p", alloc()), matching(returning), free("p")]);
+    let total = vec![arm(variant("Ok"), vec![assign("q", alloc())]), arm(None, vec![ret(int(1))])];
+    assert_owned("wildcard", vec![matching(total), free("q")]);
+}
+
+#[test]
+fn loop_exits_are_still_observed_after_the_loop() {
+    let leave = when(vec![free("p"), stmt(StmtKind::Break)], Vec::new());
+    assert_raw("break", vec![bind("p", alloc()), repeat(vec![leave]), free("p")]);
+    let fail = when(vec![free("p"), ret(int(1))], Vec::new());
+    assert_owned("return", vec![bind("p", alloc()), repeat(vec![fail]), free("p")]);
+    assert_raw("body always returns", vec![repeat(vec![assign("q", alloc()), ret(int(1))]), free("q")]);
+    assert_raw("body local", vec![repeat(vec![bind("q", alloc()), free("q")]), free("q")]);
+    let view = call("slice.from_str", vec![var("s")], Vec::new());
+    let write = stmt(StmtKind::IndexAssign { array: "q".to_string(), index: int(0), value: int(1) });
+    let escape = when(vec![assign("q", view), stmt(StmtKind::Break)], Vec::new());
+    assert!(direct_effects(vec![repeat(vec![escape]), write]).contains("mem"));
+}
+
+#[test]
+fn shadowing_a_freed_buffer_in_a_branch_still_requires_raw_mem() {
+    assert_raw(
+        "if free then shadow",
+        vec![bind("p", alloc()), when(vec![free("p"), bind("p", alloc())], Vec::new()), free("p")],
+    );
+    let arms = vec![
+        arm(variant("Ok"), vec![free("p"), bind("p", alloc())]),
+        arm(variant("Err"), Vec::new()),
+    ];
+    assert_raw("match free then shadow", vec![bind("p", alloc()), matching(arms), free("p")]);
+    let lm_arms = vec![
+        arm(variant("Ok"), vec![free("p"), bind("p", alloc()), stmt(StmtKind::Expr(int(1)))]),
+        arm(variant("Err"), vec![stmt(StmtKind::Expr(int(2)))]),
+    ];
+    assert_raw("let_match free then shadow", vec![bind("p", alloc()), let_matching("n", lm_arms), free("p")]);
+    assert_owned(
+        "harmless shadow without freeing outer",
+        vec![bind("p", alloc()), when(vec![bind("p", alloc()), free("p")], Vec::new()), free("p")],
+    );
+}

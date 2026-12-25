@@ -231,7 +231,7 @@ fn fmt_fails_on_missing_or_unreadable_paths() {
         expect(&sandbox.run(args), 2, "nope.word");
     }
     let locked = sandbox.0.join("locked");
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0)).expect("chmod");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
     let readable = fs::read_dir(&locked).is_ok();
     let outputs = [sandbox.run(&["fmt", "--check", "locked"]), sandbox.run(&["fmt", "."])];
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("chmod");

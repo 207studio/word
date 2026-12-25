@@ -48,6 +48,18 @@ impl ExprHeight {
     }
 }
 
+type BoundedTypeParams = (Vec<String>, Vec<(String, Vec<TypeBound>)>);
+
+struct FnHead {
+    is_pub: bool,
+    span: Span,
+    name: String,
+    type_params: Vec<String>,
+    params: Vec<Param>,
+    ret_ty: Type,
+    ret_refinement: Option<Expr>,
+}
+
 struct PendingOp {
     left: Expr,
     op: BinOp,
@@ -581,9 +593,7 @@ impl Parser {
         Ok(params)
     }
 
-    fn parse_type_params_with_bounds(
-        &mut self,
-    ) -> Result<(Vec<String>, Vec<(String, Vec<TypeBound>)>), String> {
+    fn parse_type_params_with_bounds(&mut self) -> Result<BoundedTypeParams, String> {
         let mut params: Vec<String> = Vec::new();
         let mut bounds: Vec<(String, Vec<TypeBound>)> = Vec::new();
         if self.peek().kind != TokenKind::Lt {
@@ -1655,15 +1665,15 @@ impl Parser {
         self.type_params = type_params.clone();
         let params = self.parse_params()?;
         let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type()?;
-        let mut f = self.parse_fn_tail(
+        let mut f = self.parse_fn_tail(FnHead {
             is_pub,
-            fn_tok.span,
+            span: fn_tok.span,
             name,
             type_params,
             params,
             ret_ty,
             ret_refinement,
-        )?;
+        })?;
         f.ret_ownership = ret_ownership;
         f.type_bounds = type_bounds;
         Ok(f)
@@ -1767,16 +1777,16 @@ impl Parser {
         Ok((ownership, ret_ty, ret_refinement))
     }
 
-    fn parse_fn_tail(
-        &mut self,
-        is_pub: bool,
-        span: Span,
-        name: String,
-        type_params: Vec<String>,
-        params: Vec<Param>,
-        ret_ty: Type,
-        ret_refinement: Option<Expr>,
-    ) -> Result<FnDecl, String> {
+    fn parse_fn_tail(&mut self, head: FnHead) -> Result<FnDecl, String> {
+        let FnHead {
+            is_pub,
+            span,
+            name,
+            type_params,
+            params,
+            ret_ty,
+            ret_refinement,
+        } = head;
         let mut effects = Vec::new();
         let mut requires = Vec::new();
         let mut ensures = Vec::new();
@@ -1969,15 +1979,15 @@ impl Parser {
             } else {
                 format!("{}__m_{}", target_mangle, mname)
             };
-            let mut f = self.parse_fn_tail(
+            let mut f = self.parse_fn_tail(FnHead {
                 is_pub,
-                fn_tok.span,
-                mangled.clone(),
-                combined_tps,
+                span: fn_tok.span,
+                name: mangled.clone(),
+                type_params: combined_tps,
                 params,
                 ret_ty,
                 ret_refinement,
-            )?;
+            })?;
             f.ret_ownership = ret_ownership;
             f.type_bounds = combined_bounds;
             let specialized_target = matches!(&target_ty, Type::Generic { args, .. } if !args.is_empty() && !args_are_distinct_tps(args, &impl_type_params));
@@ -2106,15 +2116,15 @@ impl Parser {
                 ));
             }
             self.pos = after_effects;
-            let mut f = self.parse_fn_tail(
+            let mut f = self.parse_fn_tail(FnHead {
                 is_pub,
                 span,
                 name,
-                Vec::new(),
+                type_params: Vec::new(),
                 params,
                 ret_ty,
                 ret_refinement,
-            )?;
+            })?;
             f.is_extern_c = true;
             functions.push(f);
             return Ok(());
@@ -3539,10 +3549,10 @@ fn block_always_diverges(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            StmtKind::Match { arms, .. } if !arms.is_empty() => {
-                if arms.iter().all(|a| block_always_diverges(&a.body)) {
-                    return true;
-                }
+            StmtKind::Match { arms, .. }
+                if !arms.is_empty() && arms.iter().all(|a| block_always_diverges(&a.body)) =>
+            {
+                return true;
             }
             _ => {}
         }

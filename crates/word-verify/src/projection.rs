@@ -424,7 +424,7 @@ impl<'a> Verifier<'a> {
         }
         found.dedup();
         for (code, span, message) in found {
-            self.emit_fn_diag(f, code, &span, message, None, None, "borrows are second-class: use them in place".to_string());
+            self.emit_fn_diag(f, code, &span, message, None, "borrows are second-class: use them in place".to_string());
         }
     }
 }

@@ -1331,7 +1331,7 @@ impl TypeLayouts {
     }
 }
 
-pub fn flatten_field_access<'a>(mut expr: &'a Expr) -> (&'a Expr, Vec<String>) {
+pub fn flatten_field_access(mut expr: &Expr) -> (&Expr, Vec<String>) {
     let mut fields = Vec::new();
     while let ExprKind::FieldAccess(inner, fname) = &expr.kind {
         fields.push(fname.clone());

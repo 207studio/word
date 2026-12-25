@@ -1,7 +1,11 @@
+use crate::struct_ssa::StructTy;
+use crate::struct_ssa::Scrutinee;
+use crate::smt_bridge::Obligation;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 use std::rc::Rc;
+use crate::confirm::Term;
 use crate::borrow;
 use crate::old::{bind_old, rewrite_old};
 use crate::cap::fn_canonical_key;
@@ -15,6 +19,7 @@ impl<'a> Verifier<'a> {
     pub(crate) fn verify_fn(&mut self, f: &FnDecl) -> (usize, usize, usize) {
         self.ensure_consts_evaluated();
         self.defaults.clear();
+        self.unmodeled_assumption = false;
 
         // Per-crate capability budget check on every declared effect of `f`.
         for eff in &f.effects {
@@ -81,7 +86,6 @@ impl<'a> Verifier<'a> {
                                 &p.span,
                                 format!("unknown state '{}' for resource '{}'", state, name),
                                 None,
-                                None,
                                 format!("use a declared state of resource {}", name),
                             );
                         }
@@ -91,7 +95,6 @@ impl<'a> Verifier<'a> {
                             "E_RESOURCE_UNKNOWN",
                             &p.span,
                             format!("undeclared resource '{}'", name),
-                            None,
                             None,
                             format!("declare `resource {} [{}]` at top level", name, state),
                         );
@@ -153,7 +156,6 @@ impl<'a> Verifier<'a> {
                     f.name
                 ),
                 Some("entry preconditions and parameter refinements must be satisfiable".to_string()),
-                None,
                 "relax contradictory `req` or parameter refinement constraints".to_string(),
             );
         }
@@ -174,7 +176,6 @@ impl<'a> Verifier<'a> {
                     f.name
                 ),
                 Some("totality: dec >= 0 && dec' < dec".to_string()),
-                None,
                 "add `dec <non-negative decreasing expression>` on the function or declare `eff { diverge }`".to_string(),
             );
         }
@@ -186,14 +187,16 @@ impl<'a> Verifier<'a> {
                     f,
                     &mut st,
                     &non_neg,
-                    "E_FN_DEC_NEG",
-                    &format!(
-                        "function termination measure `{}` may be negative on entry",
-                        dec_expr.to_source()
-                    ),
-                    Some(format!("{} >= 0", dec_expr.to_source())),
-                    &dec_expr.span,
-                    "strengthen `req` preconditions to prove termination measure >= 0",
+                    Obligation {
+                        code: "E_FN_DEC_NEG",
+                        msg: &format!(
+                            "function termination measure `{}` may be negative on entry",
+                            dec_expr.to_source()
+                        ),
+                        violated: Some(format!("{} >= 0", dec_expr.to_source())),
+                        span: &dec_expr.span,
+                        hint: "strengthen `req` preconditions to prove termination measure >= 0",
+                    },
                 );
                 st.fn_dec_entry = Some(dec_lin);
             } else {
@@ -211,7 +214,6 @@ impl<'a> Verifier<'a> {
                     "E_MISSING_RETURN",
                     &f.span,
                     format!("function '{}' can exit without returning {}", f.name, fn_ret_ty.display()),
-                    None,
                     None,
                     "add an explicit `ret <expr>` along every control-flow path".to_string(),
                 );
@@ -232,13 +234,13 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn push_undecidable(&mut self, f: &FnDecl, e: &Expr) {
+        self.unmodeled_assumption = true;
         self.emit_fn_diag(
             f,
             "E_CONTRACT_UNDECIDABLE",
             &e.span,
             format!("contract expression `{}` is outside decidable QF_LIA fragment", e.to_source()),
             Some(e.to_source()),
-            None,
             "express contract using linear arithmetic, comparisons, and boolean logic".to_string(),
         );
     }
@@ -331,7 +333,6 @@ impl<'a> Verifier<'a> {
                                 n, exp_n
                             ),
                             None,
-                            None,
                             format!("use `[{}; {}]` to match declared length", val_e.to_source(), exp_n),
                         );
                     }
@@ -347,7 +348,6 @@ impl<'a> Verifier<'a> {
                                     "array repeat length `{}` ({}) does not match expected length {}",
                                     cname, n, exp_n
                                 ),
-                                None,
                                 None,
                                 format!("match array repeat length with declared length {}", exp_n),
                             );
@@ -383,7 +383,7 @@ impl<'a> Verifier<'a> {
             st.slice_len_keys.insert(len_key);
             st.assume_slice_len_range(&len_ssa);
             if let Some(ref slen) = val_info.slice_len {
-                st.path_conds.push(Formula::eq(LinExpr::var(&len_ssa), slen.clone()));
+                st.equate(&len_ssa, slen.clone());
             }
             bound_len_ssa = Some(len_ssa);
 
@@ -480,7 +480,7 @@ impl<'a> Verifier<'a> {
                 self.bind_struct_value_ssa(f, st, name, sname, value, &val_info);
             }
             Type::Generic { name: sname, args } if self.structs.contains_key(sname) => {
-                self.bind_struct_value_ssa_generic(f, st, name, sname, args, value, &val_info);
+                self.bind_struct_value_ssa_generic(f, st, name, StructTy { name: sname, args }, value, &val_info);
             }
             _ => {}
         }
@@ -500,11 +500,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &goal,
-                        "E_REFINEMENT_FAIL",
-                        &format!("refinement `{}` for `{}` not proven", ref_expr.to_source(), name),
-                        Some(ref_expr.to_source()),
-                        span,
-                        &format!("strengthen preconditions or guard value assigned to `{}`", name),
+                        Obligation {
+                            code: "E_REFINEMENT_FAIL",
+                            msg: &format!("refinement `{}` for `{}` not proven", ref_expr.to_source(), name),
+                            violated: Some(ref_expr.to_source()),
+                            span,
+                            hint: &format!("strengthen preconditions or guard value assigned to `{}`", name),
+                        },
                     );
                     st.path_conds.push(goal);
                 }
@@ -525,7 +527,6 @@ impl<'a> Verifier<'a> {
                                 span,
                                 format!("cannot move `view` linear result '{}' into `own` binding '{}'", src_r, name),
                                 Some(format!("own {}", name)),
-                                None,
                                 format!("bind '{}' from an `own` {}", name, ename),
                             );
                         }
@@ -549,7 +550,6 @@ impl<'a> Verifier<'a> {
                             name, old_r, old_s
                         ),
                         Some(format!("linear resource {} consumed before shadowing", name)),
-                        None,
                         format!("consume `{}` before rebinding `{}`", name, name),
                     );
                 }
@@ -569,7 +569,6 @@ impl<'a> Verifier<'a> {
                             span,
                             format!("expected {}@{}, got {}@{}", rname, state, nr, ns),
                             Some(format!("{}@{}", rname, state)),
-                            None,
                             format!("construct `new {}@{}` or update annotation", rname, state),
                         );
                     }
@@ -597,7 +596,6 @@ impl<'a> Verifier<'a> {
                                 span,
                                 format!("cannot move `view` resource '{}' into `own` binding '{}'", src_r, name),
                                 Some(format!("own {}", name)),
-                                None,
                                 format!("bind '{}' as `view` or pass an `own` resource", name),
                             );
                         }
@@ -608,7 +606,6 @@ impl<'a> Verifier<'a> {
                                 span,
                                 format!("expected {}@{}, got {}@{}", rname, state, sr, ss),
                                 Some(format!("{}@{}", rname, state)),
-                                None,
                                 format!("transition `{}` to `{}` first", src_r, state),
                             );
                         }
@@ -637,7 +634,6 @@ impl<'a> Verifier<'a> {
                         name, old_r, old_s
                     ),
                     Some(format!("linear resource {} consumed before shadowing", name)),
-                    None,
                     format!("consume `{}` before rebinding `{}`", name, name),
                 );
             }
@@ -658,7 +654,6 @@ impl<'a> Verifier<'a> {
                         name, old_r, old_s
                     ),
                     Some(format!("linear resource {} consumed before shadowing", name)),
-                    None,
                     format!("consume `{}` before rebinding `{}`", name, name),
                 );
                 st.linear_state.remove(name);
@@ -706,11 +701,13 @@ impl<'a> Verifier<'a> {
                                 f,
                                 st,
                                 &inv_form,
-                                "E_LOOP_INV_BREAK",
-                                &format!("loop invariant `{}` violated on `break` exit path", inv.to_source()),
-                                Some(inv.to_source()),
-                                &stmt.span,
-                                "restore loop invariant before `break` or weaken `inv` to hold on break exits",
+                                Obligation {
+                                    code: "E_LOOP_INV_BREAK",
+                                    msg: &format!("loop invariant `{}` violated on `break` exit path", inv.to_source()),
+                                    violated: Some(inv.to_source()),
+                                    span: &stmt.span,
+                                    hint: "restore loop invariant before `break` or weaken `inv` to hold on break exits",
+                                },
                             );
                         }
                     }
@@ -739,7 +736,6 @@ impl<'a> Verifier<'a> {
                                 e.to_source()
                             ),
                             Some(format!("linear value `{}` consumed or matched", ty.display())),
-                            None,
                             "bind with `let` or `match` the Result enum and close the handle".to_string(),
                         );
                     }
@@ -785,7 +781,6 @@ impl<'a> Verifier<'a> {
                             &scrutinee.span,
                             format!("cannot match-consume borrowed `view` linear result '{}'", vname),
                             Some(format!("own {}", rname)),
-                            None,
                             format!("match an `own {}` value", rname),
                         );
                     }
@@ -858,11 +853,13 @@ impl<'a> Verifier<'a> {
                                     &mut arm_st,
                                     bname,
                                     &pty,
-                                    scr_is_view,
-                                    &scr_buf_origins,
-                                    scr_is_freed_slice,
-                                    scr_info.is_stack_slice,
-                                scr_info.lin.as_ref(),
+                                    Scrutinee {
+                                        is_view: scr_is_view,
+                                        buf_origins: &scr_buf_origins,
+                                        is_freed_slice: scr_is_freed_slice,
+                                        is_stack_slice: scr_info.is_stack_slice,
+                                        value: scr_info.lin.as_ref(),
+                                    },
                             );
                             } else {
                                 self.emit_fn_diag(
@@ -873,7 +870,6 @@ impl<'a> Verifier<'a> {
                                         "enum variant `{}::{}` has no payload to bind to `{}`",
                                         enum_name, variant, bname
                                     ),
-                                    None,
                                     None,
                                     format!(
                                         "remove payload binding `({})` from pattern `{}::{}`",
@@ -896,7 +892,6 @@ impl<'a> Verifier<'a> {
                                         variant
                                     ),
                                     Some(format!("bind and consume `{}`", pty.display())),
-                                    None,
                                     format!("bind `{}::{}(h)` and close/consume `h`", enum_name, variant),
                                 );
                             }
@@ -907,7 +902,6 @@ impl<'a> Verifier<'a> {
                             "E_UNKNOWN_VARIANT",
                             &pat.span,
                             format!("unknown enum variant `{}::{}` in match pattern", enum_name, variant),
-                            None,
                             None,
                             format!("check declared variants of enum `{}`", enum_name),
                         );
@@ -922,7 +916,6 @@ impl<'a> Verifier<'a> {
                             pat.to_source(),
                             bname
                         ),
-                        None,
                         None,
                         "bind payloads only on payload-carrying enum variant patterns".to_string(),
                     );
@@ -945,12 +938,16 @@ impl<'a> Verifier<'a> {
                                 arm_st.path_conds.push(no);
                                 neg_pats.push(yes);
                             }
+                        } else {
+                            self.unmodeled_assumption = true;
                         }
                     }
                 } else if let (Some(ref sl), Some(pl)) = (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new())) {
                     let eq_f = Formula::eq(sl.clone(), pl);
                     arm_st.path_conds.push(eq_f.clone());
-                    neg_pats.push(Formula::not(eq_f));
+                    neg_pats.push(Formula::negation(eq_f));
+                } else {
+                    self.unmodeled_assumption = true;
                 }
             } else {
                 has_wildcard = true;
@@ -961,7 +958,6 @@ impl<'a> Verifier<'a> {
                         &stmt.span,
                         "linear resource leak: wildcard `_` arm would discard an unhandled linear `Ok` handle".to_string(),
                         Some("explicitly match `Ok(h)` and close `h`".to_string()),
-                        None,
                         "match `Ok(h)` explicitly before `_` and close `h`".to_string(),
                     );
                 }
@@ -977,7 +973,6 @@ impl<'a> Verifier<'a> {
                         name,
                         resolved_ty.display()
                     ),
-                    None,
                     None,
                     format!("end every non-diverging match arm with a value of type `{}`", resolved_ty.display()),
                 );
@@ -1021,7 +1016,6 @@ impl<'a> Verifier<'a> {
                                 name,
                                 resolved_ty.display()
                             ),
-                            None,
                             None,
                             format!("end the match arm with a `{}` expression or `ret`/`break`", resolved_ty.display()),
                         );
@@ -1073,7 +1067,6 @@ impl<'a> Verifier<'a> {
                                 missing.join(", ")
                             ),
                             Some(format!("exhaustive match over {}", ename)),
-                            None,
                             format!("add arms for {} or a wildcard `_ => ...` arm", missing.join(", ")),
                         );
                     }
@@ -1091,7 +1084,6 @@ impl<'a> Verifier<'a> {
                     name
                 ),
                 Some("exhaustive match expression".to_string()),
-                None,
                 "add a wildcard `_ => ...` arm to guarantee initialization".to_string(),
             );
         }
@@ -1133,7 +1125,6 @@ impl<'a> Verifier<'a> {
                                     k, s1, s2
                                 ),
                                 Some(format!("linear state agreement for {}", k)),
-                                None,
                                 format!("ensure all non-returning match arms leave '{}' in the same state", k),
                             );
                         }
@@ -1177,12 +1168,14 @@ impl<'a> Verifier<'a> {
                 }
             }
 
+            let guards = arm_guards(&surviving_arms, pre_path_len);
             let mut merged_pairs: Vec<(String, String)> = Vec::with_capacity(to_merge.len());
             for var in to_merge {
                 let merged = st.fresh(&var);
                 st.bind_ssa(var.clone(), merged.clone());
                 merge_buf_cap(st, &surviving_arms.iter().collect::<Vec<_>>(), &var);
                 self.assume_range_for_ssa_key(st, &var, &merged);
+                st.define(&merged, joined_value(&guards, &surviving_arms, &var));
                 merged_pairs.push((var, merged));
             }
 
@@ -1245,7 +1238,6 @@ impl<'a> Verifier<'a> {
                         name, old_r, old_s
                     ),
                     Some(format!("linear resource {} consumed before assignment", name)),
-                    None,
                     format!("consume `{}` before reassigning it", name),
                 );
             }
@@ -1266,7 +1258,6 @@ impl<'a> Verifier<'a> {
                                 src, name
                             ),
                             Some(format!("own {}", name)),
-                            None,
                             format!("assign an `own` resource to '{}'", name),
                         );
                     }
@@ -1349,7 +1340,7 @@ impl<'a> Verifier<'a> {
                 st.slice_len_keys.insert(len_key);
                 st.assume_slice_len_range(&len_ssa);
                 if let Some(ref slen) = val_info.slice_len {
-                    st.path_conds.push(Formula::eq(LinExpr::var(&len_ssa), slen.clone()));
+                    st.equate(&len_ssa, slen.clone());
                 }
                 if !val_info.buf_origins.is_empty() {
                     st.slice_buf_origin
@@ -1390,7 +1381,7 @@ impl<'a> Verifier<'a> {
                 }
             }
             Some(Type::Generic { name: sname, args }) if self.structs.contains_key(sname) => {
-                self.bind_struct_value_ssa_generic(f, st, name, sname, args, value, &val_info);
+                self.bind_struct_value_ssa_generic(f, st, name, StructTy { name: sname, args }, value, &val_info);
                 let mut embedded = BTreeSet::new();
                 crate::summary::collect_embedded_array_aliases(value, &st.array_slice_aliases, &mut embedded);
                 for r in embedded {
@@ -1508,7 +1499,6 @@ impl<'a> Verifier<'a> {
                 &stmt.span,
                 format!("cannot mutate field `{}` through read-only `view` borrow", full_path),
                 Some(format!("view {}", target)),
-                None,
                 format!("remove `view` from parameter `{}` to allow field mutation", target),
             );
         }
@@ -1530,7 +1520,6 @@ impl<'a> Verifier<'a> {
                                     &stmt.span,
                                     format!("struct `{}` has no field `{}` in assignment `{}`", sname, fld, full_path),
                                     None,
-                                    None,
                                     format!("check declared fields of struct `{}`", sname),
                                 );
                                 ok = false;
@@ -1542,7 +1531,6 @@ impl<'a> Verifier<'a> {
                                 "E_UNKNOWN_STRUCT",
                                 &stmt.span,
                                 format!("unknown struct `{}` in field assignment `{}`", sname, full_path),
-                                None,
                                 None,
                                 format!("declare `struct {}` before mutating its fields", sname),
                             );
@@ -1561,7 +1549,6 @@ impl<'a> Verifier<'a> {
                                     &stmt.span,
                                     format!("struct `{}` has no field `{}` in assignment `{}`", name, fld, full_path),
                                     None,
-                                    None,
                                     format!("check declared fields of struct `{}`", name),
                                 );
                                 ok = false;
@@ -1578,7 +1565,6 @@ impl<'a> Verifier<'a> {
                             "E_UNKNOWN_FIELD",
                             &stmt.span,
                             format!("cannot access field `{}` on non-struct type `{}` in `{}`", fld, other.display(), full_path),
-                            None,
                             None,
                             format!("ensure `{}` has a struct type with field `{}`", target, fld),
                         );
@@ -1614,7 +1600,6 @@ impl<'a> Verifier<'a> {
                         &stmt.span,
                         format!("cannot assign value of type `{}` to field `{}` of type `{}`", vty.display(), full_path, fty.display()),
                         None,
-                        None,
                         format!("assign a value of type `{}` to `{}`", fty.display(), full_path),
                     );
                 }
@@ -1636,7 +1621,7 @@ impl<'a> Verifier<'a> {
                 st.slice_len_keys.insert(len_key);
                 st.assume_slice_len_range(&len_ssa);
                 if let Some(ref slen) = val_info.slice_len {
-                    st.path_conds.push(Formula::eq(LinExpr::var(&len_ssa), slen.clone()));
+                    st.equate(&len_ssa, slen.clone());
                 }
                 if val_info.is_view {
                     st.view_fields.insert(full_path.clone());
@@ -1664,7 +1649,7 @@ impl<'a> Verifier<'a> {
                 self.bind_struct_value_ssa(f, st, &full_path, sub_sname, value, &val_info);
             }
             Some(Type::Generic { name: sub_sname, args }) if self.structs.contains_key(sub_sname) => {
-                self.bind_struct_value_ssa_generic(f, st, &full_path, sub_sname, args, value, &val_info);
+                self.bind_struct_value_ssa_generic(f, st, &full_path, StructTy { name: sub_sname, args }, value, &val_info);
             }
             Some(Type::Enum(ename)) => {
                 self.assume_enum_range(st, &ssa, ename);
@@ -1757,6 +1742,7 @@ impl<'a> Verifier<'a> {
         let StmtKind::IndexAssign { array, index, value } = &stmt.kind else {
             return false;
         };
+        st.terms.borrow_mut().disturb(array);
         let idx_info = self.verify_expr_info(f, index, st);
         self.require_numeric(f, &idx_info, index);
         let arr_ty = st.var_types.get(array).cloned();
@@ -1771,7 +1757,6 @@ impl<'a> Verifier<'a> {
                 &stmt.span,
                 format!("cannot mutate element `{}[{}]` through read-only `view` borrow", array, index.to_source()),
                 Some(format!("view {}", array)),
-                None,
                 format!("remove `view` from `{}` to allow indexed mutation", array),
             );
         }
@@ -1786,11 +1771,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &bounds_goal,
-                        "E_BOUNDS_UNPROVEN",
-                        &format!("array write `{}[{}]` out-of-bounds (len = {})", array, index.to_source(), n),
-                        Some(format!("0 <= {} < {}", index.to_source(), n)),
-                        &stmt.span,
-                        &format!("prove `0 <= {} && {} < {}` via `req`, `inv`, or `if` guard", index.to_source(), index.to_source(), n),
+                        Obligation {
+                            code: "E_BOUNDS_UNPROVEN",
+                            msg: &format!("array write `{}[{}]` out-of-bounds (len = {})", array, index.to_source(), n),
+                            violated: Some(format!("0 <= {} < {}", index.to_source(), n)),
+                            span: &stmt.span,
+                            hint: &format!("prove `0 <= {} && {} < {}` via `req`, `inv`, or `if` guard", index.to_source(), index.to_source(), n),
+                        },
                     ) {
                         st.eliminated_bounds_checks += 1;
                     }
@@ -1801,7 +1788,6 @@ impl<'a> Verifier<'a> {
                         &stmt.span,
                         format!("non-linear array write index `{}` cannot be proven in bounds [0, {})", index.to_source(), n),
                         Some(format!("0 <= {} < {}", index.to_source(), n)),
-                        None,
                         "mask or guard index with a decidable linear bound".to_string(),
                     );
                 }
@@ -1843,7 +1829,6 @@ impl<'a> Verifier<'a> {
                             array
                         ),
                         Some(format!("backing buffer of `{}` live", array)),
-                        None,
                         format!("do not write to `{}` after freeing its backing buffer", array),
                     );
                 }
@@ -1858,11 +1843,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &bounds_goal,
-                        "E_SLICE_BOUNDS",
-                        &format!("slice write `{}[{}]` out of bounds (must prove `0 <= idx && idx < {}.len`)", array, index.to_source(), array),
-                        Some(format!("0 <= {} && {} < {}.len", index.to_source(), index.to_source(), array)),
-                        &stmt.span,
-                        &format!("guard `if {0} >= 0 && {0} < {1}.len` or iterate with `for {0} in 0..{1}.len`", index.to_source(), array),
+                        Obligation {
+                            code: "E_SLICE_BOUNDS",
+                            msg: &format!("slice write `{}[{}]` out of bounds (must prove `0 <= idx && idx < {}.len`)", array, index.to_source(), array),
+                            violated: Some(format!("0 <= {} && {} < {}.len", index.to_source(), index.to_source(), array)),
+                            span: &stmt.span,
+                            hint: &format!("guard `if {0} >= 0 && {0} < {1}.len` or iterate with `for {0} in 0..{1}.len`", index.to_source(), array),
+                        },
                     ) {
                         st.eliminated_bounds_checks += 1;
                     }
@@ -1873,7 +1860,6 @@ impl<'a> Verifier<'a> {
                         &stmt.span,
                         format!("non-linear slice write index `{}` cannot be proven in [0, {}.len)", index.to_source(), array),
                         Some(format!("0 <= {} && {} < {}.len", index.to_source(), index.to_source(), array)),
-                        None,
                         format!("guard index with `0 <= idx && idx < {}.len`", array),
                     );
                 }
@@ -1942,7 +1928,7 @@ impl<'a> Verifier<'a> {
 
         if then_ret && else_ret {
             st.break_states.extend(new_breaks);
-            return true;
+            true
         } else if then_ret && !else_ret {
             let obs = st.proven_obligations;
             let bnds = st.eliminated_bounds_checks;
@@ -1953,7 +1939,7 @@ impl<'a> Verifier<'a> {
             st.eliminated_div_checks = divs;
             st.break_states.truncate(pre_breaks);
             st.break_states.extend(new_breaks);
-            return false;
+            false
         } else if !then_ret && else_ret {
             let obs = st.proven_obligations;
             let bnds = st.eliminated_bounds_checks;
@@ -1964,7 +1950,7 @@ impl<'a> Verifier<'a> {
             st.eliminated_div_checks = divs;
             st.break_states.truncate(pre_breaks);
             st.break_states.extend(new_breaks);
-            return false;
+            false
         } else {
             for (k, (_, _, t_stat)) in &then_st.linear_state {
                 if st.linear_state.contains_key(k) {
@@ -1979,7 +1965,6 @@ impl<'a> Verifier<'a> {
                                     k, t_stat, e_stat
                                 ),
                                 Some(format!("linear state agreement for {}", k)),
-                                None,
                                 format!("ensure both branches leave '{}' in the same state or consumed", k),
                             );
                         }
@@ -2034,9 +2019,22 @@ impl<'a> Verifier<'a> {
                 st.bind_ssa(var.clone(), merged.clone());
                 merge_buf_cap(st, &[&then_st, &else_st], &var);
                 self.assume_range_for_ssa_key(st, &var, &merged);
+                if let (Some(cf), Some(ef)) = (&cond_form, &else_form) {
+                    let arms = vec![
+                        (Rc::new(cf.clone()), LinExpr::var(&t_ssa)),
+                        (Rc::new(ef.clone()), LinExpr::var(&e_ssa)),
+                    ];
+                    st.define(&merged, Term::Branch(arms));
+                }
                 merged_pairs.push((merged, t_ssa, e_ssa));
             }
-            if !merged_pairs.is_empty() && or_count < 8 && then_new <= 64 && else_new <= 64 {
+            let joined = or_count < 8 && then_new <= 64 && else_new <= 64;
+            let inner_or = |branch: &VerifyState| {
+                branch.path_conds.iter().skip(pre_path_len).any(|f| matches!(f, Formula::Or(_)))
+            };
+            self.unmodeled_assumption |=
+                !merged_pairs.is_empty() && (!joined || (or_count >= 4 && (inner_or(&then_st) || inner_or(&else_st))));
+            if !merged_pairs.is_empty() && joined {
                 let mut then_branch = Vec::new();
                 for (merged, t_ssa, _) in &merged_pairs {
                     then_branch.push(Formula::eq(LinExpr::var(merged), LinExpr::var(t_ssa)));
@@ -2108,7 +2106,6 @@ impl<'a> Verifier<'a> {
                             &scrutinee.span,
                             format!("cannot match-consume borrowed `view` linear result '{}'", vname),
                             Some(format!("own {}", rname)),
-                            None,
                             format!("match an `own {}` value", rname),
                         );
                     }
@@ -2179,11 +2176,13 @@ impl<'a> Verifier<'a> {
                                     &mut arm_st,
                                     bname,
                                     &pty,
-                                    scr_is_view,
-                                    &scr_buf_origins,
-                                    scr_is_freed_slice,
-                                    scr_info.is_stack_slice,
-                                scr_info.lin.as_ref(),
+                                    Scrutinee {
+                                        is_view: scr_is_view,
+                                        buf_origins: &scr_buf_origins,
+                                        is_freed_slice: scr_is_freed_slice,
+                                        is_stack_slice: scr_info.is_stack_slice,
+                                        value: scr_info.lin.as_ref(),
+                                    },
                             );
                             } else {
                                 self.emit_fn_diag(
@@ -2194,7 +2193,6 @@ impl<'a> Verifier<'a> {
                                         "enum variant `{}::{}` has no payload to bind to `{}`",
                                         enum_name, variant, bname
                                     ),
-                                    None,
                                     None,
                                     format!(
                                         "remove payload binding `({})` from pattern `{}::{}`",
@@ -2217,7 +2215,6 @@ impl<'a> Verifier<'a> {
                                         variant
                                     ),
                                     Some(format!("bind and consume `{}`", pty.display())),
-                                    None,
                                     format!("bind `{}::{}(h)` and close/consume `h`", enum_name, variant),
                                 );
                             }
@@ -2228,7 +2225,6 @@ impl<'a> Verifier<'a> {
                             "E_UNKNOWN_VARIANT",
                             &pat.span,
                             format!("unknown enum variant `{}::{}` in match pattern", enum_name, variant),
-                            None,
                             None,
                             format!("check declared variants of enum `{}`", enum_name),
                         );
@@ -2243,7 +2239,6 @@ impl<'a> Verifier<'a> {
                             pat.to_source(),
                             bname
                         ),
-                        None,
                         None,
                         "bind payloads only on payload-carrying enum variant patterns".to_string(),
                     );
@@ -2266,12 +2261,16 @@ impl<'a> Verifier<'a> {
                                 arm_st.path_conds.push(no);
                                 neg_pats.push(yes);
                             }
+                        } else {
+                            self.unmodeled_assumption = true;
                         }
                     }
                 } else if let (Some(ref sl), Some(pl)) = (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new())) {
                     let eq_f = Formula::eq(sl.clone(), pl);
                     arm_st.path_conds.push(eq_f.clone());
-                    neg_pats.push(Formula::not(eq_f));
+                    neg_pats.push(Formula::negation(eq_f));
+                } else {
+                    self.unmodeled_assumption = true;
                 }
             } else {
                 has_wildcard = true;
@@ -2282,7 +2281,6 @@ impl<'a> Verifier<'a> {
                         &stmt.span,
                         "linear resource leak: wildcard `_` arm would discard an unhandled linear `Ok` handle".to_string(),
                         Some("explicitly match `Ok(h)` and close `h`".to_string()),
-                        None,
                         "match `Ok(h)` explicitly before `_` and close `h`".to_string(),
                     );
                 }
@@ -2326,7 +2324,6 @@ impl<'a> Verifier<'a> {
                                 missing.join(", ")
                             ),
                             Some(format!("exhaustive match over {}", ename)),
-                            None,
                             format!("add arms for {} or a wildcard `_ => ...` arm", missing.join(", ")),
                         );
                     }
@@ -2365,7 +2362,6 @@ impl<'a> Verifier<'a> {
                                     k, s1, s2
                                 ),
                                 Some(format!("linear state agreement for {}", k)),
-                                None,
                                 format!("ensure all non-returning match arms leave '{}' in the same state", k),
                             );
                         }
@@ -2400,12 +2396,14 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
+            let guards = arm_guards(&surviving_arms, pre_path_len);
             let mut merged_pairs: Vec<(String, String)> = Vec::with_capacity(modified.len());
             for var in modified {
                 let merged = st.fresh(&var);
                 st.bind_ssa(var.clone(), merged.clone());
                 merge_buf_cap(st, &surviving_arms.iter().collect::<Vec<_>>(), &var);
                 self.assume_range_for_ssa_key(st, &var, &merged);
+                st.define(&merged, joined_value(&guards, &surviving_arms, &var));
                 merged_pairs.push((var, merged));
             }
             if surviving_arms.len() <= 8 && !merged_pairs.is_empty() {
@@ -2499,11 +2497,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &inv_form,
-                        "E_LOOP_INV_ENTRY",
-                        &format!("loop invariant `{}` does not hold on entry", inv.to_source()),
-                        Some(inv.to_source()),
-                        &stmt.span,
-                        "initialize loop variables before the loop to satisfy `inv`",
+                        Obligation {
+                            code: "E_LOOP_INV_ENTRY",
+                            msg: &format!("loop invariant `{}` does not hold on entry", inv.to_source()),
+                            violated: Some(inv.to_source()),
+                            span: &stmt.span,
+                            hint: "initialize loop variables before the loop to satisfy `inv`",
+                        },
                     );
                 }
                 None => self.push_undecidable(f, inv),
@@ -2520,7 +2520,6 @@ impl<'a> Verifier<'a> {
                 &stmt.span,
                 "while loop missing termination variant `dec <expr>` (totality required)".to_string(),
                 Some("totality: dec >= 0 && dec' < dec".to_string()),
-                None,
                 "add `dec <non-negative decreasing expression>` (e.g. `dec n - i`) or declare `eff { diverge }`".to_string(),
             );
         }
@@ -2574,11 +2573,13 @@ impl<'a> Verifier<'a> {
                     f,
                     &mut body_st,
                     &non_neg,
-                    "E_LOOP_DEC_NEG",
-                    &format!("termination measure `{}` may be negative inside loop", d.to_source()),
-                    Some(format!("{} >= 0", d.to_source())),
-                    &d.span,
-                    "strengthen loop invariant `inv` to prove termination measure >= 0",
+                    Obligation {
+                        code: "E_LOOP_DEC_NEG",
+                        msg: &format!("termination measure `{}` may be negative inside loop", d.to_source()),
+                        violated: Some(format!("{} >= 0", d.to_source())),
+                        span: &d.span,
+                        hint: "strengthen loop invariant `inv` to prove termination measure >= 0",
+                    },
                 );
             } else {
                 self.push_undecidable(f, d);
@@ -2617,7 +2618,6 @@ impl<'a> Verifier<'a> {
                                 k, pre_stat, post_stat
                             ),
                             Some(format!("loop preserves linear state of {}", k)),
-                            None,
                             format!("do not consume/transition outer resource '{}' inside a loop, or create/consume it locally per iteration", k),
                         );
                     }
@@ -2631,11 +2631,13 @@ impl<'a> Verifier<'a> {
                         f,
                         &mut body_st,
                         &inv_form,
-                        "E_LOOP_INV_PRESERVE",
-                        &format!("loop invariant `{}` not preserved by loop body", inv.to_source()),
-                        Some(inv.to_source()),
-                        &inv.span,
-                        "adjust loop body updates or strengthen `inv`",
+                        Obligation {
+                            code: "E_LOOP_INV_PRESERVE",
+                            msg: &format!("loop invariant `{}` not preserved by loop body", inv.to_source()),
+                            violated: Some(inv.to_source()),
+                            span: &inv.span,
+                            hint: "adjust loop body updates or strengthen `inv`",
+                        },
                     );
                 }
             }
@@ -2650,11 +2652,13 @@ impl<'a> Verifier<'a> {
                         f,
                         &mut body_st,
                         &dec_goal,
-                        "E_LOOP_NO_PROGRESS",
-                        &format!("termination measure `{}` does not strictly decrease (risk of infinite loop)", d_expr.to_source()),
-                        Some(format!("{0}' < {0} && {0}' >= 0", d_expr.to_source())),
-                        &d_expr.span,
-                        "ensure loop body makes strict progress toward exit condition",
+                        Obligation {
+                            code: "E_LOOP_NO_PROGRESS",
+                            msg: &format!("termination measure `{}` does not strictly decrease (risk of infinite loop)", d_expr.to_source()),
+                            violated: Some(format!("{0}' < {0} && {0}' >= 0", d_expr.to_source())),
+                            span: &d_expr.span,
+                            hint: "ensure loop body makes strict progress toward exit condition",
+                        },
                     );
                 }
             }
@@ -2671,7 +2675,6 @@ impl<'a> Verifier<'a> {
                                 &stmt.span,
                                 format!("linear resource leak on `break`: `{}: {}@{}` was not consumed before breaking", var, rname, cur_s),
                                 Some(format!("linear resource {} consumed before break", var)),
-                                None,
                                 format!("consume `{}` before `break`", var),
                             );
                         }
@@ -2684,7 +2687,6 @@ impl<'a> Verifier<'a> {
                             &stmt.span,
                             format!("outer linear resource '{}' changed state before `break` ({:?} -> {:?})", var, pre_stat, status),
                             Some(format!("loop preserves linear state of {}", var)),
-                            None,
                             format!("preserve outer resource '{}' state across loop breaks", var),
                         );
                     }
@@ -2816,10 +2818,10 @@ impl<'a> Verifier<'a> {
                 st.path_conds.push(inv_form);
             }
         }
-        if !stmts_contain_break(body) {
-            if let Some(exited) = self.loop_exit_fact(f, cond, st) {
-                st.path_conds.push(exited);
-            }
+        let exit_fact = if stmts_contain_break(body) { None } else { self.loop_exit_fact(f, cond, st) };
+        match exit_fact {
+            Some(exited) => st.path_conds.push(exited),
+            None => self.unmodeled_assumption = true,
         }
         false
     }
@@ -2859,7 +2861,6 @@ impl<'a> Verifier<'a> {
                     expr.to_source()
                 ),
                 Some("returned value does not reference local stack memory".to_string()),
-                None,
                 "return a fixed array by value, write into a caller-provided slice, or use heap allocation".to_string(),
             );
         }
@@ -2874,7 +2875,6 @@ impl<'a> Verifier<'a> {
                             &stmt.span,
                             format!("cannot transfer ownership of `view` resource '{}'", v),
                             Some(format!("own {}@{}", exp_r, exp_s)),
-                            None,
                             format!("change '{}' to `own`", v),
                         );
                     }
@@ -2890,7 +2890,6 @@ impl<'a> Verifier<'a> {
                                         v, rname, cur_s, exp_r, exp_s
                                     ),
                                     Some(format!("ret: {}@{}", exp_r, exp_s)),
-                                    None,
                                     format!("add `transition {} -> {}` before returning", v, exp_s),
                                 );
                             }
@@ -2902,7 +2901,6 @@ impl<'a> Verifier<'a> {
                                 &stmt.span,
                                 format!("cannot return resource '{}' already consumed at line {}", v, line),
                                 Some(format!("{} live", v)),
-                                None,
                                 format!("do not consume '{}' before returning it", v),
                             );
                         }
@@ -2918,7 +2916,6 @@ impl<'a> Verifier<'a> {
                             &stmt.span,
                             format!("cannot transfer ownership of `view` linear result '{}'", v),
                             Some(format!("own {}", rname)),
-                            None,
                             format!("change '{}' to `own`", v),
                         );
                     }
@@ -2929,7 +2926,6 @@ impl<'a> Verifier<'a> {
                             &stmt.span,
                             format!("cannot return linear result '{}' already consumed at line {}", v, line),
                             Some(format!("{} live", v)),
-                            None,
                             format!("do not consume '{}' before returning it", v),
                         );
                     }
@@ -2961,7 +2957,6 @@ impl<'a> Verifier<'a> {
                     &stmt.span,
                     format!("cannot transition read-only `view` resource '{}'", var),
                     Some(format!("own {}", var)),
-                    None,
                     format!("change parameter '{}' from `view` to `own`", var),
                 );
             } else if let ResourceStatus::Consumed(line) = status {
@@ -2971,7 +2966,6 @@ impl<'a> Verifier<'a> {
                     &stmt.span,
                     format!("use-after-consume: resource '{}' was already consumed at line {}", var, line),
                     Some(format!("{} live", var)),
-                    None,
                     format!("remove transition on consumed resource '{}'", var),
                 );
             } else {
@@ -2982,7 +2976,6 @@ impl<'a> Verifier<'a> {
                             "E_STATE_INVALID",
                             &stmt.span,
                             format!("invalid state '{}' for resource '{}'", new_state, rname),
-                            None,
                             None,
                             format!("transition '{}' to a declared state of {}", var, rname),
                         );
@@ -3007,7 +3000,6 @@ impl<'a> Verifier<'a> {
                 &stmt.span,
                 format!("'{}' is not a linear resource", var),
                 None,
-                None,
                 "apply `transition` only to declared resource variables".to_string(),
             );
         }
@@ -3030,7 +3022,6 @@ impl<'a> Verifier<'a> {
                         var, rname
                     ),
                     Some(format!("{} closed via OS close intrinsic", var)),
-                    None,
                     "close OS handles with `fs.close(...)` or `net.close(...)` (or `match` a Result enum)".to_string(),
                 );
             } else if own == Ownership::View {
@@ -3040,7 +3031,6 @@ impl<'a> Verifier<'a> {
                     &stmt.span,
                     format!("cannot consume read-only `view` resource '{}'", var),
                     Some(format!("own {}", var)),
-                    None,
                     format!("require `own {}` to consume it", var),
                 );
             } else if let ResourceStatus::Consumed(line) = status {
@@ -3050,7 +3040,6 @@ impl<'a> Verifier<'a> {
                     &stmt.span,
                     format!("double-free/double-consume: resource '{}' already consumed at line {}", var, line),
                     Some(format!("{} consumed exactly once", var)),
-                    None,
                     format!("remove duplicate `consume {}`", var),
                 );
             } else {
@@ -3065,7 +3054,6 @@ impl<'a> Verifier<'a> {
                 "E_NOT_RESOURCE",
                 &stmt.span,
                 format!("'{}' is not a linear resource", var),
-                None,
                 None,
                 "apply `consume` only to linear resources".to_string(),
             );
@@ -3140,7 +3128,6 @@ impl<'a> Verifier<'a> {
                 span,
                 format!("linear resource leak: `{}: {}@{}` was never consumed or returned", var, rname, cur_s),
                 Some(format!("linear resource {} consumed exactly once", var)),
-                None,
                 format!("call a closing/consuming function on `{}` or `consume {}` before returning", var, var),
             );
         }
@@ -3172,7 +3159,6 @@ impl<'a> Verifier<'a> {
                 span,
                 format!("scoped linear resource leak: `{}: {}@{}` went out of scope unconsumed", var, rname, cur_s),
                 Some(format!("linear resource {} consumed before scope exit", var)),
-                None,
                 format!("consume `{}` before leaving this block/branch/loop", var),
             );
         }
@@ -3193,7 +3179,6 @@ impl<'a> Verifier<'a> {
                 "E_TYPE_MISMATCH",
                 &f.span,
                 format!("`{}` still has generic types; monomorphise before verification", f.name),
-                None,
                 None,
                 "run `monomorphize_program` and verify the instantiated program".to_string(),
             );
@@ -3227,7 +3212,7 @@ impl<'a> Verifier<'a> {
             .collect();
         let drops = report.drops.clone();
         for (code, span, message, hint) in diags {
-            self.emit_fn_diag(f, code, &span, message, None, None, hint.to_string());
+            self.emit_fn_diag(f, code, &span, message, None, hint.to_string());
         }
         let mut seen = BTreeSet::new();
         for (type_key, span) in drops {
@@ -3263,7 +3248,6 @@ impl<'a> Verifier<'a> {
                 "E_RECURSION_NON_TOTAL",
                 &f.span,
                 format!("`{}` recurses through an implicit drop, which has no termination measure", f.name),
-                None,
                 None,
                 "move the value out of the cycle or declare `eff { diverge }`".to_string(),
             );
@@ -3313,7 +3297,6 @@ impl<'a> Verifier<'a> {
                     f.name, source.effect, source.origin, owner
                 ),
                 Some("a seal hides only the sealing crate's own effects".to_string()),
-                None,
                 format!("remove the use of `{}` from `{}`, make it generic over the type, or stop sealing `{}`", source.origin, f.name, source.effect),
             );
         }
@@ -3324,7 +3307,6 @@ impl<'a> Verifier<'a> {
                 &f.span,
                 format!("`{}` has the sealed effect `{}` but declares no visible effect, so callers would see it as pure", f.name, hidden),
                 Some("a sealed public function declares a non-sealed effect".to_string()),
-                None,
                 format!("declare a non-sealed effect such as `mem` on `{}`, or make it private", f.name),
             );
         }
@@ -3376,7 +3358,6 @@ impl<'a> Verifier<'a> {
                 &span,
                 message,
                 Some("backing buffer live".to_string()),
-                None,
                 "keep the buffer alive for as long as any slice of it is used".to_string(),
             );
         }
@@ -3434,12 +3415,12 @@ impl<'a> Verifier<'a> {
                 if let Some(path) = field_path(expr) {
                     match self.resolve_ssa_key_type(st, &path) {
                         Some(Type::Struct(sname)) => {
-                            self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst, 0);
-                            self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst, 0);
+                            self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst);
+                            self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst);
                         }
                         Some(Type::Generic { name: sname, args }) if self.structs.contains_key(&sname) => {
-                            self.bind_struct_arg_subst_generic(st, &path, "ret", &sname, &args, &mut subst, 0);
-                            self.bind_struct_arg_subst_generic(st, &path, "v", &sname, &args, &mut subst, 0);
+                            self.bind_struct_arg_subst_generic(st, &path, "ret", &sname, &args, &mut subst);
+                            self.bind_struct_arg_subst_generic(st, &path, "v", &sname, &args, &mut subst);
                         }
                         _ => {}
                     }
@@ -3452,8 +3433,8 @@ impl<'a> Verifier<'a> {
                         } else {
                             &[]
                         };
-                        self.bind_struct_lit_subst_generic(st, "ret", name, targs, fields, &mut subst, 0);
-                        self.bind_struct_lit_subst_generic(st, "v", name, targs, fields, &mut subst, 0);
+                        self.bind_struct_lit_subst_generic(st, "ret", name, targs, fields, &mut subst);
+                        self.bind_struct_lit_subst_generic(st, "v", name, targs, fields, &mut subst);
                     } else {
                         for (rel_key, fssa) in &ret_info.struct_field_ssas {
                             subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
@@ -3494,11 +3475,13 @@ impl<'a> Verifier<'a> {
                                     f,
                                     st,
                                     &goal,
-                                    "E_POSTCOND_FAIL",
-                                    &format!("return refinement `{}` violated", ref_expr.to_source()),
-                                    Some(ref_expr.to_source()),
-                                    span,
-                                    "ensure returned expression satisfies return type refinement or strengthen `req`",
+                                    Obligation {
+                                        code: "E_POSTCOND_FAIL",
+                                        msg: &format!("return refinement `{}` violated", ref_expr.to_source()),
+                                        violated: Some(ref_expr.to_source()),
+                                        span,
+                                        hint: "ensure returned expression satisfies return type refinement or strengthen `req`",
+                                    },
                                 );
                             }
                             None => self.push_undecidable(f, ref_expr),
@@ -3533,7 +3516,7 @@ impl<'a> Verifier<'a> {
                         }
                         for path in &old_paths {
                             let val = if let Some((_, expanded)) =
-                                self.resolve_model_path(&post_st, Some(&fn_ret_ty), path, *span)
+                                self.resolve_model_path(&post_st, Some(fn_ret_ty), path, *span)
                             {
                                 self.expr_to_lin(&expanded, &post_st, &entry_subst)
                                     .unwrap_or_else(|| LinExpr::var(self.entry_ssa.get(path).unwrap_or(path)))
@@ -3548,11 +3531,13 @@ impl<'a> Verifier<'a> {
                                     f,
                                     st,
                                     &goal,
-                                    "E_POSTCOND_FAIL",
-                                    &format!("postcondition `ens {}` violated", ens.to_source()),
-                                    Some(format!("ens {}", ens.to_source())),
-                                    span,
-                                    "fix implementation logic or add missing precondition `req`",
+                                    Obligation {
+                                        code: "E_POSTCOND_FAIL",
+                                        msg: &format!("postcondition `ens {}` violated", ens.to_source()),
+                                        violated: Some(format!("ens {}", ens.to_source())),
+                                        span,
+                                        hint: "fix implementation logic or add missing precondition `req`",
+                                    },
                                 );
                             }
                             None => self.push_undecidable(f, ens),
@@ -3565,11 +3550,21 @@ impl<'a> Verifier<'a> {
                         span,
                         "return value is non-linear/opaque and cannot prove declared postconditions".to_string(),
                         f.ensures.first().map(|e| e.to_source()),
-                        None,
                         "return a verifiable expression or bind intermediate variable with contract".to_string(),
                     );
                 }
     }
+}
+
+fn arm_guards(arms: &[VerifyState], shared: usize) -> Vec<Rc<Formula>> {
+    arms.iter()
+        .map(|arm| Rc::new(Formula::And(arm.path_conds.iter().skip(shared).cloned().collect())))
+        .collect()
+}
+
+fn joined_value(guards: &[Rc<Formula>], arms: &[VerifyState], var: &str) -> Term {
+    let values = arms.iter().map(|arm| LinExpr::var(arm.current_ssa(var)));
+    Term::Branch(guards.iter().cloned().zip(values).collect())
 }
 
 /// A variable reassigned or bound in every surviving branch keeps a capacity they all agree on.
@@ -3601,10 +3596,10 @@ fn stmts_always_exit_loop(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            StmtKind::Match { arms, .. } => {
-                if !arms.is_empty() && arms.iter().all(|a| stmts_always_exit_loop(&a.body)) {
-                    return true;
-                }
+            StmtKind::Match { arms, .. }
+                if !arms.is_empty() && arms.iter().all(|a| stmts_always_exit_loop(&a.body)) =>
+            {
+                return true;
             }
             _ => {}
         }

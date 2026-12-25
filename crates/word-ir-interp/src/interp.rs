@@ -486,7 +486,7 @@ impl<'a> Interpreter<'a> {
             .ok_or_else(|| format!("interpreter: unknown FuncId({})", id.0))
     }
 
-    fn resolve_block<'b>(func: &'b IrFunc, id: BlockId) -> Result<&'b BasicBlock, String> {
+    fn resolve_block(func: &IrFunc, id: BlockId) -> Result<&BasicBlock, String> {
         func.blocks
             .get(id.0 as usize)
             .filter(|b| b.id == id)

@@ -10,6 +10,7 @@ mod scan;
 mod single;
 mod source;
 mod stack;
+mod trust;
 mod units;
 mod ws;
 
@@ -46,7 +47,7 @@ pub enum LoadError {
 
 impl LoadError {
     fn pkg(mut error: PkgError) -> Self {
-        error.crate_name = error.crate_name.filter(|name| !name.is_empty());
+        error.crate_name = error.crate_name.take().filter(|name| !name.is_empty());
         Self::Pkg(Box::new(error))
     }
 }
@@ -342,32 +343,26 @@ fn compiler_main() {
             process::exit(0);
         }
         "-V" | "--version" => {
-            println!("wordc 2.2.0 (WORD v2.2)");
+            println!("wordc {} (WORD v2.2)", env!("CARGO_PKG_VERSION"));
             process::exit(0);
         }
         "ws" => {
             ws::dispatch_ws(&args[2..]);
-            return;
         }
         "parallel-check" | "parallel-merge" => {
             cmd_parallel(cmd, &args[2..]);
-            return;
         }
         "inspect" => {
             cmd_inspect(&args[2..]);
-            return;
         }
         "ir" => {
             cmd_ir(&args[2..]);
-            return;
         }
         "fmt" => {
             fmt::cmd_fmt(&args[2..]);
-            return;
         }
         "verify" | "build" | "run" => {
             cmd_single_file(cmd, &args[2..]);
-            return;
         }
         other => {
             emit_error(
@@ -385,6 +380,8 @@ fn compiler_main() {
         }
     }
 }
+
+type ModuleError = (&'static str, String, Option<usize>, Option<usize>, String);
 
 fn cmd_ir(args: &[String]) {
     let mut file: Option<String> = None;
@@ -821,8 +818,7 @@ fn cmd_inspect(args: &[String]) {
     if path.is_dir() {
         let mut files = BTreeSet::new();
         let mut ok_modules: Vec<(String, ast::Program)> = Vec::new();
-        let mut err_modules: Vec<(&'static str, String, Option<usize>, Option<usize>, String)> =
-            Vec::new();
+        let mut err_modules: Vec<ModuleError> = Vec::new();
         if let Err(msg) = collect_word_files(path, &mut files) {
             err_modules.push(("E_IO", file.clone(), None, None, msg));
         }
@@ -835,7 +831,7 @@ fn cmd_inspect(args: &[String]) {
                         LoadError::Parse(m) => ("E_PARSE", m),
                         LoadError::Io(m) => ("E_IO", m),
                         LoadError::Pkg(e) => {
-                            err_modules.push((e.code.as_str(), f_str, e.line, e.col, e.message));
+                            err_modules.push((e.code.as_str(), f_str, e.line, e.col, e.message.clone()));
                             continue;
                         }
                     };
@@ -1276,13 +1272,14 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         std_used,
         parse_us,
         verify_us,
+        trust,
     } = checked;
 
     if cmd == "verify" {
         let total_us = t0.elapsed().as_micros();
         if format_agent {
             println!(
-                "{{{}\"ok\": true, \"status\": \"proven\", \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"warnings\": {}}}",
+                "{{{}\"ok\": true, \"status\": \"proven\", \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
                 ws::std_root_field(std_used.as_deref()),
                 json_str(&target),
                 report.total_functions,
@@ -1293,13 +1290,15 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 parse_us,
                 verify_us,
                 total_us,
-                pipeline::warnings_json(&unverified)
+                pipeline::warnings_json(&unverified),
+                trust.json_field()
             );
         } else {
             ws::print_std_root(std_used.as_deref());
             pipeline::print_unverified_warning(&unverified);
             println!(
-                "PROVEN OK (0 tests needed) | fns={} (cached={}) | obligations={} | bounds_eliminated={} | div_eliminated={} | parse={}µs verify={}µs total={}µs",
+                "{} | fns={} (cached={}) | obligations={} | bounds_eliminated={} | div_eliminated={} | parse={}µs verify={}µs total={}µs",
+                trust.verdict(),
                 report.total_functions,
                 report.cached_hits,
                 report.proven_obligations,
@@ -1490,7 +1489,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     if cmd == "build" {
         if format_agent {
             println!(
-                "{{{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}}}",
+                "{{{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
                 ws::std_root_field(std_used.as_deref()),
                 release,
                 json_str(&target),
@@ -1505,17 +1504,19 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 verify_us,
                 codegen_us,
                 total_us,
-                pipeline::warnings_json(&unverified)
+                pipeline::warnings_json(&unverified),
+                trust.json_field()
             );
         } else {
             ws::print_std_root(std_used.as_deref());
             pipeline::print_unverified_warning(&unverified);
             println!(
-                "BUILT [{}] {} ({} bytes, sha256={}) | PROVEN (0 tests) | bounds_eliminated={} | parse={}µs verify={}µs codegen={}µs total={}µs",
+                "BUILT [{}] {} ({} bytes, sha256={}) | {} | bounds_eliminated={} | parse={}µs verify={}µs codegen={}µs total={}µs",
                 target,
                 target_bin,
                 out_bytes,
                 &sha256[..16],
+                trust.proven(),
                 report.eliminated_bounds_checks,
                 parse_us,
                 verify_us,
@@ -1540,8 +1541,10 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             #[cfg(not(unix))]
             let code = st.code().unwrap_or(1);
             if !format_agent {
+                let assumed = trust.qualifier().map(|q| format!(" ({q})")).unwrap_or_default();
                 eprintln!(
-                    "[wordc] verified+compiled [{}] in {}µs ({}B {}, 0 bounds checks) | exit={}",
+                    "[wordc] verified+compiled{} [{}] in {}µs ({}B {}, 0 bounds checks) | exit={}",
+                    assumed,
                     target,
                     total_us,
                     out_bytes,

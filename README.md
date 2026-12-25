@@ -1,60 +1,105 @@
-# WORD — Witness-Oriented Refined Deterministic Language (v2.2)
+# WORD: Witness-Oriented Refined Deterministic Language (v2.2)
 
-**Zero-Test, Formally SMT-Verified, Ultra-Lightweight, 6-Platform Direct-Native Systems Programming Language.**
+WORD is a systems programming language and compiler (`wordc`) built for AI coding agents and systems engineers. It is proof-first: contracts and safety obligations are checked at compile time by a built-in solver, and whatever is not proven is an explicit trusted boundary. The compiler is a Rust workspace of 23 crates with no external dependencies. It emits native code and WebAssembly itself, without LLVM or C transpilation.
 
-WORD is built from first principles for AI coding agents and systems engineers:
-- **Zero External Compiler Dependencies**: 7 modular pure-`std` Rust crates (`word-ast`, `word-smt`, `word-hash`, `word-pkg`, `word-verify`, `word-codegen`, `word-cli`), `0` external crates, `176/176` tests passing with `-D warnings`.
-- **Zero Unit Tests Needed**: Built-in checked `i128` QF_LIA SMT solver with Cone-of-Influence (COI) slicing statically proves array/slice bounds, signed 64-bit overflow freedom, shift bounds `[0, 64)`, division-by-zero freedom, linear resource consumption, and `view`/`.rodata` immutability at compile time.
-- **Direct `3 ISA × 4 Containers` Native Codegen (6 Platforms + Bare-Metal, No LLVM, No C Transpilation)**:
-  - **Minimal `ret 42` binary sizes**:
-    - Linux x86-64 Static PIE W^X ELF64: **`206 B`**
-    - Linux / Android ARM64 Static PIE W^X ELF64: **`196 B`**
-    - WebAssembly 1.0 (`wasm32`): **`61 B`**
-    - Bare-Metal x86-64 Flat Binary: **`23 B`**
-    - Windows x86-64 PE32+ Console `.exe` (W^X + High-Entropy ASLR): **`1,536 B`**
-    - macOS / iOS ARM64 Mach-O 64 `.o` + C11 ABI `.h`: **`264 B`**
-- **True 3-Stage Self-Hosting Bootstrap Fixed-Point**: `selfhost/wordc_bootstrap.word` (68 functions, 695 SMT obligations, `106.9 ms` verified) compiles itself with **`SHA-256(Stage-2) == SHA-256(Stage-3)`** (`40,350 B`, zero Rust in Stage-3).
-- **Differential Fuzzing & Soundness Certified**: `tools/diff_fuzz.py` passes **`300/300` (100%)** bit-exact `linux-x64 == wasm32` parity and **`120/120` (100%)** adversarial mutation rejections.
+## Verification Scope
+
+The verifier is a built-in linear integer (QF_LIA) solver over checked `i128` arithmetic.
+
+Proven statically:
+
+- array and slice bounds
+- signed 64-bit overflow freedom
+- shift ranges
+- division by zero
+- `req` / `ens` / `inv` / `dec` contracts expressible in linear arithmetic
+- linear resource protocols
+- effect and capability budgets
+- `view` / `.rodata` immutability
+
+Not proven, and therefore trusted:
+
+- code under the `raw_mem` and `ffi` effects
+- termination of code declared `diverge`
+- runtime traps (`rt.trap`)
+- generic templates that are never instantiated (`W_UNVERIFIED_GENERIC`)
+- the behavior of the host OS and its system calls
+- the Rust implementation of the compiler itself
+- nonlinear and floating-point reasoning: the solver over-approximates, and an obligation it cannot prove is rejected or reported as unknown, never treated as proven
+
+Functional correctness is only as strong as the contracts you write. Properties that no contract states, and everything behind the trusted boundary, still need testing. The compiler itself is covered by over 1,000 unit and integration tests (`cargo test --workspace`) and a differential fuzzer.
+
+A successful `verify` prints `PROVEN OK`, or `PROVEN (with trusted assumptions: ...)` naming what the result rests on: `raw_mem`, `ffi`, `diverge`, `rt.trap`, `unverified_generic`. With `--format=agent` the same list is in the `"trust_assumptions": [...]` array of the JSON output.
+
+## Targets
+
+`linux-x64`, `linux-arm64`, `android-arm64`, `macos-arm64`, `ios-arm64`, `windows-x64`, `wasm32`, `baremetal-x64`. Not every library or intrinsic is available on every target; each `Word.toml` under `std/` lists what its crate supports.
+
+For `fn main() -> i64 { ret 42 }`, the test `test_all_six_minimal_binary_size_budgets` in `crates/word-codegen/src/lib.rs` asserts these upper bounds on the code generators' output: Linux x86-64 ELF 206 B, ARM64 ELF 196 B, WASM32 61 B, bare-metal x86-64 23 B, Windows PE32+ 1,536 B, macOS ARM64 Mach-O object 264 B. These are minimal-program sizes, not typical program sizes. A recorded runtime and size baseline, including where WORD is slower than C, is in [bench/BASELINE_M0.md](bench/BASELINE_M0.md).
+
+## Self-Hosting
+
+`selfhost/wordc_bootstrap.word` is a compiler written in WORD. CI builds it with `wordc`, uses the result to compile itself twice, and requires the stage 2 and stage 3 binaries to be byte-identical. It covers a core subset of the language, targets `linux-x64` only, and does not reimplement the SMT verifier.
 
 ## Quickstart
 
 ```bash
-# Build the zero-dependency WORD v2.2 compiler
-RUSTFLAGS="-D warnings" cargo build --release
+RUSTFLAGS="-D warnings" cargo build --release --bin wordc
 
-# Verify & run the v2.2 feature showcase (Payload Tagged Unions + POSIX fs/net/os + 1-shot DX)
+./target/release/wordc verify examples/v2_1_showcase.word
+
 ./target/release/wordc run examples/v2_1_showcase.word
-
-# Verify & run the live loopback HTTP/1.1 demo (linear Conn resource, zero raw_mem)
 ./target/release/wordc run examples/http_loopback_demo.word
 
-# Cross-compile the pure 6-platform UI core across all 8 targets in one command
+./target/release/wordc build selfhost/wordc_bootstrap.word --release -o /tmp/wordc_s1
+
+./target/release/wordc ws verify std/word-std
+./target/release/wordc ws audit std/word-std
+./target/release/wordc ws audit std/word-ui --format=agent
+
 ./target/release/wordc ws build std/word-ui --release \
   --target=linux-x64,wasm32,baremetal-x64,windows-x64,linux-arm64,android-arm64,macos-arm64,ios-arm64
 
-# Audit per-crate capability budgets (fail-closed exit 3 on violation)
-./target/release/wordc ws audit std/word-ui --format=agent
-
-# Run differential fuzzer (linux-x64 == wasm32 + adversarial soundness)
-python3 tools/diff_fuzz.py --cases=300 --mutations=120 --seed=2026
+python3 tools/diff_fuzz.py --cases=100 --mutations=60 --seed=2026
 ```
+
+`wordc run` supports `linux-x64`, or `macos-arm64` on an Apple Silicon Mac. Run `wordc --help` for the full command list, including `ir`, `fmt`, `inspect`, `parallel-check`, `parallel-merge` and `run --interp`. `wordc ws audit` exits with code 3 when a crate exceeds its capability budget.
+
+## CI Gates
+
+Defined in `.github/workflows/ci.yml`:
+
+- Clippy and all workspace tests with `-D warnings`, then a release build of `wordc`
+- verification of the showcase examples, `std/word-std`, `std/word-ui` and the bootstrap compiler
+- `wordc ws audit` on `std/word-std` and `std/word-ui` (capability budgets, fail-closed)
+- `examples/v1_soundness_regressions.word` must be rejected
+- the 3-stage self-hosting fixed point
+- differential fuzzing: `tools/diff_fuzz.py` compares the reference interpreter with fast and `--release` builds of each available compiled target, and checks that adversarial mutations are rejected
 
 ## Workspace Layout
 
-| Directory | Description |
+| Area | Crates | Role |
+| :--- | :--- | :--- |
+| Front end | `word-ast`, `word-surface`, `word-parse`, `word-mono`, `word-hir` | AST and source map, surface-syntax handling, lexer and parser, monomorphization of generics, HIR with constant evaluation and function summaries |
+| Checking | `word-smt`, `word-verify`, `word-cap`, `word-own` | QF_LIA solver, verifier, effect and capability audit, ownership and borrow analysis |
+| Packages and hashing | `word-manifest`, `word-pkg`, `word-hash` | `Word.toml` manifests and crate graph, workspace resolution and visibility, SHA-256 content hashing and proof cache |
+| IR | `word-ir`, `word-ir-lower`, `word-ir-opt`, `word-ir-interp` | IR, lowering, optimizer, reference interpreter |
+| Backends | `word-codegen`, `word-codegen-x64`, `word-codegen-aarch64`, `word-codegen-pe64`, `word-codegen-wasm`, `word-c-abi` | Backend dispatch, per-target code generators, C header generation |
+| CLI | `word-cli` | The `wordc` binary |
+
+All crates live under `crates/`. Other directories:
+
+| Directory | Contents |
 | :--- | :--- |
-| `crates/word-ast` | Lexer, LL(2) parser, `SourceMap`, `pub`/`use`/`const`/`u8`/`Slice<T>`/Payload Tagged Unions/`for`/`LetMatch` |
-| `crates/word-smt` | Checked `i128` QF_LIA SMT solver with COI $O(E)$ slicing & isolated box-variable pruning |
-| `crates/word-hash` | Pure-`std` NIST FIPS 180-4 SHA-256, domain-separated `ABI_V2`/`PROOF_V2` Merkle hashing, sharded `CrateProofCache` |
-| `crates/word-pkg` | Zero-dep `Word.toml` workspace/crate DAG (Kahn sort), visibility & anti-spoofing, BFS link-time DCE |
-| `crates/word-verify` | Formal verifier, per-crate `allowed_effects` capability budgets, zero-copy `Slice`/`u8` & UAF/view soundness |
-| `crates/word-codegen` | Deterministic `BTreeMap` backends: `x64` (ELF64 PIE + Bare-Metal), `aarch64` (ELF64), `macho64`, `pe64`, `wasm`, C11 `.h` |
-| `crates/word-cli` | `wordc` & `wordc ws verify\|build\|inspect\|audit\|parallel-merge` with strict fail-closed exit codes (`0/1/2/3/4`) |
-| `selfhost/` | Self-hosting WORD compiler (`wordc_bootstrap.word`) achieving `Stage-2 == Stage-3` SHA-256 fixed-point |
-| `std/word-ui/` | Platform-neutral pure WORD UI layout & GPU DrawList core + live 1,716 B WASM web shell + native macOS Swift/Metal host |
-| `tools/diff_fuzz.py` | Differential fuzzer (`linux-x64 == wasm32`) + adversarial mutation soundness harness |
-| `examples/` & `bench/` | Showcase programs, HTTP/1.1 loopback demo, and 16-attack soundness regression suite |
+| `std/word-std/` | Standard library crates, written in WORD |
+| `std/word-ui/` | UI layout and draw-list core in WORD, plus two demo hosts (see [its README](std/word-ui/README.md)) |
+| `selfhost/` | Bootstrap compiler |
+| `examples/` | Showcase programs, HTTP/1.1 loopback demo, soundness regressions |
+| `bench/` | Benchmark sources and the recorded baseline |
+| `tools/` | Differential fuzzer |
+
+[DESIGN.md](DESIGN.md) is the historical design log. Its measurements and audit notes are self-reported and were taken at the time of each version.
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License. See [LICENSE](LICENSE).

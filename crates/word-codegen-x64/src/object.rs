@@ -193,7 +193,7 @@ pub(super) fn write_elf_object(
             offsets.push(0u64);
             continue;
         }
-        while out.len() as u64 % s.align.max(1) != 0 {
+        while !(out.len() as u64).is_multiple_of(s.align.max(1)) {
             out.push(0);
         }
         offsets.push(out.len() as u64);

@@ -57,8 +57,8 @@ pub(crate) fn check_resolved_program(
         if let Some((_, path)) = source_map.get(v.span.file_id) {
             err = err.with_file(path);
         }
-        err.line = Some(v.span.line as usize);
-        err.col = Some(v.span.col as usize);
+        err.line = Some(v.span.line);
+        err.col = Some(v.span.col);
         err
     })
 }

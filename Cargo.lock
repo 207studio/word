@@ -8,7 +8,7 @@ version = "2.2.0"
 
 [[package]]
 name = "word-c-abi"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-ir",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "word-codegen-aarch64"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "word-codegen-pe64"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "word-codegen-wasm"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "word-codegen-x64"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "word-hir"
-version = "0.1.0"
+version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-parse",
@@ -127,21 +127,21 @@ dependencies = [
 
 [[package]]
 name = "word-ir"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "word-ast",
 ]
 
 [[package]]
 name = "word-ir-interp"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "word-ir",
 ]
 
 [[package]]
 name = "word-ir-lower"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "word-ir-opt"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "word-ir",
 ]
@@ -165,7 +165,7 @@ version = "2.2.0"
 
 [[package]]
 name = "word-mono"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-hir",

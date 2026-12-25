@@ -8,6 +8,7 @@ pub enum DiagCause {
     InsufficientInvariant,
     SolverBudgetExceeded,
     UnsupportedTheory,
+    UnconfirmedCounterexample,
 }
 
 impl DiagCause {
@@ -18,6 +19,7 @@ impl DiagCause {
             DiagCause::InsufficientInvariant => "insufficient_invariant",
             DiagCause::SolverBudgetExceeded => "solver_budget_exceeded",
             DiagCause::UnsupportedTheory => "unsupported_theory",
+            DiagCause::UnconfirmedCounterexample => "unconfirmed_counterexample",
         }
     }
 }

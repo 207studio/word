@@ -1,3 +1,5 @@
+use crate::struct_ssa::RetFields;
+use crate::smt_bridge::Obligation;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
@@ -60,6 +62,19 @@ fn is_known_elsewhere(callee: &str) -> bool {
     )
 }
 
+pub(crate) struct CallArgs<'a> {
+    pub(crate) callee: &'a str,
+    pub(crate) args: &'a [Expr],
+    pub(crate) infos: &'a [ExprInfo],
+    pub(crate) lins: &'a [Option<LinExpr>],
+}
+
+struct ArgRule<'a> {
+    bounds: (i128, Option<i128>),
+    code: &'static str,
+    callee: &'a str,
+}
+
 impl<'a> Verifier<'a> {
     pub(crate) fn check_target(&mut self, f: &FnDecl, callee: &str, span: &Span) {
         if !target_supports(callee, &self.target) {
@@ -69,14 +84,13 @@ impl<'a> Verifier<'a> {
                 span,
                 format!("`{}` is not supported on target `{}`", callee, self.target),
                 Some(format!("target {} provides {}", self.target, callee)),
-                None,
                 format!("restrict `{}` to a target that provides it, or pass the data in as arguments", callee),
             );
         }
     }
 
     fn intrinsic_error(&mut self, f: &FnDecl, code: &'static str, span: &Span, message: String) {
-        self.emit_fn_diag(f, code, span, message, None, None, "see the intrinsic reference".to_string());
+        self.emit_fn_diag(f, code, span, message, None, "see the intrinsic reference".to_string());
     }
 
     fn linear_exposed(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
@@ -140,10 +154,9 @@ impl<'a> Verifier<'a> {
         st: &mut VerifyState,
         arg: &Expr,
         lin: &Option<LinExpr>,
-        bounds: (i128, Option<i128>),
-        code: &'static str,
-        callee: &str,
+        rule: ArgRule<'_>,
     ) {
+        let ArgRule { bounds, code, callee } = rule;
         let (lo, hi) = bounds;
         let want = match hi {
             Some(hi) => format!("{} <= {} <= {}", lo, arg.to_source(), hi),
@@ -151,7 +164,7 @@ impl<'a> Verifier<'a> {
         };
         let message = format!("`{}`: cannot prove `{}`", callee, want);
         let Some(lin) = lin else {
-            self.emit_fn_diag(f, code, &arg.span, message, Some(want), None, "bound the value with linear arithmetic".to_string());
+            self.emit_fn_diag(f, code, &arg.span, message, Some(want), "bound the value with linear arithmetic".to_string());
             return;
         };
         let mut goal = vec![Formula::ge(lin.clone(), LinExpr::constant(lo))];
@@ -159,7 +172,7 @@ impl<'a> Verifier<'a> {
             goal.push(Formula::le(lin.clone(), LinExpr::constant(hi)));
         }
         let goal = Formula::And(goal);
-        if self.check_obligation(f, st, &goal, code, &message, Some(want), &arg.span, "add a `req` or guard with `if`") {
+        if self.check_obligation(f, st, &goal, Obligation { code, msg: &message, violated: Some(want), span: &arg.span, hint: "add a `req` or guard with `if`" }) {
             st.eliminated_bounds_checks += 1;
         }
     }
@@ -186,7 +199,7 @@ impl<'a> Verifier<'a> {
             Type::Struct(sname) => {
                 let mut subst = HashMap::new();
                 let mut fields = BTreeMap::new();
-                self.create_ret_struct_field_ssas(st, &name, "", sname, &mut subst, &mut fields, 0);
+                self.create_ret_struct_field_ssas(st, RetFields { ret_var: &name, ens_subst: &mut subst, out_field_ssas: &mut fields }, "", sname);
                 self.assume_invariants_of(st, sname, &fields);
                 info.struct_field_ssas = fields;
             }
@@ -210,13 +223,11 @@ impl<'a> Verifier<'a> {
         &mut self,
         f: &FnDecl,
         expr: &Expr,
-        callee: &str,
         type_args: &[Type],
-        args: &[Expr],
-        infos: &[ExprInfo],
-        lins: &[Option<LinExpr>],
+        call: CallArgs<'_>,
         st: &mut VerifyState,
     ) -> Option<ExprInfo> {
+        let CallArgs { callee, args, infos, lins } = call;
         let span = &expr.span;
         let Some((arity, type_arity)) = arity_of(callee) else {
             let module = callee.split('.').next().unwrap_or_default();
@@ -272,7 +283,7 @@ impl<'a> Verifier<'a> {
             _ => Vec::new(),
         };
         for (i, bounds) in offsets {
-            self.prove_arg(f, st, &args[i], &lins[i], bounds, "E_MEM_BOUNDS_UNPROVEN", callee);
+            self.prove_arg(f, st, &args[i], &lins[i], ArgRule { bounds, code: "E_MEM_BOUNDS_UNPROVEN", callee });
         }
         if callee.starts_with("mem.") && arity > 0 {
             self.check_live_ptr(f, st, &args[0], callee);
@@ -343,7 +354,7 @@ impl<'a> Verifier<'a> {
                         infos[0].slice_len.clone()
                     }
                 };
-                self.prove_arg(f, st, &args[0], &key_len, (1, Some(255)), "E_SLICE_BOUNDS", callee);
+                self.prove_arg(f, st, &args[0], &key_len, ArgRule { bounds: (1, Some(255)), code: "E_SLICE_BOUNDS", callee });
                 if callee == "os.env_len" {
                     let info = self.value_of_type(st, &Type::I64, "env_len");
                     if let Some(l) = &info.lin {

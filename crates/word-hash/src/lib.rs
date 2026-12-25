@@ -669,10 +669,8 @@ pub fn crate_abi_hash(
             for (_, fty) in &s.fields {
                 collect_type_refs(fty, &mut abi_refs);
             }
-            for def in &s.defaults {
-                if let Some(expr) = def {
-                    collect_expr_refs(expr, &empty_env, &mut abi_refs);
-                }
+            for expr in s.defaults.iter().flatten() {
+                collect_expr_refs(expr, &empty_env, &mut abi_refs);
             }
         }
     }

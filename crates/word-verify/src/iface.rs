@@ -1,12 +1,14 @@
+use crate::smt_bridge::Obligation;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use word_ast::ast::*;
 use word_smt::LinExpr;
 
+use crate::confirm::Term;
 use crate::old::{bind_old, rewrite_old};
 use crate::state::VerifyState;
-use crate::Verifier;
+use crate::{Owner, Verifier};
 
 fn short_name(name: &str) -> &str {
     let s = name.rsplit("::").next().unwrap_or(name);
@@ -286,6 +288,8 @@ fn mangle_ty_suffix(ty: &Type, const_env: &std::collections::BTreeMap<String, cr
     }
 }
 
+type FnBounds = (String, String, Vec<(String, Vec<TypeBound>)>);
+
 impl<'a> Verifier<'a> {
     pub(crate) fn find_iface_decl(&self, name: &str) -> Option<&'a IfaceDecl> {
         self.program
@@ -471,7 +475,8 @@ impl<'a> Verifier<'a> {
                     is_extern_c: false,
                     span: m.span,
                 };
-                let mut st = VerifyState::new();
+                self.unmodeled_assumption = false;
+        let mut st = VerifyState::new();
                 st.crate_name = iface.crate_name.clone();
                 for p in &m.params {
                     let p_ty = self.resolve_type(&p.ty, &synth_fn.name, &iface.crate_name, &p.span);
@@ -510,7 +515,7 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
-        let fn_bounds: Vec<(String, String, Vec<(String, Vec<TypeBound>)>)> = self
+        let fn_bounds: Vec<FnBounds> = self
             .program
             .functions
             .iter()
@@ -528,11 +533,9 @@ impl<'a> Verifier<'a> {
                     if b.iface != "Copy" && self.find_iface_decl(&b.iface).is_none() {
                         self.emit_diag(
                             "E_IFACE_UNKNOWN",
-                            &fname,
-                            &cname,
+                            Owner { function: &fname, crate_hint: &cname },
                             &b.span,
                             format!("unknown interface `{}` in bound on type parameter `{}`", b.iface, tp),
-                            None,
                             None,
                             format!("declare `iface {}` or import it before using it as a bound", b.iface),
                         );
@@ -754,11 +757,9 @@ impl<'a> Verifier<'a> {
                 if is_local {
                     self.emit_diag(
                         "E_IFACE_UNKNOWN",
-                        &imp.target_base,
-                        &imp.crate_name,
+                        Owner { function: &imp.target_base, crate_hint: &imp.crate_name },
                         &imp.span,
                         format!("unknown interface `{}` in `impl`", imp.iface_name),
-                        None,
                         None,
                         format!(
                             "declare `iface {}` or import it before implementing",
@@ -786,15 +787,13 @@ impl<'a> Verifier<'a> {
                 };
                 self.emit_diag(
                     "E_IFACE_DUPLICATE_IMPL",
-                    &imp.target_base,
-                    diag_crate,
+                    Owner { function: &imp.target_base, crate_hint: diag_crate },
                     &imp.span,
                     format!(
                         "overlapping or duplicate implementation of interface `{}` for `{}`",
                         imp.iface_name,
                         imp.target_ty.display()
                     ),
-                    None,
                     None,
                     format!(
                         "keep at most one non-overlapping `impl {} for {}` block across crates",
@@ -826,15 +825,13 @@ impl<'a> Verifier<'a> {
                 let Some(&impl_fn_name) = impl_map.get(im.name.as_str()) else {
                     self.emit_diag(
                         "E_IFACE_MISSING_METHOD",
-                        &imp.target_base,
-                        &imp.crate_name,
+                        Owner { function: &imp.target_base, crate_hint: &imp.crate_name },
                         &imp.span,
                         format!(
                             "`impl {} for {}` is missing required method `{}`",
                             iface.name, imp.target_base, im.name
                         ),
                         Some(format!("fn {} in iface {}", im.name, iface.name)),
-                        None,
                         format!("implement `fn {}` inside `impl {} for {}`", im.name, iface.name, imp.target_base),
                     );
                     continue;
@@ -853,14 +850,12 @@ impl<'a> Verifier<'a> {
                     }
                     self.emit_diag(
                         "E_IFACE_MISSING_METHOD",
-                        &imp.target_base,
-                        &imp.crate_name,
+                        Owner { function: &imp.target_base, crate_hint: &imp.crate_name },
                         &imp.span,
                         format!(
                             "`impl {} for {}` references missing method function `{}`",
                             iface.name, imp.target_base, impl_fn_name
                         ),
-                        None,
                         None,
                         format!("ensure `fn {}` is defined in `impl {} for {}`", im.name, iface.name, imp.target_base),
                     );
@@ -893,7 +888,6 @@ impl<'a> Verifier<'a> {
                     im.params.len(),
                     impl_fn.params.len()
                 ),
-                None,
                 None,
                 format!("match the parameter count declared in `iface {}`", iface.name),
             );
@@ -935,7 +929,6 @@ impl<'a> Verifier<'a> {
                         actual_ty.display()
                     ),
                     None,
-                    None,
                     format!("match parameter type and ownership declared in `iface {}`", iface.name),
                 );
                 return;
@@ -976,7 +969,6 @@ impl<'a> Verifier<'a> {
                     actual_ret.display()
                 ),
                 None,
-                None,
                 format!("return `{}` as declared in `iface {}`", expected_ret.display(), iface.name),
             );
             return;
@@ -994,7 +986,6 @@ impl<'a> Verifier<'a> {
                         iface.name, imp.target_base, im.name, eff, iface.name
                     ),
                     Some(format!("impl.effects ⊆ iface.effects ({:?})", im.effects)),
-                    None,
                     format!(
                         "remove effect `{}` from `{}` or declare it in `iface {}`",
                         eff, im.name, iface.name
@@ -1015,6 +1006,7 @@ impl<'a> Verifier<'a> {
             return;
         }
 
+        self.unmodeled_assumption = false;
         let mut st = VerifyState::new();
         st.crate_name = impl_fn.crate_name.clone();
         let mut pre_subst: HashMap<String, LinExpr> = HashMap::new();
@@ -1108,16 +1100,18 @@ impl<'a> Verifier<'a> {
                 let mut ref_map = param_rename.clone();
                 ref_map.insert("v".to_string(), fp.name.clone());
                 let renamed = rename_vars_in_expr(pref, &ref_map);
-                if let Some(f) = self.expr_to_formula(&renamed, &st, &HashMap::new()) {
-                    st.path_conds.push(f);
+                match self.expr_to_formula(&renamed, &st, &HashMap::new()) {
+                    Some(f) => st.path_conds.push(f),
+                    None => self.unmodeled_assumption = true,
                 }
             }
         }
 
         for req in &im.requires {
             let renamed = rename_vars_in_expr(req, &param_rename);
-            if let Some(f) = self.expr_to_formula(&renamed, &st, &HashMap::new()) {
-                st.path_conds.push(f);
+            match self.expr_to_formula(&renamed, &st, &HashMap::new()) {
+                Some(f) => st.path_conds.push(f),
+                None => self.unmodeled_assumption = true,
             }
         }
 
@@ -1132,19 +1126,21 @@ impl<'a> Verifier<'a> {
                             impl_fn,
                             &mut st,
                             &goal,
-                            "E_IFACE_LISKOV_REQ",
-                            &format!(
-                                "Liskov precondition violation: parameter `{}` refinement `{}` in `impl {} for {}::{}` is stronger than `iface {}`",
-                                fp.name,
-                                pref.to_source(),
-                                iface.name,
-                                imp.target_base,
-                                im.name,
-                                iface.name
-                            ),
-                            Some(format!("iface.req => {}", pref.to_source())),
-                            &pref.span,
-                            "weaken parameter refinement to match or generalize the interface",
+                            Obligation {
+                                code: "E_IFACE_LISKOV_REQ",
+                                msg: &format!(
+                                    "Liskov precondition violation: parameter `{}` refinement `{}` in `impl {} for {}::{}` is stronger than `iface {}`",
+                                    fp.name,
+                                    pref.to_source(),
+                                    iface.name,
+                                    imp.target_base,
+                                    im.name,
+                                    iface.name
+                                ),
+                                violated: Some(format!("iface.req => {}", pref.to_source())),
+                                span: &pref.span,
+                                hint: "weaken parameter refinement to match or generalize the interface",
+                            },
                         );
                     }
                     None => self.push_undecidable(impl_fn, pref),
@@ -1159,23 +1155,25 @@ impl<'a> Verifier<'a> {
                         impl_fn,
                         &mut st,
                         &goal,
-                        "E_IFACE_LISKOV_REQ",
-                        &format!(
-                            "Liskov precondition violation: `impl {} for {}::{}` strengthens `req {}` beyond `iface {}`",
-                            iface.name,
-                            imp.target_base,
-                            im.name,
-                            impl_req.to_source(),
-                            iface.name
-                        ),
-                        Some(format!("iface.req => req {}", impl_req.to_source())),
-                        &impl_req.span,
-                        &format!(
-                            "weaken `req {}` on `{}` so any caller satisfying `iface {}` can call it",
-                            impl_req.to_source(),
-                            im.name,
-                            iface.name
-                        ),
+                        Obligation {
+                            code: "E_IFACE_LISKOV_REQ",
+                            msg: &format!(
+                                "Liskov precondition violation: `impl {} for {}::{}` strengthens `req {}` beyond `iface {}`",
+                                iface.name,
+                                imp.target_base,
+                                im.name,
+                                impl_req.to_source(),
+                                iface.name
+                            ),
+                            violated: Some(format!("iface.req => req {}", impl_req.to_source())),
+                            span: &impl_req.span,
+                            hint: &format!(
+                                "weaken `req {}` on `{}` so any caller satisfying `iface {}` can call it",
+                                impl_req.to_source(),
+                                im.name,
+                                iface.name
+                            ),
+                        },
                     );
                 }
                 None => self.push_undecidable(impl_fn, impl_req),
@@ -1190,14 +1188,14 @@ impl<'a> Verifier<'a> {
             let is_mutable_non_view = *own != Ownership::View
                 && matches!(p_ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_));
             if *own == Ownership::Inout || is_mutable_non_view {
-                let post_ssa = st.fresh(&format!("{}_post", pname));
+                let post_ssa = st.fresh_input(&format!("{}_post", pname));
                 st.bind_ssa(pname.clone(), post_ssa.clone());
                 if *own == Ownership::Inout {
                     if p_ty.is_numeric() || *p_ty == Type::Bool {
                         self.assume_range_for_type(&mut st, p_ty, &post_ssa);
                     } else if matches!(p_ty, Type::Slice(_)) {
                         let len_key = format!("{}.len", pname);
-                        let post_len = st.fresh(&format!("{}_post.len", pname));
+                        let post_len = st.fresh_input(&format!("{}_post.len", pname));
                         st.bind_ssa(len_key, post_len.clone());
                         st.assume_slice_len_range(&post_len);
                     }
@@ -1214,6 +1212,7 @@ impl<'a> Verifier<'a> {
 
         st.var_types.insert("ret".to_string(), actual_ret.clone());
         st.bind_ssa("ret".to_string(), "ret".to_string());
+        st.define("ret", Term::Input);
         if actual_ret.is_numeric() || actual_ret == Type::Bool {
             self.assume_range_for_type(&mut st, &actual_ret, "ret");
         } else if matches!(actual_ret, Type::Slice(_)) {
@@ -1232,8 +1231,9 @@ impl<'a> Verifier<'a> {
             let mut vmap = HashMap::new();
             vmap.insert("v".to_string(), "ret".to_string());
             let renamed = rename_vars_in_expr(rref, &vmap);
-            if let Some(f) = self.expr_to_formula(&renamed, &st, &HashMap::new()) {
-                st.path_conds.push(f);
+            match self.expr_to_formula(&renamed, &st, &HashMap::new()) {
+                Some(f) => st.path_conds.push(f),
+                None => self.unmodeled_assumption = true,
             }
         }
 
@@ -1247,8 +1247,9 @@ impl<'a> Verifier<'a> {
                     bind_old(&mut ens_subst, path, b);
                 }
             }
-            if let Some(f) = self.expr_to_formula(&rewritten, &st, &ens_subst) {
-                st.path_conds.push(f);
+            match self.expr_to_formula(&rewritten, &st, &ens_subst) {
+                Some(f) => st.path_conds.push(f),
+                None => self.unmodeled_assumption = true,
             }
         }
 
@@ -1262,18 +1263,20 @@ impl<'a> Verifier<'a> {
                         impl_fn,
                         &mut st,
                         &goal,
-                        "E_IFACE_LISKOV_ENS",
-                        &format!(
-                            "Liskov postcondition violation: `impl {} for {}::{}` does not imply `iface {}` return refinement `{}`",
-                            iface.name,
-                            imp.target_base,
-                            im.name,
-                            iface.name,
-                            rref.to_source()
-                        ),
-                        Some(format!("(iface.req && impl.ens) => {}", rref.to_source())),
-                        &impl_fn.span,
-                        &format!("strengthen `ens` on `{}` to guarantee `{}`", im.name, rref.to_source()),
+                        Obligation {
+                            code: "E_IFACE_LISKOV_ENS",
+                            msg: &format!(
+                                "Liskov postcondition violation: `impl {} for {}::{}` does not imply `iface {}` return refinement `{}`",
+                                iface.name,
+                                imp.target_base,
+                                im.name,
+                                iface.name,
+                                rref.to_source()
+                            ),
+                            violated: Some(format!("(iface.req && impl.ens) => {}", rref.to_source())),
+                            span: &impl_fn.span,
+                            hint: &format!("strengthen `ens` on `{}` to guarantee `{}`", im.name, rref.to_source()),
+                        },
                     );
                 }
                 None => self.push_undecidable(impl_fn, rref),
@@ -1297,22 +1300,24 @@ impl<'a> Verifier<'a> {
                         impl_fn,
                         &mut st,
                         &goal,
-                        "E_IFACE_LISKOV_ENS",
-                        &format!(
-                            "Liskov postcondition violation: `impl {} for {}::{}` does not imply `iface {}` contract `ens {}`",
-                            iface.name,
-                            imp.target_base,
-                            im.name,
-                            iface.name,
-                            iface_ens.to_source()
-                        ),
-                        Some(format!("(iface.req && impl.ens) => ens {}", iface_ens.to_source())),
-                        &impl_fn.span,
-                        &format!(
-                            "strengthen `ens` on `{}` to guarantee `{}`",
-                            im.name,
-                            iface_ens.to_source()
-                        ),
+                        Obligation {
+                            code: "E_IFACE_LISKOV_ENS",
+                            msg: &format!(
+                                "Liskov postcondition violation: `impl {} for {}::{}` does not imply `iface {}` contract `ens {}`",
+                                iface.name,
+                                imp.target_base,
+                                im.name,
+                                iface.name,
+                                iface_ens.to_source()
+                            ),
+                            violated: Some(format!("(iface.req && impl.ens) => ens {}", iface_ens.to_source())),
+                            span: &impl_fn.span,
+                            hint: &format!(
+                                "strengthen `ens` on `{}` to guarantee `{}`",
+                                im.name,
+                                iface_ens.to_source()
+                            ),
+                        },
                     );
                 }
                 None => self.push_undecidable(impl_fn, iface_ens),

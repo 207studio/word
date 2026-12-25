@@ -1,3 +1,6 @@
+use crate::struct_ssa::RetFields;
+use crate::struct_ssa::StructTy;
+use crate::smt_bridge::Obligation;
 use std::collections::{BTreeMap, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
@@ -721,7 +724,7 @@ impl<'a> Verifier<'a> {
                     .type_params
                     .iter()
                     .cloned()
-                    .zip(targs.into_iter())
+                    .zip(targs)
                     .collect();
                 if let Some(m) = decl.models.iter().find(|m| m.name == *seg) {
                     return Some(subst_inv_ty(&m.ty, &map));
@@ -760,7 +763,7 @@ impl<'a> Verifier<'a> {
             .type_params
             .iter()
             .cloned()
-            .zip(targs.into_iter())
+            .zip(targs)
             .collect();
         if let Some(pty) = decl
             .variants
@@ -981,7 +984,7 @@ impl<'a> Verifier<'a> {
                     .type_params
                     .iter()
                     .cloned()
-                    .zip(targs.into_iter())
+                    .zip(targs)
                     .collect();
                 if let Some(m) = decl.models.iter().find(|m| m.name == *seg) {
                     return Some(subst_inv_ty(&m.ty, &map));
@@ -1074,7 +1077,7 @@ impl<'a> Verifier<'a> {
                             .type_params
                             .iter()
                             .cloned()
-                            .zip(targs.into_iter())
+                            .zip(targs)
                             .collect();
                         if let Some(m) = decl.models.iter().find(|m| m.name == seg) {
                             cur_ty = Some(subst_inv_ty(&m.ty, &map));
@@ -1095,7 +1098,6 @@ impl<'a> Verifier<'a> {
                                     f.name, seg, decl.name, decl.crate_name
                                 ),
                                 Some(format!("`{}` fields are private outside `{}`", decl.name, decl.crate_name)),
-                                None,
                                 format!("expose a `model` property on `{}` and reference it instead of `.{}`", decl.name, seg),
                             );
                             break;
@@ -1133,7 +1135,6 @@ impl<'a> Verifier<'a> {
                                         f.name, seg, decl.name, decl.crate_name
                                     ),
                                     Some(format!("`{}` fields are private outside `{}`", decl.name, decl.crate_name)),
-                                    None,
                                     format!("expose a `model` property on `{}` and reference it instead of `.{}`", decl.name, seg),
                                 );
                                 continue;
@@ -1306,20 +1307,19 @@ impl<'a> Verifier<'a> {
 
     fn invariant_formula(
         &self,
-        decl: &StructDecl,
         e: &Expr,
         st: &VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Formula> {
         match &e.kind {
-            ExprKind::UnOp(UnOp::Not, x) => Some(Formula::not(self.invariant_formula(decl, x, st, subst)?)),
+            ExprKind::UnOp(UnOp::Not, x) => Some(Formula::negation(self.invariant_formula(x, st, subst)?)),
             ExprKind::BinOp(BinOp::And, l, r) => Some(Formula::And(vec![
-                self.invariant_formula(decl, l, st, subst)?,
-                self.invariant_formula(decl, r, st, subst)?,
+                self.invariant_formula(l, st, subst)?,
+                self.invariant_formula(r, st, subst)?,
             ])),
             ExprKind::BinOp(BinOp::Or, l, r) => Some(Formula::Or(vec![
-                self.invariant_formula(decl, l, st, subst)?,
-                self.invariant_formula(decl, r, st, subst)?,
+                self.invariant_formula(l, st, subst)?,
+                self.invariant_formula(r, st, subst)?,
             ])),
             ExprKind::Var(_) | ExprKind::FieldAccess(..) => match field_path(e).and_then(|p| subst.get(&p)) {
                 Some(v) => Some(Formula::eq(v.clone(), LinExpr::constant(1))),
@@ -1343,7 +1343,7 @@ impl<'a> Verifier<'a> {
                 let expanded = self.expand_calls(&with_models, &decl.crate_name, 0)?;
                 let mut subst = HashMap::new();
                 self.bind_invariant_paths(decl, &expanded, value, &mut subst)?;
-                let formula = self.invariant_formula(decl, &expanded, &blank, &subst)?;
+                let formula = self.invariant_formula(&expanded, &blank, &subst)?;
                 Some((inv.clone(), formula))
             })
             .collect()
@@ -1353,6 +1353,9 @@ impl<'a> Verifier<'a> {
         let crate_name = st.crate_name.clone();
         let Some(decl) = self.invariant_decl(&crate_name, sname) else { return };
         let facts = self.invariant_formulas(decl, &|rel| Some(LinExpr::var(st.current_ssa(&join(prefix, rel)))));
+        if facts.is_none() {
+            st.terms.borrow_mut().lose_assumption();
+        }
         st.path_conds.extend(facts.into_iter().flatten().map(|(_, f)| f));
     }
 
@@ -1433,6 +1436,9 @@ impl<'a> Verifier<'a> {
         let crate_name = st.crate_name.clone();
         if let Some(decl) = self.invariant_decl(&crate_name, sname) {
             let facts = self.invariant_formulas(decl, &|rel| ssas.get(&join(prefix, rel)).map(LinExpr::var));
+            if facts.is_none() {
+                st.terms.borrow_mut().lose_assumption();
+            }
             st.path_conds.extend(facts.into_iter().flatten().map(|(_, f)| f));
         }
         visiting.pop();
@@ -1462,7 +1468,12 @@ impl<'a> Verifier<'a> {
     ) -> BTreeMap<String, String> {
         let mut unused = HashMap::new();
         let mut fields = BTreeMap::new();
-        self.create_ret_struct_field_ssas_generic(st, stem, "", sname, type_args, &mut unused, &mut fields, 0);
+        self.create_ret_struct_field_ssas_generic(
+            st,
+            RetFields { ret_var: stem, ens_subst: &mut unused, out_field_ssas: &mut fields },
+            "",
+            StructTy { name: sname, args: type_args },
+        );
         self.assume_invariants_of_generic(st, sname, type_args, &fields);
         fields
     }
@@ -1504,7 +1515,6 @@ impl<'a> Verifier<'a> {
                 span,
                 format!("type invariants of `{}` cannot be established after {}", decl.name, what),
                 None,
-                None,
                 "give every field named by the invariant a linear value".to_string(),
             );
             return;
@@ -1514,11 +1524,13 @@ impl<'a> Verifier<'a> {
                 f,
                 st,
                 &goal,
-                "E_TYPE_INV",
-                &format!("type invariant `{}` of `{}` does not hold after {}", inv.to_source(), decl.name, what),
-                Some(inv.to_source()),
-                span,
-                "keep the invariant true after every statement that touches the struct",
+                Obligation {
+                    code: "E_TYPE_INV",
+                    msg: &format!("type invariant `{}` of `{}` does not hold after {}", inv.to_source(), decl.name, what),
+                    violated: Some(inv.to_source()),
+                    span,
+                    hint: "keep the invariant true after every statement that touches the struct",
+                },
             );
         }
     }
@@ -1659,7 +1671,7 @@ impl<'a> Verifier<'a> {
                         .type_params
                         .iter()
                         .cloned()
-                        .zip(targs.into_iter())
+                        .zip(targs)
                         .collect();
                     if let Some(m) = decl.models.iter().find(|m| m.name == seg) {
                         cur_ty = Some(subst_inv_ty(&m.ty, &map));

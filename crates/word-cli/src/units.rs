@@ -595,7 +595,7 @@ fn merge_presence<T: Clone>(
     }
 }
 
-fn keys<'a, V>(docs: [&'a BTreeMap<String, V>; 3]) -> BTreeSet<&'a String> {
+fn keys<V>(docs: [&BTreeMap<String, V>; 3]) -> BTreeSet<&String> {
     docs.into_iter().flat_map(BTreeMap::keys).collect()
 }
 

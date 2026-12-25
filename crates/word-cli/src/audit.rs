@@ -10,9 +10,12 @@ const PLACEHOLDER: &str = "__any";
 
 type Subst = BTreeMap<String, Type>;
 
-fn declarations(ws: &ResolvedWorkspace) -> ast::Program {
+pub fn declarations<'a>(
+    ws: &ResolvedWorkspace,
+    crates: impl IntoIterator<Item = &'a String>,
+) -> ast::Program {
     let mut combined = ast::Program::default();
-    for cname in &ws.graph.topo_order {
+    for cname in crates {
         append(&mut combined, ws.crates[cname].resolved_program.clone());
     }
     combined
@@ -198,7 +201,7 @@ fn audited(declared: &ast::Program) -> Result<ast::Program, String> {
 }
 
 pub fn report(ws: &ResolvedWorkspace, budgets: &BTreeMap<String, BTreeSet<String>>) -> Result<EffectAuditReport, String> {
-    let declared = declarations(ws);
+    let declared = declarations(ws, &ws.graph.topo_order);
     let program = audited(&declared)?;
     let mut report = audit_program_effects_sealed(&program, budgets, &sealed_sets(ws));
     let shown = |name: &str| match name.find(PLACEHOLDER) {

@@ -188,7 +188,6 @@ impl<'a> Verifier<'a> {
                     span,
                     format!("default value of `{}.{}` constructs `{}` with the same default", sname, field, sname),
                     Some("a default value that does not depend on itself".to_string()),
-                    None,
                     format!("provide `{}` explicitly inside its own default", field),
                 );
                 return self.unknown_default(st, ty);

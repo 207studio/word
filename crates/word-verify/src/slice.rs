@@ -1,3 +1,5 @@
+use crate::intrinsics::CallArgs;
+use crate::smt_bridge::Obligation;
 use std::collections::BTreeSet;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
@@ -8,13 +10,11 @@ impl<'a> Verifier<'a> {
     pub(crate) fn verify_slice_intrinsic(
         &mut self,
         f: &FnDecl,
-        callee: &str,
-        args: &[Expr],
-        arg_infos: &[ExprInfo],
-        arg_lins: &[Option<LinExpr>],
+        call: CallArgs<'_>,
         span: &Span,
         st: &mut VerifyState,
     ) -> ExprInfo {
+        let CallArgs { callee, args, infos: arg_infos, lins: arg_lins } = call;
         match callee {
             "slice.len" => {
                 if args.len() != 1 {
@@ -23,7 +23,6 @@ impl<'a> Verifier<'a> {
                         "E_ARITY_MISMATCH",
                         span,
                         format!("`slice.len` expects 1 arg, got {}", args.len()),
-                        None,
                         None,
                         "call `slice.len(s)` with a single `Slice<T>`".to_string(),
                     );
@@ -40,7 +39,6 @@ impl<'a> Verifier<'a> {
                         &args[0].span,
                         format!("`slice.len` requires a `Slice<T>` argument, got `{}`", args[0].to_source()),
                         None,
-                        None,
                         "pass a `Slice<T>` value to `slice.len`".to_string(),
                     );
                     let r = st.fresh("slice_len");
@@ -55,7 +53,6 @@ impl<'a> Verifier<'a> {
                         "E_ARITY_MISMATCH",
                         span,
                         format!("`slice.from_str` expects 1 string literal arg, got {}", args.len()),
-                        None,
                         None,
                         "call `slice.from_str(\"...\")`".to_string(),
                     );
@@ -76,7 +73,6 @@ impl<'a> Verifier<'a> {
                         &args[0].span,
                         "`slice.from_str` requires a string literal".to_string(),
                         None,
-                        None,
                         "pass a string literal like `slice.from_str(\"hello\")`".to_string(),
                     );
                     ExprInfo::none()
@@ -91,7 +87,6 @@ impl<'a> Verifier<'a> {
                         "E_ARITY_MISMATCH",
                         span,
                         format!("`slice.from_buf` expects 3 args (buf, off, len), got {}", args.len()),
-                        None,
                         None,
                         "call `slice.from_buf(buf, off, len)`".to_string(),
                     );
@@ -112,7 +107,6 @@ impl<'a> Verifier<'a> {
                                 bname
                             ),
                             Some(format!("`{}` live before slice.from_buf", bname)),
-                            None,
                             format!("create slice from `{}` before calling `mem.free({}, ...)`", bname, bname),
                         );
                     }
@@ -132,11 +126,13 @@ impl<'a> Verifier<'a> {
                                 f,
                                 st,
                                 &goal,
-                                "E_SLICE_BOUNDS",
-                                &format!("`slice.from_buf({}, {}, {})` exceeds tracked buffer capacity", args[0].to_source(), args[1].to_source(), args[2].to_source()),
-                                Some(format!("0 <= {1} && 0 <= {2} && {1} + {2} <= cap({0})", args[0].to_source(), args[1].to_source(), args[2].to_source())),
-                                span,
-                                &format!("prove `0 <= {0} && 0 <= {1} && {0} + {1} <= cap` via `req`/`if`", args[1].to_source(), args[2].to_source()),
+                                Obligation {
+                                    code: "E_SLICE_BOUNDS",
+                                    msg: &format!("`slice.from_buf({}, {}, {})` exceeds tracked buffer capacity", args[0].to_source(), args[1].to_source(), args[2].to_source()),
+                                    violated: Some(format!("0 <= {1} && 0 <= {2} && {1} + {2} <= cap({0})", args[0].to_source(), args[1].to_source(), args[2].to_source())),
+                                    span,
+                                    hint: &format!("prove `0 <= {0} && 0 <= {1} && {0} + {1} <= cap` via `req`/`if`", args[1].to_source(), args[2].to_source()),
+                                },
                             ) {
                                 st.eliminated_bounds_checks += 1;
                             }
@@ -146,7 +142,6 @@ impl<'a> Verifier<'a> {
                                 "E_SLICE_BOUNDS",
                                 span,
                                 "`slice.from_buf` offset + len overflow".to_string(),
-                                None,
                                 None,
                                 "constrain `off` and `len` within buffer capacity".to_string(),
                             );
@@ -158,7 +153,6 @@ impl<'a> Verifier<'a> {
                             span,
                             "`slice.from_buf` requires linear `off` and `len` expressions".to_string(),
                             None,
-                            None,
                             "bind `off` and `len` with linear bounds <= buffer capacity".to_string(),
                         );
                     }
@@ -169,7 +163,6 @@ impl<'a> Verifier<'a> {
                         span,
                         format!("`slice.from_buf` buffer `{}` has no statically proven capacity", args[0].to_source()),
                         Some(format!("buf_cap({}) known", args[0].to_source())),
-                        None,
                         format!("allocate `{}` via `let {} = mem.alloc(cap)` in the same scope before calling `slice.from_buf`", args[0].to_source(), args[0].to_source()),
                     );
                 }
@@ -197,7 +190,6 @@ impl<'a> Verifier<'a> {
                         span,
                         format!("`slice.from_array` expects 3 args (arr, off, len), got {}", args.len()),
                         None,
-                        None,
                         "call `slice.from_array(arr, off, len)`".to_string(),
                     );
                     return ExprInfo::none();
@@ -210,7 +202,6 @@ impl<'a> Verifier<'a> {
                             "E_TYPE_MISMATCH",
                             &args[0].span,
                             format!("`slice.from_array` first argument `{}` must be a fixed array `[T; N]`", args[0].to_source()),
-                            None,
                             None,
                             "pass a `[T; N]` array variable to `slice.from_array`".to_string(),
                         );
@@ -228,11 +219,13 @@ impl<'a> Verifier<'a> {
                             f,
                             st,
                             &goal,
-                            "E_SLICE_BOUNDS",
-                            &format!("`slice.from_array({}, {}, {})` out of array bounds (len = {})", args[0].to_source(), args[1].to_source(), args[2].to_source(), arr_n),
-                            Some(format!("0 <= {0} && 0 <= {1} && {0} + {1} <= {2}", args[1].to_source(), args[2].to_source(), arr_n)),
-                            span,
-                            &format!("prove `0 <= {0} && 0 <= {1} && {0} + {1} <= {2}` via `req`/`if`", args[1].to_source(), args[2].to_source(), arr_n),
+                            Obligation {
+                                code: "E_SLICE_BOUNDS",
+                                msg: &format!("`slice.from_array({}, {}, {})` out of array bounds (len = {})", args[0].to_source(), args[1].to_source(), args[2].to_source(), arr_n),
+                                violated: Some(format!("0 <= {0} && 0 <= {1} && {0} + {1} <= {2}", args[1].to_source(), args[2].to_source(), arr_n)),
+                                span,
+                                hint: &format!("prove `0 <= {0} && 0 <= {1} && {0} + {1} <= {2}` via `req`/`if`", args[1].to_source(), args[2].to_source(), arr_n),
+                            },
                         ) {
                             st.eliminated_bounds_checks += 1;
                         }
@@ -243,7 +236,6 @@ impl<'a> Verifier<'a> {
                             span,
                             "`slice.from_array` offset + len overflow".to_string(),
                             None,
-                            None,
                             format!("constrain `off` and `len` within [0, {}]", arr_n),
                         );
                     }
@@ -253,7 +245,6 @@ impl<'a> Verifier<'a> {
                         "E_SLICE_BOUNDS",
                         span,
                         "`slice.from_array` requires linear `off` and `len` expressions".to_string(),
-                        None,
                         None,
                         format!("guard `0 <= off && 0 <= len && off + len <= {}`", arr_n),
                     );
@@ -283,7 +274,6 @@ impl<'a> Verifier<'a> {
                         span,
                         format!("`{}` expects 3 args (s, lo, hi), got {}", callee, args.len()),
                         None,
-                        None,
                         format!("call `{}(s, lo, hi)`", callee),
                     );
                     return ExprInfo::none();
@@ -299,7 +289,6 @@ impl<'a> Verifier<'a> {
                             callee
                         ),
                         Some(format!("backing buffer of `{}` live", args[0].to_source())),
-                        None,
                         format!("do not subslice `{}` after freeing its backing buffer", args[0].to_source()),
                     );
                 }
@@ -311,7 +300,6 @@ impl<'a> Verifier<'a> {
                             "E_TYPE_MISMATCH",
                             &args[0].span,
                             format!("`{}` first argument `{}` must be a `Slice<T>`", callee, args[0].to_source()),
-                            None,
                             None,
                             "pass a `Slice<T>` value to `slice.sub`".to_string(),
                         );
@@ -329,11 +317,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &goal,
-                        "E_SLICE_BOUNDS",
-                        &format!("`{}({}, {}, {})` subslice bounds unproven (must prove `0 <= lo <= hi <= s.len`)", callee, args[0].to_source(), args[1].to_source(), args[2].to_source()),
-                        Some(format!("0 <= {1} && {1} <= {2} && {2} <= {0}.len", args[0].to_source(), args[1].to_source(), args[2].to_source())),
-                        span,
-                        &format!("guard `0 <= {1} && {1} <= {2} && {2} <= {0}.len` via `req` or `if`", args[0].to_source(), args[1].to_source(), args[2].to_source()),
+                        Obligation {
+                            code: "E_SLICE_BOUNDS",
+                            msg: &format!("`{}({}, {}, {})` subslice bounds unproven (must prove `0 <= lo <= hi <= s.len`)", callee, args[0].to_source(), args[1].to_source(), args[2].to_source()),
+                            violated: Some(format!("0 <= {1} && {1} <= {2} && {2} <= {0}.len", args[0].to_source(), args[1].to_source(), args[2].to_source())),
+                            span,
+                            hint: &format!("guard `0 <= {1} && {1} <= {2} && {2} <= {0}.len` via `req` or `if`", args[0].to_source(), args[1].to_source(), args[2].to_source()),
+                        },
                     ) {
                         st.eliminated_bounds_checks += 1;
                     }
@@ -345,7 +335,6 @@ impl<'a> Verifier<'a> {
                         span,
                         format!("`{}` requires linear `lo` and `hi` bounds", callee),
                         Some(format!("0 <= lo && lo <= hi && hi <= {}.len", args[0].to_source())),
-                        None,
                         format!("guard `0 <= lo && lo <= hi && hi <= {}.len`", args[0].to_source()),
                     );
                 }
@@ -374,7 +363,6 @@ impl<'a> Verifier<'a> {
                         span,
                         format!("`{}` expects 2 args (s, idx), got {}", callee, args.len()),
                         None,
-                        None,
                         format!("call `{}(s, idx)`", callee),
                     );
                     return ExprInfo::none();
@@ -390,7 +378,6 @@ impl<'a> Verifier<'a> {
                             callee
                         ),
                         Some(format!("backing buffer of `{}` live", args[0].to_source())),
-                        None,
                         format!("read from `{}` before calling `mem.free` on its backing buffer", args[0].to_source()),
                     );
                 }
@@ -402,7 +389,6 @@ impl<'a> Verifier<'a> {
                             "E_TYPE_MISMATCH",
                             &args[0].span,
                             format!("`{}` first argument `{}` must be a `Slice<T>`", callee, args[0].to_source()),
-                            None,
                             None,
                             format!("pass a `Slice<T>` to `{}`", callee),
                         );
@@ -416,7 +402,6 @@ impl<'a> Verifier<'a> {
                         &args[0].span,
                         format!("`slice.load_u8` expects `Slice<u8>`, got `Slice<{}>`", elem_ty.display()),
                         None,
-                        None,
                         "use `slice.load_i64` for `Slice<i64>` or pass a `Slice<u8>`".to_string(),
                     );
                 } else if callee == "slice.load_i64" && elem_ty != Type::I64 {
@@ -425,7 +410,6 @@ impl<'a> Verifier<'a> {
                         "E_TYPE_MISMATCH",
                         &args[0].span,
                         format!("`slice.load_i64` expects `Slice<i64>`, got `Slice<{}>`", elem_ty.display()),
-                        None,
                         None,
                         "use `slice.load_u8` for `Slice<u8>` or pass a `Slice<i64>`".to_string(),
                     );
@@ -439,11 +423,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &goal,
-                        "E_SLICE_BOUNDS",
-                        &format!("`{}({}, {})` out of bounds (must prove `0 <= idx && idx < {}.len`)", callee, args[0].to_source(), args[1].to_source(), args[0].to_source()),
-                        Some(format!("0 <= {1} && {1} < {0}.len", args[0].to_source(), args[1].to_source())),
-                        span,
-                        &format!("guard `if {1} >= 0 && {1} < {0}.len` or iterate with `for {1} in 0..{0}.len`", args[0].to_source(), args[1].to_source()),
+                        Obligation {
+                            code: "E_SLICE_BOUNDS",
+                            msg: &format!("`{}({}, {})` out of bounds (must prove `0 <= idx && idx < {}.len`)", callee, args[0].to_source(), args[1].to_source(), args[0].to_source()),
+                            violated: Some(format!("0 <= {1} && {1} < {0}.len", args[0].to_source(), args[1].to_source())),
+                            span,
+                            hint: &format!("guard `if {1} >= 0 && {1} < {0}.len` or iterate with `for {1} in 0..{0}.len`", args[0].to_source(), args[1].to_source()),
+                        },
                     ) {
                         st.eliminated_bounds_checks += 1;
                     }
@@ -454,7 +440,6 @@ impl<'a> Verifier<'a> {
                         span,
                         format!("non-linear slice index `{}` in `{}` cannot be proven in [0, {}.len)", args[1].to_source(), callee, args[0].to_source()),
                         Some(format!("0 <= {1} && {1} < {0}.len", args[0].to_source(), args[1].to_source())),
-                        None,
                         format!("guard index with `0 <= idx && idx < {}.len`", args[0].to_source()),
                     );
                 }
@@ -475,7 +460,6 @@ impl<'a> Verifier<'a> {
                         span,
                         format!("`{}` expects 3 args (s, idx, val), got {}", callee, args.len()),
                         None,
-                        None,
                         format!("call `{}(s, idx, val)`", callee),
                     );
                     return ExprInfo::none();
@@ -491,7 +475,6 @@ impl<'a> Verifier<'a> {
                             callee
                         ),
                         Some(format!("backing buffer of `{}` live", args[0].to_source())),
-                        None,
                         format!("write to `{}` before calling `mem.free` on its backing buffer", args[0].to_source()),
                     );
                 }
@@ -502,7 +485,6 @@ impl<'a> Verifier<'a> {
                         span,
                         format!("cannot mutate read-only `view` slice `{}` via `{}`", args[0].to_source(), callee),
                         Some(format!("view {}", args[0].to_source())),
-                        None,
                         format!("remove `view` from `{}` to allow slice writes", args[0].to_source()),
                     );
                 }
@@ -514,7 +496,6 @@ impl<'a> Verifier<'a> {
                             "E_TYPE_MISMATCH",
                             &args[0].span,
                             format!("`{}` first argument `{}` must be a `Slice<T>`", callee, args[0].to_source()),
-                            None,
                             None,
                             format!("pass a mutable `Slice<T>` to `{}`", callee),
                         );
@@ -528,7 +509,6 @@ impl<'a> Verifier<'a> {
                         &args[0].span,
                         format!("`slice.store_u8` expects `Slice<u8>`, got `Slice<{}>`", elem_ty.display()),
                         None,
-                        None,
                         "use `slice.store_i64` for `Slice<i64>` or pass a `Slice<u8>`".to_string(),
                     );
                 } else if callee == "slice.store_i64" && elem_ty != Type::I64 {
@@ -537,7 +517,6 @@ impl<'a> Verifier<'a> {
                         "E_TYPE_MISMATCH",
                         &args[0].span,
                         format!("`slice.store_i64` expects `Slice<i64>`, got `Slice<{}>`", elem_ty.display()),
-                        None,
                         None,
                         "use `slice.store_u8` for `Slice<u8>` or pass a `Slice<i64>`".to_string(),
                     );
@@ -551,11 +530,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &goal,
-                        "E_SLICE_BOUNDS",
-                        &format!("`{}({}, {}, ...)` out of bounds (must prove `0 <= idx && idx < {}.len`)", callee, args[0].to_source(), args[1].to_source(), args[0].to_source()),
-                        Some(format!("0 <= {1} && {1} < {0}.len", args[0].to_source(), args[1].to_source())),
-                        span,
-                        &format!("guard `if {1} >= 0 && {1} < {0}.len` or iterate with `for {1} in 0..{0}.len`", args[0].to_source(), args[1].to_source()),
+                        Obligation {
+                            code: "E_SLICE_BOUNDS",
+                            msg: &format!("`{}({}, {}, ...)` out of bounds (must prove `0 <= idx && idx < {}.len`)", callee, args[0].to_source(), args[1].to_source(), args[0].to_source()),
+                            violated: Some(format!("0 <= {1} && {1} < {0}.len", args[0].to_source(), args[1].to_source())),
+                            span,
+                            hint: &format!("guard `if {1} >= 0 && {1} < {0}.len` or iterate with `for {1} in 0..{0}.len`", args[0].to_source(), args[1].to_source()),
+                        },
                     ) {
                         st.eliminated_bounds_checks += 1;
                     }
@@ -566,7 +547,6 @@ impl<'a> Verifier<'a> {
                         span,
                         format!("non-linear slice write index `{}` in `{}` cannot be proven in [0, {}.len)", args[1].to_source(), callee, args[0].to_source()),
                         Some(format!("0 <= {1} && {1} < {0}.len", args[0].to_source(), args[1].to_source())),
-                        None,
                         format!("guard index with `0 <= idx && idx < {}.len`", args[0].to_source()),
                     );
                 }
@@ -580,7 +560,6 @@ impl<'a> Verifier<'a> {
                     "E_UNKNOWN_FN",
                     span,
                     format!("unknown slice intrinsic `{}`", callee),
-                    None,
                     None,
                     "use `slice.len`, `slice.from_buf`, `slice.from_array`, `slice.from_str`, `slice.sub`, `slice.load_u8`, `slice.load_i64`, `slice.store_u8`, or `slice.store_i64`".to_string(),
                 );

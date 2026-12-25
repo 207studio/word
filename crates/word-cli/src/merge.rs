@@ -18,6 +18,7 @@ use crate::link;
 use crate::load;
 use crate::single;
 use crate::source;
+use crate::trust::Trust;
 use crate::units::{declarations, three_way_merge_word_source};
 use crate::ws::{default_jobs, target_list, verify_workspace_crates};
 use crate::{load_program_with_imports, LoadError};
@@ -166,7 +167,7 @@ pub fn run_parallel_op(
         }
     }
 
-    let mut merged_written = false;
+    let mut merged_trust: Option<Trust> = None;
     if let Some(out_file) = merge_out {
         if !conflicts.is_empty() {
             let msg = format!(
@@ -229,8 +230,8 @@ pub fn run_parallel_op(
             export_pub: false,
         };
         match single::check(&req) {
-            Ok(_) => {
-                merged_written = true;
+            Ok(checked) => {
+                merged_trust = Some(checked.trust);
             }
             Err(single::Failure::Parse(msg)) => {
                 handle_load_error(LoadError::Parse(msg), out_file, agent_fmt);
@@ -269,6 +270,7 @@ pub fn run_parallel_op(
     let elapsed_us = t0.elapsed().as_micros();
     let mergeable = conflicts.is_empty() && contract_changes.is_empty();
     let ok = conflicts.is_empty();
+    let merged_written = merged_trust.is_some();
     let status = if merged_written {
         "merged_and_proven"
     } else if !conflicts.is_empty() {
@@ -281,7 +283,7 @@ pub fn run_parallel_op(
 
     if agent_fmt {
         println!(
-            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, \"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, \"contract_breaks\": {}, \"elapsed_us\": {}}}",
+            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, \"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, \"contract_breaks\": {}, \"elapsed_us\": {}{}}}",
             ok,
             json_str(status),
             mergeable,
@@ -290,11 +292,15 @@ pub fn run_parallel_op(
             json_str_array(b_changed.iter().map(String::as_str)),
             json_str_array(conflicts.iter().map(String::as_str)),
             json_str_array(contract_changes.iter().map(String::as_str)),
-            elapsed_us
+            elapsed_us,
+            merged_trust.map(|t| format!(", {}", t.json_field())).unwrap_or_default()
         );
     } else {
+        let assumed = merged_trust
+            .and_then(|t| t.qualifier().map(|_| format!(" | {}", t.proven())))
+            .unwrap_or_default();
         println!(
-            "PARALLEL {} ({}µs) | safe={} | merged_proven={} | agent_a={:?} | agent_b={:?} | conflicts={:?} | contract_changes={:?}",
+            "PARALLEL {} ({}µs) | safe={} | merged_proven={} | agent_a={:?} | agent_b={:?} | conflicts={:?} | contract_changes={:?}{}",
             if merge_out.is_some() { "MERGE" } else { "CHECK" },
             elapsed_us,
             mergeable,
@@ -302,7 +308,8 @@ pub fn run_parallel_op(
             a_changed,
             b_changed,
             conflicts,
-            contract_changes
+            contract_changes,
+            assumed
         );
     }
     if !conflicts.is_empty() {
@@ -792,6 +799,8 @@ pub fn run_ws_parallel_merge(
     let mut total_fns = 0usize;
     let mut total_verify_us = 0u128;
     let mut skipped_targets: Vec<&str> = Vec::new();
+    let mut trust = Trust::default();
+    let mut uninstantiated: BTreeSet<String> = BTreeSet::new();
 
     // Verify EVERY crate on EVERY declared target it supports across all 8 WORD v2.0 targets
     // (using CrateProofCache per (crate, target) so repeated proofs stay fast and target-isolated).
@@ -861,6 +870,8 @@ pub fn run_ws_parallel_merge(
         };
         let summary = verify_workspace_crates(&ws, &to_verify, target, jobs, true);
         total_verify_us += summary.total_verify_us;
+        trust = trust.union(Trust::of_crates(&ws, summary.results.iter().map(|r| &r.crate_name)));
+        uninstantiated.extend(summary.unverified_generics());
         for r in summary.results {
             verified_crates.insert(r.crate_name);
             total_fns += r.functions_verified;
@@ -933,10 +944,12 @@ pub fn run_ws_parallel_merge(
         process::exit(2);
     }
 
+    let uninstantiated: Vec<String> = uninstantiated.into_iter().collect();
+    let trust = trust.with_unverified(&uninstantiated);
     let elapsed_us = t0.elapsed().as_micros();
     if agent_fmt {
         println!(
-            "{{\"ok\": true, \"status\": \"merged_and_proven\", \"merged_verified\": true, \"output_dir\": {}, \"files_merged\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"targets_skipped\": {}, \"agent_a_files\": {}, \"agent_b_files\": {}, \"conflicts\": [], \"verify_us\": {}, \"elapsed_us\": {}}}",
+            "{{\"ok\": true, \"status\": \"merged_and_proven\", \"merged_verified\": true, \"output_dir\": {}, \"files_merged\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"targets_skipped\": {}, \"agent_a_files\": {}, \"agent_b_files\": {}, \"conflicts\": [], \"verify_us\": {}, \"elapsed_us\": {}, {}}}",
             json_str(&out_dir.display().to_string()),
             merged_files.len(),
             verified_crates.len(),
@@ -946,10 +959,13 @@ pub fn run_ws_parallel_merge(
             json_str_array(b_changed_files.iter().map(String::as_str)),
             total_verify_us,
             elapsed_us,
+            trust.json_field(),
         );
     } else {
+        let assumed = trust.qualifier().map(|q| format!(" ({q})")).unwrap_or_default();
         println!(
-            "WS PARALLEL MERGE PROVEN ({}µs) | out={} | files={} | crates_verified={} | fns={} | verify={}µs",
+            "WS PARALLEL MERGE PROVEN{} ({}µs) | out={} | files={} | crates_verified={} | fns={} | verify={}µs",
+            assumed,
             elapsed_us,
             out_dir.display(),
             merged_files.len(),

@@ -1,3 +1,7 @@
+use crate::struct_ssa::RetFields;
+use crate::struct_ssa::StructTy;
+use crate::intrinsics::CallArgs;
+use crate::smt_bridge::Obligation;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
@@ -6,11 +10,41 @@ use crate::numeric::fold_builtin;
 use crate::typecheck::known_type;
 use crate::old::{bind_old, rewrite_old};
 use crate::cap::fn_canonical_key;
-use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
+use crate::confirm::Term;
+use crate::state::{single_var, ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{
     enum_may_contain_slice, field_path, field_root, paths_overlap, place_root_var,
 };
 use crate::{Verifier, MAX_SLICE_LEN};
+
+pub(crate) struct HandleUse<'a> {
+    pub(crate) expected: &'a [&'a str],
+    pub(crate) consume: bool,
+    pub(crate) callee: &'a str,
+}
+
+struct VariantExpr<'a> {
+    enum_name: &'a str,
+    variant: &'a str,
+    payload: Option<&'a Expr>,
+    type_args: &'a [Type],
+}
+
+fn record_element(f: &FnDecl, st: &VerifyState, array: &Expr, index: Option<LinExpr>, len: LinExpr, loaded: &ExprInfo) {
+    let ExprKind::Var(base) = &array.kind else { return };
+    let unwritable = |p: &Param| match p.ty {
+        Type::Array(..) | Type::NamedArray(..) => p.ownership != Ownership::Inout,
+        Type::Slice(_) => p.ownership == Ownership::View,
+        _ => false,
+    };
+    let scalar = loaded.ty.as_ref().is_some_and(|t| t.is_integer() || matches!(t, Type::Bool | Type::Enum(_)));
+    if !scalar || st.current_ssa(base) != *base || !f.params.iter().any(|p| p.name == *base && unwritable(p)) {
+        return;
+    }
+    if let (Some(index), Some(elem)) = (index, loaded.lin.as_ref().and_then(single_var)) {
+        st.define(elem, Term::Element { base: base.clone(), index, len });
+    }
+}
 
 impl<'a> Verifier<'a> {
     pub(crate) fn verify_expr(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState) -> Option<LinExpr> {
@@ -21,10 +55,12 @@ impl<'a> Verifier<'a> {
     pub(crate) fn eval_condition(&mut self, f: &FnDecl, cond: &Expr, st: &mut VerifyState) -> Option<(Formula, Formula)> {
         let info = self.verify_expr_info(f, cond, st);
         self.require_bool(f, &info, cond);
-        match info.lin {
+        let meaning = match info.lin {
             Some(lin) if info.ty == Some(Type::Bool) => Some(st.bool_meaning(&lin)),
             _ => self.bool_meaning_of(cond, st, &HashMap::new()),
-        }
+        };
+        self.unmodeled_assumption |= meaning.is_none();
+        meaning
     }
 
     pub(crate) fn verify_expr_info(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState) -> ExprInfo {
@@ -67,7 +103,6 @@ impl<'a> Verifier<'a> {
                             name, state
                         ),
                         Some(format!("{} acquired from OS intrinsic", name)),
-                        None,
                         "acquire OS handles via `fs.open`, `net.tcp_listen`, `net.tcp_accept`, or `net.tcp_connect`".to_string(),
                     );
                 }
@@ -76,7 +111,7 @@ impl<'a> Verifier<'a> {
                     state: state.clone(),
                 })
             }
-            ExprKind::EnumVariant { enum_name, variant, payload, type_args } => self.enum_variant(f, expr, st, enum_name, variant, payload.as_deref(), type_args),
+            ExprKind::EnumVariant { enum_name, variant, payload, type_args } => self.enum_variant(f, expr, st, VariantExpr { enum_name, variant, payload: payload.as_deref(), type_args }),
             ExprKind::StructLit { name: sname, fields, type_args } => self.struct_lit(f, expr, st, sname, fields, type_args),
             ExprKind::FieldAccess(base, field) => self.field_access(f, expr, st, base, field),
             ExprKind::Var(name) => self.var_read(f, expr, st, name),
@@ -109,14 +144,20 @@ impl<'a> Verifier<'a> {
             ExprKind::ArrayRepeat(val, n) => self.array_repeat(f, st, val, *n),
             ExprKind::ArrayRepeatConst(val, const_name) => self.array_repeat_const(f, expr, st, val, const_name),
             ExprKind::Index(arr_expr, idx_expr) => self.index_read(f, expr, st, arr_expr, idx_expr),
-            ExprKind::Call { callee, args, type_args } => self.verify_call(f, expr, st, callee, args, type_args),
+            ExprKind::Call { callee, args, type_args } => {
+                if callee != "slice.len" {
+                    for base in args.iter().filter_map(field_path) {
+                        st.terms.borrow_mut().disturb(&base);
+                    }
+                }
+                self.verify_call(f, expr, st, callee, args, type_args)
+            }
             ExprKind::MethodCall { method, .. } => {
                 self.emit_fn_diag(
                     f,
                     "E_UNKNOWN_FN",
                     &expr.span,
                     format!("unresolved method call `.{}()` (run surface resolution before verification)", method),
-                    None,
                     None,
                     "run `word_surface::resolve_surface` or `word_mono::monomorphize_program` before verification".to_string(),
                 );
@@ -129,7 +170,6 @@ impl<'a> Verifier<'a> {
                     &expr.span,
                     "unresolved control expression reached verifier".to_string(),
                     None,
-                    None,
                     "run `word_surface::desugar_control_exprs` before verification".to_string(),
                 );
                 ExprInfo::none()
@@ -138,7 +178,8 @@ impl<'a> Verifier<'a> {
     }
 
     #[inline(never)]
-    fn enum_variant(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState, enum_name: &str, variant: &str, payload: Option<&Expr>, type_args: &[Type]) -> ExprInfo {
+    fn enum_variant(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState, named: VariantExpr<'_>) -> ExprInfo {
+        let VariantExpr { enum_name, variant, payload, type_args } = named;
         if let Some(vdecl) = self.enums.get(enum_name).and_then(|m| m.get(variant)).cloned() {
             let enum_decl_tps: Vec<String> = self
                 .types
@@ -206,7 +247,6 @@ impl<'a> Verifier<'a> {
                                     pty.display()
                                 ),
                                 None,
-                                None,
                                 format!("pass a payload of type `{}` to `{}::{}`", pty.display(), enum_name, variant),
                             );
                         }
@@ -221,7 +261,6 @@ impl<'a> Verifier<'a> {
                                 enum_name,
                                 variant
                             ),
-                            None,
                             None,
                             format!("pass a payload of type `{}` to `{}::{}`", pty.display(), enum_name, variant),
                         );
@@ -239,7 +278,6 @@ impl<'a> Verifier<'a> {
                                 variant
                             ),
                             Some(format!("backing buffer of `{}` live", pexpr.to_source())),
-                            None,
                             "construct payload enum before freeing the backing buffer".to_string(),
                         );
                     }
@@ -253,7 +291,6 @@ impl<'a> Verifier<'a> {
                                         &pexpr.span,
                                         format!("cannot move `view` linear value '{}' into `{}::{}`", vname, enum_name, variant),
                                         Some(format!("own {}", vname)),
-                                        None,
                                         format!("pass an `own` value to `{}::{}`", enum_name, variant),
                                     );
                                 }
@@ -273,7 +310,7 @@ impl<'a> Verifier<'a> {
                     let resolved = if matches!(pty, Type::TypeParam(_)) { pinfo.ty.clone().unwrap_or(pty.clone()) } else { pty.clone() };
                     let value = if self.is_comparable_payload(&resolved) {
                         let handle = st.fresh("en");
-                        st.path_conds.push(Formula::eq(LinExpr::var(&handle), disc));
+                        st.equate(&handle, disc);
                         if let Some(ref lin) = pinfo.lin {
                             st.bind_value(&format!("{}!p", handle), lin);
                         }
@@ -302,7 +339,6 @@ impl<'a> Verifier<'a> {
                             pty.display()
                         ),
                         None,
-                        None,
                         format!("construct `{}::{}(<{}>)` with a payload", enum_name, variant, pty.display()),
                     );
                     return ExprInfo::with_lin(
@@ -322,7 +358,6 @@ impl<'a> Verifier<'a> {
                             enum_name, variant
                         ),
                         None,
-                        None,
                         format!("construct `{}::{}` without arguments", enum_name, variant),
                     );
                 }
@@ -341,7 +376,6 @@ impl<'a> Verifier<'a> {
             &expr.span,
             format!("unknown enum variant `{}::{}`", enum_name, variant),
             None,
-            None,
             format!("check declared variants of enum `{}`", enum_name),
         );
         ExprInfo::none()
@@ -359,7 +393,6 @@ impl<'a> Verifier<'a> {
                         &fexpr.span,
                         format!("duplicate field `{}` in struct literal `{}`", fname, sname),
                         None,
-                        None,
                         format!("remove duplicate initializer for field `{}`", fname),
                     );
                 }
@@ -369,7 +402,6 @@ impl<'a> Verifier<'a> {
                         "E_STRUCT_FIELDS",
                         &fexpr.span,
                         format!("unknown field `{}` in struct literal `{}`", fname, sname),
-                        None,
                         None,
                         format!("remove `{}` or check fields declared on `struct {}`", fname, sname),
                     );
@@ -404,7 +436,6 @@ impl<'a> Verifier<'a> {
                         "E_STRUCT_FIELDS",
                         &expr.span,
                         format!("struct '{}' missing required field '{}' (no default value)", sname, dfname),
-                        None,
                         None,
                         format!("add `{}: <{}>` to `{}` literal or define a default in `struct {}`", dfname, dfty.display(), sname, sname),
                     );
@@ -544,7 +575,6 @@ impl<'a> Verifier<'a> {
                 &expr.span,
                 format!("unknown struct `{}`", sname),
                 None,
-                None,
                 format!("declare `struct {} {{ ... }}` at top level", sname),
             );
             ExprInfo::none()
@@ -563,7 +593,6 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("use-after-consume: resource '{}' was already consumed at line {}", root, line),
                         Some(format!("{} live", root)),
-                        None,
                         format!("do not reference '{}' after consuming/moving it", root),
                     );
                 }
@@ -827,7 +856,6 @@ impl<'a> Verifier<'a> {
                 &expr.span,
                 format!("use-after-consume: resource '{}' was already consumed at line {}", name, line),
                 Some(format!("{} live", name)),
-                None,
                 format!("do not reference '{}' after consuming/moving it", name),
             );
         }
@@ -985,7 +1013,6 @@ impl<'a> Verifier<'a> {
                             &step_span,
                             format!("linear resource '{}' conditionally mutated/consumed on RHS of short-circuit boolean operator", k),
                             Some(format!("linear state agreement for {}", k)),
-                            None,
                             format!("avoid consuming/transitioning '{}' inside `&&`/`||` RHS", k),
                         );
                     }
@@ -1108,7 +1135,6 @@ impl<'a> Verifier<'a> {
                     &expr.span,
                     format!("array repeat length const `{}` = {} must be in [0, {}]", const_name, n, MAX_SLICE_LEN),
                     Some(format!("0 <= {} <= {}", const_name, MAX_SLICE_LEN)),
-                    None,
                     format!("set `const {}` to a non-negative integer <= {}", const_name, MAX_SLICE_LEN),
                 );
                 ExprInfo::none()
@@ -1119,7 +1145,6 @@ impl<'a> Verifier<'a> {
                     "E_UNRESOLVED_CONST",
                     &expr.span,
                     format!("unresolved constant `{}` in array repeat `[ {}; {} ]`", const_name, val.to_source(), const_name),
-                    None,
                     None,
                     format!("define `const {}: i64 = <N>` before using it in array repeat", const_name),
                 );
@@ -1135,6 +1160,7 @@ impl<'a> Verifier<'a> {
         self.require_numeric(f, &idx_info, idx_expr);
         match arr_info.ty.clone() {
             Some(Type::Array(elem_ty, n)) => {
+                let index = idx_info.lin.clone();
                 if let Some(idx_e) = idx_info.lin {
                     let bounds_goal = Formula::And(vec![
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
@@ -1144,11 +1170,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &bounds_goal,
-                        "E_BOUNDS_UNPROVEN",
-                        &format!("array index `{}[{}]` out-of-bounds (len = {})", arr_expr.to_source(), idx_expr.to_source(), n),
-                        Some(format!("0 <= {} < {}", idx_expr.to_source(), n)),
-                        &expr.span,
-                        &format!("add `req {} >= 0 && {} < {}` or loop invariant", idx_expr.to_source(), idx_expr.to_source(), n),
+                        Obligation {
+                            code: "E_BOUNDS_UNPROVEN",
+                            msg: &format!("array index `{}[{}]` out-of-bounds (len = {})", arr_expr.to_source(), idx_expr.to_source(), n),
+                            violated: Some(format!("0 <= {} < {}", idx_expr.to_source(), n)),
+                            span: &expr.span,
+                            hint: &format!("add `req {} >= 0 && {} < {}` or loop invariant", idx_expr.to_source(), idx_expr.to_source(), n),
+                        },
                     ) {
                         st.eliminated_bounds_checks += 1;
                     }
@@ -1159,11 +1187,12 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("non-linear array index `{}` cannot be proven in [0, {})", idx_expr.to_source(), n),
                         Some(format!("0 <= {} < {}", idx_expr.to_source(), n)),
-                        None,
                         "mask or guard index with a decidable linear bound".to_string(),
                     );
                 }
-                self.load_element_info(&arr_info, *elem_ty, st, "elem")
+                let loaded = self.load_element_info(&arr_info, *elem_ty, st, "elem");
+                record_element(f, st, arr_expr, index, LinExpr::constant(n as i128), &loaded);
+                loaded
             }
             Some(Type::Slice(elem_ty)) => {
                 if arr_info.is_freed_slice {
@@ -1176,10 +1205,10 @@ impl<'a> Verifier<'a> {
                             arr_expr.to_source()
                         ),
                         Some(format!("backing buffer of `{}` live", arr_expr.to_source())),
-                        None,
                         format!("do not index `{}` after freeing its backing buffer", arr_expr.to_source()),
                     );
                 }
+                let index = idx_info.lin.clone();
                 if let (Some(idx_e), Some(slen)) = (idx_info.lin, arr_info.slice_len.clone()) {
                     let bounds_goal = Formula::And(vec![
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
@@ -1189,11 +1218,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &bounds_goal,
-                        "E_SLICE_BOUNDS",
-                        &format!("slice index `{}[{}]` out of bounds (must prove `0 <= idx && idx < {}.len`)", arr_expr.to_source(), idx_expr.to_source(), arr_expr.to_source()),
-                        Some(format!("0 <= {} && {} < {}.len", idx_expr.to_source(), idx_expr.to_source(), arr_expr.to_source())),
-                        &expr.span,
-                        &format!("guard `if {0} >= 0 && {0} < {1}.len` or iterate with `for {0} in 0..{1}.len`", idx_expr.to_source(), arr_expr.to_source()),
+                        Obligation {
+                            code: "E_SLICE_BOUNDS",
+                            msg: &format!("slice index `{}[{}]` out of bounds (must prove `0 <= idx && idx < {}.len`)", arr_expr.to_source(), idx_expr.to_source(), arr_expr.to_source()),
+                            violated: Some(format!("0 <= {} && {} < {}.len", idx_expr.to_source(), idx_expr.to_source(), arr_expr.to_source())),
+                            span: &expr.span,
+                            hint: &format!("guard `if {0} >= 0 && {0} < {1}.len` or iterate with `for {0} in 0..{1}.len`", idx_expr.to_source(), arr_expr.to_source()),
+                        },
                     ) {
                         st.eliminated_bounds_checks += 1;
                     }
@@ -1204,11 +1235,14 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("non-linear slice index `{}` cannot be proven in [0, {}.len)", idx_expr.to_source(), arr_expr.to_source()),
                         Some(format!("0 <= {} && {} < {}.len", idx_expr.to_source(), idx_expr.to_source(), arr_expr.to_source())),
-                        None,
                         format!("guard index with `0 <= idx && idx < {}.len`", arr_expr.to_source()),
                     );
                 }
-                self.load_element_info(&arr_info, *elem_ty, st, "slice_elem")
+                let loaded = self.load_element_info(&arr_info, *elem_ty, st, "slice_elem");
+                if let (ExprKind::Var(_), Some(len)) = (&arr_expr.kind, arr_info.slice_len.clone()) {
+                    record_element(f, st, arr_expr, index, len, &loaded);
+                }
+                loaded
             }
             _ => {
                 self.type_mismatch(f, &expr.span, format!("`{}` cannot be indexed", arr_expr.to_source()));
@@ -1321,11 +1355,13 @@ impl<'a> Verifier<'a> {
                                 f,
                                 st,
                                 &no_ovf,
-                                "E_INT_OVERFLOW",
-                                &format!("`{}` overflow possible in `sat_sub({}, {})`", ty.display(), args[0].to_source(), args[1].to_source()),
-                                Some(format!("{} < {} || {} - {} <= {}", args[0].to_source(), args[1].to_source(), args[0].to_source(), args[1].to_source(), max)),
-                                &expr.span,
-                                "ensure second argument to `sat_sub` is non-negative (`req b >= 0`)",
+                                Obligation {
+                                    code: "E_INT_OVERFLOW",
+                                    msg: &format!("`{}` overflow possible in `sat_sub({}, {})`", ty.display(), args[0].to_source(), args[1].to_source()),
+                                    violated: Some(format!("{} < {} || {} - {} <= {}", args[0].to_source(), args[1].to_source(), args[0].to_source(), args[1].to_source(), max)),
+                                    span: &expr.span,
+                                    hint: "ensure second argument to `sat_sub` is non-negative (`req b >= 0`)",
+                                },
                             );
                             st.path_conds.push(pick(
                                 Formula::ge(a.clone(), b.clone()),
@@ -1362,13 +1398,13 @@ impl<'a> Verifier<'a> {
         // WORD v2.0 First-Class Verified Zero-Copy Slice Intrinsics (ZERO raw_mem!)
         // =========================================================================
         if callee.starts_with("slice.") {
-            return self.verify_slice_intrinsic(f, callee, args, &arg_infos, &arg_lins, &expr.span, st);
+            return self.verify_slice_intrinsic(f, CallArgs { callee, args, infos: &arg_infos, lins: &arg_lins }, &expr.span, st);
         }
 
         if callee.contains('.') && self.resolve_callee_sig(f, callee).is_none() {
             self.check_target(f, callee, &expr.span);
             if let Some(info) =
-                self.verify_sys_intrinsic(f, expr, callee, type_args, args, &arg_infos, &arg_lins, st)
+                self.verify_sys_intrinsic(f, expr, type_args, CallArgs { callee, args, infos: &arg_infos, lins: &arg_lins }, st)
             {
                 return info;
             }
@@ -1390,7 +1426,6 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("`io.write_slice` expects 2 args (fd, slice), got {}", args.len()),
                         None,
-                        None,
                         "call `io.write_slice(fd, s)` with an fd and a `Slice<u8>`".to_string(),
                     );
                 } else {
@@ -1404,7 +1439,6 @@ impl<'a> Verifier<'a> {
                                 args[1].to_source()
                             ),
                             Some(format!("backing buffer of `{}` live", args[1].to_source())),
-                            None,
                             "call `io.write_slice` before freeing the backing buffer".to_string(),
                         );
                     }
@@ -1417,19 +1451,18 @@ impl<'a> Verifier<'a> {
                             &args[1].span,
                             "`io.write_slice` second argument must be a `Slice<u8>`".to_string(),
                             None,
-                            None,
                             "pass a `Slice<u8>` (e.g. `slice.from_str(...)` or `slice.from_buf(...)`)".to_string(),
                         );
                     }
                 }
             }
-            let r = st.fresh("io");
+            let r = st.fresh_input("io");
             st.assume_i64_range(&r);
             return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
         }
         if callee == "clock.now_ns" {
             self.require_effect(f, "clock", callee, &expr.span);
-            let r = st.fresh("ns");
+            let r = st.fresh_input("ns");
             st.assume_i64_range(&r);
             st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(0)));
             return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
@@ -1446,11 +1479,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &cap_goal,
-                        "E_MEM_BOUNDS_UNPROVEN",
-                        &format!("`mem.alloc({})` capacity must be proven in (0, 268435456]", args[0].to_source()),
-                        Some(format!("0 < {} <= 268435456", args[0].to_source())),
-                        &expr.span,
-                        "pass a statically bounded positive allocation size",
+                        Obligation {
+                            code: "E_MEM_BOUNDS_UNPROVEN",
+                            msg: &format!("`mem.alloc({})` capacity must be proven in (0, 268435456]", args[0].to_source()),
+                            violated: Some(format!("0 < {} <= 268435456", args[0].to_source())),
+                            span: &expr.span,
+                            hint: "pass a statically bounded positive allocation size",
+                        },
                     );
                 } else {
                     self.emit_fn_diag(
@@ -1459,7 +1494,6 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("non-linear `mem.alloc({})` capacity cannot be proven positive/bounded", args[0].to_source()),
                         Some(format!("0 < {} <= 268435456", args[0].to_source())),
-                        None,
                         "pass a linear statically bounded allocation size".to_string(),
                     );
                 }
@@ -1475,7 +1509,6 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("`mem.free` expects 2 args (ptr, size), got {}", args.len()),
                         None,
-                        None,
                         "call `mem.free(ptr, size)` with size > 0".to_string(),
                     );
                 } else {
@@ -1485,11 +1518,13 @@ impl<'a> Verifier<'a> {
                             f,
                             st,
                             &goal,
-                            "E_MEM_BOUNDS_UNPROVEN",
-                            &format!("`mem.free` size `{}` must be proven > 0", args[1].to_source()),
-                            Some(format!("{} > 0", args[1].to_source())),
-                            &expr.span,
-                            &format!("prove `{} > 0` before calling `mem.free`", args[1].to_source()),
+                            Obligation {
+                                code: "E_MEM_BOUNDS_UNPROVEN",
+                                msg: &format!("`mem.free` size `{}` must be proven > 0", args[1].to_source()),
+                                violated: Some(format!("{} > 0", args[1].to_source())),
+                                span: &expr.span,
+                                hint: &format!("prove `{} > 0` before calling `mem.free`", args[1].to_source()),
+                            },
                         );
                     } else {
                         self.emit_fn_diag(
@@ -1498,7 +1533,6 @@ impl<'a> Verifier<'a> {
                             &expr.span,
                             format!("non-linear `mem.free` size `{}` cannot be proven > 0", args[1].to_source()),
                             Some(format!("{} > 0", args[1].to_source())),
-                            None,
                             "pass a proven positive linear size to `mem.free`".to_string(),
                         );
                     }
@@ -1513,7 +1547,6 @@ impl<'a> Verifier<'a> {
                                     ptr_var
                                 ),
                                 Some(format!("`{}` live before mem.free", ptr_var)),
-                                None,
                                 format!("free `{}` at most once and outside repeating loops", ptr_var),
                             );
                         }
@@ -1538,7 +1571,6 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("`{}` expects {} arguments, got {}", callee, expected_arity, args.len()),
                         None,
-                        None,
                         format!("pass {} arguments to `{}`", expected_arity, callee),
                     );
                 }
@@ -1555,7 +1587,6 @@ impl<'a> Verifier<'a> {
                                     bname, callee
                                 ),
                                 Some(format!("`{}` live before {}", bname, callee)),
-                                None,
                                 format!("access `{}` before calling `mem.free({}, ...)`", bname, bname),
                             );
                         }
@@ -1590,11 +1621,13 @@ impl<'a> Verifier<'a> {
                             f,
                             st,
                             &goal,
-                            "E_MEM_BOUNDS_UNPROVEN",
-                            &format!("memory access `{}` offset `{}` out of bounds", callee, args[1].to_source()),
-                            Some(cap_desc),
-                            &expr.span,
-                            "prove `0 <= offset` (and `< capacity` for allocated buffers) via `req`/`inv`/`if`",
+                            Obligation {
+                                code: "E_MEM_BOUNDS_UNPROVEN",
+                                msg: &format!("memory access `{}` offset `{}` out of bounds", callee, args[1].to_source()),
+                                violated: Some(cap_desc),
+                                span: &expr.span,
+                                hint: "prove `0 <= offset` (and `< capacity` for allocated buffers) via `req`/`inv`/`if`",
+                            },
                         ) {
                             st.eliminated_bounds_checks += 1;
                         }
@@ -1605,7 +1638,6 @@ impl<'a> Verifier<'a> {
                             &expr.span,
                             format!("non-linear memory offset `{}` in `{}` cannot be proven non-negative/in-bounds", args[1].to_source(), callee),
                             Some(format!("{} >= 0", args[1].to_source())),
-                            None,
                             "guard memory offset with linear bounds".to_string(),
                         );
                     }
@@ -1631,6 +1663,7 @@ impl<'a> Verifier<'a> {
             let r = st.fresh("mem");
             st.assume_i64_range(&r);
             if callee == "mem.alloc" {
+                st.define(&r, Term::Input);
                 st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(1)));
             }
             if callee == "mem.load_u8" {
@@ -1653,7 +1686,6 @@ impl<'a> Verifier<'a> {
                             &expr.span,
                             format!("`fs.open` expects 3 args (path, flags, mode), got {}", args.len()),
                             None,
-                            None,
                             "call `fs.open(path, flags, mode)` with a `Slice<u8>` path".to_string(),
                         );
                     } else {
@@ -1664,7 +1696,6 @@ impl<'a> Verifier<'a> {
                                 &args[0].span,
                                 format!("use-after-free: path slice `{}` passed to `fs.open` derives from a freed buffer", args[0].to_source()),
                                 Some(format!("backing buffer of `{}` live", args[0].to_source())),
-                                None,
                                 "call `fs.open` before freeing the backing buffer".to_string(),
                             );
                         }
@@ -1677,12 +1708,11 @@ impl<'a> Verifier<'a> {
                                 &args[0].span,
                                 "`fs.open` first argument `path` must be a `Slice<u8>` or string literal".to_string(),
                                 None,
-                                None,
                                 "pass a `Slice<u8>` (e.g. `slice.from_str(\"/tmp/a\")`) to `fs.open`".to_string(),
                             );
                         }
                     }
-                    let r = st.fresh("fs_open");
+                    let r = st.fresh_input("fs_open");
                     self.assume_enum_range(st, &r, "FileResult");
                     return ExprInfo::with_lin(LinExpr::var(r), Type::Enum("FileResult".to_string()));
                 }
@@ -1696,11 +1726,10 @@ impl<'a> Verifier<'a> {
                             &expr.span,
                             format!("`fs.read` expects 2 args (file, out), got {}", args.len()),
                             None,
-                            None,
                             "call `fs.read(file, out)` with a live `File@Open` and mutable `Slice<u8>`".to_string(),
                         );
                     } else {
-                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], &["File"], false, callee);
+                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["File"], consume: false, callee });
                         if arg_infos[1].is_freed_slice {
                             self.emit_fn_diag(
                                 f,
@@ -1708,7 +1737,6 @@ impl<'a> Verifier<'a> {
                                 &args[1].span,
                                 format!("use-after-free: output slice `{}` passed to `fs.read` derives from a freed buffer", args[1].to_source()),
                                 Some(format!("backing buffer of `{}` live", args[1].to_source())),
-                                None,
                                 "call `fs.read` before freeing the backing buffer".to_string(),
                             );
                         }
@@ -1719,7 +1747,6 @@ impl<'a> Verifier<'a> {
                                 &args[1].span,
                                 format!("cannot read into read-only `view` slice `{}` via `fs.read`", args[1].to_source()),
                                 Some(format!("mutable Slice<u8> for {}", args[1].to_source())),
-                                None,
                                 "pass a mutable `Slice<u8>` buffer (e.g. from `slice.from_buf` or `slice.from_array`) to `fs.read`".to_string(),
                             );
                         }
@@ -1731,13 +1758,12 @@ impl<'a> Verifier<'a> {
                                 &args[1].span,
                                 "`fs.read` second argument `out` must be a mutable `Slice<u8>`".to_string(),
                                 None,
-                                None,
                                 "pass a mutable `Slice<u8>` buffer to `fs.read`".to_string(),
                             );
                         }
                         out_len = arg_infos[1].slice_len.clone();
                     }
-                    let r = st.fresh("fs_read");
+                    let r = st.fresh_input("fs_read");
                     st.assume_i64_range(&r);
                     st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
                     if let Some(olen) = out_len {
@@ -1754,11 +1780,10 @@ impl<'a> Verifier<'a> {
                             &expr.span,
                             format!("`fs.write` expects 2 args (file, data), got {}", args.len()),
                             None,
-                            None,
                             "call `fs.write(file, data)` with a live `File@Open` and a `Slice<u8>`".to_string(),
                         );
                     } else {
-                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], &["File"], false, callee);
+                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["File"], consume: false, callee });
                         if arg_infos[1].is_freed_slice {
                             self.emit_fn_diag(
                                 f,
@@ -1766,7 +1791,6 @@ impl<'a> Verifier<'a> {
                                 &args[1].span,
                                 format!("use-after-free: data slice `{}` passed to `fs.write` derives from a freed buffer", args[1].to_source()),
                                 Some(format!("backing buffer of `{}` live", args[1].to_source())),
-                                None,
                                 "call `fs.write` before freeing the backing buffer".to_string(),
                             );
                         }
@@ -1781,12 +1805,11 @@ impl<'a> Verifier<'a> {
                                 &args[1].span,
                                 "`fs.write` second argument `data` must be a `Slice<u8>` or string literal".to_string(),
                                 None,
-                                None,
                                 "pass a `Slice<u8>` (e.g. `slice.from_str(...)` or `slice.from_buf(...)`) to `fs.write`".to_string(),
                             );
                         }
                     }
-                    let r = st.fresh("fs_write");
+                    let r = st.fresh_input("fs_write");
                     st.assume_i64_range(&r);
                     st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
                     if let Some(dlen) = data_len {
@@ -1802,13 +1825,12 @@ impl<'a> Verifier<'a> {
                             &expr.span,
                             format!("`fs.close` expects 1 arg (file), got {}", args.len()),
                             None,
-                            None,
                             "call `fs.close(file)` with an owned `File@Open` handle".to_string(),
                         );
                     } else {
-                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], &["File"], true, callee);
+                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["File"], consume: true, callee });
                     }
-                    let r = st.fresh("fs_close");
+                    let r = st.fresh_input("fs_close");
                     st.assume_i64_range(&r);
                     return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
                 }
@@ -1818,7 +1840,6 @@ impl<'a> Verifier<'a> {
                         "E_UNKNOWN_FN",
                         &expr.span,
                         format!("unknown filesystem intrinsic `{}`", callee),
-                        None,
                         None,
                         "use `fs.open`, `fs.read`, `fs.write`, or `fs.close`".to_string(),
                     );
@@ -1837,7 +1858,6 @@ impl<'a> Verifier<'a> {
                             &expr.span,
                             format!("`net.tcp_listen` expects 1 arg (port), got {}", args.len()),
                             None,
-                            None,
                             "call `net.tcp_listen(port)` with `0 <= port && port <= 65535`".to_string(),
                         );
                     } else if let Some(ref port_lin) = arg_lins[0] {
@@ -1849,11 +1869,13 @@ impl<'a> Verifier<'a> {
                             f,
                             st,
                             &port_goal,
-                            "E_PORT_RANGE",
-                            &format!("`net.tcp_listen({})` port out of valid range [0, 65535]", args[0].to_source()),
-                            Some(format!("0 <= {} && {} <= 65535", args[0].to_source(), args[0].to_source())),
-                            &args[0].span,
-                            &format!("prove `0 <= {0} && {0} <= 65535` via `req` or `if` before calling `net.tcp_listen`", args[0].to_source()),
+                            Obligation {
+                                code: "E_PORT_RANGE",
+                                msg: &format!("`net.tcp_listen({})` port out of valid range [0, 65535]", args[0].to_source()),
+                                violated: Some(format!("0 <= {} && {} <= 65535", args[0].to_source(), args[0].to_source())),
+                                span: &args[0].span,
+                                hint: &format!("prove `0 <= {0} && {0} <= 65535` via `req` or `if` before calling `net.tcp_listen`", args[0].to_source()),
+                            },
                         );
                     } else {
                         self.emit_fn_diag(
@@ -1862,11 +1884,10 @@ impl<'a> Verifier<'a> {
                             &args[0].span,
                             format!("cannot prove non-linear port `{}` in [0, 65535] for `net.tcp_listen`", args[0].to_source()),
                             Some(format!("0 <= {} && {} <= 65535", args[0].to_source(), args[0].to_source())),
-                            None,
                             "pass a statically bounded port in [0, 65535]".to_string(),
                         );
                     }
-                    let r = st.fresh("net_listen");
+                    let r = st.fresh_input("net_listen");
                     self.assume_enum_range(st, &r, "TcpListenerResult");
                     return ExprInfo::with_lin(LinExpr::var(r), Type::Enum("TcpListenerResult".to_string()));
                 }
@@ -1878,13 +1899,12 @@ impl<'a> Verifier<'a> {
                             &expr.span,
                             format!("`net.tcp_accept` expects 1 arg (listener), got {}", args.len()),
                             None,
-                            None,
                             "call `net.tcp_accept(listener)` with a live `TcpListener@Open`".to_string(),
                         );
                     } else {
-                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], &["TcpListener"], false, callee);
+                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["TcpListener"], consume: false, callee });
                     }
-                    let r = st.fresh("net_accept");
+                    let r = st.fresh_input("net_accept");
                     self.assume_enum_range(st, &r, "TcpStreamResult");
                     return ExprInfo::with_lin(LinExpr::var(r), Type::Enum("TcpStreamResult".to_string()));
                 }
@@ -1895,7 +1915,6 @@ impl<'a> Verifier<'a> {
                             "E_ARITY_MISMATCH",
                             &expr.span,
                             format!("`net.tcp_connect` expects 2 args (ip_packed, port), got {}", args.len()),
-                            None,
                             None,
                             "call `net.tcp_connect(ip_packed, port)` with `1 <= port && port <= 65535`".to_string(),
                         );
@@ -1908,11 +1927,13 @@ impl<'a> Verifier<'a> {
                             f,
                             st,
                             &port_goal,
-                            "E_PORT_RANGE",
-                            &format!("`net.tcp_connect(..., {})` port out of valid range [1, 65535]", args[1].to_source()),
-                            Some(format!("1 <= {} && {} <= 65535", args[1].to_source(), args[1].to_source())),
-                            &args[1].span,
-                            &format!("prove `1 <= {0} && {0} <= 65535` via `req` or `if` before calling `net.tcp_connect`", args[1].to_source()),
+                            Obligation {
+                                code: "E_PORT_RANGE",
+                                msg: &format!("`net.tcp_connect(..., {})` port out of valid range [1, 65535]", args[1].to_source()),
+                                violated: Some(format!("1 <= {} && {} <= 65535", args[1].to_source(), args[1].to_source())),
+                                span: &args[1].span,
+                                hint: &format!("prove `1 <= {0} && {0} <= 65535` via `req` or `if` before calling `net.tcp_connect`", args[1].to_source()),
+                            },
                         );
                     } else {
                         self.emit_fn_diag(
@@ -1921,11 +1942,10 @@ impl<'a> Verifier<'a> {
                             &args[1].span,
                             format!("cannot prove non-linear port `{}` in [1, 65535] for `net.tcp_connect`", args[1].to_source()),
                             Some(format!("1 <= {} && {} <= 65535", args[1].to_source(), args[1].to_source())),
-                            None,
                             "pass a statically bounded port in [1, 65535]".to_string(),
                         );
                     }
-                    let r = st.fresh("net_connect");
+                    let r = st.fresh_input("net_connect");
                     self.assume_enum_range(st, &r, "TcpStreamResult");
                     return ExprInfo::with_lin(LinExpr::var(r), Type::Enum("TcpStreamResult".to_string()));
                 }
@@ -1938,11 +1958,10 @@ impl<'a> Verifier<'a> {
                             &expr.span,
                             format!("`net.send` expects 2 args (stream, data), got {}", args.len()),
                             None,
-                            None,
                             "call `net.send(stream, data)` with a live `TcpStream@Open` and `Slice<u8>`".to_string(),
                         );
                     } else {
-                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], &["TcpStream"], false, callee);
+                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["TcpStream"], consume: false, callee });
                         if arg_infos[1].is_freed_slice {
                             self.emit_fn_diag(
                                 f,
@@ -1950,7 +1969,6 @@ impl<'a> Verifier<'a> {
                                 &args[1].span,
                                 format!("use-after-free: data slice `{}` passed to `net.send` derives from a freed buffer", args[1].to_source()),
                                 Some(format!("backing buffer of `{}` live", args[1].to_source())),
-                                None,
                                 "call `net.send` before freeing the backing buffer".to_string(),
                             );
                         }
@@ -1965,12 +1983,11 @@ impl<'a> Verifier<'a> {
                                 &args[1].span,
                                 "`net.send` second argument `data` must be a `Slice<u8>` or string literal".to_string(),
                                 None,
-                                None,
                                 "pass a `Slice<u8>` to `net.send`".to_string(),
                             );
                         }
                     }
-                    let r = st.fresh("net_send");
+                    let r = st.fresh_input("net_send");
                     st.assume_i64_range(&r);
                     st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
                     if let Some(dlen) = data_len {
@@ -1988,11 +2005,10 @@ impl<'a> Verifier<'a> {
                             &expr.span,
                             format!("`net.recv` expects 2 args (stream, out), got {}", args.len()),
                             None,
-                            None,
                             "call `net.recv(stream, out)` with a live `TcpStream@Open` and mutable `Slice<u8>`".to_string(),
                         );
                     } else {
-                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], &["TcpStream"], false, callee);
+                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["TcpStream"], consume: false, callee });
                         if arg_infos[1].is_freed_slice {
                             self.emit_fn_diag(
                                 f,
@@ -2000,7 +2016,6 @@ impl<'a> Verifier<'a> {
                                 &args[1].span,
                                 format!("use-after-free: output slice `{}` passed to `net.recv` derives from a freed buffer", args[1].to_source()),
                                 Some(format!("backing buffer of `{}` live", args[1].to_source())),
-                                None,
                                 "call `net.recv` before freeing the backing buffer".to_string(),
                             );
                         }
@@ -2011,7 +2026,6 @@ impl<'a> Verifier<'a> {
                                 &args[1].span,
                                 format!("cannot receive into read-only `view` slice `{}` via `net.recv`", args[1].to_source()),
                                 Some(format!("mutable Slice<u8> for {}", args[1].to_source())),
-                                None,
                                 "pass a mutable `Slice<u8>` buffer to `net.recv`".to_string(),
                             );
                         }
@@ -2023,13 +2037,12 @@ impl<'a> Verifier<'a> {
                                 &args[1].span,
                                 "`net.recv` second argument `out` must be a mutable `Slice<u8>`".to_string(),
                                 None,
-                                None,
                                 "pass a mutable `Slice<u8>` buffer to `net.recv`".to_string(),
                             );
                         }
                         out_len = arg_infos[1].slice_len.clone();
                     }
-                    let r = st.fresh("net_recv");
+                    let r = st.fresh_input("net_recv");
                     st.assume_i64_range(&r);
                     st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
                     if let Some(olen) = out_len {
@@ -2045,13 +2058,12 @@ impl<'a> Verifier<'a> {
                             &expr.span,
                             format!("`net.close` expects 1 arg (handle), got {}", args.len()),
                             None,
-                            None,
                             "call `net.close(handle)` with an owned `TcpStream@Open` or `TcpListener@Open`".to_string(),
                         );
                     } else {
-                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], &["TcpStream", "TcpListener"], true, callee);
+                        self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["TcpStream", "TcpListener"], consume: true, callee });
                     }
-                    let r = st.fresh("net_close");
+                    let r = st.fresh_input("net_close");
                     st.assume_i64_range(&r);
                     return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
                 }
@@ -2061,7 +2073,6 @@ impl<'a> Verifier<'a> {
                         "E_UNKNOWN_FN",
                         &expr.span,
                         format!("unknown network intrinsic `{}`", callee),
-                        None,
                         None,
                         "use `net.tcp_listen`, `net.tcp_accept`, `net.tcp_connect`, `net.send`, `net.recv`, or `net.close`".to_string(),
                     );
@@ -2079,7 +2090,6 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("`os.exec_sh` expects 1 arg (cmd), got {}", args.len()),
                         None,
-                        None,
                         "call `os.exec_sh(cmd)` with a `Slice<u8>` command (len <= 4096)".to_string(),
                     );
                 } else {
@@ -2090,7 +2100,6 @@ impl<'a> Verifier<'a> {
                             &args[0].span,
                             format!("use-after-free: command slice `{}` passed to `os.exec_sh` derives from a freed buffer", args[0].to_source()),
                             Some(format!("backing buffer of `{}` live", args[0].to_source())),
-                            None,
                             "call `os.exec_sh` before freeing the backing buffer".to_string(),
                         );
                     }
@@ -2105,7 +2114,6 @@ impl<'a> Verifier<'a> {
                             &args[0].span,
                             "`os.exec_sh` argument `cmd` must be a `Slice<u8>` or string literal".to_string(),
                             None,
-                            None,
                             "pass a `Slice<u8>` command (e.g. `slice.from_str(\"echo hi\")`) to `os.exec_sh`".to_string(),
                         );
                         None
@@ -2116,11 +2124,13 @@ impl<'a> Verifier<'a> {
                             f,
                             st,
                             &len_goal,
-                            "E_SLICE_BOUNDS",
-                            &format!("`os.exec_sh({})` command length must be proven <= 4096", args[0].to_source()),
-                            Some(format!("{}.len <= 4096", args[0].to_source())),
-                            &args[0].span,
-                            &format!("guard `if {}.len <= 4096` or add `req {}.len <= 4096` before `os.exec_sh`", args[0].to_source(), args[0].to_source()),
+                            Obligation {
+                                code: "E_SLICE_BOUNDS",
+                                msg: &format!("`os.exec_sh({})` command length must be proven <= 4096", args[0].to_source()),
+                                violated: Some(format!("{}.len <= 4096", args[0].to_source())),
+                                span: &args[0].span,
+                                hint: &format!("guard `if {}.len <= 4096` or add `req {}.len <= 4096` before `os.exec_sh`", args[0].to_source(), args[0].to_source()),
+                            },
                         );
                     } else if matches!(&arg_infos[0].ty, Some(Type::Slice(elem)) if **elem == Type::U8) {
                         self.emit_fn_diag(
@@ -2129,12 +2139,11 @@ impl<'a> Verifier<'a> {
                             &args[0].span,
                             format!("cannot prove `{}.len <= 4096` for `os.exec_sh`", args[0].to_source()),
                             Some(format!("{}.len <= 4096", args[0].to_source())),
-                            None,
                             "pass a `Slice<u8>` with statically bounded length <= 4096".to_string(),
                         );
                     }
                 }
-                let r = st.fresh("os_exec");
+                let r = st.fresh_input("os_exec");
                 st.assume_i64_range(&r);
                 return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
             }
@@ -2148,11 +2157,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &goal,
-                        "E_ARGV_BOUNDS",
-                        &format!("`os.argv({})` index out of bounds (must prove `0 <= idx < os.argc()`)", args[0].to_source()),
-                        Some(format!("0 <= {} < argc", args[0].to_source())),
-                        &expr.span,
-                        "guard `if idx >= 0 && idx < argc` before `os.argv(idx)`",
+                        Obligation {
+                            code: "E_ARGV_BOUNDS",
+                            msg: &format!("`os.argv({})` index out of bounds (must prove `0 <= idx < os.argc()`)", args[0].to_source()),
+                            violated: Some(format!("0 <= {} < argc", args[0].to_source())),
+                            span: &expr.span,
+                            hint: "guard `if idx >= 0 && idx < argc` before `os.argv(idx)`",
+                        },
                     ) {
                         st.eliminated_bounds_checks += 1;
                     }
@@ -2163,7 +2174,6 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("`os.argv({})` requires binding `let argc = os.argc()` and proving `0 <= idx < argc`", args[0].to_source()),
                         Some(format!("0 <= {} < os.argc()", args[0].to_source())),
-                        None,
                         "bind `let argc = os.argc()` and guard `if idx >= 0 && idx < argc` before calling `os.argv(idx)`".to_string(),
                     );
                 }
@@ -2178,7 +2188,7 @@ impl<'a> Verifier<'a> {
                     ..ExprInfo::none()
                 };
             }
-            let r = st.fresh("os");
+            let r = st.fresh_input("os");
             st.assume_i64_range(&r);
             if callee == "os.argc" {
                 st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(0)));
@@ -2196,12 +2206,11 @@ impl<'a> Verifier<'a> {
                     &expr.span,
                     format!("bare-metal hardware intrinsic `{}` is forbidden on target `{}`", callee, self.target),
                     Some(format!("target {} forbids hw.*", self.target)),
-                    None,
                     "restrict `hw.*` calls to baremetal-x64/linux-x64/linux-arm64 targets".to_string(),
                 );
             }
             self.require_effect(f, "hw", callee, &expr.span);
-            let r = st.fresh("hw");
+            let r = st.fresh_input("hw");
             st.assume_i64_range(&r);
             return ExprInfo::with_lin(LinExpr::var(r), Type::I64);
         }
@@ -2234,7 +2243,6 @@ impl<'a> Verifier<'a> {
                         sig.crate_name, sig.name, f.crate_name
                     ),
                     Some(format!("pub fn {}::{}", sig.crate_name, sig.name)),
-                    None,
                     format!("mark `fn {}` in crate `{}` as `pub fn`", sig.name, sig.crate_name),
                 );
             }
@@ -2252,7 +2260,6 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("capability violation: calling '{}' requires effect `{}` not declared in '{}'", callee, req_eff, f.name),
                         Some(format!("eff {{ {} }}", req_eff)),
-                        None,
                         format!("declare `eff {{ {} }}` on `{}` or inject a pure handler", req_eff, f.name),
                     );
                 }
@@ -2265,7 +2272,6 @@ impl<'a> Verifier<'a> {
                     "E_ARITY_MISMATCH",
                     &expr.span,
                     format!("'{}' expects {} args, got {}", callee, sig.params.len(), args.len()),
-                    None,
                     None,
                     format!("pass {} arguments to '{}'", sig.params.len(), callee),
                 );
@@ -2319,7 +2325,6 @@ impl<'a> Verifier<'a> {
                             callee
                         ),
                         Some(format!("backing buffer of `{}` live", arg.to_source())),
-                        None,
                         format!("do not pass `{}` to `{}` after freeing its backing buffer", arg.to_source(), callee),
                     );
                 }
@@ -2346,7 +2351,6 @@ impl<'a> Verifier<'a> {
                             &arg.span,
                             format!("cannot pass read-only `view` slice `{}` into mutable parameter `{}` of `{}`", arg.to_source(), param.name, callee),
                             Some(format!("view {}", arg.to_source())),
-                            None,
                             format!("mark parameter `{}` in `{}` as `view Slice<{}>`", param.name, callee, p_elem.display()),
                         );
                     }
@@ -2384,7 +2388,6 @@ impl<'a> Verifier<'a> {
                                 callee
                             ),
                             Some(format!("view {}", arg.to_source())),
-                            None,
                             format!("mark parameter `{}` in `{}` as `view`", param.name, callee),
                         );
                     }
@@ -2403,7 +2406,6 @@ impl<'a> Verifier<'a> {
                                 &arg.span,
                                 format!("mutable struct alias conflict: `{}` aliases another argument passed to `{}`", arg_path, callee),
                                 Some(format!("no mutable aliasing of {}", arg_path)),
-                                None,
                                 format!("mark read-only struct parameters of `{}` as `view` or pass disjoint structs", callee),
                             );
                         }
@@ -2411,10 +2413,10 @@ impl<'a> Verifier<'a> {
                         if is_mut_param {
                             mutated_struct_args.push((arg_path.clone(), param.name.clone(), sname.clone(), sargs.clone(), i));
                         }
-                        self.bind_struct_arg_subst_generic(st, &arg_path, &param.name, &sname, &sargs, &mut subst, 0);
+                        self.bind_struct_arg_subst_generic(st, &arg_path, &param.name, &sname, &sargs, &mut subst);
                     } else if let ExprKind::StructLit { name: lit_name, fields: lit_fields, type_args: lit_targs } = &arg.kind {
                         let eff_args = if lit_targs.is_empty() { sargs.as_slice() } else { lit_targs.as_slice() };
-                        self.bind_struct_lit_subst_generic(st, &param.name, lit_name, eff_args, lit_fields, &mut subst, 0);
+                        self.bind_struct_lit_subst_generic(st, &param.name, lit_name, eff_args, lit_fields, &mut subst);
                         if is_mut_param {
                             mutated_container_args.push((None, i, p_ty.clone(), arg.span, false));
                         }
@@ -2442,7 +2444,6 @@ impl<'a> Verifier<'a> {
                                 callee
                             ),
                             Some(format!("view {}", arg.to_source())),
-                            None,
                             format!("mark parameter `{}` in `{}` as `view`", param.name, callee),
                         );
                     }
@@ -2461,7 +2462,6 @@ impl<'a> Verifier<'a> {
                                 &arg.span,
                                 format!("mutable generic alias conflict: `{}` aliases another argument passed to `{}`", arg_path, callee),
                                 Some(format!("no mutable aliasing of {}", arg_path)),
-                                None,
                                 format!("mark read-only parameters of `{}` as `view` or pass disjoint values", callee),
                             );
                         }
@@ -2494,7 +2494,6 @@ impl<'a> Verifier<'a> {
                                     callee
                                 ),
                                 Some(format!("view {}", arg.to_source())),
-                                None,
                                 format!("mark parameter `{}` in `{}` as `view`", param.name, callee),
                             );
                         }
@@ -2532,11 +2531,13 @@ impl<'a> Verifier<'a> {
                                     f,
                                     st,
                                     &goal,
-                                    "E_PRECOND_FAIL",
-                                    &format!("argument `{}` violates parameter refinement `{}` of `{}`", arg.to_source(), p_ref.to_source(), callee),
-                                    Some(p_ref.to_source()),
-                                    &arg.span,
-                                    &format!("guard `{}` to satisfy `{}` before calling `{}`", arg.to_source(), p_ref.to_source(), callee),
+                                    Obligation {
+                                        code: "E_PRECOND_FAIL",
+                                        msg: &format!("argument `{}` violates parameter refinement `{}` of `{}`", arg.to_source(), p_ref.to_source(), callee),
+                                        violated: Some(p_ref.to_source()),
+                                        span: &arg.span,
+                                        hint: &format!("guard `{}` to satisfy `{}` before calling `{}`", arg.to_source(), p_ref.to_source(), callee),
+                                    },
                                 );
                             }
                             None => self.push_undecidable(f, p_ref),
@@ -2557,7 +2558,6 @@ impl<'a> Verifier<'a> {
                                         &arg.span,
                                         format!("cannot move `view` linear result '{}' into `own` parameter '{}'", vname, param.name),
                                         Some(format!("own {}", param.name)),
-                                        None,
                                         format!("pass an `own` {} value", en),
                                     );
                                 }
@@ -2581,7 +2581,6 @@ impl<'a> Verifier<'a> {
                             &arg.span,
                             format!("linear resource leak: temporary `{}` is only borrowed by `{}`", arg.to_source(), callee),
                             Some(format!("linear value `{}` consumed", p_ty.display())),
-                            None,
                             "bind it with `let` and consume it".to_string(),
                         );
                     }
@@ -2594,7 +2593,6 @@ impl<'a> Verifier<'a> {
                                     &arg.span,
                                     format!("cannot move `view` resource '{}' into `own` parameter '{}'", vname, param.name),
                                     Some(format!("own {}", param.name)),
-                                    None,
                                     format!("change '{}' to `own` or pass to a `view` function", vname),
                                 );
                             }
@@ -2606,7 +2604,6 @@ impl<'a> Verifier<'a> {
                                         &arg.span,
                                         format!("protocol state violation: `{}` is {}@{}, but `{}` requires {}@{}", vname, rname, cur_s, callee, exp_r, exp_s),
                                         Some(format!("{}: {}@{}", param.name, exp_r, exp_s)),
-                                        None,
                                         format!("transition `{}` to `{}` before calling `{}`", vname, exp_s, callee),
                                     );
                                 }
@@ -2648,11 +2645,13 @@ impl<'a> Verifier<'a> {
                             f,
                             st,
                             &goal,
-                            "E_PRECOND_FAIL",
-                            &format!("precondition `req {}` of `{}` not satisfied at call site", req.to_source(), callee),
-                            Some(format!("req {}", req.to_source())),
-                            &expr.span,
-                            &format!("prove `{}` holds before calling `{}`", req.to_source(), callee),
+                            Obligation {
+                                code: "E_PRECOND_FAIL",
+                                msg: &format!("precondition `req {}` of `{}` not satisfied at call site", req.to_source(), callee),
+                                violated: Some(format!("req {}", req.to_source())),
+                                span: &expr.span,
+                                hint: &format!("prove `{}` holds before calling `{}`", req.to_source(), callee),
+                            },
                         );
                     }
                     None => self.push_undecidable(f, req),
@@ -2677,26 +2676,28 @@ impl<'a> Verifier<'a> {
                             f,
                             st,
                             &goal,
-                            "E_RECURSION_DEC_FAIL",
-                            &format!(
-                                "recursive call to `{}` does not strictly decrease termination measure `{}`",
-                                callee,
-                                callee_dec.to_source()
-                            ),
-                            Some(format!(
-                                "0 <= {}' && {}' < {}",
-                                callee_dec.to_source(),
-                                callee_dec.to_source(),
-                                f.decreases
-                                    .as_ref()
-                                    .map(|d| d.to_source())
-                                    .unwrap_or_else(|| "dec".to_string())
-                            )),
-                            &expr.span,
-                            &format!(
-                                "ensure arguments to `{}` strictly decrease `dec` while staying >= 0, or declare `eff {{ diverge }}`",
-                                callee
-                            ),
+                            Obligation {
+                                code: "E_RECURSION_DEC_FAIL",
+                                msg: &format!(
+                                    "recursive call to `{}` does not strictly decrease termination measure `{}`",
+                                    callee,
+                                    callee_dec.to_source()
+                                ),
+                                violated: Some(format!(
+                                    "0 <= {}' && {}' < {}",
+                                    callee_dec.to_source(),
+                                    callee_dec.to_source(),
+                                    f.decreases
+                                        .as_ref()
+                                        .map(|d| d.to_source())
+                                        .unwrap_or_else(|| "dec".to_string())
+                                )),
+                                span: &expr.span,
+                                hint: &format!(
+                                    "ensure arguments to `{}` strictly decrease `dec` while staying >= 0, or declare `eff {{ diverge }}`",
+                                    callee
+                                ),
+                            },
                         );
                     } else {
                         self.push_undecidable(f, callee_dec);
@@ -2711,7 +2712,6 @@ impl<'a> Verifier<'a> {
                             callee
                         ),
                         Some("totality: dec >= 0 && dec' < dec".to_string()),
-                        None,
                         format!(
                             "add `dec <expr>` to `{}` or declare `eff {{ diverge }}`",
                             callee
@@ -2773,7 +2773,6 @@ impl<'a> Verifier<'a> {
                                             bname, callee
                                         ),
                                         Some(format!("`{}` live before {}", bname, callee)),
-                                        None,
                                         format!("do not pass already-freed buffer `{}` to `{}`", bname, callee),
                                     );
                                 }
@@ -2791,7 +2790,6 @@ impl<'a> Verifier<'a> {
                                             orig, callee
                                         ),
                                         Some(format!("`{}` live before {}", orig, callee)),
-                                        None,
                                         format!("do not pass already-freed buffer `{}` to `{}`", orig, callee),
                                     );
                                 }
@@ -2807,6 +2805,7 @@ impl<'a> Verifier<'a> {
             let pre_call = subst.clone();
             let mut ens_subst = subst;
             let is_projection = sig.ret_ownership != Ownership::Copy;
+            st.terms.borrow_mut().set_havocking(!is_projection);
             if is_projection {
                 mutated_struct_args.clear();
                 mutated_container_args.clear();
@@ -2820,7 +2819,7 @@ impl<'a> Verifier<'a> {
             }
             let mut mutated_paths = Vec::new();
             for (av, param_name, sname, sargs, param_idx) in mutated_struct_args {
-                self.havoc_struct_fields_with_subst_generic(st, &av, &param_name, &sname, &sargs, &mut ens_subst, 0);
+                self.havoc_struct_fields_with_subst_generic(st, &av, &param_name, &sname, &sargs, &mut ens_subst);
                 self.assume_invariants_at_generic(st, &av, &sname, &sargs);
                 mutated_paths.push(av.clone());
                 let mut wrote_ro = false;
@@ -2879,7 +2878,6 @@ impl<'a> Verifier<'a> {
                                 av, callee
                             ),
                             Some("stack-backed slice does not escape caller struct parameter".to_string()),
-                            None,
                             "do not store stack-backed slices into caller parameters; use a caller-provided slice or heap buffer".to_string(),
                         );
                     }
@@ -2968,7 +2966,6 @@ impl<'a> Verifier<'a> {
                                 param_idx, callee
                             ),
                             Some("stack-backed slice does not escape via container parameter mutation".to_string()),
-                            None,
                             "do not store stack-backed slices into caller parameters or heap slices; use a caller-provided slice or heap buffer".to_string(),
                         );
                     }
@@ -3027,12 +3024,13 @@ impl<'a> Verifier<'a> {
                 Type::Struct(ret_sname) => {
                     self.create_ret_struct_field_ssas(
                         st,
-                        &ret_var,
+                        RetFields {
+                            ret_var: &ret_var,
+                            ens_subst: &mut ens_subst,
+                            out_field_ssas: &mut ret_struct_field_ssas,
+                        },
                         "",
                         ret_sname,
-                        &mut ens_subst,
-                        &mut ret_struct_field_ssas,
-                        0,
                     );
                     self.assume_invariants_of(st, ret_sname, &ret_struct_field_ssas);
                 }
@@ -3041,18 +3039,20 @@ impl<'a> Verifier<'a> {
                 {
                     self.create_ret_struct_field_ssas_generic(
                         st,
-                        &ret_var,
+                        RetFields {
+                            ret_var: &ret_var,
+                            ens_subst: &mut ens_subst,
+                            out_field_ssas: &mut ret_struct_field_ssas,
+                        },
                         "",
-                        ret_sname,
-                        ret_sargs,
-                        &mut ens_subst,
-                        &mut ret_struct_field_ssas,
-                        0,
+                        StructTy { name: ret_sname, args: ret_sargs },
                     );
                     self.assume_invariants_of_generic(st, ret_sname, ret_sargs, &ret_struct_field_ssas);
                 }
                 _ => {}
             }
+
+            st.terms.borrow_mut().set_havocking(false);
 
             let mut sig_param_tys = HashMap::new();
             for p in &sig.params {
@@ -3071,11 +3071,12 @@ impl<'a> Verifier<'a> {
             callee_st_view.crate_name = sig.crate_name.clone();
             callee_st_view.ssa_map = Default::default();
             callee_st_view.var_types = sig_param_tys.into();
-            if let Some(ref rref) = sig.ret_refinement.as_ref().filter(|_| !is_projection) {
+            if let Some(rref) = sig.ret_refinement.as_ref().filter(|_| !is_projection) {
                 let mut rr_st_view = callee_st_view.clone();
                 rr_st_view.var_types = rr_param_tys.into();
-                if let Some(fact) = self.expr_to_formula(rref, &rr_st_view, &rr_subst) {
-                    st.path_conds.push(fact);
+                match self.expr_to_formula(rref, &rr_st_view, &rr_subst) {
+                    Some(fact) => st.path_conds.push(fact),
+                    None => self.unmodeled_assumption = true,
                 }
             }
             for ens in sig.ensures.iter().filter(|_| !is_projection) {
@@ -3097,8 +3098,9 @@ impl<'a> Verifier<'a> {
                         .unwrap_or_else(|| LinExpr::var(st.fresh("old")));
                     bind_old(&mut ens_subst, path, before);
                 }
-                if let Some(fact) = self.expr_to_formula(&rewritten, &callee_st_view, &ens_subst) {
-                    st.path_conds.push(fact);
+                match self.expr_to_formula(&rewritten, &callee_st_view, &ens_subst) {
+                    Some(fact) => st.path_conds.push(fact),
+                    None => self.unmodeled_assumption = true,
                 }
             }
             mutated_paths.sort();
@@ -3246,7 +3248,6 @@ impl<'a> Verifier<'a> {
                 &expr.span,
                 format!("undefined function '{}'", callee),
                 None,
-                None,
                 format!("define `fn {}` or check spelling", callee),
             );
             ExprInfo::none()
@@ -3259,10 +3260,9 @@ impl<'a> Verifier<'a> {
         st: &mut VerifyState,
         arg: &Expr,
         arg_info: &ExprInfo,
-        expected_resources: &[&str],
-        consume: bool,
-        callee: &str,
+        usage: HandleUse<'_>,
     ) {
+        let HandleUse { expected: expected_resources, consume, callee } = usage;
         let expected_display = expected_resources
             .iter()
             .map(|r| format!("{}@Open", r))
@@ -3283,7 +3283,6 @@ impl<'a> Verifier<'a> {
                     callee, expected_display, got
                 ),
                 Some(format!("handle: {}", expected_display)),
-                None,
                 format!("pass a live {} handle obtained by matching the Result enum", expected_display),
             );
             return;
@@ -3298,7 +3297,6 @@ impl<'a> Verifier<'a> {
                     callee, expected_display, name, state
                 ),
                 Some(format!("handle: {}", expected_display)),
-                None,
                 format!("pass a live {} handle to `{}`", expected_display, callee),
             );
             return;
@@ -3315,7 +3313,6 @@ impl<'a> Verifier<'a> {
                             vname, callee
                         ),
                         Some(format!("own {}@Open", rname)),
-                        None,
                         format!("pass an `own {}@Open` handle to `{}`", rname, callee),
                     );
                 }
@@ -3387,11 +3384,11 @@ impl<'a> Verifier<'a> {
         match ty {
             Type::Slice(_) => {
                 let len_key = format!("{}.len", key);
-                if !subst.contains_key(&len_key) {
+                subst.entry(len_key).or_insert_with(|| {
                     let fresh = st.fresh("unbound_len");
                     st.assume_slice_len_range(&fresh);
-                    subst.insert(len_key, LinExpr::var(fresh));
-                }
+                    LinExpr::var(fresh)
+                });
             }
             Type::Struct(sname) => {
                 if visiting.iter().any(|k| k == sname) {
@@ -3469,7 +3466,6 @@ impl<'a> Verifier<'a> {
                 &value.span,
                 format!("cannot move `view` linear value '{}' into a struct field", name),
                 Some(format!("own {}", name)),
-                None,
                 "store an `own` value".to_string(),
             );
         }
@@ -3482,7 +3478,6 @@ impl<'a> Verifier<'a> {
                         &value.span,
                         format!("expected {}@{}, got {}@{}", exp_r, exp_s, rname, current),
                         Some(format!("{}@{}", exp_r, exp_s)),
-                        None,
                         format!("transition `{}` to `{}` first", name, exp_s),
                     );
                 }
@@ -3524,7 +3519,6 @@ impl<'a> Verifier<'a> {
                     &value.span,
                     format!("use-after-free: `{}` was already released before being stored", name),
                     Some(format!("`{}` live", name)),
-                    None,
                     "move each buffer into exactly one droppable owner".to_string(),
                 );
             }
@@ -3745,7 +3739,6 @@ impl<'a> Verifier<'a> {
                     target_desc
                 ),
                 Some(format!("mutable element stored into `{}`", target_desc)),
-                None,
                 "store a mutable heap-backed slice instead of a read-only `view` or string literal".to_string(),
             );
         }
@@ -3759,7 +3752,6 @@ impl<'a> Verifier<'a> {
                     target_desc
                 ),
                 Some("stored slice backing buffer live".to_string()),
-                None,
                 "do not store a slice after freeing its backing buffer".to_string(),
             );
         }
@@ -3773,7 +3765,6 @@ impl<'a> Verifier<'a> {
                     target_desc
                 ),
                 Some("stack-backed slice does not escape via slice write".to_string()),
-                None,
                 "use a caller-provided slice or heap buffer instead of `slice.from_array`".to_string(),
             );
         }

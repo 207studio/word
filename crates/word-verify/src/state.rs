@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use word_ast::ast::{Expr, Ownership, Type};
 use word_smt::{Formula, LinExpr};
+use crate::confirm::{Range, Term, TermTable};
 use crate::facts::{Facts, Meaning};
 use crate::shared::Shared;
 use crate::MAX_SLICE_LEN;
@@ -147,6 +148,8 @@ pub(crate) struct VerifyState {
     pub(crate) argc_ssa: Option<String>,
     pub(crate) linear_state: Shared<HashMap<String, (String, Ownership, ResourceStatus)>>,
     pub(crate) path_conds: Facts,
+    pub(crate) terms: TermTable,
+    pub(crate) ranges: Shared<Vec<Range>>,
     pub(crate) nonneg: Shared<BTreeSet<String>>,
     pub(crate) mul_terms: Shared<Vec<(LinExpr, LinExpr, String)>>,
     pub(crate) break_states: Vec<Rc<BreakExitState>>,
@@ -194,6 +197,8 @@ impl VerifyState {
             argc_ssa: None,
             linear_state: Shared::default(),
             path_conds: Facts::default(),
+            terms: TermTable::default(),
+            ranges: Shared::default(),
             nonneg: Shared::default(),
             mul_terms: Shared::default(),
             break_states: Vec::new(),
@@ -216,7 +221,22 @@ impl VerifyState {
         if let Some(meaning) = single_var(value).and_then(|v| self.bool_defs.get(v)).cloned() {
             self.bool_defs.insert(ssa.to_string(), meaning);
         }
-        self.path_conds.push(Formula::eq(LinExpr::var(ssa), value.clone()));
+        self.equate(ssa, value.clone());
+    }
+
+    pub(crate) fn equate(&mut self, ssa: &str, value: LinExpr) {
+        self.define(ssa, Term::Linear(value.clone()));
+        self.path_conds.push(Formula::eq(LinExpr::var(ssa), value));
+    }
+
+    pub(crate) fn define(&self, ssa: &str, term: Term) {
+        self.terms.borrow_mut().define(ssa, term);
+    }
+
+    pub(crate) fn fresh_input(&mut self, base: &str) -> String {
+        let name = self.fresh(base);
+        self.define(&name, Term::Input);
+        name
     }
 
     pub(crate) fn bool_meaning(&self, value: &LinExpr) -> (Formula, Formula) {
@@ -234,7 +254,9 @@ impl VerifyState {
 
     pub(crate) fn fresh(&mut self, base: &str) -> String {
         self.ssa_counter += 1;
-        format!("{}#{}", base, self.ssa_counter)
+        let name = format!("{}#{}", base, self.ssa_counter);
+        self.terms.borrow_mut().issue(&name);
+        name
     }
 
     pub(crate) fn current_ssa(&self, var: &str) -> String {

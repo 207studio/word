@@ -275,10 +275,10 @@ fn loop_obligations_name_the_users_variable() {
             user_loops(&program.functions[0].body, &mut loops);
             let StmtKind::While { invariants, decreases, body: lowered, .. } = &loops[0].kind else { panic!() };
             let shown: Vec<String> = invariants.iter().chain(decreases).map(Expr::to_source).collect();
-            assert!(shown.contains(&"((s <= i) && (g(i, h.i) > 0))".to_string()), "{range} {body}: {shown:?}");
-            assert!(shown.contains(&"((i + 1) > 0)".to_string()), "{range} {body}: {shown:?}");
-            assert!(shown.contains(&"(i <= __for_hi_0)".to_string()), "{range} {body}: {shown:?}");
-            assert!(shown.contains(&"(__for_hi_0 - i)".to_string()), "{range} {body}: {shown:?}");
+            assert!(shown.iter().any(|text| text == "((s <= i) && (g(i, h.i) > 0))"), "{range} {body}: {shown:?}");
+            assert!(shown.iter().any(|text| text == "((i + 1) > 0)"), "{range} {body}: {shown:?}");
+            assert!(shown.iter().any(|text| text == "(i <= __for_hi_0)"), "{range} {body}: {shown:?}");
+            assert!(shown.iter().any(|text| text == "(__for_hi_0 - i)"), "{range} {body}: {shown:?}");
             assert!(shown.iter().all(|text| !text.contains("__for_at")), "{range} {body}: {shown:?}");
             let StmtKind::Assign { name, value } = &lowered.last().unwrap().kind else { panic!() };
             assert_eq!((name.as_str(), value.to_source()), ("i", "(i + 1)".into()), "{range} {body}");

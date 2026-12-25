@@ -441,7 +441,7 @@ impl<'t, 'a> Pass<'t, 'a> {
     }
 
     fn contains_slice(&self, ty: Option<&Type>) -> bool {
-        ty.map_or(true, |t| self.table.contains_slice(&self.crate_name, t, 0))
+        ty.is_none_or(|t| self.table.contains_slice(&self.crate_name, t, 0))
     }
 
     fn find(&self, name: &str) -> Option<(usize, usize)> {
@@ -528,7 +528,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         match &e.kind {
             ExprKind::Var(n) => self
                 .var(n)
-                .map_or(true, |v| v.outlives || !v.derived && !self.needs_drop(v.ty.as_ref())),
+                .is_none_or(|v| v.outlives || !v.derived && !self.needs_drop(v.ty.as_ref())),
             ExprKind::Call { callee, args, .. } => match self.table.sig(&self.crate_name, callee) {
                 Some(sig) => sig.params.iter().zip(args).all(|(p, a)| {
                     let borrowed = matches!(p.ownership, Ownership::View | Ownership::Inout);

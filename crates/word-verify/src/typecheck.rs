@@ -125,7 +125,6 @@ impl<'a> Verifier<'a> {
             &expr.span,
             format!("`{}` has no field `{}`", expr.to_source(), field),
             None,
-            None,
             "read a field the value's struct declares".to_string(),
         );
     }
@@ -199,7 +198,6 @@ impl<'a> Verifier<'a> {
             "E_TYPE_MISMATCH",
             &whole.span,
             format!("`{}`: {}", whole.to_source(), why),
-            None,
             None,
             hint.to_string(),
         );

@@ -6,6 +6,12 @@ Oracles: `wordc run --interp`, macOS arm64 native, Linux arm64 / x64 (direct on 
 matching host, otherwise docker) and wasm32 (node). Every oracle is probed at
 start; an unavailable oracle is reported and never counted.
 
+Every compiled oracle is built twice, as `<oracle>/fast` (default `wordc build`)
+and `<oracle>/release` (`wordc build --release`, the optimizer pipeline), and all
+outcomes must equal the interpreter reference. The release oracle is on by
+default, `--no-release` turns it off, and a run that requests it but compares no
+release artifact fails.
+
 Pure Python 3 stdlib, deterministic --seed, one RNG per case.
 """
 
@@ -1205,6 +1211,13 @@ class Outcome:
     ok: bool
     value: Optional[int] = None
     error: str = ""
+    built: bool = True
+
+
+def variants(oracle: str, release: bool) -> List[str]:
+    if oracle == "interp":
+        return [oracle]
+    return [f"{oracle}/fast"] + ([f"{oracle}/release"] if release else [])
 
 
 def sh(cmd: List[str], cwd: Optional[str] = None, timeout: int = 60,
@@ -1256,15 +1269,17 @@ class Runner:
         rc, out, err = sh([self.wordc, "verify", path, "--no-cache"], cwd=work, timeout=90)
         return rc == 0, "" if rc == 0 else f"rc={rc} {brief(out, err)}"
 
-    def build(self, oracle: str, prog: Program, work: str) -> Tuple[Optional[str], str]:
-        stem = f"c{prog.case_id}_{oracle}"
+    def build(self, variant: str, prog: Program, work: str) -> Tuple[Optional[str], str]:
+        oracle, _, profile = variant.partition("/")
+        stem = f"c{prog.case_id}_{oracle}" + (f"_{profile}" if profile else "")
         src = os.path.join(work, stem + ".word")
         text = prog.wasm_source() if oracle == "wasm32" else prog.io_source()
         Path(src).write_text(text, encoding="utf-8")
         if oracle == "interp":
             return src, ""
         out_path = os.path.join(work, stem + ".bin")
-        rc, out, err = sh([self.wordc, "build", src, f"--target={oracle}", "-o", out_path, "--no-cache"],
+        flags = ["--release"] if profile == "release" else []
+        rc, out, err = sh([self.wordc, "build", src, f"--target={oracle}", "-o", out_path, "--no-cache", *flags],
                           cwd=work, timeout=90)
         if rc != 0 or not os.path.isfile(out_path):
             return None, f"build failed rc={rc} {brief(out, err)}"
@@ -1276,13 +1291,14 @@ class Runner:
                 return None, f"link failed rc={rc} {brief(out, err)}"
         return out_path, ""
 
-    def run(self, oracle: str, mode: str, progs: List[Program], work: str) -> Dict[int, Outcome]:
-        built = self.parallel(lambda p: (p.case_id, self.build(oracle, p, work)), progs)
+    def run(self, variant: str, mode: str, progs: List[Program], work: str) -> Dict[int, Outcome]:
+        oracle = variant.partition("/")[0]
+        built = self.parallel(lambda p: (p.case_id, self.build(variant, p, work)), progs)
         results: Dict[int, Outcome] = {}
         ready: List[Tuple[int, str]] = []
         for case_id, (path, error) in built:
             if path is None:
-                results[case_id] = Outcome(False, error=error)
+                results[case_id] = Outcome(False, error=error, built=False)
             else:
                 ready.append((case_id, path))
         if not ready:
@@ -1527,6 +1543,9 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 8), help="parallel worker threads")
     parser.add_argument("--wordc", help="path to wordc (else $WORDC, target/release, target/debug)")
     parser.add_argument("--oracles", default=",".join(ORACLE_NAMES), help="comma-separated oracle subset")
+    parser.add_argument("--require-oracle", default="", help="comma-separated oracles that must be available and execute")
+    parser.add_argument("--release", action=argparse.BooleanOptionalAction, default=True,
+                        help="also compare `wordc build --release` artifacts (default: on)")
     parser.add_argument("--json", help="write a machine-readable summary to this path")
     parser.add_argument("--repro-dir", default=tempfile.gettempdir(), help="where failing programs are saved")
     parser.add_argument("--min-acceptance", type=float, default=0.9,
@@ -1544,12 +1563,19 @@ def main() -> int:
         print(f"ERROR: unknown oracle(s): {', '.join(unknown)}", file=sys.stderr)
         return 2
 
+    required = [o for o in args.require_oracle.split(",") if o]
+    unknown_req = [o for o in required if o not in ORACLE_NAMES]
+    if unknown_req:
+        print(f"ERROR: unknown required oracle(s): {', '.join(unknown_req)}", file=sys.stderr)
+        return 2
+
     t0 = time.monotonic()
     runner = Runner(wordc, max(1, args.jobs))
     summary = {
         "seed": args.seed, "wordc": wordc, "generated": 0, "accepted": 0, "skipped": 0,
         "acceptance_rate": None, "skipped_cases": [], "oracles": {}, "mismatches": [],
         "mutations": {"total": 0, "rejected": 0, "escaped": 0, "parse_errors": 0},
+        "release_oracle": "on" if args.release else "off", "fast_compared": 0, "release_compared": 0,
         "status": "error",
     }
 
@@ -1558,10 +1584,13 @@ def main() -> int:
         summary["elapsed_seconds"] = round(time.monotonic() - t0, 2)
         if args.json:
             Path(args.json).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        print(f"[diff_fuzz] {summary['status'].upper()} in {summary['elapsed_seconds']}s")
+        print(f"[diff_fuzz] {summary['status'].upper()} in {summary['elapsed_seconds']}s "
+              f"release_oracle: {summary['release_oracle']} fast_compared={summary['fast_compared']} "
+              f"release_compared={summary['release_compared']} mismatched_cases={len(summary['mismatches'])}")
         return code
 
-    print(f"[diff_fuzz] wordc={wordc} seed={args.seed} cases={args.cases} mutations={args.mutations}")
+    print(f"[diff_fuzz] wordc={wordc} seed={args.seed} cases={args.cases} mutations={args.mutations} "
+          f"release_oracle: {summary['release_oracle']}")
     failed = False
     with tempfile.TemporaryDirectory(prefix="wfuzz_") as work:
         modes: Dict[str, str] = {}
@@ -1571,13 +1600,18 @@ def main() -> int:
                     continue
                 mode, reason = runner.probe(name, work)
                 summary["oracles"][name] = {"available": mode is not None, "mode": mode,
-                                            "reason": reason, "executed": 0, "mismatches": 0}
+                                            "reason": reason, "executed": 0, "mismatches": 0,
+                                            "release_executed": 0, "release_mismatches": 0}
                 if mode is not None:
                     modes[name] = mode
                 print(f"[diff_fuzz] oracle {name}: " + (f"available ({mode})" if mode else f"UNAVAILABLE: {reason}"))
             if len(modes) < 2:
                 print("ERROR: differential testing needs at least two available oracles", file=sys.stderr)
                 return finish(2)
+            missing_req = [o for o in required if o not in modes]
+            if missing_req:
+                print(f"[FAIL] required oracle(s) unavailable: {', '.join(missing_req)}", file=sys.stderr)
+                return finish(1)
 
             progs = [generate_valid_program(i, args.seed) for i in range(args.cases)]
             checked = runner.parallel(lambda p: (p, runner.verify(p, work)), progs)
@@ -1600,22 +1634,32 @@ def main() -> int:
                 print(f"[FAIL] acceptance rate {rate:.1%} is below {args.min_acceptance:.1%}")
                 failed = True
 
+            targets = {v: mode for name, mode in modes.items() for v in variants(name, args.release)}
             results: Dict[str, Dict[int, Outcome]] = {}
-            for name, mode in modes.items():
-                results[name] = runner.run(name, mode, accepted, work)
-                summary["oracles"][name]["executed"] = len(results[name])
+            for variant, mode in targets.items():
+                results[variant] = runner.run(variant, mode, accepted, work)
+                name, _, profile = variant.partition("/")
+                ran = sum(o.built for o in results[variant].values())
+                summary["oracles"][name]["release_executed" if profile == "release" else "executed"] = ran
+                if profile:
+                    summary[f"{profile}_compared"] += ran
 
             bad: List[Tuple[Program, List[str], Dict[str, Outcome]]] = []
             for p in accepted:
-                outcomes = {name: results[name][p.case_id] for name in modes}
+                outcomes = {variant: results[variant][p.case_id] for variant in targets}
                 wrong = disagreeing(outcomes)
                 if wrong:
                     bad.append((p, wrong, outcomes))
-                    for name in wrong:
-                        summary["oracles"][name]["mismatches"] += 1
+                    for variant in wrong:
+                        name, _, profile = variant.partition("/")
+                        summary["oracles"][name]["release_mismatches" if profile == "release" else "mismatches"] += 1
             for name in modes:
                 info = summary["oracles"][name]
-                print(f"[diff_fuzz] oracle {name}: executed={info['executed']} mismatches={info['mismatches']}")
+                line = f"[diff_fuzz] oracle {name}: executed={info['executed']} mismatches={info['mismatches']}"
+                if args.release and name != "interp":
+                    line += (f" release_executed={info['release_executed']} "
+                             f"release_mismatches={info['release_mismatches']}")
+                print(line)
 
             for index, (p, wrong, outcomes) in enumerate(bad):
                 detail = {n: (o.value if o.ok else o.error) for n, o in outcomes.items()}
@@ -1625,16 +1669,16 @@ def main() -> int:
                 print(f"\n[FAIL] case #{p.case_id}: disagreeing {wrong}: {detail}")
                 if index < 3:
                     involved = list(wrong)
-                    involved += [n for n in modes if n not in wrong][:1]
+                    involved += [n for n in targets if n not in wrong][:1]
                     if len(involved) < 2:
-                        involved = list(modes)
+                        involved = list(targets)
                     step = os.path.join(work, f"minimise{index}")
                     os.makedirs(step, exist_ok=True)
                     crashed = any(not outcomes[n].ok for n in involved)
-                    small = minimise(runner, modes, p, involved, crashed, step, args.minimise_budget)
+                    small = minimise(runner, targets, p, involved, crashed, step, args.minimise_budget)
                     record["minimised"] = save(
                         args.repro_dir, f"wordc_fuzz_repro_{args.seed}_{p.case_id}_min.word", small.io_source())
-                    if "wasm32" in wrong:
+                    if any(n.partition("/")[0] == "wasm32" for n in wrong):
                         record["minimised_wasm"] = save(
                             args.repro_dir, f"wordc_fuzz_repro_{args.seed}_{p.case_id}_min_wasm.word",
                             small.wasm_source())
@@ -1657,6 +1701,19 @@ def main() -> int:
         path = save(args.repro_dir, f"wordc_fuzz_mutation_{args.seed}_{m.mut_id}.word", m.src)
         print(f"[FAIL] mutation #{m.mut_id} [{m.kind}]: {m.detail}\n  repro: {path}")
         failed = True
+
+    if args.release and not summary["release_compared"]:
+        print("[FAIL] release oracle requested but zero release artifacts were compared "
+              "(--no-release opts out)")
+        failed = True
+    for req in required:
+        st = summary["oracles"].get(req, {})
+        if args.cases > 0 and st.get("executed", 0) == 0:
+            print(f"[FAIL] required oracle {req} executed 0 fast cases")
+            failed = True
+        if args.release and req != "interp" and args.cases > 0 and st.get("release_executed", 0) == 0:
+            print(f"[FAIL] required oracle {req} executed 0 release cases")
+            failed = True
 
     return finish(1 if failed else 0)
 

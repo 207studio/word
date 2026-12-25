@@ -763,7 +763,7 @@ impl<'a> Mono<'a> {
             Type::NamedArray(ce, cn) => match pattern {
                 Type::NamedArray(pe, pn)
                     if pn == cn
-                        || (self.const_ints.get(pn).is_some()
+                        || (self.const_ints.contains_key(pn)
                             && self.const_ints.get(pn) == self.const_ints.get(cn)) =>
                 {
                     self.match_type_pattern(pe, ce, imp_crate, imp_tps, bindings)

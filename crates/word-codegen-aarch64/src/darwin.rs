@@ -11,7 +11,9 @@ const ENAMETOOLONG: i64 = 63;
 const PATH_LIMIT: u32 = 4095;
 const COND_HS: u32 = COND_CS;
 
-const RUNTIME: &[(&str, fn(&mut CodegenAArch64))] = &[
+type RuntimeEmitter = fn(&mut CodegenAArch64);
+
+const RUNTIME: &[(&str, RuntimeEmitter)] = &[
     ("$rt_print_i64", CodegenAArch64::emit_darwin_print_i64),
     ("$rt_println_str", CodegenAArch64::emit_darwin_println_str),
     ("$rt_write_all", CodegenAArch64::emit_darwin_write_all),

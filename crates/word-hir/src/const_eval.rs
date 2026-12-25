@@ -84,7 +84,7 @@ impl FloatTy {
         }
     }
 
-    fn from_int(self, n: i128) -> f64 {
+    fn convert_int(self, n: i128) -> f64 {
         match self {
             Self::F32 => f64::from(n as f32),
             Self::F64 => n as f64,
@@ -453,7 +453,7 @@ impl<'a> EvalCtx<'a> {
                 let v = self.eval_expr(crate_name, x, owner_ty, depth + 1)?.val;
                 if let Some(float) = FloatTy::of(to) {
                     let value = match v {
-                        ConstVal::Int(n) => float.from_int(n),
+                        ConstVal::Int(n) => float.convert_int(n),
                         ConstVal::Float(bits) => float.round(f64::from_bits(bits)),
                         ConstVal::Bool(_) => return None,
                     };

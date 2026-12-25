@@ -96,18 +96,18 @@
 
     const PLATFORMS = [
       { id: 1, name: "macOS", presetW: 820, presetH: 440, key: "Cmd+K", gpu: "Metal" },
-      { id: 6, name: "iOS", presetW: 390, presetH: 540, key: "Cmd+K", gpu: "Metal" },
-      { id: 2, name: "Windows", presetW: 820, presetH: 440, key: "Ctrl+K", gpu: "D3D12" },
-      { id: 3, name: "Linux", presetW: 820, presetH: 440, key: "Ctrl+K", gpu: "Vulkan" },
-      { id: 5, name: "Android", presetW: 412, presetH: 540, key: "Ctrl+K", gpu: "Vulkan" },
-      { id: 4, name: "Web", presetW: 780, presetH: 420, key: "Ctrl+K", gpu: "WebGPU" },
+      { id: 6, name: "iOS", presetW: 390, presetH: 540, key: "Cmd+K", gpu: "Metal (planned)" },
+      { id: 2, name: "Windows", presetW: 820, presetH: 440, key: "Ctrl+K", gpu: "D3D12 (planned)" },
+      { id: 3, name: "Linux", presetW: 820, presetH: 440, key: "Ctrl+K", gpu: "Vulkan (planned)" },
+      { id: 5, name: "Android", presetW: 412, presetH: 540, key: "Ctrl+K", gpu: "Vulkan (planned)" },
+      { id: 4, name: "Web", presetW: 780, presetH: 420, key: "Ctrl+K", gpu: "Canvas 2D" },
     ];
 
     const CARDS = [
-      { title: "SMT Verifier", metric: "1,433 obls", sub: "0 unit tests" },
+      { title: "SMT Verifier", metric: "111 obls", sub: "this WASM core" },
       { title: "Binary Footprint", metric: "206 B min", sub: "6 platforms" },
-      { title: "Peak RSS Memory", metric: "1,716 B", sub: "WASM32 UI" },
-      { title: "Formal Proof", metric: "1,066 SMT", sub: "0 unit tests" },
+      { title: "WASM Module", metric: "1,716 B", sub: "WASM32 UI" },
+      { title: "Declared Effects", metric: "0 effects", sub: "pure core" },
     ];
 
     let wasm = null;
@@ -291,7 +291,7 @@
 
       document.getElementById("callCount").textContent = totalWasmCalls.toLocaleString();
       document.getElementById("viewportMeta").textContent =
-        `SafeArea(top=${saTop}px, bottom=${saBot}px) · Mode: ${sidebar.w === 0 ? "Compact/Mobile" : "Desktop"} · GPU Target: ${plat.gpu}`;
+        `SafeArea(top=${saTop}px, bottom=${saBot}px) · Mode: ${sidebar.w === 0 ? "Compact/Mobile" : "Desktop"} · Renderer: Canvas 2D (simulated ${plat.name} preset, host API: ${plat.gpu})`;
       document.getElementById("shortcutLabel").textContent = `${plat.key} (${plat.name})`;
     }
 

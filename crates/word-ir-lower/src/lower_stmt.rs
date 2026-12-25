@@ -197,7 +197,7 @@ impl<'a> FnLowerCtx<'a> {
         })
     }
 
-    pub(crate) fn to_i64(&mut self, val: ValueId) -> Result<ValueId, String> {
+    pub(crate) fn coerce_to_i64(&mut self, val: ValueId) -> Result<ValueId, String> {
         let from = self.val_type(val);
         self.reject_unit(val)?;
         if from.is_float() {
@@ -212,7 +212,7 @@ impl<'a> FnLowerCtx<'a> {
 
     pub(crate) fn lower_i64(&mut self, expr: &Expr) -> Result<ValueId, String> {
         let v = self.lower_scalar_expr(expr)?;
-        self.to_i64(v)
+        self.coerce_to_i64(v)
     }
 
     pub(crate) fn lower_printable(&mut self, expr: &Expr) -> Result<ValueId, String> {
@@ -225,7 +225,7 @@ impl<'a> FnLowerCtx<'a> {
                 ty
             ));
         }
-        self.to_i64(v)
+        self.coerce_to_i64(v)
     }
 
     pub(crate) fn lower_coerced(&mut self, expr: &Expr, ty: &Type) -> Result<ValueId, String> {

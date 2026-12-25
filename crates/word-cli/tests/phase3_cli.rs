@@ -120,7 +120,7 @@ fn single_file_std_use_is_found_by_walk_up_and_names_the_std_root() {
     wordc(&app, &["verify", "main.word"])
         .assert(0)
         .has(&format!("std_root: {}", root))
-        .has("PROVEN OK");
+        .has("PROVEN (with trusted assumptions: raw_mem)");
     wordc(&app, &["verify", "main.word", "--format=agent"])
         .assert(0)
         .has(&format!("\"std_root\": \"{}\"", root));
@@ -353,4 +353,162 @@ fn proofs_and_sources_are_isolated_per_target() {
 
     t.write("crates/multi/src/linux.word", &pick(3));
     verify("linux-x64").assert(1).has("E_POSTCOND");
+}
+
+const PURE_MAIN: &str = "fn main() -> i64 {\n  ret 0\n}\n";
+
+fn assert_trust(t: &Temp, source: &str, names: &[&str]) {
+    t.write("t.word", source);
+    let list = names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+    let verdict = if names.is_empty() {
+        "PROVEN OK".to_string()
+    } else {
+        format!("PROVEN (with trusted assumptions: {})", names.join(", "))
+    };
+    let build_verdict = if names.is_empty() { "PROVEN".to_string() } else { verdict.clone() };
+    let verify = ["verify", "t.word", "--no-cache"];
+    let build = ["build", "t.word", "--emit=obj", "-o", "t.o", "--no-cache"];
+    for (args, status, banner) in [
+        (&verify[..], "proven", format!("{verdict} | fns=")),
+        (&build[..], "built", format!("| {build_verdict} | bounds_eliminated=")),
+    ] {
+        let human = wordc(&t.0, args);
+        human.assert(0).has(&banner);
+        assert!(!human.out.contains("tests needed") && !human.out.contains("0 tests"), "{}", human.out);
+        assert_eq!(human.out.contains("PROVEN OK"), banner.contains("PROVEN OK"), "{}", human.out);
+        let mut agent = args.to_vec();
+        agent.push("--format=agent");
+        wordc(&t.0, &agent)
+            .assert(0)
+            .has(&format!("\"status\": \"{status}\""))
+            .has(&format!("\"trust_assumptions\": [{list}]}}"));
+    }
+}
+
+#[test]
+fn proof_banners_name_exactly_what_the_proof_trusts() {
+    let t = Temp::new("trust");
+    assert_trust(&t, PURE_MAIN, &[]);
+    assert_trust(&t, &format!("{ROUNDTRIP}\n{PURE_MAIN}"), &["raw_mem"]);
+    assert_trust(&t, "fn main() -> i64 {\n  rt.trap()\n}\n", &["rt.trap"]);
+    assert_trust(
+        &t,
+        &format!("fn spin()\n  eff {{ diverge }}\n{{\n  while true {{\n  }}\n}}\n\n{PURE_MAIN}"),
+        &["diverge"],
+    );
+    assert_trust(
+        &t,
+        "extern \"C\" {\n    fn abs(x: i32) -> i32 eff {ffi};\n}\n\nfn main() -> i64\n  eff { ffi }\n{\n  let r = abs(1)\n  ret 0\n}\n",
+        &["ffi"],
+    );
+    let modular = format!("fn id<T>(x: T) -> T {{\n  ret x\n}}\n\n{PURE_MAIN}");
+    assert_trust(&t, &modular, &[]);
+    let generic = format!("struct Unused<T> {{\n  v: T\n}}\n\n{PURE_MAIN}");
+    assert_trust(&t, &generic, &["unverified_generic"]);
+    wordc(&t.0, &["verify", "t.word", "--no-cache"]).assert(0).has("warning[W_UNVERIFIED_GENERIC]");
+    wordc(&t.0, &["verify", "t.word", "--format=agent", "--no-cache"])
+        .assert(0)
+        .has("\"code\": \"W_UNVERIFIED_GENERIC\"");
+}
+
+#[test]
+fn std_linked_code_counts_towards_single_file_trust_assumptions() {
+    let t = Temp::new("trust_std");
+    fake_std(&t);
+    t.write("app/main.word", MAIN);
+    let app = t.0.join("app");
+
+    wordc(&app, &["verify", "main.word"])
+        .assert(0)
+        .has("PROVEN (with trusted assumptions: raw_mem) | fns=");
+    wordc(&app, &["verify", "main.word", "--format=agent"])
+        .assert(0)
+        .has("\"trust_assumptions\": [\"raw_mem\"]}");
+}
+
+fn trust_workspace(t: &Temp, dir: &str, source: &str, effects: &str) {
+    t.write(&format!("{dir}/Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
+    t.write(
+        &format!("{dir}/crates/app/Word.toml"),
+        &format!("[package]\nname = \"app\"\nkind = \"bin\"\ntargets = [\"linux-x64\"]\nallowed_effects = [{effects}]\n"),
+    );
+    t.write(&format!("{dir}/crates/app/src/main.word"), source);
+}
+
+#[test]
+fn workspace_verify_build_and_merge_report_trust_assumptions() {
+    let t = Temp::new("trust_ws");
+    let raw = format!(
+        "{ROUNDTRIP}\nfn main() -> i64\n  eff {{ mem, raw_mem }}\n{{\n  ret roundtrip(0)\n}}\n"
+    );
+    trust_workspace(&t, "pure", PURE_MAIN, "");
+    trust_workspace(&t, "raw", &raw, "\"mem\", \"raw_mem\"");
+
+    for (dir, list, verified, built, merged) in [
+        ("pure", "", "WS PROVEN OK [linux-x64]", "(PROVEN):", "WS PARALLEL MERGE PROVEN ("),
+        (
+            "raw",
+            "\"raw_mem\"",
+            "WS PROVEN (with trusted assumptions: raw_mem) [linux-x64]",
+            "(PROVEN with trusted assumptions: raw_mem):",
+            "WS PARALLEL MERGE PROVEN (with trusted assumptions: raw_mem) (",
+        ),
+    ] {
+        let field = format!("\"trust_assumptions\": [{list}]}}");
+        let out = format!("{dir}_merged");
+        let verify = ["ws", "verify", dir, "--no-cache"];
+        let build = ["ws", "build", dir, "--no-cache"];
+        let merge = ["ws", "parallel-merge", dir, dir, dir, "-o", &out];
+        for (args, status, banner) in [
+            (&verify[..], "proven", verified),
+            (&build[..], "built", built),
+            (&merge[..], "merged_and_proven", merged),
+        ] {
+            let human = wordc(&t.0, args);
+            human.assert(0).has(banner);
+            assert!(!human.out.contains("tests needed"), "{}", human.out);
+            assert_eq!(human.out.contains("PROVEN OK"), banner.contains("PROVEN OK"), "{}", human.out);
+            let mut agent = args.to_vec();
+            agent.push("--format=agent");
+            wordc(&t.0, &agent)
+                .assert(0)
+                .has(&format!("\"status\": \"{status}\""))
+                .has(&field);
+        }
+    }
+}
+
+#[test]
+fn single_file_merge_reports_trust_only_when_it_proves_the_result() {
+    let t = Temp::new("trust_merge");
+    t.write("m.word", &format!("{ROUNDTRIP}\n{PURE_MAIN}"));
+    let merge = ["parallel-merge", "m.word", "m.word", "m.word", "-o", "out.word"];
+
+    wordc(&t.0, &merge)
+        .assert(0)
+        .has("| PROVEN (with trusted assumptions: raw_mem)");
+    wordc(&t.0, &[&merge[..], &["--format=agent"]].concat())
+        .assert(0)
+        .has("\"status\": \"merged_and_proven\"")
+        .has("\"trust_assumptions\": [\"raw_mem\"]}");
+    let check = wordc(&t.0, &["parallel-check", "m.word", "m.word", "m.word", "--format=agent"]);
+    check.assert(0);
+    assert!(!check.out.contains("trust_assumptions"), "{}", check.out);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn run_banner_names_trust_assumptions() {
+    let t = Temp::new("trust_run");
+    fake_std(&t);
+    t.write("app/main.word", MAIN);
+    t.write("app/plain.word", PURE_MAIN);
+    let app = t.0.join("app");
+
+    wordc(&app, &["run", "main.word"])
+        .assert(42)
+        .has("verified+compiled (with trusted assumptions: raw_mem) [macos-arm64]");
+    wordc(&app, &["run", "plain.word"])
+        .assert(0)
+        .has("verified+compiled [macos-arm64]");
 }

@@ -1714,7 +1714,7 @@ mod v3_tests {
         let kinds = |s: &str| -> Vec<TokenKind> {
             tokenize(s).unwrap().into_iter().map(|t| t.kind).collect()
         };
-        for (src, v) in [("3.14", 3.14), ("0.5", 0.5), ("1.0e-3", 1.0e-3), ("1e9", 1e9)] {
+        for (src, v) in [("3.17", 3.17), ("0.5", 0.5), ("1.0e-3", 1.0e-3), ("1e9", 1e9)] {
             assert_eq!(kinds(src)[0], TokenKind::Float(f64::to_bits(v)), "{src}");
         }
         assert_eq!(

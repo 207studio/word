@@ -2431,6 +2431,8 @@ fn drop_self_ty(d: &DropDecl) -> Type {
     }
 }
 
+type BoundMethod<'a> = (&'a IfaceDecl, Vec<Type>, &'a IfaceMethodDecl);
+
 struct SurfaceResolver {
     structs: BTreeMap<String, StructDecl>,
     enums: BTreeMap<String, EnumDecl>,
@@ -2544,7 +2546,7 @@ impl SurfaceResolver {
         for s in &mut program.structs {
             let mut env = self.consts.clone();
             for (fname, fty) in &s.fields {
-                bind_ty(&mut env, &fname, Some(fty.clone()));
+                bind_ty(&mut env, fname, Some(fty.clone()));
             }
             for (i, def_opt) in s.defaults.iter_mut().enumerate() {
                 if let Some(def_expr) = def_opt {
@@ -3278,11 +3280,11 @@ impl SurfaceResolver {
         method: &str,
         bounds: &HashMap<String, Vec<TypeBound>>,
         span: Span,
-    ) -> Result<Option<(&IfaceDecl, Vec<Type>, &IfaceMethodDecl)>, String> {
+    ) -> Result<Option<BoundMethod<'_>>, String> {
         let Some(bs) = bounds.get(tp_name) else {
             return Ok(None);
         };
-        let mut found: Vec<(&IfaceDecl, Vec<Type>, &IfaceMethodDecl)> = Vec::new();
+        let mut found: Vec<BoundMethod<'_>> = Vec::new();
         for b in bs {
             if b.iface == "Copy" {
                 continue;

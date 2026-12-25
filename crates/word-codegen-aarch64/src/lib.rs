@@ -631,6 +631,14 @@ enum BranchFixup {
     Cbnz(usize, u32, BlockId),
 }
 
+struct CallOperands<'a> {
+    dst: Option<ValueId>,
+    dst_len: Option<ValueId>,
+    callee: word_ir::FuncId,
+    args: &'a [ValueId],
+    sret: Option<ValueId>,
+}
+
 struct CodegenAArch64 {
     code: Vec<u8>,
     rodata: Vec<u8>,
@@ -1324,14 +1332,14 @@ impl CodegenAArch64 {
                     return false;
                 }
                 let lr = match param_regs.get(lhs) {
-                    Some(&(r, ty)) if matches!(ty, IrType::I64 | IrType::U64 | IrType::Usize | IrType::Ptr) => r,
+                    Some(&(r, IrType::I64 | IrType::U64 | IrType::Usize | IrType::Ptr)) => r,
                     _ => {
                         self.emit_leaf_atom(*lhs, X9, &param_regs, &consts);
                         X9
                     }
                 };
                 let rr = match param_regs.get(rhs) {
-                    Some(&(r, ty)) if matches!(ty, IrType::I64 | IrType::U64 | IrType::Usize | IrType::Ptr) => r,
+                    Some(&(r, IrType::I64 | IrType::U64 | IrType::Usize | IrType::Ptr)) => r,
                     _ => {
                         self.emit_leaf_atom(*rhs, X10, &param_regs, &consts);
                         X10
@@ -1786,7 +1794,14 @@ impl CodegenAArch64 {
                 args,
                 sret,
             } => {
-                self.compile_call(*dst, *dst_len, *callee, args, *sret, layout, module)?;
+                let call = CallOperands {
+                    dst: *dst,
+                    dst_len: *dst_len,
+                    callee: *callee,
+                    args,
+                    sret: *sret,
+                };
+                self.compile_call(call, layout, module)?;
             }
             Inst::Intrinsic {
                 dst,
@@ -1817,14 +1832,17 @@ impl CodegenAArch64 {
 
     fn compile_call(
         &mut self,
-        dst: Option<ValueId>,
-        dst_len: Option<ValueId>,
-        callee: word_ir::FuncId,
-        args: &[ValueId],
-        sret: Option<ValueId>,
+        call: CallOperands<'_>,
         layout: &FnLayout,
         module: &IrModule,
     ) -> Result<(), String> {
+        let CallOperands {
+            dst,
+            dst_len,
+            callee,
+            args,
+            sret,
+        } = call;
         let callee_fn = module
             .functions
             .get(callee.0 as usize)
@@ -2734,7 +2752,7 @@ mod tests {
             msg.push(0);
         }
         msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.chunks_exact(64) {
+        for chunk in msg.as_chunks::<64>().0 {
             let mut w = [0u32; 64];
             for i in 0..16 {
                 w[i] = u32::from_be_bytes([
@@ -3445,8 +3463,10 @@ mod tests {
     fn test_aarch64_bool_param_abi_normalization() {
         let decode_words = |code: &[u8]| -> Vec<u32> {
             assert_eq!(code.len() % 4, 0);
-            code.chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            code.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
                 .collect()
         };
 

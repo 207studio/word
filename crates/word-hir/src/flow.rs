@@ -1018,7 +1018,7 @@ impl<'a> Scan<'a> {
                 for p in self.storage(scrutinee) {
                     let ident = Expr {
                         kind: ExprKind::Var(p),
-                        span: scrutinee.span.clone(),
+                        span: scrutinee.span,
                     };
                     self.bind_aliases(binding, &ident, None);
                 }

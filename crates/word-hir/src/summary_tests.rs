@@ -233,7 +233,8 @@ fn shadowed_returned_name_does_not_exempt_the_inner_value() {
 fn canonical_bytes_cover_every_field() {
     let set = || BTreeSet::from([1usize]);
     let names = || BTreeSet::from(["x".to_string()]);
-    let mutations: Vec<fn(&mut FnSummary, BTreeSet<usize>, BTreeSet<String>)> = vec![
+    type Mutation = fn(&mut FnSummary, BTreeSet<usize>, BTreeSet<String>);
+    let mutations: Vec<Mutation> = vec![
         |s, _, _| s.canonical_key = "k".into(),
         |s, _, _| s.ret_ro = RoReturn::Whole,
         |s, _, _| s.param_ro_writes = BTreeMap::from([(0, RoWrite::Whole)]),

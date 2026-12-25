@@ -2,6 +2,7 @@ pub mod graph;
 pub mod manifest;
 
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 
 pub use graph::{find_std_root, CrateSpec, WorkspaceGraph};
 pub use manifest::{CrateKind, DepSpec, ManifestFile, PackageManifest, WorkspaceManifest};
@@ -56,7 +57,10 @@ impl fmt::Display for PkgErrorCode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PkgError {
+pub struct PkgError(Box<PkgErrorDetails>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PkgErrorDetails {
     pub code: PkgErrorCode,
     pub message: String,
     pub crate_name: Option<String>,
@@ -66,9 +70,23 @@ pub struct PkgError {
     pub fix_hint: Option<String>,
 }
 
+impl Deref for PkgError {
+    type Target = PkgErrorDetails;
+
+    fn deref(&self) -> &PkgErrorDetails {
+        &self.0
+    }
+}
+
+impl DerefMut for PkgError {
+    fn deref_mut(&mut self) -> &mut PkgErrorDetails {
+        &mut self.0
+    }
+}
+
 impl PkgError {
     pub fn new(code: PkgErrorCode, message: impl Into<String>) -> Self {
-        Self {
+        Self(Box::new(PkgErrorDetails {
             code,
             message: message.into(),
             crate_name: None,
@@ -76,7 +94,7 @@ impl PkgError {
             line: None,
             col: None,
             fix_hint: None,
-        }
+        }))
     }
 
     pub fn with_crate(mut self, crate_name: impl Into<String>) -> Self {
@@ -143,4 +161,32 @@ pub fn is_valid_crate_name(name: &str) -> bool {
     }
     let norm = normalize_crate_ident(name);
     !norm.starts_with('_') && !norm.ends_with('_') && !norm.contains("__")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkg_error_stays_small_and_keeps_its_display_format() {
+        assert_eq!(std::mem::size_of::<PkgError>(), std::mem::size_of::<usize>());
+
+        let bare = PkgError::new(PkgErrorCode::Cycle, "loop");
+        assert_eq!(bare.to_string(), "[E_CYCLE]: loop");
+
+        let full = bare
+            .clone()
+            .with_crate("app")
+            .with_location("src/lib.w", 3, 7)
+            .with_hint("break it");
+        assert_eq!(
+            full.to_string(),
+            "[E_CYCLE] (app) src/lib.w:3:7: loop (hint: break it)"
+        );
+
+        let mut line_only = bare.with_file("Word.toml");
+        assert_eq!(line_only.to_string(), "[E_CYCLE] Word.toml: loop");
+        line_only.line = Some(9);
+        assert_eq!(line_only.to_string(), "[E_CYCLE] Word.toml:9: loop");
+    }
 }

@@ -1,0 +1,284 @@
+use std::collections::BTreeMap;
+
+use word_ast::ast::{self, Expr, ExprKind, MatchArm, Stmt, StmtKind};
+use word_pkg::resolve::ResolvedWorkspace;
+use word_verify::audit_program_effects;
+
+use crate::audit;
+use crate::json::json_str_array;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Trust {
+    raw_mem: bool,
+    ffi: bool,
+    diverge: bool,
+    rt_trap: bool,
+    unverified_generic: bool,
+}
+
+impl Trust {
+    pub fn of_program(program: &ast::Program) -> Self {
+        let report = audit_program_effects(program, &BTreeMap::new());
+        let audited = report
+            .fn_direct_effects
+            .values()
+            .chain(report.fn_transitive_effects.values())
+            .flatten();
+        let declared = (program.functions.iter().flat_map(|f| &f.effects))
+            .chain(program.drops.iter().flat_map(|d| &d.effects))
+            .chain(program.extern_fns.iter().flat_map(|e| &e.effects))
+            .chain(program.ifaces.iter().flat_map(|i| &i.methods).flat_map(|m| &m.effects));
+        let mut trust = Trust {
+            ffi: !program.extern_fns.is_empty(),
+            rt_trap: calls_trap(program),
+            ..Trust::default()
+        };
+        for effect in audited.chain(declared) {
+            match effect.as_str() {
+                "raw_mem" => trust.raw_mem = true,
+                "ffi" => trust.ffi = true,
+                "diverge" => trust.diverge = true,
+                _ => {}
+            }
+        }
+        trust
+    }
+
+    pub fn of_crates<'a>(
+        ws: &ResolvedWorkspace,
+        crates: impl IntoIterator<Item = &'a String>,
+    ) -> Self {
+        Self::of_program(&audit::declarations(ws, crates))
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Trust {
+            raw_mem: self.raw_mem || other.raw_mem,
+            ffi: self.ffi || other.ffi,
+            diverge: self.diverge || other.diverge,
+            rt_trap: self.rt_trap || other.rt_trap,
+            unverified_generic: self.unverified_generic || other.unverified_generic,
+        }
+    }
+
+    pub fn with_unverified(self, unverified: &[String]) -> Self {
+        Trust {
+            unverified_generic: self.unverified_generic || !unverified.is_empty(),
+            ..self
+        }
+    }
+
+    pub fn assumptions(&self) -> Vec<&'static str> {
+        [
+            (self.raw_mem, "raw_mem"),
+            (self.ffi, "ffi"),
+            (self.diverge, "diverge"),
+            (self.rt_trap, "rt.trap"),
+            (self.unverified_generic, "unverified_generic"),
+        ]
+        .into_iter()
+        .filter_map(|(present, name)| present.then_some(name))
+        .collect()
+    }
+
+    pub fn qualifier(&self) -> Option<String> {
+        let names = self.assumptions();
+        (!names.is_empty()).then(|| format!("with trusted assumptions: {}", names.join(", ")))
+    }
+
+    pub fn verdict(&self) -> String {
+        match self.qualifier() {
+            Some(q) => format!("PROVEN ({q})"),
+            None => "PROVEN OK".to_string(),
+        }
+    }
+
+    pub fn proven(&self) -> String {
+        match self.qualifier() {
+            Some(q) => format!("PROVEN ({q})"),
+            None => "PROVEN".to_string(),
+        }
+    }
+
+    pub fn json_field(&self) -> String {
+        format!("\"trust_assumptions\": {}", json_str_array(self.assumptions().into_iter()))
+    }
+}
+
+fn calls_trap(program: &ast::Program) -> bool {
+    let opt = |e: &Option<Expr>| e.as_ref().is_some_and(expr_traps);
+    let any = |es: &[Expr]| es.iter().any(expr_traps);
+    let params = |ps: &[ast::Param]| ps.iter().any(|p| opt(&p.refinement));
+    program.consts.iter().any(|c| expr_traps(&c.value))
+        || program.type_aliases.iter().any(|a| opt(&a.refinement))
+        || program.structs.iter().any(|s| {
+            s.defaults.iter().any(opt)
+                || any(&s.invariants)
+                || s.models.iter().any(|m| expr_traps(&m.expr))
+        })
+        || program.functions.iter().any(|f| {
+            params(&f.params)
+                || opt(&f.ret_refinement)
+                || any(&f.requires)
+                || any(&f.ensures)
+                || opt(&f.decreases)
+                || stmts_trap(&f.body)
+        })
+        || program.ifaces.iter().flat_map(|i| &i.methods).any(|m| {
+            params(&m.params)
+                || opt(&m.ret_refinement)
+                || any(&m.requires)
+                || any(&m.ensures)
+                || opt(&m.decreases)
+        })
+        || program.drops.iter().any(|d| stmts_trap(&d.body))
+        || program.extern_fns.iter().any(|e| params(&e.params))
+}
+
+fn arms_trap(arms: &[MatchArm]) -> bool {
+    arms.iter()
+        .any(|a| a.pattern.as_ref().is_some_and(expr_traps) || stmts_trap(&a.body))
+}
+
+fn stmts_trap(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Let { refinement, value, .. } => {
+            refinement.as_ref().is_some_and(expr_traps) || expr_traps(value)
+        }
+        StmtKind::LetMatch { refinement, scrutinee, arms, .. } => {
+            refinement.as_ref().is_some_and(expr_traps) || expr_traps(scrutinee) || arms_trap(arms)
+        }
+        StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => expr_traps(value),
+        StmtKind::IndexAssign { index, value, .. } => expr_traps(index) || expr_traps(value),
+        StmtKind::If { cond, then_body, else_body } => {
+            expr_traps(cond) || stmts_trap(then_body) || stmts_trap(else_body)
+        }
+        StmtKind::Match { scrutinee, arms } => expr_traps(scrutinee) || arms_trap(arms),
+        StmtKind::While { cond, invariants, decreases, body } => {
+            expr_traps(cond)
+                || invariants.iter().any(expr_traps)
+                || decreases.as_ref().is_some_and(expr_traps)
+                || stmts_trap(body)
+        }
+        StmtKind::Return(e) | StmtKind::Expr(e) => expr_traps(e),
+        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
+    })
+}
+
+fn expr_traps(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Unit
+        | ExprKind::Var(_)
+        | ExprKind::Float(_)
+        | ExprKind::NewResource { .. } => false,
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => expr_traps(l) || expr_traps(r),
+        ExprKind::UnOp(_, e)
+        | ExprKind::Cast(e, _)
+        | ExprKind::Try(e)
+        | ExprKind::ArrayRepeat(e, _)
+        | ExprKind::ArrayRepeatConst(e, _)
+        | ExprKind::FieldAccess(e, _) => expr_traps(e),
+        ExprKind::Call { callee, args, .. } => callee == "rt.trap" || args.iter().any(expr_traps),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_traps(receiver) || args.iter().any(expr_traps)
+        }
+        ExprKind::IfExpr { cond, then_body, else_body } => {
+            expr_traps(cond) || stmts_trap(then_body) || stmts_trap(else_body)
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => expr_traps(scrutinee) || arms_trap(arms),
+        ExprKind::ArrayLit(elems) => elems.iter().any(expr_traps),
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_traps(e)),
+        ExprKind::EnumVariant { payload, .. } => payload.as_deref().is_some_and(expr_traps),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use word_parse::{lexer, parser};
+
+    fn parse(source: &str) -> ast::Program {
+        let tokens = lexer::tokenize_with_file(source, 0).expect("tokens");
+        parser::Parser::new_with_file(tokens, 0)
+            .parse_program_syntax()
+            .expect("parse")
+    }
+
+    fn names(source: &str) -> Vec<&'static str> {
+        Trust::of_program(&parse(source)).assumptions()
+    }
+
+    #[test]
+    fn pure_program_has_no_assumptions() {
+        let trust = Trust::of_program(&parse("fn main() -> i64 { ret 0; }"));
+        assert!(trust.assumptions().is_empty());
+        assert_eq!(trust.verdict(), "PROVEN OK");
+        assert_eq!(trust.proven(), "PROVEN");
+        assert_eq!(trust.json_field(), "\"trust_assumptions\": []");
+    }
+
+    #[test]
+    fn assumptions_are_ordered_and_deduplicated() {
+        let program = parse(
+            "extern \"C\" { fn puts(x: i64) -> i64; }
+             fn c() eff { diverge } { rt.trap(); rt.trap(); }
+             fn b(p: i64) -> i64 eff { raw_mem, mem, diverge } { ret mem.load_i64(p); }
+             fn a(p: i64) -> i64 eff { raw_mem, mem } { ret b(p); }",
+        );
+        let trust = Trust::of_program(&program)
+            .union(Trust::of_program(&program))
+            .with_unverified(&["fn id".to_string()]);
+        assert_eq!(
+            trust.assumptions(),
+            ["raw_mem", "ffi", "diverge", "rt.trap", "unverified_generic"]
+        );
+        assert_eq!(
+            trust.verdict(),
+            "PROVEN (with trusted assumptions: raw_mem, ffi, diverge, rt.trap, unverified_generic)"
+        );
+    }
+
+    #[test]
+    fn effects_come_from_bodies_and_drops_as_well_as_declarations() {
+        assert_eq!(names("fn f(p: i64) -> i64 { ret mem.load_i64(p); }"), ["raw_mem"]);
+        assert_eq!(names("struct B { n: i64 } drop B(self) eff { diverge } {}"), ["diverge"]);
+        assert!(names("fn f() eff { mem, io } {}").is_empty());
+    }
+
+    #[test]
+    fn trap_is_found_in_every_statement_and_expression_position() {
+        for body in [
+            "rt.trap();",
+            "let x = rt.trap();",
+            "let x = 0; x = rt.trap();",
+            "let a = [0; 2]; a[rt.trap()] = 1;",
+            "let a = [0; 2]; a[0] = rt.trap();",
+            "ret rt.trap();",
+            "ret 1 + rt.trap();",
+            "ret -rt.trap();",
+            "ret g(rt.trap());",
+            "ret a[rt.trap()];",
+            "ret [rt.trap()];",
+            "if rt.trap() { }",
+            "if true { rt.trap(); }",
+            "if true { } else { rt.trap(); }",
+            "while rt.trap() { }",
+            "while true inv rt.trap() { }",
+            "while true dec rt.trap() { }",
+            "while true { rt.trap(); }",
+            "match x { 0 => { rt.trap(); }, _ => { } }",
+            "let v = match x { 0 => rt.trap(), _ => 1 };",
+            "let v = if true { rt.trap() } else { 1 };",
+            "let v = B { n: rt.trap() };",
+            "let v = O::S(rt.trap());",
+        ] {
+            let source = format!("fn f(x: i64) -> i64 {{ {body} }}");
+            assert_eq!(names(&source), ["rt.trap"], "{body}");
+        }
+        assert_eq!(names("struct B { n: i64 } drop B(self) { rt.trap(); }"), ["rt.trap"]);
+        assert!(names("fn f() eff { io } { io.println(\"rt.trap\"); }").is_empty());
+    }
+}

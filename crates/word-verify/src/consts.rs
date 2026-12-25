@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::ops::{Add, Div, Mul, Sub};
 use word_ast::ast::*;
 use crate::state::{ConstEvalMark, ConstVal};
-use crate::{Verifier, MAX_SLICE_LEN};
+use crate::{Owner, Verifier, MAX_SLICE_LEN};
 
 impl<'a> Verifier<'a> {
     /// Evaluates all top-level `const` declarations in DAG order with cycle detection,
@@ -113,12 +113,10 @@ impl<'a> Verifier<'a> {
             Some(ConstEvalMark::Visiting) => {
                 self.emit_diag(
                     "E_CONST_CYCLE",
-                    &format!("const {}", c.name),
-                    &c.crate_name,
+                    Owner { function: &format!("const {}", c.name), crate_hint: &c.crate_name },
                     &c.span,
                     format!("cyclic constant dependency detected while evaluating `{}`", c.name),
                     Some(format!("const {} must form an acyclic DAG", c.name)),
-                    None,
                     format!("break the circular reference involving `const {}`", c.name),
                 );
                 return None;
@@ -154,12 +152,10 @@ impl<'a> Verifier<'a> {
                         let name = ty.display();
                         self.emit_diag(
                             "E_CONST_OVERFLOW",
-                            &format!("const {}", c.name),
-                            &c.crate_name,
+                            Owner { function: &format!("const {}", c.name), crate_hint: &c.crate_name },
                             &c.span,
                             format!("const `{}: {}` value {} is outside valid {} range [{}, {}]", c.name, name, n, name, lo, hi),
                             Some(format!("{} <= {} <= {}", lo, c.name, hi)),
-                            None,
                             format!("change `{}` value to fit in {}..={}", c.name, lo, hi),
                         );
                         None
@@ -178,11 +174,9 @@ impl<'a> Verifier<'a> {
                     } else {
                         self.emit_diag(
                             "E_TYPE_MISMATCH",
-                            &format!("const {}", c.name),
-                            &c.crate_name,
+                            Owner { function: &format!("const {}", c.name), crate_hint: &c.crate_name },
                             &c.span,
                             format!("const `{}` value {} is not a valid discriminant of enum `{}`", c.name, n, ename),
-                            None,
                             None,
                             format!("use a valid variant of enum `{}`", ename),
                         );
@@ -192,11 +186,9 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.emit_diag(
                         "E_TYPE_MISMATCH",
-                        &format!("const {}", c.name),
-                        &c.crate_name,
+                        Owner { function: &format!("const {}", c.name), crate_hint: &c.crate_name },
                         &c.span,
                         format!("const `{}` initializer does not match declared type `{}`", c.name, c.ty.display()),
-                        None,
                         None,
                         format!("change initializer or declared type of `const {}`", c.name),
                     );
@@ -229,11 +221,9 @@ impl<'a> Verifier<'a> {
                         ConstVal::Bool(_) => {
                             self.emit_diag(
                                 "E_TYPE_MISMATCH",
-                                &ctx_fn,
-                                &owner.crate_name,
+                                Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                 &expr.span,
                                 format!("`{}` cannot cast a bool to a float in `const {}`", expr.to_source(), owner.name),
-                                None,
                                 None,
                                 "cast only integers or floats to a float type".to_string(),
                             );
@@ -256,11 +246,9 @@ impl<'a> Verifier<'a> {
                     _ => {
                         self.emit_diag(
                             "E_CAST_RANGE",
-                            &ctx_fn,
-                            &owner.crate_name,
+                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                             &expr.span,
                             format!("`{}` is not a value-preserving cast in `const {}`", expr.to_source(), owner.name),
-                            None,
                             None,
                             "cast only values that fit the target integer type".to_string(),
                         );
@@ -274,14 +262,12 @@ impl<'a> Verifier<'a> {
                     if payload.is_some() || vdecl.payload.is_some() {
                         self.emit_diag(
                             "E_CONST_INVALID",
-                            &ctx_fn,
-                            &owner.crate_name,
+                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                             &expr.span,
                             format!(
                                 "payload enum variant `{}::{}` cannot be used as an integer `const` value",
                                 enum_name, variant
                             ),
-                            None,
                             None,
                             "use unit enum variants or integer/bool expressions in `const` declarations".to_string(),
                         );
@@ -291,11 +277,9 @@ impl<'a> Verifier<'a> {
                 } else {
                     self.emit_diag(
                         "E_UNKNOWN_VARIANT",
-                        &ctx_fn,
-                        &owner.crate_name,
+                        Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                         &expr.span,
                         format!("unknown enum variant `{}::{}` in const `{}`", enum_name, variant, owner.name),
-                        None,
                         None,
                         format!("use a declared variant of enum `{}`", enum_name),
                     );
@@ -311,11 +295,9 @@ impl<'a> Verifier<'a> {
                 } else {
                     self.emit_diag(
                         "E_UNRESOLVED_CONST",
-                        &ctx_fn,
-                        &owner.crate_name,
+                        Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                         &expr.span,
                         format!("unresolved constant `{}` referenced in `const {}`", name, owner.name),
-                        None,
                         None,
                         format!("define `const {}: i64 = ...` or import it via `use`", name),
                     );
@@ -331,12 +313,10 @@ impl<'a> Verifier<'a> {
                         None => {
                             self.emit_diag(
                                 "E_CONST_OVERFLOW",
-                                &ctx_fn,
-                                &owner.crate_name,
+                                Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                 &expr.span,
                                 format!("64-bit signed integer overflow negating `{}` in `const {}`", expr.to_source(), owner.name),
                                 Some("INT64_MIN <= expr <= INT64_MAX".to_string()),
-                                None,
                                 "keep constant negation within signed 64-bit bounds".to_string(),
                             );
                             None
@@ -345,11 +325,9 @@ impl<'a> Verifier<'a> {
                     ConstVal::Bool(_) => {
                         self.emit_diag(
                             "E_TYPE_MISMATCH",
-                            &ctx_fn,
-                            &owner.crate_name,
+                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                             &expr.span,
                             format!("cannot apply unary `-` to bool in `const {}`", owner.name),
-                            None,
                             None,
                             "use `!` to negate boolean constants".to_string(),
                         );
@@ -364,11 +342,9 @@ impl<'a> Verifier<'a> {
                     ConstVal::Int(_) | ConstVal::Float(_) => {
                         self.emit_diag(
                             "E_TYPE_MISMATCH",
-                            &ctx_fn,
-                            &owner.crate_name,
+                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                             &expr.span,
                             format!("cannot apply `!` to a number in `const {}`", owner.name),
-                            None,
                             None,
                             "apply `!` only to boolean expressions".to_string(),
                         );
@@ -397,11 +373,9 @@ impl<'a> Verifier<'a> {
             _ => {
                 self.emit_diag(
                     "E_CONST_INVALID",
-                    &ctx_fn,
-                    &owner.crate_name,
+                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                     &expr.span,
                     format!("non-constant expression `{}` in `const {}`", expr.to_source(), owner.name),
-                    None,
                     None,
                     "const initializers may only use literals, enum variants, other consts, and checked operators".to_string(),
                 );
@@ -435,11 +409,9 @@ impl<'a> Verifier<'a> {
                             None => {
                                 self.emit_diag(
                                     "E_TYPE_MISMATCH",
-                                    &ctx_fn,
-                                    &owner.crate_name,
+                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                     &expr.span,
                                     format!("operator `{}` is not valid for these float operands in `const {}`", op.sym(), owner.name),
-                                    None,
                                     None,
                                     "use `+ - * /` on floats of one type, with `as` to convert".to_string(),
                                 );
@@ -453,12 +425,10 @@ impl<'a> Verifier<'a> {
                             None => {
                                 self.emit_diag(
                                     "E_CONST_OVERFLOW",
-                                    &ctx_fn,
-                                    &owner.crate_name,
+                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                     &expr.span,
                                     format!("64-bit signed integer overflow in `const {}`: {} + {}", owner.name, a, b),
                                     Some("INT64_MIN <= a + b <= INT64_MAX".to_string()),
-                                    None,
                                     "reduce constant operands to fit within signed 64-bit range".to_string(),
                                 );
                                 None
@@ -469,12 +439,10 @@ impl<'a> Verifier<'a> {
                             None => {
                                 self.emit_diag(
                                     "E_CONST_OVERFLOW",
-                                    &ctx_fn,
-                                    &owner.crate_name,
+                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                     &expr.span,
                                     format!("64-bit signed integer overflow in `const {}`: {} - {}", owner.name, a, b),
                                     Some("INT64_MIN <= a - b <= INT64_MAX".to_string()),
-                                    None,
                                     "reduce constant operands to fit within signed 64-bit range".to_string(),
                                 );
                                 None
@@ -485,12 +453,10 @@ impl<'a> Verifier<'a> {
                             None => {
                                 self.emit_diag(
                                     "E_CONST_OVERFLOW",
-                                    &ctx_fn,
-                                    &owner.crate_name,
+                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                     &expr.span,
                                     format!("64-bit signed integer overflow in `const {}`: {} * {}", owner.name, a, b),
                                     Some("INT64_MIN <= a * b <= INT64_MAX".to_string()),
-                                    None,
                                     "reduce constant factors to fit within signed 64-bit range".to_string(),
                                 );
                                 None
@@ -500,12 +466,10 @@ impl<'a> Verifier<'a> {
                             if b == 0 {
                                 self.emit_diag(
                                     "E_DIV_BY_ZERO",
-                                    &ctx_fn,
-                                    &owner.crate_name,
+                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                     &expr.span,
                                     format!("division by zero in `const {}`", owner.name),
                                     Some("divisor != 0".to_string()),
-                                    None,
                                     "use a non-zero constant divisor".to_string(),
                                 );
                                 None
@@ -515,12 +479,10 @@ impl<'a> Verifier<'a> {
                                     None => {
                                         self.emit_diag(
                                             "E_CONST_OVERFLOW",
-                                            &ctx_fn,
-                                            &owner.crate_name,
+                                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                             &expr.span,
                                             format!("signed division overflow (INT64_MIN / -1) in `const {}`", owner.name),
                                             Some("!(a == INT64_MIN && b == -1)".to_string()),
-                                            None,
                                             "avoid dividing INT64_MIN by -1".to_string(),
                                         );
                                         None
@@ -532,12 +494,10 @@ impl<'a> Verifier<'a> {
                             if b == 0 {
                                 self.emit_diag(
                                     "E_DIV_BY_ZERO",
-                                    &ctx_fn,
-                                    &owner.crate_name,
+                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                     &expr.span,
                                     format!("modulo by zero in `const {}`", owner.name),
                                     Some("divisor != 0".to_string()),
-                                    None,
                                     "use a non-zero constant divisor".to_string(),
                                 );
                                 None
@@ -547,12 +507,10 @@ impl<'a> Verifier<'a> {
                                     None => {
                                         self.emit_diag(
                                             "E_CONST_OVERFLOW",
-                                            &ctx_fn,
-                                            &owner.crate_name,
+                                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                             &expr.span,
                                             format!("signed modulo overflow (INT64_MIN % -1) in `const {}`", owner.name),
                                             Some("!(a == INT64_MIN && b == -1)".to_string()),
-                                            None,
                                             "avoid computing INT64_MIN % -1".to_string(),
                                         );
                                         None
@@ -567,12 +525,10 @@ impl<'a> Verifier<'a> {
                             if !(0..64).contains(&b) {
                                 self.emit_diag(
                                     "E_SHIFT_OVERFLOW",
-                                    &ctx_fn,
-                                    &owner.crate_name,
+                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                     &expr.span,
                                     format!("shift amount {} out of bounds [0, 64) in `const {}`", b, owner.name),
                                     Some("0 <= shift && shift < 64".to_string()),
-                                    None,
                                     "ensure constant shift amount is in 0..64".to_string(),
                                 );
                                 None
@@ -588,12 +544,10 @@ impl<'a> Verifier<'a> {
                             if !(0..64).contains(&b) {
                                 self.emit_diag(
                                     "E_SHIFT_OVERFLOW",
-                                    &ctx_fn,
-                                    &owner.crate_name,
+                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                     &expr.span,
                                     format!("shift amount {} out of bounds [0, 64) in `const {}`", b, owner.name),
                                     Some("0 <= shift && shift < 64".to_string()),
-                                    None,
                                     "ensure constant shift amount is in 0..64".to_string(),
                                 );
                                 None
@@ -610,11 +564,9 @@ impl<'a> Verifier<'a> {
                         BinOp::And | BinOp::Or => {
                             self.emit_diag(
                                 "E_TYPE_MISMATCH",
-                                &ctx_fn,
-                                &owner.crate_name,
+                                Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                 &expr.span,
                                 format!("logical operator `{}` requires bool operands in `const {}`", op.sym(), owner.name),
-                                None,
                                 None,
                                 "use bitwise `&`/`|` for integers or boolean comparisons".to_string(),
                             );
@@ -629,11 +581,9 @@ impl<'a> Verifier<'a> {
                         _ => {
                             self.emit_diag(
                                 "E_TYPE_MISMATCH",
-                                &ctx_fn,
-                                &owner.crate_name,
+                                Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                 &expr.span,
                                 format!("operator `{}` not valid for bool operands in `const {}`", op.sym(), owner.name),
-                                None,
                                 None,
                                 "use `&&`, `||`, `==`, or `!=` on booleans".to_string(),
                             );
@@ -643,11 +593,9 @@ impl<'a> Verifier<'a> {
                     _ => {
                         self.emit_diag(
                             "E_TYPE_MISMATCH",
-                            &ctx_fn,
-                            &owner.crate_name,
+                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                             &expr.span,
                             format!("mismatched operand types for `{}` in `const {}`", op.sym(), owner.name),
-                            None,
                             None,
                             "ensure both operands of constant expression have compatible types".to_string(),
                         );
@@ -701,12 +649,10 @@ impl<'a> Verifier<'a> {
                     Some(ConstVal::Int(n)) => {
                         self.emit_diag(
                             "E_UNRESOLVED_CONST",
-                            fn_name,
-                            crate_hint,
+                            Owner { function: fn_name, crate_hint },
                             span,
                             format!("array length const `{}` = {} must be in [0, {}]", const_name, n, MAX_SLICE_LEN),
                             Some(format!("0 <= {} <= {}", const_name, MAX_SLICE_LEN)),
-                            None,
                             format!("set `const {}` to a non-negative length <= {}", const_name, MAX_SLICE_LEN),
                         );
                         Type::NamedArray(Box::new(re), const_name.clone())
@@ -714,11 +660,9 @@ impl<'a> Verifier<'a> {
                     _ => {
                         self.emit_diag(
                             "E_UNRESOLVED_CONST",
-                            fn_name,
-                            crate_hint,
+                            Owner { function: fn_name, crate_hint },
                             span,
                             format!("unresolved array length constant `{}` in type `[ {}; {} ]`", const_name, re.display(), const_name),
-                            None,
                             None,
                             format!("define `const {}: i64 = <N>` before using it as an array length", const_name),
                         );

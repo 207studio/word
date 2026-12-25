@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use crate::confirm::Term;
 use word_smt::{prove_implication, Formula, LinExpr, ProveErr, SolverConfig};
 
 use crate::enum_eq::link_payload_equalities;
@@ -41,12 +42,15 @@ impl<'a> Verifier<'a> {
         st.assume_bool_range(&name);
         if let Some((yes, no)) = meaning {
             if formula_size(&yes) + formula_size(&no) <= INLINE_MEANING_LIMIT {
-                st.bool_defs.insert(name.clone(), Rc::new((yes, no)));
+                let meaning = Rc::new((yes, no));
+                st.define(&name, Term::Truth(Rc::clone(&meaning)));
+                st.bool_defs.insert(name.clone(), meaning);
             } else {
                 self.named_bools += 1;
                 let shared = format!("?bool{}", self.named_bools);
                 st.assume_bool_range(&shared);
                 let value = LinExpr::var(&shared);
+                st.define(&shared, Term::Truth(Rc::new((yes.clone(), no.clone()))));
                 self.definitions.insert(
                     shared.clone(),
                     Formula::Or(vec![
@@ -54,7 +58,7 @@ impl<'a> Verifier<'a> {
                         Formula::And(vec![Formula::eq(value.clone(), LinExpr::constant(0)), no]),
                     ]),
                 );
-                st.path_conds.push(Formula::eq(LinExpr::var(&name), value));
+                st.equate(&name, value);
                 st.bool_defs.insert(
                     name.clone(),
                     Rc::new((

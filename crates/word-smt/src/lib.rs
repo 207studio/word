@@ -243,7 +243,7 @@ impl Formula {
         }
     }
 
-    pub fn not(f: Formula) -> Self {
+    pub fn negation(f: Formula) -> Self {
         Formula::Not(Box::new(f))
     }
 
@@ -454,7 +454,7 @@ impl Solver {
                 discarded_count += 1;
             }
         }
-        sliced.push(Formula::not(goal.clone()));
+        sliced.push(Formula::negation(goal.clone()));
 
         let sliced_res = self.check_sat(&Formula::And(sliced));
         match sliced_res {
@@ -1495,7 +1495,7 @@ mod tests {
         );
 
         // !(x < 0 || x > 10)  =>  0 <= x <= 10
-        let bounded = Formula::not(Formula::Or(vec![
+        let bounded = Formula::negation(Formula::Or(vec![
             Formula::lt(var("x"), c(0)),
             Formula::gt(var("x"), c(10)),
         ]));
@@ -1505,7 +1505,7 @@ mod tests {
         // Disjunction counterexample
         let disj = Formula::Or(vec![Formula::eq(var("x"), c(1)), Formula::eq(var("x"), c(5))]);
         let bad_goal = Formula::le(var("x"), c(2));
-        match prove_implication(&[disj.clone()], &bad_goal) {
+        match prove_implication(std::slice::from_ref(&disj), &bad_goal) {
             Err(ProveErr::Counterexample(m)) => {
                 assert_eq!(eval_formula(&disj, &m), Some(true));
                 assert_eq!(eval_formula(&bad_goal, &m), Some(false));

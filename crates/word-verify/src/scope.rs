@@ -134,7 +134,6 @@ impl<'a> Verifier<'a> {
                 &span,
                 format!("undefined variable `{}` in `{}`", name, f.name),
                 None,
-                None,
                 format!("declare `{}` before using it", name),
             );
         }

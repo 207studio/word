@@ -457,7 +457,8 @@ fn source_programs_match_the_interpreter() {
     let f = |v: f64| v.to_bits() as i64;
     let s = |v: f32| v.to_bits() as i64;
     let nan = f(f64::NAN);
-    let cases: Vec<(&str, &str, &[&str], Vec<Vec<i64>>)> = vec![
+    type Case = (&'static str, &'static str, &'static [&'static str], Vec<Vec<i64>>);
+    let cases: Vec<Case> = vec![
         ("t_aggregates", "double", &["int8_t"], vec![vec![-5], vec![100]]),
         ("t_arrays", "double", &["int8_t", "int64_t"], vec![vec![-128, 0], vec![5, 1]]),
         ("t_inout", "double", &["int8_t", "uint16_t", "float"], vec![vec![100, 0, s(2.25)], vec![-7, 9, s(-1.0)]]),

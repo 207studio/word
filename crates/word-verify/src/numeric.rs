@@ -1,6 +1,8 @@
+use crate::smt_bridge::Obligation;
 use std::collections::HashMap;
 use word_ast::ast::*;
 use word_ir::layout::is_numeric_literal;
+use crate::confirm::Term;
 use word_smt::{Formula, LinExpr};
 
 use crate::enum_eq::PayloadValue;
@@ -58,6 +60,31 @@ pub(crate) fn fold_builtin(callee: &str, a: i128, b: i128, ty: &Type) -> Option<
         "wrapping_sub" => wrapped(a.checked_sub(b)),
         "wrapping_mul" => wrapped(a.checked_mul(b)),
         _ => None,
+    }
+}
+
+struct Narrowing<'a> {
+    ty: &'a Type,
+    expr: &'a Expr,
+    span: &'a Span,
+    code: &'static str,
+}
+
+struct DivOperands {
+    op: BinOp,
+    le: Option<LinExpr>,
+    re: Option<LinExpr>,
+}
+
+struct DivSyntax<'a> {
+    expr: &'a Expr,
+    l: &'a Expr,
+    r: &'a Expr,
+}
+
+fn define_bit_term(st: &VerifyState, ssa: &str, op: BinOp, operands: (&Option<LinExpr>, &Option<LinExpr>), ty: &Type) {
+    if let (Some(lhs), Some(rhs)) = operands {
+        st.define(ssa, Term::Binary { op, lhs: lhs.clone(), rhs: rhs.clone(), ty: ty.clone() });
     }
 }
 
@@ -119,7 +146,6 @@ impl<'a> Verifier<'a> {
             span,
             message,
             None,
-            None,
             "convert explicitly with `as` so both sides have the same type".to_string(),
         );
     }
@@ -129,11 +155,9 @@ impl<'a> Verifier<'a> {
         f: &FnDecl,
         st: &mut VerifyState,
         lin: Option<&LinExpr>,
-        ty: &Type,
-        expr: &Expr,
-        span: &Span,
-        code: &'static str,
+        narrowing: Narrowing<'_>,
     ) {
+        let Narrowing { ty, expr, span, code } = narrowing;
         let (lo, hi) = bounds_of(ty);
         let src = expr.to_source();
         let name = ty.display();
@@ -145,7 +169,6 @@ impl<'a> Verifier<'a> {
                 span,
                 format!("cannot prove non-linear expression `{}` fits in `{}` [{}, {}]", src, name, lo, hi),
                 Some(violated),
-                None,
                 format!("bind a proven `{}` value before converting `{}`", name, src),
             );
             return;
@@ -162,12 +185,15 @@ impl<'a> Verifier<'a> {
             f,
             st,
             &goal,
-            code,
-            &format!("narrowing `{}` to `{}` requires proof of `{} <= val && val <= {}`", src, name, lo, hi),
-            Some(violated),
-            span,
-            &format!("guard `{} <= {1} && {1} <= {2}` via `req`/`if`", lo, src, hi),
+            Obligation {
+                code,
+                msg: &format!("narrowing `{}` to `{}` requires proof of `{} <= val && val <= {}`", src, name, lo, hi),
+                violated: Some(violated),
+                span,
+                hint: &format!("guard `{} <= {1} && {1} <= {2}` via `req`/`if`", lo, src, hi),
+            },
         );
+        st.ranges.push((lin.clone(), lo, hi));
     }
 
     pub(crate) fn check_flow(
@@ -257,7 +283,7 @@ impl<'a> Verifier<'a> {
         let widens = src.is_some_and(|s| s.is_integer() && s.can_widen_to(target));
         if *target == Type::I64 {
             if src.is_some_and(|s| s.is_integer() && !widens) {
-                self.prove_range(f, st, info.lin.as_ref(), target, expr, span, "E_INT_OVERFLOW");
+                self.prove_range(f, st, info.lin.as_ref(), Narrowing { ty: target, expr, span, code: "E_INT_OVERFLOW" });
             }
             return;
         }
@@ -273,7 +299,7 @@ impl<'a> Verifier<'a> {
             );
             return;
         }
-        self.prove_range(f, st, info.lin.as_ref(), target, expr, span, "E_INT_OVERFLOW");
+        self.prove_range(f, st, info.lin.as_ref(), Narrowing { ty: target, expr, span, code: "E_INT_OVERFLOW" });
     }
 
     pub(crate) fn check_element(&mut self, f: &FnDecl, st: &mut VerifyState, target: &Type, info: &ExprInfo, expr: &Expr) {
@@ -369,7 +395,6 @@ impl<'a> Verifier<'a> {
                 &expr.span,
                 format!("{} overflow in `{}` (exceeds i128 linear range)", label, expr.to_source()),
                 Some(range),
-                None,
                 "add range preconditions or use `wrapping_add`/`wrapping_sub`/`wrapping_mul`".to_string(),
             );
             return None;
@@ -386,12 +411,15 @@ impl<'a> Verifier<'a> {
             f,
             st,
             &goal,
-            "E_INT_OVERFLOW",
-            &format!("{} overflow possible in `{}`", label, expr.to_source()),
-            Some(range),
-            &expr.span,
-            "constrain operands via `req`/`inv` or use explicit `wrapping_add`/`wrapping_sub`/`wrapping_mul`",
+            Obligation {
+                code: "E_INT_OVERFLOW",
+                msg: &format!("{} overflow possible in `{}`", label, expr.to_source()),
+                violated: Some(range),
+                span: &expr.span,
+                hint: "constrain operands via `req`/`inv` or use explicit `wrapping_add`/`wrapping_sub`/`wrapping_mul`",
+            },
         );
+        st.ranges.push((e.clone(), lo, hi));
         Some(e)
     }
 
@@ -419,7 +447,6 @@ impl<'a> Verifier<'a> {
                             "E_INT_OVERFLOW",
                             &lit_expr.span,
                             format!("literal `{}` does not fit in `{}`", lit_expr.to_source(), other.display()),
-                            None,
                             None,
                             format!("use a value of type `{}` or widen with `as`", other.display()),
                         );
@@ -564,17 +591,17 @@ impl<'a> Verifier<'a> {
                         }
                         if formula_size(&ma.0) + formula_size(&mb.0) > 64 {
                             let same = Formula::eq(a.clone(), b.clone());
-                            let differ = Formula::not(same.clone());
+                            let differ = Formula::negation(same.clone());
                             if op == BinOp::Eq { (same, differ) } else { (differ, same) }
                         } else {
                             bool_equality(op, ma, mb)
                         }
                     })
                 }
-                (Some(a), Some(b)) => comparison(op, a.clone(), b.clone()).map(|yes| (yes.clone(), Formula::not(yes))),
+                (Some(a), Some(b)) => comparison(op, a.clone(), b.clone()).map(|yes| (yes.clone(), Formula::negation(yes))),
                 _ => self
                     .expr_to_formula(expr, st, &HashMap::new())
-                    .map(|yes| (yes.clone(), Formula::not(yes))),
+                    .map(|yes| (yes.clone(), Formula::negation(yes))),
             };
             return ExprInfo::with_lin(self.fresh_bool(st, meaning), Type::Bool);
         }
@@ -617,10 +644,11 @@ impl<'a> Verifier<'a> {
             },
             BinOp::Div | BinOp::Mod => {
                 let re = re.map(|x| pinned(st, x));
-                Some(self.div_mod(f, st, &ty, op, le, re, expr, l, r))
+                Some(self.div_mod(f, st, &ty, DivOperands { op, le, re }, DivSyntax { expr, l, r }))
             }
             BinOp::BitAnd => {
                 let tmp = st.fresh("band");
+                define_bit_term(st, &tmp, op, (&le, &re), &ty);
                 self.assume_range_for_type(st, &ty, &tmp);
                 for side in [&re, &le] {
                     if let Some(mask) = side.as_ref().and_then(LinExpr::as_const) {
@@ -650,11 +678,13 @@ impl<'a> Verifier<'a> {
                         f,
                         st,
                         &goal,
-                        "E_SHIFT_OVERFLOW",
-                        &format!("shift amount `{}` out of bounds [0, {}) in `{}`", r.to_source(), width, expr.to_source()),
-                        Some(format!("0 <= {} && {} < {}", r.to_source(), r.to_source(), width)),
-                        &expr.span,
-                        &format!("add `req {0} >= 0 && {0} < {1}` or mask shift amount with `({0} & {2})`", r.to_source(), width, width - 1),
+                        Obligation {
+                            code: "E_SHIFT_OVERFLOW",
+                            msg: &format!("shift amount `{}` out of bounds [0, {}) in `{}`", r.to_source(), width, expr.to_source()),
+                            violated: Some(format!("0 <= {} && {} < {}", r.to_source(), r.to_source(), width)),
+                            span: &expr.span,
+                            hint: &format!("add `req {0} >= 0 && {0} < {1}` or mask shift amount with `({0} & {2})`", r.to_source(), width, width - 1),
+                        },
                     );
                 } else {
                     self.emit_fn_diag(
@@ -663,7 +693,6 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("cannot prove non-linear shift amount `{}` is in [0, {})", r.to_source(), width),
                         Some(format!("0 <= {} && {} < {}", r.to_source(), r.to_source(), width)),
-                        None,
                         format!("mask shift amount with `({} & {})`", r.to_source(), width - 1),
                     );
                 }
@@ -683,6 +712,7 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 let tmp = st.fresh("bit");
+                define_bit_term(st, &tmp, op, (&le, &re), &ty);
                 self.assume_range_for_type(st, &ty, &tmp);
                 if let (BinOp::Shr, Some(a)) = (op, &le) {
                     if self.is_nonneg(st, a) {
@@ -694,6 +724,7 @@ impl<'a> Verifier<'a> {
             }
             BinOp::BitOr | BinOp::BitXor => {
                 let tmp = st.fresh("bit");
+                define_bit_term(st, &tmp, op, (&le, &re), &ty);
                 self.assume_range_for_type(st, &ty, &tmp);
                 if let (Some(a), Some(b)) = (&le, &re) {
                     if self.is_nonneg(st, a) && self.is_nonneg(st, b) {
@@ -738,6 +769,7 @@ impl<'a> Verifier<'a> {
     ) -> LinExpr {
         let (lo, hi) = bounds_of(ty);
         let tmp = st.fresh("mul");
+        st.define(&tmp, Term::Binary { op: BinOp::Mul, lhs: a.clone(), rhs: b.clone(), ty: ty.clone() });
         self.assume_range_for_type(st, ty, &tmp);
         let tv = LinExpr::var(&tmp);
         let zero = LinExpr::constant(0);
@@ -837,7 +869,6 @@ impl<'a> Verifier<'a> {
                 &expr.span,
                 format!("potential integer overflow in nonlinear multiplication `{}`", expr.to_source()),
                 Some(format!("operands bounded so product fits in {}", fits)),
-                None,
                 format!("add `req` / `inv` bounds on both operands so their product fits in {}", fits),
             );
         }
@@ -849,13 +880,11 @@ impl<'a> Verifier<'a> {
         f: &FnDecl,
         st: &mut VerifyState,
         ty: &Type,
-        op: BinOp,
-        le: Option<LinExpr>,
-        re: Option<LinExpr>,
-        expr: &Expr,
-        l: &Expr,
-        r: &Expr,
+        operands: DivOperands,
+        syntax: DivSyntax<'_>,
     ) -> LinExpr {
+        let DivOperands { op, le, re } = operands;
+        let DivSyntax { expr, l, r } = syntax;
         let (min, _) = bounds_of(ty);
         if let Some(ref denom) = re {
             let nz = Formula::ne(denom.clone(), LinExpr::constant(0));
@@ -877,11 +906,13 @@ impl<'a> Verifier<'a> {
                 f,
                 st,
                 &safe_trap,
-                "E_DIV_BY_ZERO",
-                &format!("division/modulo trap possible (divisor == 0 or {} / -1) for `{}`", min_name, r.to_source()),
-                Some(format!("{} != 0 && !({} == {} && {} == -1)", r.to_source(), l.to_source(), min_name, r.to_source())),
-                &expr.span,
-                &format!("add precondition `req {} > 0` or guard `{} != 0` and avoid `{} / -1`", r.to_source(), r.to_source(), min_name),
+                Obligation {
+                    code: "E_DIV_BY_ZERO",
+                    msg: &format!("division/modulo trap possible (divisor == 0 or {} / -1) for `{}`", min_name, r.to_source()),
+                    violated: Some(format!("{} != 0 && !({} == {} && {} == -1)", r.to_source(), l.to_source(), min_name, r.to_source())),
+                    span: &expr.span,
+                    hint: &format!("add precondition `req {} > 0` or guard `{} != 0` and avoid `{} / -1`", r.to_source(), r.to_source(), min_name),
+                },
             ) {
                 st.eliminated_div_checks += 1;
             }
@@ -892,7 +923,6 @@ impl<'a> Verifier<'a> {
                 &expr.span,
                 format!("cannot prove non-linear divisor `{}` != 0", r.to_source()),
                 Some(format!("{} != 0", r.to_source())),
-                None,
                 "guard divisor with explicit `if d > 0`".to_string(),
             );
         }
@@ -901,6 +931,7 @@ impl<'a> Verifier<'a> {
         let (Some(num), Some(denom)) = (le, re) else {
             return LinExpr::var(tmp);
         };
+        st.define(&tmp, Term::Binary { op, lhs: num.clone(), rhs: denom.clone(), ty: ty.clone() });
         let zero = || LinExpr::constant(0);
         let q = LinExpr::var(&tmp);
         let num_nn = self.is_nonneg(st, &num);
@@ -914,7 +945,9 @@ impl<'a> Verifier<'a> {
         if op == BinOp::Mod {
             if let Some(c) = denom.as_const() {
                 if c > 0 && c <= 1_000_000_000 {
-                    let mq = LinExpr::var(st.fresh("mod_q"));
+                    let quotient = st.fresh("mod_q");
+                    st.define(&quotient, Term::Binary { op: BinOp::Div, lhs: num.clone(), rhs: denom.clone(), ty: ty.clone() });
+                    let mq = LinExpr::var(quotient);
                     if let Some(cmq) = mq.checked_scale(c) {
                         if let Some(sum) = cmq.checked_add(&q) {
                             st.path_conds.push(Formula::eq(num.clone(), sum));
@@ -1027,7 +1060,7 @@ impl<'a> Verifier<'a> {
                 None
             } else {
                 if from_int && !widens {
-                    self.prove_range(f, st, info.lin.as_ref(), to, inner, &expr.span, "E_CAST_RANGE");
+                    self.prove_range(f, st, info.lin.as_ref(), Narrowing { ty: to, expr: inner, span: &expr.span, code: "E_CAST_RANGE" });
                 }
                 info.lin
             };
@@ -1137,6 +1170,6 @@ impl<'a> Verifier<'a> {
         }
         let name = self.float_atom_name(op, l, r, st, subst)?;
         let atom = Formula::eq(LinExpr::var(name), LinExpr::constant(1));
-        Some(if op == BinOp::Ne { Formula::not(atom) } else { atom })
+        Some(if op == BinOp::Ne { Formula::negation(atom) } else { atom })
     }
 }

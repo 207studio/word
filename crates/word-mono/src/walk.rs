@@ -1614,12 +1614,13 @@ impl Mono<'_> {
         let saved = self.scopes.clone();
         let mut strong_slot = Slot::default();
         let mut fallback = Slot::default();
+        type TailDone = (Stmt, Option<Info>, Vec<HashMap<String, Slot>>);
         struct ArmPass {
             pattern: Option<Expr>,
             binding: Option<String>,
             prefix: Vec<Stmt>,
             after_prefix_scopes: Vec<HashMap<String, Slot>>,
-            tail_done: Option<(Stmt, Option<Info>, Vec<HashMap<String, Slot>>)>,
+            tail_done: Option<TailDone>,
         }
         let mut passes: Vec<ArmPass> = Vec::with_capacity(arms.len());
         for arm in arms {
@@ -1905,10 +1906,10 @@ fn stmts_terminate(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } if !arms.is_empty() => {
-                if arms.iter().all(|a| stmts_terminate(&a.body)) {
-                    return true;
-                }
+            StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. }
+                if !arms.is_empty() && arms.iter().all(|a| stmts_terminate(&a.body)) =>
+            {
+                return true;
             }
             _ => {}
         }

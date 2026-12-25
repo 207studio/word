@@ -20,8 +20,10 @@ pub(crate) struct Shape {
 #[derive(Default)]
 pub(crate) struct Shapes(RefCell<HashMap<String, Shape>>);
 
+pub(crate) type FieldTypes<'s> = &'s dyn Fn(&str, &[Type]) -> Option<Vec<Type>>;
+
 pub(crate) struct ShapeSource<'s> {
-    pub(crate) fields: &'s dyn Fn(&str, &[Type]) -> Option<Vec<Type>>,
+    pub(crate) fields: FieldTypes<'s>,
     pub(crate) invariants: &'s dyn Fn(&str) -> bool,
 }
 

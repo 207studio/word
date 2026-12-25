@@ -21,6 +21,7 @@ mod shapes;
 mod shared;
 mod thread;
 mod typecheck;
+mod confirm;
 pub(crate) use word_cap::items;
 mod numeric;
 mod old;
@@ -60,6 +61,26 @@ pub const MAX_SLICE_LEN: i128 = 268_435_456;
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
 const RULES_VERSION: &str = "m2b-hir-v9";
 
+pub(crate) struct Owner<'a> {
+    pub(crate) function: &'a str,
+    pub(crate) crate_hint: &'a str,
+}
+
+pub(crate) struct Report<'a> {
+    pub(crate) code: &'static str,
+    pub(crate) cause: DiagCause,
+    pub(crate) owner: Owner<'a>,
+    pub(crate) span: &'a Span,
+    pub(crate) message: String,
+    pub(crate) violated_contract: Option<String>,
+    pub(crate) counterexample: Option<BTreeMap<String, i128>>,
+    pub(crate) known: Vec<String>,
+    pub(crate) missing: Option<String>,
+    pub(crate) hint: String,
+}
+
+pub(crate) type StructDecls = HashMap<String, Vec<(String, Type, Option<Expr>)>>;
+
 pub struct Verifier<'a> {
     program: &'a Program,
     program_index: ProgramIndex<'a>,
@@ -94,7 +115,7 @@ pub struct Verifier<'a> {
     fn_returns_params: BTreeMap<String, BTreeSet<usize>>,
     call_graph: CallGraph,
     resource_states: HashMap<String, HashSet<String>>,
-    structs: HashMap<String, Vec<(String, Type, Option<Expr>)>>,
+    structs: StructDecls,
     enums: HashMap<String, HashMap<String, EnumVariantDecl>>,
     enum_order: HashMap<String, Vec<String>>,
     enum_discs: HashMap<String, Vec<i64>>,
@@ -114,6 +135,7 @@ pub struct Verifier<'a> {
     defaults: defaults::Defaults,
     placed: Option<borrow::Placed>,
     definitions: BTreeMap<String, word_smt::Formula>,
+    unmodeled_assumption: bool,
 }
 
 fn contract_digest(program: &Program) -> String {
@@ -420,6 +442,7 @@ impl<'a> Verifier<'a> {
             defaults: defaults::Defaults::default(),
             placed: None,
             definitions: BTreeMap::new(),
+            unmodeled_assumption: false,
         }
     }
 
@@ -474,44 +497,29 @@ impl<'a> Verifier<'a> {
     pub(crate) fn emit_diag(
         &mut self,
         code: &'static str,
-        fn_name: &str,
-        crate_hint: &str,
+        owner: Owner<'_>,
         span: &Span,
         message: String,
         violated_contract: Option<String>,
-        counterexample: Option<BTreeMap<String, i128>>,
         hint: String,
     ) {
-        self.emit_diag_structured(
+        self.emit_diag_structured(Report {
             code,
-            DiagCause::Semantic,
-            fn_name,
-            crate_hint,
+            cause: DiagCause::Semantic,
+            owner,
             span,
             message,
             violated_contract,
-            counterexample,
-            Vec::new(),
-            None,
+            counterexample: None,
+            known: Vec::new(),
+            missing: None,
             hint,
-        );
+        });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn emit_diag_structured(
-        &mut self,
-        code: &'static str,
-        cause: DiagCause,
-        fn_name: &str,
-        crate_hint: &str,
-        span: &Span,
-        message: String,
-        violated_contract: Option<String>,
-        counterexample: Option<BTreeMap<String, i128>>,
-        known: Vec<String>,
-        missing: Option<String>,
-        hint: String,
-    ) {
+    pub(crate) fn emit_diag_structured(&mut self, report: Report<'_>) {
+        let Report { code, cause, owner, span, message, violated_contract, counterexample, known, missing, hint } = report;
+        let Owner { function: fn_name, crate_hint } = owner;
         let (crate_name, file) = self.resolve_location(crate_hint, span);
         let owner_crate = if !crate_hint.is_empty() {
             crate_hint.to_string()
@@ -546,17 +554,14 @@ impl<'a> Verifier<'a> {
         span: &Span,
         message: String,
         violated_contract: Option<String>,
-        counterexample: Option<BTreeMap<String, i128>>,
         hint: String,
     ) {
         self.emit_diag(
             code,
-            &f.name,
-            &f.crate_name,
+            Owner { function: &f.name, crate_hint: &f.crate_name },
             span,
             message,
             violated_contract,
-            counterexample,
             hint,
         );
     }
@@ -638,11 +643,9 @@ impl<'a> Verifier<'a> {
             {
                 self.emit_diag(
                     d.code,
-                    &d.item,
-                    &d.crate_name,
+                    Owner { function: &d.item, crate_hint: &d.crate_name },
                     &d.span,
                     d.message.clone(),
-                    None,
                     None,
                     d.hint.to_string(),
                 );
@@ -878,7 +881,6 @@ impl<'a> Verifier<'a> {
                     span,
                     msg,
                     Some(format!("crate `{}` allowed_effects permits `{}`", crate_display, eff)),
-                    None,
                     hint,
                 );
             }
@@ -909,5 +911,7 @@ mod tests_p3c;
 
 #[cfg(test)]
 mod tests_m1;
+#[cfg(test)]
+mod tests_witness;
 #[cfg(test)]
 mod tests_m2;

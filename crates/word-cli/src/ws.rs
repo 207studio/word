@@ -36,6 +36,7 @@ use crate::merge;
 use crate::pipeline;
 use crate::run;
 use crate::stack;
+use crate::trust::Trust;
 
 pub fn target_list() -> String {
     TARGET_NAMES.join(", ")
@@ -856,6 +857,11 @@ fn cmd_ws_verify(args: &[String]) {
     let summary = verify_workspace_crates(&ws, &selected, &target, jobs, use_cache);
     let total_us = t0.elapsed().as_micros();
     let ok = summary.is_ok();
+    let unverified = summary.unverified_generics();
+    let trust = ok.then(|| {
+        Trust::of_crates(&ws, summary.results.iter().map(|r| &r.crate_name))
+            .with_unverified(&unverified)
+    });
 
     if agent_fmt {
         let crates_json: Vec<String> = summary
@@ -870,7 +876,7 @@ fn cmd_ws_verify(args: &[String]) {
             .map(diag_to_json)
             .collect();
         println!(
-            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}}}",
+            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}{}}}",
             std_root_field(std_used.as_deref()),
             ok,
             json_str(if ok { "proven" } else { "rejected" }),
@@ -885,13 +891,15 @@ fn cmd_ws_verify(args: &[String]) {
             total_us,
             crates_json.join(", "),
             all_diags.join(", "),
-            pipeline::warnings_json(&summary.unverified_generics()),
+            pipeline::warnings_json(&unverified),
+            trust.map(|t| format!(", {}", t.json_field())).unwrap_or_default(),
         );
-    } else if ok {
+    } else if let Some(trust) = trust {
         print_std_root(std_used.as_deref());
-        pipeline::print_unverified_warning(&summary.unverified_generics());
+        pipeline::print_unverified_warning(&unverified);
         println!(
-            "WS PROVEN OK [{}] | crates={} fns={} (cached={}) | bounds_eliminated={} | parse={}µs verify={}µs total={}µs",
+            "WS {} [{}] | crates={} fns={} (cached={}) | bounds_eliminated={} | parse={}µs verify={}µs total={}µs",
+            trust.verdict(),
             target,
             summary.results.len(),
             summary.total_functions(),
@@ -1277,7 +1285,7 @@ fn cmd_ws_build(args: &[String]) {
                         format!("no `bin` crate in workspace supports target '{}'", target)
                     },
                 )
-                .with_hint(&format!(
+                .with_hint(format!(
                     "add a crate supporting this target or pass `--target=<t>` from: {}",
                     target_list()
                 ));
@@ -1357,6 +1365,13 @@ fn cmd_ws_build(args: &[String]) {
         unverified.extend(summary.unverified_generics());
     }
     let unverified: Vec<String> = unverified.into_iter().collect();
+    let trust = target_summaries
+        .iter()
+        .map(|(target, summary)| {
+            Trust::of_crates(&loads[target].ws, summary.results.iter().map(|r| &r.crate_name))
+        })
+        .fold(Trust::default(), Trust::union)
+        .with_unverified(&unverified);
 
     for (bin_crate, target) in &plan {
         let t_cg = Instant::now();
@@ -1566,21 +1581,24 @@ fn cmd_ws_build(args: &[String]) {
             })
             .collect();
         println!(
-            "{{{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], \"warnings\": {}}}",
+            "{{{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], \"warnings\": {}, {}}}",
             std_root_field(std_used.as_deref()),
             release,
             parse_us,
             total_us,
             items.join(", "),
             pipeline::warnings_json(&unverified),
+            trust.json_field(),
         );
     } else {
         print_std_root(std_used.as_deref());
         pipeline::print_unverified_warning(&unverified);
+        let assumed = trust.qualifier().map(|q| format!(" {q}")).unwrap_or_default();
         println!(
-            "WS BUILT {} artifact(s) in {}µs (PROVEN, 0 tests needed):",
+            "WS BUILT {} artifact(s) in {}µs (PROVEN{}):",
             artifacts.len(),
-            total_us
+            total_us,
+            assumed
         );
         for a in &artifacts {
             println!(

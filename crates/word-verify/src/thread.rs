@@ -15,7 +15,7 @@ fn running() -> Type {
 
 impl<'a> Verifier<'a> {
     fn thread_error(&mut self, f: &FnDecl, code: &'static str, span: &Span, message: String, hint: &str) {
-        self.emit_fn_diag(f, code, span, message, None, None, hint.to_string());
+        self.emit_fn_diag(f, code, span, message, None, hint.to_string());
     }
 
     fn may_borrow(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
@@ -135,7 +135,7 @@ impl<'a> Verifier<'a> {
             return result;
         };
         if matches!(handle.kind, ExprKind::FieldAccess(..) | ExprKind::Index(..))
-            && field_path(handle).map_or(true, |p| !st.linear_state.contains_key(&p))
+            && field_path(handle).is_none_or(|p| !st.linear_state.contains_key(&p))
         {
             let message = format!("`thread.join` cannot move `{}` out of its owner", handle.to_source());
             self.thread_error(f, "E_PARTIAL_MOVE", &handle.span, message, "join it inside the owner's `drop`");

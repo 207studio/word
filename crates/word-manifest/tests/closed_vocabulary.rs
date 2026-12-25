@@ -37,7 +37,7 @@ fn assert_unknown_target(src: &str, bad: &str, line: Option<usize>) {
     assert_eq!(err.file.as_deref(), Some("Word.toml"), "{src}");
     assert_eq!(err.line, line, "{src}");
     assert!(err.message.contains(&format!("unknown target '{bad}'")), "{err}");
-    let hint = err.fix_hint.expect("hint");
+    let hint = err.fix_hint.as_deref().expect("hint");
     for name in TARGET_NAMES {
         assert!(hint.contains(name), "{hint}");
     }
@@ -69,7 +69,7 @@ fn empty_targets_is_rejected_in_every_package_form() {
             let err = parse(&format!("{header}name = 'p'\ntargets = {list}\n")).unwrap_err();
             assert_eq!(err.code, PkgErrorCode::ManifestParse);
             assert!(err.message.contains("`targets` cannot be empty"), "{err}");
-            assert!(err.fix_hint.unwrap().contains("linux-x64"));
+            assert!(err.fix_hint.as_deref().unwrap().contains("linux-x64"));
         }
     }
 }
@@ -117,7 +117,7 @@ fn bad_targets_fail_the_graph_for_members_path_deps_and_std_crates() {
         let err = result.unwrap_err();
         assert_eq!(err.code, PkgErrorCode::ManifestParse);
         assert!(err.message.contains("unknown target 'macos_arm64'"), "{err}");
-        assert!(err.file.unwrap().ends_with("b/Word.toml"));
+        assert!(err.file.as_deref().unwrap().ends_with("b/Word.toml"));
     }
 }
 

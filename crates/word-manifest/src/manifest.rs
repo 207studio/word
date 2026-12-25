@@ -46,12 +46,12 @@ fn check_manifest_target(
     file: Option<&str>,
     line: Option<usize>,
 ) -> Result<(), PkgError> {
-    check_target_name(target).map_err(|e| PkgError {
-        code: PkgErrorCode::ManifestParse,
-        message: format!("{} in {place}", e.message),
-        file: file.map(str::to_string),
-        line,
-        ..e
+    check_target_name(target).map_err(|mut e| {
+        e.code = PkgErrorCode::ManifestParse;
+        e.message = format!("{} in {place}", e.message);
+        e.file = file.map(str::to_string);
+        e.line = line;
+        e
     })
 }
 
@@ -333,16 +333,14 @@ pub fn parse_manifest(
         None
     };
 
-    if has_package_section || has_crate_section {
-        if !doc.root.is_empty() {
-            let line = doc.root.values().next().map(|(_, l)| *l);
-            return Err(make_parse_err(
-                file_str.as_deref(),
-                line,
-                "unexpected top-level keys alongside `[package]`/`[crate]` section",
-                "move package keys under `[package]` or `[crate]`",
-            ));
-        }
+    if (has_package_section || has_crate_section) && !doc.root.is_empty() {
+        let line = doc.root.values().next().map(|(_, l)| *l);
+        return Err(make_parse_err(
+            file_str.as_deref(),
+            line,
+            "unexpected top-level keys alongside `[package]`/`[crate]` section",
+            "move package keys under `[package]` or `[crate]`",
+        ));
     }
 
     let dep_tbl = doc.sections.get("dependencies");

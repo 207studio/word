@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr, ProveErr};
 use crate::cap::fn_canonical_key;
+use crate::confirm::{falsifying_witness, model_satisfies, Candidate, Model};
+use crate::enum_eq::link_payload_equalities;
 use crate::facts::Facts;
 use crate::state::{single_var, ConstVal, VerifyState};
 use crate::summary::{field_path, scan_stmts_loop_stack_taint, scan_stmts_loop_uaf_escape, RoSummaryCtx};
-use crate::Verifier;
+use crate::{Owner, Report, Verifier};
 
 pub(crate) fn comparison(op: BinOp, a: LinExpr, b: LinExpr) -> Option<Formula> {
     match op {
@@ -40,6 +42,41 @@ fn summarize_known_bounds(f: &FnDecl, st: &VerifyState) -> Vec<String> {
         }
     }
     out
+}
+
+pub(crate) struct Obligation<'a> {
+    pub(crate) code: &'static str,
+    pub(crate) msg: &'a str,
+    pub(crate) violated: Option<String>,
+    pub(crate) span: &'a Span,
+    pub(crate) hint: &'a str,
+}
+
+const UNCONFIRMED_REASON: &str =
+    "the solver's candidate model could not be confirmed as a violation under exact evaluation; theory over-approximation";
+
+const UNCONFIRMED_HINT: &str = "unproven, not refuted: the condition may be valid, so check it before changing code; \
+state the missing fact as a `req`, an invariant, or a helper function's `ens`";
+
+fn source_model(f: &FnDecl, st: &VerifyState, model: Model) -> Model {
+    let mut clean = Model::new();
+    for p in &f.params {
+        for name in [p.name.clone(), format!("{}.len", p.name)] {
+            if let Some(&v) = model.get(&name) {
+                clean.insert(name, v);
+            }
+        }
+    }
+    for (src_name, ssa_name) in &st.ssa_map {
+        if let Some(&v) = model.get(ssa_name) {
+            clean.insert(src_name.clone(), v);
+        }
+    }
+    if clean.is_empty() {
+        model
+    } else {
+        clean
+    }
 }
 
 pub(crate) fn formula_size(f: &Formula) -> usize {
@@ -99,11 +136,34 @@ impl<'a> Verifier<'a> {
                     callee, eff, f.name, f.effects.join(", ")
                 ),
                 Some(format!("eff {{ {} }}", eff)),
-                None,
                 format!("add `eff {{ {} }}` to `{}` signature or keep function pure", eff, f.name),
             );
             // Also check crate capability budget if undeclared effect would exceed crate policy
             self.check_crate_cap_budget(f, eff, Some(callee), span);
+        }
+    }
+
+    fn classify_model(
+        &self,
+        f: &FnDecl,
+        st: &VerifyState,
+        goal: &Formula,
+        model: Model,
+    ) -> (crate::DiagCause, Option<Model>) {
+        let terms = st.terms.borrow();
+        let candidate = Candidate { terms: &terms, params: &f.params, model: &model };
+        if !st.active_loop_invs.is_empty() {
+            let refuted = model_satisfies(candidate, goal);
+            return (crate::DiagCause::InsufficientInvariant, (!refuted).then_some(model));
+        }
+        let facts = st.path_conds.to_vec();
+        let facts = link_payload_equalities(&facts, goal).unwrap_or(facts);
+        let witness = (!self.unmodeled_assumption)
+            .then(|| falsifying_witness(candidate, &facts, &st.ranges, goal))
+            .flatten();
+        match witness {
+            Some(witness) => (crate::DiagCause::RealCounterexample, Some(witness)),
+            None => (crate::DiagCause::UnconfirmedCounterexample, None),
         }
     }
 
@@ -112,12 +172,9 @@ impl<'a> Verifier<'a> {
         f: &FnDecl,
         st: &mut VerifyState,
         goal: &Formula,
-        code: &'static str,
-        msg: &str,
-        violated: Option<String>,
-        span: &Span,
-        hint: &str,
+        obligation: Obligation<'_>,
     ) -> bool {
+        let Obligation { code, msg, violated, span, hint } = obligation;
         let outcome = match self.prove(&st.path_conds, goal) {
             Err(ProveErr::Counterexample(_)) if self.mentions_float_atom(&st.path_conds, goal) => {
                 Err(ProveErr::Unknown("float comparisons are only provable from identical assumptions".to_string()))
@@ -130,44 +187,30 @@ impl<'a> Verifier<'a> {
                 true
             }
             Err(ProveErr::Counterexample(raw_model)) => {
-                let mut clean_ce = BTreeMap::new();
-                for p in &f.params {
-                    if let Some(&v) = raw_model.get(&p.name) {
-                        clean_ce.insert(p.name.clone(), v);
-                    }
-                    let plen = format!("{}.len", p.name);
-                    if let Some(&v) = raw_model.get(&plen) {
-                        clean_ce.insert(plen, v);
-                    }
-                }
-                for (src_name, ssa_name) in &st.ssa_map {
-                    if let Some(&v) = raw_model.get(ssa_name) {
-                        clean_ce.insert(src_name.clone(), v);
-                    }
-                }
-                if clean_ce.is_empty() {
-                    clean_ce = raw_model;
-                }
-                let cause = if !st.active_loop_invs.is_empty() {
-                    crate::DiagCause::InsufficientInvariant
+                let (cause, model) = self.classify_model(f, st, goal, raw_model);
+                let clean_ce = model.map(|m| source_model(f, st, m));
+                let (message, hint) = if cause == crate::DiagCause::UnconfirmedCounterexample {
+                    (
+                        format!("unconfirmed: {} ({})", msg, UNCONFIRMED_REASON),
+                        UNCONFIRMED_HINT.to_string(),
+                    )
                 } else {
-                    crate::DiagCause::RealCounterexample
+                    (msg.to_string(), hint.to_string())
                 };
                 let known = summarize_known_bounds(f, st);
                 let missing = violated.clone();
-                self.emit_diag_structured(
+                self.emit_diag_structured(Report {
                     code,
                     cause,
-                    &f.name,
-                    &f.crate_name,
+                    owner: Owner { function: &f.name, crate_hint: &f.crate_name },
                     span,
-                    msg.to_string(),
-                    violated,
-                    Some(clean_ce),
+                    message,
+                    violated_contract: violated,
+                    counterexample: clean_ce,
                     known,
                     missing,
-                    hint.to_string(),
-                );
+                    hint,
+                });
                 false
             }
             Err(ProveErr::Unknown(reason)) => {
@@ -178,19 +221,18 @@ impl<'a> Verifier<'a> {
                 };
                 let known = summarize_known_bounds(f, st);
                 let missing = violated.clone();
-                self.emit_diag_structured(
-                    "E_PROOF_UNKNOWN",
+                self.emit_diag_structured(Report {
+                    code: "E_PROOF_UNKNOWN",
                     cause,
-                    &f.name,
-                    &f.crate_name,
+                    owner: Owner { function: &f.name, crate_hint: &f.crate_name },
                     span,
-                    format!("{} (solver returned Unknown: {})", msg, reason),
-                    violated,
-                    None,
+                    message: format!("{} (solver returned Unknown: {})", msg, reason),
+                    violated_contract: violated,
+                    counterexample: None,
                     known,
                     missing,
-                    "simplify constraint or split into smaller verified helper functions".to_string(),
-                );
+                    hint: "simplify constraint or split into smaller verified helper functions".to_string(),
+                });
                 false
             }
         }
@@ -374,7 +416,7 @@ impl<'a> Verifier<'a> {
         st: &VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<(Formula, Formula)> {
-        let negated = |f: Formula| (f.clone(), Formula::not(f));
+        let negated = |f: Formula| (f.clone(), Formula::negation(f));
         match &e.kind {
             ExprKind::Bool(true) => Some((Formula::True, Formula::False)),
             ExprKind::Bool(false) => Some((Formula::False, Formula::True)),

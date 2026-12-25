@@ -1,4 +1,4 @@
 [package]
 name = "word-smt"
-version = "2.2.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true

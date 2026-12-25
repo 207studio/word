@@ -330,10 +330,8 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                         for inv in &s.invariants {
                             state.visit_expr(inv, &fields);
                         }
-                        for def in &s.defaults {
-                            if let Some(expr) = def {
-                                state.visit_expr(expr, &empty);
-                            }
+                        for expr in s.defaults.iter().flatten() {
+                            state.visit_expr(expr, &empty);
                         }
                     }
                 }

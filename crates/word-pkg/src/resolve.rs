@@ -268,16 +268,20 @@ impl ResolvedWorkspace {
             let (crate_consts, visible_consts) =
                 module_const_scopes(spec, &graph, &files, &file_scopes, &crate_exports);
 
+            let crate_types = CrateTypes {
+                base_structs: &base_structs,
+                base_enums: &base_enums,
+                dep_pub_aliases_qualified: &dep_pub_aliases_qualified,
+                raw_catalogs: &raw_catalogs,
+                crate_exports: &crate_exports,
+            };
+
             order_local_aliases(
                 &files,
                 &alias_decls,
                 &mentioned,
                 &file_scopes,
-                &base_structs,
-                &base_enums,
-                &dep_pub_aliases_qualified,
-                &raw_catalogs,
-                &crate_exports,
+                &crate_types,
                 &visible_consts,
                 &mut crate_local_aliases,
             );
@@ -290,15 +294,15 @@ impl ResolvedWorkspace {
 
             for (file_idx, (tf, scope)) in files.iter().zip(file_scopes.iter()).enumerate() {
                 source_files.push((tf.file_id, tf.path.clone()));
-                let (f_structs, f_enums, f_aliases) = augment_known_types_for_file(
-                    &base_structs,
-                    &base_enums,
-                    &dep_pub_aliases_qualified,
+                let KnownTypes {
+                    structs: f_structs,
+                    enums: f_enums,
+                    aliases: f_aliases,
+                } = augment_known_types_for_file(
+                    &crate_types,
                     &crate_local_aliases,
                     &mentioned[file_idx],
                     scope,
-                    &raw_catalogs,
-                    &crate_exports,
                 );
                 let mut parser = Parser::with_known_types_and_file(
                     tf.tokens.clone(),
@@ -809,24 +813,22 @@ impl ResolvedWorkspace {
                     }
                 }
                 let empty_locals = BTreeSet::new();
-                for def in &mut s.defaults {
-                    if let Some(expr) = def {
-                        ctx.resolve_expr(expr, &empty_locals)?;
-                        if s.is_pub {
-                            check_expr_visibility_for_pub(
-                                expr,
-                                &empty_locals,
-                                &orig_name,
-                                "struct",
-                                expr.span,
-                                spec,
-                                &local_symbols,
-                                &global_type_vis,
-                                &global_const_vis,
-                                &global_fn_vis,
-                                &source_map,
-                            )?;
-                        }
+                for expr in s.defaults.iter_mut().flatten() {
+                    ctx.resolve_expr(expr, &empty_locals)?;
+                    if s.is_pub {
+                        check_expr_visibility_for_pub(
+                            expr,
+                            &empty_locals,
+                            &orig_name,
+                            "struct",
+                            expr.span,
+                            spec,
+                            &local_symbols,
+                            &global_type_vis,
+                            &global_const_vis,
+                            &global_fn_vis,
+                            &source_map,
+                        )?;
                     }
                 }
                 s.name = mangled.clone();
@@ -935,7 +937,7 @@ impl ResolvedWorkspace {
                 }
                 let iface_is_pub = global_type_vis
                     .get(&imp.iface_name)
-                    .map_or(true, |(_, _, is_pub, _)| *is_pub);
+                    .is_none_or(|(_, _, is_pub, _)| *is_pub);
                 let target_is_pub = check_type_visibility_for_pub(
                     &imp.target_ty,
                     &imp.iface_name,
@@ -1767,11 +1769,8 @@ fn resolve_method_owner(
             return format!("{}<{}>", resolved_head, parts.join(", "));
         }
     }
-    if let Ok(resolved_ty) = ctx.resolve_type_name(raw, span) {
-        match resolved_ty {
-            Type::Struct(m) | Type::Enum(m) => return m,
-            _ => {}
-        }
+    if let Ok(Type::Struct(m) | Type::Enum(m)) = ctx.resolve_type_name(raw, span) {
+        return m;
     }
     raw.to_string()
 }
@@ -2770,33 +2769,48 @@ fn build_base_known_types(
     (structs, enums)
 }
 
+type AliasMap = HashMap<String, (Type, Option<Expr>)>;
+
+struct CrateTypes<'a> {
+    base_structs: &'a HashSet<String>,
+    base_enums: &'a HashSet<String>,
+    dep_pub_aliases_qualified: &'a AliasMap,
+    raw_catalogs: &'a BTreeMap<String, RawCatalog>,
+    crate_exports: &'a BTreeMap<String, ResolvedExports>,
+}
+
+struct KnownTypes {
+    structs: HashSet<String>,
+    enums: HashSet<String>,
+    aliases: AliasMap,
+}
+
 fn augment_known_types_for_file(
-    base_structs: &HashSet<String>,
-    base_enums: &HashSet<String>,
-    dep_pub_aliases_qualified: &HashMap<String, (Type, Option<Expr>)>,
-    crate_local_aliases: &HashMap<String, (Type, Option<Expr>)>,
+    crate_types: &CrateTypes,
+    crate_local_aliases: &AliasMap,
     mentioned: &HashSet<String>,
     scope: &FileScope,
-    raw_catalogs: &BTreeMap<String, RawCatalog>,
-    crate_exports: &BTreeMap<String, ResolvedExports>,
-) -> (
-    HashSet<String>,
-    HashSet<String>,
-    HashMap<String, (Type, Option<Expr>)>,
-) {
-    let mut structs = base_structs.clone();
-    let mut enums = base_enums.clone();
-    let mut aliases: HashMap<String, (Type, Option<Expr>)> = dep_pub_aliases_qualified
-        .iter()
-        .chain(crate_local_aliases)
-        .filter(|(name, _)| mentioned.contains(*name))
-        .map(|(name, alias)| (name.clone(), alias.clone()))
-        .collect();
+) -> KnownTypes {
+    let CrateTypes {
+        base_structs,
+        base_enums,
+        dep_pub_aliases_qualified,
+        raw_catalogs,
+        crate_exports,
+    } = *crate_types;
+    let mut known = KnownTypes {
+        structs: base_structs.clone(),
+        enums: base_enums.clone(),
+        aliases: dep_pub_aliases_qualified
+            .iter()
+            .chain(crate_local_aliases)
+            .filter(|(name, _)| mentioned.contains(*name))
+            .map(|(name, alias)| (name.clone(), alias.clone()))
+            .collect(),
+    };
 
     fn register_imported(
-        structs: &mut HashSet<String>,
-        enums: &mut HashSet<String>,
-        aliases: &mut HashMap<String, (Type, Option<Expr>)>,
+        known: &mut KnownTypes,
         mentioned: &HashSet<String>,
         crate_exports: &BTreeMap<String, ResolvedExports>,
         sym: &str,
@@ -2805,15 +2819,17 @@ fn augment_known_types_for_file(
     ) {
         match kind {
             RawSymKind::Struct => {
-                structs.insert(sym.to_string());
+                known.structs.insert(sym.to_string());
             }
             RawSymKind::Enum => {
-                enums.insert(sym.to_string());
+                known.enums.insert(sym.to_string());
             }
             RawSymKind::TypeAlias if mentioned.contains(sym) => {
                 if let Some(exp) = crate_exports.get(dep_crate) {
                     if let Some(ta) = exp.pub_type_aliases.get(sym) {
-                        aliases.insert(sym.to_string(), (ta.base.clone(), ta.refinement.clone()));
+                        known
+                            .aliases
+                            .insert(sym.to_string(), (ta.base.clone(), ta.refinement.clone()));
                     }
                 }
             }
@@ -2837,11 +2853,12 @@ fn augment_known_types_for_file(
             .collect();
         if type_cands.len() == 1 {
             let (dep_crate, _, kind) = type_cands[0];
-            if !structs.contains(sym) && !enums.contains(sym) && !aliases.contains_key(sym) {
+            if !known.structs.contains(sym)
+                && !known.enums.contains(sym)
+                && !known.aliases.contains_key(sym)
+            {
                 register_imported(
-                    &mut structs,
-                    &mut enums,
-                    &mut aliases,
+                    &mut known,
                     mentioned,
                     crate_exports,
                     sym,
@@ -2859,9 +2876,7 @@ fn augment_known_types_for_file(
         {
             for (dep_crate, _, kind) in entries {
                 register_imported(
-                    &mut structs,
-                    &mut enums,
-                    &mut aliases,
+                    &mut known,
                     mentioned,
                     crate_exports,
                     sym,
@@ -2877,21 +2892,27 @@ fn augment_known_types_for_file(
     for wc_crate in &scope.wildcard_crates {
         if let Some(cat) = raw_catalogs.get(wc_crate) {
             for (s, &is_pub) in &cat.structs {
-                if !is_pub && !structs.contains(s) && !enums.contains(s) && !aliases.contains_key(s)
+                if !is_pub
+                    && !known.structs.contains(s)
+                    && !known.enums.contains(s)
+                    && !known.aliases.contains_key(s)
                 {
-                    structs.insert(s.clone());
+                    known.structs.insert(s.clone());
                 }
             }
             for (e, &is_pub) in &cat.enums {
-                if !is_pub && !structs.contains(e) && !enums.contains(e) && !aliases.contains_key(e)
+                if !is_pub
+                    && !known.structs.contains(e)
+                    && !known.enums.contains(e)
+                    && !known.aliases.contains_key(e)
                 {
-                    enums.insert(e.clone());
+                    known.enums.insert(e.clone());
                 }
             }
         }
     }
 
-    (structs, enums, aliases)
+    known
 }
 
 /// Extracts and parses top-level `pub? type Name = ...` declarations from a token stream so
@@ -3265,19 +3286,14 @@ fn unfoldable_const_error(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn order_local_aliases(
     files: &[TokenizedFile],
     decls: &[AliasDecl],
     mentioned: &[HashSet<String>],
     file_scopes: &[FileScope],
-    base_structs: &HashSet<String>,
-    base_enums: &HashSet<String>,
-    dep_pub_aliases_qualified: &HashMap<String, (Type, Option<Expr>)>,
-    raw_catalogs: &BTreeMap<String, RawCatalog>,
-    crate_exports: &BTreeMap<String, ResolvedExports>,
+    crate_types: &CrateTypes,
     visible_consts: &[ConstValues],
-    crate_local_aliases: &mut HashMap<String, (Type, Option<Expr>)>,
+    crate_local_aliases: &mut AliasMap,
 ) {
     if decls.is_empty() {
         return;
@@ -3286,16 +3302,7 @@ fn order_local_aliases(
         .iter()
         .zip(mentioned)
         .map(|(scope, mentioned)| {
-            augment_known_types_for_file(
-                base_structs,
-                base_enums,
-                dep_pub_aliases_qualified,
-                &HashMap::new(),
-                mentioned,
-                scope,
-                raw_catalogs,
-                crate_exports,
-            )
+            augment_known_types_for_file(crate_types, &HashMap::new(), mentioned, scope)
         })
         .collect();
     let mut declared: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -3331,7 +3338,11 @@ fn order_local_aliases(
     let mut ready: Vec<usize> = (0..decls.len()).rev().filter(|&i| waiting[i] == 0).collect();
     while let Some(i) = ready.pop() {
         let decl = &decls[i];
-        let (structs, enums, aliases) = &known[decl.file];
+        let KnownTypes {
+            structs,
+            enums,
+            aliases,
+        } = &known[decl.file];
         let mut used_structs = HashSet::new();
         let mut used_enums = HashSet::new();
         let mut used_aliases = HashMap::new();
@@ -5229,8 +5240,8 @@ fn single_file_graph(
         )
         .with_crate("root")
         .with_hint("create a workspace with Word.toml and `use` the imported crate");
-        err.line = Some(tok.span.line as usize);
-        err.col = Some(tok.span.col as usize);
+        err.line = Some(tok.span.line);
+        err.col = Some(tok.span.col);
         return Err(err);
     }
 

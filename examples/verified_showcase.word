@@ -1,4 +1,4 @@
-// WORD v0.1 Showcase: 100% Formally Verified — Zero Unit Tests Needed
+// WORD v0.1 Showcase: contracts and safety obligations proven at compile time
 // Proves: contracts, refinement types, bounds safety, div-by-zero freedom,
 // loop termination (totality), linear typestate protocols, and capability effects.
 
