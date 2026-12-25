@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 
 use word_ast::{ast, Span};
+use word_hir::HirProgram;
+use word_ir::ir::IrModule;
+use word_ir_lower::{LowerOptions, OptLevel};
 use word_verify::Diagnostic;
 
 use crate::json::{extract_line_col, json_str, json_str_array};
@@ -24,6 +27,33 @@ fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) {
         .find(|(code, _)| message.contains(code))
         .copied()
         .unwrap_or(("E_MONO", "fix the generic declaration or instantiation"))
+}
+
+#[derive(Clone, Copy)]
+pub struct Lowerable<'a> {
+    program: &'a ast::Program,
+    verified_hir: Option<&'a HirProgram>,
+}
+
+impl<'a> Lowerable<'a> {
+    pub fn unshared(program: &'a ast::Program) -> Self {
+        Self { program, verified_hir: None }
+    }
+
+    pub fn verified(program: &'a ast::Program, hir: Option<&'a HirProgram>) -> Self {
+        Self { program, verified_hir: hir }
+    }
+
+    pub fn program(self) -> &'a ast::Program {
+        self.program
+    }
+
+    pub fn to_ir(self, opts: LowerOptions, opt: OptLevel) -> Result<IrModule, String> {
+        match self.verified_hir {
+            Some(hir) => word_ir_lower::compile_hir_to_ir_with_opt(hir, self.program, opts, opt),
+            None => word_ir_lower::compile_to_ir_with_opt(self.program, opts, opt),
+        }
+    }
 }
 
 pub fn diag_file<'a>(program: &ast::Program, entry: &'a str) -> &'a str {

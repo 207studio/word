@@ -1,0 +1,659 @@
+use super::*;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use word_ast::ast::*;
+use word_parse::parser::Parser;
+
+use crate::contract::fn_body_hash;
+use crate::expr::hash_expr;
+use crate::hasher::DomainHasher;
+use crate::refs::{SymbolRefs, collect_expr_refs};
+
+fn parse(src: &str) -> Program {
+    word_parse::lexer::tokenize(src)
+        .and_then(|tokens| Parser::new(tokens).parse_program())
+        .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"))
+}
+
+fn unit(src: &str) -> String {
+    let prog = parse(src);
+    let f = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "main")
+        .expect("main");
+    proof_unit_hash(f, &prog)
+}
+
+fn abi(src: &str) -> String {
+    crate_abi_hash("", &parse(src), &BTreeMap::new(), None)
+}
+
+fn contract(src: &str) -> String {
+    contract_hash(&parse(src).functions[0])
+}
+
+fn assert_all_distinct(hashes: &[String]) {
+    let set: BTreeSet<&String> = hashes.iter().collect();
+    assert_eq!(set.len(), hashes.len(), "{hashes:?}");
+}
+
+#[test]
+fn ownership_and_numeric_types_are_distinct() {
+    let mut hashes = vec![
+        contract("fn f(x: i64) { }"),
+        contract("fn f(own x: i64) { }"),
+        contract("fn f(view x: i64) { }"),
+        contract("fn f(inout x: i64) { }"),
+    ];
+    for ty in [
+        "u8", "i8", "i16", "i32", "u16", "u32", "u64", "usize", "f32", "f64",
+    ] {
+        hashes.push(contract(&format!("fn f(x: {ty}) {{ }}")));
+    }
+    assert_all_distinct(&hashes);
+}
+
+#[test]
+fn generic_signature_parts_are_distinct() {
+    assert_all_distinct(&[
+        contract("fn f<T>(x: T) -> T { ret x; }"),
+        contract("fn f<U>(x: U) -> U { ret x; }"),
+        contract("fn f<T, U>(x: T) -> T { ret x; }"),
+        contract("struct T { a: i64 } fn f(x: T) -> T { ret x; }"),
+        contract("struct Pair<A, B> { a: A, b: B } fn f(x: Pair<i64, u8>) { }"),
+        contract("struct Pair<A, B> { a: A, b: B } fn f(x: Pair<u8, i64>) { }"),
+    ]);
+    let base = parse("fn f() { }").functions.remove(0);
+    let mut mono = base.clone();
+    mono.mono_origin = Some("g".to_string());
+    let mut exported = base.clone();
+    exported.is_extern_c = true;
+    assert_all_distinct(&[
+        contract_hash(&base),
+        contract_hash(&mono),
+        contract_hash(&exported),
+    ]);
+}
+
+#[test]
+fn float_bits_casts_and_type_args_change_unit_hash() {
+    let body = |e: &str| {
+        unit(&format!(
+            "struct P<T> {{ a: T }} enum E<T> {{ V(T) }} fn g<T>(x: T) -> T {{ ret x; }} \
+                 fn main() {{ let a = {e}; }}"
+        ))
+    };
+    assert_all_distinct(&[
+        body("1.0"),
+        body("1.5"),
+        body("1"),
+        body("1 as i32"),
+        body("1 as u32"),
+        body("g(1)"),
+        body("g::<i64>(1)"),
+        body("g::<u8>(1)"),
+        body("P { a: 1 }"),
+        body("P::<i64> { a: 1 }"),
+        body("E::V(1)"),
+        body("E::<i64>::V(1)"),
+    ]);
+}
+
+#[test]
+fn extern_signature_and_effects_change_caller_hash() {
+    let src = |sig: &str| {
+        format!("extern \"C\" fn c{sig}; fn main() eff {{ ffi }} {{ let a = 1; c(a); }}")
+    };
+    assert_all_distinct(&[
+        unit(&src("(x: i64)")),
+        unit(&src("(x: i32)")),
+        unit(&src("(x: i64) -> i32")),
+        unit(&src("(x: i64) eff { io }")),
+        unit("fn main() eff { ffi } { let a = 1; c(a); }"),
+    ]);
+    assert_eq!(unit(&src("(x: i64)")), unit(&src("(renamed: i64)")));
+}
+
+#[test]
+fn extern_param_type_fields_change_caller_hash() {
+    let src = |field: &str| {
+        format!(
+            "struct S {{ a: {field} }} extern \"C\" fn c(view s: S); \
+                 fn main() eff {{ ffi }} {{ c(x); }}"
+        )
+    };
+    assert_ne!(unit(&src("i64")), unit(&src("i32")));
+}
+
+#[test]
+fn drop_decl_and_transitive_fields_change_unit_hash() {
+    let src = |inner: &str, drop: &str| {
+        format!(
+            "struct Inner {{ a: {inner} }} struct Outer {{ i: Inner }} {drop} \
+                 fn make() -> Outer {{ ret make(); }} fn main() {{ let o = make(); }}"
+        )
+    };
+    let drop = "drop Inner(s) { let k = s.a; }";
+    assert_all_distinct(&[
+        unit(&src("i64", "")),
+        unit(&src("i64", drop)),
+        unit(&src("u8", drop)),
+        unit(&src("i64", "drop Inner(s) eff { io } { let k = s.a; }")),
+        unit(&src("i64", "drop Inner(s) { let k = s.a; let j = k; }")),
+    ]);
+    assert_eq!(
+        unit(&src("i64", drop)),
+        unit(&src("i64", "drop Inner(me) { let z = me.a; }"))
+    );
+    assert_eq!(
+        unit(&src("i64", drop)),
+        unit(&src(
+            "i64",
+            &format!("{drop} struct Z {{ q: i64 }} drop Z(z) {{ }}")
+        ))
+    );
+}
+
+#[test]
+fn drop_body_dependencies_change_unit_hash() {
+    let src = |sig: &str, field: &str| {
+        format!(
+            "struct Log {{ n: {field} }} struct R {{ a: i64 }} \
+                 extern \"C\" fn release{sig}; \
+                 drop R(s) eff {{ ffi }} {{ let l = Log {{ n: 1 }}; release(s.a); }} \
+                 fn main() {{ let r = R {{ a: 1 }}; }}"
+        )
+    };
+    assert_all_distinct(&[
+        unit(&src("(x: i64)", "i64")),
+        unit(&src("(x: i32)", "i64")),
+        unit(&src("(x: i64)", "u8")),
+    ]);
+}
+
+#[test]
+fn enum_payload_of_mentioned_type_changes_unit_hash() {
+    let src = |payload: &str| {
+        format!("enum E {{ V({payload}) }} struct W {{ e: E }} fn main(view w: W) {{ }}")
+    };
+    assert_ne!(unit(&src("i64")), unit(&src("u64")));
+}
+
+#[test]
+fn abi_covers_pub_externs_and_generic_bodies() {
+    assert_all_distinct(&[
+        abi("pub extern \"C\" fn c(x: i64);"),
+        abi("pub extern \"C\" fn c(x: i32);"),
+        abi("pub extern \"C\" fn c(x: i64) eff { io };"),
+        abi(""),
+    ]);
+    let generic = |body: &str, helper: &str| {
+        abi(&format!(
+            "fn h<T>(x: T) -> T {{ {helper} }} pub fn g<T>(x: T) -> T {{ {body} }}"
+        ))
+    };
+    let base = generic("ret h(x);", "ret x;");
+    assert_ne!(base, generic("let y = x; ret h(y);", "ret x;"));
+    assert_ne!(base, generic("ret h(x);", "let y = x; ret y;"));
+    assert_eq!(
+        abi("pub fn f(x: i64) -> i64 { ret x; }"),
+        abi("pub fn f(x: i64) -> i64 { let y = x; ret y; }")
+    );
+}
+
+#[test]
+fn abi_covers_drops_of_pub_types() {
+    let concrete = |eff: &str, body: &str| {
+        abi(&format!(
+            "pub struct S {{ a: i64 }} drop S(s) {eff} {{ {body} }}"
+        ))
+    };
+    assert_ne!(concrete("", ""), abi("pub struct S { a: i64 }"));
+    assert_ne!(concrete("", ""), concrete("eff { io }", ""));
+    assert_eq!(concrete("", ""), concrete("", "let k = s.a;"));
+
+    let generic = |body: &str| {
+        abi(&format!(
+            "pub struct S<T> {{ a: T }} drop S<T>(s) {{ {body} }}"
+        ))
+    };
+    assert_ne!(generic(""), generic("let k = s.a;"));
+    assert_eq!(generic("let k = s.a;"), {
+        abi("pub struct S<T> { a: T } drop S<T>(me) { let z = me.a; }")
+    });
+}
+
+#[test]
+fn collect_fn_callees_sees_through_casts() {
+    let prog = parse("fn main() { let a = g(1) as i32; }");
+    assert_eq!(
+        collect_fn_callees(&prog.functions[0]),
+        vec!["g".to_string()]
+    );
+}
+
+fn with_ret(src: &str, ownership: Ownership) -> Program {
+    let mut prog = parse(src);
+    prog.functions[0].ret_ownership = ownership;
+    prog
+}
+
+fn main_unit(prog: &Program) -> String {
+    let f = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "main")
+        .expect("main");
+    proof_unit_hash(f, prog)
+}
+
+#[test]
+fn opacity_and_invariants_change_unit_and_abi_hashes() {
+    let decls = [
+        "pub struct S { a: i64, b: i64 }",
+        "pub opaque struct S { a: i64, b: i64 }",
+        "pub opaque struct S { a: i64, b: i64 } inv a >= 0",
+        "pub opaque struct S { a: i64, b: i64 } inv a >= 1",
+        "pub opaque struct S { a: i64, b: i64 } inv b >= 0",
+        "pub opaque struct S { a: i64, b: i64 } inv a >= 0 inv a <= b",
+    ];
+    let user = "fn main(view s: S) { let x = s.a; }";
+    let units: Vec<String> = decls
+        .iter()
+        .map(|d| unit(&format!("{d} {user}")))
+        .collect();
+    assert_all_distinct(&units);
+    let abis: Vec<String> = decls.iter().map(|d| abi(d)).collect();
+    assert_all_distinct(&abis);
+    assert_eq!(abi(decls[2]), abi(decls[2]));
+}
+
+#[test]
+fn invariants_of_nested_private_structs_reach_dependents() {
+    let src = |inv: &str| {
+        format!(
+            "opaque struct Inner {{ n: i64 }} inv {inv} \
+                 pub struct Outer {{ i: Inner }} \
+                 pub fn get(view o: Outer) -> i64 {{ ret o.i.n; }} \
+                 fn main(view o: Outer) {{ let x = get(o); }}"
+        )
+    };
+    assert_ne!(unit(&src("n >= 0")), unit(&src("n >= 1")));
+    assert_ne!(abi(&src("n >= 0")), abi(&src("n >= 1")));
+}
+
+#[test]
+fn ret_ownership_changes_contract_abi_and_caller_hashes() {
+    let src = "struct S { a: i64 } \
+                   pub fn at(view s: S) -> i64 { ret s.a; } \
+                   fn main(view s: S) { let x = at(s); }";
+    let progs = [Ownership::Copy, Ownership::View, Ownership::Inout].map(|o| with_ret(src, o));
+    assert_all_distinct(&progs.each_ref().map(|p| contract_hash(&p.functions[0])));
+    assert_all_distinct(&progs.each_ref().map(main_unit));
+    assert_all_distinct(
+        &progs
+            .each_ref()
+            .map(|p| crate_abi_hash("", p, &BTreeMap::new(), None)),
+    );
+}
+
+#[test]
+fn mem_intrinsic_type_args_change_hashes() {
+    let sized = |ty: &str| unit(&format!("fn main() {{ let n = mem.size_of::<{ty}>(); }}"));
+    assert_all_distinct(&[sized("i64"), sized("i32"), sized("u8")]);
+
+    let templ = |ty: &str| {
+        abi(&format!(
+            "pub fn f<T>(v: i64) -> i64 {{ ret mem.size_of::<{ty}>(); }}"
+        ))
+    };
+    assert_ne!(templ("i64"), templ("i32"));
+
+    let nested = |inv: &str| {
+        unit(&format!(
+            "opaque struct S {{ a: i64 }} inv {inv} \
+                 fn main() {{ let n = mem.size_of::<S>(); }}"
+        ))
+    };
+    assert_ne!(nested("a >= 0"), nested("a >= 1"));
+}
+
+#[test]
+fn thread_spawn_depends_on_the_spawned_function_contract() {
+    let src = |req: &str, body: &str, call: &str| {
+        format!(
+            "fn work(a: i64) -> i64 req {req} {{ ret {body}; }} \
+                 fn main() eff {{ thread, mem }} {{ let t = {call}; }}"
+        )
+    };
+    let spawn = "thread.spawn(work, 1)";
+    let prog = parse(&src("a >= 0", "a", spawn));
+    let main = prog.functions.iter().find(|f| f.name == "main").unwrap();
+    assert_eq!(
+        collect_fn_callees(main),
+        vec!["thread.spawn".to_string(), "work".to_string()]
+    );
+    assert_ne!(
+        unit(&src("a >= 0", "a", spawn)),
+        unit(&src("a >= 1", "a", spawn))
+    );
+    assert_eq!(
+        unit(&src("a >= 0", "a", spawn)),
+        unit(&src("a >= 0", "a + 0", spawn))
+    );
+    assert_ne!(
+        unit(&src("a >= 0", "a", spawn)),
+        unit(&src("a >= 0", "0", spawn))
+    );
+
+    let plain = "other(work)";
+    assert_eq!(
+        unit(&src("a >= 0", "a", plain)),
+        unit(&src("a >= 1", "a", plain))
+    );
+}
+
+#[test]
+fn thread_spawn_records_a_qualified_target() {
+    let prog = parse("fn main() eff { thread, mem } { let t = thread.spawn(m::work, 1); }");
+    assert_eq!(
+        collect_fn_callees(&prog.functions[0]),
+        vec!["m::work".to_string(), "thread.spawn".to_string()]
+    );
+}
+
+#[test]
+fn phase3_builtins_are_recognised_exactly() {
+    for name in [
+        "mem.size_of",
+        "mem.take",
+        "mem.copy",
+        "mem.put",
+        "mem.place",
+        "mem.slice",
+        "mem.move_bytes",
+        "rt.trap",
+        "atomic.load",
+        "atomic.store",
+        "atomic.cas",
+        "atomic.fetch_add",
+        "thread.spawn",
+        "thread.join",
+        "os.exit",
+        "os.env",
+        "os.env_len",
+        "old",
+    ] {
+        assert!(is_builtin_callee(name), "{name}");
+    }
+    for name in [
+        "rt.halt",
+        "atomic.swap",
+        "thread.kill",
+        "olden",
+        "thread::spawn",
+    ] {
+        assert!(!is_builtin_callee(name), "{name}");
+    }
+}
+
+#[test]
+fn program_index_matches_direct_hash_and_distinguishes_data_model() {
+    let mut src = String::new();
+    for i in 0..200 {
+        src.push_str(&format!("fn f{i}(x: i64) -> i64 {{ ret x + {i}; }}\n"));
+    }
+    let prog = parse(&src);
+    let idx = ProgramIndex::new(&prog);
+    let deps = BTreeMap::new();
+    for f in &prog.functions[..5] {
+        assert_eq!(idx.proof_unit_hash(f), proof_unit_hash(f, &prog));
+        assert_eq!(
+            idx.proof_unit_hash_v2(f, "linux-x64", "cap", &deps),
+            proof_unit_hash_v2(f, &prog, "linux-x64", "cap", &deps)
+        );
+        assert_ne!(
+            idx.proof_unit_hash_v2(f, "linux-x64", "cap", &deps),
+            idx.proof_unit_hash_v2(f, "wasm32", "cap", &deps)
+        );
+    }
+    assert_eq!(target_data_model("wasm32"), "ptr32");
+    assert_eq!(target_data_model("linux-x64"), "ptr64");
+}
+
+#[test]
+fn iface_bounds_and_impls_invalidate_contract_abi_and_proof_hashes() {
+    let bound_src = |bound: &str| {
+        format!(
+            "pub iface Ord {{ fn cmp(view self, view o: Self) -> i64; }}\n\
+                 pub iface Eq {{ fn eq(view self, view o: Self) -> bool; }}\n\
+                 pub fn f<T: {bound}>(view x: T) -> i64 {{ ret 0; }}"
+        )
+    };
+    let p_ord = parse(&bound_src("Ord"));
+    let p_eq = parse(&bound_src("Eq"));
+    assert_ne!(contract_hash(&p_ord.functions[0]), contract_hash(&p_eq.functions[0]));
+    assert_ne!(
+        crate_abi_hash("", &p_ord, &BTreeMap::new(), None),
+        crate_abi_hash("", &p_eq, &BTreeMap::new(), None)
+    );
+    assert_ne!(
+        proof_unit_hash(&p_ord.functions[0], &p_ord),
+        proof_unit_hash(&p_eq.functions[0], &p_eq)
+    );
+
+    let iface_src = |ens: &str| {
+        format!(
+            "pub iface Ord {{ fn cmp(view self, view o: Self) -> i64 ens {ens}; }}\n\
+                 pub fn main<T: Ord>(view a: T, view b: T) -> i64 {{ ret 0; }}"
+        )
+    };
+    assert_ne!(abi(&iface_src("ret >= -1")), abi(&iface_src("ret >= 0")));
+    assert_ne!(unit(&iface_src("ret >= -1")), unit(&iface_src("ret >= 0")));
+
+    let impl_src = |extra: &str| {
+        format!(
+            "pub iface Ord {{ fn cmp(view self, view o: Self) -> i64; }}\n\
+                 {extra}"
+        )
+    };
+    assert_ne!(
+        abi(&impl_src("")),
+        abi(&impl_src("impl Ord for i64 { fn cmp(view self, view o: i64) -> i64 { ret 0; } }"))
+    );
+}
+
+#[test]
+fn gate_v7_callee_summary_and_ifexpr_local_hash_invalidation() {
+    let p_ro1 = parse(
+        "fn g(a: Slice<u8>) -> Slice<u8> { ret a; }\n\
+             fn main(a: Slice<u8>) -> i64 { let s = g(a); ret s.len; }",
+    );
+    let p_ro2 = parse(
+        "fn g(a: Slice<u8>) -> Slice<u8> { ret \"abcdef\"; }\n\
+             fn main(a: Slice<u8>) -> i64 { let s = g(a); ret s.len; }",
+    );
+    assert_ne!(
+        proof_unit_hash(&p_ro1.functions[1], &p_ro1),
+        proof_unit_hash(&p_ro2.functions[1], &p_ro2),
+        "callee returning rodata must invalidate caller proof hash"
+    );
+
+    let p_rec1 = parse(
+        "fn g(n: i64) -> i64 { ret 0; }\n\
+             fn f(n: i64) -> i64 { ret g(n); }",
+    );
+    let p_rec2 = parse(
+        "fn g(n: i64) -> i64 { ret f(n); }\n\
+             fn f(n: i64) -> i64 { ret g(n); }",
+    );
+    assert_ne!(
+        proof_unit_hash(&p_rec1.functions[1], &p_rec1),
+        proof_unit_hash(&p_rec2.functions[1], &p_rec2),
+        "callee forming mutual recursion SCC must invalidate caller proof hash"
+    );
+
+    let p_if1 = Parser::new(
+        word_parse::lexer::tokenize("fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; y } else { 0 }; }").unwrap(),
+    )
+    .parse_program_raw()
+    .unwrap();
+    let p_if2 = Parser::new(
+        word_parse::lexer::tokenize("fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; a } else { 0 }; }").unwrap(),
+    )
+    .parse_program_raw()
+    .unwrap();
+    assert_ne!(
+        proof_unit_hash(&p_if1.functions[0], &p_if1),
+        proof_unit_hash(&p_if2.functions[0], &p_if2),
+        "IfExpr inner local must not collide with outer local $l0"
+    );
+}
+
+#[test]
+fn gate_v8_hir_summary_cache_invalidation() {
+    let p_drop1 = parse(
+        "struct Buf { ptr: Slice<u8> }\n\
+             drop Buf(b) eff { mem } { mem.free(b.ptr); }\n\
+             fn mid(p: Slice<u8>) -> i64 eff { mem } { ret p.len; }\n\
+             fn caller(p: Slice<u8>) -> i64 eff { mem } { let _ = mid(p); ret p.len; }",
+    );
+    let p_drop2 = parse(
+        "struct Buf { ptr: Slice<u8> }\n\
+             drop Buf(b) eff { mem } { mem.free(b.ptr); }\n\
+             fn mid(p: Slice<u8>) -> i64 eff { mem } { let b = Buf { ptr: p }; ret 0; }\n\
+             fn caller(p: Slice<u8>) -> i64 eff { mem } { let _ = mid(p); ret p.len; }",
+    );
+    assert_ne!(
+        proof_unit_hash(&p_drop1.functions[1], &p_drop1),
+        proof_unit_hash(&p_drop2.functions[1], &p_drop2),
+        "callee freeing param via Drop must invalidate caller proof hash"
+    );
+
+    let p_ro1 = parse(
+        "struct Pair { x: Slice<u8>, y: Slice<u8> }\n\
+             fn poison(p: Pair) -> i64 { p.x = \"ro\"; ret 0; }\n\
+             fn mid(p: Pair) -> i64 { let r = poison(p); ret r; }\n\
+             fn caller(p: Pair) -> i64 { let _ = mid(p); ret 0; }",
+    );
+    let p_ro2 = parse(
+        "struct Pair { x: Slice<u8>, y: Slice<u8> }\n\
+             fn poison(p: Pair) -> i64 { p.y = \"ro\"; ret 0; }\n\
+             fn mid(p: Pair) -> i64 { let r = poison(p); ret r; }\n\
+             fn caller(p: Pair) -> i64 { let _ = mid(p); ret 0; }",
+    );
+    assert_ne!(
+        proof_unit_hash(&p_ro1.functions[2], &p_ro1),
+        proof_unit_hash(&p_ro2.functions[2], &p_ro2),
+        "callee writing RO slice to d.x vs d.y via let-call must produce distinct caller hash"
+    );
+}
+
+#[test]
+fn callee_returned_parameter_reaches_caller_hash_without_mem_calls() {
+    let src = |ret: &str| {
+        parse(&format!(
+            "fn pick(view p: Slice<u8>, view q: Slice<u8>) -> Slice<u8> {{ ret {ret}; }}\n\
+                 fn rel(p: Slice<u8>) -> i64 eff {{ mem }} {{ mem.free(p); ret 0; }}\n\
+                 fn run(p: Slice<u8>, q: Slice<u8>) -> i64 eff {{ mem }} \
+                 {{ let a = rel(p); let b = rel(pick(p, q)); ret a + b; }}"
+        ))
+    };
+    let digest = |p: &Program| {
+        let f = p.functions.iter().find(|f| f.name == "run").unwrap();
+        proof_unit_hash(f, p)
+    };
+    assert_ne!(digest(&src("q")), digest(&src("p")));
+}
+
+fn node(kind: ExprKind) -> Expr {
+    Expr {
+        kind,
+        span: Span::new(1, 1),
+    }
+}
+
+fn chain(leaf: &str, left: bool) -> Expr {
+    let mut e = node(ExprKind::Var(leaf.to_string()));
+    for _ in 0..100_000 {
+        let one = Box::new(node(ExprKind::Int(1)));
+        let (l, r) = if left {
+            (Box::new(e), one)
+        } else {
+            (one, Box::new(e))
+        };
+        e = node(ExprKind::BinOp(BinOp::Add, l, r));
+    }
+    e
+}
+
+#[test]
+fn deep_expression_chains_hash_on_a_small_stack() {
+    for left in [true, false] {
+        let programs: Vec<&'static Program> = ["x", "y"]
+            .into_iter()
+            .map(|leaf| {
+                let mut p = parse("fn f(x: i64, y: i64) -> i64 { ret 0; }");
+                p.functions[0].body[0].kind = StmtKind::Return(chain(leaf, left));
+                &*Box::leak(Box::new(p))
+            })
+            .collect();
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let digests: Vec<String> = programs
+                    .iter()
+                    .map(|p| {
+                        let f = &p.functions[0];
+                        assert!(collect_fn_callees(f).is_empty());
+                        let mut h = DomainHasher::new("T");
+                        let mut refs = SymbolRefs::default();
+                        let StmtKind::Return(e) = &f.body[0].kind else {
+                            unreachable!()
+                        };
+                        collect_expr_refs(e, &HashMap::new(), &mut refs);
+                        assert_eq!(refs.free_vars.len(), 1);
+                        hash_expr(&mut h, e, &HashMap::new());
+                        fn_body_hash(f, &mut refs);
+                        h.finish_hex()
+                    })
+                    .collect();
+                assert_ne!(digests[0], digests[1]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+#[test]
+fn expression_child_order_reaches_the_digest() {
+    let digest = |body: &str| unit(&format!("fn main(a: i64, b: i64) -> i64 {{ ret {body}; }}"));
+    assert_all_distinct(&[
+        digest("(a + b) + a"),
+        digest("a + (b + a)"),
+        digest("(b + a) + a"),
+        digest("a + (a + b)"),
+    ]);
+}
+
+#[test]
+fn nested_if_expressions_hash_in_linear_time() {
+    let stmt = |e: Expr| Stmt {
+        kind: StmtKind::Expr(e),
+        span: Span::new(1, 1),
+    };
+    let mut e = node(ExprKind::Int(1));
+    for _ in 0..28 {
+        e = node(ExprKind::IfExpr {
+            cond: Box::new(node(ExprKind::Bool(true))),
+            then_body: vec![stmt(e)],
+            else_body: vec![stmt(node(ExprKind::Int(0)))],
+        });
+    }
+    let mut refs = SymbolRefs::default();
+    collect_expr_refs(&e, &HashMap::new(), &mut refs);
+    hash_expr(&mut DomainHasher::new("T"), &e, &HashMap::new());
+}

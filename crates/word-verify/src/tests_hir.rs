@@ -1,0 +1,232 @@
+use word_ast::ast::*;
+use word_hash::ProofCache;
+use word_hir::{build_hir, ConstVal, HirCallTarget, HirExprKind, HirProgram, HirStmtKind, HirTy};
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
+
+use crate::{Verifier, VerifyReport};
+
+fn parse(src: &str) -> Program {
+    let tokens = tokenize(src).expect("tokenize");
+    Parser::new(tokens).parse_program().unwrap_or_else(|e| panic!("parse: {e}\n{src}"))
+}
+
+fn mono(src: &str) -> Program {
+    word_mono::monomorphize_program(&parse(src)).expect("mono")
+}
+
+fn run(verifier: &mut Verifier<'_>) -> VerifyReport {
+    let mut cache = ProofCache::load("/tmp/word_hir_unused_cache");
+    verifier.verify_program(&mut cache, false)
+}
+
+fn outcome(report: &VerifyReport) -> (Vec<String>, usize, usize, usize, usize) {
+    let diags = report
+        .diagnostics
+        .iter()
+        .map(|d| format!("{} {} {}:{} {}", d.code, d.function, d.line, d.col, d.message))
+        .collect();
+    (
+        diags,
+        report.total_functions,
+        report.proven_obligations,
+        report.eliminated_bounds_checks,
+        report.eliminated_div_checks,
+    )
+}
+
+fn codes(program: &Program) -> Vec<&'static str> {
+    run(&mut Verifier::new(program)).diagnostics.iter().map(|d| d.code).collect()
+}
+
+fn codes_with(program: &Program, hir: &HirProgram) -> Vec<&'static str> {
+    run(&mut Verifier::new_with_hir(program, hir, "linux-x64")).diagnostics.iter().map(|d| d.code).collect()
+}
+
+fn fn_index(hir: &HirProgram, name: &str) -> usize {
+    hir.fns.iter().position(|f| f.name == name).expect("function")
+}
+
+fn retarget_returned_call(hir: &mut HirProgram, caller: &str, callee: &str) {
+    let def = hir.fns[fn_index(hir, callee)].def_id;
+    let at = fn_index(hir, caller);
+    let HirStmtKind::Return(value) = &mut hir.fns[at].body[0].kind else { panic!("return") };
+    let HirExprKind::Call { target: HirCallTarget::Direct(target, _), .. } = &mut value.kind else { panic!("call") };
+    *target = def;
+}
+
+fn binding_ty(hir: &HirProgram, function: &str, local: &str) -> HirTy {
+    let locals = &hir.fns[fn_index(hir, function)].locals;
+    locals.iter().find(|l| l.name == local).expect("local").ty.clone()
+}
+
+const SHAPES: [&str; 3] = [
+    "fn clamp(x: i64) -> i64 req x >= 0 ens ret >= 0 && ret <= 10 { if x > 10 { ret 10; } ret x; }\n\
+     fn main() -> i64 { ret clamp(12); }\n",
+    "fn div(a: i64, b: i64) -> i64 { ret a / b; }\n\
+     fn main(a: [i64; 4], i: i64) -> i64 { ret a[i]; }\n",
+    "const N: i64 = 4;\n\
+     enum E { A, B(u32) }\n\
+     fn pick(e: E, a: [i64; N]) -> i64 { match e { E::A => { ret a[0]; } E::B(v) => { let w = v + 1; ret w as i64; } } }\n",
+];
+
+#[test]
+fn verifier_stores_a_complete_hir_for_a_valid_program() {
+    let program = parse("fn id(x: i64) -> i64 ens ret == x { ret x; }\nfn main() -> i64 { let y = id(3); ret y; }\n");
+    let verifier = Verifier::new(&program);
+    verifier.hir().validate_complete().expect("complete HIR");
+    assert_eq!(verifier.hir().fns.len(), program.functions.len());
+}
+
+#[test]
+fn a_shared_hir_verifies_exactly_like_an_owned_one() {
+    for src in SHAPES {
+        let program = mono(src);
+        let hir = build_hir(&program);
+        let owned = run(&mut Verifier::new(&program));
+        let shared = run(&mut Verifier::new_with_hir(&program, &hir, "linux-x64"));
+        assert_eq!(outcome(&owned), outcome(&shared), "{src}");
+    }
+}
+
+#[test]
+fn the_call_target_in_the_hir_decides_which_contract_is_proven() {
+    let program = parse(
+        "fn lax(x: i64) -> i64 { ret x; }\n\
+         fn strict(x: i64) -> i64 req x > 10 { ret x; }\n\
+         fn calls_lax() -> i64 { ret lax(1); }\n\
+         fn calls_strict() -> i64 { ret strict(1); }\n",
+    );
+    let original = build_hir(&program);
+    let base = run(&mut Verifier::new_with_hir(&program, &original, "linux-x64"));
+    let blamed: Vec<&str> = base.diagnostics.iter().map(|d| d.function.as_str()).collect();
+    assert_eq!(blamed, ["calls_strict"]);
+
+    let mut swapped = original.clone();
+    retarget_returned_call(&mut swapped, "calls_lax", "strict");
+    retarget_returned_call(&mut swapped, "calls_strict", "lax");
+    let edited = run(&mut Verifier::new_with_hir(&program, &swapped, "linux-x64"));
+    let blamed: Vec<&str> = edited.diagnostics.iter().map(|d| d.function.as_str()).collect();
+    assert_eq!(blamed, ["calls_lax"]);
+}
+
+#[test]
+fn the_binding_type_in_the_hir_decides_the_overflow_obligation() {
+    let program = parse("fn main(w: i64) -> i64 { let x = w; ret 0; }\n");
+    let mut hir = build_hir(&program);
+    assert!(codes_with(&program, &hir).is_empty());
+    let HirStmtKind::Let { ty, .. } = &mut hir.fns[0].body[0].kind else { panic!("let") };
+    assert_eq!(*ty, HirTy::I64);
+    *ty = HirTy::U8;
+    assert!(codes_with(&program, &hir).contains(&"E_INT_OVERFLOW"));
+}
+
+#[test]
+fn a_user_function_still_shadows_a_builtin_name() {
+    let program = parse(
+        "fn min(a: i64, b: i64) -> i64 req a < b { ret a; }\n\
+         fn main() -> i64 { ret min(5, 3); }\n",
+    );
+    assert_eq!(codes(&program), ["E_PRECOND_FAIL"]);
+}
+
+#[test]
+fn let_match_binds_the_backend_type_of_the_first_non_literal_arm() {
+    for src in [
+        "fn main(c: i64, w: u32) -> bool { let x = match c { 0 => 1, _ => w }; let y = x + 1; ret y > 0; }\n",
+        "struct P { a: u32 }\n\
+         fn main(c: i64, p: P) -> bool { let x = match c { 0 => 1, _ => p.a }; let y = x * 2; ret y > 0; }\n",
+        "fn main(c: i64, w: i8) -> bool { let x = match c { 0 => 100, _ => w }; let y = x + 100; ret y > 0; }\n",
+        "fn main(c: i64, w: u32) -> bool { let x = match c { 0 => 1, 1 => 70000000000, _ => w }; ret x > 0; }\n",
+    ] {
+        assert_eq!(codes(&parse(src)), ["E_INT_OVERFLOW"], "{src}");
+    }
+    let widened = parse("fn main(c: i64, w: u8) -> bool { let x = match c { 0 => 1, _ => w }; let y = x + 1; ret y > 0; }\n");
+    assert!(codes(&widened).is_empty());
+    assert_eq!(binding_ty(Verifier::new(&widened).hir(), "main", "x"), HirTy::I64);
+}
+
+#[test]
+fn a_u8_constant_is_bound_at_the_backend_width() {
+    let program = parse(
+        "const C: u8 = 200;\n\
+         fn main(c: i64) -> i64 { let x = C; let z = match c { 0 => C, _ => 1 }; let y = x + 100; let w = z + 100; ret y + w; }\n",
+    );
+    assert!(codes(&program).is_empty());
+    let verifier = Verifier::new(&program);
+    assert_eq!(binding_ty(verifier.hir(), "main", "x"), HirTy::I64);
+    assert_eq!(binding_ty(verifier.hir(), "main", "z"), HirTy::I64);
+}
+
+#[test]
+fn binding_the_result_of_a_unit_builtin_yields_no_number() {
+    let unused = parse(
+        "fn main() -> i64 eff { mem, raw_mem } { let p = mem.alloc(8); let x = mem.free(p, 8); ret 0; }\n",
+    );
+    assert!(codes(&unused).is_empty());
+    let used = parse(
+        "fn main(a: i64) -> i64 eff { mem, raw_mem } { let p = mem.alloc(8); let x = mem.store_i64(p, 0, a); mem.free(p, 8); ret x + 1; }\n",
+    );
+    assert!(codes(&used).contains(&"E_TYPE_MISMATCH"));
+}
+
+#[test]
+fn a_constant_the_hir_values_differently_is_a_hard_error() {
+    let program = parse("const N: i64 = 4;\nfn main(a: [i64; N]) -> i64 { ret a[0]; }\n");
+    let mut hir = build_hir(&program);
+    assert!(codes_with(&program, &hir).is_empty());
+    hir.consts.values.insert("N".to_string(), ConstVal::Int(5));
+    let found = codes_with(&program, &hir);
+    assert!(found.contains(&"E_HIR_DISAGREE"), "{found:?}");
+}
+
+#[test]
+fn same_named_constants_of_two_crates_keep_their_own_values() {
+    let mut program = parse(
+        "const N: i64 = 2;\n\
+         const M: i64 = 5;\n\
+         fn first(a: [i64; N]) -> i64 ens ret == 2 { let x = a[1]; ret N; }\n\
+         fn second(a: [i64; N]) -> i64 ens ret == 5 { let x = a[4]; ret N; }\n",
+    );
+    program.consts[1].name = "N".to_string();
+    program.consts[0].crate_name = "a".to_string();
+    program.consts[1].crate_name = "b".to_string();
+    program.functions[0].crate_name = "a".to_string();
+    program.functions[1].crate_name = "b".to_string();
+    for f in &mut program.functions {
+        f.params[0].ty = Type::NamedArray(Box::new(Type::I64), "N".to_string());
+    }
+    let found = run(&mut Verifier::new(&program));
+    assert!(found.diagnostics.is_empty(), "{:#?}", outcome(&found).0);
+}
+
+#[test]
+fn every_instance_of_a_generic_drop_reads_its_own_hir_body() {
+    let program = mono(
+        "pub struct Cell<T> { ptr: i64 }\n\
+         drop Cell<T>(self) eff { mem, raw_mem } { let v = mem.take::<T>(self.ptr, 0); mem.put::<T>(self.ptr, 0, v); mem.free(self.ptr, mem.size_of::<T>()); }\n\
+         pub fn cell_new<T>(own v: T) -> Cell<T> eff { mem, raw_mem } { let p = mem.alloc(mem.size_of::<T>()); mem.put::<T>(p, 0, v); ret Cell { ptr: p }; }\n\
+         pub struct Counter { n: i64 }\n\
+         pub struct Gauge { n: u8 }\n\
+         fn main() -> i64 eff { mem, raw_mem } { let a = cell_new::<Counter>(Counter { n: 1 }); let b = cell_new::<Gauge>(Gauge { n: 1 }); ret 0; }\n",
+    );
+    let mut verifier = Verifier::new(&program);
+    let report = run(&mut verifier);
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
+    assert_eq!(verifier.hir_fallbacks(), 0);
+}
+
+#[test]
+fn the_corpus_is_verified_without_hir_fallbacks() {
+    for (name, src) in [
+        ("v2_1_showcase", include_str!("../../../examples/v2_1_showcase.word")),
+        ("v3_phase2_showcase", include_str!("../../../examples/v3_phase2_showcase.word")),
+        ("wordc_bootstrap", include_str!("../../../selfhost/wordc_bootstrap.word")),
+    ] {
+        let program = mono(src);
+        let mut verifier = Verifier::new(&program);
+        let report = run(&mut verifier);
+        assert!(report.total_functions > 0, "{name}");
+        assert_eq!(verifier.hir_fallbacks(), 0, "{name}");
+    }
+}

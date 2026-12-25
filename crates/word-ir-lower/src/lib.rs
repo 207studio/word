@@ -1,14 +1,16 @@
+mod hir_types;
 pub mod lower;
 mod lower_call;
 mod lower_drop;
 mod lower_ext;
 mod lower_stmt;
 
-pub use lower::{lower_program, LowerOptions};
+pub use lower::{lower_hir_program, lower_program, LowerOptions};
 
 use word_ir::{verify_module, IrModule};
 use word_ir_opt::optimize_module;
 use word_ast::ast::Program;
+use word_hir::HirProgram;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OptLevel {
@@ -23,7 +25,19 @@ pub fn compile_to_ir_with_opt(
     opts: LowerOptions,
     opt_level: OptLevel,
 ) -> Result<IrModule, String> {
-    let mut module = lower_program(program, opts)?;
+    verified(lower_program(program, opts)?, opt_level)
+}
+
+pub fn compile_hir_to_ir_with_opt(
+    hir: &HirProgram,
+    program: &Program,
+    opts: LowerOptions,
+    opt_level: OptLevel,
+) -> Result<IrModule, String> {
+    verified(lower_hir_program(hir, program, opts)?, opt_level)
+}
+
+fn verified(mut module: IrModule, opt_level: OptLevel) -> Result<IrModule, String> {
     verify_module(&module).map_err(|errs| format!("word-ir pre-opt verify failed:\n{}", errs.join("\n")))?;
     if opt_level == OptLevel::Release {
         optimize_module(&mut module);

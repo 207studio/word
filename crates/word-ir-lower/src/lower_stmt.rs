@@ -153,6 +153,24 @@ fn literal_value(expr: &Expr) -> Option<Literal> {
     }
 }
 
+fn deciding_tail(arms: &[MatchArm]) -> Option<&Expr> {
+    arms.iter()
+        .filter_map(|arm| match &arm.body.last()?.kind {
+            StmtKind::Expr(tail) => Some(tail),
+            _ => None,
+        })
+        .find(|tail| !is_numeric_literal(tail) && !is_diverging_call(tail))
+}
+
+fn is_opaque(expr: &Expr) -> bool {
+    let mut base = expr;
+    while let ExprKind::Index(inner, _) = &base.kind {
+        base = inner;
+    }
+    is_array_literal(base)
+        || matches!(&expr.kind, ExprKind::Call { callee, .. } if callee.contains('.'))
+}
+
 fn ends_in_value_if(body: &[Stmt]) -> bool {
     matches!(
         body.last().map(|s| &s.kind),
@@ -285,24 +303,16 @@ impl<'a> FnLowerCtx<'a> {
 
     pub(crate) fn aggregate_type_of(&self, expr: &Expr) -> Option<Type> {
         let ty = match &expr.kind {
-            ExprKind::Var(name) => match self.vars.get(name) {
-                Some(b) => b.ty.clone(),
-                None => {
-                    self.mod_ctx.consts.get_str(name)?;
-                    Type::Slice(Box::new(Type::U8))
-                }
-            },
-            ExprKind::Str(_) => Type::Slice(Box::new(Type::U8)),
-            ExprKind::StructLit { name, .. } => Type::Struct(name.clone()),
             ExprKind::ArrayLit(_)
             | ExprKind::ArrayRepeat(_, _)
             | ExprKind::ArrayRepeatConst(_, _) => Type::Array(Box::new(Type::Infer), 0),
-            ExprKind::EnumVariant { enum_name, .. } => Type::Enum(enum_name.clone()),
-            ExprKind::Call { callee, .. } => self
-                .intrinsic_result_type(expr)
-                .or_else(|| self.mod_ctx.fn_sigs.get(callee).map(|f| f.ret_ty.clone()))
-                .or_else(|| self.infer_expr_type(expr))?,
-            ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _) => self.infer_expr_type(expr)?,
+            ExprKind::Var(_)
+            | ExprKind::Str(_)
+            | ExprKind::StructLit { .. }
+            | ExprKind::EnumVariant { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::FieldAccess(_, _)
+            | ExprKind::Index(_, _) => self.ty_of(expr)?,
             _ => return None,
         };
         let aggregate = match &ty {
@@ -831,36 +841,26 @@ impl<'a> FnLowerCtx<'a> {
         ownership: Ownership,
         ty: &Type,
         value: &Expr,
+        local: Option<Type>,
     ) -> Result<(), String> {
-        let inferred = if *ty != Type::Infer {
-            Some(ty.clone())
-        } else if is_array_literal(value) {
-            Some(self.require_type(value, "lower: cannot infer the type of an array literal")?)
-        } else {
-            self.infer_expr_type(value)
+        let inferred = match local {
+            Some(local) => Some(local),
+            None if *ty != Type::Infer => Some(ty.clone()),
+            None if is_array_literal(value) => Some(
+                self.require_type(value, "lower: cannot infer the type of an array literal")?,
+            ),
+            None => None,
         };
-        let needs_value = *ty == Type::Infer
-            && inferred
-                .as_ref()
-                .is_none_or(|t| t.is_numeric() || *t == Type::Infer);
+        let needs_value = *ty == Type::Infer && inferred.as_ref().is_none_or(Type::is_numeric);
         if needs_value {
             let v = self.lower_scalar_expr(value)?;
-            let eff_ty = match self.val_type(v) {
-                IrType::U8 | IrType::Ptr => Type::I64,
-                IrType::Bool => Type::Bool,
-                IrType::Unit => Type::Unit,
-                IrType::F32 => Type::F32,
-                IrType::F64 => Type::F64,
-                other => ast_int_type(other).ok_or_else(|| {
-                    format!("lower: cannot infer the type of 'let {}'", name)
-                })?,
-            };
-            if inferred.is_none() && self.val_type(v) == IrType::Ptr {
+            let Some(eff_ty) = inferred else {
                 return Err(format!(
                     "lower: cannot infer the type of 'let {}'; annotate it",
                     name
                 ));
-            }
+            };
+            self.check_hir_agreement(name, v, &eff_ty)?;
             let slot = self.alloc_slot(8, 8);
             let addr = self.emit_slot_addr(slot);
             self.emit_store(addr, 0, v, mem_width_of(&eff_ty));
@@ -1156,7 +1156,7 @@ impl<'a> FnLowerCtx<'a> {
                 return self.lower_os_result_call_into(addr, callee, args);
             }
         }
-        let ty = self.infer_expr_type(expr);
+        let ty = self.ty_of(expr);
         if let Some(ty) = ty.as_ref() {
             if self.mod_ctx.drops.needs_drop(ty) {
                 if matches!(
@@ -1172,16 +1172,20 @@ impl<'a> FnLowerCtx<'a> {
                 return self.emit_drop(addr, ty);
             }
         }
-        if let ExprKind::Call { callee, args, .. } = &expr.kind {
-            if let Some(ret) = self.mod_ctx.fn_sigs.get(callee).map(|f| f.ret_ty.clone()) {
-                if !self.mod_ctx.externs.contains_key(callee) {
+        if matches!(expr.kind, ExprKind::Call { .. }) {
+            if let Some(ret) = self
+                .mod_ctx
+                .callee(self.types, expr)
+                .map(|f| f.ret_ty.clone())
+            {
+                if self.mod_ctx.extern_callee(self.types, expr).is_none() {
                     if self.mod_ctx.layouts.is_aggregate_type(&ret) {
                         let slot = self.alloc_slot_for_type(&ret)?;
                         let addr = self.emit_slot_addr(slot);
-                        self.lower_user_call(callee, args, Some(addr))?;
+                        self.lower_user_call(expr, Some(addr))?;
                         return Ok(());
                     } else if matches!(ret, Type::Slice(_) | Type::Unit) {
-                        self.lower_user_call(callee, args, None)?;
+                        self.lower_user_call(expr, None)?;
                         return Ok(());
                     }
                 }
@@ -1209,7 +1213,7 @@ impl<'a> FnLowerCtx<'a> {
                 ty,
                 value,
                 ..
-            } => self.lower_let(name, *ownership, ty, value),
+            } => self.lower_let(name, *ownership, ty, value, self.types.local_ty(stmt)),
             StmtKind::LetMatch {
                 name,
                 ty,
@@ -1223,15 +1227,23 @@ impl<'a> FnLowerCtx<'a> {
                         name
                     ));
                 }
-                let eff_ty = self.infer_let_match_type(ty, arms);
-                if eff_ty == Type::Infer {
+                let untyped = *ty == Type::Infer
+                    && deciding_tail(arms).is_some_and(|t| is_opaque(t) && self.ty_of(t).is_none());
+                let eff_ty = self.types.local_ty(stmt).unwrap_or_else(|| ty.clone());
+                if untyped || eff_ty == Type::Infer {
+                    if !untyped {
+                        let slot = self.alloc_slot(8, 8);
+                        let hir_arms = self.types.arms(stmt)?;
+                        self.lower_match(scrutinee, (arms, hir_arms), Some((slot, &Type::I64)))?;
+                    }
                     return Err(format!(
                         "lower: E_TYPE_MISMATCH: annotate the type of 'let {}': a match arm has no single type",
                         name
                     ));
                 }
                 let target_slot = self.alloc_slot_for_type(&eff_ty)?;
-                self.lower_match(scrutinee, arms, Some((target_slot, &eff_ty)))?;
+                let hir_arms = self.types.arms(stmt)?;
+                self.lower_match(scrutinee, (arms, hir_arms), Some((target_slot, &eff_ty)))?;
                 let mut binding = Binding::new(Place::Slot(target_slot), eff_ty.clone(), false);
                 if !self.cur_terminated && self.mod_ctx.drops.needs_drop(&eff_ty) {
                     binding.drop =
@@ -1256,7 +1268,10 @@ impl<'a> FnLowerCtx<'a> {
                 then_body,
                 else_body,
             } => self.lower_if(cond, then_body, else_body),
-            StmtKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, None),
+            StmtKind::Match { scrutinee, arms } => {
+                let hir_arms = self.types.arms(stmt)?;
+                self.lower_match(scrutinee, (arms, hir_arms), None)
+            }
             StmtKind::While { cond, body, .. } => self.lower_while(cond, body),
             StmtKind::Break => {
                 let (exit_bb, depth) = *self

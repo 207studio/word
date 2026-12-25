@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use word_ast::ast::*;
+use word_hir::{DefId, HirProgram};
 
 use word_ir::ir::{
     BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrExtern, IrFunc, IrModule, IrParam,
@@ -8,11 +9,11 @@ use word_ir::ir::{
 };
 use word_ir::layout::{
     build_enum_map, build_scalar_enum_map, eval_program_consts, flatten_field_access,
-    infer_effective_let_match_type, infer_expr_type_with_env, ir_type_of, is_numeric_literal,
-    join_element_types, mem_width_of, validate_program_ast, ConstEnv, TypeLayouts,
+    ir_type_of, mem_width_of, validate_program_ast, ConstEnv, TypeLayouts,
 };
+use crate::hir_types::{BodyTypes, Callees, HirBodies};
 use crate::lower_call::{c_symbol, is_c_scalar, scalar_by_ref};
-use crate::lower_drop::{check_supported_type, drop_fn_name, lower_drop_fn};
+use crate::lower_drop::{check_supported_type, drop_decl_matches, drop_fn_name, lower_drop_fn};
 use crate::lower_ext::{
     check_projection_positions, fn_ret_ty, lower_trampoline, thread_fn_name,
 };
@@ -25,7 +26,15 @@ pub struct LowerOptions {
 /// Lowers a program to IR, monomorphizing it first if it still has generics.
 pub fn lower_program(program: &Program, opts: LowerOptions) -> Result<IrModule, String> {
     let mono = word_mono::monomorphize_program(program)?;
-    let program = &mono;
+    let hir = word_hir::build_hir(&mono);
+    lower_hir_program(&hir, &mono, opts)
+}
+
+pub fn lower_hir_program(
+    hir: &HirProgram,
+    program: &Program,
+    opts: LowerOptions,
+) -> Result<IrModule, String> {
     validate_program_ast(program)?;
     let layouts = TypeLayouts::build(program)?;
     let mut enums = build_enum_map(program);
@@ -38,23 +47,11 @@ pub fn lower_program(program: &Program, opts: LowerOptions) -> Result<IrModule, 
     let scalar_enums = build_scalar_enum_map(program);
     let consts = eval_program_consts(program, &scalar_enums)?;
     let drops = DropInfo::new(program);
+    let bodies = HirBodies::new(hir, program)?;
 
     let own = collect_reachable_fns(program, &layouts, opts, &[]);
     let drop_bodies: Vec<&[Stmt]> = program.drops.iter().map(|d| d.body.as_slice()).collect();
     let reachable = collect_reachable_fns(program, &layouts, opts, &drop_bodies);
-
-    let mut fn_sigs: BTreeMap<String, FnDecl> = BTreeMap::new();
-    for f in &program.functions {
-        fn_sigs.insert(f.name.clone(), f.clone());
-    }
-    let mut externs: BTreeMap<String, ExternFnDecl> = BTreeMap::new();
-    for e in &program.extern_fns {
-        if fn_sigs.contains_key(&e.name) {
-            continue;
-        }
-        fn_sigs.insert(e.name.clone(), extern_signature(e));
-        externs.insert(e.name.clone(), e.clone());
-    }
 
     let mut fn_index: BTreeMap<String, FuncId> = BTreeMap::new();
     for (idx, f) in reachable.iter().enumerate() {
@@ -84,15 +81,14 @@ pub fn lower_program(program: &Program, opts: LowerOptions) -> Result<IrModule, 
         layouts,
         consts,
         enums,
-        fn_sigs,
         fn_index,
         strings: Vec::new(),
         string_map: BTreeMap::new(),
         used_intrinsics: BTreeSet::new(),
         drops,
         drop_fns,
-        externs,
         ir_externs: BTreeMap::new(),
+        callees: Callees::new(hir, program),
     };
 
     for s in &program.structs {
@@ -108,19 +104,33 @@ pub fn lower_program(program: &Program, opts: LowerOptions) -> Result<IrModule, 
 
     mod_ctx.trampoline_base = (reachable.len() + drop_types.len()) as u32;
     let mut functions = Vec::with_capacity(reachable.len() + drop_types.len());
+    let body_of: BTreeMap<*const FnDecl, &BodyTypes> = program
+        .functions
+        .iter()
+        .map(std::ptr::from_ref)
+        .zip(&bodies.functions)
+        .collect();
     for (idx, f) in reachable.iter().enumerate() {
-        let ir_fn = lower_function(FuncId(idx as u32), f, &mut mod_ctx)?;
+        let types = body_of[&std::ptr::from_ref(*f)];
+        let ir_fn = lower_function(FuncId(idx as u32), f, types, &mut mod_ctx)?;
         functions.push(ir_fn);
     }
     for (i, (ty, crate_name)) in drop_types.iter().enumerate() {
         let id = FuncId((reachable.len() + i) as u32);
-        functions.push(lower_drop_fn(id, ty, crate_name, &mut mod_ctx)?);
+        let body = program
+            .drops
+            .iter()
+            .zip(&bodies.drops)
+            .find(|(d, _)| drop_decl_matches(d, ty));
+        functions.push(lower_drop_fn(id, ty, crate_name, body, &bodies.glue, &mut mod_ctx)?);
     }
 
     for (i, target) in mod_ctx.trampolines.clone().iter().enumerate() {
         let id = FuncId(mod_ctx.trampoline_base + i as u32);
-        mod_ctx.fn_index.insert(thread_fn_name(target), id);
-        functions.push(lower_trampoline(id, target, &mut mod_ctx)?);
+        let name = mod_ctx.function(*target).map(|f| thread_fn_name(&f.name));
+        let name = name.ok_or_else(|| "lower: unknown thread function".to_string())?;
+        mod_ctx.fn_index.insert(name, id);
+        functions.push(lower_trampoline(id, *target, &bodies.glue, &mut mod_ctx)?);
     }
 
     let own_names: BTreeSet<&str> = own.iter().map(|f| f.name.as_str()).collect();
@@ -140,30 +150,6 @@ pub fn lower_program(program: &Program, opts: LowerOptions) -> Result<IrModule, 
         used_intrinsics,
         externs,
     })
-}
-
-fn extern_signature(e: &ExternFnDecl) -> FnDecl {
-    FnDecl {
-        is_pub: e.is_pub,
-        crate_name: e.crate_name.clone(),
-        name: e.name.clone(),
-        params: e.params.clone(),
-        ret_ty: e.ret_ty.clone(),
-        ret_ownership: Ownership::Copy,
-        ret_refinement: None,
-        effects: e.effects.clone(),
-        requires: Vec::new(),
-        ensures: Vec::new(),
-        decreases: None,
-        body: Vec::new(),
-        type_params: Vec::new(),
-        type_bounds: Vec::new(),
-        mono_origin: None,
-        method_of: None,
-        method_name: None,
-        is_extern_c: true,
-        span: e.span,
-    }
 }
 
 fn collect_uses(
@@ -423,25 +409,24 @@ pub(crate) struct ModuleLowerCtx {
     pub(crate) layouts: TypeLayouts,
     pub(crate) consts: ConstEnv,
     pub(crate) enums: BTreeMap<String, BTreeMap<String, i64>>,
-    pub(crate) fn_sigs: BTreeMap<String, FnDecl>,
     pub(crate) fn_index: BTreeMap<String, FuncId>,
     strings: Vec<String>,
     string_map: BTreeMap<String, StrId>,
     used_intrinsics: BTreeSet<IntrinsicKind>,
     pub(crate) drops: DropInfo,
     pub(crate) drop_fns: BTreeMap<String, FuncId>,
-    pub(crate) externs: BTreeMap<String, ExternFnDecl>,
     pub(crate) ir_externs: BTreeMap<String, IrExtern>,
-    trampolines: Vec<String>,
+    trampolines: Vec<DefId>,
+    pub(crate) callees: Callees,
     trampoline_base: u32,
 }
 
 impl ModuleLowerCtx {
-    pub(crate) fn trampoline_id(&mut self, target: &str) -> FuncId {
-        let i = match self.trampolines.iter().position(|t| t == target) {
+    pub(crate) fn trampoline_id(&mut self, target: DefId) -> FuncId {
+        let i = match self.trampolines.iter().position(|t| *t == target) {
             Some(i) => i,
             None => {
-                self.trampolines.push(target.to_string());
+                self.trampolines.push(target);
                 self.trampolines.len() - 1
             }
         };
@@ -497,6 +482,7 @@ pub(crate) struct Droppable {
 
 pub(crate) struct FnLowerCtx<'a> {
     pub(crate) mod_ctx: &'a mut ModuleLowerCtx,
+    pub(crate) types: &'a BodyTypes<'a>,
     pub(crate) ret_ast_ty: Type,
     pub(crate) ret_ty: IrRetTy,
     pub(crate) params: Vec<IrParam>,
@@ -584,7 +570,12 @@ fn layouts_conflict(from: &Type, to: &Type) -> bool {
     }
 }
 
-fn lower_function(id: FuncId, f: &FnDecl, mod_ctx: &mut ModuleLowerCtx) -> Result<IrFunc, String> {
+fn lower_function(
+    id: FuncId,
+    f: &FnDecl,
+    types: &BodyTypes,
+    mod_ctx: &mut ModuleLowerCtx,
+) -> Result<IrFunc, String> {
     let ret_ty = fn_ret_ty(&mod_ctx.layouts, f)?;
     let projection = f.ret_ownership != Ownership::Copy;
     if projection && f.is_extern_c {
@@ -593,7 +584,7 @@ fn lower_function(id: FuncId, f: &FnDecl, mod_ctx: &mut ModuleLowerCtx) -> Resul
             f.name
         ));
     }
-    check_projection_positions(mod_ctx, &f.body, projection)?;
+    check_projection_positions(mod_ctx, types, &f.body, projection)?;
     check_supported_type(mod_ctx, &f.ret_ty)?;
     if f.is_extern_c
         && !(f.ret_ty == Type::Unit
@@ -604,7 +595,7 @@ fn lower_function(id: FuncId, f: &FnDecl, mod_ctx: &mut ModuleLowerCtx) -> Resul
             f.name
         ));
     }
-    let mut ctx = FnLowerCtx::new(mod_ctx, f.ret_ty.clone(), ret_ty);
+    let mut ctx = FnLowerCtx::new(mod_ctx, types, f.ret_ty.clone(), ret_ty);
     ctx.ret_ownership = f.ret_ownership;
     ctx.push_scope();
     for p in &f.params {
@@ -623,6 +614,7 @@ fn lower_function(id: FuncId, f: &FnDecl, mod_ctx: &mut ModuleLowerCtx) -> Resul
         ctx.emit_scope_drops(0)?;
         ctx.emit_return(None, None);
     }
+    types.check_mirrored()?;
 
     Ok(ctx.finish(
         id,
@@ -634,7 +626,12 @@ fn lower_function(id: FuncId, f: &FnDecl, mod_ctx: &mut ModuleLowerCtx) -> Resul
 }
 
 impl<'a> FnLowerCtx<'a> {
-    pub(crate) fn new(mod_ctx: &'a mut ModuleLowerCtx, ret_ast_ty: Type, ret_ty: IrRetTy) -> Self {
+    pub(crate) fn new(
+        mod_ctx: &'a mut ModuleLowerCtx,
+        types: &'a BodyTypes<'a>,
+        ret_ast_ty: Type,
+        ret_ty: IrRetTy,
+    ) -> Self {
         let entry_bb = BasicBlock {
             id: BlockId(0),
             params: Vec::new(),
@@ -643,6 +640,7 @@ impl<'a> FnLowerCtx<'a> {
         };
         Self {
             mod_ctx,
+            types,
             ret_ast_ty,
             ret_ty,
             params: Vec::new(),
@@ -988,13 +986,6 @@ impl<'a> FnLowerCtx<'a> {
         })
     }
 
-    fn var_types_map(&self) -> BTreeMap<String, Type> {
-        self.vars
-            .iter()
-            .map(|(k, v)| (k.clone(), v.ty.clone()))
-            .collect()
-    }
-
     fn expect_slice_type(&self, ty: &Type, expr: &Expr) -> Result<(), String> {
         if matches!(ty, Type::Slice(_)) {
             return Ok(());
@@ -1017,7 +1008,7 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     fn slice_elem_of(&self, expr: &Expr, callee: &str) -> Result<Type, String> {
-        match self.infer_expr_type(expr) {
+        match self.ty_of(expr) {
             Some(Type::Slice(e)) => Ok(*e),
             _ => Err(format!("lower: {} expects a Slice", callee)),
         }
@@ -1044,84 +1035,8 @@ impl<'a> FnLowerCtx<'a> {
         }
     }
 
-    pub(crate) fn infer_expr_type(&self, expr: &Expr) -> Option<Type> {
-        if let Some(ty) = self.intrinsic_result_type(expr) {
-            return Some(ty);
-        }
-        match &expr.kind {
-            ExprKind::FieldAccess(_, _) => {
-                let (root, fields) = flatten_field_access(expr);
-                let root_ty = self.infer_expr_type(root)?;
-                return self
-                    .mod_ctx
-                    .layouts
-                    .resolve_field_chain(&root_ty, &fields)
-                    .ok()
-                    .map(|(_, ty)| ty);
-            }
-            ExprKind::Index(arr, _) => {
-                return match self.infer_expr_type(arr)? {
-                    Type::Array(elem, _) | Type::Slice(elem) => Some(*elem),
-                    _ => None,
-                };
-            }
-            ExprKind::ArrayLit(elems) => return self.array_literal_type(elems, elems.len()),
-            ExprKind::ArrayRepeat(value, n) => {
-                return self.array_literal_type(std::slice::from_ref(&**value), *n);
-            }
-            ExprKind::Var(name) if self.vars.contains_key(name) => {
-                return self.vars.get(name).map(|b| b.ty.clone());
-            }
-            ExprKind::Var(_) => return self.infer_without_vars(expr),
-            _ if is_numeric_literal(expr) => return self.infer_without_vars(expr),
-            _ => {}
-        }
-        if let ExprKind::Call { callee, args, .. } = &expr.kind {
-            match callee.as_str() {
-                "slice.subslice" => {
-                    return args.first().and_then(|a| self.infer_expr_type(a));
-                }
-                "slice.get" => {
-                    return match args.first().and_then(|a| self.infer_expr_type(a)) {
-                        Some(Type::Slice(elem)) => Some(*elem),
-                        _ => None,
-                    };
-                }
-                "slice.set" | "mem.free" | "hw.out" => return Some(Type::Unit),
-                "clock.now_ns" | "os.argc" | "mem.alloc" | "hw.in" | "io.write_str"
-                | "io.write_slice" | "io.write" | "io.print" | "io.println" | "io.print_i64" => {
-                    return Some(Type::I64);
-                }
-                _ => {}
-            }
-        }
-        let var_tys = self.var_types_map();
-        infer_expr_type_with_env(
-            expr,
-            &self.mod_ctx.fn_sigs,
-            &var_tys,
-            &self.mod_ctx.layouts,
-            &self.mod_ctx.consts,
-        )
-    }
-
-    fn infer_without_vars(&self, expr: &Expr) -> Option<Type> {
-        infer_expr_type_with_env(
-            expr,
-            &self.mod_ctx.fn_sigs,
-            &BTreeMap::new(),
-            &self.mod_ctx.layouts,
-            &self.mod_ctx.consts,
-        )
-    }
-
-    fn array_literal_type(&self, elems: &[Expr], len: usize) -> Option<Type> {
-        let elem = join_element_types(elems.iter().map(|e| (e, self.infer_expr_type(e))))?;
-        Some(Type::Array(Box::new(elem), len))
-    }
-
     pub(crate) fn require_type(&self, expr: &Expr, otherwise: &str) -> Result<Type, String> {
-        self.infer_expr_type(expr)
+        self.ty_of(expr)
             .ok_or_else(|| match untyped_array_in(expr) {
                 Some(array) => format!(
                     "lower: E_TYPE_MISMATCH: the elements of '{}' have no common type; annotate it or convert them with `as`",
@@ -1135,7 +1050,7 @@ impl<'a> FnLowerCtx<'a> {
         if !matches!(expected, Type::Array(_, _)) || is_array_literal(value) {
             return Ok(());
         }
-        match self.infer_expr_type(value) {
+        match self.ty_of(value) {
             Some(found) if layouts_conflict(&found, expected) => Err(format!(
                 "lower: E_TYPE_MISMATCH: '{}' is `{}`, expected `{}`",
                 value.to_source(),
@@ -1144,29 +1059,6 @@ impl<'a> FnLowerCtx<'a> {
             )),
             _ => Ok(()),
         }
-    }
-
-    pub(crate) fn infer_let_match_type(&self, declared_ty: &Type, arms: &[MatchArm]) -> Type {
-        if *declared_ty == Type::Infer {
-            let intrinsic = arms.iter().find_map(|arm| match &arm.body.last()?.kind {
-                StmtKind::Expr(e) => self
-                    .intrinsic_result_type(e)
-                    .filter(|t| *t != Type::Unit),
-                _ => None,
-            });
-            if let Some(ty) = intrinsic {
-                return ty;
-            }
-        }
-        let var_tys = self.var_types_map();
-        infer_effective_let_match_type(
-            declared_ty,
-            arms,
-            &self.mod_ctx.fn_sigs,
-            &var_tys,
-            &self.mod_ctx.layouts,
-            &self.mod_ctx.consts,
-        )
     }
 
     pub(crate) fn var_addr(&mut self, name: &str) -> Result<ValueId, String> {
@@ -1254,8 +1146,8 @@ impl<'a> FnLowerCtx<'a> {
                         "lower: unresolved ArrayRepeatConst length constant '{}'",
                         name
                     )),
-                    ExprKind::Call { callee, args, .. } if self.is_user_sret_callee(callee) => {
-                        self.lower_user_call(callee, args, Some(dest_addr))?;
+                    ExprKind::Call { .. } if self.sret_type(value).is_some() => {
+                        self.lower_user_call(value, Some(dest_addr))?;
                         Ok(())
                     }
                     _ => {
@@ -1283,11 +1175,8 @@ impl<'a> FnLowerCtx<'a> {
                     .cloned()
                     .ok_or_else(|| format!("lower: unknown struct '{}'", sname))?;
                 let decl = self
-                    .mod_ctx
-                    .layouts
-                    .struct_decls
-                    .get(sname)
-                    .cloned()
+                    .types
+                    .struct_decl(sname)
                     .ok_or_else(|| format!("lower: unknown struct '{}'", sname))?;
                 match &value.kind {
                     ExprKind::StructLit { fields, .. } => {
@@ -1322,8 +1211,8 @@ impl<'a> FnLowerCtx<'a> {
                         }
                         Ok(())
                     }
-                    ExprKind::Call { callee, args, .. } if self.is_user_sret_callee(callee) => {
-                        self.lower_user_call(callee, args, Some(dest_addr))?;
+                    ExprKind::Call { .. } if self.sret_type(value).is_some() => {
+                        self.lower_user_call(value, Some(dest_addr))?;
                         Ok(())
                     }
                     _ => {
@@ -1377,8 +1266,8 @@ impl<'a> FnLowerCtx<'a> {
                     ExprKind::Call { callee, args, .. } if self.is_os_result_call(callee) => {
                         self.lower_os_result_call_into(dest_addr, callee, args)
                     }
-                    ExprKind::Call { callee, args, .. } if self.is_user_sret_callee(callee) => {
-                        self.lower_user_call(callee, args, Some(dest_addr))?;
+                    ExprKind::Call { .. } if self.sret_type(value).is_some() => {
+                        self.lower_user_call(value, Some(dest_addr))?;
                         Ok(())
                     }
                     _ => {
@@ -1523,10 +1412,10 @@ impl<'a> FnLowerCtx<'a> {
         self.switch_to(exit_bb);
     }
 
-    fn is_user_sret_callee(&self, callee: &str) -> bool {
-        self.mod_ctx.fn_sigs.get(callee).is_some_and(|f| {
-            f.ret_ownership == Ownership::Copy && self.mod_ctx.layouts.is_aggregate_type(&f.ret_ty)
-        })
+    fn sret_type(&self, call: &Expr) -> Option<Type> {
+        let f = self.mod_ctx.callee(self.types, call)?;
+        (f.ret_ownership == Ownership::Copy && self.mod_ctx.layouts.is_aggregate_type(&f.ret_ty))
+            .then(|| f.ret_ty.clone())
     }
 
     pub(crate) fn is_os_result_call(&self, callee: &str) -> bool {
@@ -1703,11 +1592,11 @@ impl<'a> FnLowerCtx<'a> {
                 self.lower_os_result_call_into(addr, callee, args)?;
                 Ok(addr)
             }
-            ExprKind::Call { callee, .. } if self.is_ext_call(callee) => {
+            ExprKind::Call { callee, .. } if self.is_ext_call(expr, callee) => {
                 self.lower_value(expr)
             }
             ExprKind::Call { callee, args, .. } if callee == "slice.get" && args.len() == 2 => {
-                let elem_ty = match self.infer_expr_type(&args[0]) {
+                let elem_ty = match self.ty_of(&args[0]) {
                     Some(Type::Slice(e)) => *e,
                     _ => return Err("lower: slice.get expects a Slice".to_string()),
                 };
@@ -1716,16 +1605,17 @@ impl<'a> FnLowerCtx<'a> {
                 let idx_val = self.lower_i64(&args[1])?;
                 Ok(self.offset_ptr_scaled(s_ptr, idx_val, esize))
             }
-            ExprKind::Call { callee, args, .. } if !self.mod_ctx.externs.contains_key(callee) => {
+            ExprKind::Call { callee, .. }
+                if self.mod_ctx.extern_callee(self.types, expr).is_none() =>
+            {
                 let ret_ty = self
                     .mod_ctx
-                    .fn_sigs
-                    .get(callee)
+                    .callee(self.types, expr)
                     .map(|f| f.ret_ty.clone())
                     .ok_or_else(|| format!("lower: unknown aggregate callee '{}'", callee))?;
                 let slot = self.alloc_slot_for_type(&ret_ty)?;
                 let addr = self.emit_slot_addr(slot);
-                self.lower_user_call(callee, args, Some(addr))?;
+                self.lower_user_call(expr, Some(addr))?;
                 Ok(addr)
             }
             _ => self.lower_value(expr),
@@ -1866,7 +1756,7 @@ impl<'a> FnLowerCtx<'a> {
                     Ok((ptr_opt.unwrap(), len_opt.unwrap()))
                 }
                 _ => {
-                    let (dst, dst_len) = self.lower_user_call(callee, args, None)?;
+                    let (dst, dst_len) = self.lower_user_call(expr, None)?;
                     match (dst, dst_len) {
                         (Some(p), Some(l)) => Ok((p, l)),
                         _ => Err(format!("lower: call '{}' does not return a Slice", callee)),
@@ -1886,8 +1776,8 @@ impl<'a> FnLowerCtx<'a> {
         callee: &str,
         args: &[Expr],
     ) -> Result<ValueId, String> {
-        if self.mod_ctx.externs.contains_key(callee) {
-            return self.lower_extern_call(callee, args);
+        if self.mod_ctx.extern_callee(self.types, full_expr).is_some() {
+            return self.lower_extern_call(full_expr);
         }
         if let Some(value) = self.lower_ext_call(full_expr, callee, args)? {
             return Ok(value);
@@ -1967,7 +1857,7 @@ impl<'a> FnLowerCtx<'a> {
                 if let Some(s) = self.resolve_str_literal(&args[0]) {
                     return Ok(self.emit_str_ptr(&s));
                 }
-                if matches!(self.infer_expr_type(&args[0]), Some(Type::Slice(_))) {
+                if matches!(self.ty_of(&args[0]), Some(Type::Slice(_))) {
                     let (ptr, _) = self.lower_slice_expr(&args[0])?;
                     return Ok(ptr);
                 }
@@ -1977,7 +1867,7 @@ impl<'a> FnLowerCtx<'a> {
                 if let Some(s) = self.resolve_str_literal(&args[0]) {
                     return Ok(self.emit_const_int(s.len() as i64, IrType::I64));
                 }
-                if matches!(self.infer_expr_type(&args[0]), Some(Type::Slice(_))) {
+                if matches!(self.ty_of(&args[0]), Some(Type::Slice(_))) {
                     let (_, len) = self.lower_slice_expr(&args[0])?;
                     return Ok(len);
                 }
@@ -2323,14 +2213,13 @@ impl<'a> FnLowerCtx<'a> {
             _ => {}
         }
 
-        if self.is_user_sret_callee(callee) {
-            let ret_ty = self.mod_ctx.fn_sigs[callee].ret_ty.clone();
+        if let Some(ret_ty) = self.sret_type(full_expr) {
             let slot = self.alloc_slot_for_type(&ret_ty)?;
             let addr = self.emit_slot_addr(slot);
-            self.lower_user_call(callee, args, Some(addr))?;
+            self.lower_user_call(full_expr, Some(addr))?;
             Ok(addr)
         } else {
-            let (dst, _) = self.lower_user_call(callee, args, None)?;
+            let (dst, _) = self.lower_user_call(full_expr, None)?;
             match dst {
                 Some(v) => Ok(v),
                 None => Ok(self.emit_const_int(0, IrType::Unit)),
@@ -2340,7 +2229,7 @@ impl<'a> FnLowerCtx<'a> {
 
     fn is_string_or_slice_expr(&self, expr: &Expr) -> bool {
         self.resolve_str_literal(expr).is_some()
-            || matches!(self.infer_expr_type(expr), Some(Type::Slice(_)))
+            || matches!(self.ty_of(expr), Some(Type::Slice(_)))
     }
 
 }

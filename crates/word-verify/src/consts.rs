@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::ops::{Add, Div, Mul, Sub};
 use word_ast::ast::*;
+use word_hir::{canonical_key, DefKind};
 use crate::state::{ConstEvalMark, ConstVal};
 use crate::{Owner, Verifier, MAX_SLICE_LEN};
 
@@ -15,10 +16,8 @@ impl<'a> Verifier<'a> {
 
         let mut decl_map: BTreeMap<String, &'a ConstDecl> = BTreeMap::new();
         for c in &self.program.consts {
-            decl_map.insert(c.name.clone(), c);
-            if !c.crate_name.is_empty() {
-                decl_map.insert(format!("{}::{}", c.crate_name, c.name), c);
-            }
+            decl_map.insert(canonical_key(&c.crate_name, &c.name), c);
+            decl_map.entry(c.name.clone()).or_insert(c);
         }
 
         let mut marks: BTreeMap<String, ConstEvalMark> = BTreeMap::new();
@@ -29,8 +28,8 @@ impl<'a> Verifier<'a> {
             while let Some(cur) = stack.pop() {
                 match &cur.kind {
                     ExprKind::Var(n) => {
-                        if decl_map.contains_key(n) {
-                            deps.push(n.clone());
+                        if let Some(dep) = decl_map.get(&self.const_slot(&c.crate_name, n)) {
+                            deps.push(canonical_key(&dep.crate_name, &dep.name));
                         }
                     }
                     ExprKind::UnOp(_, x)
@@ -50,16 +49,17 @@ impl<'a> Verifier<'a> {
                     _ => {}
                 }
             }
-            deps_map.insert(c.name.clone(), deps);
+            deps_map.insert(canonical_key(&c.crate_name, &c.name), deps);
         }
         let mut topo_state: BTreeMap<String, u8> = BTreeMap::new();
         let mut order: Vec<String> = Vec::with_capacity(self.program.consts.len());
         for c in &self.program.consts {
-            if topo_state.contains_key(&c.name) {
+            let root = canonical_key(&c.crate_name, &c.name);
+            if topo_state.contains_key(&root) {
                 continue;
             }
-            let mut stack: Vec<(String, usize)> = vec![(c.name.clone(), 0)];
-            topo_state.insert(c.name.clone(), 1);
+            topo_state.insert(root.clone(), 1);
+            let mut stack: Vec<(String, usize)> = vec![(root, 0)];
             while let Some((cur, idx)) = stack.last_mut() {
                 let next_dep = deps_map.get(cur).and_then(|ds| ds.get(*idx)).cloned();
                 if let Some(dep) = next_dep {
@@ -84,6 +84,7 @@ impl<'a> Verifier<'a> {
         for c in &self.program.consts {
             let _ = self.eval_const_decl(c, &decl_map, &mut marks);
         }
+        self.check_const_agreement();
 
         // Resolve NamedArray field types inside structs now that const_env is populated.
         let struct_keys: Vec<String> = self.structs.keys().cloned().collect();
@@ -91,7 +92,8 @@ impl<'a> Verifier<'a> {
             if let Some(fields) = self.structs.get(&skey).cloned() {
                 let mut resolved_fields = Vec::with_capacity(fields.len());
                 for (fname, fty, def) in fields {
-                    let rty = self.resolve_type(&fty, "<struct>", "", &Span::new(0, 0));
+                    let owner = skey.rsplit_once("::").map_or("", |(crate_name, _)| crate_name);
+                    let rty = self.resolve_type(&fty, "<struct>", owner, &Span::new(0, 0));
                     resolved_fields.push((fname, rty, def));
                 }
                 self.structs.insert(skey, resolved_fields);
@@ -105,7 +107,7 @@ impl<'a> Verifier<'a> {
         decl_map: &BTreeMap<String, &'a ConstDecl>,
         marks: &mut BTreeMap<String, ConstEvalMark>,
     ) -> Option<ConstVal> {
-        let key = c.name.clone();
+        let key = canonical_key(&c.crate_name, &c.name);
         if let Some(&v) = self.const_env.get(&key) {
             return Some(v);
         }
@@ -168,8 +170,7 @@ impl<'a> Verifier<'a> {
                         .map(|ds| ds.iter().any(|d| *d as i128 == n))
                         .unwrap_or(false);
                     if valid {
-                        self.const_env.insert(c.name.clone(), v);
-                        self.const_types.insert(c.name.clone(), c.ty.clone());
+                        self.define_const(c, v, c.ty.clone());
                         Some(v)
                     } else {
                         self.emit_diag(
@@ -287,10 +288,11 @@ impl<'a> Verifier<'a> {
                 }
             }
             ExprKind::Var(name) => {
-                if let Some(&v) = self.const_env.get(name) {
+                let slot = self.const_slot(&owner.crate_name, name);
+                if let Some(&v) = self.const_env.get(&slot) {
                     return Some(v);
                 }
-                if let Some(&dep_decl) = decl_map.get(name) {
+                if let Some(&dep_decl) = decl_map.get(&slot) {
                     self.eval_const_decl(dep_decl, decl_map, marks)
                 } else {
                     self.emit_diag(
@@ -642,9 +644,17 @@ impl<'a> Verifier<'a> {
             }
             Type::NamedArray(elem, const_name) => {
                 let re = self.resolve_type(elem, fn_name, crate_hint, span);
-                match self.const_env.get(const_name) {
-                    Some(ConstVal::Int(n)) if *n >= 0 && *n <= MAX_SLICE_LEN => {
-                        Type::Array(Box::new(re), *n as usize)
+                let found = self.const_value(crate_hint, const_name);
+                if let Some(ConstVal::Int(n)) = found {
+                    if self.view.program.consts.get_i128(crate_hint, const_name) != Some(n) {
+                        let owner = Owner { function: fn_name, crate_hint };
+                        self.report_hir_disagreement(owner, span, format!("array length `{}`", const_name));
+                        return Type::NamedArray(Box::new(re), const_name.clone());
+                    }
+                }
+                match found {
+                    Some(ConstVal::Int(n)) if (0..=MAX_SLICE_LEN).contains(&n) => {
+                        Type::Array(Box::new(re), n as usize)
                     }
                     Some(ConstVal::Int(n)) => {
                         self.emit_diag(
@@ -675,13 +685,26 @@ impl<'a> Verifier<'a> {
     }
 
     fn define_const(&mut self, c: &ConstDecl, v: ConstVal, ty: Type) {
-        self.const_env.insert(c.name.clone(), v);
-        self.const_types.insert(c.name.clone(), ty.clone());
-        if !c.crate_name.is_empty() {
-            let qual = format!("{}::{}", c.crate_name, c.name);
-            self.const_env.insert(qual.clone(), v);
-            self.const_types.insert(qual, ty);
+        let key = canonical_key(&c.crate_name, &c.name);
+        let shadowed = key != c.name && self.program.consts.iter().any(|o| o.crate_name.is_empty() && o.name == c.name);
+        if key != c.name && !shadowed {
+            self.const_env.insert(c.name.clone(), v);
+            self.const_types.insert(c.name.clone(), ty.clone());
         }
+        self.const_env.insert(key.clone(), v);
+        self.const_types.insert(key, ty);
+    }
+
+    pub(crate) fn const_slot(&self, crate_name: &str, name: &str) -> String {
+        let defs = &self.view.program.defs;
+        defs.lookup(DefKind::Const, crate_name, name).map_or_else(
+            || name.to_string(),
+            |id| canonical_key(&defs.get(id).crate_name, &defs.get(id).name),
+        )
+    }
+
+    pub(crate) fn const_value(&self, crate_name: &str, name: &str) -> Option<ConstVal> {
+        self.const_env.get(&self.const_slot(crate_name, name)).copied()
     }
 }
 

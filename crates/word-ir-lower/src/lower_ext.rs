@@ -1,4 +1,5 @@
 use word_ast::ast::*;
+use word_hir::DefId;
 
 use word_ir::ir::{
     FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, Terminator,
@@ -6,6 +7,7 @@ use word_ir::ir::{
 };
 use word_ir::layout::{flatten_field_access, ir_type_of, mem_width_of, TypeLayouts};
 
+use crate::hir_types::BodyTypes;
 use crate::lower::{ir_ret_ty, FnLowerCtx, ModuleLowerCtx, Place};
 use crate::lower_call::scalar_by_ref;
 
@@ -49,20 +51,22 @@ pub(crate) fn is_diverging_call(expr: &Expr) -> bool {
     matches!(&expr.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit")
 }
 
+fn is_mem_place(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Call { callee, .. } if callee == "mem.place")
+}
+
 impl ModuleLowerCtx {
-    pub(crate) fn is_projection(&self, callee: &str) -> bool {
-        callee == "mem.place"
+    pub(crate) fn is_projection(&self, types: &BodyTypes, call: &Expr) -> bool {
+        is_mem_place(call)
             || self
-                .fn_sigs
-                .get(callee)
+                .callee(types, call)
                 .is_some_and(|f| f.ret_ownership != Ownership::Copy)
     }
 
-    fn is_inout_projection(&self, callee: &str) -> bool {
-        callee == "mem.place"
+    fn is_inout_projection(&self, types: &BodyTypes, call: &Expr) -> bool {
+        is_mem_place(call)
             || self
-                .fn_sigs
-                .get(callee)
+                .callee(types, call)
                 .is_some_and(|f| f.ret_ownership == Ownership::Inout)
     }
 
@@ -76,22 +80,6 @@ impl ModuleLowerCtx {
         Ok(match ty {
             Type::Struct(n) if self.enums.contains_key(n) => Type::Enum(n.clone()),
             other => other.clone(),
-        })
-    }
-
-    fn call_type(&self, callee: &str, type_args: &[Type]) -> Option<Type> {
-        Some(match callee {
-            "mem.take" | "mem.copy" | "mem.place" => self.mem_type(callee, type_args).ok()?,
-            "mem.slice" => Type::Slice(Box::new(self.mem_type(callee, type_args).ok()?)),
-            "mem.put" | "mem.move_bytes" | "rt.trap" | "os.exit" | "atomic.store" => Type::Unit,
-            "mem.size_of" | "atomic.load" | "atomic.cas" | "atomic.fetch_add" | "thread.join"
-            | "os.env_len" | "os.syscall6" => Type::I64,
-            "os.env" => Type::Slice(Box::new(Type::U8)),
-            "thread.spawn" => Type::Resource {
-                name: "Thread".to_string(),
-                state: "Running".to_string(),
-            },
-            _ => return None,
         })
     }
 
@@ -143,10 +131,11 @@ enum Allow {
 
 pub(crate) fn check_projection_positions(
     ctx: &ModuleLowerCtx,
+    types: &BodyTypes,
     body: &[Stmt],
     in_projection: bool,
 ) -> Result<(), String> {
-    let none = |e: &Expr| check_expr(ctx, e, Allow::No);
+    let none = |e: &Expr| check_expr(ctx, types, e, Allow::No);
     for stmt in body {
         match &stmt.kind {
             StmtKind::Let { value, .. }
@@ -162,8 +151,8 @@ pub(crate) fn check_projection_positions(
                 else_body,
             } => {
                 none(cond)?;
-                check_projection_positions(ctx, then_body, in_projection)?;
-                check_projection_positions(ctx, else_body, in_projection)?;
+                check_projection_positions(ctx, types, then_body, in_projection)?;
+                check_projection_positions(ctx, types, else_body, in_projection)?;
             }
             StmtKind::Match { scrutinee, arms }
             | StmtKind::LetMatch {
@@ -171,15 +160,16 @@ pub(crate) fn check_projection_positions(
             } => {
                 none(scrutinee)?;
                 for arm in arms {
-                    check_projection_positions(ctx, &arm.body, in_projection)?;
+                    check_projection_positions(ctx, types, &arm.body, in_projection)?;
                 }
             }
             StmtKind::While { cond, body, .. } => {
                 none(cond)?;
-                check_projection_positions(ctx, body, in_projection)?;
+                check_projection_positions(ctx, types, body, in_projection)?;
             }
             StmtKind::Return(e) => check_expr(
                 ctx,
+                types,
                 e,
                 if in_projection { Allow::View } else { Allow::No },
             )?,
@@ -190,20 +180,20 @@ pub(crate) fn check_projection_positions(
     Ok(())
 }
 
-fn projection_type(ctx: &ModuleLowerCtx, expr: &Expr) -> Option<Type> {
+fn projection_type(ctx: &ModuleLowerCtx, types: &BodyTypes, expr: &Expr) -> Option<Type> {
     let ExprKind::Call {
         callee, type_args, ..
     } = &expr.kind
     else {
         return None;
     };
-    if !ctx.is_projection(callee) {
+    if !ctx.is_projection(types, expr) {
         return None;
     }
     if callee == "mem.place" {
         ctx.mem_type(callee, type_args).ok()
     } else {
-        ctx.fn_sigs.get(callee).map(|f| f.ret_ty.clone())
+        ctx.callee(types, expr).map(|f| f.ret_ty.clone())
     }
 }
 
@@ -214,47 +204,52 @@ fn escape(expr: &Expr) -> String {
     )
 }
 
-fn check_expr(ctx: &ModuleLowerCtx, expr: &Expr, allow: Allow) -> Result<(), String> {
-    let none = |e: &Expr| check_expr(ctx, e, Allow::No);
+fn check_expr(
+    ctx: &ModuleLowerCtx,
+    types: &BodyTypes,
+    expr: &Expr,
+    allow: Allow,
+) -> Result<(), String> {
+    let none = |e: &Expr| check_expr(ctx, types, e, Allow::No);
     match &expr.kind {
         ExprKind::Call { callee, args, .. } => {
-            if ctx.is_projection(callee) {
+            if ctx.is_projection(types, expr) {
                 let ok = match allow {
                     Allow::No => false,
                     Allow::View => true,
-                    Allow::Inout => ctx.is_inout_projection(callee),
+                    Allow::Inout => ctx.is_inout_projection(types, expr),
                 };
                 if !ok {
                     return Err(escape(expr));
                 }
             }
-            let params = ctx.fn_sigs.get(callee).map(|f| &f.params);
+            let params = ctx.callee(types, expr).map(|f| &f.params);
             for (i, arg) in args.iter().enumerate() {
                 let arg_allow = match params.and_then(|p| p.get(i)) {
                     Some(p) if p.ownership == Ownership::View => Allow::View,
                     Some(p) if p.ownership == Ownership::Inout => Allow::Inout,
                     Some(_) => Allow::No,
                     None if callee != "thread.spawn"
-                        && matches!(projection_type(ctx, arg), Some(Type::Slice(_))) =>
+                        && matches!(projection_type(ctx, types, arg), Some(Type::Slice(_))) =>
                     {
                         Allow::View
                     }
                     None => Allow::No,
                 };
-                check_expr(ctx, arg, arg_allow)?;
+                check_expr(ctx, types, arg, arg_allow)?;
             }
             Ok(())
         }
         ExprKind::FieldAccess(_, _) => {
             let (root, fields) = flatten_field_access(expr);
-            let Some(root_ty) = projection_type(ctx, root) else {
+            let Some(root_ty) = projection_type(ctx, types, root) else {
                 return none(root);
             };
             let (_, field_ty) = ctx.layouts.resolve_field_chain(&root_ty, &fields)?;
             if ctx.drops.needs_drop(&field_ty) {
                 return Err(escape(expr));
             }
-            check_expr(ctx, root, Allow::View)
+            check_expr(ctx, types, root, Allow::View)
         }
         ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
             none(l)?;
@@ -274,21 +269,12 @@ fn check_expr(ctx: &ModuleLowerCtx, expr: &Expr, allow: Allow) -> Result<(), Str
 }
 
 impl<'a> FnLowerCtx<'a> {
-    pub(crate) fn intrinsic_result_type(&self, expr: &Expr) -> Option<Type> {
-        match &expr.kind {
-            ExprKind::Call {
-                callee, type_args, ..
-            } => self.mod_ctx.call_type(callee, type_args),
-            _ => None,
-        }
-    }
-
     pub(crate) fn is_projection_expr(&self, expr: &Expr) -> bool {
-        matches!(&expr.kind, ExprKind::Call { callee, .. } if self.mod_ctx.is_projection(callee))
+        self.mod_ctx.is_projection(self.types, expr)
     }
 
-    pub(crate) fn is_ext_call(&self, callee: &str) -> bool {
-        is_ext_intrinsic(callee) || self.mod_ctx.is_projection(callee)
+    pub(crate) fn is_ext_call(&self, call: &Expr, callee: &str) -> bool {
+        is_ext_intrinsic(callee) || self.is_projection_expr(call)
     }
 
     fn lower_word(&mut self, expr: &Expr) -> Result<ValueId, String> {
@@ -374,10 +360,10 @@ impl<'a> FnLowerCtx<'a> {
         callee: &str,
         args: &[Expr],
     ) -> Result<Option<ValueId>, String> {
-        if callee == "old" && !self.mod_ctx.fn_sigs.contains_key(callee) {
+        if callee == "old" && self.mod_ctx.callee(self.types, full_expr).is_none() {
             return Err("lower: E_OLD_POSITION: `old` is only meaningful in `ens`".to_string());
         }
-        if self.mod_ctx.is_projection(callee) {
+        if self.is_projection_expr(full_expr) {
             let (ptr, ty) = self.lower_projection_call(full_expr)?;
             return Ok(Some(self.load_element(ptr, &ty)));
         }
@@ -541,11 +527,10 @@ impl<'a> FnLowerCtx<'a> {
         }
         let ty = self
             .mod_ctx
-            .fn_sigs
-            .get(callee)
+            .callee(self.types, expr)
             .map(|f| f.ret_ty.clone())
             .ok_or_else(|| format!("lower: unknown function '{}'", callee))?;
-        match self.lower_user_call(callee, args, None)? {
+        match self.lower_user_call(expr, None)? {
             (Some(ptr), None) => Ok((ptr, ty)),
             _ => Err(format!("lower: '{}' is not a projection", callee)),
         }
@@ -569,7 +554,7 @@ impl<'a> FnLowerCtx<'a> {
         let ExprKind::Call { callee, args, .. } = &expr.kind else {
             return false;
         };
-        let Some(decl) = self.mod_ctx.fn_sigs.get(callee) else {
+        let Some(decl) = self.mod_ctx.callee(self.types, expr) else {
             return callee == "mem.place";
         };
         decl.params.iter().zip(args).all(|(p, a)| {
@@ -583,11 +568,11 @@ impl<'a> FnLowerCtx<'a> {
     pub(crate) fn lower_projection_return(&mut self, expr: &Expr) -> Result<ValueId, String> {
         let want = self.ret_ast_ty.clone();
         let inout = self.ret_ownership == Ownership::Inout;
-        let (ptr, ty) = if let ExprKind::Call { callee, .. } = &expr.kind {
+        let (ptr, ty) = if matches!(expr.kind, ExprKind::Call { .. }) {
             let allowed = if inout {
-                self.mod_ctx.is_inout_projection(callee)
+                self.mod_ctx.is_inout_projection(self.types, expr)
             } else {
-                self.mod_ctx.is_projection(callee)
+                self.is_projection_expr(expr)
             };
             if !allowed || !self.roots_outlive_call(expr) {
                 return Err(escape(expr));
@@ -616,10 +601,9 @@ impl<'a> FnLowerCtx<'a> {
         let ExprKind::Var(name) = &f.kind else {
             return Err("lower: E_THREAD_TARGET: thread.spawn needs a bare function name".to_string());
         };
-        let decl = self
+        let (target, decl) = self
             .mod_ctx
-            .fn_sigs
-            .get(name)
+            .thread_target(self.types, f, name)
             .ok_or_else(|| format!("lower: E_THREAD_TARGET: unknown function '{}'", name))?;
         let scalar = |t: &Type| !self.mod_ctx.layouts.is_aggregate_type(t);
         let param = match decl.params.as_slice() {
@@ -662,7 +646,7 @@ impl<'a> FnLowerCtx<'a> {
             .ok_or_else(|| "lower: internal: MemAlloc has no result".to_string())?;
         self.lower_init_at_addr(cell, &param, arg)?;
 
-        let func = self.mod_ctx.trampoline_id(name);
+        let func = self.mod_ctx.trampoline_id(target);
         let fn_ptr = self.alloc_val(IrType::Ptr);
         self.emit(Inst::FuncAddr { dst: fn_ptr, func });
         let handle = self.intrinsic_value(IntrinsicKind::ThreadSpawn, vec![fn_ptr, cell])?;
@@ -685,16 +669,17 @@ impl<'a> FnLowerCtx<'a> {
     }
 }
 
-pub(crate) fn lower_trampoline(
+pub(crate) fn lower_trampoline<'a>(
     id: FuncId,
-    target: &str,
-    mod_ctx: &mut ModuleLowerCtx,
+    target: DefId,
+    types: &'a BodyTypes<'a>,
+    mod_ctx: &'a mut ModuleLowerCtx,
 ) -> Result<IrFunc, String> {
     let decl = mod_ctx
-        .fn_sigs
-        .get(target)
+        .function(target)
         .cloned()
-        .ok_or_else(|| format!("lower: unknown thread function '{}'", target))?;
+        .ok_or_else(|| "lower: unknown thread function".to_string())?;
+    let target = decl.name.as_str();
     let callee = *mod_ctx
         .fn_index
         .get(target)
@@ -704,7 +689,7 @@ pub(crate) fn lower_trampoline(
         .first()
         .map(|p| p.ty.clone())
         .ok_or_else(|| format!("lower: thread function '{}' has no parameter", target))?;
-    let mut ctx = FnLowerCtx::new(mod_ctx, Type::I64, IrRetTy::Scalar(IrType::I64));
+    let mut ctx = FnLowerCtx::new(mod_ctx, types, Type::I64, IrRetTy::Scalar(IrType::I64));
     let cell = ctx.alloc_val(IrType::Ptr);
     ctx.params.push(IrParam::Scalar {
         name: "cell".to_string(),

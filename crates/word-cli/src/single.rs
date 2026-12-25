@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use word_ast::ast;
 use word_hash::ProofCache;
+use word_hir::HirProgram;
 use word_pkg::PkgError;
 use word_verify::{Diagnostic, Verifier};
 
@@ -35,6 +36,7 @@ pub struct Stats {
 
 pub struct Checked {
     pub program: ast::Program,
+    pub hir: Option<HirProgram>,
     pub report: Stats,
     pub unverified: Vec<String>,
     pub std_used: Option<String>,
@@ -110,7 +112,8 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
     let mut covered = pipeline::instantiated_templates(&program);
     covered.extend(modular_verified);
     let unverified: Vec<String> = templates.difference(&covered).cloned().collect();
-    let report = Verifier::new_for_target(&program, req.target)
+    let hir = word_hir::build_hir(&program);
+    let report = Verifier::new_with_hir(&program, &hir, req.target)
         .with_sourcemap(&source_map)
         .verify_program(&mut cache, req.use_cache);
     if !report.diagnostics.is_empty() {
@@ -133,6 +136,7 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
             eliminated_div_checks: report.eliminated_div_checks,
         },
         program,
+        hir: Some(hir),
         unverified,
         std_used: None,
         parse_us,
@@ -205,6 +209,7 @@ fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<C
     Ok(Checked {
         trust,
         program,
+        hir: None,
         report,
         unverified,
         std_used,

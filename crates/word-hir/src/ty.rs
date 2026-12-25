@@ -112,6 +112,45 @@ impl HirTy {
         })
     }
 
+    pub fn to_ast(&self, defs: &DefTable) -> Type {
+        let named = |id: &DefId, args: &[HirTy], nominal: fn(String) -> Type| {
+            let name = defs.get(*id).name.clone();
+            if args.is_empty() {
+                nominal(name)
+            } else {
+                Type::Generic {
+                    name,
+                    args: args.iter().map(|a| a.to_ast(defs)).collect(),
+                }
+            }
+        };
+        match self {
+            HirTy::I8 => Type::I8,
+            HirTy::I16 => Type::I16,
+            HirTy::I32 => Type::I32,
+            HirTy::I64 => Type::I64,
+            HirTy::U8 => Type::U8,
+            HirTy::U16 => Type::U16,
+            HirTy::U32 => Type::U32,
+            HirTy::U64 => Type::U64,
+            HirTy::Usize => Type::Usize,
+            HirTy::F32 => Type::F32,
+            HirTy::F64 => Type::F64,
+            HirTy::Bool => Type::Bool,
+            HirTy::Unit => Type::Unit,
+            HirTy::Array(e, n) => Type::Array(Box::new(e.to_ast(defs)), *n),
+            HirTy::Slice(e) => Type::Slice(Box::new(e.to_ast(defs))),
+            HirTy::Struct(id, args) => named(id, args, Type::Struct),
+            HirTy::Enum(id, args) => named(id, args, Type::Enum),
+            HirTy::Resource { def, state } => Type::Resource {
+                name: defs.get(*def).name.clone(),
+                state: state.clone(),
+            },
+            HirTy::TypeParam(p) => Type::TypeParam(p.clone()),
+            HirTy::Unknown(_) => Type::Infer,
+        }
+    }
+
     pub fn is_public(&self, defs: &DefTable) -> bool {
         match self {
             HirTy::Array(e, _) | HirTy::Slice(e) => e.is_public(defs),

@@ -6,7 +6,6 @@ use crate::confirm::Term;
 use word_smt::{Formula, LinExpr};
 
 use crate::enum_eq::PayloadValue;
-use crate::typecheck::known_type;
 use crate::smt_bridge::{bool_equality, comparison, formula_size};
 use crate::interval::extract_lin_bounds;
 use crate::state::{ConstVal, ExprInfo, VerifyState};
@@ -209,7 +208,7 @@ impl<'a> Verifier<'a> {
         let payload_as_number = target.is_numeric()
             && matches!(src, Some(Type::Enum(n)) if self.enums.get(n).is_some_and(|v| v.values().any(|d| d.payload.is_some())));
         if payload_as_number
-            || known_type(info, expr)
+            || self.known_type(f, info, expr)
                 .is_some_and(|v| *target != Type::Infer && !self.assignable_in_crate(&f.crate_name, target, &v))
         {
             let message = match src {
@@ -332,8 +331,8 @@ impl<'a> Verifier<'a> {
         let (values, len): (Vec<&Expr>, usize) = match &expr.kind {
             ExprKind::ArrayLit(es) => (es.iter().collect(), es.len()),
             ExprKind::ArrayRepeat(v, n) => (vec![&**v], *n),
-            ExprKind::ArrayRepeatConst(v, c) => match self.const_env.get(c) {
-                Some(ConstVal::Int(n)) if *n >= 0 && *n <= crate::MAX_SLICE_LEN => (vec![&**v], *n as usize),
+            ExprKind::ArrayRepeatConst(v, c) => match self.const_value(&f.crate_name, c) {
+                Some(ConstVal::Int(n)) if (0..=crate::MAX_SLICE_LEN).contains(&n) => (vec![&**v], n as usize),
                 _ => return self.verify_expr_info(f, expr, st),
             },
             _ => return self.verify_expr_info(f, expr, st),
@@ -1109,7 +1108,7 @@ impl<'a> Verifier<'a> {
                     None if st.var_types.contains_key(&key) || st.ssa_map.contains_key(&key) || key.contains('.') => {
                         self.resolve_ssa_key_type(st, &key).is_some_and(|t| t.is_float())
                     }
-                    None => self.const_types.get(&key).is_some_and(Type::is_float),
+                    None => self.const_types.get(&self.const_slot(&st.crate_name, &key)).is_some_and(Type::is_float),
                 }
             }
             _ => false,

@@ -1,0 +1,279 @@
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+use word_ast::ast::{
+    Expr, ExprKind, ExternFnDecl, FnDecl, Ownership, Program, Stmt, StructDecl, Type,
+};
+use word_hir::{
+    DefId, DefKind, HirCallTarget, HirError, HirExpr, HirMatchArm, HirNodeIndex, HirProgram,
+    HirStmtKind, HirTy, HirVarRef,
+};
+
+use word_ir::ir::{IrType, ValueId};
+use word_ir::layout::ir_type_of;
+
+use crate::lower::{FnLowerCtx, ModuleLowerCtx};
+
+pub(crate) struct BodyTypes<'p> {
+    hir: &'p HirProgram,
+    program: &'p Program,
+    index: HirNodeIndex<'p>,
+    unmirrored: Cell<bool>,
+}
+
+pub(crate) struct HirBodies<'p> {
+    pub(crate) functions: Vec<BodyTypes<'p>>,
+    pub(crate) drops: Vec<BodyTypes<'p>>,
+    pub(crate) glue: BodyTypes<'p>,
+}
+
+#[derive(Default)]
+pub(crate) struct Callees {
+    functions: BTreeMap<DefId, FnDecl>,
+    externs: BTreeMap<DefId, ExternFnDecl>,
+}
+
+fn mirror_error(e: HirError) -> String {
+    format!(
+        "lower: {}: {} ('{}' at {}:{})",
+        e.code, e.message, e.function, e.span.line, e.span.col
+    )
+}
+
+fn check_count(what: &str, program: usize, hir: usize) -> Result<(), String> {
+    if program == hir {
+        return Ok(());
+    }
+    Err(format!(
+        "lower: E_HIR_MIRROR: the HIR has {} {}, the program has {}",
+        hir, what, program
+    ))
+}
+
+fn has_unknown(ty: &HirTy) -> bool {
+    match ty {
+        HirTy::Unknown(_) => true,
+        HirTy::Array(e, _) | HirTy::Slice(e) => has_unknown(e),
+        HirTy::Struct(_, args) | HirTy::Enum(_, args) => args.iter().any(has_unknown),
+        _ => false,
+    }
+}
+
+impl<'p> HirBodies<'p> {
+    pub(crate) fn new(hir: &'p HirProgram, program: &'p Program) -> Result<Self, String> {
+        check_count("functions", program.functions.len(), hir.fns.len())?;
+        check_count("drops", program.drops.len(), hir.drops.len())?;
+        check_count("extern functions", program.extern_fns.len(), hir.externs.len())?;
+        check_count("structs", program.structs.len(), hir.structs.len())?;
+        for (decl, e) in program.extern_fns.iter().zip(&hir.externs) {
+            if decl.name != e.name
+                || decl.crate_name != e.crate_name
+                || decl.params.len() != e.params.len()
+            {
+                return Err(format!(
+                    "lower: E_HIR_MIRROR: HIR does not mirror extern function '{}'",
+                    decl.name
+                ));
+            }
+        }
+        let body = |mut index: HirNodeIndex<'p>| -> Result<BodyTypes<'p>, String> {
+            for (decl, s) in program.structs.iter().zip(&hir.structs) {
+                index.include_defaults(decl, s).map_err(mirror_error)?;
+            }
+            Ok(BodyTypes {
+                hir,
+                program,
+                index,
+                unmirrored: Cell::new(false),
+            })
+        };
+        let functions = program
+            .functions
+            .iter()
+            .zip(&hir.fns)
+            .map(|(decl, f)| body(HirNodeIndex::for_fn(decl, f).map_err(mirror_error)?))
+            .collect::<Result<_, _>>()?;
+        let drops = program
+            .drops
+            .iter()
+            .zip(&hir.drops)
+            .map(|(decl, d)| body(HirNodeIndex::for_drop(decl, d).map_err(mirror_error)?))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            functions,
+            drops,
+            glue: body(HirNodeIndex::empty())?,
+        })
+    }
+}
+
+impl<'p> BodyTypes<'p> {
+    pub(crate) fn expr(&self, e: &Expr) -> Option<&'p HirExpr> {
+        let found = self.index.expr(e);
+        if found.is_none() {
+            self.unmirrored.set(true);
+        }
+        found
+    }
+
+    pub(crate) fn known(&self, ty: &HirTy) -> Option<Type> {
+        (!has_unknown(ty)).then(|| ty.to_ast(&self.hir.defs))
+    }
+
+    pub(crate) fn ty(&self, e: &Expr) -> Option<Type> {
+        self.known(&self.expr(e)?.ty)
+    }
+
+    pub(crate) fn target(&self, call: &Expr) -> Option<&'p HirCallTarget> {
+        match &self.expr(call)?.kind {
+            word_hir::HirExprKind::Call { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
+    fn stmt(&self, s: &Stmt) -> Option<&'p HirStmtKind> {
+        let found = self.index.stmt(s).map(|h| &h.kind);
+        if found.is_none() {
+            self.unmirrored.set(true);
+        }
+        found
+    }
+
+    pub(crate) fn local_ty(&self, s: &Stmt) -> Option<Type> {
+        match self.stmt(s)? {
+            HirStmtKind::Let { ty, .. } | HirStmtKind::LetMatch { ty, .. } => self.known(ty),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn arms(&self, s: &Stmt) -> Result<&'p [HirMatchArm], String> {
+        match self.stmt(s) {
+            Some(HirStmtKind::Match { arms, .. } | HirStmtKind::LetMatch { arms, .. }) => Ok(arms),
+            _ => Err("lower: E_HIR_MIRROR: a `match` has no HIR arms".to_string()),
+        }
+    }
+
+    pub(crate) fn binding(&self, arm: &HirMatchArm) -> Option<(String, Type)> {
+        let (name, _, ty) = arm.binding.as_ref()?;
+        Some((name.clone(), self.known(ty)?))
+    }
+
+    pub(crate) fn struct_decl(&self, name: &str) -> Option<&'p StructDecl> {
+        self.program.structs.iter().rfind(|s| s.name == name)
+    }
+
+    pub(crate) fn check_mirrored(&self) -> Result<(), String> {
+        if self.unmirrored.get() {
+            return Err("lower: E_HIR_MIRROR: a lowered node has no HIR node".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl FnLowerCtx<'_> {
+    pub(crate) fn ty_of(&self, expr: &Expr) -> Option<Type> {
+        self.types.ty(expr)
+    }
+
+    pub(crate) fn check_hir_agreement(
+        &self,
+        name: &str,
+        value: ValueId,
+        local: &Type,
+    ) -> Result<(), String> {
+        let found = match self.val_type(value) {
+            IrType::U8 | IrType::Ptr => IrType::I64,
+            other => other,
+        };
+        if !self.cur_terminated && found != ir_type_of(local) {
+            return Err(format!(
+                "lower: internal: HIR/IR type disagreement for 'let {}': the value is {:?}, the HIR says `{}`",
+                name,
+                found,
+                local.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn extern_signature(e: &ExternFnDecl) -> FnDecl {
+    FnDecl {
+        is_pub: e.is_pub,
+        crate_name: e.crate_name.clone(),
+        name: e.name.clone(),
+        params: e.params.clone(),
+        ret_ty: e.ret_ty.clone(),
+        ret_ownership: Ownership::Copy,
+        ret_refinement: None,
+        effects: e.effects.clone(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        decreases: None,
+        body: Vec::new(),
+        type_params: Vec::new(),
+        type_bounds: Vec::new(),
+        mono_origin: None,
+        method_of: None,
+        method_name: None,
+        is_extern_c: true,
+        span: e.span,
+    }
+}
+
+impl Callees {
+    pub(crate) fn new(hir: &HirProgram, program: &Program) -> Self {
+        let mut out = Self::default();
+        for (decl, f) in program.functions.iter().zip(&hir.fns) {
+            out.functions.insert(f.def_id, decl.clone());
+        }
+        for (decl, e) in program.extern_fns.iter().zip(&hir.externs) {
+            out.functions.insert(e.def, extern_signature(decl));
+            out.externs.insert(e.def, decl.clone());
+        }
+        out
+    }
+}
+
+impl ModuleLowerCtx {
+    pub(crate) fn callee(&self, types: &BodyTypes, call: &Expr) -> Option<&FnDecl> {
+        let ExprKind::Call { callee, .. } = &call.kind else {
+            return None;
+        };
+        let HirCallTarget::Direct(id, _) = types.target(call)? else {
+            return None;
+        };
+        self.callees.functions.get(id).filter(|f| f.name == *callee)
+    }
+
+    pub(crate) fn extern_callee(&self, types: &BodyTypes, call: &Expr) -> Option<&ExternFnDecl> {
+        let HirCallTarget::Direct(id, _) = types.target(call)? else {
+            return None;
+        };
+        if types.hir.defs.get(*id).kind != DefKind::ExternFn {
+            return None;
+        }
+        self.callees.externs.get(id)
+    }
+
+    pub(crate) fn thread_target(
+        &self,
+        types: &BodyTypes,
+        arg: &Expr,
+        name: &str,
+    ) -> Option<(DefId, &FnDecl)> {
+        let id = match &types.expr(arg)?.kind {
+            word_hir::HirExprKind::Var {
+                res: HirVarRef::Const(id),
+                ..
+            } if self.callees.functions.contains_key(id) => *id,
+            _ => types.hir.defs.lookup_fn("", name)?,
+        };
+        let decl = self.callees.functions.get(&id)?;
+        (decl.name == name).then_some((id, decl))
+    }
+
+    pub(crate) fn function(&self, id: DefId) -> Option<&FnDecl> {
+        self.callees.functions.get(&id)
+    }
+}

@@ -410,7 +410,7 @@ fn validate_expr(expr: &Expr) -> Result<(), String> {
 }
 
 enum BuiltinRet {
-    Fixed(Type),
+    Fixed,
     SameAsFirst,
     ElemOfFirst,
     SliceOfFirstElem,
@@ -419,8 +419,6 @@ enum BuiltinRet {
 }
 
 fn builtin_ret(callee: &str) -> Option<BuiltinRet> {
-    let bytes = || Type::Slice(Box::new(Type::U8));
-    let named = |n: &str| BuiltinRet::Fixed(Type::Enum(n.to_string()));
     Some(match callee {
         "io.write_str" | "io.write_slice" | "io.write" | "io.print" | "io.println"
         | "io.print_i64" | "clock.now_ns" | "hw.in" | "hw.mmio_read64" | "hw.rdtsc"
@@ -428,26 +426,23 @@ fn builtin_ret(callee: &str) -> Option<BuiltinRet> {
         | "mem.load_i64" | "mem.load_u64" | "mem.size_of" | "atomic.load" | "atomic.cas"
         | "atomic.fetch_add" | "thread.join" | "os.argc" | "os.env_len" | "os.exec_sh"
         | "os.syscall6" | "fs.read" | "fs.write" | "fs.close" | "net.send" | "net.recv"
-        | "net.close" => BuiltinRet::Fixed(Type::I64),
-        "slice.load_u8" | "mem.load_u8" => BuiltinRet::Fixed(Type::U8),
+        | "net.close" => BuiltinRet::Fixed,
+        "slice.load_u8" | "mem.load_u8" => BuiltinRet::Fixed,
         "hw.out" | "hw.mmio_write64" | "slice.set" | "slice.store_u8" | "slice.store_i64"
         | "mem.free" | "mem.store_u8" | "mem.store_i64" | "mem.store_u64" | "mem.put"
         | "mem.move_bytes" | "rt.trap" | "atomic.store" | "os.exit" => {
-            BuiltinRet::Fixed(Type::Unit)
+            BuiltinRet::Fixed
         }
-        "slice.from_buf" | "slice.from_str" | "os.argv" | "os.env" => BuiltinRet::Fixed(bytes()),
+        "slice.from_buf" | "slice.from_str" | "os.argv" | "os.env" => BuiltinRet::Fixed,
         "slice.sub" | "slice.subslice" => BuiltinRet::SameAsFirst,
         "slice.get" => BuiltinRet::ElemOfFirst,
         "slice.from_array" => BuiltinRet::SliceOfFirstElem,
         "mem.take" | "mem.copy" | "mem.place" => BuiltinRet::TypeArg,
         "mem.slice" => BuiltinRet::SliceOfTypeArg,
-        "thread.spawn" => BuiltinRet::Fixed(Type::Resource {
-            name: "Thread".to_string(),
-            state: "Running".to_string(),
-        }),
-        "fs.open" => named("FileResult"),
-        "net.tcp_listen" => named("TcpListenerResult"),
-        "net.tcp_accept" | "net.tcp_connect" => named("TcpStreamResult"),
+        "thread.spawn" => BuiltinRet::Fixed,
+        "fs.open" => BuiltinRet::Fixed,
+        "net.tcp_listen" => BuiltinRet::Fixed,
+        "net.tcp_accept" | "net.tcp_connect" => BuiltinRet::Fixed,
         _ => return None,
     })
 }
@@ -463,7 +458,7 @@ fn validate_builtin_call(callee: &str, args: &[Expr], type_args: &[Type]) -> Res
                 callee
             ))
         }
-        Some(BuiltinRet::Fixed(_)) => true,
+        Some(BuiltinRet::Fixed) => true,
         Some(BuiltinRet::TypeArg | BuiltinRet::SliceOfTypeArg) => type_args.len() == 1,
         Some(_) => !args.is_empty(),
     };
@@ -1341,137 +1336,6 @@ pub fn flatten_field_access(mut expr: &Expr) -> (&Expr, Vec<String>) {
     (expr, fields)
 }
 
-pub fn infer_expr_type_with_env(
-    expr: &Expr,
-    fn_sigs: &BTreeMap<String, FnDecl>,
-    var_tys: &BTreeMap<String, Type>,
-    layouts: &TypeLayouts,
-    consts: &ConstEnv,
-) -> Option<Type> {
-    let infer = |e: &Expr| infer_expr_type_with_env(e, fn_sigs, var_tys, layouts, consts);
-    match &expr.kind {
-        ExprKind::Int(_) => Some(Type::I64),
-        ExprKind::Float(_) => Some(Type::F64),
-        ExprKind::Cast(_, ty) => Some(ty.clone()),
-        ExprKind::UnOp(UnOp::Neg, x) => infer(x).map(|t| match t {
-            Type::U8 => Type::I64,
-            ty => ty,
-        }),
-        ExprKind::Bool(_) => Some(Type::Bool),
-        ExprKind::Str(_) => Some(Type::Slice(Box::new(Type::U8))),
-        ExprKind::Unit => Some(Type::Unit),
-        ExprKind::EnumVariant { enum_name, .. } => Some(Type::Enum(enum_name.clone())),
-        ExprKind::StructLit { name, .. } => Some(Type::Struct(name.clone())),
-        ExprKind::NewResource { name, state } => Some(Type::Resource {
-            name: name.clone(),
-            state: state.clone(),
-        }),
-        ExprKind::MethodCall { .. }
-        | ExprKind::Try(_)
-        | ExprKind::IfExpr { .. }
-        | ExprKind::MatchExpr { .. } => None,
-        ExprKind::Var(name) => {
-            if let Some(ty) = var_tys.get(name) {
-                return Some(ty.clone());
-            }
-            if consts.strs.contains_key(name) {
-                return Some(Type::Slice(Box::new(Type::U8)));
-            }
-            if consts.bools.contains_key(name) {
-                return Some(Type::Bool);
-            }
-            if let Some(ty) = consts.types.get(name) {
-                return Some(match ty {
-                    Type::U8 => Type::I64,
-                    other => other.clone(),
-                });
-            }
-            if consts.ints.contains_key(name) {
-                return Some(Type::I64);
-            }
-            None
-        }
-        ExprKind::ArrayLit(elems) => {
-            let elem_ty = join_element_types(elems.iter().map(|e| (e, infer(e))))?;
-            Some(Type::Array(Box::new(elem_ty), elems.len()))
-        }
-        ExprKind::ArrayRepeat(val, n) => {
-            let elem_ty = join_element_types([(&**val, infer(val))])?;
-            Some(Type::Array(Box::new(elem_ty), *n))
-        }
-        ExprKind::FieldAccess(_, _) => {
-            let (root, fields) = flatten_field_access(expr);
-            let root_ty = infer_expr_type_with_env(root, fn_sigs, var_tys, layouts, consts)?;
-            layouts
-                .resolve_field_chain(&root_ty, &fields)
-                .ok()
-                .map(|(_, ty)| ty)
-        }
-        ExprKind::Index(arr, _) => {
-            match infer_expr_type_with_env(arr, fn_sigs, var_tys, layouts, consts)? {
-                Type::Array(elem, _) | Type::Slice(elem) => Some(*elem),
-                _ => None,
-            }
-        }
-        ExprKind::UnOp(UnOp::Not, _) => Some(Type::Bool),
-        ExprKind::BinOp(op, _, _) => match op {
-            BinOp::Eq
-            | BinOp::Ne
-            | BinOp::Lt
-            | BinOp::Le
-            | BinOp::Gt
-            | BinOp::Ge
-            | BinOp::And
-            | BinOp::Or => Some(Type::Bool),
-            _ => {
-                let ExprKind::BinOp(_, l, r) = &expr.kind else {
-                    return None;
-                };
-                let shift = matches!(op, BinOp::Shl | BinOp::Shr);
-                common_result_type(l, r, shift, &infer)
-            }
-        },
-        ExprKind::Call {
-            callee,
-            args,
-            type_args,
-        } => match callee.as_str() {
-            "min" | "max" | "sat_sub" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
-                if args.len() == 2 && !fn_sigs.contains_key(callee) =>
-            {
-                common_result_type(&args[0], &args[1], false, &infer)
-            }
-            _ => {
-                let first = || args.first().and_then(infer);
-                let elem = || match first()? {
-                    Type::Array(elem, _) | Type::Slice(elem) => Some(elem),
-                    _ => None,
-                };
-                match builtin_ret(callee) {
-                    Some(BuiltinRet::Fixed(ty)) => Some(ty),
-                    Some(BuiltinRet::SameAsFirst) => first(),
-                    Some(BuiltinRet::ElemOfFirst) => elem().map(|e| *e),
-                    Some(BuiltinRet::SliceOfFirstElem) => elem().map(Type::Slice),
-                    Some(BuiltinRet::TypeArg) => type_args.first().cloned(),
-                    Some(BuiltinRet::SliceOfTypeArg) => {
-                        type_args.first().map(|t| Type::Slice(Box::new(t.clone())))
-                    }
-                    None => fn_sigs.get(callee).map(|f| f.ret_ty.clone()),
-                }
-            }
-        },
-        ExprKind::ArrayRepeatConst(_, _) => None,
-    }
-}
-
-fn is_array_literal(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _) => true,
-        ExprKind::Index(base, _) => is_array_literal(base),
-        _ => false,
-    }
-}
-
 fn is_untyped_literal(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::ArrayLit(elems) => elems.iter().all(is_untyped_literal),
@@ -1541,143 +1405,6 @@ fn flows_into(expr: &Expr, ty: Option<&Type>, target: &Type) -> bool {
     }
 }
 
-fn common_result_type(
-    l: &Expr,
-    r: &Expr,
-    shift: bool,
-    infer: &dyn Fn(&Expr) -> Option<Type>,
-) -> Option<Type> {
-    let widen = |t: Type| if t == Type::U8 { Type::I64 } else { t };
-    let (ll, rl) = (is_numeric_literal(l), is_numeric_literal(r));
-    if ll && (rl || shift) {
-        return Some(if has_float_literal(l) || has_float_literal(r) {
-            Type::F64
-        } else {
-            Type::I64
-        });
-    }
-    if shift || rl {
-        return infer(l).map(widen);
-    }
-    if ll {
-        return infer(r).map(widen);
-    }
-    let (a, b) = (infer(l)?, infer(r)?);
-    Some(if a == b {
-        widen(a)
-    } else if matches!(a, Type::U8 | Type::I64) && matches!(b, Type::U8 | Type::I64) {
-        Type::I64
-    } else if a.can_widen_to(&b) {
-        b
-    } else {
-        a
-    })
-}
-
-/// DX Fix #2: Infers the real type of an untyped `let` binding (which the parser defaults to `Type::I64`)
-/// from `Call` return types, `FieldAccess`, `EnumVariant`, `StructLit`, `Var`, `slice.*` builtins, etc.
-pub fn infer_effective_let_type(
-    declared_ty: &Type,
-    value: &Expr,
-    fn_sigs: &BTreeMap<String, FnDecl>,
-    var_tys: &BTreeMap<String, Type>,
-    layouts: &TypeLayouts,
-    consts: &ConstEnv,
-) -> Type {
-    if *declared_ty != Type::Infer {
-        return declared_ty.clone();
-    }
-    match infer_expr_type_with_env(value, fn_sigs, var_tys, layouts, consts) {
-        None if matches!(&value.kind, ExprKind::Call { callee, .. } if callee.contains('.')) => {
-            Type::Infer
-        }
-        None if is_array_literal(value) => Type::Infer,
-        Some(Type::U8) | Some(Type::Infer) | None => Type::I64,
-        Some(ty) => ty,
-    }
-}
-
-/// Resolves the payload binding type for a `MatchArm` such as `Event::Delta(s) => ...`.
-pub fn resolve_match_arm_binding_type(
-    arm: &MatchArm,
-    layouts: &TypeLayouts,
-) -> Option<(String, Type)> {
-    let bname = arm.binding.as_ref()?;
-    let pat = arm.pattern.as_ref()?;
-    if let ExprKind::EnumVariant {
-        enum_name, variant, ..
-    } = &pat.kind
-    {
-        let elayout = layouts.enums.get(enum_name)?;
-        let (_, payload_ty_opt) = elayout.variants.get(variant)?;
-        let pty = payload_ty_opt.as_ref()?;
-        Some((bname.clone(), pty.clone()))
-    } else {
-        None
-    }
-}
-
-/// DX Fix #2 for `LetMatch`: when `declared_ty == Type::I64`, infers the real type from the first
-/// non-diverging arm's trailing `StmtKind::Expr(e)` (with arm payload bindings & prefix `let`s in scope).
-pub fn infer_effective_let_match_type(
-    declared_ty: &Type,
-    arms: &[MatchArm],
-    fn_sigs: &BTreeMap<String, FnDecl>,
-    var_tys: &BTreeMap<String, Type>,
-    layouts: &TypeLayouts,
-    consts: &ConstEnv,
-) -> Type {
-    if *declared_ty != Type::Infer {
-        return declared_ty.clone();
-    }
-    let mut literal_ty = None;
-    for arm in arms {
-        let mut arm_vars = var_tys.clone();
-        if let Some((bname, bty)) = resolve_match_arm_binding_type(arm, layouts) {
-            arm_vars.insert(bname, bty);
-        }
-        let Some((last, prefix)) = arm.body.split_last() else {
-            continue;
-        };
-        for s in prefix {
-            match &s.kind {
-                StmtKind::Let {
-                    name, ty, value, ..
-                } => {
-                    let eff = infer_effective_let_type(
-                        ty, value, fn_sigs, &arm_vars, layouts, consts,
-                    );
-                    arm_vars.insert(name.clone(), eff);
-                }
-                StmtKind::LetMatch { name, ty, arms, .. } => {
-                    let eff = infer_effective_let_match_type(
-                        ty, arms, fn_sigs, &arm_vars, layouts, consts,
-                    );
-                    arm_vars.insert(name.clone(), eff);
-                }
-                _ => {}
-            }
-        }
-        if let StmtKind::Expr(val) = &last.kind {
-            let ty = infer_effective_let_type(
-                declared_ty,
-                val,
-                fn_sigs,
-                &arm_vars,
-                layouts,
-                consts,
-            );
-            if !is_numeric_literal(val) {
-                return ty;
-            }
-            if literal_ty.is_none() || ty == Type::F64 {
-                literal_ty = Some(ty);
-            }
-        }
-    }
-    literal_ty.unwrap_or(Type::I64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1731,14 +1458,6 @@ mod tests {
         assert!(size(Type::TypeParam("T".to_string())).is_err());
     }
 
-    fn call(callee: &str, args: Vec<Expr>, type_args: Vec<Type>) -> Expr {
-        expr(ExprKind::Call {
-            callee: callee.to_string(),
-            args,
-            type_args,
-        })
-    }
-
     fn expr(kind: ExprKind) -> Expr {
         Expr {
             kind,
@@ -1746,301 +1465,12 @@ mod tests {
         }
     }
 
-    fn infer(e: &Expr) -> Option<Type> {
-        let mut vars = BTreeMap::new();
-        vars.insert("s".to_string(), Type::Slice(Box::new(Type::U32)));
-        infer_expr_type_with_env(
-            e,
-            &BTreeMap::new(),
-            &vars,
-            &TypeLayouts::default(),
-            &ConstEnv::default(),
-        )
-    }
-
-    #[test]
-    fn every_builtin_has_a_result_type() {
-        let s = || expr(ExprKind::Var("s".to_string()));
-        let names = "io.write_str io.write_slice io.write io.print io.println io.print_i64 \
-            clock.now_ns hw.in hw.out hw.mmio_read64 hw.mmio_write64 hw.rdtsc slice.len \
-            slice.ptr slice.from_buf slice.from_str slice.from_array slice.sub slice.subslice \
-            slice.get slice.set slice.load_u8 slice.load_i64 slice.store_u8 slice.store_i64 \
-            str.ptr str.len mem.alloc mem.free mem.load_u8 mem.load_i64 mem.load_u64 \
-            mem.store_u8 mem.store_i64 mem.store_u64 mem.size_of mem.take mem.copy mem.put \
-            mem.place mem.slice mem.move_bytes rt.trap atomic.load atomic.store atomic.cas \
-            atomic.fetch_add thread.spawn thread.join os.argc os.argv os.env os.env_len \
-            os.exit os.exec_sh os.syscall6 fs.open fs.read fs.write fs.close net.tcp_listen \
-            net.tcp_accept net.tcp_connect net.send net.recv net.close";
-        for name in names.split_whitespace() {
-            let e = call(name, vec![s()], vec![Type::I32]);
-            assert!(infer(&e).is_some(), "{name}");
-            assert_eq!(validate_expr(&e), Ok(()), "{name}");
-        }
-        let bytes = Some(Type::Slice(Box::new(Type::U8)));
-        assert_eq!(infer(&call("os.argv", vec![s()], vec![])), bytes);
-        assert_eq!(infer(&call("os.env", vec![s()], vec![])), bytes);
-        assert_eq!(infer(&call("slice.get", vec![s()], vec![])), Some(Type::U32));
-        assert_eq!(
-            infer(&call("mem.take", vec![], vec![Type::U16])),
-            Some(Type::U16)
-        );
-        assert_eq!(
-            infer(&call("mem.slice", vec![], vec![Type::U16])),
-            Some(Type::Slice(Box::new(Type::U16)))
-        );
-    }
-
-    #[test]
-    fn unknown_result_types_fail_closed() {
-        let unknown = call("os.nope", vec![], vec![]);
-        assert_eq!(infer(&unknown), None);
-        assert!(validate_expr(&unknown).unwrap_err().contains("E_UNKNOWN_FN"));
-        assert!(validate_expr(&call("mem.take", vec![], vec![])).is_err());
-        assert!(validate_expr(&call("slice.get", vec![], vec![])).is_err());
-        let untyped = call("slice.get", vec![expr(ExprKind::Var("q".into()))], vec![]);
-        assert_eq!(infer(&untyped), None);
-        let effective = infer_effective_let_type(
-            &Type::Infer,
-            &untyped,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &TypeLayouts::default(),
-            &ConstEnv::default(),
-        );
-        assert_eq!(effective, Type::Infer);
-        for wrapped in [
-            ExprKind::ArrayLit(vec![untyped.clone()]),
-            ExprKind::ArrayRepeat(Box::new(untyped.clone()), 2),
-            ExprKind::UnOp(UnOp::Neg, Box::new(untyped.clone())),
-            ExprKind::BinOp(
-                BinOp::Add,
-                Box::new(untyped.clone()),
-                Box::new(expr(ExprKind::Int(1))),
-            ),
-        ] {
-            assert_eq!(infer(&expr(wrapped)), None);
-        }
-    }
-
-    const INTS: [Type; 9] = [
-        Type::I8,
-        Type::I16,
-        Type::I32,
-        Type::I64,
-        Type::U8,
-        Type::U16,
-        Type::U32,
-        Type::U64,
-        Type::Usize,
-    ];
-
     fn arr(elem: Type, n: usize) -> Type {
         Type::Array(Box::new(elem), n)
     }
 
     fn lit(elems: Vec<Expr>) -> Expr {
         expr(ExprKind::ArrayLit(elems))
-    }
-
-    fn repeat(val: Expr, n: usize) -> Expr {
-        expr(ExprKind::ArrayRepeat(Box::new(val), n))
-    }
-
-    fn infer_with(e: &Expr, vars: &[(&str, Type)]) -> Option<Type> {
-        infer_expr_type_with_env(
-            e,
-            &BTreeMap::new(),
-            &vars
-                .iter()
-                .map(|(n, t)| (n.to_string(), t.clone()))
-                .collect(),
-            &TypeLayouts::default(),
-            &ConstEnv::default(),
-        )
-    }
-
-    fn infer_every_order(elems: &[Expr], vars: &[(&str, Type)]) -> Option<Type> {
-        let first = infer_with(&lit(elems.to_vec()), vars);
-        for turn in 0..elems.len() {
-            let mut turned = elems.to_vec();
-            turned.rotate_left(turn);
-            assert_eq!(infer_with(&lit(turned.clone()), vars), first);
-            turned.reverse();
-            assert_eq!(infer_with(&lit(turned), vars), first);
-        }
-        first
-    }
-
-    #[test]
-    fn array_literal_joins_every_integer_pair_in_any_order() {
-        for a in &INTS {
-            for b in &INTS {
-                let vars = [("x", a.clone()), ("y", b.clone())];
-                let join = if a == b || b.can_widen_to(a) && !a.can_widen_to(b) {
-                    Some(a.clone())
-                } else if a.can_widen_to(b) && !b.can_widen_to(a) {
-                    Some(b.clone())
-                } else if a.can_widen_to(b) {
-                    Some(Type::U64)
-                } else {
-                    None
-                };
-                for elems in [
-                    vec![var("x"), var("y")],
-                    vec![int(1), var("x"), var("y")],
-                    vec![var("x"), neg(int(1)), var("y"), int(2)],
-                ] {
-                    let want = join.clone().map(|t| arr(t, elems.len()));
-                    assert_eq!(infer_every_order(&elems, &vars), want, "{a:?} {b:?}");
-                }
-                let rows = [
-                    lit(vec![int(1), var("x")]),
-                    lit(vec![var("y"), int(2)]),
-                    repeat(int(0), 2),
-                ];
-                let want = join.map(|t| arr(arr(t, 2), 3));
-                assert_eq!(infer_every_order(&rows, &vars), want, "{a:?} {b:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn array_literal_join_is_the_widest_of_all_elements() {
-        let vars = [("a", Type::I8), ("b", Type::U8), ("c", Type::I16)];
-        let elems = [var("a"), var("b"), var("c")];
-        assert_eq!(infer_every_order(&elems, &vars), Some(arr(Type::I16, 3)));
-        let rows = elems.map(|e| lit(vec![e, int(1)]));
-        assert_eq!(
-            infer_every_order(&rows, &vars),
-            Some(arr(arr(Type::I16, 2), 3))
-        );
-    }
-
-    #[test]
-    fn literal_only_arrays_default_to_i64_or_f64() {
-        assert_eq!(infer(&lit(vec![])), Some(arr(Type::I64, 0)));
-        let ints = lit(vec![int(1), bin(BinOp::Add, int(2), int(3))]);
-        assert_eq!(infer(&ints), Some(arr(Type::I64, 2)));
-        assert_eq!(
-            infer_every_order(&[ints.clone(), repeat(neg(int(4)), 2)], &[]),
-            Some(arr(arr(Type::I64, 2), 2))
-        );
-        let floats = lit(vec![float(1.5), float(2.5)]);
-        assert_eq!(infer(&floats), Some(arr(Type::F64, 2)));
-        assert_eq!(
-            infer_every_order(&[ints, floats], &[]),
-            Some(arr(arr(Type::F64, 2), 2))
-        );
-        assert_eq!(
-            infer_every_order(&[int(1), float(2.5)], &[]),
-            Some(arr(Type::F64, 2))
-        );
-    }
-
-    #[test]
-    fn nested_literal_rows_take_the_type_of_the_typed_element() {
-        for ty in INTS.iter().chain([&Type::F32, &Type::F64]) {
-            let vars = [("x", ty.clone())];
-            let plain = || lit(vec![int(1), int(2)]);
-            for typed in 0..3 {
-                for row in [
-                    lit(vec![int(4), var("x")]),
-                    lit(vec![var("x"), int(4)]),
-                    repeat(var("x"), 2),
-                ] {
-                    let mut rows = vec![plain(), repeat(int(0), 2), plain()];
-                    rows[typed] = row;
-                    let two = lit(rows);
-                    let want = arr(arr(ty.clone(), 2), 3);
-                    assert_eq!(infer_with(&two, &vars), Some(want.clone()));
-                    let flat = || lit(vec![plain(), plain(), plain()]);
-                    for outer in 0..3 {
-                        let mut planes = vec![flat(), repeat(plain(), 3), flat()];
-                        planes[outer] = two.clone();
-                        assert_eq!(
-                            infer_with(&lit(planes), &vars),
-                            Some(arr(want.clone(), 3))
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn float_literals_adapt_to_typed_float_elements() {
-        let vars = [("x", Type::F32), ("y", Type::F64), ("n", Type::I32)];
-        assert_eq!(
-            infer_every_order(&[float(2.5), var("x"), neg(float(1.0))], &vars),
-            Some(arr(Type::F32, 3))
-        );
-        assert_eq!(
-            infer_every_order(&[float(2.5), var("x"), var("y")], &vars),
-            Some(arr(Type::F64, 3))
-        );
-        assert_eq!(infer_every_order(&[float(2.5), var("n")], &vars), None);
-        assert_eq!(infer_every_order(&[var("x"), var("n")], &vars), None);
-    }
-
-    #[test]
-    fn aggregate_elements_need_equal_types() {
-        let strukt = |n: &str| {
-            expr(ExprKind::StructLit {
-                name: n.to_string(),
-                type_args: Vec::new(),
-                fields: Vec::new(),
-            })
-        };
-        let vars = [
-            ("s", Type::Struct("S".to_string())),
-            ("narrow", arr(Type::I32, 2)),
-            ("wide", arr(Type::I64, 2)),
-            ("sizes", arr(Type::Usize, 2)),
-            ("x", Type::I32),
-            ("y", Type::I64),
-            ("u", Type::U64),
-            ("bytes", Type::Slice(Box::new(Type::U8))),
-            ("words", Type::Slice(Box::new(Type::I64))),
-        ];
-        let joined = |elems: &[Expr]| infer_every_order(elems, &vars);
-        let named = |n: &str| Type::Struct(n.to_string());
-        assert_eq!(
-            joined(&[strukt("S"), var("s")]),
-            Some(arr(named("S"), 2))
-        );
-        assert_eq!(joined(&[strukt("S"), strukt("T")]), None);
-        assert_eq!(joined(&[strukt("S"), int(1)]), None);
-        assert_eq!(joined(&[var("narrow"), var("wide")]), None);
-        assert_eq!(joined(&[var("bytes"), var("words")]), None);
-        let row = |e: Expr| lit(vec![e, int(1)]);
-        let rows = |t: Type| Some(arr(arr(t, 2), 2));
-        assert_eq!(joined(&[var("narrow"), row(var("x"))]), rows(Type::I32));
-        assert_eq!(joined(&[var("wide"), row(var("x"))]), rows(Type::I64));
-        assert_eq!(joined(&[var("sizes"), row(var("u"))]), rows(Type::Usize));
-        assert_eq!(joined(&[var("narrow"), row(var("y"))]), None);
-        assert_eq!(
-            joined(&[lit(vec![var("narrow")]), lit(vec![row(var("y"))])]),
-            None
-        );
-        assert_eq!(
-            joined(&[var("bytes"), lit(vec![])]),
-            Some(arr(Type::Slice(Box::new(Type::U8)), 2))
-        );
-    }
-
-    #[test]
-    fn rows_of_different_shape_have_no_join() {
-        let vars = [("x", Type::I32)];
-        let pairs = [
-            (lit(vec![int(1), int(2)]), lit(vec![int(3)])),
-            (lit(vec![var("x"), int(2)]), lit(vec![int(3)])),
-            (lit(vec![var("x")]), repeat(int(0), 2)),
-            (int(1), lit(vec![int(2)])),
-            (var("x"), lit(vec![int(2)])),
-        ];
-        for (a, b) in pairs {
-            assert_eq!(infer_every_order(&[a, b], &vars), None);
-        }
     }
 
     #[test]
@@ -2058,35 +1488,6 @@ mod tests {
         };
         assert_eq!(join_element_types(elems(2)), Some(arr(Type::I32, 2)));
         assert_eq!(join_element_types(elems(3)), None);
-    }
-
-    #[test]
-    fn untyped_let_of_an_array_without_a_join_fails_closed() {
-        let vars = BTreeMap::from([
-            ("x".to_string(), Type::I32),
-            ("y".to_string(), Type::I64),
-            ("u".to_string(), Type::U32),
-        ]);
-        let effective = |value: &Expr| {
-            infer_effective_let_type(
-                &Type::Infer,
-                value,
-                &BTreeMap::new(),
-                &vars,
-                &TypeLayouts::default(),
-                &ConstEnv::default(),
-            )
-        };
-        let mixed = lit(vec![var("x"), var("u")]);
-        assert_eq!(effective(&mixed), Type::Infer);
-        assert_eq!(effective(&repeat(mixed.clone(), 2)), Type::Infer);
-        let first = expr(ExprKind::Index(Box::new(mixed), Box::new(int(0))));
-        assert_eq!(effective(&first), Type::Infer);
-        assert!(TypeLayouts::default().size_of_type(&Type::Infer).is_err());
-        assert_eq!(
-            effective(&lit(vec![var("x"), var("y")])),
-            arr(Type::I64, 2)
-        );
     }
 
     fn int(n: i64) -> Expr {

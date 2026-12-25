@@ -14,6 +14,7 @@ word-parse = { path = "../word-parse" }
 word-surface = { path = "../word-surface" }
 word-cap = { path = "../word-cap" }
 word-hash = { path = "../word-hash" }
+word-hir = { path = "../word-hir" }
 word-ir = { path = "../word-ir" }
 word-ir-interp = { path = "../word-ir-interp" }
 word-ir-lower = { path = "../word-ir-lower" }

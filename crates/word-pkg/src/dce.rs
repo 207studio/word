@@ -254,63 +254,7 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
     let mut seen_impls = BTreeSet::new();
     while let Some(item) = state.queue.pop_front() {
         match item {
-            WorkItem::Fn(name) => {
-                for f in prog.extern_fns.iter().filter(|f| f.name == name) {
-                    for p in &f.params {
-                        state.visit_type(&p.ty);
-                        if let Some(r) = &p.refinement {
-                            state.visit_expr(r, &BTreeSet::from([p.name.clone(), "v".to_string()]));
-                        }
-                    }
-                    state.visit_type(&f.ret_ty);
-                }
-                if let Some(indices) = fn_index.get(&name) {
-                    for &idx in indices {
-                        let f = &prog.functions[idx];
-                        state.current_crate = f.crate_name.clone();
-                        for (_, bs) in &f.type_bounds {
-                            for b in bs {
-                                if b.iface != "Copy" {
-                                    state.mark_iface(&b.iface);
-                                }
-                                for a in &b.args {
-                                    state.visit_type(a);
-                                }
-                            }
-                        }
-                        let mut locals = BTreeSet::new();
-                        for p in &f.params {
-                            state.visit_type(&p.ty);
-                            if let Some(r) = &p.refinement {
-                                let mut rl = locals.clone();
-                                rl.insert(p.name.clone());
-                                rl.insert("v".to_string());
-                                state.visit_expr(r, &rl);
-                            }
-                            locals.insert(p.name.clone());
-                        }
-                        state.visit_type(&f.ret_ty);
-                        if let Some(r) = &f.ret_refinement {
-                            let mut rl = locals.clone();
-                            rl.insert("v".to_string());
-                            rl.insert("ret".to_string());
-                            state.visit_expr(r, &rl);
-                        }
-                        for req in &f.requires {
-                            state.visit_expr(req, &locals);
-                        }
-                        if let Some(dec) = &f.decreases {
-                            state.visit_expr(dec, &locals);
-                        }
-                        let mut ens_locals = locals.clone();
-                        ens_locals.insert("ret".to_string());
-                        for ens in &f.ensures {
-                            state.visit_expr(ens, &ens_locals);
-                        }
-                        state.visit_stmts(&f.body, &mut locals);
-                    }
-                }
-            }
+            WorkItem::Fn(name) => state.visit_fn_item(prog, name),
             WorkItem::Struct(name) => {
                 if let Some(indices) = struct_index.get(&name) {
                     let empty = BTreeSet::new();
@@ -386,71 +330,7 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                 }
             }
             WorkItem::Iface(name) => {
-                if let Some(indices) = iface_index.get(&name) {
-                    for &idx in indices {
-                        let iface = &prog.ifaces[idx];
-                        state.current_crate = iface.crate_name.clone();
-                        for m in &iface.methods {
-                            let mut locals = BTreeSet::new();
-                            for p in &m.params {
-                                state.visit_type(&p.ty);
-                                locals.insert(p.name.clone());
-                                if let Some(r) = &p.refinement {
-                                    let mut rl = locals.clone();
-                                    rl.insert("v".to_string());
-                                    state.visit_expr(r, &rl);
-                                }
-                            }
-                            state.visit_type(&m.ret_ty);
-                            if let Some(r) = &m.ret_refinement {
-                                let mut rl = locals.clone();
-                                rl.insert("v".to_string());
-                                rl.insert("ret".to_string());
-                                state.visit_expr(r, &rl);
-                            }
-                            for req in &m.requires {
-                                state.visit_expr(req, &locals);
-                            }
-                            let mut ens_locals = locals.clone();
-                            ens_locals.insert("ret".to_string());
-                            for ens in &m.ensures {
-                                state.visit_expr(ens, &ens_locals);
-                            }
-                            if let Some(dec) = &m.decreases {
-                                state.visit_expr(dec, &locals);
-                            }
-                        }
-                    }
-                }
-                let short = name.rsplit("::").next().unwrap_or(&name);
-                let short = short.rsplit_once("__").map_or(short, |(_, t)| t);
-                for key in [name.as_str(), short] {
-                    if let Some(indices) = iface_impl_index.get(key) {
-                        for &idx in indices {
-                            if !seen_impls.insert(idx) {
-                                continue;
-                            }
-                            let imp = &prog.iface_impls[idx];
-                            state.visit_type(&imp.target_ty);
-                            for a in &imp.iface_args {
-                                state.visit_type(a);
-                            }
-                            for (_, bs) in &imp.type_bounds {
-                                for b in bs {
-                                    if b.iface != "Copy" {
-                                        state.mark_iface(&b.iface);
-                                    }
-                                    for a in &b.args {
-                                        state.visit_type(a);
-                                    }
-                                }
-                            }
-                            for (_, fname) in &imp.method_fns {
-                                state.mark_fn(fname);
-                            }
-                        }
-                    }
-                }
+                state.visit_iface_item(prog, name, &iface_index, &iface_impl_index, &mut seen_impls);
             }
         }
     }
@@ -824,6 +704,140 @@ impl<'a> DceState<'a> {
                         l.insert(b.clone());
                     }
                     self.visit_stmts(&arm.body, &mut l);
+                }
+            }
+        }
+    }
+
+    fn visit_fn_item(&mut self, prog: &Program, name: String) {
+        let fn_index = self.fn_index;
+        for f in prog.extern_fns.iter().filter(|f| f.name == name) {
+            for p in &f.params {
+                self.visit_type(&p.ty);
+                if let Some(r) = &p.refinement {
+                    self.visit_expr(r, &BTreeSet::from([p.name.clone(), "v".to_string()]));
+                }
+            }
+            self.visit_type(&f.ret_ty);
+        }
+        if let Some(indices) = fn_index.get(&name) {
+            for &idx in indices {
+                let f = &prog.functions[idx];
+                self.current_crate = f.crate_name.clone();
+                for (_, bs) in &f.type_bounds {
+                    for b in bs {
+                        if b.iface != "Copy" {
+                            self.mark_iface(&b.iface);
+                        }
+                        for a in &b.args {
+                            self.visit_type(a);
+                        }
+                    }
+                }
+                let mut locals = BTreeSet::new();
+                for p in &f.params {
+                    self.visit_type(&p.ty);
+                    if let Some(r) = &p.refinement {
+                        let mut rl = locals.clone();
+                        rl.insert(p.name.clone());
+                        rl.insert("v".to_string());
+                        self.visit_expr(r, &rl);
+                    }
+                    locals.insert(p.name.clone());
+                }
+                self.visit_type(&f.ret_ty);
+                if let Some(r) = &f.ret_refinement {
+                    let mut rl = locals.clone();
+                    rl.insert("v".to_string());
+                    rl.insert("ret".to_string());
+                    self.visit_expr(r, &rl);
+                }
+                for req in &f.requires {
+                    self.visit_expr(req, &locals);
+                }
+                if let Some(dec) = &f.decreases {
+                    self.visit_expr(dec, &locals);
+                }
+                let mut ens_locals = locals.clone();
+                ens_locals.insert("ret".to_string());
+                for ens in &f.ensures {
+                    self.visit_expr(ens, &ens_locals);
+                }
+                self.visit_stmts(&f.body, &mut locals);
+            }
+        }
+    }
+
+    fn visit_iface_item(
+        &mut self,
+        prog: &Program,
+        name: String,
+        iface_index: &BTreeMap<String, Vec<usize>>,
+        iface_impl_index: &BTreeMap<String, Vec<usize>>,
+        seen_impls: &mut BTreeSet<usize>,
+    ) {
+        if let Some(indices) = iface_index.get(&name) {
+            for &idx in indices {
+                let iface = &prog.ifaces[idx];
+                self.current_crate = iface.crate_name.clone();
+                for m in &iface.methods {
+                    let mut locals = BTreeSet::new();
+                    for p in &m.params {
+                        self.visit_type(&p.ty);
+                        locals.insert(p.name.clone());
+                        if let Some(r) = &p.refinement {
+                            let mut rl = locals.clone();
+                            rl.insert("v".to_string());
+                            self.visit_expr(r, &rl);
+                        }
+                    }
+                    self.visit_type(&m.ret_ty);
+                    if let Some(r) = &m.ret_refinement {
+                        let mut rl = locals.clone();
+                        rl.insert("v".to_string());
+                        rl.insert("ret".to_string());
+                        self.visit_expr(r, &rl);
+                    }
+                    for req in &m.requires {
+                        self.visit_expr(req, &locals);
+                    }
+                    let mut ens_locals = locals.clone();
+                    ens_locals.insert("ret".to_string());
+                    for ens in &m.ensures {
+                        self.visit_expr(ens, &ens_locals);
+                    }
+                    if let Some(dec) = &m.decreases {
+                        self.visit_expr(dec, &locals);
+                    }
+                }
+            }
+        }
+        let short = name.rsplit("::").next().unwrap_or(&name);
+        let short = short.rsplit_once("__").map_or(short, |(_, t)| t);
+        for key in [name.as_str(), short] {
+            if let Some(indices) = iface_impl_index.get(key) {
+                for &idx in indices {
+                    if !seen_impls.insert(idx) {
+                        continue;
+                    }
+                    let imp = &prog.iface_impls[idx];
+                    self.visit_type(&imp.target_ty);
+                    for a in &imp.iface_args {
+                        self.visit_type(a);
+                    }
+                    for (_, bs) in &imp.type_bounds {
+                        for b in bs {
+                            if b.iface != "Copy" {
+                                self.mark_iface(&b.iface);
+                            }
+                            for a in &b.args {
+                                self.visit_type(a);
+                            }
+                        }
+                    }
+                    for (_, fname) in &imp.method_fns {
+                        self.mark_fn(fname);
+                    }
                 }
             }
         }

@@ -1,7 +1,7 @@
 use word_ast::ast::Program;
 
 use crate::resolve::ResolvedWorkspace;
-use crate::tests::TempDir;
+use crate::test_support::TempDir;
 use crate::{PkgError, PkgErrorCode};
 
 pub(crate) fn load(label: &str, crates: &[(&str, &str, &str)]) -> Result<ResolvedWorkspace, PkgError> {

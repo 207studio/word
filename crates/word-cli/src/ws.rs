@@ -33,7 +33,7 @@ use crate::link::{
 };
 use crate::load::{self, sealed_sets, LoadedWorkspace};
 use crate::merge;
-use crate::pipeline;
+use crate::pipeline::{self, Lowerable};
 use crate::run;
 use crate::stack;
 use crate::trust::Trust;
@@ -63,54 +63,38 @@ pub fn compile_target_bytes_with_opt(
     target: &str,
     opt: word_ir_lower::OptLevel,
 ) -> Result<Vec<u8>, String> {
+    compile_unit_bytes(Lowerable::unshared(prog), target, opt)
+}
+
+pub fn compile_unit_bytes(
+    unit: Lowerable<'_>,
+    target: &str,
+    opt: word_ir_lower::OptLevel,
+) -> Result<Vec<u8>, String> {
     match target {
         "linux-x64" => {
-            let module = word_ir_lower::compile_to_ir_with_opt(
-                prog,
-                word_ir_lower::LowerOptions { keep_pub_exports: false },
-                opt,
-            )?;
+            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: false }, opt)?;
             CodegenX64::compile_ir_to_elf_bytes(&module)
         }
-        "baremetal-x64" => CodegenX64::compile_to_baremetal_bytes_with_opt(prog, 0x100000, opt),
+        "baremetal-x64" => CodegenX64::compile_to_baremetal_bytes_with_opt(unit.program(), 0x100000, opt),
         "wasm32" => {
-            let module = word_ir_lower::compile_to_ir_with_opt(
-                prog,
-                word_ir_lower::LowerOptions { keep_pub_exports: true },
-                opt,
-            )?;
+            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: true }, opt)?;
             CodegenWasm::compile_ir_to_wasm_bytes(&module)
         }
         "windows-x64" => {
-            let module = word_ir_lower::compile_to_ir_with_opt(
-                prog,
-                word_ir_lower::LowerOptions { keep_pub_exports: false },
-                opt,
-            )?;
+            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: false }, opt)?;
             pe64::compile_ir_to_pe64_bytes(&module)
         }
         "linux-arm64" | "android-arm64" => {
-            let module = word_ir_lower::compile_to_ir_with_opt(
-                prog,
-                word_ir_lower::LowerOptions { keep_pub_exports: false },
-                opt,
-            )?;
+            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: false }, opt)?;
             aarch64::compile_ir_to_elf_arm64_bytes(&module)
         }
         "macos-arm64" => {
-            let module = word_ir_lower::compile_to_ir_with_opt(
-                prog,
-                word_ir_lower::LowerOptions { keep_pub_exports: true },
-                opt,
-            )?;
+            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: true }, opt)?;
             macho64::compile_ir_to_macho_arm64_bytes(&module, ApplePlatform::MacOS)
         }
         "ios-arm64" => {
-            let module = word_ir_lower::compile_to_ir_with_opt(
-                prog,
-                word_ir_lower::LowerOptions { keep_pub_exports: true },
-                opt,
-            )?;
+            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: true }, opt)?;
             macho64::compile_ir_to_macho_arm64_bytes(&module, ApplePlatform::IOS)
         }
         other => Err(format!("unknown target '{}'", other)),

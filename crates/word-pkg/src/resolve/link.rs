@@ -1,0 +1,323 @@
+use std::collections::BTreeSet;
+
+use word_ast::ast::{Program, Expr, ExprKind, Stmt, StmtKind};
+
+use crate::dce::{eliminate_dead_code, DceStats};
+use crate::ffi::unify_foreign_symbols;
+use crate::{PkgError, PkgErrorCode};
+use super::ResolvedWorkspace;
+use super::symbols::mangle;
+use super::verify::extend_consts;
+
+impl ResolvedWorkspace {
+    /// Merges `bin_crate` and all of its transitive dependencies into a single linked [`Program`]
+    /// ready for `word-codegen`, validating target compatibility across the dependency closure
+    /// and ensuring `main` is preserved unmangled exclusively for `bin_crate`.
+    pub fn linked_program(&self, bin_crate: &str, target: &str) -> Result<Program, PkgError> {
+        let canonical_bin = self
+            .graph
+            .resolve_crate_name(bin_crate)
+            .ok_or_else(|| {
+                PkgError::new(
+                    PkgErrorCode::UnknownCrate,
+                    format!("unknown binary crate '{}'", bin_crate),
+                )
+                .with_hint(format!(
+                    "available crates: {}",
+                    self.graph
+                        .crates
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })?
+            .to_string();
+
+        let closure = self.graph.transitive_closure(&canonical_bin)?;
+
+        // Validate every crate in the linked transitive closure supports `target`.
+        for cname in &closure {
+            let spec = &self.graph.crates[cname];
+            if !spec.supports_target(target) {
+                let supported = spec
+                    .targets
+                    .as_ref()
+                    .map(|t| t.iter().cloned().collect::<Vec<_>>().join(", "))
+                    .unwrap_or_else(|| "all".to_string());
+                return Err(PkgError::new(
+                    PkgErrorCode::TargetUnsupported,
+                    format!(
+                        "cannot link '{}' for target '{}': crate '{}' only supports [{}]",
+                        canonical_bin, target, cname, supported
+                    ),
+                )
+                .with_crate(cname)
+                .with_file(spec.manifest_path.display().to_string())
+                .with_hint(format!(
+                    "add \"{}\" to `targets` in {} or build for a supported target",
+                    target,
+                    spec.manifest_path.display()
+                )));
+            }
+        }
+
+        if target != self.graph.target {
+            if let Some(cname) = closure
+                .iter()
+                .find(|c| !self.graph.crates[*c].target_entries.is_empty())
+            {
+                return Err(PkgError::new(
+                    PkgErrorCode::TargetUnsupported,
+                    format!(
+                        "workspace was loaded for '{}' but crate '{}' has per-target sources; reload it for '{}'",
+                        self.graph.target, cname, target
+                    ),
+                )
+                .with_crate(cname));
+            }
+        }
+
+        let mut merged = Program::default();
+
+        for cname in &closure {
+            let rc = &self.crates[cname];
+            let mut prog = rc.resolved_program.clone();
+            let is_target_bin = cname == &canonical_bin;
+            let mangled_main = mangle(&rc.ident, "main");
+
+            if is_target_bin {
+                // Ensure target bin crate's entry `main` is unmangled.
+                let has_unmangled_main = prog.functions.iter().any(|f| f.name == "main");
+                if !has_unmangled_main && prog.functions.iter().any(|f| f.name == mangled_main) {
+                    rename_fn_in_program(&mut prog, &mangled_main, "main");
+                }
+            } else {
+                // Ensure non-target dependency crates never collide on unmangled `"main"`.
+                if prog.functions.iter().any(|f| f.name == "main") {
+                    rename_fn_in_program(&mut prog, "main", &mangled_main);
+                }
+            }
+
+            extend_consts(&mut merged.consts, prog.consts);
+            merged.resources.extend(prog.resources);
+            merged.structs.extend(prog.structs);
+            merged.enums.extend(prog.enums);
+            merged.type_aliases.extend(prog.type_aliases);
+            merged.ifaces.extend(prog.ifaces);
+            merged.iface_impls.extend(prog.iface_impls);
+            merged.functions.extend(prog.functions);
+            merged.drops.extend(prog.drops);
+            merged.extern_fns.extend(prog.extern_fns);
+        }
+
+        unify_foreign_symbols(&mut merged, &BTreeSet::new())?;
+        Ok(merged)
+    }
+
+    /// Convenience helper combining [`Self::linked_program`] and [`eliminate_dead_code`] rooted at `"main"`.
+    pub fn linked_program_with_dce(
+        &self,
+        bin_crate: &str,
+        target: &str,
+    ) -> Result<(Program, DceStats), PkgError> {
+        let mut prog = self.linked_program(bin_crate, target)?;
+        let stats = eliminate_dead_code(&mut prog, &["main"]);
+        Ok((prog, stats))
+    }
+}
+
+pub(super) fn rename_fn_in_program(prog: &mut Program, old_name: &str, new_name: &str) {
+    for f in &mut prog.functions {
+        if f.name == old_name {
+            f.name = new_name.to_string();
+        }
+        for p in &mut f.params {
+            if let Some(ref mut r) = p.refinement {
+                rename_callee_in_expr(r, old_name, new_name);
+            }
+        }
+        if let Some(ref mut r) = f.ret_refinement {
+            rename_callee_in_expr(r, old_name, new_name);
+        }
+        for req in &mut f.requires {
+            rename_callee_in_expr(req, old_name, new_name);
+        }
+        for ens in &mut f.ensures {
+            rename_callee_in_expr(ens, old_name, new_name);
+        }
+        if let Some(ref mut dec) = f.decreases {
+            rename_callee_in_expr(dec, old_name, new_name);
+        }
+        rename_callee_in_stmts(&mut f.body, old_name, new_name);
+    }
+    for d in &mut prog.drops {
+        rename_callee_in_stmts(&mut d.body, old_name, new_name);
+    }
+}
+
+pub(super) fn rename_callee_in_stmts(stmts: &mut [Stmt], old_name: &str, new_name: &str) {
+    for stmt in stmts {
+        match &mut stmt.kind {
+            StmtKind::Let {
+                refinement, value, ..
+            } => {
+                rename_callee_in_expr(value, old_name, new_name);
+                if let Some(ref mut r) = refinement {
+                    rename_callee_in_expr(r, old_name, new_name);
+                }
+            }
+            StmtKind::LetMatch {
+                refinement,
+                scrutinee,
+                arms,
+                ..
+            } => {
+                rename_callee_in_expr(scrutinee, old_name, new_name);
+                for arm in arms {
+                    if let Some(ref mut p) = arm.pattern {
+                        rename_callee_in_expr(p, old_name, new_name);
+                    }
+                    rename_callee_in_stmts(&mut arm.body, old_name, new_name);
+                }
+                if let Some(ref mut r) = refinement {
+                    rename_callee_in_expr(r, old_name, new_name);
+                }
+            }
+            StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+                rename_callee_in_expr(value, old_name, new_name);
+            }
+            StmtKind::IndexAssign { index, value, .. } => {
+                rename_callee_in_expr(index, old_name, new_name);
+                rename_callee_in_expr(value, old_name, new_name);
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                rename_callee_in_expr(cond, old_name, new_name);
+                rename_callee_in_stmts(then_body, old_name, new_name);
+                rename_callee_in_stmts(else_body, old_name, new_name);
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                rename_callee_in_expr(scrutinee, old_name, new_name);
+                for arm in arms {
+                    if let Some(ref mut p) = arm.pattern {
+                        rename_callee_in_expr(p, old_name, new_name);
+                    }
+                    rename_callee_in_stmts(&mut arm.body, old_name, new_name);
+                }
+            }
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                rename_callee_in_expr(cond, old_name, new_name);
+                for inv in invariants {
+                    rename_callee_in_expr(inv, old_name, new_name);
+                }
+                if let Some(ref mut dec) = decreases {
+                    rename_callee_in_expr(dec, old_name, new_name);
+                }
+                rename_callee_in_stmts(body, old_name, new_name);
+            }
+            StmtKind::Return(e) | StmtKind::Expr(e) => {
+                rename_callee_in_expr(e, old_name, new_name);
+            }
+            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        }
+    }
+}
+
+pub(super) fn rename_callee_in_expr(expr: &mut Expr, old_name: &str, new_name: &str) {
+    match &mut expr.kind {
+        ExprKind::Call { callee, args, .. } => {
+            if callee == old_name {
+                *callee = new_name.to_string();
+            }
+            if callee == "thread.spawn" {
+                if let Some(ExprKind::Var(spawned)) = args.first_mut().map(|a| &mut a.kind) {
+                    if spawned == old_name {
+                        *spawned = new_name.to_string();
+                    }
+                }
+            }
+            for a in args {
+                rename_callee_in_expr(a, old_name, new_name);
+            }
+        }
+        ExprKind::BinOp(_, _, _) => {
+            let mut stack: Vec<&mut Expr> = vec![expr];
+            while let Some(cur) = stack.pop() {
+                if matches!(&cur.kind, ExprKind::BinOp(_, _, _)) {
+                    if let ExprKind::BinOp(_, l, r) = &mut cur.kind {
+                        stack.push(r.as_mut());
+                        stack.push(l.as_mut());
+                    }
+                } else {
+                    rename_callee_in_expr(cur, old_name, new_name);
+                }
+            }
+        }
+        ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) | ExprKind::Cast(x, _) => {
+            rename_callee_in_expr(x, old_name, new_name);
+        }
+        ExprKind::ArrayLit(elems) => {
+            for e in elems {
+                rename_callee_in_expr(e, old_name, new_name);
+            }
+        }
+        ExprKind::ArrayRepeat(v, _) | ExprKind::ArrayRepeatConst(v, _) => {
+            rename_callee_in_expr(v, old_name, new_name);
+        }
+        ExprKind::Index(a, i) => {
+            rename_callee_in_expr(a, old_name, new_name);
+            rename_callee_in_expr(i, old_name, new_name);
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                rename_callee_in_expr(v, old_name, new_name);
+            }
+        }
+        ExprKind::EnumVariant { payload, .. } => {
+            if let Some(p) = payload {
+                rename_callee_in_expr(p, old_name, new_name);
+            }
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Unit
+        | ExprKind::Var(_)
+        | ExprKind::NewResource { .. } => {}
+        ExprKind::MethodCall { receiver, args, .. } => {
+            rename_callee_in_expr(receiver, old_name, new_name);
+            for a in args {
+                rename_callee_in_expr(a, old_name, new_name);
+            }
+        }
+        ExprKind::Try(x) => rename_callee_in_expr(x, old_name, new_name),
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            rename_callee_in_expr(cond, old_name, new_name);
+            rename_callee_in_stmts(then_body, old_name, new_name);
+            rename_callee_in_stmts(else_body, old_name, new_name);
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            rename_callee_in_expr(scrutinee, old_name, new_name);
+            for arm in arms {
+                if let Some(ref mut p) = arm.pattern {
+                    rename_callee_in_expr(p, old_name, new_name);
+                }
+                rename_callee_in_stmts(&mut arm.body, old_name, new_name);
+            }
+        }
+    }
+}

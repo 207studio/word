@@ -1,0 +1,144 @@
+use std::collections::HashMap;
+
+use word_ast::ast::{DropDecl, ExternFnDecl, FnDecl, Param, TypeBound};
+
+use crate::DOMAIN_ABI_V2;
+use crate::canon::{hash_effects, hash_opt_str, hash_ownership, hash_strs, hash_type, hash_types};
+use crate::expr::hash_expr;
+use crate::hasher::DomainHasher;
+use crate::refs::SymbolRefs;
+use crate::stmt::hash_stmt;
+
+/// Computes the domain-separated SHA-256 contract-only Merkle hash of a function
+/// (visibility + crate + signature + req + ens + eff; excludes implementation body).
+/// Callers depend ONLY on the callee's contract hash, NOT its implementation body.
+pub(crate) fn hash_type_bounds(h: &mut DomainHasher, bounds: &[(String, Vec<TypeBound>)]) {
+    h.write_tag("TYPE_BOUNDS");
+    h.write_u64(bounds.len() as u64);
+    for (tp, bs) in bounds {
+        h.write_str(tp);
+        h.write_u64(bs.len() as u64);
+        for b in bs {
+            h.write_str(&b.iface);
+            hash_types(h, &b.args);
+        }
+    }
+}
+
+pub fn contract_hash(f: &FnDecl) -> String {
+    let mut h = DomainHasher::new(DOMAIN_ABI_V2);
+    h.write_tag("CONTRACT");
+    h.write_str(&f.crate_name);
+    h.write_bool(f.is_pub);
+    h.write_str(&f.name);
+    hash_strs(&mut h, &f.type_params);
+    hash_type_bounds(&mut h, &f.type_bounds);
+    hash_opt_str(&mut h, f.mono_origin.as_deref());
+    hash_opt_str(&mut h, f.method_of.as_deref());
+    hash_opt_str(&mut h, f.method_name.as_deref());
+    h.write_bool(f.is_extern_c);
+
+    let env = hash_params(&mut h, &f.params);
+
+    hash_type(&mut h, &f.ret_ty);
+    hash_ownership(&mut h, f.ret_ownership);
+    if let Some(r) = &f.ret_refinement {
+        h.write_bool(true);
+        let mut renv = env.clone();
+        renv.insert("v".to_string(), "$ret".to_string());
+        renv.insert("ret".to_string(), "$ret".to_string());
+        hash_expr(&mut h, r, &renv);
+    } else {
+        h.write_bool(false);
+    }
+
+    hash_effects(&mut h, &f.effects);
+
+    h.write_u64(f.requires.len() as u64);
+    for req in &f.requires {
+        hash_expr(&mut h, req, &env);
+    }
+
+    let mut ens_env = env.clone();
+    ens_env.insert("ret".to_string(), "$ret".to_string());
+    h.write_u64(f.ensures.len() as u64);
+    for ens in &f.ensures {
+        hash_expr(&mut h, ens, &ens_env);
+    }
+
+    if let Some(dec) = &f.decreases {
+        h.write_bool(true);
+        hash_expr(&mut h, dec, &env);
+    } else {
+        h.write_bool(false);
+    }
+
+    h.finish_hex()
+}
+
+pub(crate) fn hash_params(h: &mut DomainHasher, params: &[Param]) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    h.write_u64(params.len() as u64);
+    for (idx, p) in params.iter().enumerate() {
+        let sym = format!("$p{}", idx);
+        env.insert(p.name.clone(), sym.clone());
+        hash_ownership(h, p.ownership);
+        hash_type(h, &p.ty);
+        if let Some(r) = &p.refinement {
+            h.write_bool(true);
+            let mut renv = env.clone();
+            renv.insert("v".to_string(), sym);
+            hash_expr(h, r, &renv);
+        } else {
+            h.write_bool(false);
+        }
+    }
+    env
+}
+
+pub fn extern_contract_hash(f: &ExternFnDecl) -> String {
+    let mut h = DomainHasher::new(DOMAIN_ABI_V2);
+    h.write_tag("EXTERN_CONTRACT");
+    h.write_str(&f.crate_name);
+    h.write_bool(f.is_pub);
+    h.write_str(&f.name);
+    hash_params(&mut h, &f.params);
+    hash_type(&mut h, &f.ret_ty);
+    hash_effects(&mut h, &f.effects);
+    h.finish_hex()
+}
+
+pub(crate) fn fn_body_hash(f: &FnDecl, refs: &mut SymbolRefs) -> String {
+    let mut h = DomainHasher::new(DOMAIN_ABI_V2);
+    h.write_tag("TEMPLATE_BODY");
+    let mut env = HashMap::new();
+    for (idx, p) in f.params.iter().enumerate() {
+        env.insert(p.name.clone(), format!("$p{}", idx));
+    }
+    let mut next_local = 0usize;
+    h.write_u64(f.body.len() as u64);
+    for stmt in &f.body {
+        hash_stmt(&mut h, stmt, &mut env, &mut next_local, refs);
+    }
+    h.finish_hex()
+}
+
+pub(crate) fn drop_decl_hash(d: &DropDecl, with_body: bool, refs: &mut SymbolRefs) -> String {
+    let mut h = DomainHasher::new(DOMAIN_ABI_V2);
+    h.write_tag("DROP");
+    h.write_str(&d.crate_name);
+    h.write_str(&d.type_name);
+    hash_strs(&mut h, &d.type_params);
+    hash_opt_str(&mut h, d.mono_origin.as_deref());
+    hash_effects(&mut h, &d.effects);
+    h.write_bool(with_body);
+    if with_body {
+        let mut env = HashMap::from([(d.self_name.clone(), "$self".to_string())]);
+        let mut next_local = 0usize;
+        h.write_u64(d.body.len() as u64);
+        for stmt in &d.body {
+            hash_stmt(&mut h, stmt, &mut env, &mut next_local, refs);
+        }
+    }
+    h.finish_hex()
+}

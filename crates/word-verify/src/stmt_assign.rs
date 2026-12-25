@@ -1,0 +1,668 @@
+use crate::struct_ssa::StructTy;
+use crate::smt_bridge::Obligation;
+use std::collections::{BTreeSet, HashMap};
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
+use crate::state::{ResourceStatus, VerifyState};
+use crate::summary::{field_path, place_root_var};
+use crate::escape::StorePath;
+use crate::Verifier;
+
+impl<'a> Verifier<'a> {
+    #[inline(never)]
+    pub(crate) fn assign(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState) -> bool {
+        let StmtKind::Assign { name, value } = &stmt.kind else {
+            return false;
+        };
+        let var_ty = st.var_types.get(name).cloned();
+        let mut val_info = self.verify_value(f, value, var_ty.as_ref().unwrap_or(&Type::Infer), st);
+
+        // Linear resource leak / move check on assignment
+        let is_self_assign = matches!(&value.kind, ExprKind::Var(src) if src == name);
+        if !is_self_assign {
+            if let Some((old_r, Ownership::Own, ResourceStatus::Live(old_s))) =
+                st.linear_state.get(name).cloned()
+            {
+                self.emit_fn_diag(
+                    f,
+                    "E_RESOURCE_LEAK",
+                    &stmt.span,
+                    format!(
+                        "linear resource leak: overwriting unconsumed `{}: {}@{}`",
+                        name, old_r, old_s
+                    ),
+                    Some(format!("linear resource {} consumed before assignment", name)),
+                    format!("consume `{}` before reassigning it", name),
+                );
+            }
+            if let ExprKind::Var(src) = &value.kind {
+                if let Some((sr, sown, sstat)) = st.linear_state.get(src).cloned() {
+                    let target_own = st
+                        .var_ownership
+                        .get(name)
+                        .copied()
+                        .unwrap_or(Ownership::Own);
+                    if sown == Ownership::View && target_own == Ownership::Own {
+                        self.emit_fn_diag(
+                            f,
+                            "E_VIEW_MOVE",
+                            &stmt.span,
+                            format!(
+                                "cannot move `view` resource '{}' into `own` variable '{}'",
+                                src, name
+                            ),
+                            Some(format!("own {}", name)),
+                            format!("assign an `own` resource to '{}'", name),
+                        );
+                    }
+                    if let ResourceStatus::Live(ss) = sstat {
+                        if target_own == Ownership::Own {
+                            st.linear_state.insert(
+                                src.clone(),
+                                (sr.clone(), sown, ResourceStatus::Consumed(stmt.span.line)),
+                            );
+                        }
+                        st.linear_state.insert(
+                            name.clone(),
+                            (sr, target_own, ResourceStatus::Live(ss)),
+                        );
+                    } else {
+                        st.linear_state.insert(
+                            name.clone(),
+                            (sr, target_own, sstat),
+                        );
+                    }
+                }
+            } else if let Some(Type::Resource { name: rname, state }) = val_info.ty.as_ref() {
+                let target_own = st
+                    .var_ownership
+                    .get(name)
+                    .copied()
+                    .unwrap_or(Ownership::Own);
+                st.linear_state.insert(
+                    name.clone(),
+                    (rname.clone(), target_own, ResourceStatus::Live(state.clone())),
+                );
+            }
+        }
+
+        if let (Some(Type::Slice(ref elem)), ExprKind::Str(lit)) = (&var_ty, &value.kind) {
+            if **elem == Type::U8 {
+                val_info.ty = Some(Type::Slice(Box::new(Type::U8)));
+                val_info.slice_len = Some(LinExpr::constant(lit.len() as i128));
+                val_info.is_view = true;
+            }
+        }
+
+        if let Some(ref target) = var_ty {
+            self.check_flow(f, st, target, &val_info, value, &stmt.span);
+        }
+
+        self.check_caller_store(f, name, StorePath::Whole, &val_info, &stmt.span);
+
+        if matches!(var_ty, Some(Type::Slice(_))) && val_info.is_view {
+            // Prevent laundering a read-only `view` slice into a mutable slice variable!
+            st.var_ownership.insert(name.clone(), Ownership::View);
+        }
+
+        let ssa = st.fresh(name);
+        st.bind_ssa(name.clone(), ssa.clone());
+        // SOUNDNESS FIX (Mythos v1.0.1): Reassigning a buffer var MUST invalidate its old tracked capacity!
+        st.buf_caps.remove(name);
+        st.freed_bufs.remove(name);
+        if let ExprKind::Call { callee, args, .. } = &value.kind {
+            if callee == "mem.alloc" && args.len() == 1 {
+                if let Some(cap_lin) = self.expr_to_lin(&args[0], st, &HashMap::new()) {
+                    st.buf_caps.insert(name.clone(), cap_lin);
+                }
+            } else if callee == "os.argc" && args.is_empty() {
+                st.argc_ssa = Some(ssa.clone());
+            }
+        } else if let ExprKind::Var(src_v) = &value.kind {
+            if st.freed_bufs.contains(src_v) {
+                st.freed_bufs.insert(name.clone());
+            }
+        }
+        if let Some(ref lin) = val_info.lin {
+            st.bind_value(&ssa, lin);
+        }
+        match &var_ty {
+            Some(Type::Slice(_)) => {
+                let len_key = format!("{}.len", name);
+                let len_ssa = st.fresh(&len_key);
+                st.bind_ssa(len_key.clone(), len_ssa.clone());
+                st.slice_len_keys.insert(len_key);
+                st.assume_slice_len_range(&len_ssa);
+                if let Some(ref slen) = val_info.slice_len {
+                    st.equate(&len_ssa, slen.clone());
+                }
+                if !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .insert(name.clone(), val_info.buf_origins.clone());
+                } else {
+                    st.slice_buf_origin.remove(name);
+                }
+                if val_info.is_freed_slice {
+                    st.freed_slices.insert(name.clone());
+                } else {
+                    st.freed_slices.remove(name);
+                }
+                if val_info.is_stack_slice {
+                    st.stack_slices.insert(name.clone());
+                } else {
+                    st.stack_slices.remove(name);
+                }
+                if let ExprKind::Call { callee, args, .. } = &value.kind {
+                    if callee == "slice.from_array" {
+                        if let Some(arg0) = args.first() {
+                            if let Some(fp) = field_path(arg0) {
+                                st.record_array_slice_alias(&fp, name);
+                            } else if let Some(root) = place_root_var(arg0) {
+                                st.record_array_slice_alias(root, name);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Type::Struct(sname)) => {
+                self.bind_struct_value_ssa(f, st, name, sname, value, &val_info);
+                let mut embedded = BTreeSet::new();
+                crate::summary::collect_embedded_array_aliases(value, &st.array_slice_aliases, &mut embedded);
+                for r in embedded {
+                    if r != *name {
+                        st.record_array_slice_alias(&r, name);
+                    }
+                }
+            }
+            Some(Type::Generic { name: sname, args }) if self.structs.contains_key(sname) => {
+                self.bind_struct_value_ssa_generic(f, st, name, StructTy { name: sname, args }, value, &val_info);
+                let mut embedded = BTreeSet::new();
+                crate::summary::collect_embedded_array_aliases(value, &st.array_slice_aliases, &mut embedded);
+                for r in embedded {
+                    if r != *name {
+                        st.record_array_slice_alias(&r, name);
+                    }
+                }
+            }
+            Some(Type::Enum(ename)) => {
+                self.assume_enum_range(st, &ssa, ename);
+                if val_info.is_view {
+                    st.ro_enum_vars.insert(name.clone());
+                } else {
+                    st.ro_enum_vars.remove(name);
+                }
+                if !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .insert(name.clone(), val_info.buf_origins.clone());
+                } else {
+                    st.slice_buf_origin.remove(name);
+                }
+                if val_info.is_freed_slice {
+                    st.freed_slices.insert(name.clone());
+                } else {
+                    st.freed_slices.remove(name);
+                }
+                if val_info.is_stack_slice {
+                    st.stack_slices.insert(name.clone());
+                } else {
+                    st.stack_slices.remove(name);
+                }
+            }
+            Some(Type::Generic { name: ename, .. }) if self.enums.contains_key(ename) => {
+                self.assume_enum_range(st, &ssa, ename);
+                if val_info.is_view {
+                    st.ro_enum_vars.insert(name.clone());
+                } else {
+                    st.ro_enum_vars.remove(name);
+                }
+                if !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .insert(name.clone(), val_info.buf_origins.clone());
+                } else {
+                    st.slice_buf_origin.remove(name);
+                }
+                if val_info.is_freed_slice {
+                    st.freed_slices.insert(name.clone());
+                } else {
+                    st.freed_slices.remove(name);
+                }
+                if val_info.is_stack_slice {
+                    st.stack_slices.insert(name.clone());
+                } else {
+                    st.stack_slices.remove(name);
+                }
+            }
+            Some(Type::Array(_, _) | Type::NamedArray(_, _)) => {
+                if val_info.is_view {
+                    st.ro_enum_vars.insert(name.clone());
+                } else {
+                    st.ro_enum_vars.remove(name);
+                }
+                if !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .insert(name.clone(), val_info.buf_origins.clone());
+                } else {
+                    st.slice_buf_origin.remove(name);
+                }
+                if val_info.is_freed_slice {
+                    st.freed_slices.insert(name.clone());
+                } else {
+                    st.freed_slices.remove(name);
+                }
+                if val_info.is_stack_slice {
+                    st.stack_slices.insert(name.clone());
+                } else {
+                    st.stack_slices.remove(name);
+                }
+                st.propagate_alias_taint(
+                    name,
+                    val_info.is_view || !val_info.ro_struct_fields.is_empty(),
+                    val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty(),
+                    &val_info.buf_origins,
+                    val_info.is_freed_slice,
+                );
+            }
+            Some(ty) => {
+                self.assume_range_for_type(st, ty, &ssa);
+                if !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .insert(name.clone(), val_info.buf_origins.clone());
+                } else {
+                    st.slice_buf_origin.remove(name);
+                }
+            }
+            None => st.assume_i64_range(&ssa),
+        }
+        false
+    }
+
+    #[inline(never)]
+    pub(crate) fn field_assign(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState) -> bool {
+        let StmtKind::FieldAssign { target, fields, value } = &stmt.kind else {
+            return false;
+        };
+        let full_path = if fields.is_empty() {
+            target.clone()
+        } else {
+            format!("{}.{}", target, fields.join("."))
+        };
+        if st.var_ownership.get(target) == Some(&Ownership::View) {
+            self.emit_fn_diag(
+                f,
+                "E_VIEW_MUTATE",
+                &stmt.span,
+                format!("cannot mutate field `{}` through read-only `view` borrow", full_path),
+                Some(format!("view {}", target)),
+                format!("remove `view` from parameter `{}` to allow field mutation", target),
+            );
+        }
+
+        // Resolve nested struct field chain and check existence
+        let resolved_field_ty = if let Some(root_ty) = st.var_types.get(target).cloned() {
+            let mut cur = root_ty;
+            let mut ok = true;
+            for fld in fields {
+                match cur {
+                    Type::Struct(ref sname) => {
+                        if let Some(decl_fields) = self.structs.get(sname) {
+                            if let Some((_, fty, _)) = decl_fields.iter().find(|(n, _, _)| n == fld) {
+                                cur = fty.clone();
+                            } else {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_UNKNOWN_FIELD",
+                                    &stmt.span,
+                                    format!("struct `{}` has no field `{}` in assignment `{}`", sname, fld, full_path),
+                                    None,
+                                    format!("check declared fields of struct `{}`", sname),
+                                );
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            self.emit_fn_diag(
+                                f,
+                                "E_UNKNOWN_STRUCT",
+                                &stmt.span,
+                                format!("unknown struct `{}` in field assignment `{}`", sname, full_path),
+                                None,
+                                format!("declare `struct {}` before mutating its fields", sname),
+                            );
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Type::Generic { ref name, ref args } if self.structs.contains_key(name) => {
+                        if let Some(decl_fields) = self.struct_fields_substituted(name, args) {
+                            if let Some((_, fty, _)) = decl_fields.into_iter().find(|(n, _, _)| n == fld) {
+                                cur = fty;
+                            } else {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_UNKNOWN_FIELD",
+                                    &stmt.span,
+                                    format!("struct `{}` has no field `{}` in assignment `{}`", name, fld, full_path),
+                                    None,
+                                    format!("check declared fields of struct `{}`", name),
+                                );
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ref other => {
+                        self.emit_fn_diag(
+                            f,
+                            "E_UNKNOWN_FIELD",
+                            &stmt.span,
+                            format!("cannot access field `{}` on non-struct type `{}` in `{}`", fld, other.display(), full_path),
+                            None,
+                            format!("ensure `{}` has a struct type with field `{}`", target, fld),
+                        );
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok { Some(cur) } else { None }
+        } else {
+            None
+        };
+
+        let expected = resolved_field_ty.clone().unwrap_or(Type::Infer);
+        let mut val_info = self.verify_value(f, value, &expected, st);
+
+        if let (Some(Type::Slice(ref elem)), ExprKind::Str(lit)) = (&resolved_field_ty, &value.kind) {
+            if **elem == Type::U8 {
+                val_info.ty = Some(Type::Slice(Box::new(Type::U8)));
+                val_info.slice_len = Some(LinExpr::constant(lit.len() as i128));
+                val_info.is_view = true;
+            }
+        }
+
+        if let Some(ref fty) = resolved_field_ty {
+            if fty.is_numeric() || val_info.ty.as_ref().is_some_and(Type::is_float) {
+                self.check_flow(f, st, fty, &val_info, value, &stmt.span);
+            } else if let Some(ref vty) = val_info.ty {
+                if !Self::types_compatible(fty, vty) {
+                    self.emit_fn_diag(
+                        f,
+                        "E_TYPE_MISMATCH",
+                        &stmt.span,
+                        format!("cannot assign value of type `{}` to field `{}` of type `{}`", vty.display(), full_path, fty.display()),
+                        None,
+                        format!("assign a value of type `{}` to `{}`", fty.display(), full_path),
+                    );
+                }
+            }
+        }
+
+        self.check_caller_store(f, target, StorePath::Inside, &val_info, &stmt.span);
+
+        let ssa = st.fresh(&full_path);
+        st.bind_ssa(full_path.clone(), ssa.clone());
+        if let Some(ref lin) = val_info.lin {
+            st.bind_value(&ssa, lin);
+        }
+        match &resolved_field_ty {
+            Some(Type::Slice(_)) => {
+                let len_key = format!("{}.len", full_path);
+                let len_ssa = st.fresh(&len_key);
+                st.bind_ssa(len_key.clone(), len_ssa.clone());
+                st.slice_len_keys.insert(len_key);
+                st.assume_slice_len_range(&len_ssa);
+                if let Some(ref slen) = val_info.slice_len {
+                    st.equate(&len_ssa, slen.clone());
+                }
+                if val_info.is_view {
+                    st.view_fields.insert(full_path.clone());
+                } else {
+                    st.view_fields.remove(&full_path);
+                }
+                if !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .insert(full_path.clone(), val_info.buf_origins.clone());
+                } else {
+                    st.slice_buf_origin.remove(&full_path);
+                }
+                if val_info.is_freed_slice {
+                    st.freed_slices.insert(full_path.clone());
+                } else {
+                    st.freed_slices.remove(&full_path);
+                }
+                if val_info.is_stack_slice {
+                    st.stack_slices.insert(full_path.clone());
+                } else {
+                    st.stack_slices.remove(&full_path);
+                }
+            }
+            Some(Type::Struct(sub_sname)) => {
+                self.bind_struct_value_ssa(f, st, &full_path, sub_sname, value, &val_info);
+            }
+            Some(Type::Generic { name: sub_sname, args }) if self.structs.contains_key(sub_sname) => {
+                self.bind_struct_value_ssa_generic(f, st, &full_path, StructTy { name: sub_sname, args }, value, &val_info);
+            }
+            Some(Type::Enum(ename)) => {
+                self.assume_enum_range(st, &ssa, ename);
+                if val_info.is_view {
+                    st.view_fields.insert(full_path.clone());
+                } else {
+                    st.view_fields.remove(&full_path);
+                }
+                if !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .insert(full_path.clone(), val_info.buf_origins.clone());
+                } else {
+                    st.slice_buf_origin.remove(&full_path);
+                }
+                if val_info.is_freed_slice {
+                    st.freed_slices.insert(full_path.clone());
+                } else {
+                    st.freed_slices.remove(&full_path);
+                }
+                if val_info.is_stack_slice {
+                    st.stack_slices.insert(full_path.clone());
+                } else {
+                    st.stack_slices.remove(&full_path);
+                }
+            }
+            Some(Type::Generic { name: ename, .. }) if self.enums.contains_key(ename) => {
+                self.assume_enum_range(st, &ssa, ename);
+                if val_info.is_view {
+                    st.view_fields.insert(full_path.clone());
+                } else {
+                    st.view_fields.remove(&full_path);
+                }
+                if !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .insert(full_path.clone(), val_info.buf_origins.clone());
+                } else {
+                    st.slice_buf_origin.remove(&full_path);
+                }
+                if val_info.is_freed_slice {
+                    st.freed_slices.insert(full_path.clone());
+                } else {
+                    st.freed_slices.remove(&full_path);
+                }
+                if val_info.is_stack_slice {
+                    st.stack_slices.insert(full_path.clone());
+                } else {
+                    st.stack_slices.remove(&full_path);
+                }
+            }
+            Some(Type::Array(_, _) | Type::NamedArray(_, _)) => {
+                if val_info.is_view {
+                    st.view_fields.insert(full_path.clone());
+                } else {
+                    st.view_fields.remove(&full_path);
+                }
+                if !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .insert(full_path.clone(), val_info.buf_origins.clone());
+                } else {
+                    st.slice_buf_origin.remove(&full_path);
+                }
+                if val_info.is_freed_slice {
+                    st.freed_slices.insert(full_path.clone());
+                } else {
+                    st.freed_slices.remove(&full_path);
+                }
+                if val_info.is_stack_slice {
+                    st.stack_slices.insert(full_path.clone());
+                } else {
+                    st.stack_slices.remove(&full_path);
+                }
+                st.propagate_alias_taint(
+                    &full_path,
+                    val_info.is_view || !val_info.ro_struct_fields.is_empty(),
+                    val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty(),
+                    &val_info.buf_origins,
+                    val_info.is_freed_slice,
+                );
+            }
+            Some(fty) => self.assume_range_for_type(st, fty, &ssa),
+            None => st.assume_i64_range(&ssa),
+        }
+        let what = format!("assigning `{}`", full_path);
+        self.prove_invariants_above(f, st, &full_path, &what, &stmt.span);
+        false
+    }
+
+    #[inline(never)]
+    pub(crate) fn index_assign(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState) -> bool {
+        let StmtKind::IndexAssign { array, index, value } = &stmt.kind else {
+            return false;
+        };
+        st.terms.borrow_mut().disturb(array);
+        let idx_info = self.verify_expr_info(f, index, st);
+        self.require_numeric(f, &idx_info, index);
+        let arr_ty = st.var_types.get(array).cloned();
+        let val_info = match &arr_ty {
+            Some(Type::Array(elem, _) | Type::Slice(elem)) => self.verify_value(f, value, elem, st),
+            _ => self.verify_expr_info(f, value, st),
+        };
+        if st.var_ownership.get(array) == Some(&Ownership::View) {
+            self.emit_fn_diag(
+                f,
+                "E_VIEW_MUTATE",
+                &stmt.span,
+                format!("cannot mutate element `{}[{}]` through read-only `view` borrow", array, index.to_source()),
+                Some(format!("view {}", array)),
+                format!("remove `view` from `{}` to allow indexed mutation", array),
+            );
+        }
+        match arr_ty {
+            Some(Type::Array(elem_ty, n)) => {
+                if let Some(idx_e) = idx_info.lin {
+                    let bounds_goal = Formula::And(vec![
+                        Formula::ge(idx_e.clone(), LinExpr::constant(0)),
+                        Formula::lt(idx_e, LinExpr::constant(n as i128)),
+                    ]);
+                    if self.check_obligation(
+                        f,
+                        st,
+                        &bounds_goal,
+                        Obligation {
+                            code: "E_BOUNDS_UNPROVEN",
+                            msg: &format!("array write `{}[{}]` out-of-bounds (len = {})", array, index.to_source(), n),
+                            violated: Some(format!("0 <= {} < {}", index.to_source(), n)),
+                            span: &stmt.span,
+                            hint: &format!("prove `0 <= {} && {} < {}` via `req`, `inv`, or `if` guard", index.to_source(), index.to_source(), n),
+                        },
+                    ) {
+                        st.eliminated_bounds_checks += 1;
+                    }
+                } else {
+                    self.emit_fn_diag(
+                        f,
+                        "E_BOUNDS_UNPROVEN",
+                        &stmt.span,
+                        format!("non-linear array write index `{}` cannot be proven in bounds [0, {})", index.to_source(), n),
+                        Some(format!("0 <= {} < {}", index.to_source(), n)),
+                        "mask or guard index with a decidable linear bound".to_string(),
+                    );
+                }
+                self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
+                let writes_ro = val_info.is_view || !val_info.ro_struct_fields.is_empty();
+                let writes_stack = val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty();
+                if writes_ro {
+                    st.ro_enum_vars.insert(array.clone());
+                }
+                if !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .entry(array.clone())
+                        .or_default()
+                        .extend(val_info.buf_origins.iter().cloned());
+                }
+                if val_info.is_freed_slice {
+                    st.freed_slices.insert(array.clone());
+                }
+                if writes_stack {
+                    st.stack_slices.insert(array.clone());
+                }
+                self.check_caller_store(f, array, StorePath::Inside, &val_info, &stmt.span);
+                st.propagate_alias_taint(
+                    array,
+                    writes_ro,
+                    writes_stack,
+                    &val_info.buf_origins,
+                    val_info.is_freed_slice,
+                );
+            }
+            Some(Type::Slice(elem_ty)) => {
+                if st.is_slice_freed(array) {
+                    self.emit_fn_diag(
+                        f,
+                        "E_USE_AFTER_FREE",
+                        &stmt.span,
+                        format!(
+                            "use-after-free: slice `{}` derives from a buffer freed via `mem.free`",
+                            array
+                        ),
+                        Some(format!("backing buffer of `{}` live", array)),
+                        format!("do not write to `{}` after freeing its backing buffer", array),
+                    );
+                }
+                self.require_effect(f, "mem", "slice.store", &stmt.span);
+                let len_e = LinExpr::var(st.current_ssa(&format!("{}.len", array)));
+                if let Some(idx_e) = idx_info.lin {
+                    let bounds_goal = Formula::And(vec![
+                        Formula::ge(idx_e.clone(), LinExpr::constant(0)),
+                        Formula::lt(idx_e, len_e),
+                    ]);
+                    if self.check_obligation(
+                        f,
+                        st,
+                        &bounds_goal,
+                        Obligation {
+                            code: "E_SLICE_BOUNDS",
+                            msg: &format!("slice write `{}[{}]` out of bounds (must prove `0 <= idx && idx < {}.len`)", array, index.to_source(), array),
+                            violated: Some(format!("0 <= {} && {} < {}.len", index.to_source(), index.to_source(), array)),
+                            span: &stmt.span,
+                            hint: &format!("guard `if {0} >= 0 && {0} < {1}.len` or iterate with `for {0} in 0..{1}.len`", index.to_source(), array),
+                        },
+                    ) {
+                        st.eliminated_bounds_checks += 1;
+                    }
+                } else {
+                    self.emit_fn_diag(
+                        f,
+                        "E_SLICE_BOUNDS",
+                        &stmt.span,
+                        format!("non-linear slice write index `{}` cannot be proven in [0, {}.len)", index.to_source(), array),
+                        Some(format!("0 <= {} && {} < {}.len", index.to_source(), index.to_source(), array)),
+                        format!("guard index with `0 <= idx && idx < {}.len`", array),
+                    );
+                }
+                self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
+                self.check_slice_element_store(f, array, &elem_ty, &val_info, &stmt.span);
+            }
+            Some(_) => self.type_mismatch(f, &stmt.span, format!("`{}` cannot be indexed", array)),
+            None => {}
+        }
+        false
+    }
+}

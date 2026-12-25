@@ -1,0 +1,205 @@
+use std::collections::HashMap;
+
+use word_ast::ast::{Stmt, StmtKind};
+
+use crate::canon::{hash_ownership, hash_type, hash_var_ref};
+use crate::expr::walk_expr;
+use crate::hasher::DomainHasher;
+use crate::refs::{SymbolRefs, collect_type_refs};
+
+pub(crate) fn hash_stmt(
+    h: &mut DomainHasher,
+    stmt: &Stmt,
+    env: &mut HashMap<String, String>,
+    next_local: &mut usize,
+    refs: &mut SymbolRefs,
+) {
+    match &stmt.kind {
+        StmtKind::Let {
+            name,
+            ownership,
+            ty,
+            refinement,
+            value,
+        } => {
+            h.write_tag("stmt:let");
+            hash_ownership(h, *ownership);
+            hash_type(h, ty);
+            collect_type_refs(ty, refs);
+            walk_expr(h, value, env, refs);
+            let sym = format!("$l{}", *next_local);
+            *next_local += 1;
+            env.insert(name.clone(), sym.clone());
+            if let Some(r) = refinement {
+                h.write_bool(true);
+                let mut renv = env.clone();
+                renv.insert("v".to_string(), sym);
+                walk_expr(h, r, &renv, refs);
+            } else {
+                h.write_bool(false);
+            }
+        }
+        StmtKind::LetMatch {
+            name,
+            ownership,
+            ty,
+            refinement,
+            scrutinee,
+            arms,
+        } => {
+            h.write_tag("stmt:let_match");
+            hash_ownership(h, *ownership);
+            hash_type(h, ty);
+            collect_type_refs(ty, refs);
+            walk_expr(h, scrutinee, env, refs);
+            h.write_u64(arms.len() as u64);
+            for arm in arms {
+                if let Some(p) = &arm.pattern {
+                    h.write_bool(true);
+                    walk_expr(h, p, env, refs);
+                } else {
+                    h.write_bool(false);
+                }
+                let mut env_a = env.clone();
+                if let Some(bind) = &arm.binding {
+                    h.write_bool(true);
+                    let sym = format!("$l{}", *next_local);
+                    *next_local += 1;
+                    env_a.insert(bind.clone(), sym);
+                } else {
+                    h.write_bool(false);
+                }
+                h.write_u64(arm.body.len() as u64);
+                for s in &arm.body {
+                    hash_stmt(h, s, &mut env_a, next_local, refs);
+                }
+            }
+            let sym = format!("$l{}", *next_local);
+            *next_local += 1;
+            env.insert(name.clone(), sym.clone());
+            if let Some(r) = refinement {
+                h.write_bool(true);
+                let mut renv = env.clone();
+                renv.insert("v".to_string(), sym);
+                walk_expr(h, r, &renv, refs);
+            } else {
+                h.write_bool(false);
+            }
+        }
+        StmtKind::Assign { name, value } => {
+            h.write_tag("stmt:assign");
+            hash_var_ref(h, name, env);
+            walk_expr(h, value, env, refs);
+        }
+        StmtKind::FieldAssign {
+            target,
+            fields,
+            value,
+        } => {
+            h.write_tag("stmt:field_assign");
+            hash_var_ref(h, target, env);
+            h.write_u64(fields.len() as u64);
+            for fld in fields {
+                h.write_str(fld);
+            }
+            walk_expr(h, value, env, refs);
+        }
+        StmtKind::IndexAssign {
+            array,
+            index,
+            value,
+        } => {
+            h.write_tag("stmt:idx_assign");
+            hash_var_ref(h, array, env);
+            walk_expr(h, index, env, refs);
+            walk_expr(h, value, env, refs);
+        }
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            h.write_tag("stmt:if");
+            walk_expr(h, cond, env, refs);
+            h.write_u64(then_body.len() as u64);
+            let mut env_t = env.clone();
+            for s in then_body {
+                hash_stmt(h, s, &mut env_t, next_local, refs);
+            }
+            h.write_tag("stmt:else");
+            h.write_u64(else_body.len() as u64);
+            let mut env_e = env.clone();
+            for s in else_body {
+                hash_stmt(h, s, &mut env_e, next_local, refs);
+            }
+        }
+        StmtKind::Match { scrutinee, arms } => {
+            h.write_tag("stmt:match");
+            walk_expr(h, scrutinee, env, refs);
+            h.write_u64(arms.len() as u64);
+            for arm in arms {
+                if let Some(p) = &arm.pattern {
+                    h.write_bool(true);
+                    walk_expr(h, p, env, refs);
+                } else {
+                    h.write_bool(false);
+                }
+                let mut env_a = env.clone();
+                if let Some(bind) = &arm.binding {
+                    h.write_bool(true);
+                    let sym = format!("$l{}", *next_local);
+                    *next_local += 1;
+                    env_a.insert(bind.clone(), sym);
+                } else {
+                    h.write_bool(false);
+                }
+                h.write_u64(arm.body.len() as u64);
+                for s in &arm.body {
+                    hash_stmt(h, s, &mut env_a, next_local, refs);
+                }
+            }
+        }
+        StmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            body,
+        } => {
+            h.write_tag("stmt:while");
+            walk_expr(h, cond, env, refs);
+            h.write_u64(invariants.len() as u64);
+            for inv in invariants {
+                walk_expr(h, inv, env, refs);
+            }
+            if let Some(dec) = decreases {
+                h.write_bool(true);
+                walk_expr(h, dec, env, refs);
+            } else {
+                h.write_bool(false);
+            }
+            h.write_u64(body.len() as u64);
+            let mut env_b = env.clone();
+            for s in body {
+                hash_stmt(h, s, &mut env_b, next_local, refs);
+            }
+        }
+        StmtKind::Break => h.write_tag("stmt:break"),
+        StmtKind::Return(e) => {
+            h.write_tag("stmt:ret");
+            walk_expr(h, e, env, refs);
+        }
+        StmtKind::Expr(e) => {
+            h.write_tag("stmt:expr");
+            walk_expr(h, e, env, refs);
+        }
+        StmtKind::Transition { var, new_state } => {
+            h.write_tag("stmt:trans");
+            hash_var_ref(h, var, env);
+            h.write_str(new_state);
+        }
+        StmtKind::Consume { var } => {
+            h.write_tag("stmt:consume");
+            hash_var_ref(h, var, env);
+        }
+    }
+}

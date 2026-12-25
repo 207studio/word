@@ -3,7 +3,6 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{self, Command};
 
-use word_ast::ast;
 use word_ir_interp::{interpret_entry_with_hosts, HostRegistry, InterpVal};
 
 use crate::json::{emit_error, emit_human_diag, emit_pkg_error, diag_to_json, wants_agent_format};
@@ -11,6 +10,7 @@ use crate::link::{
     host_target, link_object, linked_target_program, take_std_flag, LinkError, TempDir, LINK_HINT,
 };
 use crate::load;
+use crate::pipeline::Lowerable;
 use crate::ws::{compile_target_bytes, default_jobs, verify_workspace_crates};
 
 pub const DEFAULT_STEP_LIMIT: u64 = 500_000_000;
@@ -26,12 +26,12 @@ fn exit_code_of(status: process::ExitStatus) -> i32 {
         .unwrap_or_else(|| status.signal().map_or(1, |s| 128 + s))
 }
 
-pub fn interpret(program: &ast::Program, steps: u64, leak_check: bool, agent_fmt: bool) -> ! {
-    let module = match word_ir_lower::compile_to_ir(
-        program,
+pub fn interpret(unit: Lowerable<'_>, steps: u64, leak_check: bool, agent_fmt: bool) -> ! {
+    let module = match unit.to_ir(
         word_ir_lower::LowerOptions {
             keep_pub_exports: false,
         },
+        word_ir_lower::OptLevel::Release,
     ) {
         Ok(m) => m,
         Err(e) => fail(agent_fmt, "E_CODEGEN", &e, None, 4),

@@ -7,15 +7,30 @@ fn base(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
 }
 
-/// The type of a value as far as the verifier knows it; string literals are byte slices.
-pub(crate) fn known_type(info: &ExprInfo, expr: &Expr) -> Option<Type> {
-    match &expr.kind {
-        ExprKind::Str(_) => Some(Type::Slice(Box::new(Type::U8))),
-        _ => info.ty.clone().filter(|t| *t != Type::Infer),
+fn numeric_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) => true,
+        ExprKind::UnOp(UnOp::Neg, inner) => numeric_literal(inner),
+        ExprKind::BinOp(_, l, r) => numeric_literal(l) && numeric_literal(r),
+        ExprKind::Call { args, .. } => !args.is_empty() && args.iter().all(numeric_literal),
+        _ => false,
     }
 }
 
 impl<'a> Verifier<'a> {
+    /// The type of a value as far as the verifier knows it; string literals are byte slices.
+    pub(crate) fn known_type(&self, f: &FnDecl, info: &ExprInfo, expr: &Expr) -> Option<Type> {
+        let ours = match &expr.kind {
+            ExprKind::Str(_) => Some(Type::Slice(Box::new(Type::U8))),
+            _ => info.ty.clone().filter(|t| *t != Type::Infer),
+        };
+        if numeric_literal(expr) {
+            return ours;
+        }
+        let typed = self.view.expr_ty(expr).filter(|t| !matches!(t, word_hir::HirTy::Resource { .. }));
+        self.backend_type(&f.crate_name, ours.as_ref(), typed).or(ours)
+    }
+
     fn canonical_struct_id(&self, crate_name: &str, name: &str) -> (String, String) {
         if let Some((c, b)) = name.rsplit_once("::") {
             return (c.to_string(), b.to_string());
@@ -136,20 +151,20 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn require_bool(&mut self, f: &FnDecl, info: &ExprInfo, expr: &Expr) {
-        if known_type(info, expr).is_some_and(|t| t != Type::Bool) {
+        if self.known_type(f, info, expr).is_some_and(|t| t != Type::Bool) {
             self.type_mismatch(f, &expr.span, format!("condition `{}` is not a `bool`", expr.to_source()));
         }
     }
 
     pub(crate) fn require_numeric(&mut self, f: &FnDecl, info: &ExprInfo, expr: &Expr) {
-        if known_type(info, expr).is_some_and(|t| !self.is_scalar(&t)) {
+        if self.known_type(f, info, expr).is_some_and(|t| !self.is_scalar(&t)) {
             self.type_mismatch(f, &expr.span, format!("`{}` is not a number", expr.to_source()));
         }
     }
 
     /// Operands of `op` must both be numbers, or be compared with a value of the same type.
     pub(crate) fn check_operands(&mut self, f: &FnDecl, op: BinOp, whole: &Expr, (li, l): (&ExprInfo, &Expr), (ri, r): (&ExprInfo, &Expr)) {
-        let (a, b) = (known_type(li, l), known_type(ri, r));
+        let (a, b) = (self.known_type(f, li, l), self.known_type(f, ri, r));
         let equality = matches!(op, BinOp::Eq | BinOp::Ne);
         let ordering = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
         if !equality && !ordering {

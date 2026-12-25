@@ -1,3 +1,4 @@
+use crate::hir_view::summary_key;
 use crate::StructDecls;
 use crate::shapes::{ShapeSource, Shapes, SLICE_PATH_LIMIT};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -239,20 +240,6 @@ pub(crate) fn enum_may_contain_slice(
     false
 }
 
-pub(crate) fn resolve_summary_callee_key(
-    caller_crate: &str,
-    callee: &str,
-    name_to_key: &BTreeMap<String, String>,
-) -> Option<String> {
-    if !callee.contains("::") && !caller_crate.is_empty() {
-        let same = format!("{}::{}", caller_crate, callee);
-        if name_to_key.contains_key(&same) {
-            return Some(same);
-        }
-    }
-    name_to_key.get(callee).cloned()
-}
-
 pub(crate) fn expr_loop_uaf_origins(
     e: &Expr,
     freed_in_loop: &BTreeSet<String>,
@@ -420,7 +407,7 @@ pub(crate) struct RoSummaryCtx<'a> {
     pub(crate) structs: &'a StructDecls,
     pub(crate) enums: &'a HashMap<String, HashMap<String, EnumVariantDecl>>,
     pub(crate) var_types: &'a HashMap<String, Type>,
-    pub(crate) name_to_key: &'a BTreeMap<String, String>,
+    pub(crate) defs: &'a word_hir::DefTable,
     pub(crate) hir_summaries: &'a word_hir::SummaryStore,
     pub(crate) fn_returns_ro_slice: &'a BTreeMap<String, bool>,
     pub(crate) fn_returns_ro_struct_fields: &'a BTreeMap<String, BTreeSet<String>>,
@@ -501,7 +488,7 @@ impl<'a> RoSummaryCtx<'a> {
                             ro_vars.insert(root.to_string());
                         }
                     }
-                } else if let Some(ckey) = resolve_summary_callee_key(self.caller_crate, callee, self.name_to_key) {
+                } else if let Some(ckey) = summary_key(self.defs, self.caller_crate, callee) {
                     if let Some(csum) = self.hir_summaries.by_key.get(&ckey) {
                         for (&pidx, pw) in &csum.param_ro_writes {
                             if let Some(arg) = args.get(pidx) {
@@ -629,7 +616,7 @@ impl<'a> RoSummaryCtx<'a> {
                     })
                     .unwrap_or(false),
                 _ => {
-                    if let Some(ckey) = resolve_summary_callee_key(self.caller_crate, callee, self.name_to_key) {
+                    if let Some(ckey) = summary_key(self.defs, self.caller_crate, callee) {
                         if self.fn_returns_ro_slice.get(&ckey) == Some(&true)
                             || self.fn_returns_ro_enum.get(&ckey) == Some(&true)
                         {
@@ -716,7 +703,7 @@ impl<'a> RoSummaryCtx<'a> {
                     if let Some(a) = args.first() {
                         out.extend(self.expr_ro_struct_fields(a, ro_vars, ro_struct_fields));
                     }
-                } else if let Some(ckey) = resolve_summary_callee_key(self.caller_crate, callee, self.name_to_key) {
+                } else if let Some(ckey) = summary_key(self.defs, self.caller_crate, callee) {
                     if let Some(s) = self.fn_returns_ro_struct_fields.get(&ckey) {
                         out.extend(s.iter().cloned());
                     }

@@ -5,7 +5,7 @@ use word_ast::ast::{ExprKind, StmtKind};
 
 use crate::dce::eliminate_dead_code;
 use crate::resolve::ResolvedWorkspace;
-use crate::tests::TempDir;
+use crate::test_support::TempDir;
 use crate::{find_std_root, PkgError, PkgErrorCode};
 
 fn package(name: &str, extra: &str) -> String {

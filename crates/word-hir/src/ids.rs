@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
-use word_ast::ast::{Program, Span};
+use word_ast::ast::{
+    builtin_os_resources, builtin_os_result_enums, Program, ResourceDecl, Span,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CrateId(pub u32);
@@ -158,7 +160,7 @@ impl DefTable {
         self.entries.is_empty()
     }
 
-    pub fn lookup(&self, kind: DefKind, context_crate: &str, name: &str) -> Option<DefId> {
+    fn lookup_exact(&self, kind: DefKind, context_crate: &str, name: &str) -> Option<DefId> {
         if let Some((c, short)) = name.split_once("::") {
             if let Some(cid) = self.crate_id(c) {
                 if let Some(&id) = self.by_kind_crate_name.get(&(kind, cid, short.to_string())) {
@@ -176,12 +178,6 @@ impl DefTable {
             if let Some(&id) = self.by_kind_crate_name.get(&(kind, cid, name.to_string())) {
                 return Some(id);
             }
-            if !context_crate.is_empty() && !name.contains("__") {
-                let prefixed = format!("{}__{}", context_crate.replace('-', "_"), name);
-                if let Some(&id) = self.by_kind_crate_name.get(&(kind, cid, prefixed)) {
-                    return Some(id);
-                }
-            }
         }
         if let Some(ids) = self.by_kind_name.get(&(kind, name.to_string())) {
             if ids.len() == 1 {
@@ -194,6 +190,20 @@ impl DefTable {
         None
     }
 
+    fn lookup_prefixed(&self, kind: DefKind, context_crate: &str, name: &str) -> Option<DefId> {
+        if context_crate.is_empty() || name.contains("__") {
+            return None;
+        }
+        let cid = self.crate_id(context_crate)?;
+        let prefixed = format!("{}__{}", context_crate.replace('-', "_"), name);
+        self.by_kind_crate_name.get(&(kind, cid, prefixed)).copied()
+    }
+
+    pub fn lookup(&self, kind: DefKind, context_crate: &str, name: &str) -> Option<DefId> {
+        self.lookup_exact(kind, context_crate, name)
+            .or_else(|| self.lookup_prefixed(kind, context_crate, name))
+    }
+
     pub fn lookup_type(&self, context_crate: &str, name: &str) -> Option<DefId> {
         self.lookup(DefKind::Struct, context_crate, name)
             .or_else(|| self.lookup(DefKind::Enum, context_crate, name))
@@ -201,8 +211,40 @@ impl DefTable {
     }
 
     pub fn lookup_fn(&self, context_crate: &str, name: &str) -> Option<DefId> {
-        self.lookup(DefKind::Fn, context_crate, name)
-            .or_else(|| self.lookup(DefKind::ExternFn, context_crate, name))
+        self.lookup_exact(DefKind::Fn, context_crate, name)
+            .or_else(|| self.lookup_exact(DefKind::ExternFn, context_crate, name))
+            .or_else(|| self.lookup_prefixed(DefKind::Fn, context_crate, name))
+            .or_else(|| self.lookup_prefixed(DefKind::ExternFn, context_crate, name))
+    }
+
+    pub(crate) fn ids_of_kind(&self, kind: DefKind) -> Vec<DefId> {
+        self.entries
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    pub(crate) fn declares_type(program: &Program, name: &str) -> bool {
+        program.structs.iter().any(|s| s.name == name)
+            || program.enums.iter().any(|e| e.name == name)
+            || program.resources.iter().any(|r| r.name == name)
+            || program.type_aliases.iter().any(|a| a.name == name)
+    }
+
+    fn add_builtins(&mut self, program: &Program) {
+        for e in builtin_os_result_enums() {
+            if !Self::declares_type(program, &e.name) {
+                self.insert("", &e.name, Visibility::Public, DefKind::Enum, e.span);
+            }
+        }
+        let mut resources = builtin_os_resources();
+        resources.push(builtin_thread_resource());
+        for r in resources {
+            if !Self::declares_type(program, &r.name) {
+                self.insert("", &r.name, Visibility::Public, DefKind::Resource, r.span);
+            }
+        }
     }
 
     pub fn from_program(program: &Program) -> Self {
@@ -238,7 +280,18 @@ impl DefTable {
         for d in &program.drops {
             t.insert(&d.crate_name, &d.type_name, Visibility::Public, DefKind::Drop, d.span);
         }
+        t.add_builtins(program);
         t
+    }
+}
+
+pub(crate) fn builtin_thread_resource() -> ResourceDecl {
+    ResourceDecl {
+        is_pub: true,
+        crate_name: String::new(),
+        name: "Thread".to_string(),
+        states: vec!["Running".to_string(), "Joined".to_string()],
+        span: Span::new(0, 0),
     }
 }
 

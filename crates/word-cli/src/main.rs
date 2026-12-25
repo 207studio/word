@@ -1267,6 +1267,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     };
     let single::Checked {
         program,
+        hir,
         report,
         unverified,
         std_used,
@@ -1312,9 +1313,10 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         return;
     }
 
+    let unit = pipeline::Lowerable::verified(&program, hir.as_ref());
     if interp {
         run::interpret(
-            &program,
+            unit,
             steps.unwrap_or(run::DEFAULT_STEP_LIMIT),
             leak_check,
             format_agent,
@@ -1352,14 +1354,10 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         word_ir_lower::OptLevel::Fast
     };
     let compiled_bytes = if elf_object {
-        word_ir_lower::compile_to_ir_with_opt(
-            &program,
-            word_ir_lower::LowerOptions { keep_pub_exports: true },
-            opt,
-        )
-        .and_then(|m| word_codegen::x64::CodegenX64::compile_ir_to_elf_object_bytes(&m))
+        unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: true }, opt)
+            .and_then(|m| word_codegen::x64::CodegenX64::compile_ir_to_elf_object_bytes(&m))
     } else {
-        ws::compile_target_bytes_with_opt(&program, &target, opt)
+        ws::compile_unit_bytes(unit, &target, opt)
     };
     let mut compiled_bytes = match compiled_bytes {
         Ok(b) => b,

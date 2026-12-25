@@ -341,7 +341,7 @@ impl<'a> Verifier<'a> {
                     Some(s.clone())
                 } else if st.var_types.contains_key(name) || st.ssa_map.contains_key(name) {
                     Some(LinExpr::var(st.current_ssa(name)))
-                } else if let Some(&cval) = self.const_env.get(name) {
+                } else if let Some(cval) = self.const_value(&st.crate_name, name) {
                     match cval {
                         ConstVal::Int(v) => Some(LinExpr::constant(v)),
                         ConstVal::Bool(b) => Some(LinExpr::constant(if b { 1 } else { 0 })),
@@ -398,7 +398,7 @@ impl<'a> Verifier<'a> {
                 matches!(op, BinOp::And | BinOp::Or | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
             }
             ExprKind::Var(name) if !subst.contains_key(name) && !st.var_types.contains_key(name) => {
-                matches!(self.const_env.get(name), Some(ConstVal::Bool(_)))
+                matches!(self.const_value(&st.crate_name, name), Some(ConstVal::Bool(_)))
                     || st.bool_ssas.contains(&st.current_ssa(name))
             }
             ExprKind::Var(name) if !subst.contains_key(name) => st.var_types.get(name) == Some(&Type::Bool),
@@ -591,11 +591,11 @@ impl<'a> Verifier<'a> {
                     self.collect_expr_mutated_structs(f, fe, out);
                 }
             }
-            ExprKind::Call { callee, args, type_args } => {
+            ExprKind::Call { args, type_args, .. } => {
                 for a in args {
                     self.collect_expr_mutated_structs(f, a, out);
                 }
-                let sig = self.resolve_call_sig(f, callee, type_args);
+                let sig = self.resolve_call_sig(f, e);
                 if let Some(sig) = sig.filter(|s| s.ret_ownership == Ownership::Copy) {
                     let tp_map: HashMap<String, Type> = sig
                         .type_params
@@ -682,8 +682,8 @@ impl<'a> Verifier<'a> {
             structs: &self.structs,
             enums: &self.enums,
             var_types: &outer_st.var_types,
-            name_to_key: &self.fn_name_to_key,
-            hir_summaries: &self.hir_summaries,
+            defs: &self.view.program.defs,
+            hir_summaries: &self.view.program.summaries,
             fn_returns_ro_slice: &self.fn_returns_ro_slice,
             fn_returns_ro_struct_fields: &self.fn_returns_ro_struct_fields,
             fn_returns_ro_enum: &self.fn_returns_ro_enum,
@@ -872,7 +872,7 @@ impl<'a> Verifier<'a> {
                     self.collect_expr_freed_bufs(f, fe, out);
                 }
             }
-            ExprKind::Call { callee, args, type_args } => {
+            ExprKind::Call { callee, args, .. } => {
                 for a in args {
                     self.collect_expr_freed_bufs(f, a, out);
                 }
@@ -880,7 +880,7 @@ impl<'a> Verifier<'a> {
                     if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.first() {
                         out.insert(bname.clone());
                     }
-                } else if let Some(sig) = self.resolve_call_sig(f, callee, type_args) {
+                } else if let Some(sig) = self.resolve_call_sig(f, e) {
                     let ckey = fn_canonical_key(&sig);
                     if let Some(freed_idxs) = self.fn_frees_params.get(&ckey) {
                         let replaces = self.fn_replaces_params.get(&ckey);

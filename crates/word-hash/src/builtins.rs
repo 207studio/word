@@ -1,0 +1,45 @@
+use word_ast::ast::{Expr, ExprKind};
+
+/// Returns `true` iff `callee` is a built-in WORD intrinsic rather than a user-defined function.
+pub fn is_builtin_callee(callee: &str) -> bool {
+    callee.starts_with("io.")
+        || callee.starts_with("os.")
+        || callee.starts_with("mem.")
+        || callee.starts_with("str.")
+        || callee.starts_with("clock.")
+        || callee.starts_with("hw.")
+        || callee.starts_with("slice.")
+        || callee.starts_with("fs.")
+        || callee.starts_with("net.")
+        || matches!(
+            callee,
+            "min" | "max" | "sat_sub" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+        )
+        || matches!(
+            callee,
+            "old"
+                | "rt.trap"
+                | "atomic.load"
+                | "atomic.store"
+                | "atomic.cas"
+                | "atomic.fetch_add"
+                | "thread.spawn"
+                | "thread.join"
+        )
+}
+
+pub(crate) fn spawn_target(callee: &str, args: &[Expr]) -> Option<String> {
+    if callee != "thread.spawn" {
+        return None;
+    }
+    match &args.first()?.kind {
+        ExprKind::Var(name) => Some(name.clone()),
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            payload: None,
+            ..
+        } => Some(format!("{}::{}", enum_name, variant)),
+        _ => None,
+    }
+}

@@ -1,0 +1,443 @@
+use crate::smt_bridge::Obligation;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use word_ast::ast::*;
+use word_smt::LinExpr;
+use crate::borrow;
+use crate::old::{bind_old, rewrite_old};
+use crate::cap::fn_canonical_key;
+use crate::state::{ExprInfo, ResourceStatus, VerifyState};
+use crate::summary::field_path;
+use crate::Verifier;
+
+impl<'a> Verifier<'a> {
+    pub(crate) fn check_no_leaks(&mut self, f: &FnDecl, st: &VerifyState, returned_var: Option<&str>, span: &Span) {
+        let mut leaked: Vec<(String, String, String)> = Vec::new();
+        for (var, (rname, own, status)) in &st.linear_state {
+            if Some(var.as_str()) == returned_var {
+                continue;
+            }
+            if *own == Ownership::Own {
+                if let ResourceStatus::Live(cur_s) = status {
+                    leaked.push((var.clone(), rname.clone(), cur_s.clone()));
+                }
+            }
+        }
+        leaked.sort();
+        for (var, rname, cur_s) in leaked {
+            self.emit_fn_diag(
+                f,
+                "E_RESOURCE_LEAK",
+                span,
+                format!("linear resource leak: `{}: {}@{}` was never consumed or returned", var, rname, cur_s),
+                Some(format!("linear resource {} consumed exactly once", var)),
+                format!("call a closing/consuming function on `{}` or `consume {}` before returning", var, var),
+            );
+        }
+    }
+
+    pub(crate) fn check_scoped_leaks(
+        &mut self,
+        f: &FnDecl,
+        st: &VerifyState,
+        outer_keys: &HashSet<String>,
+        span: &Span,
+    ) {
+        let mut leaked: Vec<(String, String, String)> = Vec::new();
+        for (var, (rname, own, status)) in &st.linear_state {
+            if outer_keys.contains(var) {
+                continue;
+            }
+            if *own == Ownership::Own {
+                if let ResourceStatus::Live(cur_s) = status {
+                    leaked.push((var.clone(), rname.clone(), cur_s.clone()));
+                }
+            }
+        }
+        leaked.sort();
+        for (var, rname, cur_s) in leaked {
+            self.emit_fn_diag(
+                f,
+                "E_RESOURCE_LEAK",
+                span,
+                format!("scoped linear resource leak: `{}: {}@{}` went out of scope unconsumed", var, rname, cur_s),
+                Some(format!("linear resource {} consumed before scope exit", var)),
+                format!("consume `{}` before leaving this block/branch/loop", var),
+            );
+        }
+    }
+
+    pub(crate) fn report_generic(&mut self, f: &FnDecl) -> bool {
+        if self.can_verify_generic_modular(f) {
+            return false;
+        }
+        let generic = Program {
+            functions: vec![f.clone()],
+            ..Program::default()
+        }
+        .has_generics();
+        if generic {
+            self.emit_fn_diag(
+                f,
+                "E_TYPE_MISMATCH",
+                &f.span,
+                format!("`{}` still has generic types; monomorphise before verification", f.name),
+                None,
+                "run `monomorphize_program` and verify the instantiated program".to_string(),
+            );
+        }
+        generic
+    }
+
+    pub(crate) fn report_ownership(&mut self, f: &FnDecl) {
+        let key = fn_canonical_key(f);
+        let Some(report) = self.items.own.get(&key) else { return };
+        let diags: Vec<_> = report
+            .diags
+            .iter()
+            .map(|d| (d.code, d.span, d.message.clone(), d.hint))
+            .collect();
+        let drops = report.drops.clone();
+        for (code, span, message, hint) in diags {
+            self.emit_fn_diag(f, code, &span, message, None, hint.to_string());
+        }
+        let mut seen = BTreeSet::new();
+        for (type_key, span) in drops {
+            if !seen.insert(type_key.clone()) {
+                continue;
+            }
+            if self.items.generics.is_type_argument(&key, &type_key) {
+                continue;
+            }
+            let effects = self
+                .items
+                .units
+                .iter()
+                .find(|u| u.key == type_key)
+                .and_then(|u| self.required_from(f, &fn_canonical_key(&u.function)))
+                .unwrap_or_default();
+            let label = format!("drop of `{}`", type_key);
+            for effect in effects {
+                self.require_effect(f, &effect, &label, &span);
+                self.check_crate_cap_budget(f, &effect, Some(&label), &span);
+            }
+        }
+        let through_drop = !f.effects.iter().any(|e| e == "diverge")
+            && self.items.units.iter().any(|u| {
+                let node = fn_canonical_key(&u.function);
+                node != key
+                    && self.call_graph.in_same_recursive_scc(&key, &node)
+                    && !u.function.effects.iter().any(|e| e == "diverge")
+            });
+        if through_drop {
+            self.emit_fn_diag(
+                f,
+                "E_RECURSION_NON_TOTAL",
+                &f.span,
+                format!("`{}` recurses through an implicit drop, which has no termination measure", f.name),
+                None,
+                "move the value out of the cycle or declare `eff { diverge }`".to_string(),
+            );
+        }
+    }
+
+    pub(crate) fn report_seal_purity(&mut self, f: &FnDecl) {
+        if !f.is_pub {
+            return;
+        }
+        let owner = self.owning_crate_for(f).to_string();
+        let Some(sealed) = self.cap_policy.sealed.get(&owner) else { return };
+        let key = fn_canonical_key(f);
+        let sources = self.fn_effects.get(&key);
+        let hidden = f
+            .effects
+            .iter()
+            .chain(
+                sources
+                    .into_iter()
+                    .flatten()
+                    .filter(|(s, _)| s.origin == owner && !self.items.generics.inherited(&key, s))
+                    .map(|(s, _)| &s.effect),
+            )
+            .find(|e| sealed.contains(*e))
+            .cloned();
+        // Dependents see only the signature of a non-generic item, so foreign effects under a
+        // sealed name would be hidden along with the crate's own.
+        let foreign = if f.mono_origin.is_some() || self.items.generics.instances.contains_key(&key) {
+            None
+        } else {
+            sources
+                .into_iter()
+                .flatten()
+                .map(|(s, _)| s)
+                .find(|s| s.origin != owner && sealed.contains(&s.effect))
+                .cloned()
+        };
+        let pure = hidden.is_some() && f.effects.iter().all(|e| sealed.contains(e));
+        if let Some(source) = foreign {
+            self.emit_fn_diag(
+                f,
+                "E_SEAL_FOREIGN",
+                &f.span,
+                format!(
+                    "`{}` reaches effect `{}` of crate `{}`, which the seal of crate `{}` must not hide",
+                    f.name, source.effect, source.origin, owner
+                ),
+                Some("a seal hides only the sealing crate's own effects".to_string()),
+                format!("remove the use of `{}` from `{}`, make it generic over the type, or stop sealing `{}`", source.origin, f.name, source.effect),
+            );
+        }
+        if let (true, Some(hidden)) = (pure, hidden) {
+            self.emit_fn_diag(
+                f,
+                "E_SEAL_PURE",
+                &f.span,
+                format!("`{}` has the sealed effect `{}` but declares no visible effect, so callers would see it as pure", f.name, hidden),
+                Some("a sealed public function declares a non-sealed effect".to_string()),
+                format!("declare a non-sealed effect such as `mem` on `{}`, or make it private", f.name),
+            );
+        }
+    }
+
+    pub(crate) fn ensure_placed(&mut self) {
+        if self.placed.is_some() {
+            return;
+        }
+        let root = self.cap_policy.crate_name.as_str();
+        let stub = |f: &FnDecl| {
+            f.is_extern_c || f.body.is_empty() && !root.is_empty() && !f.crate_name.is_empty() && f.crate_name != root
+        };
+        let mut bodies = BTreeMap::new();
+        for f in self.program.functions.iter().filter(|f| !stub(f)) {
+            bodies.insert(fn_canonical_key(f), (f, false));
+        }
+        let mut drops = BTreeMap::new();
+        for u in &self.items.units {
+            let key = fn_canonical_key(&u.function);
+            drops.insert(u.key.clone(), key.clone());
+            bodies.insert(key, (&u.function, true));
+        }
+        let placed = borrow::place_all(
+            borrow::Context {
+                table: &self.types,
+                frees: &self.fn_frees_params,
+                returns: &self.fn_returns_params,
+                explicit: &self.fn_explicit_frees,
+                placements: &BTreeMap::new(),
+                drops: &drops,
+                track: bodies.values().any(|(f, _)| f.effects.iter().any(|e| e == "raw_mem")),
+            },
+            &bodies,
+        );
+        self.placed = Some(placed);
+    }
+
+    pub(crate) fn report_borrows(&mut self, f: &FnDecl) {
+        self.ensure_placed();
+        let key = fn_canonical_key(f);
+        let known = self.placed.as_ref().and_then(|p| p.reports.get(&key)).cloned();
+        let report = known.unwrap_or_default();
+        self.untracked = report.untracked;
+        for (span, message) in report.diags {
+            self.emit_fn_diag(
+                f,
+                "E_USE_AFTER_FREE",
+                &span,
+                message,
+                Some("backing buffer live".to_string()),
+                "keep the buffer alive for as long as any slice of it is used".to_string(),
+            );
+        }
+    }
+
+    pub(crate) fn seed_drop_fields(&mut self, f: &FnDecl, st: &mut VerifyState) {
+        let key = fn_canonical_key(f);
+        let Some(unit) = self.items.units.iter().find(|u| fn_canonical_key(&u.function) == key) else {
+            return;
+        };
+        let Some(self_name) = unit.function.params.first().map(|p| p.name.clone()) else {
+            return;
+        };
+        for (field, ty) in unit.linear_fields.clone() {
+            let name = format!("{}.{}", self_name, field);
+            st.var_types.insert(name.clone(), ty.clone());
+            st.var_ownership.insert(name.clone(), Ownership::Own);
+            st.bind_ssa(name.clone(), name.clone());
+            let entry = match &ty {
+                Type::Resource { name: r, state } => (r.clone(), ResourceStatus::Live(state.clone())),
+                Type::Enum(e) => {
+                    self.assume_enum_range(st, &name, e);
+                    (e.clone(), ResourceStatus::Live("Pending".to_string()))
+                }
+                _ => continue,
+            };
+            st.linear_state.insert(name, (entry.0, Ownership::Own, entry.1));
+        }
+    }
+
+    pub(crate) fn check_postconditions(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        fn_ret_ty: &Type,
+        ret_info: &ExprInfo,
+        expr: &Expr,
+        span: &Span,
+    ) {
+                let mut subst = HashMap::new();
+                if fn_ret_ty.is_float() {
+                    if let Some(key) = self.float_term(expr, st, &HashMap::new()) {
+                        st.float_ssas.insert(key.clone());
+                        subst.insert("ret".to_string(), LinExpr::var(&key));
+                        subst.insert("v".to_string(), LinExpr::var(key));
+                    }
+                } else if let Some(ref ret_e) = ret_info.lin {
+                    subst.insert("ret".to_string(), ret_e.clone());
+                    subst.insert("v".to_string(), ret_e.clone());
+                }
+                if let Some(ref rlen) = ret_info.slice_len {
+                    subst.insert("ret.len".to_string(), rlen.clone());
+                    subst.insert("v.len".to_string(), rlen.clone());
+                }
+                if let Some(path) = field_path(expr) {
+                    match self.resolve_ssa_key_type(st, &path) {
+                        Some(Type::Struct(sname)) => {
+                            self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst);
+                            self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst);
+                        }
+                        Some(Type::Generic { name: sname, args }) if self.structs.contains_key(&sname) => {
+                            self.bind_struct_arg_subst_generic(st, &path, "ret", &sname, &args, &mut subst);
+                            self.bind_struct_arg_subst_generic(st, &path, "v", &sname, &args, &mut subst);
+                        }
+                        _ => {}
+                    }
+                } else if let ExprKind::StructLit { name, fields, type_args } = &expr.kind {
+                    if ret_info.struct_field_ssas.is_empty() {
+                        let targs = if !type_args.is_empty() {
+                            type_args.as_slice()
+                        } else if let Type::Generic { args, .. } = fn_ret_ty {
+                            args.as_slice()
+                        } else {
+                            &[]
+                        };
+                        self.bind_struct_lit_subst_generic(st, "ret", name, targs, fields, &mut subst);
+                        self.bind_struct_lit_subst_generic(st, "v", name, targs, fields, &mut subst);
+                    } else {
+                        for (rel_key, fssa) in &ret_info.struct_field_ssas {
+                            subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
+                            subst.insert(format!("v.{}", rel_key), LinExpr::var(fssa));
+                        }
+                    }
+                } else if !ret_info.struct_field_ssas.is_empty() {
+                    for (rel_key, fssa) in &ret_info.struct_field_ssas {
+                        subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
+                        subst.insert(format!("v.{}", rel_key), LinExpr::var(fssa));
+                    }
+                }
+
+                let has_verifiable_ret = !subst.is_empty() || *fn_ret_ty == Type::Unit;
+                for p in &f.params {
+                    if p.ownership != Ownership::Inout
+                        && !matches!(p.ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_))
+                    {
+                        let len_key = format!("{}.len", p.name);
+                        subst.entry(p.name.clone()).or_insert_with(|| LinExpr::var(&p.name));
+                        if matches!(p.ty, Type::Slice(_)) {
+                            subst.entry(len_key.clone()).or_insert_with(|| LinExpr::var(len_key));
+                        }
+                    }
+                }
+                if has_verifiable_ret {
+                    let mut post_roots: HashSet<String> =
+                        f.params.iter().map(|p| p.name.clone()).collect();
+                    post_roots.insert("ret".to_string());
+                    post_roots.insert("v".to_string());
+                    let mut post_st = st.scoped_for_contract(&post_roots);
+                    post_st.var_types.insert("ret".to_string(), fn_ret_ty.clone());
+
+                    if let Some(ref_expr) = &f.ret_refinement {
+                        match self.expr_to_formula(ref_expr, &post_st, &subst) {
+                            Some(goal) => {
+                                self.check_obligation(
+                                    f,
+                                    st,
+                                    &goal,
+                                    Obligation {
+                                        code: "E_POSTCOND_FAIL",
+                                        msg: &format!("return refinement `{}` violated", ref_expr.to_source()),
+                                        violated: Some(ref_expr.to_source()),
+                                        span,
+                                        hint: "ensure returned expression satisfies return type refinement or strengthen `req`",
+                                    },
+                                );
+                            }
+                            None => self.push_undecidable(f, ref_expr),
+                        }
+                    }
+
+                    st.var_types.insert("ret".to_string(), fn_ret_ty.clone());
+                    let has_v_param = f.params.iter().any(|p| p.name == "v");
+                    let entry_subst: HashMap<String, LinExpr> = self
+                        .entry_ssa
+                        .iter()
+                        .map(|(k, v)| (k.clone(), LinExpr::var(v)))
+                        .collect();
+                    for ens in &f.ensures {
+                        let mut old_paths = Vec::new();
+                        let rewritten = rewrite_old(ens, &mut old_paths);
+                        let mut ens_subst = subst.clone();
+                        if has_v_param {
+                            ens_subst.remove("v");
+                            ens_subst.remove("v.len");
+                            ens_subst.retain(|k, _| !k.starts_with("v."));
+                            if let Some(vp) = f.params.iter().find(|p| p.name == "v") {
+                                if vp.ownership != Ownership::Inout
+                                    && !matches!(vp.ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_))
+                                {
+                                    ens_subst.insert("v".to_string(), LinExpr::var("v"));
+                                    if matches!(vp.ty, Type::Slice(_)) {
+                                        ens_subst.insert("v.len".to_string(), LinExpr::var("v.len"));
+                                    }
+                                }
+                            }
+                        }
+                        for path in &old_paths {
+                            let val = if let Some((_, expanded)) =
+                                self.resolve_model_path(&post_st, Some(fn_ret_ty), path, *span)
+                            {
+                                self.expr_to_lin(&expanded, &post_st, &entry_subst)
+                                    .unwrap_or_else(|| LinExpr::var(self.entry_ssa.get(path).unwrap_or(path)))
+                            } else {
+                                LinExpr::var(self.entry_ssa.get(path).unwrap_or(path))
+                            };
+                            bind_old(&mut ens_subst, path, val);
+                        }
+                        match self.expr_to_formula(&rewritten, &post_st, &ens_subst) {
+                            Some(goal) => {
+                                self.check_obligation(
+                                    f,
+                                    st,
+                                    &goal,
+                                    Obligation {
+                                        code: "E_POSTCOND_FAIL",
+                                        msg: &format!("postcondition `ens {}` violated", ens.to_source()),
+                                        violated: Some(format!("ens {}", ens.to_source())),
+                                        span,
+                                        hint: "fix implementation logic or add missing precondition `req`",
+                                    },
+                                );
+                            }
+                            None => self.push_undecidable(f, ens),
+                        }
+                    }
+                } else if !f.ensures.is_empty() || f.ret_refinement.is_some() {
+                    self.emit_fn_diag(
+                        f,
+                        "E_POSTCOND_UNPROVEN",
+                        span,
+                        "return value is non-linear/opaque and cannot prove declared postconditions".to_string(),
+                        f.ensures.first().map(|e| e.to_source()),
+                        "return a verifiable expression or bind intermediate variable with contract".to_string(),
+                    );
+                }
+    }
+}

@@ -1,0 +1,151 @@
+use crate::intrinsics::CallArgs;
+use word_ast::ast::*;
+use word_smt::LinExpr;
+use crate::state::{ExprInfo, VerifyState};
+use crate::hir_view::Callee;
+use crate::Verifier;
+
+#[derive(Clone, Copy)]
+pub(crate) struct CallCx<'a> {
+    pub(crate) f: &'a FnDecl,
+    pub(crate) expr: &'a Expr,
+    pub(crate) callee: &'a str,
+    pub(crate) args: &'a [Expr],
+    pub(crate) type_args: &'a [Type],
+    pub(crate) arg_infos: &'a [ExprInfo],
+    pub(crate) arg_lins: &'a [Option<LinExpr>],
+    pub(crate) target: &'a Callee,
+}
+
+impl<'a> Verifier<'a> {
+    #[inline(never)]
+    pub(crate) fn verify_call(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState, callee: &str, args: &[Expr], type_args: &[Type]) -> ExprInfo {
+        match callee {
+            "thread.spawn" => return self.verify_spawn(f, expr, args, st),
+            "thread.join" => return self.verify_join(f, expr, args, st),
+            _ => {}
+        }
+        let target = self.callee_of(f, expr, callee);
+        let mut expected: Vec<Type> = match self.target_sig(f, &target, callee, type_args)
+        {
+            Some(sig) => sig
+                .params
+                .iter()
+                .map(|p| self.resolve_type(&p.ty, &sig.name, &sig.crate_name, &p.span))
+                .collect(),
+            None => Vec::new(),
+        };
+        if callee == "mem.put" && type_args.len() == 1 {
+            let ty = self.resolve_type(&type_args[0], &f.name, &f.crate_name, &expr.span);
+            expected = vec![Type::I64, Type::I64, ty];
+        }
+        let mut arg_infos = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let element = match arg_infos.first() {
+                Some(ExprInfo { ty: Some(Type::Slice(elem)), .. }) if callee.starts_with("slice.") => Some((**elem).clone()),
+                _ => None,
+            };
+            arg_infos.push(match expected.get(i).or(element.as_ref()) {
+                Some(ty) => self.verify_value(f, a, ty, st),
+                None => self.verify_expr_info(f, a, st),
+            });
+        }
+        let arg_lins: Vec<Option<LinExpr>> = arg_infos.iter().map(|i| i.lin.clone()).collect();
+        let cx = CallCx { f, expr, callee, args, type_args, arg_infos: &arg_infos, arg_lins: &arg_lins, target: &target };
+        self.judge_call(&cx, st)
+    }
+
+    #[inline(never)]
+    fn judge_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
+        let CallCx { f, expr, callee, args, type_args, arg_infos, arg_lins, target } = *cx;
+
+        if callee.contains('.') && !callee.starts_with("slice.") && callee != "mem.put" {
+            for (info, a) in arg_infos.iter().zip(args) {
+                if info.ty.as_ref().is_some_and(Type::is_float) {
+                    self.type_mismatch(f, &a.span, format!("`{}` does not accept the float `{}`", callee, a.to_source()));
+                }
+            }
+        }
+
+        match target {
+            Callee::Direct(_) | Callee::Iface => return self.judge_user_call(cx, st),
+            Callee::Builtin | Callee::Unresolved => {}
+        }
+
+        if matches!(callee, "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" | "sat_sub")
+            && args.len() == 2
+        {
+            return self.judge_numeric_call(cx, st);
+        }
+        if callee == "io.print_i64" {
+            for (info, a) in arg_infos.iter().zip(args) {
+                if self.known_type(f, info, a).is_some_and(|t| matches!(t, Type::Slice(_) | Type::Struct(_))) {
+                    self.type_mismatch(f, &a.span, format!("`{}` is not a number", a.to_source()));
+                }
+            }
+        }
+        if callee == "str.ptr" || callee == "str.len" {
+            return judge_str_call(callee, args, st);
+        }
+
+        // =========================================================================
+        // WORD v2.0 First-Class Verified Zero-Copy Slice Intrinsics (ZERO raw_mem!)
+        // =========================================================================
+        if callee.starts_with("slice.") {
+            return self.verify_slice_intrinsic(f, CallArgs { callee, args, infos: arg_infos, lins: arg_lins }, &expr.span, st);
+        }
+
+        if callee.contains('.') {
+            self.check_target(f, callee, &expr.span);
+            if let Some(info) =
+                self.verify_sys_intrinsic(f, expr, type_args, CallArgs { callee, args, infos: arg_infos, lins: arg_lins }, st)
+            {
+                return info;
+            }
+        }
+
+        if callee == "io.println"
+            || callee == "io.print"
+            || callee == "io.write_str"
+            || callee == "io.write_slice"
+            || callee == "io.write"
+            || callee == "io.print_i64"
+        {
+            return self.judge_io_call(cx, st);
+        }
+        if callee == "clock.now_ns" {
+            return self.judge_clock_call(cx, st);
+        }
+        if callee.starts_with("mem.") {
+            return self.judge_mem_call(cx, st);
+        }
+        // =========================================================================
+        // WORD v2.1 Verified POSIX `fs.*` and `net.*` Intrinsics (ZERO raw_mem!)
+        // =========================================================================
+        if callee.starts_with("fs.") {
+            return self.judge_fs_call(cx, st);
+        }
+        if callee.starts_with("net.") {
+            return self.judge_net_call(cx, st);
+        }
+        if callee.starts_with("os.") {
+            return self.judge_os_call(cx, st);
+        }
+        if callee.starts_with("hw.") {
+            return self.judge_hw_call(cx, st);
+        }
+
+        self.judge_user_call(cx, st)
+    }
+}
+
+fn judge_str_call(callee: &str, args: &[Expr], st: &mut VerifyState) -> ExprInfo {
+    if callee == "str.len" {
+        if let Some(Expr { kind: ExprKind::Str(s), .. }) = args.first() {
+            return ExprInfo::with_lin(LinExpr::constant(s.len() as i128), Type::I64);
+        }
+    }
+    let r = st.fresh("str");
+    st.assume_i64_range(&r);
+    ExprInfo::with_lin(LinExpr::var(r), Type::I64)
+}

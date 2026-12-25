@@ -1,0 +1,269 @@
+mod call;
+mod decls;
+mod env;
+mod expr;
+mod scope;
+mod stmt;
+
+use word_ast::ast::{DropDecl, FnDecl, Program, Span, Type, TypeBound};
+
+use crate::const_eval::eval_program_consts;
+use crate::hir::{HirDrop, HirError, HirExpr, HirFn, HirParam, HirProgram, HirVarRef};
+use crate::ids::{DefId, DefKind, DefTable, LocalId, Visibility};
+use crate::summary::SummaryStore;
+use crate::ty::HirTy;
+use crate::typeck;
+
+use env::Env;
+use scope::Locals;
+
+pub(crate) struct Subject {
+    pub res: HirVarRef,
+    pub ty: HirTy,
+    pub overrides: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Owner<'e> {
+    pub crate_name: &'e str,
+    pub function: &'e str,
+    pub type_params: &'e [String],
+    pub bounds: &'e [(String, Vec<TypeBound>)],
+}
+
+pub(crate) struct Builder<'e, 'p> {
+    env: &'e Env<'p>,
+    crate_name: &'e str,
+    function: &'e str,
+    type_params: &'e [String],
+    bounds: &'e [(String, Vec<TypeBound>)],
+    ret_ty: HirTy,
+    ret_visible: bool,
+    subject: Option<Subject>,
+    locals: Locals,
+    errors: Vec<HirError>,
+}
+
+impl<'e, 'p> Builder<'e, 'p> {
+    fn new(env: &'e Env<'p>, owner: Owner<'e>) -> Self {
+        Self {
+            env,
+            crate_name: owner.crate_name,
+            function: owner.function,
+            type_params: owner.type_params,
+            bounds: owner.bounds,
+            ret_ty: HirTy::Unit,
+            ret_visible: false,
+            subject: None,
+            locals: Locals::default(),
+            errors: Vec::new(),
+        }
+    }
+
+    fn error(&mut self, code: &'static str, span: Span, message: String) {
+        self.errors.push(HirError {
+            code,
+            owner_crate: self.crate_name.to_string(),
+            function: self.function.to_string(),
+            span,
+            message,
+        });
+    }
+
+    fn ty(&mut self, ty: &Type, span: Span) -> HirTy {
+        self.env
+            .resolve(ty, self.crate_name, self.type_params)
+            .unwrap_or_else(|message| {
+                self.error("E_HIR_TYPE", span, message);
+                typeck::unknown(ty.display())
+            })
+    }
+
+    fn params(&mut self, params: &[word_ast::ast::Param]) -> Vec<HirParam> {
+        let mut out: Vec<HirParam> = params
+            .iter()
+            .map(|p| {
+                let ty = self.ty(&p.ty, p.span);
+                HirParam {
+                    name: p.name.clone(),
+                    ownership: p.ownership,
+                    local: self.locals.declare(&p.name, ty.clone(), p.span),
+                    ty,
+                    refinement: None,
+                    span: p.span,
+                }
+            })
+            .collect();
+        for (hir, p) in out.iter_mut().zip(params) {
+            hir.refinement = p
+                .refinement
+                .as_ref()
+                .map(|r| self.refined(r, HirVarRef::Local(hir.local), &hir.ty, true));
+        }
+        out
+    }
+
+    fn refined(
+        &mut self,
+        pred: &word_ast::ast::Expr,
+        res: HirVarRef,
+        ty: &HirTy,
+        overrides: bool,
+    ) -> HirExpr {
+        self.subject = Some(Subject {
+            res,
+            ty: ty.clone(),
+            overrides,
+        });
+        let out = self.condition(pred);
+        self.subject = None;
+        out
+    }
+
+    fn contracts(&mut self, spec: Contracts<'_>) -> LoweredContracts {
+        let requires = spec.requires.iter().map(|e| self.condition(e)).collect();
+        let decreases = spec.decreases.map(|e| self.expr(e, None));
+        self.ret_visible = true;
+        let ensures = spec.ensures.iter().map(|e| self.condition(e)).collect();
+        let ret_ty = self.ret_ty.clone();
+        let ret_refinement = spec
+            .ret_refinement
+            .map(|r| self.refined(r, HirVarRef::Ret, &ret_ty, false));
+        self.ret_visible = false;
+        LoweredContracts {
+            requires,
+            ensures,
+            decreases,
+            ret_refinement,
+        }
+    }
+}
+
+struct Contracts<'a> {
+    requires: &'a [word_ast::ast::Expr],
+    ensures: &'a [word_ast::ast::Expr],
+    decreases: Option<&'a word_ast::ast::Expr>,
+    ret_refinement: Option<&'a word_ast::ast::Expr>,
+}
+
+struct LoweredContracts {
+    requires: Vec<HirExpr>,
+    ensures: Vec<HirExpr>,
+    decreases: Option<HirExpr>,
+    ret_refinement: Option<HirExpr>,
+}
+
+fn lower_fn(env: &Env<'_>, f: &FnDecl, def_id: DefId, errors: &mut Vec<HirError>) -> HirFn {
+    let owner = Owner {
+        crate_name: &f.crate_name,
+        function: &f.name,
+        type_params: &f.type_params,
+        bounds: &f.type_bounds,
+    };
+    let mut b = Builder::new(env, owner);
+    let params = b.params(&f.params);
+    b.ret_ty = b.ty(&f.ret_ty, f.span);
+    let contracts = b.contracts(Contracts {
+        requires: &f.requires,
+        ensures: &f.ensures,
+        decreases: f.decreases.as_ref(),
+        ret_refinement: f.ret_refinement.as_ref(),
+    });
+    let body = b.block(&f.body, None);
+    errors.append(&mut b.errors);
+    HirFn {
+        def_id,
+        owner_crate: env.defs.get(def_id).owner_crate,
+        crate_name: f.crate_name.clone(),
+        name: f.name.clone(),
+        vis: Visibility::from_bool(f.is_pub),
+        type_params: f.type_params.clone(),
+        params,
+        ret_ty: b.ret_ty,
+        ret_ownership: f.ret_ownership,
+        requires: contracts.requires,
+        ensures: contracts.ensures,
+        decreases: contracts.decreases,
+        ret_refinement: contracts.ret_refinement,
+        locals: b.locals.finish(),
+        body,
+        span: f.span,
+    }
+}
+
+fn lower_drop(env: &Env<'_>, d: &DropDecl, def: DefId, errors: &mut Vec<HirError>) -> HirDrop {
+    let owner = Owner {
+        crate_name: &d.crate_name,
+        function: &d.type_name,
+        type_params: &d.type_params,
+        bounds: &[],
+    };
+    let target = env
+        .defs
+        .lookup(DefKind::Struct, &d.crate_name, &d.type_name)
+        .or_else(|| {
+            env.defs
+                .lookup(DefKind::Enum, &d.crate_name, &d.type_name)
+        });
+    let mut b = Builder::new(env, owner);
+    let args: Vec<HirTy> = d.type_params.iter().cloned().map(HirTy::TypeParam).collect();
+    let self_ty = match target {
+        Some(id) if env.defs.get(id).kind == DefKind::Enum => HirTy::Enum(id, args),
+        Some(id) => HirTy::Struct(id, args),
+        None => {
+            let message = format!("drop for unknown type `{}`", d.type_name);
+            b.error("E_HIR_NAME", d.span, message);
+            typeck::unknown(d.type_name.as_str())
+        }
+    };
+    let self_local: LocalId = b.locals.declare(&d.self_name, self_ty, d.span);
+    let body = b.block(&d.body, None);
+    errors.append(&mut b.errors);
+    HirDrop {
+        def,
+        target,
+        crate_name: d.crate_name.clone(),
+        type_name: d.type_name.clone(),
+        self_local,
+        locals: b.locals.finish(),
+        body,
+    }
+}
+
+pub fn build_hir(program: &Program) -> HirProgram {
+    let defs = DefTable::from_program(program);
+    let consts = eval_program_consts(program);
+    let summaries = SummaryStore::compute(program, &defs, &consts);
+    let mut errors = Vec::new();
+    let mut env = Env::declare(program, defs, consts, &mut errors);
+    let externs = env.declare_functions(&mut errors);
+    env.lower_struct_specs(&mut errors);
+    let ifaces = env.lower_ifaces(&mut errors);
+    let fns = program
+        .functions
+        .iter()
+        .zip(env.defs.ids_of_kind(DefKind::Fn))
+        .map(|(f, id)| lower_fn(&env, f, id, &mut errors))
+        .collect();
+    let drops = program
+        .drops
+        .iter()
+        .zip(env.defs.ids_of_kind(DefKind::Drop))
+        .map(|(d, id)| lower_drop(&env, d, id, &mut errors))
+        .collect();
+    HirProgram {
+        defs: env.defs,
+        consts: env.consts,
+        structs: env.structs,
+        enums: env.enums,
+        resources: env.resources,
+        externs,
+        fns,
+        drops,
+        ifaces,
+        summaries,
+        errors,
+        program_enum_count: program.enums.len(),
+        program_resource_count: program.resources.len(),
+    }
+}

@@ -1,0 +1,350 @@
+use std::collections::HashMap;
+
+use word_ast::ast::{
+    builtin_os_resources, builtin_os_result_enums, ExprKind, IfaceMethodDecl, Program, Span, Type,
+};
+
+use crate::const_eval::ConstTable;
+use crate::hir::{
+    HirEnum, HirError, HirExternFn, HirIface, HirIfaceMethod, HirModel, HirResource, HirStruct,
+    HirVariant,
+};
+use crate::ids::{builtin_thread_resource, DefId, DefKind, DefTable};
+use crate::ty::HirTy;
+use crate::typeck;
+
+use super::env::{Env, Method, Sig};
+use super::{Builder, Contracts, Owner};
+
+struct TypeSite<'a> {
+    crate_name: &'a str,
+    owner: &'a str,
+    type_params: &'a [String],
+    span: Span,
+}
+
+impl<'p> Env<'p> {
+    fn declared_ty(&self, ty: &Type, site: &TypeSite<'_>, errors: &mut Vec<HirError>) -> HirTy {
+        self.resolve(ty, site.crate_name, site.type_params)
+            .unwrap_or_else(|message| {
+                errors.push(HirError {
+                    code: "E_HIR_TYPE",
+                    owner_crate: site.crate_name.to_string(),
+                    function: site.owner.to_string(),
+                    span: site.span,
+                    message,
+                });
+                typeck::unknown(ty.display())
+            })
+    }
+
+    pub(super) fn declare(
+        program: &'p Program,
+        defs: DefTable,
+        consts: ConstTable,
+        errors: &mut Vec<HirError>,
+    ) -> Self {
+        let mut env = Env {
+            program,
+            defs,
+            consts,
+            structs: Vec::new(),
+            enums: Vec::new(),
+            resources: Vec::new(),
+            sigs: HashMap::new(),
+            const_types: HashMap::new(),
+            methods: HashMap::new(),
+            ifaces: HashMap::new(),
+        };
+        env.structs = env.declare_structs(errors);
+        env.enums = env.declare_enums(errors);
+        env.resources = env.declare_resources();
+        for (c, id) in program.consts.iter().zip(env.defs.ids_of_kind(DefKind::Const)) {
+            let is_str = matches!(c.value.kind, ExprKind::Str(_));
+            let ty = env.const_type(id, &c.ty, is_str);
+            env.const_types.insert(id, ty);
+        }
+        for (i, id) in program.ifaces.iter().zip(env.defs.ids_of_kind(DefKind::Iface)) {
+            env.ifaces.insert(id, i);
+        }
+        env
+    }
+
+    fn drop_of(&self, crate_name: &str, name: &str) -> Option<DefId> {
+        self.defs.lookup(DefKind::Drop, crate_name, name)
+    }
+
+    fn declare_structs(&self, errors: &mut Vec<HirError>) -> Vec<HirStruct> {
+        self.program
+            .structs
+            .iter()
+            .zip(self.defs.ids_of_kind(DefKind::Struct))
+            .map(|(s, def)| {
+                let site = TypeSite {
+                    crate_name: &s.crate_name,
+                    owner: &s.name,
+                    type_params: &s.type_params,
+                    span: s.span,
+                };
+                HirStruct {
+                    def,
+                    name: s.name.clone(),
+                    crate_name: s.crate_name.clone(),
+                    type_params: s.type_params.clone(),
+                    fields: s
+                        .fields
+                        .iter()
+                        .map(|(n, t)| (n.clone(), self.declared_ty(t, &site, errors)))
+                        .collect(),
+                    drop: self.drop_of(&s.crate_name, &s.name),
+                    models: s
+                        .models
+                        .iter()
+                        .map(|m| HirModel {
+                            name: m.name.clone(),
+                            ty: self.declared_ty(&m.ty, &site, errors),
+                            expr: None,
+                            span: m.span,
+                        })
+                        .collect(),
+                    invariants: Vec::new(),
+                    defaults: Vec::new(),
+                    locals: Vec::new(),
+                }
+            })
+            .collect()
+    }
+
+    fn declare_enums(&self, errors: &mut Vec<HirError>) -> Vec<HirEnum> {
+        let builtins = builtin_os_result_enums();
+        let program = self.program;
+        let declared = program.enums.iter().chain(
+            builtins
+                .iter()
+                .filter(|b| !DefTable::declares_type(program, &b.name)),
+        );
+        declared
+            .zip(self.defs.ids_of_kind(DefKind::Enum))
+            .map(|(e, def)| {
+                let site = TypeSite {
+                    crate_name: &e.crate_name,
+                    owner: &e.name,
+                    type_params: &e.type_params,
+                    span: e.span,
+                };
+                HirEnum {
+                    def,
+                    name: e.name.clone(),
+                    crate_name: e.crate_name.clone(),
+                    type_params: e.type_params.clone(),
+                    variants: e
+                        .variants
+                        .iter()
+                        .map(|v| HirVariant {
+                            name: v.name.clone(),
+                            discriminant: v.discriminant,
+                            payload: v
+                                .payload
+                                .as_ref()
+                                .map(|t| self.declared_ty(t, &site, errors)),
+                        })
+                        .collect(),
+                    drop: self.drop_of(&e.crate_name, &e.name),
+                }
+            })
+            .collect()
+    }
+
+    fn declare_resources(&self) -> Vec<HirResource> {
+        let mut builtins = builtin_os_resources();
+        builtins.push(builtin_thread_resource());
+        let program = self.program;
+        program
+            .resources
+            .iter()
+            .chain(
+                builtins
+                    .iter()
+                    .filter(|b| !DefTable::declares_type(program, &b.name)),
+            )
+            .zip(self.defs.ids_of_kind(DefKind::Resource))
+            .map(|(r, def)| HirResource {
+                def,
+                name: r.name.clone(),
+                crate_name: r.crate_name.clone(),
+                states: r.states.clone(),
+            })
+            .collect()
+    }
+
+    pub(super) fn declare_functions(&mut self, errors: &mut Vec<HirError>) -> Vec<HirExternFn> {
+        let program = self.program;
+        for (f, id) in program.functions.iter().zip(self.defs.ids_of_kind(DefKind::Fn)) {
+            let site = TypeSite {
+                crate_name: &f.crate_name,
+                owner: &f.name,
+                type_params: &f.type_params,
+                span: f.span,
+            };
+            let sig = Sig {
+                type_params: f.type_params.clone(),
+                params: f
+                    .params
+                    .iter()
+                    .map(|p| self.declared_ty(&p.ty, &site, &mut Vec::new()))
+                    .collect(),
+                ret: self.declared_ty(&f.ret_ty, &site, &mut Vec::new()),
+            };
+            self.sigs.insert(id, sig);
+            if let (Some(owner), Some(name)) = (&f.method_of, &f.method_name) {
+                self.methods.entry(name.as_str()).or_default().push(Method {
+                    def: id,
+                    owner: owner.clone(),
+                });
+            }
+        }
+        let mut externs = Vec::with_capacity(program.extern_fns.len());
+        for (f, def) in program
+            .extern_fns
+            .iter()
+            .zip(self.defs.ids_of_kind(DefKind::ExternFn))
+        {
+            let mut b = Builder::new(
+                self,
+                Owner {
+                    crate_name: &f.crate_name,
+                    function: &f.name,
+                    type_params: &[],
+                    bounds: &[],
+                },
+            );
+            let params = b.params(&f.params);
+            let ret_ty = b.ty(&f.ret_ty, f.span);
+            errors.append(&mut b.errors);
+            let sig = Sig {
+                type_params: Vec::new(),
+                params: params.iter().map(|p| p.ty.clone()).collect(),
+                ret: ret_ty.clone(),
+            };
+            self.sigs.insert(def, sig);
+            externs.push(HirExternFn {
+                def,
+                name: f.name.clone(),
+                crate_name: f.crate_name.clone(),
+                params,
+                ret_ty,
+            });
+        }
+        externs
+    }
+
+    pub(super) fn lower_struct_specs(&mut self, errors: &mut Vec<HirError>) {
+        let program = self.program;
+        for (index, s) in program.structs.iter().enumerate() {
+            if s.invariants.is_empty() && s.models.is_empty() && s.defaults.iter().all(Option::is_none)
+            {
+                if let Some(out) = self.structs.get_mut(index) {
+                    out.defaults = s.defaults.iter().map(|_| None).collect();
+                }
+                continue;
+            }
+            let Some(decl) = self.structs.get(index) else {
+                continue;
+            };
+            let mut b = Builder::new(
+                self,
+                Owner {
+                    crate_name: &s.crate_name,
+                    function: &s.name,
+                    type_params: &s.type_params,
+                    bounds: &[],
+                },
+            );
+            let defaults: Vec<_> = s
+                .defaults
+                .iter()
+                .zip(&decl.fields)
+                .map(|(d, (_, ty))| d.as_ref().map(|d| b.expr(d, Some(ty))))
+                .collect();
+            let fields = s.fields.iter().map(|(n, _)| (n, s.span));
+            for ((name, span), (_, ty)) in fields.zip(&decl.fields) {
+                b.locals.declare(name, ty.clone(), span);
+            }
+            let mut models = Vec::with_capacity(s.models.len());
+            for (m, hir) in s.models.iter().zip(&decl.models) {
+                models.push(b.expr(&m.expr, Some(&hir.ty)));
+                b.locals.declare(&m.name, hir.ty.clone(), m.span);
+            }
+            let invariants = s.invariants.iter().map(|e| b.condition(e)).collect();
+            errors.append(&mut b.errors);
+            let locals = b.locals.finish();
+            if let Some(out) = self.structs.get_mut(index) {
+                for (model, expr) in out.models.iter_mut().zip(models) {
+                    model.expr = Some(expr);
+                }
+                out.defaults = defaults;
+                out.invariants = invariants;
+                out.locals = locals;
+            }
+        }
+    }
+
+    pub(super) fn lower_ifaces(&self, errors: &mut Vec<HirError>) -> Vec<HirIface> {
+        self.program
+            .ifaces
+            .iter()
+            .zip(self.defs.ids_of_kind(DefKind::Iface))
+            .map(|(i, def)| {
+                let names: Vec<String> = std::iter::once("Self".to_string())
+                    .chain(i.type_params.iter().cloned())
+                    .collect();
+                let owner = Owner {
+                    crate_name: &i.crate_name,
+                    function: &i.name,
+                    type_params: &names,
+                    bounds: &[],
+                };
+                HirIface {
+                    def,
+                    name: i.name.clone(),
+                    crate_name: i.crate_name.clone(),
+                    type_params: i.type_params.clone(),
+                    methods: i
+                        .methods
+                        .iter()
+                        .map(|m| self.lower_iface_method(m, owner, errors))
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    fn lower_iface_method(
+        &self,
+        m: &IfaceMethodDecl,
+        owner: Owner<'_>,
+        errors: &mut Vec<HirError>,
+    ) -> HirIfaceMethod {
+        let mut b = Builder::new(self, owner);
+        let params = b.params(&m.params);
+        b.ret_ty = b.ty(&m.ret_ty, m.span);
+        let contracts = b.contracts(Contracts {
+            requires: &m.requires,
+            ensures: &m.ensures,
+            decreases: m.decreases.as_ref(),
+            ret_refinement: m.ret_refinement.as_ref(),
+        });
+        errors.append(&mut b.errors);
+        HirIfaceMethod {
+            name: m.name.clone(),
+            params,
+            ret_ty: b.ret_ty,
+            requires: contracts.requires,
+            ensures: contracts.ensures,
+            decreases: contracts.decreases,
+            ret_refinement: contracts.ret_refinement,
+            locals: b.locals.finish(),
+            span: m.span,
+        }
+    }
+}

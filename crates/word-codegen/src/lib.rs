@@ -9,9 +9,7 @@ pub use word_c_abi::c_header;
 #[allow(unused_imports)]
 pub(crate) use word_ir::layout::{
     align_up_i32, build_enum_map, build_scalar_enum_map, eval_checked_const_i64,
-    eval_program_consts, flatten_field_access, infer_effective_let_match_type,
-    infer_effective_let_type, infer_expr_type_with_env, resolve_match_arm_binding_type,
-    validate_program_ast, ConstEnv, EnumLayout, StructLayout, TypeLayouts,
+    eval_program_consts, flatten_field_access, validate_program_ast, ConstEnv, EnumLayout, StructLayout, TypeLayouts,
 };
 
 #[cfg(test)]

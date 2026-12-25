@@ -1,0 +1,82 @@
+use crate::call::CallCx;
+use crate::smt_bridge::Obligation;
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
+use crate::numeric::fold_builtin;
+use crate::state::{ExprInfo, VerifyState};
+use crate::Verifier;
+
+impl<'a> Verifier<'a> {
+    pub(crate) fn judge_numeric_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
+        let CallCx { f, expr, callee, args, arg_infos, arg_lins, .. } = *cx;
+        for (info, a) in arg_infos.iter().zip(args) {
+            if info.ty.as_ref().is_some_and(Type::is_float) {
+                self.type_mismatch(f, &a.span, format!("`{}` does not accept the float `{}`", callee, a.to_source()));
+            }
+        }
+        let ty = self.common_int_type(f, (&arg_infos[0], &args[0]), (&arg_infos[1], &args[1]), &expr.span);
+        let constant = |i: usize| arg_lins[i].as_ref().and_then(LinExpr::as_const);
+        if let Some(value) = constant(0).zip(constant(1)).and_then(|(a, b)| fold_builtin(callee, a, b, &ty)) {
+            return ExprInfo::with_lin(LinExpr::constant(value), ty);
+        }
+        let r = st.fresh(match callee {
+            "min" => "min",
+            "max" => "max",
+            "sat_sub" => "satsub",
+            _ => "wrap",
+        });
+        self.assume_range_for_type(st, &ty, &r);
+        let result = LinExpr::var(&r);
+        if let (Some(a), Some(b)) = (&arg_lins[0], &arg_lins[1]) {
+            let pick = |first: Formula, x: &LinExpr, second: Formula, y: &LinExpr| {
+                Formula::Or(vec![
+                    Formula::And(vec![first, Formula::eq(result.clone(), x.clone())]),
+                    Formula::And(vec![second, Formula::eq(result.clone(), y.clone())]),
+                ])
+            };
+            match callee {
+                "min" => st.path_conds.push(pick(
+                    Formula::le(a.clone(), b.clone()),
+                    a,
+                    Formula::gt(a.clone(), b.clone()),
+                    b,
+                )),
+                "max" => st.path_conds.push(pick(
+                    Formula::ge(a.clone(), b.clone()),
+                    a,
+                    Formula::lt(a.clone(), b.clone()),
+                    b,
+                )),
+                "sat_sub" => {
+                    if let Some(diff) = a.checked_sub(b) {
+                        let max = ty.int_bounds().map_or(i64::MAX as i128, |(_, hi)| hi);
+                        let no_ovf = Formula::Or(vec![
+                            Formula::lt(a.clone(), b.clone()),
+                            Formula::le(diff.clone(), LinExpr::constant(max)),
+                        ]);
+                        self.check_obligation(
+                            f,
+                            st,
+                            &no_ovf,
+                            Obligation {
+                                code: "E_INT_OVERFLOW",
+                                msg: &format!("`{}` overflow possible in `sat_sub({}, {})`", ty.display(), args[0].to_source(), args[1].to_source()),
+                                violated: Some(format!("{} < {} || {} - {} <= {}", args[0].to_source(), args[1].to_source(), args[0].to_source(), args[1].to_source(), max)),
+                                span: &expr.span,
+                                hint: "ensure second argument to `sat_sub` is non-negative (`req b >= 0`)",
+                            },
+                        );
+                        st.path_conds.push(pick(
+                            Formula::ge(a.clone(), b.clone()),
+                            &diff,
+                            Formula::lt(a.clone(), b.clone()),
+                            &LinExpr::constant(0),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        ExprInfo::with_lin(result, ty)
+    }
+}

@@ -1,19 +1,30 @@
 mod alias;
+mod build;
+mod complete;
 pub mod const_eval;
 mod flow;
 pub mod hir;
 pub mod ids;
+mod index;
+mod intrinsics;
 pub mod memory;
 mod provenance;
 pub mod summary;
 pub mod ty;
+mod typeck;
 mod types;
+mod visit;
 
 pub use const_eval::{eval_program_consts, ConstTable, ConstVal};
+pub use build::build_hir;
+pub use complete::{HirCompleteness, HirIssue, HirIssueKind};
 pub use hir::{
-    build_hir, HirCallTarget, HirError, HirExpr, HirExprKind, HirFn, HirProgram, HirStmt,
-    HirStmtKind, IntrinsicKind,
+    HirCallTarget, HirDrop, HirEnum, HirError, HirExpr, HirExprKind, HirExternFn, HirFn, HirIface, HirIfaceMethod,
+    HirLocal, HirModel,
+    HirMatchArm, HirParam, HirProgram, HirResource, HirStmt, HirStmtKind, HirStruct, HirVarRef,
+    HirVariant, IntrinsicKind,
 };
+pub use index::HirNodeIndex;
 pub use ids::{canonical_key, CrateId, DefEntry, DefId, DefKind, DefTable, LocalId, Visibility};
 pub use memory::{MemoryFlow, MemorySource};
 pub use summary::{FnSummary, RoReturn, RoWrite, SummaryStore};
@@ -40,7 +51,7 @@ mod tests {
         let p = parse("const A: i64 = 2;\nconst B: i64 = A + 3;\nfn f(x: [i64; B]) -> i64 { ret x[0]; }\n");
         let hir = build_hir(&p);
         assert_eq!(hir.consts.get_usize("", "B"), Some(5));
-        assert_eq!(hir.fns[0].params[0].2, HirTy::Array(Box::new(HirTy::I64), 5));
+        assert_eq!(hir.fns[0].params[0].ty, HirTy::Array(Box::new(HirTy::I64), 5));
     }
 
     #[test]

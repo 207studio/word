@@ -1,12 +1,14 @@
 use word_ast::ast::*;
+use word_hir::HirMatchArm;
 
 use word_ir::ir::{
     FuncId, Inst, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, MemWidth, SlotId, Terminator, ValueId,
 };
 use word_ir::layout::{
-    is_numeric_literal, mem_width_of, resolve_match_arm_binding_type, EnumLayout,
+    is_numeric_literal, mem_width_of, EnumLayout,
 };
 use crate::lower_ext::{check_projection_positions, is_diverging_call};
+use crate::hir_types::BodyTypes;
 use crate::lower::{Binding, Droppable, FnLowerCtx, ModuleLowerCtx, Place};
 
 fn is_diverging_stmt(stmt: &Stmt) -> bool {
@@ -174,11 +176,11 @@ impl<'a> FnLowerCtx<'a> {
     pub(crate) fn lower_match(
         &mut self,
         scrutinee: &Expr,
-        arms: &[MatchArm],
+        (arms, hir_arms): (&[MatchArm], &[HirMatchArm]),
         let_target: Option<(SlotId, &Type)>,
     ) -> Result<(), String> {
-        let scrut_ty = self.infer_expr_type(scrutinee);
-        self.check_match_arms(scrut_ty.as_ref(), arms)?;
+        let scrut_ty = self.ty_of(scrutinee);
+        self.check_match_arms(scrut_ty.as_ref(), arms, hir_arms)?;
         let exhaustive = self.is_exhaustive_match(scrut_ty.as_ref(), arms);
         if let (Some((_, ty)), false) = (let_target, exhaustive) {
             if *ty != Type::Unit {
@@ -236,7 +238,7 @@ impl<'a> FnLowerCtx<'a> {
         let mut end_jumps = Vec::new();
         let mut saw_wildcard = false;
 
-        for arm in arms {
+        for (arm, hir_arm) in arms.iter().zip(hir_arms) {
             self.vars = saved_vars.clone();
             let next_bb = match &arm.pattern {
                 Some(pat) => {
@@ -270,7 +272,7 @@ impl<'a> FnLowerCtx<'a> {
                 self.register_droppable(Place::Ptr(addr), ty.clone());
             }
             if let (Some(_), Some(addr)) = (&arm.pattern, scrut_addr) {
-                self.bind_arm_payload(arm, addr, splits)?;
+                self.bind_arm_payload(arm, hir_arm, addr, splits)?;
             } else if let (true, Some(ty), Some(addr)) = (splits, &droppable, scrut_addr) {
                 self.register_droppable(Place::Ptr(addr), ty.clone());
             }
@@ -300,10 +302,15 @@ impl<'a> FnLowerCtx<'a> {
         Ok(())
     }
 
-    fn check_match_arms(&self, scrut_ty: Option<&Type>, arms: &[MatchArm]) -> Result<(), String> {
-        for arm in arms {
+    fn check_match_arms(
+        &self,
+        scrut_ty: Option<&Type>,
+        arms: &[MatchArm],
+        hir_arms: &[HirMatchArm],
+    ) -> Result<(), String> {
+        for (arm, hir_arm) in arms.iter().zip(hir_arms) {
             if let Some(name) = &arm.binding {
-                if resolve_match_arm_binding_type(arm, &self.mod_ctx.layouts).is_none() {
+                if self.types.binding(hir_arm).is_none() {
                     return Err(format!(
                         "lower: E_TYPE_MISMATCH: match arm binds '{}' but its pattern has no payload",
                         name
@@ -473,10 +480,11 @@ impl<'a> FnLowerCtx<'a> {
     fn bind_arm_payload(
         &mut self,
         arm: &MatchArm,
+        hir_arm: &HirMatchArm,
         scrut_addr: ValueId,
         splits: bool,
     ) -> Result<(), String> {
-        let Some((bname, bty)) = resolve_match_arm_binding_type(arm, &self.mod_ctx.layouts) else {
+        let Some((bname, bty)) = self.types.binding(hir_arm) else {
             if splits {
                 if let Some((layout, pty)) = self.arm_payload(arm) {
                     if self.mod_ctx.drops.needs_drop(&pty) {
@@ -634,30 +642,44 @@ pub(crate) fn check_supported_type(mod_ctx: &ModuleLowerCtx, ty: &Type) -> Resul
     }
 }
 
+pub(crate) fn drop_decl_matches(decl: &DropDecl, ty: &Type) -> bool {
+    nominal_name(ty).is_some_and(|name| {
+        decl.type_name == name
+            || !decl.crate_name.is_empty()
+                && !decl.type_name.contains("::")
+                && name
+                    .strip_prefix(decl.crate_name.as_str())
+                    .and_then(|rest| rest.strip_prefix("::"))
+                    == Some(decl.type_name.as_str())
+    })
+}
+
 /// Lowers `drop$<Type>`: the user drop body (if any) followed by member drops.
-pub(crate) fn lower_drop_fn(
+pub(crate) fn lower_drop_fn<'a>(
     id: FuncId,
     ty: &Type,
     crate_name: &str,
-    mod_ctx: &mut ModuleLowerCtx,
+    body: Option<(&'a DropDecl, &'a BodyTypes<'a>)>,
+    glue: &'a BodyTypes<'a>,
+    mod_ctx: &'a mut ModuleLowerCtx,
 ) -> Result<IrFunc, String> {
     let type_name = nominal_name(ty).unwrap_or_default().to_string();
     let size = mod_ctx.layouts.type_size(ty)?;
-    let decl = mod_ctx.drops.decl(&type_name).cloned();
-    if let Some(decl) = &decl {
-        check_projection_positions(mod_ctx, &decl.body, false)?;
+    let decl = body.map(|(decl, _)| decl);
+    let types = body.map_or(glue, |(_, types)| types);
+    if let Some(decl) = decl {
+        check_projection_positions(mod_ctx, types, &decl.body, false)?;
     }
-    let mut ctx = FnLowerCtx::new(mod_ctx, Type::Unit, IrRetTy::Unit);
+    let mut ctx = FnLowerCtx::new(mod_ctx, types, Type::Unit, IrRetTy::Unit);
     let ptr = ctx.alloc_val(IrType::Ptr);
     let self_name = decl
-        .as_ref()
         .map_or_else(|| "self".to_string(), |d| d.self_name.clone());
     ctx.params.push(IrParam::AggPtr {
         name: self_name.clone(),
         ptr,
         size,
     });
-    if let Some(decl) = &decl {
+    if let Some(decl) = decl {
         let epilogue = ctx.new_block();
         ctx.epilogue = Some(epilogue);
         ctx.vars.insert(
@@ -675,5 +697,6 @@ pub(crate) fn lower_drop_fn(
     }
     ctx.emit_member_drops(ptr, ty)?;
     ctx.emit_return(None, None);
+    types.check_mirrored()?;
     Ok(ctx.finish(id, drop_fn_name(&type_name), false, crate_name.to_string(), false))
 }

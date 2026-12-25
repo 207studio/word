@@ -80,7 +80,7 @@ Defined in `.github/workflows/ci.yml`:
 
 | Area | Crates | Role |
 | :--- | :--- | :--- |
-| Front end | `word-ast`, `word-surface`, `word-parse`, `word-mono`, `word-hir` | AST and source map, surface-syntax handling, lexer and parser, monomorphization of generics, HIR with constant evaluation and function summaries |
+| Front end | `word-ast`, `word-surface`, `word-parse`, `word-mono`, `word-hir` | AST and source map, surface-syntax handling, lexer and parser, monomorphization of generics, typed HIR (`word_hir::build_hir`): the single source of resolved definitions, call targets, constants, expression and binding types and function summaries that both `word-verify` and `word-ir-lower` consume |
 | Checking | `word-smt`, `word-verify`, `word-cap`, `word-own` | QF_LIA solver, verifier, effect and capability audit, ownership and borrow analysis |
 | Packages and hashing | `word-manifest`, `word-pkg`, `word-hash` | `Word.toml` manifests and crate graph, workspace resolution and visibility, SHA-256 content hashing and proof cache |
 | IR | `word-ir`, `word-ir-lower`, `word-ir-opt`, `word-ir-interp` | IR, lowering, optimizer, reference interpreter |

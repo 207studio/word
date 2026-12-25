@@ -1,0 +1,134 @@
+use crate::hir::{HirExpr, HirExprKind, HirMatchArm, HirStmt, HirStmtKind};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Node<'a> {
+    Expr(&'a HirExpr),
+    Stmt(&'a HirStmt),
+}
+
+pub(crate) fn walk<'a>(roots: impl IntoIterator<Item = Node<'a>>, mut visit: impl FnMut(Node<'a>)) {
+    let mut pending: Vec<Node<'a>> = roots.into_iter().collect();
+    pending.reverse();
+    while let Some(node) = pending.pop() {
+        visit(node);
+        let start = pending.len();
+        match node {
+            Node::Expr(e) => expr_children(e, &mut pending),
+            Node::Stmt(s) => stmt_children(s, &mut pending),
+        }
+        pending[start..].reverse();
+    }
+}
+
+fn block<'a>(stmts: &'a [HirStmt], out: &mut Vec<Node<'a>>) {
+    out.extend(stmts.iter().map(Node::Stmt));
+}
+
+fn arms<'a>(list: &'a [HirMatchArm], out: &mut Vec<Node<'a>>) {
+    for arm in list {
+        out.extend(arm.pattern.iter().map(Node::Expr));
+        block(&arm.body, out);
+    }
+}
+
+fn expr_children<'a>(e: &'a HirExpr, out: &mut Vec<Node<'a>>) {
+    match &e.kind {
+        HirExprKind::Int(_)
+        | HirExprKind::Float(_)
+        | HirExprKind::Bool(_)
+        | HirExprKind::Str(_)
+        | HirExprKind::Unit
+        | HirExprKind::Var { .. }
+        | HirExprKind::NewResource { .. }
+        | HirExprKind::Opaque => {}
+        HirExprKind::UnOp(_, x)
+        | HirExprKind::Cast(x, _)
+        | HirExprKind::FieldAccess(x, _)
+        | HirExprKind::ArrayRepeat(x, _)
+        | HirExprKind::ArrayRepeatConst { value: x, .. }
+        | HirExprKind::Try(x) => out.push(Node::Expr(x)),
+        HirExprKind::BinOp(_, l, r) => out.extend([Node::Expr(l), Node::Expr(r)]),
+        HirExprKind::ElemLoad { container, index } => {
+            out.extend([Node::Expr(container), Node::Expr(index)]);
+        }
+        HirExprKind::Call { args, .. } | HirExprKind::ArrayLit(args) => {
+            out.extend(args.iter().map(Node::Expr));
+        }
+        HirExprKind::MethodCall { receiver, args, .. } => {
+            out.push(Node::Expr(receiver));
+            out.extend(args.iter().map(Node::Expr));
+        }
+        HirExprKind::StructLit { fields, .. } => {
+            out.extend(fields.iter().map(|(_, v)| Node::Expr(v)));
+        }
+        HirExprKind::EnumVariant { payload, .. } => {
+            out.extend(payload.iter().map(|p| Node::Expr(p)));
+        }
+        HirExprKind::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            out.push(Node::Expr(cond));
+            block(then_body, out);
+            block(else_body, out);
+        }
+        HirExprKind::Match { scrutinee, arms: list } => {
+            out.push(Node::Expr(scrutinee));
+            arms(list, out);
+        }
+    }
+}
+
+fn stmt_children<'a>(s: &'a HirStmt, out: &mut Vec<Node<'a>>) {
+    match &s.kind {
+        HirStmtKind::Let {
+            refinement, value, ..
+        } => {
+            out.extend(refinement.iter().map(Node::Expr));
+            out.push(Node::Expr(value));
+        }
+        HirStmtKind::LetMatch {
+            refinement,
+            scrutinee,
+            arms: list,
+            ..
+        } => {
+            out.extend(refinement.iter().map(Node::Expr));
+            out.push(Node::Expr(scrutinee));
+            arms(list, out);
+        }
+        HirStmtKind::Assign { value, .. } | HirStmtKind::FieldAssign { value, .. } => {
+            out.push(Node::Expr(value));
+        }
+        HirStmtKind::ElemStore { index, value, .. } => {
+            out.extend([Node::Expr(index), Node::Expr(value)]);
+        }
+        HirStmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            out.push(Node::Expr(cond));
+            block(then_body, out);
+            block(else_body, out);
+        }
+        HirStmtKind::Match { scrutinee, arms: list } => {
+            out.push(Node::Expr(scrutinee));
+            arms(list, out);
+        }
+        HirStmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            body,
+        } => {
+            out.push(Node::Expr(cond));
+            out.extend(invariants.iter().map(Node::Expr));
+            out.extend(decreases.iter().map(Node::Expr));
+            block(body, out);
+        }
+        HirStmtKind::Return(e) | HirStmtKind::Expr(e) => out.push(Node::Expr(e)),
+        HirStmtKind::Break | HirStmtKind::Transition { .. } | HirStmtKind::Consume { .. } => {}
+    }
+}

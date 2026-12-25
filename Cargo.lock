@@ -32,6 +32,7 @@ dependencies = [
  "word-cap",
  "word-codegen",
  "word-hash",
+ "word-hir",
  "word-ir",
  "word-ir-interp",
  "word-ir-lower",
@@ -122,7 +123,10 @@ name = "word-hir"
 version = "2.2.0"
 dependencies = [
  "word-ast",
+ "word-ir",
+ "word-mono",
  "word-parse",
+ "word-pkg",
 ]
 
 [[package]]
@@ -145,6 +149,7 @@ version = "2.2.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
+ "word-hir",
  "word-ir",
  "word-ir-interp",
  "word-ir-opt",

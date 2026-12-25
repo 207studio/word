@@ -1,0 +1,219 @@
+use std::collections::HashMap;
+
+use word_ast::ast::*;
+
+use super::{CallSite, SurfaceResolver, elem_ty, enum_name_and_args, substitute_type};
+
+impl SurfaceResolver {
+    pub(super) fn resolve_expr(
+        &self,
+        expr: &mut Expr,
+        expected: Option<&Type>,
+        fn_ret_ty: &Type,
+        env: &HashMap<String, Type>,
+        bounds: &HashMap<String, Vec<TypeBound>>,
+        crate_name: &str,
+    ) -> Result<(), String> {
+        let span = expr.span;
+        let site = CallSite {
+            fn_ret_ty,
+            env,
+            bounds,
+            crate_name,
+            span,
+        };
+        match &mut expr.kind {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                type_args,
+            } => {
+                expr.kind =
+                    self.resolve_method_call(receiver, method, args, type_args, &site)?;
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
+                self.resolve_call(callee, args, type_args, expected, &site)?;
+            }
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                type_args,
+            } => {
+                if enum_name.is_empty() {
+                    let Some(exp) = expected else {
+                        return Err(format!(
+                            "line {}:{}: cannot infer enum type for contextual variant `.{}`; add a type annotation or explicit `Enum::{}`",
+                            span.line, span.col, variant, variant
+                        ));
+                    };
+                    let (ename, targs) = enum_name_and_args(exp).ok_or_else(|| {
+                        format!(
+                            "line {}:{}: contextual variant `.{}` requires an enum type, found `{}`",
+                            span.line,
+                            span.col,
+                            variant,
+                            exp.display()
+                        )
+                    })?;
+                    *enum_name = ename;
+                    if type_args.is_empty() && !targs.is_empty() {
+                        *type_args = targs;
+                    }
+                }
+                if let Some(p) = payload {
+                    let p_exp = self.variant_payload_ty(enum_name, variant, type_args, expected);
+                    self.resolve_expr(p, p_exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                }
+            }
+            ExprKind::BinOp(_, _, _) => {
+                let mut stack: Vec<&mut Expr> = vec![expr];
+                while let Some(cur) = stack.pop() {
+                    if !matches!(&cur.kind, ExprKind::BinOp(_, _, _)) {
+                        self.resolve_expr(cur, None, fn_ret_ty, env, bounds, crate_name)?;
+                        continue;
+                    }
+                    let is_ctx_eq = matches!(
+                        &cur.kind,
+                        ExprKind::BinOp(BinOp::Eq | BinOp::Ne, l, r)
+                            if matches!(&l.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty())
+                                || matches!(&r.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty())
+                    );
+                    if let ExprKind::BinOp(_, l, r) = &mut cur.kind {
+                        if is_ctx_eq {
+                            let l_ctx = matches!(&l.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
+                            let r_ctx = matches!(&r.kind, ExprKind::EnumVariant { enum_name, .. } if enum_name.is_empty());
+                            if l_ctx && !r_ctx {
+                                self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
+                                let r_ty = self.infer_expr_ty(r, env);
+                                self.resolve_expr(l, r_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                                continue;
+                            } else if r_ctx && !l_ctx {
+                                self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
+                                let l_ty = self.infer_expr_ty(l, env);
+                                self.resolve_expr(r, l_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                                continue;
+                            }
+                        }
+                        stack.push(r.as_mut());
+                        stack.push(l.as_mut());
+                    }
+                }
+            }
+            ExprKind::Index(l, r) => {
+                self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
+                self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
+            }
+            ExprKind::UnOp(_, inner)
+            | ExprKind::Cast(inner, _)
+            | ExprKind::FieldAccess(inner, _) => {
+                self.resolve_expr(inner, None, fn_ret_ty, env, bounds, crate_name)?;
+            }
+            ExprKind::ArrayLit(elems) => {
+                let el_exp = expected.and_then(elem_ty);
+                for e in elems {
+                    self.resolve_expr(e, el_exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                }
+            }
+            ExprKind::ArrayRepeat(v, _) | ExprKind::ArrayRepeatConst(v, _) => {
+                let el_exp = expected.and_then(elem_ty);
+                self.resolve_expr(v, el_exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+            }
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } => {
+                let decl = self.lookup_struct(name).cloned();
+                let mut subst = HashMap::new();
+                if let Some(ref s) = decl {
+                    for (tp, ta) in s.type_params.iter().zip(type_args.iter()) {
+                        subst.insert(tp.clone(), ta.clone());
+                    }
+                    if subst.is_empty() {
+                        if let Some(Type::Generic { args, .. }) = expected {
+                            for (tp, ta) in s.type_params.iter().zip(args.iter()) {
+                                subst.insert(tp.clone(), ta.clone());
+                            }
+                        }
+                    }
+                }
+                for (fname, val) in fields {
+                    let fexp = decl.as_ref().and_then(|s| {
+                        s.fields
+                            .iter()
+                            .find(|(k, _)| k == fname)
+                            .and_then(|(_, t)| {
+                                self.sanitize_expected_for_callee(
+                                    substitute_type(t, &subst),
+                                    &s.type_params,
+                                    &subst,
+                                )
+                            })
+                    });
+                    self.resolve_expr(val, fexp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                }
+            }
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit
+            | ExprKind::Var(_)
+            | ExprKind::NewResource { .. } => {}
+            ExprKind::Try(inner) => {
+                self.resolve_expr(inner, None, fn_ret_ty, env, bounds, crate_name)?;
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.resolve_expr(cond, Some(&Type::Bool), fn_ret_ty, env, bounds, crate_name)?;
+                let mut env_then = env.clone();
+                self.resolve_match_arm_body(
+                    then_body,
+                    &mut env_then,
+                    bounds,
+                    expected,
+                    fn_ret_ty,
+                    crate_name,
+                )?;
+                let mut env_else = env.clone();
+                self.resolve_match_arm_body(
+                    else_body,
+                    &mut env_else,
+                    bounds,
+                    expected,
+                    fn_ret_ty,
+                    crate_name,
+                )?;
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.resolve_expr(scrutinee, None, fn_ret_ty, env, bounds, crate_name)?;
+                let scr_ty = self.infer_expr_ty(scrutinee, env);
+                for arm in arms {
+                    if let Some(pat) = &mut arm.pattern {
+                        self.resolve_expr(pat, scr_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                    }
+                    let mut arm_env = env.clone();
+                    self.bind_arm(&mut arm_env, arm, scr_ty.as_ref());
+                    self.resolve_match_arm_body(
+                        &mut arm.body,
+                        &mut arm_env,
+                        bounds,
+                        expected,
+                        fn_ret_ty,
+                        crate_name,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

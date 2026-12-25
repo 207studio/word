@@ -1,0 +1,477 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use word_ast::ast::*;
+use crate::prov::{is_exact, is_zero, join_freed, portable, segments, single, write, Freed, Mask, Origin, Origins, OutSlot, Outside, Paths, Placement, Slot, ANY_INDEX, KILLED, ZERO};
+use super::{BorrowReport, CELL_LIMIT, Exit, Flow, Loop, State, Val, assigned_names, collect_from_array_roots, conjuncts, diverges, holds_pointer, zero_test};
+
+impl<'t, 'a> Flow<'t, 'a> {
+    pub(super) fn exit_check(&mut self, span: Span) {
+        let dangling: Vec<Rc<str>> = self.st.vars[..self.params]
+            .iter()
+            .filter(|(_, v)| v.borrow.iter().any(|o| self.st.released.contains(o)))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in dangling {
+            self.diag(span, format!("use-after-free: parameter `{}` still borrows a freed buffer on return", n));
+        }
+    }
+
+    pub(super) fn leave(&mut self, ret: Val, span: Span) {
+        self.exit_check(span);
+        if !self.cx.track {
+            return;
+        }
+        self.st.push("", Val { owns: false, ..ret });
+        self.drop_from(0, span);
+        if let Some(ty) = self.unit.clone() {
+            self.drop_parts(&ty, span);
+        }
+        let ret = self.st.vars.pop().map(|(_, v)| v.prov.clone()).unwrap_or_default();
+        let mut st = self.st.clone();
+        st.vars.truncate(self.params);
+        self.exit = Some(match self.exit.take() {
+            Some(prev) => Exit {
+                ret: self.ids.join(&prev.ret, &prev.st.freed, &ret, &st.freed),
+                st: prev.st.merge(st, &mut self.ids),
+            },
+            None => Exit { st, ret },
+        });
+    }
+
+    pub(super) fn refine(&mut self, cond: &Expr, truth: bool) -> (bool, usize) {
+        let mut parts = Vec::new();
+        conjuncts(cond, &mut parts);
+        if !self.cx.track || (!truth && parts.len() > 1) {
+            return (true, 0);
+        }
+        let mut pushed = 0;
+        for part in parts {
+            let Some((e, zero_when_true)) = zero_test(part) else {
+                continue;
+            };
+            let Some((i, rel)) = self.located(e) else {
+                continue;
+            };
+            let prov = self.st.vars[i].1.prov.clone();
+            let tested = self.project(&prov, &rel, 0);
+            if zero_when_true == truth {
+                if is_exact(&rel) {
+                    write(&mut self.st.var(i).prov, &rel, &single(ZERO), true);
+                }
+            } else if is_zero(&tested) {
+                return (false, pushed);
+            } else if let Some(slot) = tested.get("").filter(|s| s.len() == 1) {
+                if let Some((p, path)) = slot.keys().next().and_then(|o| self.ids.entry(*o)) {
+                    self.guards.push((p, portable(path)));
+                    pushed += 1;
+                }
+            }
+        }
+        (true, pushed)
+    }
+
+    pub(super) fn branch(&mut self, cond: &Expr, truth: bool, counted: bool, body: &[Stmt], span: Span) -> Option<State> {
+        let kills = counted.then(|| (self.out.kills.clone(), self.log.len(), self.st.freed.clone()));
+        let (feasible, pushed) = self.refine(cond, truth);
+        let ended = feasible && !self.block(body, span);
+        self.guards.truncate(self.guards.len() - pushed);
+        if let Some((kills, mark, freed)) = kills {
+            self.out.kills = kills;
+            let killed: Origins = self.log[mark..].iter().flat_map(|o| self.ids.covered_by(*o)).collect();
+            for (_, v) in &mut self.st.vars {
+                if v.prov.values().any(|s| s.keys().any(|o| killed.contains(o))) {
+                    let revived = |s: &mut Slot| {
+                        s.iter_mut().filter(|(o, _)| killed.contains(o)).for_each(|(o, m)| *m = self.ids.killed(*o, &freed));
+                    };
+                    Rc::make_mut(v).prov.values_mut().for_each(revived);
+                }
+            }
+            self.st.freed = freed;
+        }
+        ended.then(|| self.st.clone())
+    }
+
+    pub(super) fn arms(&mut self, scrutinee: &Expr, arms: &[MatchArm], value: bool) -> (bool, Val) {
+        let mut scr = self.eval(scrutinee);
+        let decl = match &scr.ty {
+            Some(Type::Enum(n)) => self.cx.table.enum_decl(&self.crate_name, n),
+            _ => None,
+        };
+        let outer = self.st.vars.len();
+        let mut source = self.located(scrutinee).filter(|(_, rel)| rel.is_empty()).map(|(i, _)| i);
+        scr.owns = scr.temp && self.needs_drop(scr.ty.as_ref());
+        scr.temp = false;
+        if scr.owns {
+            source = Some(outer);
+        }
+        self.st.push("", scr.clone());
+        let pre = self.st.clone();
+        let mut ends = Vec::new();
+        let mut result: Option<Val> = None;
+        let mut freed = Rc::new(Freed::new());
+        let mut variants = BTreeSet::new();
+        let mut wildcard = false;
+        for arm in arms {
+            self.st = pre.clone();
+            let variant = match arm.pattern.as_ref().map(|p| &p.kind) {
+                Some(ExprKind::EnumVariant { variant, .. }) => Some(variant.clone()),
+                None => {
+                    wildcard = true;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(b) = &arm.binding {
+                let payload = decl.and_then(|d| {
+                    d.variants
+                        .iter()
+                        .find(|x| Some(&x.name) == variant.as_ref())
+                        .and_then(|x| x.payload.clone())
+                });
+                self.renamed(b, None);
+                let prov = self.project(&scr.prov, "?", scr.sweep);
+                let v = Val { prov, borrow: scr.borrow.clone(), ty: payload, sweep: scr.sweep, source, ..Val::default() };
+                let v = self.filtered(v);
+                self.st.push(b, v);
+            }
+            variants.extend(variant);
+            let tail = match arm.body.last() {
+                Some(Stmt { kind: StmtKind::Expr(t), .. }) if value && !diverges(t) => Some(t),
+                _ => None,
+            };
+            let body = if tail.is_some() { &arm.body[..arm.body.len() - 1] } else { &arm.body[..] };
+            let diverged = body.iter().any(|s| self.stmt(s));
+            if !diverged {
+                let end = arm.body.last().map_or(scrutinee.span, |s| s.span);
+                let got = tail.map(|t| self.consume(t));
+                let held = self.st.vars.len();
+                self.st.push("", Val { owns: false, ..got.clone().unwrap_or_default() });
+                self.drop_from(outer, end);
+                if let Some(v) = got {
+                    let v = Val { prov: self.st.vars[held].1.prov.clone(), ..v };
+                    result = Some(match result.take() {
+                        Some(r) => Val {
+                            prov: self.ids.join(&r.prov, &freed, &v.prov, &self.st.freed),
+                            borrow: r.borrow.union(&v.borrow).copied().collect(),
+                            owner: r.owner && v.owner,
+                            ty: r.ty.or(v.ty),
+                            sweep: r.sweep | v.sweep,
+                            counted: r.counted && v.counted,
+                            temp: r.temp || v.temp,
+                            ..Val::default()
+                        },
+                        None => v,
+                    });
+                    join_freed(Rc::make_mut(&mut freed), &self.st.freed);
+                }
+                self.st.vars.truncate(outer);
+                ends.push(self.st.clone());
+            }
+        }
+        if !wildcard && !decl.is_some_and(|d| d.variants.iter().all(|v| variants.contains(&v.name))) {
+            self.st = pre.clone();
+            self.drop_from(outer, scrutinee.span);
+            self.st.vars.truncate(outer);
+            ends.push(self.st.clone());
+        }
+        let result = result.unwrap_or_default();
+        match self.join(ends) {
+            Some(st) => {
+                self.st = st;
+                (false, result)
+            }
+            None => {
+                self.st = pre;
+                self.st.vars.truncate(outer);
+                (true, result)
+            }
+        }
+    }
+
+    pub(super) fn join(&mut self, states: Vec<State>) -> Option<State> {
+        let ids = &mut self.ids;
+        states.into_iter().reduce(|a, b| a.merge(b, ids))
+    }
+
+    pub(super) fn alias_roots(&mut self, name: &str, value: &Expr) {
+        let mut roots = BTreeSet::new();
+        collect_from_array_roots(value, &self.st.aliases, &mut roots);
+        for root in roots {
+            if root != *name {
+                self.st.add_alias(&root, name);
+            }
+        }
+    }
+
+    pub(super) fn retire(&mut self, bit: Mask) {
+        let settle = |m: &mut Mask| {
+            if *m & bit != 0 {
+                *m = (*m & !bit) | KILLED;
+            }
+        };
+        let stale = |p: &Paths| p.values().any(|s| s.values().any(|m| m & bit != 0));
+        for (_, v) in &mut self.st.vars {
+            if stale(&v.prov) {
+                Rc::make_mut(v).prov.values_mut().flat_map(BTreeMap::values_mut).for_each(settle);
+            }
+        }
+        if self.st.cells.values().any(stale) {
+            let cells = Rc::make_mut(&mut self.st.cells);
+            cells.values_mut().flat_map(BTreeMap::values_mut).flat_map(BTreeMap::values_mut).for_each(settle);
+        }
+        if self.st.freed.values().flat_map(BTreeMap::values).any(|m| m & bit != 0) {
+            Rc::make_mut(&mut self.st.freed).values_mut().flat_map(BTreeMap::values_mut).for_each(settle);
+        }
+    }
+
+    pub(super) fn looping(&mut self, s: &Stmt, cond: &Expr, body: &[Stmt]) {
+        let next = 1 << (1 + self.bits.len().min(62));
+        let bit = *self.bits.entry(s).or_insert(next);
+        self.retire(bit);
+        let mut assigned = BTreeSet::new();
+        assigned_names(body, &mut assigned);
+        let mut head = self.st.clone();
+        if let Some(prev) = self.heads.remove(&(s as *const Stmt)) {
+            if prev.vars.len() == head.vars.len() {
+                head = head.merge(prev, &mut self.ids);
+            }
+        }
+        self.loops.push(Loop { bit, assigned });
+        loop {
+            self.st = head.clone();
+            let counted = self.eval(cond).counted;
+            let entered = self.st.clone();
+            self.refine_exit(cond);
+            let exit = std::mem::replace(&mut self.st, entered);
+            self.breaks.push((exit.vars.len(), Vec::new()));
+            let end = self.branch(cond, true, counted, body, cond.span);
+            let next = match end {
+                Some(end) => head.clone().merge(end, &mut self.ids),
+                None => head.clone(),
+            };
+            let breaks = self.breaks.pop().map(|b| b.1).unwrap_or_default();
+            if next == head {
+                self.loops.pop();
+                self.heads.insert(s, head);
+                let ids = &mut self.ids;
+                self.st = breaks.into_iter().fold(exit, |a, b| a.merge(b, ids));
+                return;
+            }
+            head = next;
+        }
+    }
+
+    pub(super) fn refine_exit(&mut self, cond: &Expr) {
+        let (_, pushed) = self.refine(cond, false);
+        self.guards.truncate(self.guards.len() - pushed);
+    }
+
+    pub(super) fn stmt(&mut self, s: &Stmt) -> bool {
+        match &s.kind {
+            StmtKind::Let { name, ty, value, ownership, .. } => {
+                let mut v = self.consume(value);
+                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if callee == "mem.alloc");
+                self.bind(name, *ownership, ty, v);
+                self.alias_roots(name, value);
+                false
+            }
+            StmtKind::LetMatch { name, ty, scrutinee, arms, ownership, .. } => {
+                let (diverged, v) = self.arms(scrutinee, arms, true);
+                if !diverged {
+                    self.bind(name, *ownership, ty, v);
+                }
+                diverged
+            }
+            StmtKind::Assign { name, value } => {
+                let mut v = self.consume(value);
+                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if callee == "mem.alloc");
+                if let Some(i) = self.st.find(name) {
+                    let old = self.st.vars[i].1.clone();
+                    if v.ty.is_none() || !holds_pointer(old.ty.as_ref()) {
+                        v.ty = old.ty.clone();
+                    }
+                    if old.replaces {
+                        if let Some(ty) = old.ty.clone() {
+                            let held = self.st.vars.len();
+                            self.st.push("", v);
+                            self.drop_at(i, "", &ty, s.span, &format!("the old value of `{name}`"));
+                            v = Val::clone(&self.st.vars[held].1);
+                            self.st.vars.truncate(held);
+                        }
+                    }
+                    let step = match &value.kind {
+                        ExprKind::BinOp(op @ (BinOp::Add | BinOp::Sub), l, r) => match (&l.kind, &r.kind) {
+                            (ExprKind::Var(n), ExprKind::Int(by)) if n == name => {
+                                Some(if *op == BinOp::Add { *by } else { by.wrapping_neg() })
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    self.renamed(name, step);
+                    (v.owns, v.replaces, v.temp, v.source) = (old.owns, old.replaces, false, None);
+                    let v = self.filtered(v);
+                    *self.st.var(i) = v.clone();
+                    self.st.propagate_aliases(name, &v, None);
+                }
+                self.alias_roots(name, value);
+                false
+            }
+            StmtKind::FieldAssign { target, fields, value } => {
+                let v = self.consume(value);
+                if let Some(i) = self.st.find(target) {
+                    let rel: String = fields.iter().map(|f| format!(".{f}")).collect();
+                    let ty = fields.iter().fold(self.st.vars[i].1.ty.clone(), |t, f| self.field_ty(t.as_ref(), f));
+                    self.st.push("", v);
+                    if let Some(ty) = ty.as_ref().filter(|_| self.st.vars[i].1.replaces) {
+                        self.drop_at(i, &rel, ty, s.span, &format!("the old value of `{target}{rel}`"));
+                    }
+                    let v = self.st.vars.pop().map(|(_, v)| Val::clone(&v)).unwrap_or_default();
+                    let var = self.st.var(i);
+                    var.borrows(&v);
+                    if holds_pointer(ty.as_ref()) {
+                        write(&mut var.prov, &rel, &v.prov, true);
+                    }
+                    self.st.propagate_aliases(target, &v, None);
+                    self.renamed(target, None);
+                }
+                false
+            }
+            StmtKind::IndexAssign { array, index, value } => {
+                self.eval(index);
+                let v = self.consume(value);
+                if let Some(i) = self.st.find(array) {
+                    let base_v = self.st.vars[i].1.clone();
+                    self.check(&base_v, &Expr { kind: ExprKind::Var(array.clone()), span: s.span });
+                    if matches!(base_v.ty, Some(Type::Slice(_)) | None) {
+                        Rc::make_mut(&mut self.st.escaped).extend(v.borrow.iter().copied());
+                    }
+                    let (key, sweep) = self.index(index);
+                    let elem = match &base_v.ty {
+                        Some(Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t)) => Some((**t).clone()),
+                        _ => None,
+                    };
+                    if let Some(ty) = elem.as_ref().filter(|_| base_v.replaces && sweep == 0) {
+                        self.drop_at(i, &key, ty, s.span, &format!("the old value of `{array}[{}]`", index.to_source()));
+                    }
+                    let var = self.st.var(i);
+                    var.borrows(&v);
+                    if holds_pointer(elem.as_ref()) {
+                        write(&mut var.prov, &key, &v.prov, true);
+                    }
+                    self.st.propagate_aliases(array, &v, holds_pointer(elem.as_ref()).then_some(ANY_INDEX));
+                }
+                false
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                let counted = self.eval(cond).counted;
+                let pre = self.st.clone();
+                let mut ends = Vec::new();
+                for (truth, body) in [(true, then_body), (false, else_body)] {
+                    self.st = pre.clone();
+                    ends.extend(self.branch(cond, truth, counted, body, s.span));
+                }
+                match self.join(ends) {
+                    Some(st) => {
+                        self.st = st;
+                        false
+                    }
+                    None => true,
+                }
+            }
+            StmtKind::Match { scrutinee, arms } => self.arms(scrutinee, arms, false).0,
+            StmtKind::While { cond, body, .. } => {
+                self.looping(s, cond, body);
+                false
+            }
+            StmtKind::Break => {
+                if let Some(depth) = self.breaks.last().map(|b| b.0) {
+                    self.drop_from(depth, s.span);
+                    let mut snap = self.st.clone();
+                    snap.vars.truncate(depth);
+                    if let Some((_, states)) = self.breaks.last_mut() {
+                        states.push(snap);
+                    }
+                }
+                true
+            }
+            StmtKind::Return(value) => {
+                let v = self.consume(value);
+                self.leave(v, s.span);
+                true
+            }
+            StmtKind::Expr(x) => {
+                let v = self.eval(x);
+                if v.temp {
+                    self.drop_value(v, s.span, "an unused value");
+                }
+                diverges(x)
+            }
+            StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
+        }
+    }
+
+    pub(super) fn outside(&self, slot: &Slot, fresh: &mut BTreeMap<Origin, u32>) -> OutSlot {
+        let mut out = OutSlot::new();
+        for (o, m) in slot {
+            let from = match self.ids.entry(*o) {
+                _ if *o == ZERO => Outside::Zero,
+                Some((i, path)) if is_exact(&portable(path)) && !segments(path).contains(&"*") => {
+                    Outside::Entry(i, portable(path))
+                }
+                _ => {
+                    let next = fresh.len() as u32;
+                    Outside::Fresh(*fresh.entry(*o).or_insert(next))
+                }
+            };
+            *out.entry(from).or_default() |= *m != 0;
+        }
+        out
+    }
+
+    pub(super) fn finish(mut self, params: &[Param]) -> (BorrowReport, Placement, BTreeSet<String>) {
+        if let Some(exit) = self.exit.take() {
+            let mut fresh = BTreeMap::new();
+            for (k, slot) in &exit.ret {
+                let slot = self.outside(slot, &mut fresh);
+                if !slot.is_empty() {
+                    let into = self.out.rets.entry(portable(k)).or_default();
+                    slot.into_iter().for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
+                }
+            }
+            for (o, held) in exit.st.cells.iter() {
+                let Some((i, path)) = self.ids.entry(*o).filter(|(_, p)| !segments(p).contains(&"*")) else {
+                    continue;
+                };
+                let path = portable(path);
+                for (k, slot) in held.iter().filter(|(k, _)| !k.is_empty()) {
+                    let key = portable(k);
+                    let mut out = self.outside(slot, &mut BTreeMap::new());
+                    out.retain(|o, _| !matches!(o, Outside::Fresh(_)));
+                    if out.is_empty() && !is_exact(&key) {
+                        continue;
+                    }
+                    let key = if self.out.cells.len() < CELL_LIMIT { key } else { ANY_INDEX.to_string() };
+                    let into = self.out.cells.entry((i, path.clone(), key)).or_default();
+                    out.into_iter().for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
+                }
+            }
+            for (i, (p, (_, v))) in params.iter().zip(&exit.st.vars).enumerate() {
+                let by_value = p.ownership != Ownership::Inout && (p.ty.is_numeric() || v.owns);
+                if by_value || p.ownership == Ownership::View {
+                    continue;
+                }
+                for (k, slot) in &v.prov {
+                    let path = portable(k);
+                    let out = self.outside(slot, &mut fresh);
+                    if out != OutSlot::from([(Outside::Entry(i, path.clone()), false)]) {
+                        let into = self.out.exits.entry((i, path)).or_default();
+                        out.into_iter().for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
+                    }
+                }
+            }
+        }
+        self.out.coarsen();
+        (self.report, self.out, self.asked)
+    }
+}

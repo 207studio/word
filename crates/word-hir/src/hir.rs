@@ -1,7 +1,8 @@
-use word_ast::ast::{BinOp, Expr, ExprKind, Ownership, Program, Span, Stmt, StmtKind, UnOp};
+use word_ast::ast::{BinOp, Ownership, Span, UnOp};
 
-use crate::const_eval::{eval_program_consts, ConstTable};
-use crate::ids::{CrateId, DefId, DefKind, DefTable, Visibility};
+pub use crate::build::build_hir;
+use crate::const_eval::ConstTable;
+use crate::ids::{CrateId, DefId, DefKind, DefTable, LocalId, Visibility};
 use crate::summary::SummaryStore;
 use crate::ty::HirTy;
 
@@ -9,6 +10,7 @@ use crate::ty::HirTy;
 pub struct HirError {
     pub code: &'static str,
     pub owner_crate: String,
+    pub function: String,
     pub span: Span,
     pub message: String,
 }
@@ -22,34 +24,36 @@ pub enum IntrinsicKind {
     SliceFromBuf,
     SliceFromStr,
     SliceLen,
+    SliceLoad,
+    SliceStore,
+    SlicePtr,
+    StrPtr,
     MemAlloc,
     MemFree,
     MemPut,
     MemTake,
     MemCopy,
     MemSlice,
+    MemPlace,
+    MemSizeOf,
+    MemLoad,
+    MemStore,
+    MemMove,
+    Io,
+    Os,
+    Fs,
+    Net,
+    Hw,
+    Atomic,
+    Thread,
+    Clock,
+    Trap,
+    Min,
+    Max,
+    SatSub,
+    Wrapping,
+    Old,
     Other,
-}
-
-impl IntrinsicKind {
-    pub fn from_name(name: &str) -> Self {
-        match name {
-            "slice.get" => Self::SliceGet,
-            "slice.set" | "slice.store_u8" => Self::SliceSet,
-            "slice.sub" | "slice.subslice" => Self::SliceSub,
-            "slice.from_array" => Self::SliceFromArray,
-            "slice.from_buf" => Self::SliceFromBuf,
-            "slice.from_str" => Self::SliceFromStr,
-            "slice.len" | "str.len" => Self::SliceLen,
-            "mem.alloc" => Self::MemAlloc,
-            "mem.free" => Self::MemFree,
-            "mem.put" => Self::MemPut,
-            "mem.take" => Self::MemTake,
-            "mem.copy" => Self::MemCopy,
-            "mem.slice" => Self::MemSlice,
-            _ => Self::Other,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +66,14 @@ pub enum HirCallTarget {
     },
     Intrinsic(IntrinsicKind, String, Vec<HirTy>),
     Unresolved(String, Vec<HirTy>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HirVarRef {
+    Local(LocalId),
+    Const(DefId),
+    Ret,
+    Unresolved,
 }
 
 #[derive(Debug, Clone)]
@@ -78,7 +90,10 @@ pub enum HirExprKind {
     Bool(bool),
     Str(String),
     Unit,
-    Var(String),
+    Var {
+        name: String,
+        res: HirVarRef,
+    },
     UnOp(UnOp, Box<HirExpr>),
     BinOp(BinOp, Box<HirExpr>, Box<HirExpr>),
     Cast(Box<HirExpr>, HirTy),
@@ -91,8 +106,19 @@ pub enum HirExprKind {
         target: HirCallTarget,
         args: Vec<HirExpr>,
     },
+    MethodCall {
+        receiver: Box<HirExpr>,
+        method: String,
+        target: HirCallTarget,
+        args: Vec<HirExpr>,
+    },
     ArrayLit(Vec<HirExpr>),
     ArrayRepeat(Box<HirExpr>, usize),
+    ArrayRepeatConst {
+        value: Box<HirExpr>,
+        len: usize,
+        const_name: String,
+    },
     StructLit {
         def: Option<DefId>,
         name: String,
@@ -109,7 +135,24 @@ pub enum HirExprKind {
         name: String,
         state: String,
     },
+    If {
+        cond: Box<HirExpr>,
+        then_body: Vec<HirStmt>,
+        else_body: Vec<HirStmt>,
+    },
+    Match {
+        scrutinee: Box<HirExpr>,
+        arms: Vec<HirMatchArm>,
+    },
+    Try(Box<HirExpr>),
     Opaque,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirMatchArm {
+    pub pattern: Option<HirExpr>,
+    pub binding: Option<(String, LocalId, HirTy)>,
+    pub body: Vec<HirStmt>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,22 +164,38 @@ pub struct HirStmt {
 #[derive(Debug, Clone)]
 pub enum HirStmtKind {
     Let {
+        local: LocalId,
         name: String,
         ownership: Ownership,
         ty: HirTy,
+        refinement: Option<HirExpr>,
         value: HirExpr,
+    },
+    LetMatch {
+        local: LocalId,
+        name: String,
+        ownership: Ownership,
+        ty: HirTy,
+        refinement: Option<HirExpr>,
+        scrutinee: HirExpr,
+        arms: Vec<HirMatchArm>,
     },
     Assign {
         name: String,
+        target: HirVarRef,
         value: HirExpr,
     },
     FieldAssign {
         target: String,
+        root: HirVarRef,
         fields: Vec<String>,
+        field_ty: HirTy,
         value: HirExpr,
     },
     ElemStore {
         container: String,
+        root: HirVarRef,
+        elem_ty: HirTy,
         index: HirExpr,
         value: HirExpr,
     },
@@ -145,36 +204,219 @@ pub enum HirStmtKind {
         then_body: Vec<HirStmt>,
         else_body: Vec<HirStmt>,
     },
+    Match {
+        scrutinee: HirExpr,
+        arms: Vec<HirMatchArm>,
+    },
     While {
         cond: HirExpr,
+        invariants: Vec<HirExpr>,
+        decreases: Option<HirExpr>,
         body: Vec<HirStmt>,
     },
+    Break,
     Return(HirExpr),
     Expr(HirExpr),
-    Break,
-    Other,
+    Transition {
+        var: String,
+        root: HirVarRef,
+        new_state: String,
+    },
+    Consume {
+        var: String,
+        root: HirVarRef,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct HirStruct {
+    pub def: DefId,
+    pub name: String,
+    pub crate_name: String,
+    pub type_params: Vec<String>,
+    pub fields: Vec<(String, HirTy)>,
+    pub drop: Option<DefId>,
+    pub models: Vec<HirModel>,
+    pub invariants: Vec<HirExpr>,
+    pub defaults: Vec<Option<HirExpr>>,
+    pub locals: Vec<HirLocal>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirModel {
+    pub name: String,
+    pub ty: HirTy,
+    pub expr: Option<HirExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirIface {
+    pub def: DefId,
+    pub name: String,
+    pub crate_name: String,
+    pub type_params: Vec<String>,
+    pub methods: Vec<HirIfaceMethod>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirIfaceMethod {
+    pub name: String,
+    pub params: Vec<HirParam>,
+    pub ret_ty: HirTy,
+    pub requires: Vec<HirExpr>,
+    pub ensures: Vec<HirExpr>,
+    pub decreases: Option<HirExpr>,
+    pub ret_refinement: Option<HirExpr>,
+    pub locals: Vec<HirLocal>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirEnum {
+    pub def: DefId,
+    pub name: String,
+    pub crate_name: String,
+    pub type_params: Vec<String>,
+    pub variants: Vec<HirVariant>,
+    pub drop: Option<DefId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirVariant {
+    pub name: String,
+    pub discriminant: i64,
+    pub payload: Option<HirTy>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirResource {
+    pub def: DefId,
+    pub name: String,
+    pub crate_name: String,
+    pub states: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirParam {
+    pub name: String,
+    pub ownership: Ownership,
+    pub ty: HirTy,
+    pub local: LocalId,
+    pub span: Span,
+    pub refinement: Option<HirExpr>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirExternFn {
+    pub def: DefId,
+    pub name: String,
+    pub crate_name: String,
+    pub params: Vec<HirParam>,
+    pub ret_ty: HirTy,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirLocal {
+    pub id: LocalId,
+    pub name: String,
+    pub ty: HirTy,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct HirFn {
     pub def_id: DefId,
     pub owner_crate: CrateId,
+    pub crate_name: String,
     pub name: String,
     pub vis: Visibility,
-    pub params: Vec<(String, Ownership, HirTy)>,
+    pub type_params: Vec<String>,
+    pub params: Vec<HirParam>,
     pub ret_ty: HirTy,
     pub ret_ownership: Ownership,
+    pub requires: Vec<HirExpr>,
+    pub ensures: Vec<HirExpr>,
+    pub decreases: Option<HirExpr>,
+    pub ret_refinement: Option<HirExpr>,
+    pub locals: Vec<HirLocal>,
     pub body: Vec<HirStmt>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct HirDrop {
+    pub def: DefId,
+    pub target: Option<DefId>,
+    pub crate_name: String,
+    pub type_name: String,
+    pub self_local: LocalId,
+    pub locals: Vec<HirLocal>,
+    pub body: Vec<HirStmt>,
 }
 
 #[derive(Debug, Clone)]
 pub struct HirProgram {
     pub defs: DefTable,
     pub consts: ConstTable,
+    pub structs: Vec<HirStruct>,
+    pub enums: Vec<HirEnum>,
+    pub resources: Vec<HirResource>,
+    pub externs: Vec<HirExternFn>,
     pub fns: Vec<HirFn>,
+    pub drops: Vec<HirDrop>,
+    pub ifaces: Vec<HirIface>,
     pub summaries: SummaryStore,
     pub errors: Vec<HirError>,
+    pub program_enum_count: usize,
+    pub program_resource_count: usize,
+}
+
+fn by_def<T>(items: &[T], id: DefId, def: impl Fn(&T) -> DefId) -> Option<&T> {
+    let index = items.binary_search_by_key(&id, def).ok()?;
+    items.get(index)
+}
+
+impl HirProgram {
+    pub fn fn_by_def(&self, id: DefId) -> Option<&HirFn> {
+        by_def(&self.fns, id, |f| f.def_id)
+    }
+
+    pub fn fn_by_name(&self, context_crate: &str, name: &str) -> Option<&HirFn> {
+        self.fn_by_def(self.defs.lookup(DefKind::Fn, context_crate, name)?)
+    }
+
+    pub fn struct_by_def(&self, id: DefId) -> Option<&HirStruct> {
+        by_def(&self.structs, id, |s| s.def)
+    }
+
+    pub fn enum_by_def(&self, id: DefId) -> Option<&HirEnum> {
+        by_def(&self.enums, id, |e| e.def)
+    }
+
+    pub fn resource_by_def(&self, id: DefId) -> Option<&HirResource> {
+        by_def(&self.resources, id, |r| r.def)
+    }
+
+    pub fn extern_by_def(&self, id: DefId) -> Option<&HirExternFn> {
+        by_def(&self.externs, id, |e| e.def)
+    }
+
+    pub fn drop_for_type(&self, id: DefId) -> Option<&HirDrop> {
+        self.drops.iter().find(|d| d.target == Some(id))
+    }
+
+    pub fn user_enums(&self) -> &[HirEnum] {
+        &self.enums[..self.program_enum_count.min(self.enums.len())]
+    }
+
+    pub fn builtin_enums(&self) -> &[HirEnum] {
+        &self.enums[self.program_enum_count.min(self.enums.len())..]
+    }
+
+    pub fn builtin_resources(&self) -> &[HirResource] {
+        &self.resources[self.program_resource_count.min(self.resources.len())..]
+    }
 }
 
 pub fn iface_impl_effective_visibility(
@@ -187,297 +429,4 @@ pub fn iface_impl_effective_visibility(
         && target_ty.is_public(defs)
         && iface_args.iter().all(|a| a.is_public(defs));
     Visibility::from_bool(all_pub)
-}
-
-pub fn build_hir(program: &Program) -> HirProgram {
-    let defs = DefTable::from_program(program);
-    let consts = eval_program_consts(program);
-    let mut errors = Vec::new();
-    let mut fns = Vec::with_capacity(program.functions.len());
-
-    for f in &program.functions {
-        let def_id = defs
-            .lookup(DefKind::Fn, &f.crate_name, &f.name)
-            .unwrap_or(DefId(0));
-        let owner_crate = defs.get(def_id).owner_crate;
-        let mut params = Vec::with_capacity(f.params.len());
-        for p in &f.params {
-            let pty = HirTy::from_ast(&p.ty, &f.crate_name, &defs, &consts)
-                .unwrap_or_else(|msg| {
-                    errors.push(HirError {
-                        code: "E_HIR_TYPE",
-                        owner_crate: f.crate_name.clone(),
-                        span: p.span,
-                        message: msg,
-                    });
-                    HirTy::Unknown(p.ty.display())
-                });
-            params.push((p.name.clone(), p.ownership, pty));
-        }
-        let ret_ty = HirTy::from_ast(&f.ret_ty, &f.crate_name, &defs, &consts)
-            .unwrap_or_else(|msg| {
-                errors.push(HirError {
-                    code: "E_HIR_TYPE",
-                    owner_crate: f.crate_name.clone(),
-                    span: f.span,
-                    message: msg,
-                });
-                HirTy::Unknown(f.ret_ty.display())
-            });
-        let body = lower_stmts(&f.body, &f.crate_name, &defs, &consts);
-        fns.push(HirFn {
-            def_id,
-            owner_crate,
-            name: f.name.clone(),
-            vis: Visibility::from_bool(f.is_pub),
-            params,
-            ret_ty,
-            ret_ownership: f.ret_ownership,
-            body,
-            span: f.span,
-        });
-    }
-
-    let summaries = SummaryStore::compute(program, &defs, &consts);
-    HirProgram {
-        defs,
-        consts,
-        fns,
-        summaries,
-        errors,
-    }
-}
-
-fn lower_stmts(stmts: &[Stmt], crate_name: &str, defs: &DefTable, consts: &ConstTable) -> Vec<HirStmt> {
-    stmts
-        .iter()
-        .map(|s| lower_stmt(s, crate_name, defs, consts))
-        .collect()
-}
-
-fn lower_stmt(s: &Stmt, crate_name: &str, defs: &DefTable, consts: &ConstTable) -> HirStmt {
-    let kind = match &s.kind {
-        StmtKind::Let {
-            name,
-            ownership,
-            ty,
-            value,
-            ..
-        } => HirStmtKind::Let {
-            name: name.clone(),
-            ownership: *ownership,
-            ty: HirTy::from_ast(ty, crate_name, defs, consts).unwrap_or(HirTy::Unknown("_".to_string())),
-            value: lower_expr(value, crate_name, defs, consts),
-        },
-        StmtKind::Assign { name, value } => HirStmtKind::Assign {
-            name: name.clone(),
-            value: lower_expr(value, crate_name, defs, consts),
-        },
-        StmtKind::FieldAssign {
-            target,
-            fields,
-            value,
-        } => HirStmtKind::FieldAssign {
-            target: target.clone(),
-            fields: fields.clone(),
-            value: lower_expr(value, crate_name, defs, consts),
-        },
-        StmtKind::IndexAssign {
-            array,
-            index,
-            value,
-        } => HirStmtKind::ElemStore {
-            container: array.clone(),
-            index: lower_expr(index, crate_name, defs, consts),
-            value: lower_expr(value, crate_name, defs, consts),
-        },
-        StmtKind::If {
-            cond,
-            then_body,
-            else_body,
-        } => HirStmtKind::If {
-            cond: lower_expr(cond, crate_name, defs, consts),
-            then_body: lower_stmts(then_body, crate_name, defs, consts),
-            else_body: lower_stmts(else_body, crate_name, defs, consts),
-        },
-        StmtKind::While { cond, body, .. } => HirStmtKind::While {
-            cond: lower_expr(cond, crate_name, defs, consts),
-            body: lower_stmts(body, crate_name, defs, consts),
-        },
-        StmtKind::Return(e) => HirStmtKind::Return(lower_expr(e, crate_name, defs, consts)),
-        StmtKind::Expr(e) => {
-            if let ExprKind::Call { callee, args, .. } = &e.kind {
-                if matches!(callee.as_str(), "slice.set" | "slice.store_u8") && args.len() == 3 {
-                    if let ExprKind::Var(container) = &args[0].kind {
-                        return HirStmt {
-                            kind: HirStmtKind::ElemStore {
-                                container: container.clone(),
-                                index: lower_expr(&args[1], crate_name, defs, consts),
-                                value: lower_expr(&args[2], crate_name, defs, consts),
-                            },
-                            span: s.span,
-                        };
-                    }
-                }
-            }
-            HirStmtKind::Expr(lower_expr(e, crate_name, defs, consts))
-        }
-        StmtKind::Break => HirStmtKind::Break,
-        _ => HirStmtKind::Other,
-    };
-    HirStmt { kind, span: s.span }
-}
-
-fn lower_expr(e: &Expr, crate_name: &str, defs: &DefTable, consts: &ConstTable) -> HirExpr {
-    let (kind, ty) = match &e.kind {
-        ExprKind::Int(n) => (HirExprKind::Int(*n), HirTy::I64),
-        ExprKind::Float(b) => (HirExprKind::Float(*b), HirTy::F64),
-        ExprKind::Bool(b) => (HirExprKind::Bool(*b), HirTy::Bool),
-        ExprKind::Str(s) => (HirExprKind::Str(s.clone()), HirTy::Slice(Box::new(HirTy::U8))),
-        ExprKind::Unit => (HirExprKind::Unit, HirTy::Unit),
-        ExprKind::Var(v) => (HirExprKind::Var(v.clone()), HirTy::Unknown(v.clone())),
-        ExprKind::UnOp(op, x) => (
-            HirExprKind::UnOp(*op, Box::new(lower_expr(x, crate_name, defs, consts))),
-            HirTy::Unknown("unop".to_string()),
-        ),
-        ExprKind::BinOp(op, l, r) => (
-            HirExprKind::BinOp(
-                *op,
-                Box::new(lower_expr(l, crate_name, defs, consts)),
-                Box::new(lower_expr(r, crate_name, defs, consts)),
-            ),
-            HirTy::Unknown("binop".to_string()),
-        ),
-        ExprKind::Cast(x, to) => {
-            let hty = HirTy::from_ast(to, crate_name, defs, consts).unwrap_or(HirTy::Unknown(to.display()));
-            (
-                HirExprKind::Cast(Box::new(lower_expr(x, crate_name, defs, consts)), hty.clone()),
-                hty,
-            )
-        }
-        ExprKind::FieldAccess(b, f) => (
-            HirExprKind::FieldAccess(Box::new(lower_expr(b, crate_name, defs, consts)), f.clone()),
-            HirTy::Unknown(f.clone()),
-        ),
-        ExprKind::Index(c, i) => (
-            HirExprKind::ElemLoad {
-                container: Box::new(lower_expr(c, crate_name, defs, consts)),
-                index: Box::new(lower_expr(i, crate_name, defs, consts)),
-            },
-            HirTy::Unknown("elem".to_string()),
-        ),
-        ExprKind::Call {
-            callee,
-            args,
-            type_args,
-        } => {
-            if callee == "slice.get" && args.len() == 2 {
-                return HirExpr {
-                    kind: HirExprKind::ElemLoad {
-                        container: Box::new(lower_expr(&args[0], crate_name, defs, consts)),
-                        index: Box::new(lower_expr(&args[1], crate_name, defs, consts)),
-                    },
-                    ty: HirTy::Unknown("elem".to_string()),
-                    span: e.span,
-                };
-            }
-            let hargs: Vec<HirExpr> = args.iter().map(|a| lower_expr(a, crate_name, defs, consts)).collect();
-            let htargs: Vec<HirTy> = type_args
-                .iter()
-                .map(|t| HirTy::from_ast(t, crate_name, defs, consts).unwrap_or(HirTy::Unknown(t.display())))
-                .collect();
-            let target = if let Some(rest) = callee.strip_prefix("__iface::") {
-                if let Some((iname, mname)) = rest.rsplit_once("::") {
-                    if let Some(id) = defs.lookup(DefKind::Iface, crate_name, iname) {
-                        HirCallTarget::Iface {
-                            iface: id,
-                            method_name: mname.to_string(),
-                            type_args: htargs,
-                        }
-                    } else {
-                        HirCallTarget::Unresolved(callee.clone(), htargs)
-                    }
-                } else {
-                    HirCallTarget::Unresolved(callee.clone(), htargs)
-                }
-            } else if callee.contains('.') {
-                HirCallTarget::Intrinsic(IntrinsicKind::from_name(callee), callee.clone(), htargs)
-            } else if let Some(id) = defs.lookup_fn(crate_name, callee) {
-                HirCallTarget::Direct(id, htargs)
-            } else {
-                HirCallTarget::Unresolved(callee.clone(), htargs)
-            };
-            (HirExprKind::Call { target, args: hargs }, HirTy::Unknown(callee.clone()))
-        }
-        ExprKind::ArrayLit(xs) => (
-            HirExprKind::ArrayLit(xs.iter().map(|x| lower_expr(x, crate_name, defs, consts)).collect()),
-            HirTy::Unknown("arr".to_string()),
-        ),
-        ExprKind::ArrayRepeat(x, n) => (
-            HirExprKind::ArrayRepeat(Box::new(lower_expr(x, crate_name, defs, consts)), *n),
-            HirTy::Unknown("arr".to_string()),
-        ),
-        ExprKind::ArrayRepeatConst(x, c) => {
-            let n = consts.get_usize(crate_name, c).unwrap_or(0);
-            (
-                HirExprKind::ArrayRepeat(Box::new(lower_expr(x, crate_name, defs, consts)), n),
-                HirTy::Unknown("arr".to_string()),
-            )
-        }
-        ExprKind::StructLit { name, fields, .. } => {
-            let def = defs.lookup(DefKind::Struct, crate_name, name);
-            let hfields = fields
-                .iter()
-                .map(|(k, v)| (k.clone(), lower_expr(v, crate_name, defs, consts)))
-                .collect();
-            (
-                HirExprKind::StructLit {
-                    def,
-                    name: name.clone(),
-                    fields: hfields,
-                },
-                def.map_or_else(|| HirTy::Unknown(name.clone()), |id| HirTy::Struct(id, Vec::new())),
-            )
-        }
-        ExprKind::EnumVariant {
-            enum_name,
-            variant,
-            payload,
-            ..
-        } => {
-            let def = defs.lookup(DefKind::Enum, crate_name, enum_name);
-            (
-                HirExprKind::EnumVariant {
-                    def,
-                    enum_name: enum_name.clone(),
-                    variant: variant.clone(),
-                    payload: payload.as_ref().map(|p| Box::new(lower_expr(p, crate_name, defs, consts))),
-                },
-                def.map_or_else(|| HirTy::Unknown(enum_name.clone()), |id| HirTy::Enum(id, Vec::new())),
-            )
-        }
-        ExprKind::NewResource { name, state } => {
-            let def = defs.lookup(DefKind::Resource, crate_name, name);
-            (
-                HirExprKind::NewResource {
-                    def,
-                    name: name.clone(),
-                    state: state.clone(),
-                },
-                def.map_or_else(
-                    || HirTy::Unknown(name.clone()),
-                    |id| HirTy::Resource {
-                        def: id,
-                        state: state.clone(),
-                    },
-                ),
-            )
-        }
-        _ => (HirExprKind::Opaque, HirTy::Unknown("opaque".to_string())),
-    };
-    HirExpr {
-        kind,
-        ty,
-        span: e.span,
-    }
 }

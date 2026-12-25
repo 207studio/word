@@ -1,5 +1,15 @@
 pub use word_cap as cap;
 mod borrow;
+mod call;
+mod call_args;
+mod call_fs_net;
+mod call_mem;
+mod call_numeric;
+mod call_os;
+mod call_post;
+mod call_user;
+mod carry;
+mod construct;
 mod consts;
 mod defaults;
 mod facts;
@@ -31,6 +41,12 @@ mod slice;
 mod smt_bridge;
 mod state;
 mod stmt;
+mod stmt_assign;
+mod stmt_branch;
+mod stmt_let;
+mod stmt_loop;
+mod fn_checks;
+mod hir_view;
 mod struct_ssa;
 mod summary;
 mod termination;
@@ -42,8 +58,8 @@ pub use cap::{
 pub use diag::{DiagCause, Diagnostic, VerifyReport};
 
 use crate::names::{in_source_terms, in_source_witness};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
 use word_ast::ast::*;
 use word_ast::SourceMap;
 use word_hash::{cap_policy_hash, CrateProofCache, ProgramIndex, ProofCache};
@@ -59,7 +75,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m2b-hir-v9";
+const RULES_VERSION: &str = "m2b-hir-v11";
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,
@@ -88,7 +104,6 @@ pub struct Verifier<'a> {
     sourcemap: Option<SourceMap>,
     cap_policy: CrateCapPolicy,
     dep_abi_hashes: BTreeMap<String, String>,
-    fn_sigs: HashMap<String, Rc<FnDecl>>,
     items: items::Items,
     item_diags: Vec<items::ItemDiag>,
     drop_info: DropInfo,
@@ -105,9 +120,7 @@ pub struct Verifier<'a> {
     /// Conservative fixed-point summary: for each function and mutable struct param index,
     /// relative field paths that may be assigned a read-only `view`/`.rodata` slice.
     fn_writes_ro_to_param_fields: BTreeMap<String, BTreeMap<usize, BTreeSet<String>>>,
-    hir_summaries: word_hir::SummaryStore,
-    /// Lookup map from unqualified/qualified function name to canonical key.
-    fn_name_to_key: BTreeMap<String, String>,
+    view: hir_view::HirView<'a>,
     /// Conservative fixed-point summary: parameter indices freed via `mem.free` inside a function.
     fn_frees_params: BTreeMap<String, BTreeSet<usize>>,
     fn_explicit_frees: BTreeMap<String, BTreeSet<usize>>,
@@ -262,15 +275,16 @@ impl<'a> Verifier<'a> {
     }
 
     pub fn new_for_target(program: &'a Program, target: &str) -> Self {
+        Self::with_hir_source(program, Cow::Owned(word_hir::build_hir(program)), target)
+    }
+
+    pub fn new_with_hir(program: &'a Program, hir: &'a word_hir::HirProgram, target: &str) -> Self {
+        Self::with_hir_source(program, Cow::Borrowed(hir), target)
+    }
+
+    fn with_hir_source(program: &'a Program, hir: Cow<'a, word_hir::HirProgram>, target: &str) -> Self {
         let (items, item_diags) = items::build(program);
-        let mut fn_sigs = HashMap::new();
-        for f in items.externs.iter().chain(&program.functions) {
-            let shared = Rc::new(f.clone());
-            fn_sigs.insert(f.name.clone(), Rc::clone(&shared));
-            if !f.crate_name.is_empty() {
-                fn_sigs.insert(format!("{}::{}", f.crate_name, f.name), shared);
-            }
-        }
+        let view = hir_view::HirView::new(program, &items.externs, hir);
         let mut resource_states = HashMap::new();
         resource_states.insert(
             thread::THREAD.to_string(),
@@ -336,7 +350,6 @@ impl<'a> Verifier<'a> {
         }
         let (_, fn_effects) =
             compute_transitive_effects(&items.shadow, &BTreeMap::new(), "", &items.generics);
-        let hir_summaries = word_hir::compute_summaries(program);
         let mut fn_returns_ro_slice: BTreeMap<String, bool> = BTreeMap::new();
         let mut fn_returns_ro_struct_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut fn_returns_ro_enum: BTreeMap<String, bool> = BTreeMap::new();
@@ -349,7 +362,7 @@ impl<'a> Verifier<'a> {
         let shapes = shapes::Shapes::default();
         for f in &program.functions {
             let key = fn_canonical_key(f);
-            if let Some(s) = hir_summaries.by_key.get(&key) {
+            if let Some(s) = view.program.summaries.by_key.get(&key) {
                 let whole_ro = matches!(s.ret_ro, word_hir::RoReturn::Whole);
                 fn_returns_ro_slice.insert(key.clone(), whole_ro);
                 fn_returns_ro_enum.insert(key.clone(), whole_ro);
@@ -392,12 +405,6 @@ impl<'a> Verifier<'a> {
                 fn_returns_params.insert(key.clone(), s.returns_params.clone());
             }
         }
-        let mut fn_name_to_key: BTreeMap<String, String> = BTreeMap::new();
-        for f in items.externs.iter().chain(&program.functions) {
-            let key = fn_canonical_key(f);
-            fn_name_to_key.insert(key.clone(), key.clone());
-            fn_name_to_key.entry(f.name.clone()).or_insert(key);
-        }
         let call_graph = CallGraph::build(&items.shadow);
         Self {
             program,
@@ -406,7 +413,6 @@ impl<'a> Verifier<'a> {
             sourcemap: None,
             cap_policy: CrateCapPolicy::unrestricted(),
             dep_abi_hashes: BTreeMap::new(),
-            fn_sigs,
             items,
             item_diags,
             drop_info: DropInfo::new(program),
@@ -415,8 +421,7 @@ impl<'a> Verifier<'a> {
             fn_returns_ro_struct_fields,
             fn_returns_ro_enum,
             fn_writes_ro_to_param_fields,
-            hir_summaries,
-            fn_name_to_key,
+            view,
             fn_frees_params,
             fn_explicit_frees,
             fn_replaces_params,
@@ -915,3 +920,5 @@ mod tests_m1;
 mod tests_witness;
 #[cfg(test)]
 mod tests_m2;
+#[cfg(test)]
+mod tests_hir;

@@ -1,0 +1,179 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+
+use word_ast::ast::{Program, Type, Expr};
+use word_parse::parser::Parser;
+use word_ast::sourcemap::SourceMap;
+
+use crate::builtins::reject_builtin_names;
+use crate::graph::{CrateSpec, WorkspaceGraph};
+use crate::{PkgError, PkgErrorCode};
+use super::symbols::{TokenizedFile, RawCatalog, FileScope, ResolvedExports};
+use super::imports::{build_file_scope, build_base_known_types, augment_known_types_for_file, CrateTypes, KnownTypes};
+use super::aliases::{AliasMap, AliasDecl, alias_decls, referenced_names, order_local_aliases};
+use super::consts::{ConstValues, module_const_scopes, names_negative_bound_length, unfoldable_const_error};
+use super::errors::syntax_error;
+use super::alias_budget::AliasScope;
+
+#[derive(Clone, Copy)]
+pub(super) struct CrateInput<'a> {
+    pub(super) cname: &'a str,
+    pub(super) spec: &'a CrateSpec,
+    pub(super) graph: &'a WorkspaceGraph,
+    pub(super) files: &'a [TokenizedFile],
+    pub(super) raw_catalogs: &'a BTreeMap<String, RawCatalog>,
+    pub(super) exports: &'a BTreeMap<String, ResolvedExports>,
+    pub(super) source_map: &'a SourceMap,
+}
+
+pub(super) struct FrontEnd {
+    pub(super) file_scopes: Vec<FileScope>,
+    pub(super) parsed_files: Vec<(usize, Program)>,
+    pub(super) source_files: Vec<(u32, PathBuf)>,
+    pub(super) bound_aliases: AliasMap,
+    pub(super) alias_nodes: BTreeMap<String, usize>,
+    pub(super) crate_consts: ConstValues,
+}
+
+pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
+    let CrateInput { cname, spec, graph, files, raw_catalogs, exports: crate_exports, source_map } = input;
+    // 2a. Validate all `use` statements per file and construct each file's import scope.
+    let mut file_scopes = Vec::with_capacity(files.len());
+    for tf in files {
+        let scope = build_file_scope(
+            spec,
+            &tf.raw_uses,
+            graph,
+            raw_catalogs,
+            source_map,
+        )?;
+        file_scopes.push(scope);
+    }
+
+    // 2b. Pre-parse intra-crate type aliases so multi-file crates can reference aliases
+    // defined in any `src/*.word` file regardless of filename order.
+    let mut crate_local_aliases: HashMap<String, (Type, Option<Expr>)> = HashMap::new();
+    let mut dep_pub_aliases_qualified: HashMap<String, (Type, Option<Expr>)> =
+        HashMap::new();
+    for dep_name in &spec.deps {
+        let dep_ident = &graph.crates[dep_name].ident;
+        if let Some(exp) = crate_exports.get(dep_name) {
+            for (aname, alias) in &exp.pub_type_aliases {
+                dep_pub_aliases_qualified.insert(
+                    format!("{}::{}", dep_ident, aname),
+                    (alias.base.clone(), alias.refinement.clone()),
+                );
+            }
+        }
+    }
+
+    // Build baseline known structs/enums shared across the crate.
+    let (base_structs, base_enums) = build_base_known_types(
+        spec,
+        graph,
+        raw_catalogs,
+        &dep_pub_aliases_qualified,
+    );
+
+    let alias_decls: Vec<AliasDecl> = files
+        .iter()
+        .enumerate()
+        .flat_map(|(i, tf)| alias_decls(i, tf.file_id, &tf.tokens))
+        .collect();
+    let alias_nodes = AliasScope {
+        spec,
+        graph,
+        own: &raw_catalogs[cname],
+        file_scopes: &file_scopes,
+        exports: crate_exports,
+        source_map,
+    }
+    .expanded_sizes(files, &alias_decls)?;
+    let mentioned: Vec<HashSet<String>> = files
+        .iter()
+        .map(|tf| referenced_names(&tf.tokens).into_iter().map(|(name, _)| name).collect())
+        .collect();
+
+    let (crate_consts, visible_consts) =
+        module_const_scopes(spec, graph, files, &file_scopes, crate_exports);
+
+    let crate_types = CrateTypes {
+        base_structs: &base_structs,
+        base_enums: &base_enums,
+        dep_pub_aliases_qualified: &dep_pub_aliases_qualified,
+        raw_catalogs,
+        crate_exports,
+    };
+
+    order_local_aliases(
+        files,
+        &alias_decls,
+        &mentioned,
+        &file_scopes,
+        &crate_types,
+        &visible_consts,
+        &mut crate_local_aliases,
+    );
+
+    let mut bound_aliases: HashMap<String, (Type, Option<Expr>)> = HashMap::new();
+
+    // 2c. Full parse of each file in crate `cname`.
+    let mut parsed_files: Vec<(usize, Program)> = Vec::with_capacity(files.len());
+    let mut source_files: Vec<(u32, PathBuf)> = Vec::with_capacity(files.len());
+
+    for (file_idx, (tf, scope)) in files.iter().zip(file_scopes.iter()).enumerate() {
+        source_files.push((tf.file_id, tf.path.clone()));
+        let KnownTypes {
+            structs: f_structs,
+            enums: f_enums,
+            aliases: f_aliases,
+        } = augment_known_types_for_file(
+            &crate_types,
+            &crate_local_aliases,
+            &mentioned[file_idx],
+            scope,
+        );
+        let mut parser = Parser::with_known_types_and_file(
+            tf.tokens.clone(),
+            f_aliases,
+            f_structs,
+            f_enums,
+            tf.file_id,
+        );
+        parser.bind_module_consts(visible_consts[file_idx].clone());
+        let prog = parser.parse_program_raw().map_err(|e| {
+            unfoldable_const_error(
+                &e,
+                spec,
+                files,
+                &file_scopes,
+                raw_catalogs,
+                source_map,
+            )
+            .unwrap_or_else(|| {
+                let mut error =
+                    syntax_error(&e, false, &spec.name, &tf.path.display().to_string());
+                if names_negative_bound_length(&e, &tf.tokens) {
+                    error.code = PkgErrorCode::ConstEval;
+                }
+                error
+            })
+        })?;
+        reject_builtin_names(&prog, &spec.name, source_map)?;
+        for ta in &prog.type_aliases {
+            if let Some(bound) = parser.bound_alias(&ta.name) {
+                bound_aliases.insert(ta.name.clone(), bound.clone());
+            }
+        }
+        parsed_files.push((file_idx, prog));
+    }
+
+    Ok(FrontEnd {
+        file_scopes,
+        parsed_files,
+        source_files,
+        bound_aliases,
+        alias_nodes,
+        crate_consts,
+    })
+}

@@ -6,6 +6,7 @@ use crate::cap::fn_canonical_key;
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{field_path, field_root};
 use crate::Verifier;
+mod havoc;
 
 pub(crate) struct Scrutinee<'a> {
     pub(crate) is_view: bool,
@@ -97,28 +98,6 @@ impl<'a> Verifier<'a> {
             }
         }
         visiting.pop();
-    }
-
-    pub(crate) fn resolve_callee_sig(&self, f: &FnDecl, callee: &str) -> Option<std::rc::Rc<FnDecl>> {
-        if !callee.contains("::") && !f.crate_name.is_empty() {
-            let same_crate = format!("{}::{}", f.crate_name, callee);
-            self.fn_sigs
-                .get(&same_crate)
-                .cloned()
-                .or_else(|| self.fn_sigs.get(callee).cloned())
-        } else {
-            self.fn_sigs.get(callee).cloned()
-        }
-    }
-
-    pub(crate) fn resolve_call_sig(
-        &self,
-        f: &FnDecl,
-        callee: &str,
-        type_args: &[Type],
-    ) -> Option<std::rc::Rc<FnDecl>> {
-        self.resolve_callee_sig(f, callee)
-            .or_else(|| self.iface_method_sig_for_fn(f, callee, type_args))
     }
 
     pub(crate) fn assume_enum_range(&self, st: &mut VerifyState, var: &str, ename: &str) {
@@ -531,12 +510,9 @@ impl<'a> Verifier<'a> {
                             self.copy_struct_fields_ssa_inner(st, &key, &src_path, sub_sname, &[], visiting);
                         } else {
                             self.havoc_struct_fields_generic_inner(st, &key, sub_sname, &[], visiting);
-                            if let Some(Expr {
-                                kind: ExprKind::Call { callee, type_args: call_targs, .. },
-                                ..
-                            }) = init_expr
+                            if let Some(call) = init_expr
                             {
-                                if let Some(sig) = self.resolve_call_sig(f, callee, call_targs) {
+                                if let Some(sig) = self.resolve_call_sig(f, call) {
                                     let ckey = fn_canonical_key(&sig);
                                     if let Some(ro_flds) = self.fn_returns_ro_struct_fields.get(&ckey) {
                                         for rel in ro_flds {
@@ -563,12 +539,9 @@ impl<'a> Verifier<'a> {
                             self.copy_struct_fields_ssa_inner(st, &key, &src_path, sub_sname, sub_args, visiting);
                         } else {
                             self.havoc_struct_fields_generic_inner(st, &key, sub_sname, sub_args, visiting);
-                            if let Some(Expr {
-                                kind: ExprKind::Call { callee, type_args: call_targs, .. },
-                                ..
-                            }) = init_expr
+                            if let Some(call) = init_expr
                             {
-                                if let Some(sig) = self.resolve_call_sig(f, callee, call_targs) {
+                                if let Some(sig) = self.resolve_call_sig(f, call) {
                                     let ckey = fn_canonical_key(&sig);
                                     if let Some(ro_flds) = self.fn_returns_ro_struct_fields.get(&ckey) {
                                         for rel in ro_flds {
@@ -1126,252 +1099,6 @@ impl<'a> Verifier<'a> {
         visiting.pop();
     }
 
-    pub(crate) fn havoc_struct_fields(&self, st: &mut VerifyState, prefix: &str, sname: &str, depth: usize) {
-        self.havoc_struct_fields_generic(st, prefix, sname, &[], depth);
-    }
-
-    pub(crate) fn havoc_struct_fields_generic(
-        &self,
-        st: &mut VerifyState,
-        prefix: &str,
-        sname: &str,
-        type_args: &[Type],
-        _depth: usize,
-    ) {
-        let mut visiting = Vec::new();
-        self.havoc_struct_fields_generic_inner(st, prefix, sname, type_args, &mut visiting);
-    }
-
-    fn havoc_struct_fields_generic_inner(
-        &self,
-        st: &mut VerifyState,
-        prefix: &str,
-        sname: &str,
-        type_args: &[Type],
-        visiting: &mut Vec<String>,
-    ) {
-        let tkey = struct_visit_key(sname, type_args);
-        if visiting.contains(&tkey) {
-            return;
-        }
-        if !visiting.is_empty() && !self.expands_into(st, sname, type_args) {
-            let version = st.fresh(prefix);
-            st.bind_ssa(prefix.to_string(), version);
-            return;
-        }
-        visiting.push(tkey);
-        if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
-            for (fname, fty, _) in decl_fields {
-                let key = format!("{}.{}", prefix, fname);
-                match &fty {
-                    Type::Struct(sub) => {
-                        self.havoc_struct_fields_generic_inner(st, &key, sub, &[], visiting);
-                    }
-                    Type::Generic { name: sub, args } => {
-                        self.havoc_struct_fields_generic_inner(st, &key, sub, args, visiting);
-                    }
-                    Type::Slice(_) => {
-                        let len_key = format!("{}.len", key);
-                        let lssa = st.fresh(&len_key);
-                        st.bind_ssa(len_key.clone(), lssa.clone());
-                        st.slice_len_keys.insert(len_key);
-                        st.assume_slice_len_range(&lssa);
-                    }
-                    _ => {
-                        let fssa = st.fresh(&key);
-                        st.bind_ssa(key, fssa.clone());
-                        self.assume_range_for_type(st, &fty, &fssa);
-                    }
-                }
-            }
-        }
-        visiting.pop();
-    }
-
-    pub(crate) fn collect_struct_field_keys_generic(
-        &self,
-        prefix: &str,
-        sname: &str,
-        type_args: &[Type],
-        out: &mut BTreeSet<String>,
-        _depth: usize,
-    ) {
-        let mut visiting = Vec::new();
-        self.collect_struct_field_keys_generic_inner(prefix, sname, type_args, out, &mut visiting);
-    }
-
-    fn collect_struct_field_keys_generic_inner(
-        &self,
-        prefix: &str,
-        sname: &str,
-        type_args: &[Type],
-        out: &mut BTreeSet<String>,
-        visiting: &mut Vec<String>,
-    ) {
-        let tkey = struct_visit_key(sname, type_args);
-        if visiting.contains(&tkey) {
-            return;
-        }
-        if !visiting.is_empty() && !self.expands(sname, type_args) {
-            out.insert(prefix.to_string());
-            return;
-        }
-        visiting.push(tkey);
-        if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
-            for (fname, fty, _) in decl_fields {
-                let key = format!("{}.{}", prefix, fname);
-                out.insert(key.clone());
-                match &fty {
-                    Type::Struct(sub) => {
-                        self.collect_struct_field_keys_generic_inner(&key, sub, &[], out, visiting);
-                    }
-                    Type::Generic { name: sub, args } => {
-                        self.collect_struct_field_keys_generic_inner(&key, sub, args, out, visiting);
-                    }
-                    Type::Slice(_) => {
-                        out.insert(format!("{}.len", key));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        visiting.pop();
-    }
-
-    pub(crate) fn havoc_struct_fields_with_subst_generic(
-        &self,
-        st: &mut VerifyState,
-        arg_prefix: &str,
-        param_prefix: &str,
-        sname: &str,
-        type_args: &[Type],
-        ens_subst: &mut HashMap<String, LinExpr>,
-    ) {
-        let mut visiting = Vec::new();
-        self.havoc_struct_fields_with_subst_inner(st, arg_prefix, param_prefix, StructTy { name: sname, args: type_args }, ens_subst, &mut visiting);
-    }
-
-    fn havoc_struct_fields_with_subst_inner(
-        &self,
-        st: &mut VerifyState,
-        arg_prefix: &str,
-        param_prefix: &str,
-        ty: StructTy<'_>,
-        ens_subst: &mut HashMap<String, LinExpr>,
-        visiting: &mut Vec<String>,
-    ) {
-        let StructTy { name: sname, args: type_args } = ty;
-        let tkey = struct_visit_key(sname, type_args);
-        if visiting.contains(&tkey) {
-            return;
-        }
-        if !visiting.is_empty() && !self.expands_into(st, sname, type_args) {
-            let version = st.fresh(arg_prefix);
-            st.bind_ssa(arg_prefix.to_string(), version);
-            Self::mark_unexpanded(ens_subst, param_prefix);
-            return;
-        }
-        visiting.push(tkey);
-        if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
-            for (fname, fty, _) in decl_fields {
-                let akey = format!("{}.{}", arg_prefix, fname);
-                let pkey = format!("{}.{}", param_prefix, fname);
-                match &fty {
-                    Type::Struct(sub) => {
-                        self.havoc_struct_fields_with_subst_inner(st, &akey, &pkey, StructTy { name: sub, args: &[] }, ens_subst, visiting);
-                    }
-                    Type::Generic { name: sub, args } => {
-                        self.havoc_struct_fields_with_subst_inner(st, &akey, &pkey, StructTy { name: sub, args }, ens_subst, visiting);
-                    }
-                    Type::Slice(_) => {
-                        let alen = format!("{}.len", akey);
-                        let plen = format!("{}.len", pkey);
-                        let lssa = st.fresh(&alen);
-                        st.bind_ssa(alen.clone(), lssa.clone());
-                        st.slice_len_keys.insert(alen);
-                        st.assume_slice_len_range(&lssa);
-                        ens_subst.insert(plen, LinExpr::var(&lssa));
-                    }
-                    _ => {
-                        let fssa = st.fresh(&akey);
-                        st.bind_ssa(akey, fssa.clone());
-                        self.assume_range_for_type(st, &fty, &fssa);
-                        ens_subst.insert(pkey, LinExpr::var(&fssa));
-                    }
-                }
-            }
-        }
-        visiting.pop();
-    }
-
-    pub(crate) fn bind_struct_arg_subst(
-        &self,
-        st: &VerifyState,
-        arg_prefix: &str,
-        param_prefix: &str,
-        sname: &str,
-        subst: &mut HashMap<String, LinExpr>,
-    ) {
-        self.bind_struct_arg_subst_generic(st, arg_prefix, param_prefix, sname, &[], subst);
-    }
-
-    pub(crate) fn bind_struct_arg_subst_generic(
-        &self,
-        st: &VerifyState,
-        arg_prefix: &str,
-        param_prefix: &str,
-        sname: &str,
-        type_args: &[Type],
-        subst: &mut HashMap<String, LinExpr>,
-    ) {
-        let mut visiting = Vec::new();
-        self.bind_struct_arg_subst_inner(st, arg_prefix, param_prefix, StructTy { name: sname, args: type_args }, subst, &mut visiting);
-    }
-
-    fn bind_struct_arg_subst_inner(
-        &self,
-        st: &VerifyState,
-        arg_prefix: &str,
-        param_prefix: &str,
-        ty: StructTy<'_>,
-        subst: &mut HashMap<String, LinExpr>,
-        visiting: &mut Vec<String>,
-    ) {
-        let StructTy { name: sname, args: type_args } = ty;
-        let tkey = struct_visit_key(sname, type_args);
-        if visiting.contains(&tkey) {
-            return;
-        }
-        if !visiting.is_empty() && !self.expands(sname, type_args) {
-            Self::mark_unexpanded(subst, param_prefix);
-            return;
-        }
-        visiting.push(tkey);
-        if let Some(fields) = self.struct_fields_substituted(sname, type_args) {
-            for (fname, fty, _) in fields {
-                let from_key = format!("{}.{}", arg_prefix, fname);
-                let to_key = format!("{}.{}", param_prefix, fname);
-                match &fty {
-                    Type::Struct(sub) => {
-                        self.bind_struct_arg_subst_inner(st, &from_key, &to_key, StructTy { name: sub, args: &[] }, subst, visiting);
-                    }
-                    Type::Generic { name: sub, args } => {
-                        self.bind_struct_arg_subst_inner(st, &from_key, &to_key, StructTy { name: sub, args }, subst, visiting);
-                    }
-                    Type::Slice(_) => {
-                        let flen = format!("{}.len", from_key);
-                        let tlen = format!("{}.len", to_key);
-                        subst.insert(tlen, LinExpr::var(st.current_ssa(&flen)));
-                    }
-                    _ => {
-                        subst.insert(to_key, LinExpr::var(st.current_ssa(&from_key)));
-                    }
-                }
-            }
-        }
-        visiting.pop();
-    }
-
     pub(crate) fn resolve_field_chain_type(&self, root_ty: &Type, fields: &[String]) -> Option<Type> {
         let mut cur = root_ty.clone();
         for fld in fields {
@@ -1538,14 +1265,14 @@ impl<'a> Verifier<'a> {
                     .map(|o| *o == Ownership::View)
                     .unwrap_or(false)
             }
-            ExprKind::Call { callee, args, type_args } => match callee.as_str() {
+            ExprKind::Call { callee, args, .. } => match callee.as_str() {
                 "slice.from_str" | "os.env" => true,
                 "slice.sub" | "slice.subslice" | "slice.from_array" => args
                     .first()
                     .map(|a| self.expr_is_view_static(f, a, st))
                     .unwrap_or(false),
                 _ => {
-                    if let Some(sig) = self.resolve_call_sig(f, callee, type_args) {
+                    if let Some(sig) = self.resolve_call_sig(f, e) {
                         let ckey = fn_canonical_key(&sig);
                         if self.fn_returns_ro_slice.get(&ckey) == Some(&true)
                             || self.fn_returns_ro_enum.get(&ckey) == Some(&true)

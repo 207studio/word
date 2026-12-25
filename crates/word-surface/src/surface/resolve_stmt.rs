@@ -1,0 +1,190 @@
+use std::collections::HashMap;
+
+use word_ast::ast::*;
+
+use super::{SurfaceResolver, bind_ty, elem_ty, known_ty};
+
+impl SurfaceResolver {
+    pub(super) fn resolve_stmts(
+        &self,
+        stmts: &mut [Stmt],
+        env: &mut HashMap<String, Type>,
+        bounds: &HashMap<String, Vec<TypeBound>>,
+        ret_ty: &Type,
+        crate_name: &str,
+    ) -> Result<(), String> {
+        for stmt in stmts {
+            self.resolve_stmt(stmt, env, bounds, ret_ty, crate_name)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_stmt(
+        &self,
+        stmt: &mut Stmt,
+        env: &mut HashMap<String, Type>,
+        bounds: &HashMap<String, Vec<TypeBound>>,
+        ret_ty: &Type,
+        crate_name: &str,
+    ) -> Result<(), String> {
+        match &mut stmt.kind {
+            StmtKind::Let {
+                name,
+                ty,
+                refinement,
+                value,
+                ..
+            } => {
+                let expected = if *ty == Type::Infer { None } else { Some(&*ty) };
+                self.resolve_expr(value, expected, ret_ty, env, bounds, crate_name)?;
+                let resolved_ty = if *ty == Type::Infer {
+                    self.infer_expr_ty(value, env)
+                } else {
+                    Some(ty.clone())
+                };
+                bind_ty(env, name, resolved_ty.clone());
+                if let Some(ref mut r) = refinement {
+                    let mut r_env = env.clone();
+                    bind_ty(&mut r_env, "v", resolved_ty);
+                    self.resolve_expr(r, Some(&Type::Bool), ret_ty, &r_env, bounds, crate_name)?;
+                }
+            }
+            StmtKind::LetMatch {
+                name,
+                ty,
+                refinement,
+                scrutinee,
+                arms,
+                ..
+            } => {
+                self.resolve_expr(scrutinee, None, ret_ty, env, bounds, crate_name)?;
+                let scr_ty = self.infer_expr_ty(scrutinee, env);
+                let expected_arm = if *ty == Type::Infer { None } else { Some(ty.clone()) };
+                let mut inferred_arm_ty: Option<Type> = None;
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    if let Some(ref mut pat) = arm.pattern {
+                        self.resolve_expr(pat, scr_ty.as_ref(), ret_ty, &arm_env, bounds, crate_name)?;
+                    }
+                    self.bind_arm(&mut arm_env, arm, scr_ty.as_ref());
+                    self.resolve_match_arm_body(
+                        &mut arm.body,
+                        &mut arm_env,
+                        bounds,
+                        expected_arm.as_ref(),
+                        ret_ty,
+                        crate_name,
+                    )?;
+                    if inferred_arm_ty.is_none() {
+                        if let Some(last) = arm.body.last() {
+                            if let StmtKind::Expr(e) = &last.kind {
+                                inferred_arm_ty = self.infer_expr_ty(e, &arm_env);
+                            }
+                        }
+                    }
+                }
+                let final_ty = if *ty == Type::Infer {
+                    inferred_arm_ty
+                } else {
+                    Some(ty.clone())
+                };
+                bind_ty(env, name, final_ty.clone());
+                if let Some(ref mut r) = refinement {
+                    let mut r_env = env.clone();
+                    bind_ty(&mut r_env, "v", final_ty);
+                    self.resolve_expr(r, Some(&Type::Bool), ret_ty, &r_env, bounds, crate_name)?;
+                }
+            }
+            StmtKind::Assign { name, value } => {
+                let expected = known_ty(env, name).cloned();
+                self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
+            }
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
+                let expected = self.lookup_field_chain_ty(env.get(target), fields);
+                self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
+            }
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
+                self.resolve_expr(index, None, ret_ty, env, bounds, crate_name)?;
+                let expected = env.get(array).and_then(elem_ty);
+                self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.resolve_expr(cond, Some(&Type::Bool), ret_ty, env, bounds, crate_name)?;
+                let mut t_env = env.clone();
+                self.resolve_stmts(then_body, &mut t_env, bounds, ret_ty, crate_name)?;
+                let mut e_env = env.clone();
+                self.resolve_stmts(else_body, &mut e_env, bounds, ret_ty, crate_name)?;
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                self.resolve_expr(scrutinee, None, ret_ty, env, bounds, crate_name)?;
+                let scr_ty = self.infer_expr_ty(scrutinee, env);
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    if let Some(ref mut pat) = arm.pattern {
+                        self.resolve_expr(pat, scr_ty.as_ref(), ret_ty, &arm_env, bounds, crate_name)?;
+                    }
+                    self.bind_arm(&mut arm_env, arm, scr_ty.as_ref());
+                    self.resolve_stmts(&mut arm.body, &mut arm_env, bounds, ret_ty, crate_name)?;
+                }
+            }
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                self.resolve_expr(cond, Some(&Type::Bool), ret_ty, env, bounds, crate_name)?;
+                for inv in invariants {
+                    self.resolve_expr(inv, Some(&Type::Bool), ret_ty, env, bounds, crate_name)?;
+                }
+                if let Some(ref mut dec) = decreases {
+                    self.resolve_expr(dec, None, ret_ty, env, bounds, crate_name)?;
+                }
+                let mut b_env = env.clone();
+                self.resolve_stmts(body, &mut b_env, bounds, ret_ty, crate_name)?;
+            }
+            StmtKind::Return(expr) => {
+                self.resolve_expr(expr, Some(ret_ty), ret_ty, env, bounds, crate_name)?;
+            }
+            StmtKind::Expr(expr) => {
+                self.resolve_expr(expr, None, ret_ty, env, bounds, crate_name)?;
+            }
+            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve_match_arm_body(
+        &self,
+        body: &mut [Stmt],
+        env: &mut HashMap<String, Type>,
+        bounds: &HashMap<String, Vec<TypeBound>>,
+        expected_val: Option<&Type>,
+        ret_ty: &Type,
+        crate_name: &str,
+    ) -> Result<(), String> {
+        let len = body.len();
+        for (i, stmt) in body.iter_mut().enumerate() {
+            if i + 1 == len {
+                if let StmtKind::Expr(e) = &mut stmt.kind {
+                    self.resolve_expr(e, expected_val, ret_ty, env, bounds, crate_name)?;
+                    continue;
+                }
+            }
+            self.resolve_stmt(stmt, env, bounds, ret_ty, crate_name)?;
+        }
+        Ok(())
+    }
+}

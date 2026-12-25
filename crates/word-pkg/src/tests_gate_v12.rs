@@ -10,7 +10,7 @@ use word_parse::parser::Parser;
 
 use crate::resolve::alias_budget::{MAX_ALIAS_NODES, MAX_CRATE_ALIAS_NODES};
 use crate::resolve::ResolvedWorkspace;
-use crate::tests::TempDir;
+use crate::test_support::TempDir;
 use crate::tests_gate::load;
 use crate::{reject_builtin_names, PkgError, PkgErrorCode};
 

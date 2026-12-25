@@ -1,0 +1,639 @@
+use word_ast::ast::{Expr, ExprKind, Span, Type};
+
+use crate::hir::{HirCallTarget, HirExpr, HirExprKind, IntrinsicKind};
+use crate::ids::{DefId, DefKind};
+use crate::intrinsics::{self, Intrinsic, ResultRule};
+use crate::ty::HirTy;
+use crate::typeck::{self, substitute, zip_subst, Solver, Subst};
+
+use super::Builder;
+
+type Typed = (HirExprKind, HirTy);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Goal<'a> {
+    pub span: Span,
+    pub want: Option<&'a HirTy>,
+    pub type_args: &'a [Type],
+}
+
+impl<'a> Goal<'a> {
+    pub(crate) fn new(e: &Expr, want: Option<&'a HirTy>, type_args: &'a [Type]) -> Self {
+        Self {
+            span: e.span,
+            want,
+            type_args,
+        }
+    }
+}
+
+struct Signature<'s> {
+    type_params: &'s [String],
+    params: &'s [HirTy],
+    ret: &'s HirTy,
+}
+
+struct Solution {
+    type_args: Vec<HirTy>,
+    values: Vec<HirExpr>,
+    ret: HirTy,
+}
+
+struct Seed {
+    bound: Subst,
+    explicit: Vec<HirTy>,
+}
+
+fn base_name(name: &str) -> &str {
+    let head = name.split('<').next().unwrap_or(name);
+    let head = head.rsplit("::").next().unwrap_or(head);
+    head.rsplit_once("__").map_or(head, |(_, tail)| tail)
+}
+
+impl Builder<'_, '_> {
+    fn needs_context(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
+                args.is_empty()
+                    && type_args.is_empty()
+                    && self
+                        .env
+                        .defs
+                        .lookup_fn(self.crate_name, callee)
+                        .and_then(|id| self.env.sigs.get(&id))
+                        .is_some_and(|s| !s.type_params.is_empty())
+            }
+            _ => typeck::needs_context(e),
+        }
+    }
+
+    fn solve(
+        &mut self,
+        sig: &Signature<'_>,
+        args: &[&Expr],
+        want: Option<&HirTy>,
+        seed: Seed,
+    ) -> Solution {
+        let mut solver = Solver::new(sig.type_params);
+        solver.found = seed.bound;
+        let open = sig
+            .type_params
+            .iter()
+            .filter(|p| !solver.found.contains_key(*p))
+            .cloned()
+            .collect::<Vec<_>>();
+        solver.found.extend(zip_subst(&open, &seed.explicit));
+        let nominal = matches!(sig.ret, HirTy::Struct(_, a) | HirTy::Enum(_, a) if !a.is_empty());
+        if let Some(want) = want.filter(|_| nominal) {
+            solver.unify(sig.ret, want);
+        }
+        let mut values: Vec<Option<HirExpr>> = args.iter().map(|_| None).collect();
+        for deferred in [false, true] {
+            if deferred && !solver.solved(sig.ret) {
+                if let Some(want) = want {
+                    solver.unify(sig.ret, want);
+                }
+            }
+            for (i, arg) in args.iter().enumerate() {
+                if self.needs_context(arg) != deferred {
+                    continue;
+                }
+                let pattern = sig.params.get(i);
+                let expected = pattern.and_then(|p| solver.expectation(p));
+                let value = self.expr(arg, expected.as_ref());
+                if let Some(p) = pattern {
+                    solver.unify(p, &value.ty);
+                }
+                values[i] = Some(value);
+            }
+        }
+        if let Some(want) = want {
+            solver.unify(sig.ret, want);
+        }
+        let type_args = solver.args();
+        let subst = zip_subst(sig.type_params, &type_args);
+        let mut values: Vec<HirExpr> = values.into_iter().flatten().collect();
+        for (i, value) in values.iter_mut().enumerate() {
+            if let (Some(p), true) = (sig.params.get(i), self.needs_context(args[i])) {
+                let target = substitute(p, &subst);
+                if !typeck::is_unknown(&target) {
+                    typeck::adapt(value, &target);
+                }
+            }
+        }
+        let ret = substitute(sig.ret, &subst);
+        Solution {
+            ret,
+            type_args,
+            values,
+        }
+    }
+
+    fn bounded(&mut self, ty: HirTy, span: Span) -> HirTy {
+        if typeck::within_budget(&ty) {
+            return ty;
+        }
+        let message = "inferred type is too large".to_string();
+        self.error("E_HIR_TYPE", span, message);
+        typeck::unknown("oversized type")
+    }
+
+    fn explicit_types(&mut self, goal: &Goal<'_>) -> Vec<HirTy> {
+        goal.type_args
+            .iter()
+            .map(|t| self.ty(t, goal.span))
+            .collect()
+    }
+
+    pub(crate) fn struct_lit(
+        &mut self,
+        goal: Goal<'_>,
+        name: &str,
+        fields: &[(String, Expr)],
+    ) -> Typed {
+        let env = self.env;
+        let def = env.defs.lookup(DefKind::Struct, self.crate_name, name);
+        let decl = def.and_then(|id| env.struct_of(id));
+        let mut params = Vec::with_capacity(fields.len());
+        for (field, _) in fields {
+            let declared = decl.and_then(|d| d.fields.iter().find(|(n, _)| n == field));
+            if declared.is_none() {
+                self.error("E_HIR_FIELD", goal.span, format!("unknown field `{}`", field));
+            }
+            params.push(declared.map_or_else(|| typeck::unknown(field), |(_, t)| t.clone()));
+        }
+        let type_params = decl.map_or(&[][..], |d| d.type_params.as_slice());
+        let ret = def.map_or_else(
+            || typeck::unknown(name),
+            |id| HirTy::Struct(id, type_params.iter().cloned().map(HirTy::TypeParam).collect()),
+        );
+        if def.is_none() {
+            self.error("E_HIR_NAME", goal.span, format!("unknown struct `{}`", name));
+        }
+        let seed = Seed {
+            bound: Subst::new(),
+            explicit: self.explicit_types(&goal),
+        };
+        let args: Vec<&Expr> = fields.iter().map(|(_, v)| v).collect();
+        let sig = Signature {
+            type_params,
+            params: &params,
+            ret: &ret,
+        };
+        let mut solved = self.solve(&sig, &args, goal.want, seed);
+        solved.ret = self.bounded(solved.ret, goal.span);
+        let fields = fields
+            .iter()
+            .map(|(n, _)| n.clone())
+            .zip(solved.values)
+            .collect();
+        (
+            HirExprKind::StructLit {
+                def,
+                name: name.to_string(),
+                fields,
+            },
+            solved.ret,
+        )
+    }
+
+    pub(crate) fn enum_variant(
+        &mut self,
+        goal: Goal<'_>,
+        enum_name: &str,
+        variant: &str,
+        payload: Option<&Expr>,
+    ) -> Typed {
+        let env = self.env;
+        let def = if enum_name.is_empty() {
+            match goal.want {
+                Some(HirTy::Enum(id, _)) => Some(*id),
+                _ => None,
+            }
+        } else {
+            env.defs.lookup(DefKind::Enum, self.crate_name, enum_name)
+        };
+        let decl = def.and_then(|id| env.enum_of(id));
+        let declared = decl.and_then(|d| d.variants.iter().find(|v| v.name == variant));
+        if declared.is_none() {
+            let message = format!("unknown variant `{}::{}`", enum_name, variant);
+            self.error("E_HIR_NAME", goal.span, message);
+        }
+        let type_params = decl.map_or(&[][..], |d| d.type_params.as_slice());
+        let ret = def.map_or_else(
+            || typeck::unknown(enum_name),
+            |id| HirTy::Enum(id, type_params.iter().cloned().map(HirTy::TypeParam).collect()),
+        );
+        let params: Vec<HirTy> = declared.and_then(|v| v.payload.clone()).into_iter().collect();
+        let seed = Seed {
+            bound: Subst::new(),
+            explicit: self.explicit_types(&goal),
+        };
+        let args: Vec<&Expr> = payload.into_iter().collect();
+        let sig = Signature {
+            type_params,
+            params: &params,
+            ret: &ret,
+        };
+        let mut solved = self.solve(&sig, &args, goal.want, seed);
+        solved.ret = self.bounded(solved.ret, goal.span);
+        (
+            HirExprKind::EnumVariant {
+                def,
+                enum_name: enum_name.to_string(),
+                variant: variant.to_string(),
+                payload: solved.values.into_iter().next().map(Box::new),
+            },
+            solved.ret,
+        )
+    }
+
+    pub(crate) fn call(&mut self, goal: Goal<'_>, callee: &str, args: &[Expr]) -> Typed {
+        let refs: Vec<&Expr> = args.iter().collect();
+        let (target, values, ty) = self.call_target(goal, callee, &refs);
+        (
+            HirExprKind::Call {
+                target,
+                args: values,
+            },
+            ty,
+        )
+    }
+
+    fn call_target(
+        &mut self,
+        goal: Goal<'_>,
+        callee: &str,
+        args: &[&Expr],
+    ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
+        if let Some(rest) = callee.strip_prefix("__iface::") {
+            if let Some((iface, method)) = rest.rsplit_once("::") {
+                if let Some(id) = self.env.defs.lookup(DefKind::Iface, self.crate_name, iface) {
+                    let types = self.explicit_types(&goal);
+                    return self.iface_call(id, method, types, args);
+                }
+            }
+        }
+        if let Some(id) = self.env.defs.lookup_fn(self.crate_name, callee) {
+            let explicit = self.explicit_types(&goal);
+            return self.direct_call(id, args, goal.want, Seed {
+                bound: Subst::new(),
+                explicit,
+            });
+        }
+        if let Some(intrinsic) = intrinsics::lookup(callee) {
+            return self.intrinsic_call(goal, intrinsic, callee, args);
+        }
+        if let Some((owner, method)) = callee.rsplit_once("::") {
+            if let Some(found) = self.qualified_call(goal, owner, method, args) {
+                return found;
+            }
+        }
+        self.unresolved_call(goal, callee, args)
+    }
+
+    fn unresolved_call(
+        &mut self,
+        goal: Goal<'_>,
+        callee: &str,
+        args: &[&Expr],
+    ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
+        let types = self.explicit_types(&goal);
+        let values = args.iter().map(|a| self.expr(a, None)).collect();
+        self.error("E_HIR_CALL", goal.span, format!("unknown function `{}`", callee));
+        (
+            HirCallTarget::Unresolved(callee.to_string(), types),
+            values,
+            typeck::unknown(callee),
+        )
+    }
+
+    fn direct_call(
+        &mut self,
+        id: DefId,
+        args: &[&Expr],
+        want: Option<&HirTy>,
+        seed: Seed,
+    ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
+        let env = self.env;
+        let Some(sig) = env.sigs.get(&id) else {
+            let values = args.iter().map(|a| self.expr(a, None)).collect();
+            return (
+                HirCallTarget::Direct(id, Vec::new()),
+                values,
+                typeck::unknown("signature"),
+            );
+        };
+        let sig = Signature {
+            type_params: &sig.type_params,
+            params: &sig.params,
+            ret: &sig.ret,
+        };
+        let solved = self.solve(&sig, args, want, seed);
+        let span = args.first().map_or(Span::new(0, 0), |a| a.span);
+        (
+            HirCallTarget::Direct(id, solved.type_args),
+            solved.values,
+            self.bounded(solved.ret, span),
+        )
+    }
+
+    fn iface_call(
+        &mut self,
+        iface: DefId,
+        method: &str,
+        type_args: Vec<HirTy>,
+        args: &[&Expr],
+    ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
+        let (params, ret) = self.iface_signature(iface, method, &type_args);
+        let mut values = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            values.push(self.expr(arg, params.get(i)));
+        }
+        let target = HirCallTarget::Iface {
+            iface,
+            method_name: method.to_string(),
+            type_args,
+        };
+        (target, values, ret)
+    }
+
+    fn iface_signature(
+        &mut self,
+        iface: DefId,
+        method: &str,
+        type_args: &[HirTy],
+    ) -> (Vec<HirTy>, HirTy) {
+        let env = self.env;
+        let found = env
+            .ifaces
+            .get(&iface)
+            .and_then(|d| d.methods.iter().find(|m| m.name == method).map(|m| (d, m)));
+        let Some((decl, m)) = found else {
+            return (Vec::new(), typeck::unknown(method));
+        };
+        let names: Vec<String> = std::iter::once("Self".to_string())
+            .chain(decl.type_params.iter().cloned())
+            .collect();
+        let subst = zip_subst(&names, type_args);
+        let resolve = |ty: &Type| {
+            let ty = env
+                .resolve(ty, &decl.crate_name, &names)
+                .unwrap_or_else(typeck::unknown);
+            substitute(&ty, &subst)
+        };
+        let params = m.params.iter().map(|p| resolve(&p.ty)).collect();
+        (params, resolve(&m.ret_ty))
+    }
+
+    fn qualified_call(
+        &mut self,
+        goal: Goal<'_>,
+        owner: &str,
+        method: &str,
+        args: &[&Expr],
+    ) -> Option<(HirCallTarget, Vec<HirExpr>, HirTy)> {
+        let env = self.env;
+        let bounds = self.bounds;
+        if let Some((iface, iface_args)) =
+            env.bound_method(self.crate_name, bounds, owner, method)
+        {
+            let mut types = vec![HirTy::TypeParam(owner.to_string())];
+            types.extend(iface_args.iter().map(|t| self.ty(t, goal.span)));
+            return Some(self.iface_call(iface, method, types, args));
+        }
+        let id = env
+            .methods
+            .get(method)?
+            .iter()
+            .find(|m| base_name(&m.owner) == base_name(owner))?
+            .def;
+        let explicit = self.explicit_types(&goal);
+        Some(self.direct_call(id, args, goal.want, Seed {
+            bound: Subst::new(),
+            explicit,
+        }))
+    }
+
+    pub(crate) fn method_call(
+        &mut self,
+        goal: Goal<'_>,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Typed {
+        let receiver_value = self.boxed(receiver, None);
+        let refs: Vec<&Expr> = args.iter().collect();
+        let (target, values, ty) = self.method_target(goal, &receiver_value.ty, method, &refs);
+        (
+            HirExprKind::MethodCall {
+                receiver: receiver_value,
+                method: method.to_string(),
+                target,
+                args: values,
+            },
+            ty,
+        )
+    }
+
+    fn method_target(
+        &mut self,
+        goal: Goal<'_>,
+        receiver: &HirTy,
+        method: &str,
+        args: &[&Expr],
+    ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
+        let env = self.env;
+        let bounds = self.bounds;
+        if let HirTy::TypeParam(param) = receiver {
+            if let Some((iface, iface_args)) =
+                env.bound_method(self.crate_name, bounds, param, method)
+            {
+                let mut types = vec![receiver.clone()];
+                types.extend(iface_args.iter().map(|t| self.ty(t, goal.span)));
+                let (params, ret) = self.iface_signature(iface, method, &types);
+                let values = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| self.expr(a, params.get(i + 1)))
+                    .collect();
+                let target = HirCallTarget::Iface {
+                    iface,
+                    method_name: method.to_string(),
+                    type_args: types,
+                };
+                return (target, values, ret);
+            }
+        }
+        if matches!(receiver, HirTy::Slice(_)) && args.is_empty() {
+            let builtin = match method {
+                "len" => Some(("slice.len", HirTy::I64)),
+                "is_empty" => Some(("slice.is_empty", HirTy::Bool)),
+                _ => None,
+            };
+            if let Some((name, ty)) = builtin {
+                let target =
+                    HirCallTarget::Intrinsic(IntrinsicKind::SliceLen, name.to_string(), Vec::new());
+                return (target, Vec::new(), ty);
+            }
+        }
+        if let Some((id, bound)) = self.find_method(receiver, method) {
+            return self.method_direct(goal, id, bound, args);
+        }
+        self.unresolved_call(goal, method, args)
+    }
+
+    fn find_method(&self, receiver: &HirTy, method: &str) -> Option<(DefId, Subst)> {
+        let env = self.env;
+        let unify = |id: DefId| {
+            let sig = env.sigs.get(&id)?;
+            let first = sig.params.first()?;
+            let mut solver = Solver::new(&sig.type_params);
+            solver.unify(first, receiver);
+            (&substitute(first, &solver.found) == receiver).then_some((id, solver.found))
+        };
+        let found = env
+            .methods
+            .get(method)
+            .and_then(|list| list.iter().find_map(|m| unify(m.def)));
+        found.or_else(|| unify(env.defs.lookup_fn(self.crate_name, method)?))
+    }
+
+    fn method_direct(
+        &mut self,
+        goal: Goal<'_>,
+        id: DefId,
+        bound: Subst,
+        args: &[&Expr],
+    ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
+        let env = self.env;
+        let explicit = self.explicit_types(&goal);
+        let Some(sig) = env.sigs.get(&id) else {
+            return self.direct_call(id, args, goal.want, Seed { bound, explicit });
+        };
+        let rest = Signature {
+            type_params: &sig.type_params,
+            params: sig.params.get(1..).unwrap_or(&[]),
+            ret: &sig.ret,
+        };
+        let solved = self.solve(&rest, args, goal.want, Seed { bound, explicit });
+        (
+            HirCallTarget::Direct(id, solved.type_args),
+            solved.values,
+            self.bounded(solved.ret, goal.span),
+        )
+    }
+
+    fn intrinsic_call(
+        &mut self,
+        goal: Goal<'_>,
+        intrinsic: Intrinsic,
+        callee: &str,
+        args: &[&Expr],
+    ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
+        let types = self.explicit_types(&goal);
+        let (values, ty) = match intrinsic.result {
+            ResultRule::Numeric if args.len() == 2 => self.numeric_args(args, goal.want),
+            ResultRule::Old => {
+                let values: Vec<HirExpr> =
+                    args.iter().map(|a| self.expr(a, goal.want)).collect();
+                let ty = first_type(&values);
+                (values, ty)
+            }
+            rule => {
+                let values = self.intrinsic_args(intrinsic.kind, &types, args);
+                let ty = self.intrinsic_result(rule, &types, &values);
+                (values, ty)
+            }
+        };
+        if typeck::is_unknown(&ty) && !values.iter().any(|v| typeck::is_unknown(&v.ty)) {
+            let message = format!("cannot type builtin `{}`", callee);
+            self.error("E_HIR_CALL", goal.span, message);
+        }
+        (
+            HirCallTarget::Intrinsic(intrinsic.kind, callee.to_string(), types),
+            values,
+            ty,
+        )
+    }
+
+    fn numeric_args(&mut self, args: &[&Expr], want: Option<&HirTy>) -> (Vec<HirExpr>, HirTy) {
+        let mut a = self.expr(args[0], None);
+        let literal = typeck::literal_of(&a);
+        let hint = if literal.numeric || self.computes_in_word(args[1]) {
+            want.cloned()
+        } else {
+            Some(a.ty.clone())
+        };
+        let mut b = self.expr(args[1], hint.as_ref());
+        let ty = typeck::binop_type(word_ast::ast::BinOp::Add, &mut a, literal, &mut b, want);
+        (vec![a, b], ty)
+    }
+
+    fn intrinsic_args(
+        &mut self,
+        kind: IntrinsicKind,
+        types: &[HirTy],
+        args: &[&Expr],
+    ) -> Vec<HirExpr> {
+        let mut values: Vec<HirExpr> = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let want = match (kind, i) {
+                (IntrinsicKind::SliceSet, 2) => {
+                    values.first().and_then(|c| typeck::element(&c.ty)).cloned()
+                }
+                (IntrinsicKind::MemPut, 1) => types.first().cloned(),
+                (IntrinsicKind::Thread, 1) => self.spawn_param(values.first()),
+                _ => None,
+            };
+            values.push(self.expr(arg, want.as_ref()));
+        }
+        values
+    }
+
+    fn spawn_param(&self, target: Option<&HirExpr>) -> Option<HirTy> {
+        let HirExprKind::Var {
+            res: crate::hir::HirVarRef::Const(id),
+            ..
+        } = &target?.kind
+        else {
+            return None;
+        };
+        self.env.sigs.get(id)?.params.first().cloned()
+    }
+
+    fn intrinsic_result(&self, rule: ResultRule, types: &[HirTy], values: &[HirExpr]) -> HirTy {
+        let missing = || typeck::unknown("builtin result");
+        let elem = || values.first().and_then(|v| typeck::element(&v.ty)).cloned();
+        match rule {
+            ResultRule::Word => HirTy::I64,
+            ResultRule::Byte => HirTy::U8,
+            ResultRule::Unit => HirTy::Unit,
+            ResultRule::Bytes => typeck::bytes(),
+            ResultRule::ThreadRunning => {
+                self.env.resource_named(self.crate_name, "Thread", "Running")
+            }
+            ResultRule::OsResult(name) => self.env.enum_named(self.crate_name, name),
+            ResultRule::SameAsFirst | ResultRule::Old => first_type(values),
+            ResultRule::ElemOfFirst => elem().unwrap_or_else(missing),
+            ResultRule::SliceOfFirstElem => {
+                elem().map_or_else(missing, |e| HirTy::Slice(Box::new(e)))
+            }
+            ResultRule::TypeArg => types.first().cloned().unwrap_or_else(missing),
+            ResultRule::SliceOfTypeArg => types
+                .first()
+                .map_or_else(missing, |t| HirTy::Slice(Box::new(t.clone()))),
+            ResultRule::Numeric => missing(),
+        }
+    }
+}
+
+fn first_type(values: &[HirExpr]) -> HirTy {
+    values
+        .first()
+        .map_or_else(|| typeck::unknown("builtin argument"), |v| v.ty.clone())
+}

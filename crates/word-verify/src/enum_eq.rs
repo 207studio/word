@@ -157,7 +157,7 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn reassigned_enum_params(&self, sig: &FnDecl, type_args: &[Type]) -> Vec<usize> {
-        let summary = self.hir_summaries.by_key.get(&crate::cap::fn_canonical_key(sig));
+        let summary = self.view.program.summaries.by_key.get(&crate::cap::fn_canonical_key(sig));
         sig.params
             .iter()
             .enumerate()
@@ -216,7 +216,7 @@ impl<'a> Verifier<'a> {
     fn static_type_of(&self, e: &Expr, st: &VerifyState) -> Option<Type> {
         match &e.kind {
             ExprKind::Var(_) | ExprKind::FieldAccess(..) => field_path(e).and_then(|k| self.resolve_ssa_key_type(st, &k)),
-            ExprKind::Call { callee, .. } => self.fn_sigs.get(callee).map(|s| s.ret_ty.clone()),
+            ExprKind::Call { callee, .. } => self.view.sig_named(&st.crate_name, callee).map(|s| s.ret_ty.clone()),
             _ => None,
         }
     }

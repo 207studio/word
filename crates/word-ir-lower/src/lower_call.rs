@@ -32,7 +32,7 @@ impl<'a> FnLowerCtx<'a> {
                 None => Ok(None),
             },
             ExprKind::FieldAccess(base, field) => {
-                if matches!(self.infer_expr_type(base), Some(Type::Slice(_))) {
+                if matches!(self.ty_of(base), Some(Type::Slice(_))) {
                     return Ok(None);
                 }
                 let Some((addr, base_ty)) = self.lower_place(base)? else {
@@ -45,7 +45,7 @@ impl<'a> FnLowerCtx<'a> {
                 Ok(Some((self.add_const_offset(addr, off), ty)))
             }
             ExprKind::Index(arr, idx) => {
-                let (base, elem) = match self.infer_expr_type(arr) {
+                let (base, elem) = match self.ty_of(arr) {
                     Some(Type::Slice(elem)) => (self.lower_slice_expr(arr)?.0, *elem),
                     Some(Type::Array(elem, _)) => match self.lower_place(arr)? {
                         Some((addr, _)) => (addr, *elem),
@@ -190,10 +190,12 @@ impl<'a> FnLowerCtx<'a> {
 
     pub(crate) fn lower_user_call(
         &mut self,
-        callee: &str,
-        args: &[Expr],
+        call: &Expr,
         sret: Option<ValueId>,
     ) -> Result<(Option<ValueId>, Option<ValueId>), String> {
+        let ExprKind::Call { callee, args, .. } = &call.kind else {
+            return Err("lower: internal: a user call is not a call".to_string());
+        };
         let callee_id = *self
             .mod_ctx
             .fn_index
@@ -201,8 +203,7 @@ impl<'a> FnLowerCtx<'a> {
             .ok_or_else(|| format!("lower: unknown function '{}'", callee))?;
         let decl = self
             .mod_ctx
-            .fn_sigs
-            .get(callee)
+            .callee(self.types, call)
             .cloned()
             .ok_or_else(|| format!("lower: missing signature for function '{}'", callee))?;
         let ir_args = self.lower_args(callee, &decl.params, args, decl.is_extern_c)?;
@@ -225,15 +226,13 @@ impl<'a> FnLowerCtx<'a> {
         Ok((dst, dst_len))
     }
 
-    pub(crate) fn lower_extern_call(
-        &mut self,
-        callee: &str,
-        args: &[Expr],
-    ) -> Result<ValueId, String> {
+    pub(crate) fn lower_extern_call(&mut self, call: &Expr) -> Result<ValueId, String> {
+        let ExprKind::Call { callee, args, .. } = &call.kind else {
+            return Err("lower: internal: an extern call is not a call".to_string());
+        };
         let decl = self
             .mod_ctx
-            .externs
-            .get(callee)
+            .extern_callee(self.types, call)
             .cloned()
             .ok_or_else(|| format!("lower: unknown extern function '{}'", callee))?;
         if !(decl.ret_ty == Type::Unit || is_c_scalar(&decl.ret_ty))

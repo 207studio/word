@@ -1,0 +1,449 @@
+use crate::call::CallCx;
+use crate::smt_bridge::Obligation;
+use std::collections::{BTreeSet, HashMap};
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
+use crate::cap::fn_canonical_key;
+use crate::state::{ExprInfo, VerifyState};
+use crate::Verifier;
+use crate::call_args::ArgEffects;
+use crate::call_post::PostSubst;
+
+pub(crate) struct UserCall<'a> {
+    pub(crate) cx: &'a CallCx<'a>,
+    pub(crate) sig: &'a FnDecl,
+    pub(crate) callee_key: &'a String,
+}
+
+pub(crate) struct ArgProv {
+    pub(crate) any_stack_arg: bool,
+    pub(crate) all_arg_buf_origins: BTreeSet<String>,
+    pub(crate) any_freed_arg: bool,
+}
+
+impl<'a> Verifier<'a> {
+    pub(crate) fn judge_user_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
+        let CallCx { f, expr, callee, type_args, target, .. } = *cx;
+        let resolved_sig = self.target_sig(f, target, callee, type_args);
+
+        let Some(sig) = resolved_sig else {
+            self.emit_fn_diag(
+                f,
+                "E_UNKNOWN_FN",
+                &expr.span,
+                format!("undefined function '{}'", callee),
+                None,
+                format!("define `fn {}` or check spelling", callee),
+            );
+            return ExprInfo::none();
+        };
+        let callee_key = fn_canonical_key(&sig);
+        self.judge_resolved_call(&UserCall { cx, sig: &sig, callee_key: &callee_key }, st)
+    }
+
+    fn admit_user_call(&mut self, call: &UserCall<'_>) -> bool {
+        let CallCx { f, expr, callee, args, .. } = *call.cx;
+        let sig = call.sig;
+        let callee_key = call.callee_key;
+        let is_mono_pub_iface_dispatch = f.mono_origin.is_some()
+            && self.program.iface_impls.iter().any(|imp| {
+                imp.method_fns.iter().any(|(_, m)| m == &sig.name)
+                    && self
+                        .find_iface_decl(&imp.iface_name)
+                        .is_some_and(|i| i.is_pub)
+            });
+        if !f.crate_name.is_empty()
+            && !sig.crate_name.is_empty()
+            && f.crate_name != sig.crate_name
+            && !sig.is_pub
+            && !is_mono_pub_iface_dispatch
+        {
+            self.emit_fn_diag(
+                f,
+                "E_PRIVATE_ACCESS",
+                &expr.span,
+                format!(
+                    "cannot call private function `{}::{}` from crate `{}`",
+                    sig.crate_name, sig.name, f.crate_name
+                ),
+                Some(format!("pub fn {}::{}", sig.crate_name, sig.name)),
+                format!("mark `fn {}` in crate `{}` as `pub fn`", sig.name, sig.crate_name),
+            );
+        }
+
+        let required = self.required_from(f, callee_key).unwrap_or_else(|| {
+            let declared = sig.effects.iter();
+            declared.filter(|e| !self.cap_policy.hides(&f.crate_name, &sig.crate_name, e)).cloned().collect()
+        });
+        for req_eff in &required {
+            if !f.effects.iter().any(|e| e == req_eff || (req_eff == "io" && e == "io.out")) {
+                self.emit_fn_diag(
+                    f,
+                    "E_EFFECT_DENIED",
+                    &expr.span,
+                    format!("capability violation: calling '{}' requires effect `{}` not declared in '{}'", callee, req_eff, f.name),
+                    Some(format!("eff {{ {} }}", req_eff)),
+                    format!("declare `eff {{ {} }}` on `{}` or inject a pure handler", req_eff, f.name),
+                );
+            }
+            self.check_crate_cap_budget(f, req_eff, Some(callee), &expr.span);
+        }
+
+        if args.len() != sig.params.len() {
+            self.emit_fn_diag(
+                f,
+                "E_ARITY_MISMATCH",
+                &expr.span,
+                format!("'{}' expects {} args, got {}", callee, sig.params.len(), args.len()),
+                None,
+                format!("pass {} arguments to '{}'", sig.params.len(), callee),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn judge_resolved_call(&mut self, call: &UserCall<'_>, st: &mut VerifyState) -> ExprInfo {
+        let CallCx { f, expr, callee, .. } = *call.cx;
+        let sig = call.sig;
+        if !self.admit_user_call(call) {
+            return ExprInfo::none();
+        }
+
+        let mut fx = self.judge_user_args(call, st);
+
+        for (name, key) in fx.float_args {
+            st.float_ssas.insert(key.clone());
+            fx.subst.insert(name, LinExpr::var(key));
+        }
+        self.bind_unbound_params(f, st, sig, &mut fx.subst);
+
+        self.check_call_preconditions(call, st, &fx.subst);
+
+        let prov = collect_arg_prov(call.cx, st);
+
+        self.apply_callee_frees(call, st);
+
+        let ArgEffects {
+            subst,
+            mut mutated_struct_args,
+            mut mutated_container_args,
+            mut mutated_tp_args,
+            mut inout_args,
+            any_view_slice_arg,
+            any_view_struct_arg,
+            any_view_enum_arg,
+            any_view_tp_arg,
+            ..
+        } = fx;
+
+        // Invalidate caller field SSA for every mutable struct argument passed by pointer,
+        // AND bind post-call `ens_subst` to the NEW post-call SSA!
+        let pre_call = subst.clone();
+        let mut ens_subst = subst;
+        let is_projection = sig.ret_ownership != Ownership::Copy;
+        st.terms.borrow_mut().set_havocking(!is_projection);
+        if is_projection {
+            mutated_struct_args.clear();
+            mutated_container_args.clear();
+            mutated_tp_args.clear();
+            inout_args.clear();
+        }
+        for (av, param_name) in mutated_tp_args {
+            let fresh = st.fresh(&av);
+            st.bind_ssa(av, fresh.clone());
+            ens_subst.insert(param_name, LinExpr::var(&fresh));
+        }
+        let mut mutated_paths = self.havoc_struct_args(call, st, mutated_struct_args, &prov, &mut ens_subst);
+
+        self.havoc_container_args(call, st, mutated_container_args, &prov);
+
+        self.havoc_inout_args(call, st, inout_args, &mut ens_subst, &mut mutated_paths);
+
+        let (ret, rr_subst) = self.bind_call_result(call, st, &mut ens_subst);
+
+        st.terms.borrow_mut().set_havocking(false);
+
+        self.assume_call_postconditions(call, st, &ret, PostSubst { pre_call, ens_subst, rr_subst, is_projection });
+        mutated_paths.sort();
+        mutated_paths.dedup();
+        for path in &mutated_paths {
+            let what = format!("`{}` mutated `{}`", callee, path);
+            self.prove_invariants_above(f, st, path, &what, &expr.span);
+        }
+
+        let any_view_arg = any_view_slice_arg
+            || any_view_struct_arg
+            || any_view_enum_arg
+            || any_view_tp_arg;
+        self.call_result_info(call, st, ret, prov, any_view_arg)
+    }
+
+    fn check_call_preconditions(&mut self, call: &UserCall<'_>, st: &mut VerifyState, subst: &HashMap<String, LinExpr>) {
+        let CallCx { f, expr, callee, .. } = *call.cx;
+        let sig = call.sig;
+        let callee_key = call.callee_key;
+        let mut req_st_view = st.clone();
+        req_st_view.crate_name = sig.crate_name.clone();
+        req_st_view.ssa_map = Default::default();
+        req_st_view.var_types = sig
+            .params
+            .iter()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    self.resolve_type(&p.ty, &sig.name, &sig.crate_name, &sig.span),
+                )
+            })
+            .collect();
+        for req in &sig.requires {
+            match self.expr_to_formula(req, &req_st_view, subst) {
+                Some(goal) => {
+                    self.check_obligation(
+                        f,
+                        st,
+                        &goal,
+                        Obligation {
+                            code: "E_PRECOND_FAIL",
+                            msg: &format!("precondition `req {}` of `{}` not satisfied at call site", req.to_source(), callee),
+                            violated: Some(format!("req {}", req.to_source())),
+                            span: &expr.span,
+                            hint: &format!("prove `{}` holds before calling `{}`", req.to_source(), callee),
+                        },
+                    );
+                }
+                None => self.push_undecidable(f, req),
+            }
+        }
+
+        // Recursion termination check (direct & mutual recursion via SCC):
+        // Every recursive call in a non-`eff { diverge }` function MUST strictly decrease `dec >= 0`.
+        let caller_key = fn_canonical_key(f);
+        if self.call_graph.in_same_recursive_scc(&caller_key, callee_key)
+            && !f.effects.iter().any(|e| e == "diverge")
+        {
+            if let (Some(callee_dec), Some(entry_dec)) =
+                (&sig.decreases, st.fn_dec_entry.clone())
+            {
+                if let Some(call_dec) = self.expr_to_lin(callee_dec, &req_st_view, subst) {
+                    let goal = Formula::And(vec![
+                        Formula::ge(call_dec.clone(), LinExpr::constant(0)),
+                        Formula::lt(call_dec, entry_dec),
+                    ]);
+                    self.check_obligation(
+                        f,
+                        st,
+                        &goal,
+                        Obligation {
+                            code: "E_RECURSION_DEC_FAIL",
+                            msg: &format!(
+                                "recursive call to `{}` does not strictly decrease termination measure `{}`",
+                                callee,
+                                callee_dec.to_source()
+                            ),
+                            violated: Some(format!(
+                                "0 <= {}' && {}' < {}",
+                                callee_dec.to_source(),
+                                callee_dec.to_source(),
+                                f.decreases
+                                    .as_ref()
+                                    .map(|d| d.to_source())
+                                    .unwrap_or_else(|| "dec".to_string())
+                            )),
+                            span: &expr.span,
+                            hint: &format!(
+                                "ensure arguments to `{}` strictly decrease `dec` while staying >= 0, or declare `eff {{ diverge }}`",
+                                callee
+                            ),
+                        },
+                    );
+                } else {
+                    self.push_undecidable(f, callee_dec);
+                }
+            } else if sig.decreases.is_none() {
+                self.emit_fn_diag(
+                    f,
+                    "E_RECURSION_NON_TOTAL",
+                    &expr.span,
+                    format!(
+                        "recursive call to `{}` lacks termination measure `dec <expr>`",
+                        callee
+                    ),
+                    Some("totality: dec >= 0 && dec' < dec".to_string()),
+                    format!(
+                        "add `dec <expr>` to `{}` or declare `eff {{ diverge }}`",
+                        callee
+                    ),
+                );
+            }
+        }
+    }
+
+    fn apply_callee_frees(&mut self, call: &UserCall<'_>, st: &mut VerifyState) {
+        let CallCx { f, callee, args, arg_infos, .. } = *call.cx;
+        let callee_key = call.callee_key;
+        if let Some(freed_idxs) = self.fn_frees_params.get(callee_key).cloned() {
+            let replaces = self.fn_replaces_params.get(callee_key).cloned();
+            for idx in freed_idxs {
+                if let Some(arg_expr) = args.get(idx) {
+                    let is_replaced = replaces.as_ref().is_some_and(|r| r.contains(&idx));
+                    let mut origs = BTreeSet::new();
+                    if let Some(ai) = arg_infos.get(idx) {
+                        origs.extend(ai.buf_origins.iter().cloned());
+                    }
+                    if let ExprKind::Var(bname) = &arg_expr.kind {
+                        if let Some(s) = st.slice_buf_origin.get(bname) {
+                            origs.extend(s.iter().cloned());
+                        }
+                        let (struct_origs, _) = st.collect_struct_buf_origins(bname);
+                        origs.extend(struct_origs);
+                        for orig in &origs {
+                            st.mark_buf_freed(orig);
+                        }
+                        if is_replaced {
+                            let pfx = format!("{}.", bname);
+                            st.slice_buf_origin.remove(bname);
+                            st.slice_buf_origin.retain(|k, _| !k.starts_with(&pfx));
+                        } else {
+                            if st.freed_bufs.contains(bname) {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_USE_AFTER_FREE",
+                                    &arg_expr.span,
+                                    format!(
+                                        "double-free / use-after-free: buffer `{}` already freed before calling `{}`",
+                                        bname, callee
+                                    ),
+                                    Some(format!("`{}` live before {}", bname, callee)),
+                                    format!("do not pass already-freed buffer `{}` to `{}`", bname, callee),
+                                );
+                            }
+                            st.mark_buf_freed(bname);
+                        }
+                    } else {
+                        for orig in &origs {
+                            if !is_replaced && st.freed_bufs.contains(orig) {
+                                self.emit_fn_diag(
+                                    f,
+                                    "E_USE_AFTER_FREE",
+                                    &arg_expr.span,
+                                    format!(
+                                        "double-free / use-after-free: buffer `{}` already freed before calling `{}`",
+                                        orig, callee
+                                    ),
+                                    Some(format!("`{}` live before {}", orig, callee)),
+                                    format!("do not pass already-freed buffer `{}` to `{}`", orig, callee),
+                                );
+                            }
+                            st.mark_buf_freed(orig);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn bind_unbound_params(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        sig: &FnDecl,
+        subst: &mut HashMap<String, LinExpr>,
+    ) {
+        for param in &sig.params {
+            let p_ty = self.resolve_type(&param.ty, &f.name, &f.crate_name, &param.span);
+            self.bind_unbound(st, &param.name, &p_ty, subst, 0);
+        }
+    }
+
+    fn bind_unbound(
+        &self,
+        st: &mut VerifyState,
+        key: &str,
+        ty: &Type,
+        subst: &mut HashMap<String, LinExpr>,
+        _depth: usize,
+    ) {
+        let mut visiting = Vec::new();
+        self.bind_unbound_inner(st, key, ty, subst, &mut visiting);
+    }
+
+    fn bind_unbound_inner(
+        &self,
+        st: &mut VerifyState,
+        key: &str,
+        ty: &Type,
+        subst: &mut HashMap<String, LinExpr>,
+        visiting: &mut Vec<String>,
+    ) {
+        if !subst.contains_key(key) {
+            let fresh = st.fresh("unbound");
+            self.assume_range_for_type(st, ty, &fresh);
+            subst.insert(key.to_string(), LinExpr::var(fresh));
+        }
+        match ty {
+            Type::Slice(_) => {
+                let len_key = format!("{}.len", key);
+                subst.entry(len_key).or_insert_with(|| {
+                    let fresh = st.fresh("unbound_len");
+                    st.assume_slice_len_range(&fresh);
+                    LinExpr::var(fresh)
+                });
+            }
+            Type::Struct(sname) => {
+                if visiting.iter().any(|k| k == sname) {
+                    return;
+                }
+                if !visiting.is_empty() && !self.expands_into(st, sname, &[]) {
+                    Self::mark_unexpanded(subst, key);
+                    return;
+                }
+                visiting.push(sname.clone());
+                for (fname, fty, _) in self.struct_fields_substituted(sname, &[]).unwrap_or_default() {
+                    self.bind_unbound_inner(st, &format!("{}.{}", key, fname), &fty, subst, visiting);
+                }
+                visiting.pop();
+            }
+            Type::Generic { name: sname, args } if self.structs.contains_key(sname) => {
+                let tkey = ty.display();
+                if visiting.iter().any(|k| k == &tkey) {
+                    return;
+                }
+                if !visiting.is_empty() && !self.expands_into(st, sname, args) {
+                    Self::mark_unexpanded(subst, key);
+                    return;
+                }
+                visiting.push(tkey);
+                for (fname, fty, _) in self.struct_fields_substituted(sname, args).unwrap_or_default() {
+                    self.bind_unbound_inner(st, &format!("{}.{}", key, fname), &fty, subst, visiting);
+                }
+                visiting.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_arg_prov(cx: &CallCx<'_>, st: &VerifyState) -> ArgProv {
+    let CallCx { args, arg_infos, .. } = *cx;
+    let any_stack_arg = arg_infos
+        .iter()
+        .any(|ai| ai.is_stack_slice || !ai.stack_struct_fields.is_empty());
+    let mut all_arg_buf_origins: BTreeSet<String> = BTreeSet::new();
+    let mut any_freed_arg = false;
+    for (idx, ai) in arg_infos.iter().enumerate() {
+        all_arg_buf_origins.extend(ai.buf_origins.iter().cloned());
+        if ai.is_freed_slice {
+            any_freed_arg = true;
+        }
+        if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.get(idx) {
+            if st.buf_caps.contains_key(bname) || st.freed_bufs.contains(bname) {
+                all_arg_buf_origins.insert(bname.clone());
+                if st.freed_bufs.contains(bname) {
+                    any_freed_arg = true;
+                }
+            }
+        }
+    }
+    ArgProv { any_stack_arg, all_arg_buf_origins, any_freed_arg }
+}
