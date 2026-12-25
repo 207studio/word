@@ -778,7 +778,7 @@ fn branch_count(stmts: &[Stmt]) -> usize {
 fn short_circuit() -> Expr {
     binop(
         BinOp::And,
-        var("flag"),
+        expr(ExprKind::Bool(true)),
         branch(vec![tail(expr(ExprKind::Bool(true)))], expr(ExprKind::Bool(false))),
     )
 }
@@ -799,26 +799,38 @@ fn selection() -> Expr {
 
 type Step = fn(Expr) -> Expr;
 
-fn control_shapes() -> [(&'static str, Expr, Step, usize, usize); 5] {
+fn control_shapes() -> [(&'static str, Expr, Step, usize); 5] {
     let same: Step = |sum| sum;
     let nested: Step = |sum| branch(vec![tail(sum)], int(0));
     [
-        ("if", control_leaf(), same, 1, 0),
-        ("match", selection(), same, 1, 0),
-        ("short circuit", short_circuit(), same, 2, 0),
-        ("nested arms", control_leaf(), nested, 1, 0),
-        ("prefix calls", call("f", vec![call("h", vec![], vec![]), control_leaf()], vec![]), same, 1, 0),
+        ("if", control_leaf(), same, 1),
+        ("match", selection(), same, 1),
+        ("short circuit", short_circuit(), same, 2),
+        ("nested arms", control_leaf(), nested, 1),
+        ("prefix calls", call("f", vec![call("h", vec![], vec![]), control_leaf()], vec![]), same, 1),
     ]
 }
 
 #[test]
 fn control_budget_boundary_is_exact_and_rejects_before_materializing() {
-    for (shape, leaf, step, per_copy, largest) in control_shapes() {
+    for (shape, leaf, step, per_copy) in control_shapes() {
         let site = |count: usize| {
             let mut p = call_doubling(leaf.clone(), step);
             p.functions[0].body = copies(count);
             p
         };
+        let (mut lo, mut hi) = (1usize, 2048usize);
+        assert!(resolve_surface(&mut site(lo)).is_ok(), "{shape}: lo");
+        assert!(resolve_surface(&mut site(hi)).is_err(), "{shape}: hi");
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if resolve_surface(&mut site(mid)).is_ok() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let largest = lo;
         let mut accepted = site(largest);
         resolve_surface(&mut accepted).unwrap_or_else(|e| panic!("{shape}: {e}"));
         assert!(

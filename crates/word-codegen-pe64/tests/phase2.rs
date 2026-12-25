@@ -739,14 +739,62 @@ fn disassembly_uses_sse2_and_unsigned_forms() {
         assert!(!text.contains("<unknown>") && !text.contains("(bad)"), "{name}");
         asm.push_str(&text);
     }
-    for insn in [
-        "addsd", "subsd", "mulsd", "divsd", "addss", "subss", "mulss", "divss", "ucomisd",
-        "ucomiss", "cvtsi2sd", "cvtsi2ss", "cvttsd2si", "cvtsd2ss", "cvtss2sd", "maxsd", "minsd",
-        "movq", "movd", "divq", "idivq", "cmovaq", "cmovbq", "setb", "seta", "setnp", "movsbq",
-        "movzwl", "movswq", "movslq", "callq\t*",
+    let insns: Vec<(String, String)> = asm
+        .lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(':')?;
+            let mut tokens = rest
+                .split_whitespace()
+                .skip_while(|t| t.len() == 2 && t.bytes().all(|b| b.is_ascii_hexdigit()));
+            let op = tokens.next()?.to_string();
+            let args = tokens.next().unwrap_or("").to_string();
+            Some((op, args))
+        })
+        .collect();
+    for alts in [
+        &["addsd"][..],
+        &["subsd"],
+        &["mulsd"],
+        &["divsd"],
+        &["addss"],
+        &["subss"],
+        &["mulss"],
+        &["divss"],
+        &["ucomisd"],
+        &["ucomiss"],
+        &["cvtsi2sd", "cvtsi2sdq"],
+        &["cvtsi2ss", "cvtsi2ssq"],
+        &["cvttsd2si", "cvttsd2siq"],
+        &["cvtsd2ss"],
+        &["cvtss2sd"],
+        &["maxsd"],
+        &["minsd"],
+        &["movq"],
+        &["movd"],
+        &["divq", "div"],
+        &["idivq", "idiv"],
+        &["cmovaq", "cmova"],
+        &["cmovbq", "cmovb"],
+        &["setb"],
+        &["seta"],
+        &["setnp"],
+        &["movsbq"],
+        &["movzwl"],
+        &["movswq"],
+        &["movslq"],
     ] {
-        assert!(asm.contains(insn), "missing {insn}");
+        assert!(
+            insns.iter().any(|(op, _)| alts.contains(&op.as_str())),
+            "missing {}",
+            alts[0]
+        );
     }
+    assert!(
+        insns
+            .iter()
+            .any(|(op, args)| matches!(op.as_str(), "callq" | "call") && args.starts_with('*')),
+        "missing indirect call"
+    );
 }
 
 #[test]

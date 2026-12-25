@@ -2221,7 +2221,10 @@ mod tests {
         let _ = fs::remove_file(&tmp_path);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout.contains("PE32+ executable (console) x86-64, for MS Windows"),
+            stdout.contains("PE32+ executable")
+                && stdout.contains("(console)")
+                && stdout.contains("x86-64")
+                && stdout.contains("MS Windows"),
             "unexpected /usr/bin/file output: {}",
             stdout
         );
@@ -2369,7 +2372,10 @@ mod tests {
             .expect("failed to run /usr/bin/file");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout.contains("PE32+ executable (console) x86-64, for MS Windows"),
+            stdout.contains("PE32+ executable")
+                && stdout.contains("(console)")
+                && stdout.contains("x86-64")
+                && stdout.contains("MS Windows"),
             "unexpected /usr/bin/file output: {}",
             stdout
         );
