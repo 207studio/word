@@ -4,12 +4,12 @@ use crate::resolve::ResolvedWorkspace;
 use crate::tests::TempDir;
 use crate::{PkgError, PkgErrorCode};
 
-fn load(label: &str, crates: &[(&str, &str, &str)]) -> Result<ResolvedWorkspace, PkgError> {
+pub(crate) fn load(label: &str, crates: &[(&str, &str, &str)]) -> Result<ResolvedWorkspace, PkgError> {
     let td = workspace(label, crates);
     ResolvedWorkspace::load(td.path())
 }
 
-fn workspace(label: &str, crates: &[(&str, &str, &str)]) -> TempDir {
+pub(crate) fn workspace(label: &str, crates: &[(&str, &str, &str)]) -> TempDir {
     let td = TempDir::new(label);
     td.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
     for (name, deps, src) in crates {

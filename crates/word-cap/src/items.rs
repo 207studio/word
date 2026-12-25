@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 
+use crate::drops::DropReach;
 use crate::{fn_canonical_key, Generics};
 use word_own::{analyze, children, drop_node_name, OwnReport, TypeTable};
 
@@ -681,6 +682,7 @@ pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
         })
         .collect();
 
+    let reach = DropReach::new(program, &table, units.iter().map(|u| u.key.clone()).collect());
     let mut own = BTreeMap::new();
     let mut shadow = program.clone();
     let mut functions = Vec::new();
@@ -695,15 +697,14 @@ pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
         for (ty, span) in &report.drops {
             stub.body.push(call_stmt(drop_node_name(ty), Vec::new(), *span));
         }
+        let mut implied = reach.argument_targets(f, self_param.map(|p| p.name.as_str()), &report.drops);
         if let Some(p) = self_param {
             for m in table.members(&f.crate_name, &p.ty) {
-                if let Type::Struct(n) | Type::Enum(n) = &m {
-                    if table.info.needs_drop(&m) {
-                        let key = table.type_key(&f.crate_name, n);
-                        stub.body.push(call_stmt(drop_node_name(&key), Vec::new(), f.span));
-                    }
-                }
+                reach.targets(&f.crate_name, &m, &mut implied);
             }
+        }
+        for key in &implied {
+            stub.body.push(call_stmt(drop_node_name(key), Vec::new(), f.span));
         }
         let mut spawned = Vec::new();
         spawn_calls(&f.body, &mut spawned);

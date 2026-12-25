@@ -1,11 +1,14 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
+use crate::copy::{copy_expr, copy_type, copy_types, display_type, fold_type, type_children, with_children};
+use crate::for_loop::ForLoop;
 use crate::lexer::{Token, TokenKind};
 
 pub const MAX_PARSE_DEPTH: usize = 48;
 const MAX_STMT_DEPTH: usize = 32;
 const MAX_EXPR_HEIGHT: usize = 2048;
+const MAX_TYPE_NODES: usize = 1 << 20;
 
 #[derive(Clone, Copy, Default)]
 struct ExprHeight {
@@ -45,11 +48,77 @@ impl ExprHeight {
     }
 }
 
+struct PendingOp {
+    left: Expr,
+    op: BinOp,
+    prec: u8,
+    height: ExprHeight,
+    span: Span,
+}
+
+struct PendingConst {
+    unit: usize,
+    at: usize,
+    parsed: Option<ConstDecl>,
+}
+
+#[derive(Default)]
+struct Rebound {
+    aliases: BTreeSet<String>,
+    consts: BTreeMap<String, ExprKind>,
+}
+
+#[derive(Default)]
+struct Declared {
+    types: BTreeMap<String, Span>,
+    consts: BTreeMap<String, Span>,
+}
+
+impl Declared {
+    fn add(seen: &mut BTreeMap<String, Span>, what: &str, name: &str, span: Span) -> Result<(), String> {
+        match seen.insert(name.to_string(), span) {
+            Some(first) => Err(duplicate_declaration(what, name, span, &location(first, span.file_id))),
+            None => Ok(()),
+        }
+    }
+}
+
+fn location(at: Span, from_file: u32) -> String {
+    if at.file_id == from_file {
+        format!("at line {}:{}", at.line, at.col)
+    } else {
+        format!("at line {}:{} of imported source file #{}", at.line, at.col, at.file_id)
+    }
+}
+
+fn duplicate_declaration(what: &str, name: &str, span: Span, first: &str) -> String {
+    format!(
+        "line {}:{}: duplicate declaration of {} '{}': already declared {}",
+        span.line, span.col, what, name, first
+    )
+}
+
+fn same_const(a: &ExprKind, b: &ExprKind) -> bool {
+    match (a, b) {
+        (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+        (ExprKind::Bool(a), ExprKind::Bool(b)) => a == b,
+        (ExprKind::Float(a), ExprKind::Float(b)) => a == b,
+        (ExprKind::Cast(a, from), ExprKind::Cast(b, to)) => from == to && same_const(&a.kind, &b.kind),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct Declarations {
-    consts: Vec<(usize, usize)>,
+    consts: Vec<PendingConst>,
     aliases: Vec<(usize, usize)>,
     const_names: BTreeSet<String>,
+    rebound: BTreeSet<String>,
+}
+
+enum OpenType {
+    List { lt: usize, count: usize },
+    Array,
 }
 
 pub fn fold_module_consts(
@@ -103,9 +172,10 @@ fn fold_declarations(units: &mut [Parser], mut pending: Declarations) -> Option<
     let mut binding_error;
     loop {
         let before = pending.consts.len() + pending.aliases.len();
-        pending.consts.retain(|&(unit, at)| {
+        pending.consts.retain_mut(|decl| {
+            let unit = decl.unit;
             swap_declarations(units, unit);
-            let folded = units[unit].try_fold_const(at, &originals[unit].0);
+            let folded = units[unit].try_fold_const(decl, &originals[unit].0);
             swap_declarations(units, unit);
             !folded
         });
@@ -151,6 +221,8 @@ pub struct Parser {
     depth: usize,
     stmt_depth: usize,
     expr_height: ExprHeight,
+    not_type_lists: HashSet<(usize, usize)>,
+    opaque_names: bool,
 }
 
 impl Parser {
@@ -183,6 +255,8 @@ impl Parser {
             depth: 0,
             stmt_depth: 0,
             expr_height: ExprHeight::default(),
+            not_type_lists: HashSet::new(),
+            opaque_names: false,
         }
     }
 
@@ -225,6 +299,8 @@ impl Parser {
             depth: 0,
             stmt_depth: 0,
             expr_height: ExprHeight::default(),
+            not_type_lists: HashSet::new(),
+            opaque_names: false,
         }
     }
 
@@ -306,86 +382,102 @@ impl Parser {
         self.tokens.get(idx).map(|t| &t.kind)
     }
 
-    fn scan_type(&self, mut i: usize, closes: &mut usize, keyword: &mut bool) -> Option<usize> {
-        match self.kind_at(i)? {
-            TokenKind::I64 | TokenKind::Bool => {
-                *keyword = true;
-                Some(i + 1)
+    fn scan_type_head(&self, mut i: usize) -> usize {
+        i += 1;
+        for sep in [TokenKind::ColonColon, TokenKind::At] {
+            if self.kind_at(i) == Some(&sep) && matches!(self.kind_at(i + 1), Some(TokenKind::Ident(_))) {
+                i += 2;
             }
-            TokenKind::LParen => {
-                (self.kind_at(i + 1) == Some(&TokenKind::RParen)).then_some(i + 2)
-            }
-            TokenKind::LBracket => {
-                i = self.scan_type(i + 1, closes, keyword)?;
-                if *closes != 0 || self.kind_at(i) != Some(&TokenKind::Semi) {
-                    return None;
-                }
-                i += 1;
-                if !matches!(self.kind_at(i), Some(TokenKind::Int(_) | TokenKind::Ident(_))) {
-                    return None;
-                }
-                i += 1;
-                while self.kind_at(i) == Some(&TokenKind::ColonColon) {
-                    i += 2;
-                }
-                (self.kind_at(i) == Some(&TokenKind::RBracket)).then_some(i + 1)
-            }
-            TokenKind::Ident(_) => {
-                i += 1;
-                for sep in [TokenKind::ColonColon, TokenKind::At] {
-                    if self.kind_at(i) == Some(&sep)
-                        && matches!(self.kind_at(i + 1), Some(TokenKind::Ident(_)))
-                    {
-                        i += 2;
-                    }
-                }
-                if self.kind_at(i) == Some(&TokenKind::Lt) {
-                    let (end, _) = self.scan_type_list(i, closes, keyword)?;
-                    i = end;
-                }
-                Some(i)
-            }
-            _ => None,
         }
+        i
     }
 
-    fn scan_type_list(
-        &self,
-        lt: usize,
-        closes: &mut usize,
-        keyword: &mut bool,
-    ) -> Option<(usize, usize)> {
+    fn scan_array_tail(&self, mut i: usize) -> Option<usize> {
+        if self.kind_at(i) != Some(&TokenKind::Semi)
+            || !matches!(self.kind_at(i + 1), Some(TokenKind::Int(_) | TokenKind::Ident(_)))
+        {
+            return None;
+        }
+        i += 2;
+        while self.kind_at(i) == Some(&TokenKind::ColonColon) {
+            i += 2;
+        }
+        (self.kind_at(i) == Some(&TokenKind::RBracket)).then_some(i + 1)
+    }
+
+    fn scan_type_list(&self, lt: usize, open: &mut Vec<OpenType>) -> Option<(usize, usize, bool)> {
+        let mut keyword = false;
         let mut i = lt + 1;
-        let mut count = 1;
+        open.push(OpenType::List { lt, count: 1 });
         loop {
-            i = self.scan_type(i, closes, keyword)?;
-            if *closes > 0 {
-                *closes -= 1;
-                return Some((i, count));
-            }
             match self.kind_at(i)? {
-                TokenKind::Comma => {
+                TokenKind::LBracket => {
+                    open.push(OpenType::Array);
                     i += 1;
-                    count += 1;
+                    continue;
                 }
-                TokenKind::Gt => return Some((i + 1, count)),
-                TokenKind::Shr => {
-                    *closes = 1;
-                    return Some((i + 1, count));
+                TokenKind::I64 | TokenKind::Bool => {
+                    keyword = true;
+                    i += 1;
+                }
+                TokenKind::LParen if self.kind_at(i + 1) == Some(&TokenKind::RParen) => i += 2,
+                TokenKind::Ident(_) => {
+                    i = self.scan_type_head(i);
+                    if self.kind_at(i) == Some(&TokenKind::Lt) {
+                        open.push(OpenType::List { lt: i, count: 1 });
+                        i += 1;
+                        continue;
+                    }
                 }
                 _ => return None,
             }
+            loop {
+                let Some(OpenType::List { count, .. }) = open.last_mut() else {
+                    i = self.scan_array_tail(i)?;
+                    open.pop();
+                    continue;
+                };
+                let closes = match self.kind_at(i)? {
+                    TokenKind::Comma => {
+                        *count += 1;
+                        i += 1;
+                        break;
+                    }
+                    TokenKind::Gt => 1,
+                    TokenKind::Shr => 2,
+                    _ => return None,
+                };
+                i += 1;
+                for left in (0..closes).rev() {
+                    let Some(OpenType::List { count, .. }) = open.pop_if(|o| matches!(o, OpenType::List { .. })) else {
+                        return None;
+                    };
+                    if open.is_empty() {
+                        return (left == 0).then_some((i, count, keyword));
+                    }
+                }
+            }
         }
     }
 
-    fn generic_args_end(&self, lt: usize) -> Option<(usize, usize, bool)> {
-        let mut closes = 0;
-        let mut keyword = false;
-        let (end, count) = self.scan_type_list(lt, &mut closes, &mut keyword)?;
-        (closes == 0).then_some((end, count, keyword))
+    fn generic_args_end(&mut self, lt: usize) -> Option<(usize, usize, bool)> {
+        let position = |t: &Token| (t.span.line, t.span.col);
+        if self.not_type_lists.contains(&position(&self.tokens[lt])) {
+            return None;
+        }
+        let mut open = Vec::new();
+        let found = self.scan_type_list(lt, &mut open);
+        if found.is_none() {
+            for unclosed in open {
+                if let OpenType::List { lt, .. } = unclosed {
+                    self.not_type_lists.insert(position(&self.tokens[lt]));
+                }
+            }
+        }
+        found
     }
 
-    fn generic_args_ahead(&self, path: &[String]) -> bool {
+    fn generic_args_ahead(&mut self, path: &[String]) -> bool {
         let Some((end, count, keyword)) = self.generic_args_end(self.pos) else {
             return false;
         };
@@ -398,7 +490,8 @@ impl Parser {
                 let known = self.struct_names.contains(&full)
                     || self.enum_names.contains(&full)
                     || self.generic_types.contains(last)
-                    || self.generic_fns.contains(last);
+                    || self.generic_fns.contains(last)
+                    || (self.opaque_names && starts_with_ascii_upper(last));
                 let builtin_arg = count == 1
                     && matches!(
                         self.kind_at(self.pos + 1),
@@ -420,6 +513,16 @@ impl Parser {
         }
         self.depth += 1;
         Ok(())
+    }
+
+    fn check_chain(&self, links: usize, what: &str, span: Span) -> Result<(), String> {
+        if self.depth + links <= MAX_PARSE_DEPTH {
+            return Ok(());
+        }
+        Err(format!(
+            "line {}:{}: {} depth exceeds maximum limit ({})",
+            span.line, span.col, what, MAX_PARSE_DEPTH
+        ))
     }
 
     fn leave_depth(&mut self) {
@@ -626,20 +729,20 @@ impl Parser {
     }
 
     fn record_length_const(&mut self, name: &str, value: &ExprKind) {
-        let value = match value {
-            ExprKind::Cast(inner, _) => &inner.kind,
-            other => other,
-        };
-        if let ExprKind::Int(n) = value {
-            self.local_consts.insert(name.to_string(), *n);
+        if let Some(n) = length_const(value) {
+            self.local_consts.insert(name.to_string(), n);
         }
     }
 
-    fn shadow_bound_consts(&mut self, declared: &BTreeSet<String>) {
+    fn shadow_bound_consts(&mut self, declared: &BTreeSet<String>) -> BTreeMap<String, ExprKind> {
+        let mut shadowed = BTreeMap::new();
         for name in declared {
             self.local_consts.remove(name);
-            self.local_const_exprs.remove(name);
+            if let Some(value) = self.local_const_exprs.remove(name) {
+                shadowed.insert(name.clone(), value);
+            }
         }
+        shadowed
     }
 
     fn scan_declarations(&mut self, unit: usize, found: &mut Declarations) {
@@ -649,14 +752,20 @@ impl Parser {
                 continue;
             };
             if w[0].kind == TokenKind::Const {
-                found.consts.push((unit, at));
+                found.consts.push(PendingConst { unit, at, parsed: None });
                 found.const_names.insert(name.clone());
                 continue;
             }
             if !matches!(w[0].kind, TokenKind::Struct | TokenKind::Enum | TokenKind::Type)
                 || !declared.insert(name.clone())
-                || self.aliases.contains_key(name)
-                || self.struct_names.contains(name)
+            {
+                continue;
+            }
+            if self.aliases.contains_key(name) {
+                found.rebound.insert(name.clone());
+                continue;
+            }
+            if self.struct_names.contains(name)
                 || self.enum_names.contains(name)
                 || Type::from_contextual_numeric(name).is_some()
                 || is_builtin_os_result_enum(name)
@@ -675,15 +784,17 @@ impl Parser {
         }
     }
 
-    fn try_fold_const(&mut self, at: usize, original: &[Token]) -> bool {
-        self.pos = at;
-        let parsed = self.parse_const(false);
-        if self.tokens.len() != original.len() {
-            self.tokens = original.to_vec();
+    fn try_fold_const(&mut self, decl: &mut PendingConst, original: &[Token]) -> bool {
+        if decl.parsed.is_none() {
+            self.pos = decl.at;
+            decl.parsed = self.parse_const(false).ok();
+            if self.tokens.len() != original.len() {
+                self.tokens = original.to_vec();
+            }
         }
-        let Ok(c) = parsed else { return false };
+        let Some(c) = &decl.parsed else { return false };
         let Some(value) = self.eval_const_expr_kind(&c.value, &c.ty) else { return false };
-        self.local_const_exprs.insert(c.name, value);
+        self.local_const_exprs.insert(c.name.clone(), value);
         true
     }
 
@@ -694,33 +805,79 @@ impl Parser {
             self.tokens = original.to_vec();
         }
         let Ok(mut alias) = parsed else { return Ok(true) };
+        check_type_size(&alias.base, &alias.name, alias.span)?;
         if has_named_array(&alias.base) {
             return Ok(true);
         }
         if let Some(pred) = &mut alias.refinement {
-            check_refinement(pred, Some(&self.local_const_exprs))?;
+            check_refinement(pred, Some(&self.local_const_exprs), false)?;
         }
         self.aliases.insert(alias.name, (alias.base, alias.refinement));
         Ok(false)
     }
 
-    fn predeclare_types(&mut self) -> Result<(), String> {
+    fn predeclare_types(&mut self) -> (Rebound, Option<String>) {
         let mut declarations = Declarations::default();
         self.scan_declarations(0, &mut declarations);
-        self.shadow_bound_consts(&declarations.const_names);
-        for (_, refinement) in self.aliases.values_mut() {
-            if let Some(pred) = refinement {
-                check_refinement(pred, Some(&self.local_const_exprs))?;
+        let rebound = Rebound {
+            aliases: std::mem::take(&mut declarations.rebound),
+            consts: self.shadow_bound_consts(&declarations.const_names),
+        };
+        for refinement in self.aliases.values_mut().filter_map(|(_, r)| r.as_mut()) {
+            if let Err(e) = check_refinement(refinement, Some(&self.local_const_exprs), false) {
+                return (rebound, Some(e));
             }
         }
-        match fold_declarations(std::slice::from_mut(self), declarations) {
-            Some(e) => Err(e),
-            None => Ok(()),
+        let error = fold_declarations(std::slice::from_mut(self), declarations);
+        (rebound, error)
+    }
+
+    fn settled_type(&self, ty: &Type) -> Type {
+        fold_type(ty, |ty, children| {
+            let settled = with_children(ty, children);
+            let Type::NamedArray(elem, name) = settled else { return settled };
+            let len = self.local_const_exprs.get(&name).and_then(length_const);
+            match len.and_then(|n| usize::try_from(n).ok()) {
+                Some(len) => Type::Array(elem, len),
+                None => Type::NamedArray(elem, name),
+            }
+        })
+    }
+
+    fn check_alias_identity(&self, alias: &TypeAlias) -> Result<(), String> {
+        let Some((base, refinement)) = self.aliases.get(&alias.name) else {
+            return Ok(());
+        };
+        let known = refinement.as_ref().map(|r| r.span);
+        if known == alias.refinement.as_ref().map(|r| r.span)
+            && self.settled_type(base) == self.settled_type(&alias.base)
+        {
+            return Ok(());
         }
+        Err(self.rebound_alias(&alias.name, alias.span))
+    }
+
+    fn rebound_alias(&self, name: &str, span: Span) -> String {
+        let known = self.aliases.get(name).and_then(|(_, refinement)| refinement.as_ref());
+        let first = known.map_or("in an imported source file".to_string(), |r| location(r.span, span.file_id));
+        duplicate_declaration("type", name, span, &first)
+    }
+
+    fn declare_nominal(
+        &self,
+        declared: &mut Declared,
+        rebound: &Rebound,
+        name: &str,
+        span: Span,
+    ) -> Result<(), String> {
+        if rebound.aliases.contains(name) {
+            return Err(self.rebound_alias(name, span));
+        }
+        Declared::add(&mut declared.types, "type", name, span)
     }
 
     fn eval_const_expr_kind(&self, expr: &Expr, target_ty: &Type) -> Option<ExprKind> {
-        let raw = self.eval_const_raw(expr, target_ty)?;
+        let raw = self.eval_const_raw(expr)?.value;
         Some(match (target_ty, raw) {
             (ty, ExprKind::Int(n)) if ty.is_integer() => {
                 if *ty == Type::I64 {
@@ -746,67 +903,81 @@ impl Parser {
         })
     }
 
-    fn eval_const_raw(&self, expr: &Expr, target: &Type) -> Option<ExprKind> {
+    fn eval_const_raw(&self, expr: &Expr) -> Option<Folded> {
         enum Task<'a> {
-            Visit(&'a Expr, &'a Type),
+            Visit(&'a Expr),
             Unary(UnOp),
             Cast(&'a Type),
-            Binary(BinOp, &'a Type),
+            Binary(BinOp),
         }
-        let mut tasks = vec![Task::Visit(expr, target)];
-        let mut values = Vec::new();
+        let mut tasks = vec![Task::Visit(expr)];
+        let mut values: Vec<Folded> = Vec::new();
         while let Some(task) = tasks.pop() {
             let value = match task {
-                Task::Visit(e, want) => match &e.kind {
-                    ExprKind::Int(_) | ExprKind::Bool(_) => e.kind.clone(),
-                    ExprKind::Float(bits) => folded_float(f64::from_bits(*bits), want)?,
+                Task::Visit(e) => match &e.kind {
+                    ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Float(_) => {
+                        Folded { value: e.kind.clone(), float: None }
+                    }
                     ExprKind::Var(_) | ExprKind::EnumVariant { payload: None, .. } => {
                         match self.local_const_exprs.get(const_ref_name(&e.kind)?.as_ref())? {
-                            ExprKind::Cast(inner, _) => inner.kind.clone(),
-                            other => other.clone(),
+                            ExprKind::Cast(inner, ty) => Folded {
+                                value: inner.kind.clone(),
+                                float: ty.is_float().then(|| ty.clone()),
+                            },
+                            other => Folded { value: other.clone(), float: None },
                         }
                     }
                     ExprKind::UnOp(op, inner) => {
                         tasks.push(Task::Unary(*op));
-                        tasks.push(Task::Visit(inner, want));
+                        tasks.push(Task::Visit(inner));
                         continue;
                     }
                     ExprKind::Cast(inner, ty) => {
                         tasks.push(Task::Cast(ty));
-                        tasks.push(Task::Visit(inner, ty));
+                        tasks.push(Task::Visit(inner));
                         continue;
                     }
                     ExprKind::BinOp(op, l, r) => {
-                        tasks.push(Task::Binary(*op, want));
-                        tasks.push(Task::Visit(r, want));
-                        tasks.push(Task::Visit(l, want));
+                        tasks.push(Task::Binary(*op));
+                        tasks.push(Task::Visit(r));
+                        tasks.push(Task::Visit(l));
                         continue;
                     }
                     _ => return None,
                 },
-                Task::Unary(op) => match (op, values.pop()?) {
-                    (UnOp::Neg, ExprKind::Int(n)) => ExprKind::Int(n.checked_neg()?),
-                    (UnOp::Neg, ExprKind::Float(bits)) => ExprKind::Float((-f64::from_bits(bits)).to_bits()),
-                    (UnOp::Not, ExprKind::Bool(b)) => ExprKind::Bool(!b),
-                    _ => return None,
-                },
-                Task::Cast(ty) => match values.pop()? {
-                    ExprKind::Int(v) if ty.is_integer() => {
-                        let (lo, hi) = ty.int_bounds()?;
-                        (lo..=hi).contains(&i128::from(v)).then_some(ExprKind::Int(v))?
-                    }
-                    ExprKind::Int(v) if ty.is_float() => folded_float(v as f64, ty)?,
-                    ExprKind::Float(bits) if ty.is_float() => folded_float(f64::from_bits(bits), ty)?,
-                    ExprKind::Float(bits) if ty.is_integer() => {
-                        let (lo, hi) = ty.int_bounds()?;
-                        let n = (f64::from_bits(bits) as i128).clamp(lo, hi);
-                        ExprKind::Int(i64::try_from(n).ok()?)
-                    }
-                    _ => return None,
-                },
-                Task::Binary(op, want) => {
+                Task::Unary(op) => {
+                    let Folded { value, float } = values.pop()?;
+                    let value = match (op, value) {
+                        (UnOp::Neg, ExprKind::Int(n)) => ExprKind::Int(n.checked_neg()?),
+                        (UnOp::Neg, ExprKind::Float(bits)) => {
+                            ExprKind::Float((-f64::from_bits(bits)).to_bits())
+                        }
+                        (UnOp::Not, ExprKind::Bool(b)) => ExprKind::Bool(!b),
+                        _ => return None,
+                    };
+                    Folded { value, float }
+                }
+                Task::Cast(ty) => {
+                    let value = match values.pop()?.value {
+                        ExprKind::Int(v) if ty.is_integer() => {
+                            let (lo, hi) = ty.int_bounds()?;
+                            (lo..=hi).contains(&i128::from(v)).then_some(ExprKind::Int(v))?
+                        }
+                        ExprKind::Int(v) if *ty == Type::F32 => folded_float(f64::from(v as f32), ty)?,
+                        ExprKind::Int(v) if ty.is_float() => folded_float(v as f64, ty)?,
+                        ExprKind::Float(bits) if ty.is_float() => folded_float(f64::from_bits(bits), ty)?,
+                        ExprKind::Float(bits) if ty.is_integer() => {
+                            let (lo, hi) = ty.int_bounds()?;
+                            let n = (f64::from_bits(bits) as i128).clamp(lo, hi);
+                            ExprKind::Int(i64::try_from(n).ok()?)
+                        }
+                        _ => return None,
+                    };
+                    Folded { value, float: ty.is_float().then(|| ty.clone()) }
+                }
+                Task::Binary(op) => {
                     let right = values.pop()?;
-                    eval_const_binary(op, values.pop()?, right, want)?
+                    eval_const_binary(op, values.pop()?, right)?
                 }
             };
             values.push(value);
@@ -828,6 +999,24 @@ impl Parser {
     }
 
     pub fn parse_program_raw(&mut self) -> Result<Program, String> {
+        self.parse_items(false)
+    }
+
+    pub fn parse_program_syntax(&mut self) -> Result<Program, String> {
+        self.parse_items(true)
+    }
+
+    fn reject_reserved_tokens(&self) -> Result<(), String> {
+        for token in &self.tokens {
+            match &token.kind {
+                TokenKind::Ident(name) if name.starts_with("__") => reject_reserved_ident(name, token.span)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_items(&mut self, opaque_names: bool) -> Result<Program, String> {
         let mut imports = Vec::new();
         let mut uses = Vec::new();
         let mut consts = Vec::new();
@@ -841,7 +1030,13 @@ impl Parser {
         let mut drops: Vec<DropDecl> = Vec::new();
         let mut extern_fns = Vec::new();
 
-        self.predeclare_types()?;
+        self.reject_reserved_tokens()?;
+        let (rebound, error) = self.predeclare_types();
+        if let Some(error) = error.filter(|_| !opaque_names) {
+            return Err(error);
+        }
+        self.opaque_names = opaque_names;
+        let mut declared = Declared::default();
 
         while self.peek().kind != TokenKind::Eof {
             if self.peek().kind == TokenKind::Import {
@@ -902,6 +1097,7 @@ impl Parser {
             {
                 self.advance();
                 let s = self.parse_struct(is_pub, true)?;
+                self.declare_nominal(&mut declared, &rebound, &s.name, s.span)?;
                 self.struct_names.insert(s.name.clone());
                 structs.push(s);
                 continue;
@@ -910,7 +1106,15 @@ impl Parser {
             match self.peek().kind {
                 TokenKind::Const => {
                     let c = self.parse_const(is_pub)?;
-                    if let Some(value) = self.local_const_exprs.get(&c.name).cloned() {
+                    Declared::add(&mut declared.consts, "const", &c.name, c.span)?;
+                    let value = self.local_const_exprs.get(&c.name).cloned();
+                    if let Some(known) = rebound.consts.get(&c.name) {
+                        if !value.as_ref().is_some_and(|v| same_const(v, known)) {
+                            let first = "in an imported source file";
+                            return Err(duplicate_declaration("const", &c.name, c.span, first));
+                        }
+                    }
+                    if let Some(value) = value {
                         self.record_length_const(&c.name, &value);
                     }
                     consts.push(c);
@@ -918,22 +1122,29 @@ impl Parser {
                 TokenKind::Resource => resources.push(self.parse_resource(is_pub)?),
                 TokenKind::Struct => {
                     let s = self.parse_struct(is_pub, false)?;
+                    self.declare_nominal(&mut declared, &rebound, &s.name, s.span)?;
                     self.struct_names.insert(s.name.clone());
                     structs.push(s);
                 }
                 TokenKind::Enum => {
                     let e = self.parse_enum(is_pub)?;
+                    self.declare_nominal(&mut declared, &rebound, &e.name, e.span)?;
                     self.enum_names.insert(e.name.clone());
                     enums.push(e);
                 }
                 TokenKind::Type => {
                     let alias = self.parse_type_alias(is_pub)?;
+                    Declared::add(&mut declared.types, "type", &alias.name, alias.span)?;
+                    if rebound.aliases.contains(&alias.name) {
+                        self.check_alias_identity(&alias)?;
+                    }
                     if !self.aliases.contains_key(&alias.name) {
-                        let mut refinement = alias.refinement.clone();
+                        check_type_size(&alias.base, &alias.name, alias.span)?;
+                        let mut refinement = alias.refinement.as_ref().map(copy_expr);
                         if let Some(pred) = &mut refinement {
-                            check_refinement(pred, Some(&self.local_const_exprs))?;
+                            check_refinement(pred, Some(&self.local_const_exprs), opaque_names)?;
                         }
-                        self.aliases.insert(alias.name.clone(), (alias.base.clone(), refinement));
+                        self.aliases.insert(alias.name.clone(), (copy_type(&alias.base), refinement));
                     }
                     type_aliases.push(alias);
                 }
@@ -1361,7 +1572,7 @@ impl Parser {
         }
         if full_name == "Self" {
             if let Some(ref self_ty) = self.self_ty {
-                return Ok((self_ty.clone(), None));
+                return Ok((copy_type(self_ty), None));
             }
         }
         if self.type_params.contains(&full_name) {
@@ -1376,14 +1587,14 @@ impl Parser {
             };
             return Ok((ty, None));
         }
-        if let Some(found) = self.aliases.get(&full_name).cloned() {
-            return Ok(found);
+        if let Some((base, refinement)) = self.aliases.get(&full_name) {
+            return Ok((copy_type(base), refinement.as_ref().map(copy_expr)));
         }
         let is_struct = self.struct_names.contains(&full_name);
         let is_enum =
             self.enum_names.contains(&full_name) || is_builtin_os_result_enum(&full_name);
         if self.peek().kind == TokenKind::Lt
-            && (is_struct || is_enum || self.generic_types.contains(&full_name))
+            && (is_struct || is_enum || self.generic_types.contains(&full_name) || self.is_opaque_type(&full_name))
         {
             let args = self.parse_type_args()?;
             return Ok((
@@ -1400,6 +1611,8 @@ impl Parser {
             Type::Enum(full_name)
         } else if let Some(numeric) = Type::from_contextual_numeric(&full_name) {
             numeric
+        } else if self.opaque_names {
+            Type::Struct(full_name)
         } else {
             return Err(format!(
                 "line {}:{}: unknown type '{}'",
@@ -1407,6 +1620,17 @@ impl Parser {
             ));
         };
         Ok((ty, None))
+    }
+
+    fn is_opaque_type(&self, name: &str) -> bool {
+        self.opaque_names
+            && !matches!(name, "u8" | "Slice" | "Self")
+            && !self.type_params.iter().any(|p| p == name)
+            && !self.aliases.contains_key(name)
+            && !self.struct_names.contains(name)
+            && !self.enum_names.contains(name)
+            && !is_builtin_os_result_enum(name)
+            && Type::from_contextual_numeric(name).is_none()
     }
 
     fn parse_type_with_opt_refinement(
@@ -1480,7 +1704,7 @@ impl Parser {
                         p_span.line, p_span.col
                     ));
                 };
-                (self_ty.clone(), None)
+                (copy_type(self_ty), None)
             } else {
                 self.expect(TokenKind::Colon)?;
                 self.parse_type_with_opt_refinement(true)?
@@ -1707,9 +1931,9 @@ impl Parser {
         let target_base = match &target_ty {
             Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => n.clone(),
             Type::Resource { name, .. } => name.clone(),
-            other => other.display(),
+            other => display_type(other),
         };
-        let saved_self = self.self_ty.replace(target_ty.clone());
+        let saved_self = self.self_ty.replace(copy_type(&target_ty));
         self.expect(TokenKind::LBrace)?;
         let mut method_fns = Vec::new();
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
@@ -1758,7 +1982,7 @@ impl Parser {
             f.type_bounds = combined_bounds;
             let specialized_target = matches!(&target_ty, Type::Generic { args, .. } if !args.is_empty() && !args_are_distinct_tps(args, &impl_type_params));
             f.method_of = Some(if specialized_target {
-                target_ty.display()
+                display_type(&target_ty)
             } else {
                 target_base.clone()
             });
@@ -1977,7 +2201,7 @@ impl Parser {
             if !type_args.is_empty() {
                 Type::Generic {
                     name: name.to_string(),
-                    args: type_args.to_vec(),
+                    args: copy_types(type_args),
                 }
             } else if self.generic_types.contains(last) {
                 Type::Infer
@@ -2130,43 +2354,187 @@ impl Parser {
         Ok((Some(expr), None))
     }
 
-    fn parse_match_expr_arms<F>(
+    fn parse_match_expr_arms(
         &mut self,
-        mut wrap_expr: F,
-    ) -> Result<(Expr, Vec<MatchArm>, Option<Expr>), String>
-    where
-        F: FnMut(Expr) -> Stmt,
-    {
+        wrap: fn(Expr) -> StmtKind,
+    ) -> Result<(Expr, Vec<MatchArm>, Option<Type>), String> {
         self.expect(TokenKind::Match)?;
         let scrutinee = self.parse_expr_no_struct()?;
         self.expect(TokenKind::LBrace)?;
         let mut arms = Vec::new();
-        let mut first_arm_expr: Option<Expr> = None;
+        let mut first_ty = None;
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            let (pattern, binding) = self.parse_match_pattern()?;
+            self.expect(TokenKind::FatArrow)?;
+            let body = self.parse_value_arm(wrap, &mut first_ty)?;
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            }
+            arms.push(MatchArm {
+                pattern,
+                binding,
+                body,
+            });
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok((scrutinee, arms, first_ty))
+    }
 
+    fn parse_value_arm(
+        &mut self,
+        wrap: fn(Expr) -> StmtKind,
+        first_ty: &mut Option<Type>,
+    ) -> Result<Vec<Stmt>, String> {
+        let mut block = if self.peek().kind == TokenKind::LBrace {
+            self.parse_block()?
+        } else {
+            let e = self.parse_expr_allow_struct()?;
+            vec![Stmt { span: e.span, kind: StmtKind::Expr(e) }]
+        };
+        self.wrap_value_tail(&mut block, wrap, first_ty);
+        Ok(block)
+    }
+
+    fn wrap_value_tail(&self, block: &mut Vec<Stmt>, wrap: fn(Expr) -> StmtKind, first_ty: &mut Option<Type>) {
+        promote_tail_value_stmt(block);
+        if let Some(Stmt { kind: StmtKind::Expr(e), .. }) = block.pop_if(|s| matches!(s.kind, StmtKind::Expr(_))) {
+            if first_ty.is_none() {
+                *first_ty = Some(self.infer_expr_type(&e));
+            }
+            block.push(Stmt { span: e.span, kind: wrap(e) });
+        }
+    }
+
+    fn parse_stmts(&mut self) -> Result<Vec<Stmt>, String> {
+        let span = self.peek().span;
+        let parse: fn(&mut Self, Span) -> Result<Vec<Stmt>, String> = match self.peek().kind {
+            TokenKind::Let => Self::parse_let,
+            TokenKind::If => Self::parse_if_stmt,
+            TokenKind::Match => Self::parse_match_stmt,
+            TokenKind::While => Self::parse_while,
+            TokenKind::For => Self::parse_for,
+            TokenKind::Break => Self::parse_break,
+            TokenKind::Ret => Self::parse_return,
+            TokenKind::Transition => Self::parse_transition,
+            TokenKind::Consume => Self::parse_consume,
+            TokenKind::Ident(_) => Self::parse_place_stmt,
+            _ => Self::parse_expr_stmt,
+        };
+        parse(self, span)
+    }
+
+    fn parse_let(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let ownership = match self.peek().kind {
+            TokenKind::Own => {
+                self.advance();
+                Ownership::Own
+            }
+            TokenKind::View => {
+                self.advance();
+                Ownership::View
+            }
+            _ => Ownership::Copy,
+        };
+        let (name, nspan) = self.expect_ident()?;
+        reject_reserved_ident(&name, nspan)?;
+        let (explicit_ty, refinement) = if self.peek().kind == TokenKind::Colon {
+            self.advance();
+            let (t, r) = self.parse_type_with_opt_refinement(true)?;
+            (Some(t), r)
+        } else {
+            (None, None)
+        };
+        self.expect(TokenKind::Eq)?;
+
+        // Emit dedicated `StmtKind::LetMatch` directly (no dummy zero-init).
+        if self.peek().kind == TokenKind::Match {
+            let (scrutinee, arms, first_ty) = self.parse_match_expr_arms(StmtKind::Expr)?;
+            let ty = explicit_ty.unwrap_or_else(|| {
+                first_ty.unwrap_or(Type::Infer)
+            });
+            let eff_own = if ty.is_linear() && ownership == Ownership::Copy {
+                Ownership::Own
+            } else {
+                ownership
+            };
+            return Ok(vec![Stmt {
+                kind: StmtKind::LetMatch {
+                    name,
+                    ownership: eff_own,
+                    ty,
+                    refinement,
+                    scrutinee,
+                    arms,
+                },
+                span,
+            }]);
+        }
+
+        let value = self.parse_expr()?;
+        let ty = explicit_ty.unwrap_or_else(|| self.infer_expr_type(&value));
+        let eff_own = if ty.is_linear() && ownership == Ownership::Copy {
+            Ownership::Own
+        } else {
+            ownership
+        };
+        Ok(vec![Stmt {
+            kind: StmtKind::Let {
+                name,
+                ownership: eff_own,
+                ty,
+                refinement,
+                value,
+            },
+            span,
+        }])
+    }
+
+    fn parse_if_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let cond = self.parse_expr_no_struct()?;
+        let then_body = self.parse_block()?;
+        let else_body = if self.peek().kind == TokenKind::Else {
+            self.advance();
+            if self.peek().kind == TokenKind::If {
+                let if_span = self.peek().span;
+                self.enter_depth(if_span)?;
+                let r = self.parse_stmts();
+                self.leave_depth();
+                r?
+            } else {
+                self.parse_block()?
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(vec![Stmt {
+            kind: StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            },
+            span,
+        }])
+    }
+
+    fn parse_match_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let scrutinee = self.parse_expr_no_struct()?;
+        self.expect(TokenKind::LBrace)?;
+        let mut arms = Vec::new();
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
             let (pattern, binding) = self.parse_match_pattern()?;
             self.expect(TokenKind::FatArrow)?;
             let body = if self.peek().kind == TokenKind::LBrace {
-                let mut block = self.parse_block()?;
-                promote_tail_value_stmt(&mut block);
-                if let Some(last) = block.pop() {
-                    match last.kind {
-                        StmtKind::Expr(e) => {
-                            if first_arm_expr.is_none() {
-                                first_arm_expr = Some(e.clone());
-                            }
-                            block.push(wrap_expr(e));
-                        }
-                        _ => block.push(last),
-                    }
-                }
-                block
+                self.parse_block()?
             } else {
-                let e = self.parse_expr_allow_struct()?;
-                if first_arm_expr.is_none() {
-                    first_arm_expr = Some(e.clone());
-                }
-                vec![wrap_expr(e)]
+                self.enter_stmt_depth(span)?;
+                let res = self.parse_stmts();
+                self.leave_stmt_depth();
+                let stmts = res?;
+                self.eat_optional_semi();
+                stmts
             };
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
@@ -2178,562 +2546,229 @@ impl Parser {
             });
         }
         self.expect(TokenKind::RBrace)?;
-        Ok((scrutinee, arms, first_arm_expr))
+        Ok(vec![Stmt {
+            kind: StmtKind::Match { scrutinee, arms },
+            span,
+        }])
     }
 
-    fn parse_stmts(&mut self) -> Result<Vec<Stmt>, String> {
-        let span = self.peek().span;
-        match self.peek().kind.clone() {
-            TokenKind::Let => {
-                self.advance();
-                let ownership = match self.peek().kind {
-                    TokenKind::Own => {
-                        self.advance();
-                        Ownership::Own
-                    }
-                    TokenKind::View => {
-                        self.advance();
-                        Ownership::View
-                    }
-                    _ => Ownership::Copy,
-                };
-                let (name, nspan) = self.expect_ident()?;
-                reject_reserved_ident(&name, nspan)?;
-                let (explicit_ty, refinement) = if self.peek().kind == TokenKind::Colon {
+    fn parse_while(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let cond = self.parse_expr_no_struct()?;
+        let mut invariants = Vec::new();
+        let mut decreases = None;
+        loop {
+            match self.peek().kind {
+                TokenKind::Inv => {
                     self.advance();
-                    let (t, r) = self.parse_type_with_opt_refinement(true)?;
-                    (Some(t), r)
-                } else {
-                    (None, None)
-                };
-                self.expect(TokenKind::Eq)?;
-
-                // Emit dedicated `StmtKind::LetMatch` directly (no dummy zero-init).
-                if self.peek().kind == TokenKind::Match {
-                    let (scrutinee, arms, first_expr) = self.parse_match_expr_arms(|e| {
-                        let e_span = e.span;
-                        Stmt {
-                            kind: StmtKind::Expr(e),
-                            span: e_span,
-                        }
-                    })?;
-                    let ty = explicit_ty.unwrap_or_else(|| {
-                        first_expr
-                            .as_ref()
-                            .map_or(Type::Infer, |e| self.infer_expr_type(e))
-                    });
-                    let eff_own = if ty.is_linear() && ownership == Ownership::Copy {
-                        Ownership::Own
-                    } else {
-                        ownership
-                    };
-                    return Ok(vec![Stmt {
-                        kind: StmtKind::LetMatch {
-                            name,
-                            ownership: eff_own,
-                            ty,
-                            refinement,
-                            scrutinee,
-                            arms,
-                        },
-                        span,
-                    }]);
+                    invariants.push(self.parse_expr_no_struct()?);
                 }
-
-                let value = self.parse_expr()?;
-                let ty = explicit_ty.unwrap_or_else(|| self.infer_expr_type(&value));
-                let eff_own = if ty.is_linear() && ownership == Ownership::Copy {
-                    Ownership::Own
-                } else {
-                    ownership
-                };
-                Ok(vec![Stmt {
-                    kind: StmtKind::Let {
-                        name,
-                        ownership: eff_own,
-                        ty,
-                        refinement,
-                        value,
-                    },
-                    span,
-                }])
-            }
-            TokenKind::If => {
-                self.advance();
-                let cond = self.parse_expr_no_struct()?;
-                let then_body = self.parse_block()?;
-                let else_body = if self.peek().kind == TokenKind::Else {
+                TokenKind::Dec => {
                     self.advance();
-                    if self.peek().kind == TokenKind::If {
-                        let if_span = self.peek().span;
-                        self.enter_depth(if_span)?;
-                        let r = self.parse_stmts();
-                        self.leave_depth();
-                        r?
-                    } else {
-                        self.parse_block()?
-                    }
-                } else {
-                    Vec::new()
-                };
-                Ok(vec![Stmt {
-                    kind: StmtKind::If {
-                        cond,
-                        then_body,
-                        else_body,
-                    },
-                    span,
-                }])
-            }
-            TokenKind::Match => {
-                self.advance();
-                let scrutinee = self.parse_expr_no_struct()?;
-                self.expect(TokenKind::LBrace)?;
-                let mut arms = Vec::new();
-                while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
-                    let (pattern, binding) = self.parse_match_pattern()?;
-                    self.expect(TokenKind::FatArrow)?;
-                    let body = if self.peek().kind == TokenKind::LBrace {
-                        self.parse_block()?
-                    } else {
-                        self.enter_stmt_depth(span)?;
-                        let res = self.parse_stmts();
-                        self.leave_stmt_depth();
-                        let stmts = res?;
-                        self.eat_optional_semi();
-                        stmts
-                    };
-                    if self.peek().kind == TokenKind::Comma {
-                        self.advance();
-                    }
-                    arms.push(MatchArm {
-                        pattern,
-                        binding,
-                        body,
-                    });
+                    decreases = Some(self.parse_expr_no_struct()?);
                 }
-                self.expect(TokenKind::RBrace)?;
-                Ok(vec![Stmt {
-                    kind: StmtKind::Match { scrutinee, arms },
-                    span,
-                }])
-            }
-            TokenKind::While => {
-                self.advance();
-                let cond = self.parse_expr_no_struct()?;
-                let mut invariants = Vec::new();
-                let mut decreases = None;
-                loop {
-                    match self.peek().kind {
-                        TokenKind::Inv => {
-                            self.advance();
-                            invariants.push(self.parse_expr_no_struct()?);
-                        }
-                        TokenKind::Dec => {
-                            self.advance();
-                            decreases = Some(self.parse_expr_no_struct()?);
-                        }
-                        _ => break,
-                    }
-                }
-                let body = self.parse_block()?;
-                Ok(vec![Stmt {
-                    kind: StmtKind::While {
-                        cond,
-                        invariants,
-                        decreases,
-                        body,
-                    },
-                    span,
-                }])
-            }
-            TokenKind::For => {
-                self.advance();
-                let (var_name, var_span) = self.expect_ident()?;
-                reject_reserved_ident(&var_name, var_span)?;
-                self.expect(TokenKind::In)?;
-                let lo = self.parse_expr_no_struct()?;
-                let inclusive = match self.peek().kind {
-                    TokenKind::DotDot => {
-                        self.advance();
-                        false
-                    }
-                    TokenKind::DotDotEq => {
-                        self.advance();
-                        true
-                    }
-                    _ => {
-                        let t = self.peek();
-                        return Err(format!(
-                            "line {}:{}: expected '..' or '..=' in for loop range, found {:?}",
-                            t.span.line, t.span.col, t.kind
-                        ));
-                    }
-                };
-                let hi = self.parse_expr_no_struct()?;
-                let mut user_invs = Vec::new();
-                while self.peek().kind == TokenKind::Inv {
-                    self.advance();
-                    user_invs.push(self.parse_expr_no_struct()?);
-                }
-
-                let idx = self.desugar_counter;
-                self.desugar_counter += 1;
-                let mut body = self.parse_block()?;
-
-                let lo_var = format!("__for_lo_{}", idx);
-                let hi_var = format!("__for_hi_{}", idx);
-
-                let var_expr = Expr {
-                    kind: ExprKind::Var(var_name.clone()),
-                    span: var_span,
-                };
-                let lo_ref = Expr {
-                    kind: ExprKind::Var(lo_var.clone()),
-                    span,
-                };
-                let hi_ref = Expr {
-                    kind: ExprKind::Var(hi_var.clone()),
-                    span,
-                };
-
-                let mut invariants = vec![
-                    Expr {
-                        kind: ExprKind::BinOp(
-                            BinOp::Ge,
-                            Box::new(var_expr.clone()),
-                            Box::new(lo_ref.clone()),
-                        ),
-                        span,
-                    },
-                    Expr {
-                        kind: ExprKind::BinOp(
-                            BinOp::Le,
-                            Box::new(var_expr.clone()),
-                            Box::new(hi_ref.clone()),
-                        ),
-                        span,
-                    },
-                ];
-                invariants.extend(user_invs);
-
-                let decreases = Some(Expr {
-                    kind: ExprKind::BinOp(
-                        BinOp::Sub,
-                        Box::new(hi_ref.clone()),
-                        Box::new(var_expr.clone()),
-                    ),
-                    span,
-                });
-
-                let inc_stmt = Stmt {
-                    kind: StmtKind::Assign {
-                        name: var_name.clone(),
-                        value: Expr {
-                            kind: ExprKind::BinOp(
-                                BinOp::Add,
-                                Box::new(var_expr.clone()),
-                                Box::new(Expr {
-                                    kind: ExprKind::Int(1),
-                                    span,
-                                }),
-                            ),
-                            span,
-                        },
-                    },
-                    span,
-                };
-
-                let let_i = Stmt {
-                    kind: StmtKind::Let {
-                        name: var_name.clone(),
-                        ownership: Ownership::Copy,
-                        ty: Type::I64,
-                        refinement: None,
-                        value: lo_ref.clone(),
-                    },
-                    span: var_span,
-                };
-
-                let guard_cmp = if inclusive { BinOp::Le } else { BinOp::Lt };
-                let then_body = if inclusive {
-                    let mut prelude = Vec::with_capacity(3);
-                    let mut exit_cond = Expr {
-                        kind: ExprKind::BinOp(
-                            BinOp::Ge,
-                            Box::new(var_expr.clone()),
-                            Box::new(hi_ref.clone()),
-                        ),
-                        span,
-                    };
-                    let mut loop_invariants = invariants.clone();
-                    let mut loop_body = if !contains_direct_break(&body) {
-                        body
-                    } else {
-                        let broke_var = format!("__for_broke_{}", idx);
-                        let broke_ref = Expr {
-                            kind: ExprKind::Var(broke_var.clone()),
-                            span,
-                        };
-                        prelude.push(Stmt {
-                            kind: StmtKind::Let {
-                                name: broke_var.clone(),
-                                ownership: Ownership::Copy,
-                                ty: Type::Bool,
-                                refinement: None,
-                                value: Expr {
-                                    kind: ExprKind::Bool(false),
-                                    span,
-                                },
-                            },
-                            span,
-                        });
-                        exit_cond = Expr {
-                            kind: ExprKind::BinOp(
-                                BinOp::Or,
-                                Box::new(broke_ref.clone()),
-                                Box::new(exit_cond),
-                            ),
-                            span,
-                        };
-                        loop_invariants.insert(
-                            2,
-                            Expr {
-                                kind: ExprKind::UnOp(UnOp::Not, Box::new(broke_ref)),
-                                span,
-                            },
-                        );
-                        if contains_direct_break_in_expr(&body) || contains_let_match_break(&body) {
-                            one_shot_wrapper(
-                                rewrite_loop_break(&body, &broke_var),
-                                invariants,
-                                &var_name,
-                                idx,
-                                span,
-                            )
-                        } else {
-                            rewrite_statement_break(&body, &broke_var)
-                        }
-                    };
-                    loop_body.push(Stmt {
-                        kind: StmtKind::If {
-                            cond: exit_cond,
-                            then_body: vec![Stmt {
-                                kind: StmtKind::Break,
-                                span,
-                            }],
-                            else_body: Vec::new(),
-                        },
-                        span,
-                    });
-                    loop_body.push(inc_stmt);
-                    prelude.push(let_i);
-                    prelude.push(Stmt {
-                        kind: StmtKind::While {
-                            cond: Expr {
-                                kind: ExprKind::Bool(true),
-                                span,
-                            },
-                            invariants: loop_invariants,
-                            decreases,
-                            body: loop_body,
-                        },
-                        span,
-                    });
-                    prelude
-                } else {
-                    body.push(inc_stmt);
-                    let while_stmt = Stmt {
-                        kind: StmtKind::While {
-                            cond: Expr {
-                                kind: ExprKind::BinOp(
-                                    BinOp::Lt,
-                                    Box::new(var_expr),
-                                    Box::new(hi_ref.clone()),
-                                ),
-                                span,
-                            },
-                            invariants,
-                            decreases,
-                            body,
-                        },
-                        span,
-                    };
-                    vec![let_i, while_stmt]
-                };
-
-                let guard_if = Stmt {
-                    kind: StmtKind::If {
-                        cond: Expr {
-                            kind: ExprKind::BinOp(guard_cmp, Box::new(lo_ref), Box::new(hi_ref)),
-                            span,
-                        },
-                        then_body,
-                        else_body: Vec::new(),
-                    },
-                    span,
-                };
-
-                Ok(vec![
-                    Stmt {
-                        kind: StmtKind::Let {
-                            name: lo_var,
-                            ownership: Ownership::Copy,
-                            ty: Type::I64,
-                            refinement: None,
-                            value: lo,
-                        },
-                        span,
-                    },
-                    Stmt {
-                        kind: StmtKind::Let {
-                            name: hi_var,
-                            ownership: Ownership::Copy,
-                            ty: Type::I64,
-                            refinement: None,
-                            value: hi,
-                        },
-                        span,
-                    },
-                    guard_if,
-                ])
-            }
-            TokenKind::Break => {
-                self.advance();
-                Ok(vec![Stmt {
-                    kind: StmtKind::Break,
-                    span,
-                }])
-            }
-            TokenKind::Ret => {
-                self.advance();
-                // Desugar `ret match s { P => e1, _ => e2 }`
-                if self.peek().kind == TokenKind::Match {
-                    let (scrutinee, arms, _) = self.parse_match_expr_arms(|e| {
-                        let e_span = e.span;
-                        Stmt {
-                            kind: StmtKind::Return(e),
-                            span: e_span,
-                        }
-                    })?;
-                    return Ok(vec![Stmt {
-                        kind: StmtKind::Match { scrutinee, arms },
-                        span,
-                    }]);
-                }
-                let val = if self.peek().kind == TokenKind::RBrace
-                    || self.peek().kind == TokenKind::Comma
-                    || self.peek().kind == TokenKind::Semi
-                {
-                    Expr {
-                        kind: ExprKind::Unit,
-                        span,
-                    }
-                } else {
-                    self.parse_expr()?
-                };
-                Ok(vec![Stmt {
-                    kind: StmtKind::Return(val),
-                    span,
-                }])
-            }
-            TokenKind::Transition => {
-                self.advance();
-                let (var, _) = self.expect_ident()?;
-                self.expect(TokenKind::Arrow)?;
-                let (new_state, _) = self.expect_ident()?;
-                Ok(vec![Stmt {
-                    kind: StmtKind::Transition { var, new_state },
-                    span,
-                }])
-            }
-            TokenKind::Consume => {
-                self.advance();
-                let (var, _) = self.expect_ident()?;
-                Ok(vec![Stmt {
-                    kind: StmtKind::Consume { var },
-                    span,
-                }])
-            }
-            TokenKind::Ident(name) => {
-                reject_reserved_ident(&name, span)?;
-                if let Some(next) = self.peek_next().cloned() {
-                    if next.kind == TokenKind::Eq {
-                        self.advance();
-                        self.advance();
-                        let value = self.parse_expr()?;
-                        return Ok(vec![Stmt {
-                            kind: StmtKind::Assign { name, value },
-                            span,
-                        }]);
-                    }
-                    if next.kind == TokenKind::Dot {
-                        let saved = self.pos;
-                        self.advance(); // ident
-                        let mut fields = Vec::new();
-                        let mut ok = true;
-                        while self.peek().kind == TokenKind::Dot {
-                            self.advance(); // .
-                            match self.expect_ident() {
-                                Ok((field, _)) => fields.push(field),
-                                Err(_) => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if ok && !fields.is_empty() && self.peek().kind == TokenKind::Eq {
-                            self.advance(); // =
-                            let value = self.parse_expr()?;
-                            return Ok(vec![Stmt {
-                                kind: StmtKind::FieldAssign {
-                                    target: name,
-                                    fields,
-                                    value,
-                                },
-                                span,
-                            }]);
-                        }
-                        self.pos = saved;
-                    }
-                    if next.kind == TokenKind::LBracket {
-                        let saved = self.pos;
-                        self.advance();
-                        self.advance();
-                        if let Ok(idx) = self.parse_expr() {
-                            if self.peek().kind == TokenKind::RBracket {
-                                self.advance();
-                                if self.peek().kind == TokenKind::Eq {
-                                    self.advance();
-                                    let value = self.parse_expr()?;
-                                    return Ok(vec![Stmt {
-                                        kind: StmtKind::IndexAssign {
-                                            array: name,
-                                            index: idx,
-                                            value,
-                                        },
-                                        span,
-                                    }]);
-                                }
-                            }
-                        }
-                        self.pos = saved;
-                    }
-                }
-                let e = self.parse_expr()?;
-                Ok(vec![Stmt {
-                    kind: StmtKind::Expr(e),
-                    span,
-                }])
-            }
-            _ => {
-                let e = self.parse_expr()?;
-                Ok(vec![Stmt {
-                    kind: StmtKind::Expr(e),
-                    span,
-                }])
+                _ => break,
             }
         }
+        let body = self.parse_block()?;
+        Ok(vec![Stmt {
+            kind: StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            },
+            span,
+        }])
+    }
+
+    fn parse_for(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let (var_name, var_span) = self.expect_ident()?;
+        reject_reserved_ident(&var_name, var_span)?;
+        self.expect(TokenKind::In)?;
+        let lo = self.parse_expr_no_struct()?;
+        let inclusive = match self.peek().kind {
+            TokenKind::DotDot => {
+                self.advance();
+                false
+            }
+            TokenKind::DotDotEq => {
+                self.advance();
+                true
+            }
+            _ => {
+                let t = self.peek();
+                return Err(format!(
+                    "line {}:{}: expected '..' or '..=' in for loop range, found {:?}",
+                    t.span.line, t.span.col, t.kind
+                ));
+            }
+        };
+        let hi = self.parse_expr_no_struct()?;
+        let mut invariants = Vec::new();
+        while self.peek().kind == TokenKind::Inv {
+            self.advance();
+            invariants.push(self.parse_expr_no_struct()?);
+        }
+
+        let id = self.desugar_counter;
+        self.desugar_counter += 1;
+        let body = self.parse_block()?;
+        Ok(crate::for_loop::lower(ForLoop {
+            var: var_name,
+            var_span,
+            lo,
+            hi,
+            inclusive,
+            invariants,
+            body,
+            id,
+            enclosing: self.stmt_depth + 2,
+            span,
+        }))
+    }
+
+    fn parse_break(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        Ok(vec![Stmt {
+            kind: StmtKind::Break,
+            span,
+        }])
+    }
+
+    fn parse_return(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        // Desugar `ret match s { P => e1, _ => e2 }`
+        if self.peek().kind == TokenKind::Match {
+            let (scrutinee, arms, _) = self.parse_match_expr_arms(StmtKind::Return)?;
+            return Ok(vec![Stmt {
+                kind: StmtKind::Match { scrutinee, arms },
+                span,
+            }]);
+        }
+        let val = if self.peek().kind == TokenKind::RBrace
+            || self.peek().kind == TokenKind::Comma
+            || self.peek().kind == TokenKind::Semi
+        {
+            Expr {
+                kind: ExprKind::Unit,
+                span,
+            }
+        } else {
+            self.parse_expr()?
+        };
+        Ok(vec![Stmt {
+            kind: StmtKind::Return(val),
+            span,
+        }])
+    }
+
+    fn parse_transition(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let (var, _) = self.expect_ident()?;
+        self.expect(TokenKind::Arrow)?;
+        let (new_state, _) = self.expect_ident()?;
+        Ok(vec![Stmt {
+            kind: StmtKind::Transition { var, new_state },
+            span,
+        }])
+    }
+
+    fn parse_consume(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let (var, _) = self.expect_ident()?;
+        Ok(vec![Stmt {
+            kind: StmtKind::Consume { var },
+            span,
+        }])
+    }
+
+    fn parse_place_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        let TokenKind::Ident(name) = self.peek().kind.clone() else {
+            return self.parse_expr_stmt(span);
+        };
+        reject_reserved_ident(&name, span)?;
+        if let Some(next) = self.peek_next().cloned() {
+            if next.kind == TokenKind::Eq {
+                self.advance();
+                self.advance();
+                let value = self.parse_expr()?;
+                return Ok(vec![Stmt {
+                    kind: StmtKind::Assign { name, value },
+                    span,
+                }]);
+            }
+            if next.kind == TokenKind::Dot {
+                let saved = self.pos;
+                self.advance(); // ident
+                let mut fields = Vec::new();
+                let mut ok = true;
+                while self.peek().kind == TokenKind::Dot {
+                    self.advance(); // .
+                    match self.expect_ident() {
+                        Ok((field, _)) => fields.push(field),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !fields.is_empty() && self.peek().kind == TokenKind::Eq {
+                    self.advance(); // =
+                    let value = self.parse_expr()?;
+                    return Ok(vec![Stmt {
+                        kind: StmtKind::FieldAssign {
+                            target: name,
+                            fields,
+                            value,
+                        },
+                        span,
+                    }]);
+                }
+                self.pos = saved;
+            }
+            if next.kind == TokenKind::LBracket {
+                return self.parse_index_stmt(name, span);
+            }
+        }
+        self.parse_expr_stmt(span)
+    }
+
+    fn parse_expr_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        let e = self.parse_expr()?;
+        Ok(vec![Stmt {
+            kind: StmtKind::Expr(e),
+            span,
+        }])
+    }
+
+    #[inline(never)]
+    fn parse_index_stmt(&mut self, name: String, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let siblings = std::mem::take(&mut self.expr_height);
+        let bracket = self.advance().span;
+        let index = self.parse_expr_allow_struct()?;
+        self.expect(TokenKind::RBracket)?;
+        let kind = if self.peek().kind == TokenKind::Eq {
+            self.advance();
+            let value = self.parse_expr()?;
+            StmtKind::IndexAssign { array: name, index, value }
+        } else {
+            self.expr_height.has_child = true;
+            self.expr_height.extend(1, 1, bracket)?;
+            let base = Expr { kind: ExprKind::Var(name), span };
+            let place = Expr {
+                kind: ExprKind::Index(Box::new(base), Box::new(index)),
+                span: bracket,
+            };
+            let place = self.parse_postfix_tail(place, 1)?;
+            let left = self.parse_cast_tail(place)?;
+            let left = self.parse_binop_tail(left)?;
+            StmtKind::Expr(self.parse_implies_tail(left)?)
+        };
+        self.expr_height.merge(siblings);
+        Ok(vec![Stmt { kind, span }])
     }
 
     pub fn parse_expr(&mut self) -> Result<Expr, String> {
@@ -2748,7 +2783,11 @@ impl Parser {
     }
 
     fn parse_expr_inner(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_binop_prec(1)?;
+        let left = self.parse_binop()?;
+        self.parse_implies_tail(left)
+    }
+
+    fn parse_implies_tail(&mut self, mut left: Expr) -> Result<Expr, String> {
         if self.allow_implies {
             if self.peek().kind == TokenKind::FatArrow {
                 let span = self.advance().span;
@@ -2770,7 +2809,7 @@ impl Parser {
             } else if self.peek().kind == TokenKind::Iff {
                 let span = self.advance().span;
                 let height = std::mem::take(&mut self.expr_height);
-                let right = self.parse_binop_prec(1)?;
+                let right = self.parse_binop()?;
                 self.expr_height.binary(height, span)?;
                 left = Expr {
                     kind: ExprKind::BinOp(BinOp::Eq, Box::new(left), Box::new(right)),
@@ -2805,26 +2844,37 @@ impl Parser {
         }
     }
 
-    fn parse_binop_prec(&mut self, min_prec: u8) -> Result<Expr, String> {
-        let mut left = self.parse_cast()?;
-        while let Some((op, prec)) = self.peek_binop() {
-            if prec < min_prec {
-                break;
+    fn parse_binop(&mut self) -> Result<Expr, String> {
+        let left = self.parse_cast()?;
+        self.parse_binop_tail(left)
+    }
+
+    fn parse_binop_tail(&mut self, mut right: Expr) -> Result<Expr, String> {
+        let mut pending: Vec<PendingOp> = Vec::new();
+        loop {
+            let next = self.peek_binop();
+            let floor = next.map_or(0, |(_, prec)| prec);
+            while let Some(PendingOp { left, op, height, span, .. }) = pending.pop_if(|p| p.prec >= floor) {
+                self.expr_height.binary(height, span)?;
+                right = Expr {
+                    kind: ExprKind::BinOp(op, Box::new(left), Box::new(right)),
+                    span,
+                };
             }
+            let Some((op, prec)) = next else { return Ok(right) };
             let span = self.advance().span;
             let height = std::mem::take(&mut self.expr_height);
-            let right = self.parse_binop_prec(prec + 1)?;
-            self.expr_height.binary(height, span)?;
-            left = Expr {
-                kind: ExprKind::BinOp(op, Box::new(left), Box::new(right)),
-                span,
-            };
+            pending.push(PendingOp { left: right, op, prec, height, span });
+            right = self.parse_cast()?;
         }
-        Ok(left)
     }
 
     fn parse_cast(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_unary()?;
+        let expr = self.parse_unary()?;
+        self.parse_cast_tail(expr)
+    }
+
+    fn parse_cast_tail(&mut self, mut expr: Expr) -> Result<Expr, String> {
         let mut count = 0usize;
         while self.peek_contextual("as")
             && matches!(
@@ -2834,11 +2884,14 @@ impl Parser {
         {
             let span = self.advance().span;
             count += 1;
-            if self.depth + count > MAX_PARSE_DEPTH {
-                return Err(format!(
-                    "line {}:{}: cast chain depth exceeds maximum limit ({})",
-                    span.line, span.col, MAX_PARSE_DEPTH
-                ));
+            self.check_chain(count, "cast chain", span)?;
+            if matches!(&self.peek().kind, TokenKind::Ident(name) if self.is_opaque_type(name)) {
+                let (first, first_span) = self.expect_ident()?;
+                reject_reserved_ident(&first, first_span)?;
+                let target = self.finish_qualified_ident(first)?;
+                self.expr_height.extend(1, 1, span)?;
+                expr = Expr { kind: ExprKind::Cast(Box::new(expr), Type::Struct(target)), span };
+                continue;
             }
             let (ty, refinement) = self.parse_type_with_refinement()?;
             if refinement.is_some() || !(ty.is_numeric() || matches!(ty, Type::TypeParam(_))) {
@@ -2846,7 +2899,7 @@ impl Parser {
                     "line {}:{}: cast target must be an unrefined numeric type, found '{}'",
                     span.line,
                     span.col,
-                    ty.display()
+                    display_type(&ty)
                 ));
             }
             self.expr_height.extend(1, 1, span)?;
@@ -2859,76 +2912,53 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
-        let mut ops: Vec<(UnOp, Span)> = Vec::new();
-        loop {
-            match self.peek().kind {
-                TokenKind::Minus => {
-                    let span = self.advance().span;
-                    if self.peek().kind == TokenKind::IntMinMag {
-                        self.advance();
-                        let mut expr = Expr {
-                            kind: ExprKind::Int(i64::MIN),
-                            span,
-                        };
-                        self.expr_height.has_child = true;
-                        self.expr_height.extend(ops.len(), ops.len(), span)?;
-                        for (op, op_span) in ops.into_iter().rev() {
-                            expr = Expr {
-                                kind: ExprKind::UnOp(op, Box::new(expr)),
-                                span: op_span,
-                            };
-                        }
-                        return Ok(expr);
-                    }
-                    if self.depth + ops.len() >= MAX_PARSE_DEPTH {
-                        return Err(format!(
-                            "line {}:{}: unary operator nesting depth exceeds maximum limit ({})",
-                            span.line, span.col, MAX_PARSE_DEPTH
-                        ));
-                    }
-                    ops.push((UnOp::Neg, span));
-                }
-                TokenKind::Bang => {
-                    let span = self.advance().span;
-                    if self.depth + ops.len() >= MAX_PARSE_DEPTH {
-                        return Err(format!(
-                            "line {}:{}: unary operator nesting depth exceeds maximum limit ({})",
-                            span.line, span.col, MAX_PARSE_DEPTH
-                        ));
-                    }
-                    ops.push((UnOp::Not, span));
-                }
-                _ => break,
-            }
-        }
+        let mut ops = Vec::new();
+        let min = self.parse_unary_ops(&mut ops)?;
         let added = ops.len();
-        self.depth += added;
-        let res = self.parse_postfix();
-        self.depth -= added;
-        let mut expr = res?;
+        let expr = match min {
+            Some(span) => {
+                self.expr_height.has_child = true;
+                Expr { kind: ExprKind::Int(i64::MIN), span }
+            }
+            None => {
+                self.depth += added;
+                let res = self.parse_postfix();
+                self.depth -= added;
+                res?
+            }
+        };
         self.expr_height.extend(added, added, expr.span)?;
-        for (op, op_span) in ops.into_iter().rev() {
-            expr = Expr {
-                kind: ExprKind::UnOp(op, Box::new(expr)),
-                span: op_span,
+        Ok(apply_unary(ops, expr))
+    }
+
+    fn parse_unary_ops(&mut self, ops: &mut Vec<(UnOp, Span)>) -> Result<Option<Span>, String> {
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Minus => UnOp::Neg,
+                TokenKind::Bang => UnOp::Not,
+                _ => return Ok(None),
             };
+            let span = self.advance().span;
+            if op == UnOp::Neg && self.peek().kind == TokenKind::IntMinMag {
+                self.advance();
+                return Ok(Some(span));
+            }
+            self.check_chain(ops.len() + 1, "unary operator nesting", span)?;
+            ops.push((op, span));
         }
-        Ok(expr)
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_primary()?;
-        let mut count = 0usize;
+        let expr = self.parse_primary()?;
+        self.parse_postfix_tail(expr, 0)
+    }
+
+    fn parse_postfix_tail(&mut self, mut expr: Expr, mut count: usize) -> Result<Expr, String> {
         loop {
             if self.peek().kind == TokenKind::LBracket {
                 let span = self.advance().span;
                 count += 1;
-                if self.depth + count > MAX_PARSE_DEPTH {
-                    return Err(format!(
-                        "line {}:{}: postfix expression depth exceeds maximum limit ({})",
-                        span.line, span.col, MAX_PARSE_DEPTH
-                    ));
-                }
+                self.check_chain(count, "postfix expression", span)?;
                 self.enter_depth(span)?;
                 let idx_res = self.parse_expr_allow_struct();
                 self.leave_depth();
@@ -2941,12 +2971,7 @@ impl Parser {
             } else if self.peek().kind == TokenKind::Dot {
                 let span = self.advance().span;
                 count += 1;
-                if self.depth + count > MAX_PARSE_DEPTH {
-                    return Err(format!(
-                        "line {}:{}: postfix expression depth exceeds maximum limit ({})",
-                        span.line, span.col, MAX_PARSE_DEPTH
-                    ));
-                }
+                self.check_chain(count, "postfix expression", span)?;
                 let (field, _) = self.expect_member_ident()?;
                 let mut type_args = Vec::new();
                 if self.peek().kind == TokenKind::ColonColon
@@ -2978,12 +3003,7 @@ impl Parser {
             } else if self.peek().kind == TokenKind::Question {
                 let span = self.advance().span;
                 count += 1;
-                if self.depth + count > MAX_PARSE_DEPTH {
-                    return Err(format!(
-                        "line {}:{}: postfix expression depth exceeds maximum limit ({})",
-                        span.line, span.col, MAX_PARSE_DEPTH
-                    ));
-                }
+                self.check_chain(count, "postfix expression", span)?;
                 expr = Expr {
                     kind: ExprKind::Try(Box::new(expr)),
                     span,
@@ -3029,283 +3049,269 @@ impl Parser {
     fn parse_primary_inner(&mut self) -> Result<Expr, String> {
         let tok = self.advance();
         match tok.kind {
-            TokenKind::Int(n) => Ok(Expr {
-                kind: ExprKind::Int(n),
-                span: tok.span,
-            }),
-            TokenKind::IntMinMag => Err(format!(
-                "line {}:{}: integer literal 9223372036854775808 exceeds i64::MAX (only valid with unary '-')",
-                tok.span.line, tok.span.col
-            )),
-            TokenKind::True => Ok(Expr {
-                kind: ExprKind::Bool(true),
-                span: tok.span,
-            }),
-            TokenKind::False => Ok(Expr {
-                kind: ExprKind::Bool(false),
-                span: tok.span,
-            }),
-            TokenKind::Float(bits) => Ok(Expr {
-                kind: ExprKind::Float(bits),
-                span: tok.span,
-            }),
-            TokenKind::Str(s) => Ok(Expr {
-                kind: ExprKind::Str(s),
-                span: tok.span,
-            }),
-            TokenKind::LParen => {
-                if self.peek().kind == TokenKind::RParen {
-                    self.advance();
-                    return Ok(Expr {
-                        kind: ExprKind::Unit,
-                        span: tok.span,
-                    });
-                }
-                let inner = self.parse_expr_allow_struct()?;
-                self.expect(TokenKind::RParen)?;
-                Ok(inner)
-            }
-            TokenKind::LBracket => {
-                if self.peek().kind == TokenKind::RBracket {
-                    self.advance();
-                    return Ok(Expr {
-                        kind: ExprKind::ArrayLit(Vec::new()),
-                        span: tok.span,
-                    });
-                }
-                let first = self.parse_expr_allow_struct()?;
-                if self.peek().kind == TokenKind::Semi {
-                    self.advance();
-                    let len_tok = self.advance();
-                    let kind = match len_tok.kind {
-                        TokenKind::Int(v) if v >= 0 => {
-                            ExprKind::ArrayRepeat(Box::new(first), v as usize)
-                        }
-                        TokenKind::Ident(const_name) => {
-                            let full_name = self.finish_qualified_ident(const_name)?;
-                            if let Some(&v) = self.local_consts.get(&full_name) {
-                                if v < 0 {
-                                    return Err(format!(
-                                        "line {}:{}: negative array repeat length const '{}' = {}",
-                                        len_tok.span.line, len_tok.span.col, full_name, v
-                                    ));
-                                }
-                                ExprKind::ArrayRepeat(Box::new(first), v as usize)
-                            } else {
-                                ExprKind::ArrayRepeatConst(Box::new(first), full_name)
-                            }
-                        }
-                        _ => {
-                            return Err(format!(
-                                "line {}:{}: expected non-negative integer or const identifier in array repeat literal",
-                                len_tok.span.line, len_tok.span.col
-                            ));
-                        }
-                    };
-                    self.expect(TokenKind::RBracket)?;
-                    return Ok(Expr {
-                        kind,
-                        span: tok.span,
-                    });
-                }
-                let mut elems = vec![first];
-                while self.peek().kind == TokenKind::Comma {
-                    self.advance();
-                    if self.peek().kind == TokenKind::RBracket {
-                        break;
-                    }
-                    elems.push(self.parse_expr_allow_struct()?);
-                }
-                self.expect(TokenKind::RBracket)?;
-                Ok(Expr {
-                    kind: ExprKind::ArrayLit(elems),
-                    span: tok.span,
-                })
-            }
+            TokenKind::LParen => self.parse_paren(tok.span),
+            TokenKind::LBracket => self.parse_array_lit(tok.span),
             TokenKind::Dot => self.parse_contextual_variant(tok.span),
             TokenKind::If => self.parse_if_expr(tok.span),
             TokenKind::Match => self.parse_match_expr(tok.span),
-            TokenKind::New => {
-                let (first, _) = self.expect_ident()?;
-                let name = self.finish_qualified_ident(first)?;
-                self.expect(TokenKind::At)?;
-                let (state, _) = self.expect_ident()?;
-                Ok(Expr {
-                    kind: ExprKind::NewResource { name, state },
-                    span: tok.span,
-                })
+            TokenKind::New => self.parse_new_resource(tok.span),
+            TokenKind::Ident(name) => self.parse_path(name, tok.span),
+            _ => literal(tok),
+        }
+    }
+
+    fn parse_paren(&mut self, span: Span) -> Result<Expr, String> {
+        if self.peek().kind == TokenKind::RParen {
+            self.advance();
+            return Ok(Expr {
+                kind: ExprKind::Unit,
+                span,
+            });
+        }
+        let inner = self.parse_expr_allow_struct()?;
+        self.expect(TokenKind::RParen)?;
+        Ok(inner)
+    }
+
+    fn parse_array_lit(&mut self, span: Span) -> Result<Expr, String> {
+        if self.peek().kind == TokenKind::RBracket {
+            self.advance();
+            return Ok(Expr {
+                kind: ExprKind::ArrayLit(Vec::new()),
+                span,
+            });
+        }
+        let first = self.parse_expr_allow_struct()?;
+        if self.peek().kind == TokenKind::Semi {
+            self.advance();
+            let len_tok = self.advance();
+            let kind = match len_tok.kind {
+                TokenKind::Int(v) if v >= 0 => {
+                    ExprKind::ArrayRepeat(Box::new(first), v as usize)
+                }
+                TokenKind::Ident(const_name) => {
+                    let full_name = self.finish_qualified_ident(const_name)?;
+                    if let Some(&v) = self.local_consts.get(&full_name) {
+                        if v < 0 {
+                            return Err(format!(
+                                "line {}:{}: negative array repeat length const '{}' = {}",
+                                len_tok.span.line, len_tok.span.col, full_name, v
+                            ));
+                        }
+                        ExprKind::ArrayRepeat(Box::new(first), v as usize)
+                    } else {
+                        ExprKind::ArrayRepeatConst(Box::new(first), full_name)
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "line {}:{}: expected non-negative integer or const identifier in array repeat literal",
+                        len_tok.span.line, len_tok.span.col
+                    ));
+                }
+            };
+            self.expect(TokenKind::RBracket)?;
+            return Ok(Expr {
+                kind,
+                span,
+            });
+        }
+        let mut elems = vec![first];
+        while self.peek().kind == TokenKind::Comma {
+            self.advance();
+            if self.peek().kind == TokenKind::RBracket {
+                break;
             }
-            TokenKind::Ident(name) => {
-                reject_reserved_ident(&name, tok.span)?;
-                // Qualified path: `crate_name::func(args)`, `crate_name::MyStruct { ... }`,
-                // `EnumName::Variant`, `EnumName::Variant(payload)`, or `dep::EnumName::Variant(payload)`
-                let mut segments = vec![if name == "Self" {
-                    if let Some(ref self_ty) = self.self_ty {
-                        match self_ty {
-                            Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
-                                n.clone()
-                            }
-                            _ => name,
-                        }
-                    } else {
-                        name
+            elems.push(self.parse_expr_allow_struct()?);
+        }
+        self.expect(TokenKind::RBracket)?;
+        Ok(Expr {
+            kind: ExprKind::ArrayLit(elems),
+            span,
+        })
+    }
+
+    fn parse_new_resource(&mut self, span: Span) -> Result<Expr, String> {
+        let (first, _) = self.expect_ident()?;
+        let name = self.finish_qualified_ident(first)?;
+        self.expect(TokenKind::At)?;
+        let (state, _) = self.expect_ident()?;
+        Ok(Expr {
+            kind: ExprKind::NewResource { name, state },
+            span,
+        })
+    }
+
+    fn parse_path_head(&mut self, name: String) -> Result<(Vec<String>, Vec<Type>, usize), String> {
+        let mut segments = vec![if name == "Self" {
+            if let Some(ref self_ty) = self.self_ty {
+                match self_ty {
+                    Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
+                        n.clone()
                     }
+                    _ => name,
+                }
+            } else {
+                name
+            }
+        } else {
+            name
+        }];
+        let mut type_args = Vec::new();
+        let mut generic_at = 0;
+        loop {
+            if self.peek().kind == TokenKind::ColonColon {
+                self.advance();
+                if type_args.is_empty() && self.peek().kind == TokenKind::Lt {
+                    type_args = self.parse_type_args()?;
+                    generic_at = segments.len();
                 } else {
-                    name
-                }];
-                let mut type_args = Vec::new();
-                let mut generic_at = 0;
-                loop {
-                    if self.peek().kind == TokenKind::ColonColon {
-                        self.advance();
-                        if type_args.is_empty() && self.peek().kind == TokenKind::Lt {
-                            type_args = self.parse_type_args()?;
-                            generic_at = segments.len();
-                        } else {
-                            let (seg, sspan) = self.expect_member_ident()?;
-                            reject_reserved_ident(&seg, sspan)?;
-                            segments.push(seg);
-                        }
-                    } else if type_args.is_empty()
-                        && self.peek().kind == TokenKind::Lt
-                        && self.generic_args_ahead(&segments)
-                    {
-                        type_args = self.parse_type_args()?;
-                        generic_at = segments.len();
-                    } else {
-                        break;
-                    }
+                    let (seg, sspan) = self.expect_member_ident()?;
+                    reject_reserved_ident(&seg, sspan)?;
+                    segments.push(seg);
                 }
-                if !type_args.is_empty() {
-                    return self.finish_generic_path(segments, type_args, generic_at, tok.span);
-                }
-                if segments.len() > 1 {
-                    let full_path = segments.join("::");
-                    if self.peek().kind == TokenKind::LParen {
-                        let args = self.parse_call_args()?;
-                        if args.len() == 1 {
-                            let variant_seg = segments.last().unwrap();
-                            let type_seg = &segments[segments.len() - 2];
-                            let enum_path = segments[..segments.len() - 1].join("::");
-                            let is_known_enum = self.enum_names.contains(&enum_path);
-                            let looks_like_enum =
-                                starts_with_ascii_upper(type_seg) && starts_with_ascii_upper(variant_seg);
-                            if is_known_enum || looks_like_enum {
-                                let variant = segments.pop().unwrap();
-                                let enum_name = segments.join("::");
-                                let payload = args.into_iter().next().unwrap();
-                                return Ok(Expr {
-                                    kind: ExprKind::EnumVariant {
-                                        enum_name,
-                                        variant,
-                                        payload: Some(Box::new(payload)),
-                                        type_args,
-                                    },
-                                    span: tok.span,
-                                });
-                            }
-                        }
-                        return Ok(Expr {
-                            kind: ExprKind::Call {
-                                callee: full_path,
-                                args,
-                                type_args,
-                            },
-                            span: tok.span,
-                        });
-                    }
-                    if self.allow_struct_lit && self.peek().kind == TokenKind::LBrace {
-                        return self.parse_struct_lit(full_path, type_args, tok.span);
-                    }
+            } else if type_args.is_empty()
+                && self.peek().kind == TokenKind::Lt
+                && self.generic_args_ahead(&segments)
+            {
+                type_args = self.parse_type_args()?;
+                generic_at = segments.len();
+            } else {
+                break;
+            }
+        }
+        Ok((segments, type_args, generic_at))
+    }
+
+    fn parse_path(&mut self, name: String, span: Span) -> Result<Expr, String> {
+        reject_reserved_ident(&name, span)?;
+        let (mut segments, type_args, generic_at) = self.parse_path_head(name)?;
+        if !type_args.is_empty() {
+            return self.finish_generic_path(segments, type_args, generic_at, span);
+        }
+        if segments.len() > 1 {
+            return self.parse_qualified_path(segments, span);
+        }
+        let name = segments.remove(0);
+        if self.allow_struct_lit
+            && (self.struct_names.contains(&name) || self.opaque_names)
+            && self.peek().kind == TokenKind::LBrace
+        {
+            return self.parse_struct_lit(name, Vec::new(), span);
+        }
+        if self.peek().kind == TokenKind::Dot
+            && (is_builtin_ns(&name) || self.intrinsic_call_ahead(&name))
+        {
+            return self.parse_intrinsic_path(name, span);
+        }
+        if self.peek().kind == TokenKind::LParen {
+            let args = self.parse_call_args()?;
+            return Ok(Expr {
+                kind: ExprKind::Call {
+                    callee: name,
+                    args,
+                    type_args: Vec::new(),
+                },
+                span,
+            });
+        }
+        Ok(Expr {
+            kind: ExprKind::Var(name),
+            span,
+        })
+    }
+
+    fn parse_qualified_path(&mut self, mut segments: Vec<String>, span: Span) -> Result<Expr, String> {
+        let full_path = segments.join("::");
+        if self.peek().kind == TokenKind::LParen {
+            let args = self.parse_call_args()?;
+            if args.len() == 1 {
+                let variant_seg = segments.last().unwrap();
+                let type_seg = &segments[segments.len() - 2];
+                let enum_path = segments[..segments.len() - 1].join("::");
+                let is_known_enum = self.enum_names.contains(&enum_path);
+                let looks_like_enum =
+                    starts_with_ascii_upper(type_seg) && starts_with_ascii_upper(variant_seg);
+                if is_known_enum || looks_like_enum {
                     let variant = segments.pop().unwrap();
                     let enum_name = segments.join("::");
+                    let payload = args.into_iter().next().unwrap();
                     return Ok(Expr {
                         kind: ExprKind::EnumVariant {
                             enum_name,
                             variant,
-                            payload: None,
-                            type_args,
+                            payload: Some(Box::new(payload)),
+                            type_args: Vec::new(),
                         },
-                        span: tok.span,
+                        span,
                     });
                 }
-                let name = segments.remove(0);
-                // Struct literal `StructName { field: expr, ... }`
-                if self.allow_struct_lit
-                    && self.struct_names.contains(&name)
-                    && self.peek().kind == TokenKind::LBrace
-                {
-                    return self.parse_struct_lit(name, type_args, tok.span);
-                }
-                // Qualified intrinsic call `io.println(...)`, `os.syscall6(...)`, `mem.load_u8(...)`, etc.
-                if self.peek().kind == TokenKind::Dot
-                    && (is_builtin_ns(&name) || self.intrinsic_call_ahead(&name))
-                {
-                    let mut full = name;
-                    while self.peek().kind == TokenKind::Dot {
-                        self.advance();
-                        let (sub, _) = self.expect_ident()?;
-                        full.push('.');
-                        full.push_str(&sub);
-                    }
-                    if self.peek().kind == TokenKind::ColonColon {
-                        let sep = self.advance();
-                        if !full.starts_with("mem.") || self.peek().kind != TokenKind::Lt {
-                            return Err(format!(
-                                "line {}:{}: unexpected `::` after '{}' (type arguments are only accepted on `mem.*` intrinsics)",
-                                sep.span.line, sep.span.col, full
-                            ));
-                        }
-                        type_args = self.parse_type_args()?;
-                        if self.peek().kind != TokenKind::LParen {
-                            return Err(format!(
-                                "line {}:{}: type arguments on '{}' must be followed by `(`",
-                                sep.span.line, sep.span.col, full
-                            ));
-                        }
-                    }
-                    if self.peek().kind == TokenKind::LParen {
-                        let args = self.parse_call_args()?;
-                        return Ok(Expr {
-                            kind: ExprKind::Call {
-                                callee: full,
-                                args,
-                                type_args,
-                            },
-                            span: tok.span,
-                        });
-                    }
-                    return Ok(Expr {
-                        kind: ExprKind::Var(full),
-                        span: tok.span,
-                    });
-                }
-                // Function call `foo(args...)`
-                if self.peek().kind == TokenKind::LParen {
-                    let args = self.parse_call_args()?;
-                    return Ok(Expr {
-                        kind: ExprKind::Call {
-                            callee: name,
-                            args,
-                            type_args,
-                        },
-                        span: tok.span,
-                    });
-                }
-                Ok(Expr {
-                    kind: ExprKind::Var(name),
-                    span: tok.span,
-                })
             }
-            TokenKind::Ret => Ok(Expr {
-                kind: ExprKind::Var("ret".to_string()),
-                span: tok.span,
-            }),
-            other => Err(format!(
-                "line {}:{}: unexpected token {:?} in expression",
-                tok.span.line, tok.span.col, other
-            )),
+            return Ok(Expr {
+                kind: ExprKind::Call {
+                    callee: full_path,
+                    args,
+                    type_args: Vec::new(),
+                },
+                span,
+            });
         }
+        if self.allow_struct_lit && self.peek().kind == TokenKind::LBrace {
+            return self.parse_struct_lit(full_path, Vec::new(), span);
+        }
+        let variant = segments.pop().unwrap();
+        let enum_name = segments.join("::");
+        Ok(Expr {
+            kind: ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload: None,
+                type_args: Vec::new(),
+            },
+            span,
+        })
+    }
+
+    fn parse_intrinsic_path(&mut self, name: String, span: Span) -> Result<Expr, String> {
+        let mut type_args = Vec::new();
+        let mut full = name;
+        while self.peek().kind == TokenKind::Dot {
+            self.advance();
+            let (sub, _) = self.expect_ident()?;
+            full.push('.');
+            full.push_str(&sub);
+        }
+        if self.peek().kind == TokenKind::ColonColon {
+            let sep = self.advance();
+            if !full.starts_with("mem.") || self.peek().kind != TokenKind::Lt {
+                return Err(format!(
+                    "line {}:{}: unexpected `::` after '{}' (type arguments are only accepted on `mem.*` intrinsics)",
+                    sep.span.line, sep.span.col, full
+                ));
+            }
+            type_args = self.parse_type_args()?;
+            if self.peek().kind != TokenKind::LParen {
+                return Err(format!(
+                    "line {}:{}: type arguments on '{}' must be followed by `(`",
+                    sep.span.line, sep.span.col, full
+                ));
+            }
+        }
+        if self.peek().kind == TokenKind::LParen {
+            let args = self.parse_call_args()?;
+            return Ok(Expr {
+                kind: ExprKind::Call {
+                    callee: full,
+                    args,
+                    type_args,
+                },
+                span,
+            });
+        }
+        Ok(Expr {
+            kind: ExprKind::Var(full),
+            span,
+        })
     }
 
     #[inline(never)]
@@ -3365,13 +3371,7 @@ impl Parser {
     #[inline(never)]
     fn parse_match_expr(&mut self, span: Span) -> Result<Expr, String> {
         self.pos -= 1;
-        let (scrutinee, arms, _) = self.parse_match_expr_arms(|e| {
-            let e_span = e.span;
-            Stmt {
-                kind: StmtKind::Expr(e),
-                span: e_span,
-            }
-        })?;
+        let (scrutinee, arms, _) = self.parse_match_expr_arms(StmtKind::Expr)?;
         Ok(Expr {
             kind: ExprKind::MatchExpr {
                 scrutinee: Box::new(scrutinee),
@@ -3482,6 +3482,50 @@ impl Parser {
     }
 }
 
+fn apply_unary(ops: Vec<(UnOp, Span)>, expr: Expr) -> Expr {
+    ops.into_iter().rev().fold(expr, |x, (op, span)| Expr {
+        kind: ExprKind::UnOp(op, Box::new(x)),
+        span,
+    })
+}
+
+fn literal(tok: Token) -> Result<Expr, String> {
+    match tok.kind {
+        TokenKind::Int(n) => Ok(Expr {
+            kind: ExprKind::Int(n),
+            span: tok.span,
+        }),
+        TokenKind::IntMinMag => Err(format!(
+            "line {}:{}: integer literal 9223372036854775808 exceeds i64::MAX (only valid with unary '-')",
+            tok.span.line, tok.span.col
+        )),
+        TokenKind::True => Ok(Expr {
+            kind: ExprKind::Bool(true),
+            span: tok.span,
+        }),
+        TokenKind::False => Ok(Expr {
+            kind: ExprKind::Bool(false),
+            span: tok.span,
+        }),
+        TokenKind::Float(bits) => Ok(Expr {
+            kind: ExprKind::Float(bits),
+            span: tok.span,
+        }),
+        TokenKind::Str(s) => Ok(Expr {
+            kind: ExprKind::Str(s),
+            span: tok.span,
+        }),
+        TokenKind::Ret => Ok(Expr {
+            kind: ExprKind::Var("ret".to_string()),
+            span: tok.span,
+        }),
+        other => Err(format!(
+            "line {}:{}: unexpected token {:?} in expression",
+            tok.span.line, tok.span.col, other
+        )),
+    }
+}
+
 fn block_always_diverges(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match &s.kind {
@@ -3531,7 +3575,7 @@ fn promote_tail_value_stmt(stmts: &mut [Stmt]) {
                 && block_produces_value_or_diverges(else_body)
                 && (has_val(then_body) || has_val(else_body))
             {
-                let c = cond.clone();
+                let c = std::mem::replace(cond, Expr { kind: ExprKind::Unit, span });
                 let t = std::mem::take(then_body);
                 let e = std::mem::take(else_body);
                 last.kind = StmtKind::Expr(Expr {
@@ -3553,7 +3597,7 @@ fn promote_tail_value_stmt(stmts: &mut [Stmt]) {
                 && arms.iter().all(|a| block_produces_value_or_diverges(&a.body))
                 && arms.iter().any(|a| has_val(&a.body))
             {
-                let s = scrutinee.clone();
+                let s = std::mem::replace(scrutinee, Expr { kind: ExprKind::Unit, span });
                 let a = std::mem::take(arms);
                 last.kind = StmtKind::Expr(Expr {
                     kind: ExprKind::MatchExpr {
@@ -3566,589 +3610,6 @@ fn promote_tail_value_stmt(stmts: &mut [Stmt]) {
         }
         _ => {}
     }
-}
-
-fn contains_let_match_break(stmts: &[Stmt]) -> bool {
-    for s in stmts {
-        match &s.kind {
-            StmtKind::LetMatch { arms, .. } => {
-                if arms.iter().any(|a| contains_direct_break(&a.body)) {
-                    return true;
-                }
-            }
-            StmtKind::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                if contains_let_match_break(then_body) || contains_let_match_break(else_body) {
-                    return true;
-                }
-            }
-            StmtKind::Match { arms, .. } => {
-                if arms.iter().any(|a| contains_let_match_break(&a.body)) {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-fn contains_direct_break_expr(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::IfExpr {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            contains_direct_break_expr(cond)
-                || contains_direct_break(then_body)
-                || contains_direct_break(else_body)
-        }
-        ExprKind::MatchExpr { scrutinee, arms } => {
-            contains_direct_break_expr(scrutinee)
-                || arms.iter().any(|a| contains_direct_break(&a.body))
-        }
-        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
-            contains_direct_break_expr(l) || contains_direct_break_expr(r)
-        }
-        ExprKind::UnOp(_, x)
-        | ExprKind::Cast(x, _)
-        | ExprKind::FieldAccess(x, _)
-        | ExprKind::Try(x)
-        | ExprKind::ArrayRepeat(x, _)
-        | ExprKind::ArrayRepeatConst(x, _) => contains_direct_break_expr(x),
-        ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => {
-            args.iter().any(contains_direct_break_expr)
-        }
-        ExprKind::MethodCall { receiver, args, .. } => {
-            contains_direct_break_expr(receiver) || args.iter().any(contains_direct_break_expr)
-        }
-        ExprKind::StructLit { fields, .. } => {
-            fields.iter().any(|(_, v)| contains_direct_break_expr(v))
-        }
-        ExprKind::EnumVariant { payload, .. } => {
-            payload.as_deref().is_some_and(contains_direct_break_expr)
-        }
-        _ => false,
-    }
-}
-
-fn contains_direct_break_in_expr(stmts: &[Stmt]) -> bool {
-    for s in stmts {
-        match &s.kind {
-            StmtKind::Let { value, .. }
-            | StmtKind::Assign { value, .. }
-            | StmtKind::FieldAssign { value, .. }
-            | StmtKind::Return(value)
-            | StmtKind::Expr(value) => {
-                if contains_direct_break_expr(value) {
-                    return true;
-                }
-            }
-            StmtKind::IndexAssign { index, value, .. } => {
-                if contains_direct_break_expr(index) || contains_direct_break_expr(value) {
-                    return true;
-                }
-            }
-            StmtKind::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                if contains_direct_break_expr(cond)
-                    || contains_direct_break_in_expr(then_body)
-                    || contains_direct_break_in_expr(else_body)
-                {
-                    return true;
-                }
-            }
-            StmtKind::Match { scrutinee, arms } | StmtKind::LetMatch { scrutinee, arms, .. } => {
-                if contains_direct_break_expr(scrutinee)
-                    || arms.iter().any(|a| contains_direct_break_in_expr(&a.body))
-                {
-                    return true;
-                }
-            }
-            StmtKind::While { .. }
-            | StmtKind::Break
-            | StmtKind::Transition { .. }
-            | StmtKind::Consume { .. } => {}
-        }
-    }
-    false
-}
-
-fn contains_direct_break(stmts: &[Stmt]) -> bool {
-    for s in stmts {
-        match &s.kind {
-            StmtKind::Break => return true,
-            StmtKind::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                if contains_direct_break_expr(cond)
-                    || contains_direct_break(then_body)
-                    || contains_direct_break(else_body)
-                {
-                    return true;
-                }
-            }
-            StmtKind::Match { scrutinee, arms } | StmtKind::LetMatch { scrutinee, arms, .. } => {
-                if contains_direct_break_expr(scrutinee)
-                    || arms.iter().any(|a| contains_direct_break(&a.body))
-                {
-                    return true;
-                }
-            }
-            StmtKind::Let { value, .. }
-            | StmtKind::Assign { value, .. }
-            | StmtKind::FieldAssign { value, .. }
-            | StmtKind::Return(value)
-            | StmtKind::Expr(value) => {
-                if contains_direct_break_expr(value) {
-                    return true;
-                }
-            }
-            StmtKind::IndexAssign { index, value, .. } => {
-                if contains_direct_break_expr(index) || contains_direct_break_expr(value) {
-                    return true;
-                }
-            }
-            StmtKind::While { .. } => {}
-            StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
-        }
-    }
-    false
-}
-
-fn rewrite_loop_break_expr(e: &Expr, broke_var: &str) -> Expr {
-    let kind = match &e.kind {
-        ExprKind::IfExpr {
-            cond,
-            then_body,
-            else_body,
-        } => ExprKind::IfExpr {
-            cond: Box::new(rewrite_loop_break_expr(cond, broke_var)),
-            then_body: rewrite_loop_break(then_body, broke_var),
-            else_body: rewrite_loop_break(else_body, broke_var),
-        },
-        ExprKind::MatchExpr { scrutinee, arms } => ExprKind::MatchExpr {
-            scrutinee: Box::new(rewrite_loop_break_expr(scrutinee, broke_var)),
-            arms: arms
-                .iter()
-                .map(|arm| MatchArm {
-                    pattern: arm.pattern.clone(),
-                    binding: arm.binding.clone(),
-                    body: rewrite_loop_break(&arm.body, broke_var),
-                })
-                .collect(),
-        },
-        ExprKind::BinOp(op, l, r) => ExprKind::BinOp(
-            *op,
-            Box::new(rewrite_loop_break_expr(l, broke_var)),
-            Box::new(rewrite_loop_break_expr(r, broke_var)),
-        ),
-        ExprKind::UnOp(op, x) => {
-            ExprKind::UnOp(*op, Box::new(rewrite_loop_break_expr(x, broke_var)))
-        }
-        ExprKind::Cast(x, ty) => {
-            ExprKind::Cast(Box::new(rewrite_loop_break_expr(x, broke_var)), ty.clone())
-        }
-        ExprKind::Index(l, r) => ExprKind::Index(
-            Box::new(rewrite_loop_break_expr(l, broke_var)),
-            Box::new(rewrite_loop_break_expr(r, broke_var)),
-        ),
-        ExprKind::FieldAccess(x, f) => {
-            ExprKind::FieldAccess(Box::new(rewrite_loop_break_expr(x, broke_var)), f.clone())
-        }
-        ExprKind::Try(x) => ExprKind::Try(Box::new(rewrite_loop_break_expr(x, broke_var))),
-        ExprKind::ArrayLit(es) => {
-            ExprKind::ArrayLit(es.iter().map(|x| rewrite_loop_break_expr(x, broke_var)).collect())
-        }
-        ExprKind::ArrayRepeat(x, n) => {
-            ExprKind::ArrayRepeat(Box::new(rewrite_loop_break_expr(x, broke_var)), *n)
-        }
-        ExprKind::ArrayRepeatConst(x, c) => ExprKind::ArrayRepeatConst(
-            Box::new(rewrite_loop_break_expr(x, broke_var)),
-            c.clone(),
-        ),
-        ExprKind::Call {
-            callee,
-            args,
-            type_args,
-        } => ExprKind::Call {
-            callee: callee.clone(),
-            args: args
-                .iter()
-                .map(|x| rewrite_loop_break_expr(x, broke_var))
-                .collect(),
-            type_args: type_args.clone(),
-        },
-        ExprKind::MethodCall {
-            receiver,
-            method,
-            args,
-            type_args,
-        } => ExprKind::MethodCall {
-            receiver: Box::new(rewrite_loop_break_expr(receiver, broke_var)),
-            method: method.clone(),
-            args: args
-                .iter()
-                .map(|x| rewrite_loop_break_expr(x, broke_var))
-                .collect(),
-            type_args: type_args.clone(),
-        },
-        ExprKind::StructLit {
-            name,
-            fields,
-            type_args,
-        } => ExprKind::StructLit {
-            name: name.clone(),
-            fields: fields
-                .iter()
-                .map(|(k, v)| (k.clone(), rewrite_loop_break_expr(v, broke_var)))
-                .collect(),
-            type_args: type_args.clone(),
-        },
-        ExprKind::EnumVariant {
-            enum_name,
-            variant,
-            payload,
-            type_args,
-        } => ExprKind::EnumVariant {
-            enum_name: enum_name.clone(),
-            variant: variant.clone(),
-            payload: payload
-                .as_ref()
-                .map(|p| Box::new(rewrite_loop_break_expr(p, broke_var))),
-            type_args: type_args.clone(),
-        },
-        other => other.clone(),
-    };
-    Expr { kind, span: e.span }
-}
-
-fn one_shot_wrapper(
-    body: Vec<Stmt>,
-    loop_invariants: Vec<Expr>,
-    var_name: &str,
-    idx: usize,
-    span: Span,
-) -> Vec<Stmt> {
-    let peel_var = format!("__for_peel_{}", idx);
-    let peel_ref = Expr {
-        kind: ExprKind::Var(peel_var.clone()),
-        span,
-    };
-    let int = |n: i64| Expr {
-        kind: ExprKind::Int(n),
-        span,
-    };
-    let peel_cmp = |op: BinOp, n: i64| Expr {
-        kind: ExprKind::BinOp(op, Box::new(peel_ref.clone()), Box::new(int(n))),
-        span,
-    };
-    let mut invariants = vec![peel_cmp(BinOp::Ge, 0), peel_cmp(BinOp::Le, 1)];
-    let peel_is_zero = peel_cmp(BinOp::Eq, 0);
-    for inv in loop_invariants {
-        let mut conjuncts = Vec::new();
-        split_and_conjuncts(inv, &mut conjuncts);
-        for c in conjuncts {
-            if expr_mentions_ident(&c, var_name) {
-                let c_span = c.span;
-                invariants.push(Expr {
-                    kind: ExprKind::BinOp(BinOp::Or, Box::new(peel_is_zero.clone()), Box::new(c)),
-                    span: c_span,
-                });
-            } else {
-                invariants.push(c);
-            }
-        }
-    }
-    let mut wrapped = Vec::with_capacity(1 + body.len());
-    wrapped.push(Stmt {
-        kind: StmtKind::Assign {
-            name: peel_var.clone(),
-            value: int(0),
-        },
-        span,
-    });
-    wrapped.extend(body);
-    vec![
-        Stmt {
-            kind: StmtKind::Let {
-                name: peel_var,
-                ownership: Ownership::Copy,
-                ty: Type::I64,
-                refinement: None,
-                value: int(1),
-            },
-            span,
-        },
-        Stmt {
-            kind: StmtKind::While {
-                cond: peel_cmp(BinOp::Gt, 0),
-                invariants,
-                decreases: Some(peel_ref.clone()),
-                body: wrapped,
-            },
-            span,
-        },
-    ]
-}
-
-fn rewrite_loop_break(stmts: &[Stmt], broke_var: &str) -> Vec<Stmt> {
-    let mut out = Vec::with_capacity(stmts.len());
-    for s in stmts {
-        match &s.kind {
-            StmtKind::Break => {
-                out.push(Stmt {
-                    kind: StmtKind::Assign {
-                        name: broke_var.to_string(),
-                        value: Expr {
-                            kind: ExprKind::Bool(true),
-                            span: s.span,
-                        },
-                    },
-                    span: s.span,
-                });
-                out.push(s.clone());
-            }
-            StmtKind::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                out.push(Stmt {
-                    kind: StmtKind::If {
-                        cond: rewrite_loop_break_expr(cond, broke_var),
-                        then_body: rewrite_loop_break(then_body, broke_var),
-                        else_body: rewrite_loop_break(else_body, broke_var),
-                    },
-                    span: s.span,
-                });
-            }
-            StmtKind::Match { scrutinee, arms } => {
-                let new_arms = arms
-                    .iter()
-                    .map(|arm| MatchArm {
-                        pattern: arm.pattern.clone(),
-                        binding: arm.binding.clone(),
-                        body: rewrite_loop_break(&arm.body, broke_var),
-                    })
-                    .collect();
-                out.push(Stmt {
-                    kind: StmtKind::Match {
-                        scrutinee: rewrite_loop_break_expr(scrutinee, broke_var),
-                        arms: new_arms,
-                    },
-                    span: s.span,
-                });
-            }
-            StmtKind::LetMatch {
-                name,
-                ownership,
-                ty,
-                refinement,
-                scrutinee,
-                arms,
-            } => {
-                let new_arms = arms
-                    .iter()
-                    .map(|arm| MatchArm {
-                        pattern: arm.pattern.clone(),
-                        binding: arm.binding.clone(),
-                        body: rewrite_loop_break(&arm.body, broke_var),
-                    })
-                    .collect();
-                out.push(Stmt {
-                    kind: StmtKind::LetMatch {
-                        name: name.clone(),
-                        ownership: *ownership,
-                        ty: ty.clone(),
-                        refinement: refinement.clone(),
-                        scrutinee: rewrite_loop_break_expr(scrutinee, broke_var),
-                        arms: new_arms,
-                    },
-                    span: s.span,
-                });
-            }
-            StmtKind::Let {
-                name,
-                ownership,
-                ty,
-                refinement,
-                value,
-            } => {
-                out.push(Stmt {
-                    kind: StmtKind::Let {
-                        name: name.clone(),
-                        ownership: *ownership,
-                        ty: ty.clone(),
-                        refinement: refinement.clone(),
-                        value: rewrite_loop_break_expr(value, broke_var),
-                    },
-                    span: s.span,
-                });
-            }
-            StmtKind::Assign { name, value } => {
-                out.push(Stmt {
-                    kind: StmtKind::Assign {
-                        name: name.clone(),
-                        value: rewrite_loop_break_expr(value, broke_var),
-                    },
-                    span: s.span,
-                });
-            }
-            StmtKind::FieldAssign {
-                target,
-                fields,
-                value,
-            } => {
-                out.push(Stmt {
-                    kind: StmtKind::FieldAssign {
-                        target: target.clone(),
-                        fields: fields.clone(),
-                        value: rewrite_loop_break_expr(value, broke_var),
-                    },
-                    span: s.span,
-                });
-            }
-            StmtKind::IndexAssign {
-                array,
-                index,
-                value,
-            } => {
-                out.push(Stmt {
-                    kind: StmtKind::IndexAssign {
-                        array: array.clone(),
-                        index: rewrite_loop_break_expr(index, broke_var),
-                        value: rewrite_loop_break_expr(value, broke_var),
-                    },
-                    span: s.span,
-                });
-            }
-            StmtKind::Return(value) => {
-                out.push(Stmt {
-                    kind: StmtKind::Return(rewrite_loop_break_expr(value, broke_var)),
-                    span: s.span,
-                });
-            }
-            StmtKind::Expr(value) => {
-                out.push(Stmt {
-                    kind: StmtKind::Expr(rewrite_loop_break_expr(value, broke_var)),
-                    span: s.span,
-                });
-            }
-            StmtKind::While { .. } => out.push(s.clone()),
-            StmtKind::Transition { .. } | StmtKind::Consume { .. } => out.push(s.clone()),
-        }
-    }
-    out
-}
-
-fn rewrite_statement_break(stmts: &[Stmt], broke_var: &str) -> Vec<Stmt> {
-    let mut out = Vec::new();
-    for (idx, s) in stmts.iter().enumerate() {
-        match &s.kind {
-            StmtKind::Break => {
-                out.push(Stmt {
-                    kind: StmtKind::Assign {
-                        name: broke_var.to_string(),
-                        value: Expr {
-                            kind: ExprKind::Bool(true),
-                            span: s.span,
-                        },
-                    },
-                    span: s.span,
-                });
-                break;
-            }
-            StmtKind::If {
-                cond,
-                then_body,
-                else_body,
-            } if contains_direct_break(then_body) || contains_direct_break(else_body) => {
-                out.push(Stmt {
-                    kind: StmtKind::If {
-                        cond: cond.clone(),
-                        then_body: rewrite_statement_break(then_body, broke_var),
-                        else_body: rewrite_statement_break(else_body, broke_var),
-                    },
-                    span: s.span,
-                });
-                let rest = &stmts[idx + 1..];
-                if !rest.is_empty() {
-                    let rest_span = rest[0].span;
-                    out.push(Stmt {
-                        kind: StmtKind::If {
-                            cond: Expr {
-                                kind: ExprKind::UnOp(
-                                    UnOp::Not,
-                                    Box::new(Expr {
-                                        kind: ExprKind::Var(broke_var.to_string()),
-                                        span: rest_span,
-                                    }),
-                                ),
-                                span: rest_span,
-                            },
-                            then_body: rewrite_statement_break(rest, broke_var),
-                            else_body: Vec::new(),
-                        },
-                        span: rest_span,
-                    });
-                }
-                break;
-            }
-            StmtKind::Match { scrutinee, arms }
-                if arms.iter().any(|a| contains_direct_break(&a.body)) =>
-            {
-                let new_arms = arms
-                    .iter()
-                    .map(|arm| MatchArm {
-                        pattern: arm.pattern.clone(),
-                        binding: arm.binding.clone(),
-                        body: rewrite_statement_break(&arm.body, broke_var),
-                    })
-                    .collect();
-                out.push(Stmt {
-                    kind: StmtKind::Match {
-                        scrutinee: scrutinee.clone(),
-                        arms: new_arms,
-                    },
-                    span: s.span,
-                });
-                let rest = &stmts[idx + 1..];
-                if !rest.is_empty() {
-                    let rest_span = rest[0].span;
-                    out.push(Stmt {
-                        kind: StmtKind::If {
-                            cond: Expr {
-                                kind: ExprKind::UnOp(
-                                    UnOp::Not,
-                                    Box::new(Expr {
-                                        kind: ExprKind::Var(broke_var.to_string()),
-                                        span: rest_span,
-                                    }),
-                                ),
-                                span: rest_span,
-                            },
-                            then_body: rewrite_statement_break(rest, broke_var),
-                            else_body: Vec::new(),
-                        },
-                        span: rest_span,
-                    });
-                }
-                break;
-            }
-            _ => out.push(s.clone()),
-        }
-    }
-    out
 }
 
 fn scan_generic_decls(tokens: &[Token]) -> (HashSet<String>, HashSet<String>) {
@@ -4166,13 +3627,48 @@ fn scan_generic_decls(tokens: &[Token]) -> (HashSet<String>, HashSet<String>) {
     (types, fns)
 }
 
-fn has_named_array(ty: &Type) -> bool {
-    match ty {
-        Type::NamedArray(..) => true,
-        Type::Array(e, _) | Type::Slice(e) => has_named_array(e),
-        Type::Generic { args, .. } => args.iter().any(has_named_array),
-        _ => false,
+fn length_const(value: &ExprKind) -> Option<i64> {
+    match value {
+        ExprKind::Int(n) => Some(*n),
+        ExprKind::Cast(inner, _) => length_const(&inner.kind),
+        _ => None,
     }
+}
+
+fn check_type_size(ty: &Type, name: &str, span: Span) -> Result<(), String> {
+    let mut nodes = 0usize;
+    let mut stack = vec![(ty, 1usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        nodes += 1;
+        let (what, limit) = if depth > MAX_EXPR_HEIGHT {
+            ("nesting depth", MAX_EXPR_HEIGHT)
+        } else if nodes > MAX_TYPE_NODES {
+            ("expanded size", MAX_TYPE_NODES)
+        } else {
+            match cur {
+                Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => stack.push((e, depth + 1)),
+                Type::Generic { args, .. } => stack.extend(args.iter().map(|a| (a, depth + 1))),
+                _ => {}
+            }
+            continue;
+        };
+        return Err(format!(
+            "line {}:{}: {} of type alias '{}' exceeds maximum limit ({})",
+            span.line, span.col, what, name, limit
+        ));
+    }
+    Ok(())
+}
+
+fn has_named_array(ty: &Type) -> bool {
+    let mut stack = vec![ty];
+    while let Some(cur) = stack.pop() {
+        if matches!(cur, Type::NamedArray(..)) {
+            return true;
+        }
+        stack.extend(type_children(cur));
+    }
+    false
 }
 
 fn starts_with_ascii_upper(s: &str) -> bool {
@@ -4187,53 +3683,34 @@ fn is_builtin_ns(name: &str) -> bool {
 }
 
 fn mangle_ty_arg(ty: &Type) -> String {
-    match ty {
-        Type::Struct(n) | Type::Enum(n) => n.replace("::", "__"),
-        Type::Generic { name, args } => {
-            let parts: Vec<String> = args
-                .iter()
-                .map(|a| {
-                    let s = mangle_ty_arg(a);
-                    format!("{}t{}", s.len(), s)
-                })
-                .collect();
-            format!("{}__g_{}", name.replace("::", "__"), parts.join("_"))
+    fold_type(ty, |ty, children: Vec<String>| {
+        let parts: Vec<String> = children.iter().map(|s| format!("{}t{}", s.len(), s)).collect();
+        let parts = parts.join("_");
+        match ty {
+            Type::Struct(n) | Type::Enum(n) => n.replace("::", "__"),
+            Type::Generic { name, .. } => format!("{}__g_{}", name.replace("::", "__"), parts),
+            Type::Slice(_) => format!("Slice__{parts}"),
+            Type::Array(_, n) => format!("Arr{n}__{parts}"),
+            Type::NamedArray(_, n) => format!("Arr{}__{parts}", n.replace("::", "__")),
+            Type::Resource { name, state } => format!("{}_{}", name.replace("::", "__"), state),
+            Type::TypeParam(p) => p.clone(),
+            other => other.display(),
         }
-        Type::Slice(e) => {
-            let s = mangle_ty_arg(e);
-            format!("Slice__{}t{}", s.len(), s)
-        }
-        Type::Array(e, n) => {
-            let s = mangle_ty_arg(e);
-            format!("Arr{}__{}t{}", n, s.len(), s)
-        }
-        Type::NamedArray(e, n) => {
-            let s = mangle_ty_arg(e);
-            format!("Arr{}__{}t{}", n.replace("::", "__"), s.len(), s)
-        }
-        Type::Resource { name, state } => format!("{}_{}", name.replace("::", "__"), state),
-        Type::TypeParam(p) => p.clone(),
-        other => other.display(),
-    }
+    })
 }
 
 fn reject_reserved_ident(name: &str, span: Span) -> Result<(), String> {
-    if name.starts_with("__iface")
-        || name.starts_with("__for_lo_")
-        || name.starts_with("__for_hi_")
-        || name.starts_with("__for_broke_")
-        || name.starts_with("__for_peel_")
-        || name.contains("__i_")
-        || name.contains("__m_")
-        || name.contains("__a_")
-        || name.contains("__g_")
-    {
-        return Err(format!(
-            "line {}:{}: identifier '{}' uses reserved compiler mangling marker (`__iface`/`__i_`/`__m_`/`__a_`/`__g_`)",
-            span.line, span.col, name
-        ));
-    }
-    Ok(())
+    let rule = if name.starts_with("__") {
+        "starts with `__`, which is reserved for compiler-generated names"
+    } else if ["__i_", "__m_", "__a_", "__g_"].iter().any(|marker| name.contains(marker)) {
+        "uses reserved compiler mangling marker (`__i_`/`__m_`/`__a_`/`__g_`)"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "line {}:{}: E_RESERVED_IDENT: identifier '{}' {}",
+        span.line, span.col, name, rule
+    ))
 }
 
 fn args_are_distinct_tps(args: &[Type], impl_tps: &[String]) -> bool {
@@ -4291,7 +3768,54 @@ fn folded_float(v: f64, ty: &Type) -> Option<ExprKind> {
     value.is_finite().then(|| ExprKind::Float(value.to_bits()))
 }
 
-fn eval_const_binary(op: BinOp, l: ExprKind, r: ExprKind, want: &Type) -> Option<ExprKind> {
+struct Folded {
+    value: ExprKind,
+    float: Option<Type>,
+}
+
+fn eval_float_binary(op: BinOp, a: f64, b: f64, ty: &Type) -> Option<ExprKind> {
+    let arith = |wide: fn(f64, f64) -> f64, narrow: fn(f32, f32) -> f32| {
+        let value = if *ty == Type::F32 {
+            f64::from(narrow(a as f32, b as f32))
+        } else {
+            wide(a, b)
+        };
+        folded_float(value, ty)
+    };
+    match op {
+        BinOp::Add => arith(|a, b| a + b, |a, b| a + b),
+        BinOp::Sub => arith(|a, b| a - b, |a, b| a - b),
+        BinOp::Mul => arith(|a, b| a * b, |a, b| a * b),
+        BinOp::Div if b != 0.0 => arith(|a, b| a / b, |a, b| a / b),
+        BinOp::Eq => Some(ExprKind::Bool(a == b)),
+        BinOp::Ne => Some(ExprKind::Bool(a != b)),
+        BinOp::Lt => Some(ExprKind::Bool(a < b)),
+        BinOp::Le => Some(ExprKind::Bool(a <= b)),
+        BinOp::Gt => Some(ExprKind::Bool(a > b)),
+        BinOp::Ge => Some(ExprKind::Bool(a >= b)),
+        _ => None,
+    }
+}
+
+fn eval_const_binary(op: BinOp, l: Folded, r: Folded) -> Option<Folded> {
+    let ty = match (l.float, r.float) {
+        (Some(a), Some(b)) => Some(if a == b { a } else { Type::F64 }),
+        (a, b) => a.or(b),
+    };
+    if let (ExprKind::Float(a), ExprKind::Float(b)) = (&l.value, &r.value) {
+        let common = ty.clone().unwrap_or(Type::F64);
+        let operand = |bits: u64| match folded_float(f64::from_bits(bits), &common)? {
+            ExprKind::Float(bits) => Some(f64::from_bits(bits)),
+            _ => None,
+        };
+        let value = eval_float_binary(op, operand(*a)?, operand(*b)?, &common)?;
+        return Some(Folded { value, float: ty });
+    }
+    let value = eval_exact_binary(op, l.value, r.value)?;
+    Some(Folded { value, float: None })
+}
+
+fn eval_exact_binary(op: BinOp, l: ExprKind, r: ExprKind) -> Option<ExprKind> {
     match (l, r) {
         (ExprKind::Int(lv), ExprKind::Int(rv)) => match op {
             BinOp::Add => lv.checked_add(rv).map(ExprKind::Int),
@@ -4323,63 +3847,8 @@ fn eval_const_binary(op: BinOp, l: ExprKind, r: ExprKind, want: &Type) -> Option
             BinOp::Ne => Some(ExprKind::Bool(a != b)),
             _ => None,
         },
-        (ExprKind::Float(ab), ExprKind::Float(bb)) => {
-            let (a, b) = (f64::from_bits(ab), f64::from_bits(bb));
-            match op {
-                BinOp::Add => folded_float(a + b, want),
-                BinOp::Sub => folded_float(a - b, want),
-                BinOp::Mul => folded_float(a * b, want),
-                BinOp::Div if b != 0.0 => folded_float(a / b, want),
-                BinOp::Eq => Some(ExprKind::Bool(a == b)),
-                BinOp::Ne => Some(ExprKind::Bool(a != b)),
-                BinOp::Lt => Some(ExprKind::Bool(a < b)),
-                BinOp::Le => Some(ExprKind::Bool(a <= b)),
-                BinOp::Gt => Some(ExprKind::Bool(a > b)),
-                BinOp::Ge => Some(ExprKind::Bool(a >= b)),
-                _ => None,
-            }
-        }
         _ => None,
     }
-}
-
-fn split_and_conjuncts(e: Expr, out: &mut Vec<Expr>) {
-    match e.kind {
-        ExprKind::BinOp(BinOp::And, l, r) => {
-            split_and_conjuncts(*l, out);
-            split_and_conjuncts(*r, out);
-        }
-        _ => out.push(e),
-    }
-}
-
-fn expr_mentions_ident(e: &Expr, name: &str) -> bool {
-    let mut stack: Vec<&Expr> = vec![e];
-    while let Some(cur) = stack.pop() {
-        match &cur.kind {
-            ExprKind::Var(v) if v == name => return true,
-            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
-                stack.push(r);
-                stack.push(l);
-            }
-            ExprKind::UnOp(_, x)
-            | ExprKind::Cast(x, _)
-            | ExprKind::FieldAccess(x, _)
-            | ExprKind::Try(x)
-            | ExprKind::ArrayRepeat(x, _)
-            | ExprKind::ArrayRepeatConst(x, _) => stack.push(x),
-            ExprKind::Call { args, .. } => stack.extend(args.iter()),
-            ExprKind::MethodCall { receiver, args, .. } => {
-                stack.push(receiver);
-                stack.extend(args.iter());
-            }
-            ExprKind::ArrayLit(xs) => stack.extend(xs.iter()),
-            ExprKind::StructLit { fields, .. } => stack.extend(fields.iter().map(|(_, v)| v)),
-            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
-            _ => {}
-        }
-    }
-    false
 }
 
 fn combine_refinement(prev: Option<Expr>, pred: Expr) -> Result<Expr, String> {
@@ -4388,7 +3857,7 @@ fn combine_refinement(prev: Option<Expr>, pred: Expr) -> Result<Expr, String> {
         span: pred.span,
         kind: ExprKind::BinOp(BinOp::And, Box::new(prev), Box::new(pred)),
     };
-    check_refinement(&mut expr, None)?;
+    check_refinement(&mut expr, None, false)?;
     Ok(expr)
 }
 
@@ -4405,6 +3874,7 @@ fn const_ref_name(kind: &ExprKind) -> Option<Cow<'_, str>> {
 fn check_refinement(
     expr: &mut Expr,
     alias_consts: Option<&BTreeMap<String, ExprKind>>,
+    allow_unbound: bool,
 ) -> Result<(), String> {
     let mut stack = vec![(expr, ExprHeight::default())];
     while let Some((cur, height)) = stack.pop() {
@@ -4414,7 +3884,7 @@ fn check_refinement(
                 cur.kind = value.clone();
             }
             match &cur.kind {
-                ExprKind::Var(n) if n != "v" => {
+                ExprKind::Var(n) if n != "v" && !allow_unbound => {
                     return Err(format!(
                         "line {}:{}: cannot fold module const '{}' in type alias refinement",
                         cur.span.line, cur.span.col, n

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use word_ast::ast::*;
+use word_ir::layout::is_numeric_literal;
 use word_smt::{Formula, LinExpr};
 
 use crate::enum_eq::PayloadValue;
@@ -12,15 +13,6 @@ use crate::Verifier;
 
 pub(crate) const FLOAT_ATOM: &str = "?cmp:";
 
-pub(crate) fn is_literal(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Int(_) | ExprKind::Float(_) => true,
-        ExprKind::UnOp(UnOp::Neg, x) => is_literal(x),
-        ExprKind::BinOp(op, l, r) => !is_comparison(*op) && is_literal(l) && is_literal(r),
-        _ => false,
-    }
-}
-
 fn is_comparison(op: BinOp) -> bool {
     matches!(
         op,
@@ -30,6 +22,43 @@ fn is_comparison(op: BinOp) -> bool {
 
 fn is_arithmetic(op: BinOp) -> bool {
     matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+}
+
+fn fold_literal(op: BinOp, a: i128, b: i128) -> Option<i128> {
+    let (a, b) = (i64::try_from(a).ok()?, i64::try_from(b).ok()?);
+    let shift = u32::try_from(b).ok().filter(|k| *k < i64::BITS);
+    let value = match op {
+        BinOp::Add => a.checked_add(b)?,
+        BinOp::Sub => a.checked_sub(b)?,
+        BinOp::Mul => a.checked_mul(b)?,
+        BinOp::Div => a.checked_div(b)?,
+        BinOp::Mod => a.checked_rem(b)?,
+        BinOp::BitAnd => a & b,
+        BinOp::BitOr => a | b,
+        BinOp::BitXor => a ^ b,
+        BinOp::Shr => ((a as u64) >> shift?) as i64,
+        BinOp::Shl => {
+            let k = shift?;
+            let shifted = a.wrapping_shl(k);
+            (shifted >> k == a).then_some(shifted)?
+        }
+        _ => return None,
+    };
+    Some(i128::from(value))
+}
+
+pub(crate) fn fold_builtin(callee: &str, a: i128, b: i128, ty: &Type) -> Option<i128> {
+    let (lo, hi) = bounds_of(ty);
+    let wrapped = |v: Option<i128>| Some((v? - lo).rem_euclid(hi - lo + 1) + lo);
+    match callee {
+        "min" => Some(a.min(b)),
+        "max" => Some(a.max(b)),
+        "sat_sub" => Some((a - b).max(0)).filter(|v| *v <= hi),
+        "wrapping_add" => wrapped(a.checked_add(b)),
+        "wrapping_sub" => wrapped(a.checked_sub(b)),
+        "wrapping_mul" => wrapped(a.checked_mul(b)),
+        _ => None,
+    }
 }
 
 fn bounds_of(ty: &Type) -> (i128, i128) {
@@ -63,6 +92,23 @@ fn isqrt(n: i128) -> i128 {
 fn within(c: i128, ty: &Type) -> bool {
     let (lo, hi) = bounds_of(ty);
     c >= lo && c <= hi
+}
+
+fn element(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => Some(e),
+        _ => None,
+    }
+}
+
+fn element_conflict<'t>(target: &'t Type, value: &'t Type) -> Option<(&'t Type, &'t Type)> {
+    let (mut a, mut b) = (element(target)?, element(value)?);
+    while let (Some(x), Some(y)) = (element(a), element(b)) {
+        (a, b) = (x, y);
+    }
+    let differs = a != b && a.is_numeric() && b.is_numeric();
+    let discriminant = a.is_numeric() && *a != Type::I64 && matches!(b, Type::Enum(_));
+    (differs || discriminant).then_some((a, b))
 }
 
 impl<'a> Verifier<'a> {
@@ -158,8 +204,8 @@ impl<'a> Verifier<'a> {
             );
             return;
         }
-        if let (Type::Array(a, _) | Type::Slice(a), Some(Type::Array(b, _) | Type::Slice(b))) = (target, src) {
-            if a != b && a.is_numeric() && b.is_numeric() {
+        if let (Type::Array(..) | Type::Slice(_), Some(value @ (Type::Array(..) | Type::Slice(_)))) = (target, src) {
+            if let Some((a, b)) = element_conflict(target, value) {
                 self.type_mismatch(
                     f,
                     span,
@@ -185,7 +231,7 @@ impl<'a> Verifier<'a> {
         }
         let src_is_float = src.is_some_and(Type::is_float);
         if target.is_float() {
-            let ok = src.is_some_and(|s| s.is_float() && (s.can_widen_to(target) || is_literal(expr)));
+            let ok = src.is_some_and(|s| s.is_float() && (s.can_widen_to(target) || is_numeric_literal(expr)));
             if !ok {
                 self.type_mismatch(
                     f,
@@ -228,6 +274,23 @@ impl<'a> Verifier<'a> {
             return;
         }
         self.prove_range(f, st, info.lin.as_ref(), target, expr, span, "E_INT_OVERFLOW");
+    }
+
+    pub(crate) fn check_element(&mut self, f: &FnDecl, st: &mut VerifyState, target: &Type, info: &ExprInfo, expr: &Expr) {
+        let leaves: Vec<&Expr> = match (&expr.kind, target) {
+            (ExprKind::ArrayLit(leaves), Type::Array(..)) => leaves.iter().collect(),
+            (ExprKind::ArrayRepeat(leaf, _) | ExprKind::ArrayRepeatConst(leaf, _), Type::Array(..)) => vec![&**leaf],
+            _ => return self.check_flow(f, st, target, info, expr, &expr.span),
+        };
+        let Type::Array(elem, _) = target else { return };
+        for leaf in leaves {
+            if is_numeric_literal(leaf) {
+                let value = self.verify_expr_info(f, leaf, st);
+                self.check_flow(f, st, elem, &value, leaf, &leaf.span);
+            } else if element(elem).is_some() {
+                self.check_element(f, st, elem, &ExprInfo::with_ty((**elem).clone()), leaf);
+            }
+        }
     }
 
     pub(crate) fn verify_value(
@@ -343,7 +406,7 @@ impl<'a> Verifier<'a> {
         let legacy = |t: Type| if t == Type::U8 { Type::I64 } else { t };
         match (int(li), int(ri)) {
             (Some(mut a), Some(mut b)) => {
-                let (llit, rlit) = (is_literal(l), is_literal(r));
+                let (llit, rlit) = (is_numeric_literal(l), is_numeric_literal(r));
                 if llit != rlit {
                     let (lit, lit_expr, other) = if llit { (li, l, b.clone()) } else { (ri, r, a.clone()) };
                     let value = lit.lin.as_ref().and_then(LinExpr::as_const);
@@ -402,9 +465,9 @@ impl<'a> Verifier<'a> {
             (Some(a), Some(b)) if a.is_float() && b.is_float() => {
                 if a == b {
                     Some(a.clone())
-                } else if is_literal(l) {
+                } else if is_numeric_literal(l) {
                     Some(b.clone())
-                } else if is_literal(r) {
+                } else if is_numeric_literal(r) {
                     Some(a.clone())
                 } else {
                     None
@@ -515,6 +578,13 @@ impl<'a> Verifier<'a> {
             };
             return ExprInfo::with_lin(self.fresh_bool(st, meaning), Type::Bool);
         }
+        if is_numeric_literal(l) && is_numeric_literal(r) {
+            let operand = |i: &ExprInfo| i.lin.as_ref().and_then(LinExpr::as_const);
+            if let Some(value) = operand(&li).zip(operand(&ri)).and_then(|(a, b)| fold_literal(op, a, b)) {
+                st.proven_obligations += 1;
+                return ExprInfo::with_lin(LinExpr::constant(value), Type::I64);
+            }
+        }
         let ty = if matches!(op, BinOp::Shl | BinOp::Shr) {
             li.ty
                 .clone()
@@ -552,20 +622,17 @@ impl<'a> Verifier<'a> {
             BinOp::BitAnd => {
                 let tmp = st.fresh("band");
                 self.assume_range_for_type(st, &ty, &tmp);
-                let zero = LinExpr::constant(0);
                 for side in [&re, &le] {
                     if let Some(mask) = side.as_ref().and_then(LinExpr::as_const) {
                         if mask >= 0 {
-                            st.path_conds.push(Formula::ge(LinExpr::var(&tmp), zero.clone()));
+                            st.assume_nonneg(&tmp);
                             st.path_conds.push(Formula::le(LinExpr::var(&tmp), LinExpr::constant(mask)));
                         }
                     }
                 }
                 if let (Some(a), Some(b)) = (&le, &re) {
-                    let a_nn = self.prove(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
-                    let b_nn = self.prove(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
-                    if a_nn && b_nn {
-                        st.path_conds.push(Formula::ge(LinExpr::var(&tmp), zero));
+                    if self.is_nonneg(st, a) && self.is_nonneg(st, b) {
+                        st.assume_nonneg(&tmp);
                         st.path_conds.push(Formula::le(LinExpr::var(&tmp), a.clone()));
                         st.path_conds.push(Formula::le(LinExpr::var(&tmp), b.clone()));
                     }
@@ -600,30 +667,27 @@ impl<'a> Verifier<'a> {
                         format!("mask shift amount with `({} & {})`", r.to_source(), width - 1),
                     );
                 }
-                let tmp = st.fresh("bit");
-                self.assume_range_for_type(st, &ty, &tmp);
-                if op == BinOp::Shr {
-                    if let Some(ref a) = le {
-                        let a_nn = self.prove(&st.path_conds, &Formula::ge(a.clone(), LinExpr::constant(0))).is_ok();
-                        if a_nn {
-                            st.path_conds.push(Formula::ge(LinExpr::var(&tmp), LinExpr::constant(0)));
-                            st.path_conds.push(Formula::le(LinExpr::var(&tmp), a.clone()));
+                let le = le.map(|a| pinned(st, a));
+                if let (BinOp::Shl, Some(a), Some(k)) = (op, &le, re.as_ref().and_then(LinExpr::as_const)) {
+                    let scaled = if (0..width).contains(&k) { a.checked_scale(1i128 << k) } else { None };
+                    if let Some(scaled) = scaled {
+                        let (lo, hi) = bounds_of(&ty);
+                        let fits = Formula::And(vec![
+                            Formula::ge(a.clone(), LinExpr::constant(0)),
+                            Formula::ge(scaled.clone(), LinExpr::constant(lo)),
+                            Formula::le(scaled.clone(), LinExpr::constant(hi)),
+                        ]);
+                        if self.prove(&st.path_conds, &fits).is_ok() {
+                            return ExprInfo::with_lin(scaled, ty);
                         }
                     }
-                } else if let (Some(a), Some(k)) = (&le, re.as_ref().and_then(LinExpr::as_const)) {
-                    if (0..=30).contains(&k) && k < width {
-                        let scale = 1i128 << k;
-                        let (lo, hi) = bounds_of(&ty);
-                        if let Some(scaled) = a.checked_scale(scale) {
-                            let fits = Formula::And(vec![
-                                Formula::ge(a.clone(), LinExpr::constant(0)),
-                                Formula::ge(scaled.clone(), LinExpr::constant(lo)),
-                                Formula::le(scaled.clone(), LinExpr::constant(hi)),
-                            ]);
-                            if self.prove(&st.path_conds, &fits).is_ok() {
-                                st.path_conds.push(Formula::eq(LinExpr::var(&tmp), scaled));
-                            }
-                        }
+                }
+                let tmp = st.fresh("bit");
+                self.assume_range_for_type(st, &ty, &tmp);
+                if let (BinOp::Shr, Some(a)) = (op, &le) {
+                    if self.is_nonneg(st, a) {
+                        st.assume_nonneg(&tmp);
+                        st.path_conds.push(Formula::le(LinExpr::var(&tmp), a.clone()));
                     }
                 }
                 Some(LinExpr::var(tmp))
@@ -632,20 +696,14 @@ impl<'a> Verifier<'a> {
                 let tmp = st.fresh("bit");
                 self.assume_range_for_type(st, &ty, &tmp);
                 if let (Some(a), Some(b)) = (&le, &re) {
-                    let zero = LinExpr::constant(0);
-                    let a_nn = self.prove(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
-                    let b_nn = self.prove(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
-                    if a_nn && b_nn {
-                        st.path_conds.push(Formula::ge(LinExpr::var(&tmp), zero));
+                    if self.is_nonneg(st, a) && self.is_nonneg(st, b) {
+                        st.assume_nonneg(&tmp);
                         if op == BinOp::BitOr {
                             st.path_conds.push(Formula::ge(LinExpr::var(&tmp), a.clone()));
                             st.path_conds.push(Formula::ge(LinExpr::var(&tmp), b.clone()));
                         }
                         if let Some(sum) = a.checked_add(b) {
-                            let (_, hi) = bounds_of(&ty);
-                            if self.prove(&st.path_conds, &Formula::le(sum.clone(), LinExpr::constant(hi))).is_ok() {
-                                st.path_conds.push(Formula::le(LinExpr::var(&tmp), sum));
-                            }
+                            st.path_conds.push(Formula::le(LinExpr::var(&tmp), sum));
                         }
                     }
                 }
@@ -654,6 +712,19 @@ impl<'a> Verifier<'a> {
             _ => None,
         };
         ExprInfo { lin, ty: Some(ty), ..ExprInfo::none() }
+    }
+
+    fn is_nonneg(&self, st: &mut VerifyState, e: &LinExpr) -> bool {
+        if e.constant >= 0 && e.coeffs.iter().all(|(v, c)| *c >= 0 && st.nonneg.contains(v)) {
+            return true;
+        }
+        if self.prove(&st.path_conds, &Formula::ge(e.clone(), LinExpr::constant(0))).is_err() {
+            return false;
+        }
+        if let (0, 1, Some((v, 1))) = (e.constant, e.coeffs.len(), e.coeffs.iter().next()) {
+            st.nonneg.insert(v.clone());
+        }
+        true
     }
 
     fn nonlinear_mul(
@@ -671,10 +742,8 @@ impl<'a> Verifier<'a> {
         let tv = LinExpr::var(&tmp);
         let zero = LinExpr::constant(0);
 
-        let a_nn = self.prove(&st.path_conds, &Formula::ge(a.clone(), zero.clone())).is_ok();
-        let b_nn = self.prove(&st.path_conds, &Formula::ge(b.clone(), zero.clone())).is_ok();
-        if a_nn && b_nn {
-            st.path_conds.push(Formula::ge(tv.clone(), zero.clone()));
+        if self.is_nonneg(st, &a) && self.is_nonneg(st, &b) {
+            st.assume_nonneg(&tmp);
         }
 
         let mut proved_fits = false;
@@ -701,7 +770,7 @@ impl<'a> Verifier<'a> {
         // Product monotonicity instantiation against previously seen products sharing a
         // non-negative factor (closes 2D indexing `y * w + x < w * h`).
         let existing = st.mul_terms.clone();
-        for (a2, b2, tmp2) in existing {
+        for (a2, b2, tmp2) in existing.into_inner() {
             let tv2 = LinExpr::var(&tmp2);
             let pairs = [
                 (&a, &b, &a2, &b2),
@@ -790,7 +859,7 @@ impl<'a> Verifier<'a> {
         let (min, _) = bounds_of(ty);
         if let Some(ref denom) = re {
             let nz = Formula::ne(denom.clone(), LinExpr::constant(0));
-            let safe_trap = if ty.is_unsigned_int() {
+            let safe_trap = if ty.is_unsigned_int() || denom.as_const().is_some_and(|c| c != -1) {
                 nz
             } else if let Some(ref num) = le {
                 Formula::And(vec![
@@ -833,11 +902,16 @@ impl<'a> Verifier<'a> {
             return LinExpr::var(tmp);
         };
         let zero = || LinExpr::constant(0);
-        let holds = |st: &VerifyState, goal: Formula| self.prove(&st.path_conds, &goal).is_ok();
         let q = LinExpr::var(&tmp);
+        let num_nn = self.is_nonneg(st, &num);
+        let holds = |st: &VerifyState, goal: Formula| self.prove(&st.path_conds, &goal).is_ok();
+        let num_np = !num_nn && holds(st, Formula::le(num.clone(), zero()));
+        let assume_sign = |st: &mut VerifyState| {
+            if num_nn {
+                st.assume_nonneg(&tmp);
+            }
+        };
         if op == BinOp::Mod {
-            let num_nn = holds(st, Formula::ge(num.clone(), zero()));
-            let num_np = holds(st, Formula::le(num.clone(), zero()));
             if let Some(c) = denom.as_const() {
                 if c > 0 && c <= 1_000_000_000 {
                     let mq = LinExpr::var(st.fresh("mod_q"));
@@ -847,7 +921,7 @@ impl<'a> Verifier<'a> {
                         }
                     }
                     if num_nn {
-                        st.path_conds.push(Formula::ge(q.clone(), zero()));
+                        assume_sign(st);
                         st.path_conds.push(Formula::lt(q.clone(), LinExpr::constant(c)));
                         st.path_conds.push(Formula::le(q.clone(), num));
                     } else if num_np {
@@ -869,13 +943,13 @@ impl<'a> Verifier<'a> {
                         ]));
                     }
                 } else if c > 0 && num_nn {
-                    st.path_conds.push(Formula::ge(q.clone(), zero()));
+                    assume_sign(st);
                     st.path_conds.push(Formula::lt(q.clone(), LinExpr::constant(c)));
                     st.path_conds.push(Formula::le(q.clone(), num));
                 }
             } else if holds(st, Formula::gt(denom.clone(), zero())) {
                 if num_nn {
-                    st.path_conds.push(Formula::ge(q.clone(), zero()));
+                    assume_sign(st);
                     st.path_conds.push(Formula::lt(q.clone(), denom));
                 } else if num_np {
                     st.path_conds.push(Formula::le(q.clone(), zero()));
@@ -898,21 +972,22 @@ impl<'a> Verifier<'a> {
                     q.checked_scale(c).and_then(|e| e.checked_add(&LinExpr::constant(c - 1))),
                     q.checked_scale(c).and_then(|e| e.checked_sub(&LinExpr::constant(c - 1))),
                 ) {
-                    let non_neg = vec![
+                    let mut non_neg = vec![
                         Formula::le(cq.clone(), num.clone()),
                         Formula::le(num.clone(), cq_plus),
-                        Formula::ge(q.clone(), zero()),
                     ];
                     let non_pos = vec![
                         Formula::ge(cq, num.clone()),
                         Formula::ge(num.clone(), cq_minus),
                         Formula::le(q.clone(), zero()),
                     ];
-                    if holds(st, Formula::ge(num.clone(), zero())) {
+                    if num_nn {
+                        assume_sign(st);
                         st.path_conds.extend(non_neg);
-                    } else if holds(st, Formula::le(num.clone(), zero())) {
+                    } else if num_np {
                         st.path_conds.extend(non_pos);
                     } else {
+                        non_neg.push(Formula::ge(q.clone(), zero()));
                         let mut a = vec![Formula::ge(num.clone(), zero())];
                         a.extend(non_neg);
                         let mut b = vec![Formula::lt(num, zero())];
@@ -923,8 +998,8 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
-        if holds(st, Formula::ge(num.clone(), zero())) && holds(st, Formula::gt(denom, zero())) {
-            st.path_conds.push(Formula::ge(q.clone(), zero()));
+        if num_nn && holds(st, Formula::gt(denom, zero())) {
+            assume_sign(st);
             st.path_conds.push(Formula::le(q.clone(), num));
         }
         q

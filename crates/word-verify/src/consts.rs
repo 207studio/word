@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::{Add, Div, Mul, Sub};
 use word_ast::ast::*;
 use crate::state::{ConstEvalMark, ConstVal};
 use crate::{Verifier, MAX_SLICE_LEN};
@@ -127,7 +128,7 @@ impl<'a> Verifier<'a> {
         }
 
         marks.insert(key.clone(), ConstEvalMark::Visiting);
-        let val = self.eval_const_expr(&c.value, &c.ty, c, decl_map, marks);
+        let val = self.eval_const_expr(&c.value, c, decl_map, marks);
         marks.insert(key.clone(), ConstEvalMark::Done);
 
         if let Some(v) = val {
@@ -210,7 +211,6 @@ impl<'a> Verifier<'a> {
     pub(crate) fn eval_const_expr(
         &mut self,
         expr: &Expr,
-        want: &Type,
         owner: &'a ConstDecl,
         decl_map: &BTreeMap<String, &'a ConstDecl>,
         marks: &mut BTreeMap<String, ConstEvalMark>,
@@ -218,11 +218,12 @@ impl<'a> Verifier<'a> {
         let ctx_fn = format!("const {}", owner.name);
         match &expr.kind {
             ExprKind::Int(n) => Some(ConstVal::Int(*n as i128)),
-            ExprKind::Float(bits) => Some(ConstVal::Float(round_float(want, f64::from_bits(*bits)))),
+            ExprKind::Float(bits) => Some(ConstVal::Float(*bits)),
             ExprKind::Cast(inner, to) => {
-                let v = self.eval_const_expr(inner, to, owner, decl_map, marks)?;
+                let v = self.eval_const_expr(inner, owner, decl_map, marks)?;
                 if to.is_float() {
                     let x = match v {
+                        ConstVal::Int(n) if *to == Type::F32 => f64::from(n as f32),
                         ConstVal::Int(n) => n as f64,
                         ConstVal::Float(bits) => f64::from_bits(bits),
                         ConstVal::Bool(_) => {
@@ -322,7 +323,7 @@ impl<'a> Verifier<'a> {
                 }
             }
             ExprKind::UnOp(UnOp::Neg, inner) => {
-                let v = self.eval_const_expr(inner, want, owner, decl_map, marks)?;
+                let v = self.eval_const_expr(inner, owner, decl_map, marks)?;
                 match v {
                     ConstVal::Float(bits) => Some(ConstVal::Float((-f64::from_bits(bits)).to_bits())),
                     ConstVal::Int(n) => match n.checked_neg().filter(|r| const_fits(*r, &owner.ty)) {
@@ -357,7 +358,7 @@ impl<'a> Verifier<'a> {
                 }
             }
             ExprKind::UnOp(UnOp::Not, inner) => {
-                let v = self.eval_const_expr(inner, want, owner, decl_map, marks)?;
+                let v = self.eval_const_expr(inner, owner, decl_map, marks)?;
                 match v {
                     ConstVal::Bool(b) => Some(ConstVal::Bool(!b)),
                     ConstVal::Int(_) | ConstVal::Float(_) => {
@@ -377,15 +378,19 @@ impl<'a> Verifier<'a> {
             }
             ExprKind::BinOp(_, _, _) => {
                 let mut cur = expr;
-                let mut chain: Vec<(&BinOp, &Expr, &Expr, &Expr)> = Vec::new();
+                let mut chain: Vec<(&BinOp, &Expr, &Expr)> = Vec::new();
                 while let ExprKind::BinOp(op, l, r) = &cur.kind {
-                    chain.push((op, cur, l, r));
+                    chain.push((op, cur, r));
                     cur = l;
                 }
-                let mut lv = self.eval_const_expr(cur, want, owner, decl_map, marks)?;
-                for (op, node, l, r) in chain.into_iter().rev() {
-                    let rv = self.eval_const_expr(r, want, owner, decl_map, marks)?;
-                    lv = self.eval_const_binop_vals(op, node, l, r, lv, rv, want, owner)?;
+                let mut lv = self.eval_const_expr(cur, owner, decl_map, marks)?;
+                let mut float = self.const_float_ty(cur);
+                for (op, node, r) in chain.into_iter().rev() {
+                    let rv = self.eval_const_expr(r, owner, decl_map, marks)?;
+                    let right = self.const_float_ty(r);
+                    let mixed = matches!((&float, &right), (Some(x), Some(y)) if x != y);
+                    float = float.or(right);
+                    lv = self.eval_const_binop_vals(op, node, lv, rv, float.as_ref().filter(|_| !mixed), mixed, owner)?;
                 }
                 Some(lv)
             }
@@ -410,30 +415,23 @@ impl<'a> Verifier<'a> {
         &mut self,
         op: &BinOp,
         expr: &Expr,
-        l: &Expr,
-        r: &Expr,
         lv: ConstVal,
         rv: ConstVal,
-        want: &Type,
+        float: Option<&Type>,
+        mixed: bool,
         owner: &'a ConstDecl,
     ) -> Option<ConstVal> {
         let ctx_fn = format!("const {}", owner.name);
         match (lv, rv) {
                     (ConstVal::Float(a), ConstVal::Float(b)) => {
                         let (a, b) = (f64::from_bits(a), f64::from_bits(b));
-                        let mixed = matches!(
-                            (self.const_float_ty(l), self.const_float_ty(r)),
-                            (Some(x), Some(y)) if x != y
-                        );
-                        let res = match op {
-                            BinOp::Add => Some(a + b),
-                            BinOp::Sub => Some(a - b),
-                            BinOp::Mul => Some(a * b),
-                            BinOp::Div => Some(a / b),
-                            _ => None,
+                        let res = if float == Some(&Type::F32) {
+                            fold_float(op, a as f32, b as f32).map(f64::from)
+                        } else {
+                            fold_float(op, a, b)
                         };
                         match res.filter(|_| !mixed) {
-                            Some(x) => Some(ConstVal::Float(round_float(want, x))),
+                            Some(x) => Some(ConstVal::Float(x.to_bits())),
                             None => {
                                 self.emit_diag(
                                     "E_TYPE_MISMATCH",
@@ -658,12 +656,17 @@ impl<'a> Verifier<'a> {
                 }
     }
 
-    fn const_float_ty(&self, e: &Expr) -> Option<Type> {
+    fn const_float_ty(&self, mut e: &Expr) -> Option<Type> {
+        while let ExprKind::BinOp(_, l, r) = &e.kind {
+            if let Some(ty) = self.const_float_ty(r) {
+                return Some(ty);
+            }
+            e = l;
+        }
         match &e.kind {
             ExprKind::Var(name) => self.const_types.get(name).filter(|t| t.is_float()).cloned(),
             ExprKind::Cast(_, to) => Some(to.clone()).filter(Type::is_float),
             ExprKind::UnOp(UnOp::Neg, x) => self.const_float_ty(x),
-            ExprKind::BinOp(_, l, r) => self.const_float_ty(l).or_else(|| self.const_float_ty(r)),
             _ => None,
         }
     }
@@ -735,6 +738,19 @@ impl<'a> Verifier<'a> {
             self.const_env.insert(qual.clone(), v);
             self.const_types.insert(qual, ty);
         }
+    }
+}
+
+fn fold_float<T>(op: &BinOp, a: T, b: T) -> Option<T>
+where
+    T: Add<Output = T> + Sub<Output = T> + Mul<Output = T> + Div<Output = T>,
+{
+    match op {
+        BinOp::Add => Some(a + b),
+        BinOp::Sub => Some(a - b),
+        BinOp::Mul => Some(a * b),
+        BinOp::Div => Some(a / b),
+        _ => None,
     }
 }
 

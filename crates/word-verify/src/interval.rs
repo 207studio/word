@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_smt::{Formula, LinExpr};
 
+use crate::facts::Facts;
+
 fn checked_i128_div_floor(a: i128, b: i128) -> Option<i128> {
     if b <= 0 {
         return None;
@@ -272,11 +274,11 @@ impl IntervalEnv {
 
 /// Soundly extracts finite constant bounds `[lo, hi]` for `expr` implied by `path_conds`
 /// using checked `i128` interval propagation (DX #4).
-pub(crate) fn extract_lin_bounds(path_conds: &[Formula], expr: &LinExpr) -> Option<(i128, i128)> {
+pub(crate) fn extract_lin_bounds(path_conds: &Facts, expr: &LinExpr) -> Option<(i128, i128)> {
     if let Some(c) = expr.as_const() {
         return Some((c, c));
     }
-    let nnfs: Vec<Formula> = path_conds.iter().map(|f| f.to_nnf()).collect();
+    let nnfs: Vec<Formula> = path_conds.cone_of_value(expr).facts.iter().map(|f| f.to_nnf()).collect();
     let mut env = IntervalEnv::default();
     for _ in 0..12 {
         let mut changed = false;

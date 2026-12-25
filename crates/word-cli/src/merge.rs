@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use word_ast::ast;
 use word_hash::{contract_hash, proof_unit_hash};
+use word_manifest::manifest::TARGET_NAMES;
 use word_pkg::graph::WorkspaceGraph;
 use word_pkg::resolve::ResolvedWorkspace;
 
@@ -18,7 +19,7 @@ use crate::load;
 use crate::single;
 use crate::source;
 use crate::units::{declarations, three_way_merge_word_source};
-use crate::ws::{default_jobs, verify_workspace_crates, ALL_TARGETS, ALL_TARGETS_LIST};
+use crate::ws::{default_jobs, target_list, verify_workspace_crates};
 use crate::{load_program_with_imports, LoadError};
 
 fn map_program_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
@@ -33,7 +34,7 @@ fn map_program_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<S
     (ch_b, ph)
 }
 
-fn handle_load_error(err: LoadError, file: &str, agent_fmt: bool) -> ! {
+pub fn handle_load_error(err: LoadError, file: &str, agent_fmt: bool) -> ! {
     match err {
         LoadError::Io(msg) => {
             emit_error(
@@ -62,6 +63,10 @@ fn handle_load_error(err: LoadError, file: &str, agent_fmt: bool) -> ! {
                 &msg,
                 Some("fix the syntax error in the WORD source file at the reported line and column"),
             );
+            process::exit(2);
+        }
+        LoadError::Pkg(e) => {
+            emit_pkg_error(&e, agent_fmt);
             process::exit(2);
         }
     }
@@ -786,10 +791,11 @@ pub fn run_ws_parallel_merge(
     let mut all_diagnostics: Vec<word_verify::Diagnostic> = Vec::new();
     let mut total_fns = 0usize;
     let mut total_verify_us = 0u128;
+    let mut skipped_targets: Vec<&str> = Vec::new();
 
     // Verify EVERY crate on EVERY declared target it supports across all 8 WORD v2.0 targets
     // (using CrateProofCache per (crate, target) so repeated proofs stay fast and target-isolated).
-    for &target in ALL_TARGETS {
+    for target in TARGET_NAMES {
         let mut to_verify = Vec::new();
         for cname in &graph.topo_order {
             let spec = &graph.crates[cname];
@@ -843,6 +849,7 @@ pub fn run_ws_parallel_merge(
             }
         }
         if to_verify.is_empty() {
+            skipped_targets.push(target);
             continue;
         }
         let ws = match ResolvedWorkspace::load_for_target(out_dir, target, std_root.as_deref()) {
@@ -884,7 +891,20 @@ pub fn run_ws_parallel_merge(
         process::exit(if has_cap { 3 } else { 1 });
     }
 
-    // Fail-closed: EVERY workspace crate MUST have been verified on at least one valid target.
+    if graph.topo_order.is_empty() {
+        emit_error(
+            agent_fmt,
+            "E_MANIFEST_PARSE",
+            None,
+            Some(&out_dir.display().to_string()),
+            None,
+            None,
+            None,
+            "the merged workspace has no crates: nothing was checked",
+            Some("list at least one crate directory in `members` of the workspace Word.toml"),
+        );
+        process::exit(2);
+    }
     let unverified: Vec<String> = graph
         .topo_order
         .iter()
@@ -907,7 +927,7 @@ pub fn run_ws_parallel_merge(
             &msg,
             Some(&format!(
                 "ensure every crate and its dependency closure share at least one supported target ({})",
-                ALL_TARGETS_LIST
+                target_list()
             )),
         );
         process::exit(2);
@@ -916,11 +936,12 @@ pub fn run_ws_parallel_merge(
     let elapsed_us = t0.elapsed().as_micros();
     if agent_fmt {
         println!(
-            "{{\"ok\": true, \"status\": \"merged_and_proven\", \"merged_verified\": true, \"output_dir\": {}, \"files_merged\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"agent_a_files\": {}, \"agent_b_files\": {}, \"conflicts\": [], \"verify_us\": {}, \"elapsed_us\": {}}}",
+            "{{\"ok\": true, \"status\": \"merged_and_proven\", \"merged_verified\": true, \"output_dir\": {}, \"files_merged\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"targets_skipped\": {}, \"agent_a_files\": {}, \"agent_b_files\": {}, \"conflicts\": [], \"verify_us\": {}, \"elapsed_us\": {}}}",
             json_str(&out_dir.display().to_string()),
             merged_files.len(),
             verified_crates.len(),
             total_fns,
+            json_str_array(skipped_targets.iter().copied()),
             json_str_array(a_changed_files.iter().map(String::as_str)),
             json_str_array(b_changed_files.iter().map(String::as_str)),
             total_verify_us,
@@ -936,5 +957,8 @@ pub fn run_ws_parallel_merge(
             total_fns,
             total_verify_us,
         );
+        if !skipped_targets.is_empty() {
+            println!("  skipped targets (no crate supports them): {}", skipped_targets.join(", "));
+        }
     }
 }

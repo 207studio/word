@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
-use word_ast::ast::{Expr, ExprKind, Span, Type};
+use word_ast::ast::{BinOp, Expr, ExprKind, Span, Type, UnOp};
 
 use crate::mono::{Mono, TypeDecl};
-use crate::subst::{all_bound, mentions_params, Subst};
+use crate::subst::{all_bound, mentions_params, parametric, zip_subst, Subst};
 use crate::walk::Info;
 
 #[derive(Debug, Clone, Default)]
@@ -56,6 +56,7 @@ impl Bindings {
 pub(crate) struct Solved {
     pub type_args: Vec<Type>,
     pub values: Vec<Expr>,
+    pub template: Option<Type>,
     pub flexible: bool,
 }
 
@@ -69,13 +70,27 @@ pub(crate) struct Goal<'e> {
     pub span: Span,
 }
 
-fn is_literal(e: &Expr) -> bool {
+fn yields_bool(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or
+    )
+}
+
+pub(crate) fn is_literal(e: &Expr) -> bool {
     let mut stack = vec![e];
     while let Some(cur) = stack.pop() {
         match &cur.kind {
             ExprKind::Int(_) | ExprKind::Float(_) => {}
-            ExprKind::UnOp(_, inner) => stack.push(inner),
-            ExprKind::BinOp(_, l, r) => {
+            ExprKind::UnOp(UnOp::Neg, inner) => stack.push(inner),
+            ExprKind::BinOp(op, l, r) if !yields_bool(*op) => {
                 stack.push(r);
                 stack.push(l);
             }
@@ -112,6 +127,37 @@ impl Mono<'_> {
                 Ok(())
             }
             _ => Ok(()),
+        }
+    }
+
+    fn unify_template(
+        &self,
+        pattern: &Type,
+        template: &Type,
+        crate_name: &str,
+        found: &mut Subst,
+    ) {
+        match (pattern, template) {
+            (Type::TypeParam(p), t) if mentions_params(t) => {
+                found.entry(p.clone()).or_insert_with(|| t.clone());
+            }
+            (
+                Type::Array(p, _) | Type::NamedArray(p, _),
+                Type::Array(t, _) | Type::NamedArray(t, _),
+            )
+            | (Type::Slice(p), Type::Slice(t)) => self.unify_template(p, t, crate_name, found),
+            (
+                Type::Generic { name, args },
+                Type::Generic {
+                    name: owner,
+                    args: given,
+                },
+            ) if self.find_type(name, crate_name) == self.find_type(owner, &self.crate_name) => {
+                for (p, t) in args.iter().zip(given) {
+                    self.unify_template(p, t, crate_name, found);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -168,6 +214,13 @@ impl Mono<'_> {
             .map(Some)
     }
 
+    fn is_widened_param(&self, info: &Info) -> bool {
+        match &info.template {
+            Some(Type::TypeParam(p)) => self.subst.get(p) != info.ty.as_ref(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn solve(&mut self, goal: &Goal, expected: Option<&Type>) -> Result<Solved, String> {
         let mut firm = !goal.explicit.is_empty() || goal.args.is_empty();
         let mut b = Bindings::default();
@@ -195,6 +248,7 @@ impl Mono<'_> {
         }
 
         let mut probes: Vec<Option<(Info, Option<Type>)>> = vec![None; goal.args.len()];
+        let mut widened = vec![false; goal.args.len()];
         let mut deferred: Vec<Option<String>> = goal.args.iter().map(|_| None).collect();
         for (i, (pattern, arg)) in goal.args.iter().enumerate() {
             if !mentions_params(pattern) || is_literal(arg) {
@@ -203,7 +257,8 @@ impl Mono<'_> {
             let want = self.known_expectation(goal, pattern, &b)?;
             match self.probe(arg, want.as_ref()) {
                 Ok(typed) => {
-                    if !typed.weak {
+                    widened[i] = !typed.weak && self.is_widened_param(&typed);
+                    if !typed.weak && !widened[i] {
                         if let Some(ty) = &typed.ty {
                             self.unify_arg(goal, pattern, ty, arg.span, &mut b)?;
                             firm = true;
@@ -216,7 +271,8 @@ impl Mono<'_> {
             }
         }
 
-        if !nominal && goal.params.iter().any(|p| !b.is_bound(p)) {
+        let unsettled = widened.contains(&true) || goal.params.iter().any(|p| !b.is_bound(p));
+        if !nominal && unsettled {
             firm |= self.unify_expected(goal, expected, &mut b);
         }
 
@@ -224,7 +280,7 @@ impl Mono<'_> {
             if !mentions_params(pattern) {
                 continue;
             }
-            if all_bound(pattern, &|p| b.is_bound(p)) {
+            if !widened[i] && all_bound(pattern, &|p| b.is_bound(p)) {
                 continue;
             }
             if let Some(e) = deferred[i].take() {
@@ -257,6 +313,16 @@ impl Mono<'_> {
         }
 
         let subst = b.subst();
+        let mut templates: Subst = goal
+            .params
+            .iter()
+            .cloned()
+            .zip(
+                goal.explicit
+                    .iter()
+                    .map(|t| self.template(t, &Subst::new(), &self.crate_name)),
+            )
+            .collect();
         let mut exprs = Vec::with_capacity(goal.args.len());
         for (i, (pattern, arg)) in goal.args.iter().enumerate() {
             let want = self.concretize(pattern, &subst, &goal.crate_name)?;
@@ -268,6 +334,9 @@ impl Mono<'_> {
                 _ => want.as_ref(),
             };
             let typed = self.scan(arg, hint)?;
+            if let Some(template) = &typed.template {
+                self.unify_template(pattern, template, &goal.crate_name, &mut templates);
+            }
             let float_literal = typed.weak && typed.ty.as_ref().is_some_and(Type::is_float);
             if let Some(w) = want.filter(|w| float_literal && !w.is_float()) {
                 if mentions_params(pattern) {
@@ -284,7 +353,11 @@ impl Mono<'_> {
             }
             exprs.extend(typed.expr);
         }
+        for (p, t) in zip_subst(&goal.params, &args) {
+            templates.entry(p).or_insert(t);
+        }
         Ok(Solved {
+            template: parametric(self.template(&goal.ret, &templates, &goal.crate_name)),
             type_args: args,
             values: exprs,
             flexible: !firm,

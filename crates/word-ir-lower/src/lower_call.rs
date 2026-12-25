@@ -72,6 +72,7 @@ impl<'a> FnLowerCtx<'a> {
     fn lower_by_ref(&mut self, arg: &Expr, param: &Param) -> Result<ValueId, String> {
         let inout = param.ownership == Ownership::Inout;
         let droppable = self.mod_ctx.drops.needs_drop(&param.ty);
+        self.check_array_value(arg, &param.ty)?;
         if let Some((addr, ty)) = self.lower_place(arg)? {
             let same = ir_type_of(&ty) == ir_type_of(&param.ty)
                 && self.mod_ctx.layouts.type_size(&ty)?
@@ -95,7 +96,7 @@ impl<'a> FnLowerCtx<'a> {
             ));
         }
         if self.mod_ctx.layouts.is_aggregate_type(&param.ty) {
-            return self.lower_agg_addr(arg);
+            return self.lower_agg_as(arg, &param.ty);
         }
         let size = self.mod_ctx.layouts.type_size(&param.ty)?;
         let slot = self.alloc_slot(size.max(8), 8);
@@ -154,7 +155,7 @@ impl<'a> FnLowerCtx<'a> {
                 let addr = if borrowed {
                     self.lower_by_ref(arg, param)?
                 } else {
-                    let addr = self.lower_agg_addr(arg)?;
+                    let addr = self.lower_agg_as(arg, &param.ty)?;
                     if droppable {
                         self.consume(arg)?;
                     }

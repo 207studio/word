@@ -13,6 +13,6 @@ pub use layout::{
     align_up_i32, build_enum_map, build_scalar_enum_map, eval_checked_const_i64,
     eval_program_consts, flatten_field_access, infer_effective_let_match_type,
     infer_effective_let_type, infer_expr_type_with_env, ir_type_of, is_numeric_literal,
-    mem_width_of, resolve_match_arm_binding_type, validate_program_ast, ConstEnv, EnumLayout, StructLayout, TypeLayouts,
+    join_element_types, mem_width_of, resolve_match_arm_binding_type, validate_program_ast, ConstEnv, EnumLayout, StructLayout, TypeLayouts,
 };
 pub use verify::verify_module;

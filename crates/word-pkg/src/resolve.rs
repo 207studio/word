@@ -8,12 +8,17 @@ use word_parse::parser::Parser;
 use word_parse::{fold_module_consts, MAX_PARSE_DEPTH};
 use word_ast::sourcemap::SourceMap;
 
+use crate::builtins::{reject_builtin_name, reject_builtin_names};
 use crate::dce::{eliminate_dead_code, reachable, retain_live, DceStats};
 use crate::ffi::{extern_signature, unify_foreign_symbols};
 use crate::graph::{check_target_name, std_crate_dirs, Assembly, CrateSpec, WorkspaceGraph};
 use crate::manifest::{is_safe_relative_subpath, CrateKind, DepSpec};
 use crate::opaque;
 use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
+
+pub(crate) mod alias_budget;
+
+use alias_budget::AliasScope;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedCrate {
@@ -27,8 +32,6 @@ pub struct ResolvedCrate {
     /// concrete array lengths, empty `uses`).
     pub own_program: Program,
     pub resolved_program: Program,
-    /// Modular verification program containing upstream `pub` contracts/types (with empty bodies
-    /// for imported `pub fn`s) plus this crate's full AST with bodies.
     pub verify_program: Program,
     /// Domain-separated SHA-256 public ABI Merkle root for this crate.
     pub crate_abi_hash: String,
@@ -243,11 +246,32 @@ impl ResolvedWorkspace {
                 &dep_pub_aliases_qualified,
             );
 
+            let alias_decls: Vec<AliasDecl> = files
+                .iter()
+                .enumerate()
+                .flat_map(|(i, tf)| alias_decls(i, tf.file_id, &tf.tokens))
+                .collect();
+            let alias_nodes = AliasScope {
+                spec,
+                graph: &graph,
+                own: &raw_catalogs[cname],
+                file_scopes: &file_scopes,
+                exports: &crate_exports,
+                source_map: &source_map,
+            }
+            .expanded_sizes(&files, &alias_decls)?;
+            let mentioned: Vec<HashSet<String>> = files
+                .iter()
+                .map(|tf| referenced_names(&tf.tokens).into_iter().map(|(name, _)| name).collect())
+                .collect();
+
             let (crate_consts, visible_consts) =
                 module_const_scopes(spec, &graph, &files, &file_scopes, &crate_exports);
 
             order_local_aliases(
                 &files,
+                &alias_decls,
+                &mentioned,
                 &file_scopes,
                 &base_structs,
                 &base_enums,
@@ -271,6 +295,7 @@ impl ResolvedWorkspace {
                     &base_enums,
                     &dep_pub_aliases_qualified,
                     &crate_local_aliases,
+                    &mentioned[file_idx],
                     scope,
                     &raw_catalogs,
                     &crate_exports,
@@ -301,6 +326,7 @@ impl ResolvedWorkspace {
                         error
                     })
                 })?;
+                reject_builtin_names(&prog, &spec.name, &source_map)?;
                 for ta in &prog.type_aliases {
                     if let Some(bound) = parser.bound_alias(&ta.name) {
                         bound_aliases.insert(ta.name.clone(), bound.clone());
@@ -575,7 +601,10 @@ impl ResolvedWorkspace {
             )?;
 
             let mut resolved_consts = Vec::with_capacity(prelim_consts.len());
-            let mut exports = ResolvedExports::default();
+            let mut exports = ResolvedExports {
+                alias_nodes,
+                ..ResolvedExports::default()
+            };
 
             for (file_idx, mut c) in prelim_consts {
                 let orig_name = c.name.clone();
@@ -1438,8 +1467,6 @@ impl ResolvedWorkspace {
                 spec.allowed_effects.as_ref(),
             );
 
-            // 2l. Construct modular `verify_program`: transitive upstream `pub` types & `pub fn`
-            // contract stubs (empty bodies) + this crate's full AST with bodies.
             let (verify_program, resolved_program) =
                 build_verify_program(cname, &own_program, &graph, &resolved_crates, &source_map)?;
 
@@ -1679,6 +1706,7 @@ struct ResolvedExports {
     pub_consts: BTreeMap<String, String>,
     pub_const_values: ConstValues,
     pub_type_aliases: BTreeMap<String, TypeAlias>,
+    alias_nodes: BTreeMap<String, usize>,
     pub_ifaces: BTreeMap<String, String>,
 }
 
@@ -1829,14 +1857,14 @@ fn check_raw_symbol(
         name.strip_prefix(c.ident.as_str())
             .is_some_and(|rest| rest.starts_with("__"))
     });
-    if name == "main" || is_intrinsic_callee(name) || shadows_mangled {
+    if name == "main" || shadows_mangled {
         return Err(span_error(
             PkgErrorCode::DuplicateSymbol,
             format!("C symbol '{}' is reserved by WORD", name),
             &spec.name,
             span,
             source_map,
-            "C symbols may not be `main`, a builtin, or start with `<crate_name>__`",
+            "C symbols may not be `main` or start with `<crate_name>__`",
         ));
     }
     Ok(())
@@ -2648,6 +2676,10 @@ fn build_file_scope(
                 ));
             };
 
+            if entries.iter().any(|(kind, _)| *kind == RawSymKind::Fn) {
+                reject_builtin_name("imported function", sym, &spec.name, u.span, source_map)?;
+            }
+
             let accessible: Vec<RawSymKind> = entries
                 .iter()
                 .filter(|(_, is_pub)| !is_cross_crate || *is_pub)
@@ -2743,6 +2775,7 @@ fn augment_known_types_for_file(
     base_enums: &HashSet<String>,
     dep_pub_aliases_qualified: &HashMap<String, (Type, Option<Expr>)>,
     crate_local_aliases: &HashMap<String, (Type, Option<Expr>)>,
+    mentioned: &HashSet<String>,
     scope: &FileScope,
     raw_catalogs: &BTreeMap<String, RawCatalog>,
     crate_exports: &BTreeMap<String, ResolvedExports>,
@@ -2753,16 +2786,18 @@ fn augment_known_types_for_file(
 ) {
     let mut structs = base_structs.clone();
     let mut enums = base_enums.clone();
-    let mut aliases = dep_pub_aliases_qualified.clone();
-
-    for (k, v) in crate_local_aliases {
-        aliases.insert(k.clone(), v.clone());
-    }
+    let mut aliases: HashMap<String, (Type, Option<Expr>)> = dep_pub_aliases_qualified
+        .iter()
+        .chain(crate_local_aliases)
+        .filter(|(name, _)| mentioned.contains(*name))
+        .map(|(name, alias)| (name.clone(), alias.clone()))
+        .collect();
 
     fn register_imported(
         structs: &mut HashSet<String>,
         enums: &mut HashSet<String>,
         aliases: &mut HashMap<String, (Type, Option<Expr>)>,
+        mentioned: &HashSet<String>,
         crate_exports: &BTreeMap<String, ResolvedExports>,
         sym: &str,
         dep_crate: &str,
@@ -2775,14 +2810,18 @@ fn augment_known_types_for_file(
             RawSymKind::Enum => {
                 enums.insert(sym.to_string());
             }
-            RawSymKind::TypeAlias => {
+            RawSymKind::TypeAlias if mentioned.contains(sym) => {
                 if let Some(exp) = crate_exports.get(dep_crate) {
                     if let Some(ta) = exp.pub_type_aliases.get(sym) {
                         aliases.insert(sym.to_string(), (ta.base.clone(), ta.refinement.clone()));
                     }
                 }
             }
-            RawSymKind::Fn | RawSymKind::Const | RawSymKind::Resource | RawSymKind::Iface => {}
+            RawSymKind::TypeAlias
+            | RawSymKind::Fn
+            | RawSymKind::Const
+            | RawSymKind::Resource
+            | RawSymKind::Iface => {}
         }
     }
 
@@ -2803,6 +2842,7 @@ fn augment_known_types_for_file(
                     &mut structs,
                     &mut enums,
                     &mut aliases,
+                    mentioned,
                     crate_exports,
                     sym,
                     dep_crate,
@@ -2822,6 +2862,7 @@ fn augment_known_types_for_file(
                     &mut structs,
                     &mut enums,
                     &mut aliases,
+                    mentioned,
                     crate_exports,
                     sym,
                     dep_crate,
@@ -3227,6 +3268,8 @@ fn unfoldable_const_error(
 #[allow(clippy::too_many_arguments)]
 fn order_local_aliases(
     files: &[TokenizedFile],
+    decls: &[AliasDecl],
+    mentioned: &[HashSet<String>],
     file_scopes: &[FileScope],
     base_structs: &HashSet<String>,
     base_enums: &HashSet<String>,
@@ -3236,22 +3279,19 @@ fn order_local_aliases(
     visible_consts: &[ConstValues],
     crate_local_aliases: &mut HashMap<String, (Type, Option<Expr>)>,
 ) {
-    let decls: Vec<AliasDecl> = files
-        .iter()
-        .enumerate()
-        .flat_map(|(i, tf)| alias_decls(i, tf.file_id, &tf.tokens))
-        .collect();
     if decls.is_empty() {
         return;
     }
     let known: Vec<_> = file_scopes
         .iter()
-        .map(|scope| {
+        .zip(mentioned)
+        .map(|(scope, mentioned)| {
             augment_known_types_for_file(
                 base_structs,
                 base_enums,
                 dep_pub_aliases_qualified,
                 &HashMap::new(),
+                mentioned,
                 scope,
                 raw_catalogs,
                 crate_exports,
@@ -4473,7 +4513,7 @@ impl<'a> ResolveCtx<'a> {
                 for a in args.iter_mut().skip(skip) {
                     self.resolve_expr_inner(a, bound_locals, allow_expanded_mangled)?;
                 }
-                if is_intrinsic_callee(callee) {
+                if word_hash::is_builtin_callee(callee) {
                     return Ok(());
                 }
                 self.resolve_callee(callee, span, allow_expanded_mangled)
@@ -5295,19 +5335,6 @@ fn resolve_declared_dep_crate(
     ))
 }
 
-fn is_intrinsic_callee(callee: &str) -> bool {
-    word_hash::is_builtin_callee(callee)
-        || callee.starts_with("io.")
-        || callee.starts_with("mem.")
-        || callee.starts_with("os.")
-        || callee.starts_with("hw.")
-        || callee.starts_with("str.")
-        || callee.starts_with("clock.")
-        || callee.starts_with("slice.")
-        || callee.starts_with("fs.")
-        || callee.starts_with("net.")
-}
-
 fn collect_const_expr_deps(expr: &Expr, out: &mut Vec<String>) {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
@@ -5825,7 +5852,7 @@ fn check_expr_visibility_for_pub(
                     &format!("mark fn '{}' as `pub` or make '{}' private", callee, pub_item_name),
                 ));
             }
-            if !is_intrinsic_callee(callee) {
+            if !word_hash::is_builtin_callee(callee) {
                 if callee == "main" && spec.kind == CrateKind::Bin {
                     if let Some(&is_pub) = local.fns.get("main") {
                         if !is_pub {
@@ -6589,16 +6616,6 @@ fn build_verify_program(
         if dep_own.functions.iter().any(|f| f.name == "main") {
             rename_fn_in_program(&mut dep_own, "main", &mangled_main);
         }
-        for f in &mut dep_own.functions {
-            if f.type_params.is_empty() {
-                f.body.clear();
-            }
-        }
-        for d in &mut dep_own.drops {
-            if d.type_params.is_empty() {
-                d.body.clear();
-            }
-        }
 
         let public = |is_pub: bool, name: &String| is_pub.then(|| name.clone());
         roots.extend(dep_own.consts.iter().filter_map(|c| public(c.is_pub, &c.name)));
@@ -7084,7 +7101,7 @@ fn syntax_error(raw: &str, is_lexer: bool, crate_name: &str, file_path: &str) ->
     err
 }
 
-fn span_error(
+pub(crate) fn span_error(
     code: PkgErrorCode,
     msg: impl Into<String>,
     crate_name: &str,

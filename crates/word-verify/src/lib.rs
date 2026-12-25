@@ -1,6 +1,8 @@
 pub use word_cap as cap;
 mod borrow;
 mod consts;
+mod defaults;
+mod facts;
 mod enum_eq;
 mod escape;
 pub mod diag;
@@ -11,9 +13,12 @@ mod interval;
 mod intrinsics;
 mod invariant;
 mod projection;
+mod prov;
 mod scope;
+mod names;
 mod shadow;
 mod shapes;
+mod shared;
 mod thread;
 mod typecheck;
 pub(crate) use word_cap::items;
@@ -35,6 +40,7 @@ pub use cap::{
 };
 pub use diag::{DiagCause, Diagnostic, VerifyReport};
 
+use crate::names::{in_source_terms, in_source_witness};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use word_ast::ast::*;
@@ -52,7 +58,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m2b-hir-v8";
+const RULES_VERSION: &str = "m2b-hir-v9";
 
 pub struct Verifier<'a> {
     program: &'a Program,
@@ -105,6 +111,8 @@ pub struct Verifier<'a> {
     opaque_counter: std::cell::Cell<usize>,
     named_bools: usize,
     shapes: shapes::Shapes,
+    defaults: defaults::Defaults,
+    placed: Option<borrow::Placed>,
     definitions: BTreeMap<String, word_smt::Formula>,
 }
 
@@ -409,6 +417,8 @@ impl<'a> Verifier<'a> {
             opaque_counter: std::cell::Cell::new(0),
             named_bools: 0,
             shapes,
+            defaults: defaults::Defaults::default(),
+            placed: None,
             definitions: BTreeMap::new(),
         }
     }
@@ -508,6 +518,7 @@ impl<'a> Verifier<'a> {
         } else {
             self.cap_policy.crate_name.clone()
         };
+        let hint = in_source_terms(hint);
         self.diagnostics.push(Diagnostic {
             code,
             cause,
@@ -518,11 +529,11 @@ impl<'a> Verifier<'a> {
             line: span.line,
             col: span.col,
             span: *span,
-            message,
-            violated_contract,
-            counterexample,
-            known,
-            missing,
+            message: in_source_terms(message),
+            violated_contract: violated_contract.map(in_source_terms),
+            counterexample: counterexample.map(in_source_witness).filter(|w| !w.is_empty()),
+            known: known.into_iter().map(in_source_terms).collect(),
+            missing: missing.map(in_source_terms),
             repair_hint: hint.clone(),
             fix_hint: Some(hint),
         });
@@ -565,7 +576,12 @@ impl<'a> Verifier<'a> {
     }
 
     fn proof_hash_for_fn(&self, f: &FnDecl) -> String {
-        let cap_hash = self.cap_hash_for_fn(f);
+        let mut cap_hash = self.cap_hash_for_fn(f);
+        if let Some(placed) = &self.placed {
+            for key in placed.asked.get(&fn_canonical_key(f)).into_iter().flatten() {
+                cap_hash.push_str(&format!("|{key}={:?}", placed.placements.get(key)));
+            }
+        }
         self.program_index.proof_unit_hash_v2(
             f,
             &self.target,
@@ -669,6 +685,7 @@ impl<'a> Verifier<'a> {
         }));
         let total_functions = units.len();
 
+        self.ensure_placed();
         for f in &units {
             let phash = self.proof_hash_for_fn(f);
             proof_hashes.insert(fn_canonical_key(f), phash.clone());
@@ -743,6 +760,7 @@ impl<'a> Verifier<'a> {
             f
         }));
 
+        self.ensure_placed();
         for f in &units {
             // Neon #4: Skip external imported dep `pub fn` empty-body stubs (verified in their own crate).
             if !crate_name.is_empty()
@@ -799,6 +817,19 @@ impl<'a> Verifier<'a> {
                 .map(|s| s.effect.clone())
                 .collect(),
         )
+    }
+
+    pub(crate) fn check_transitive_budget(&mut self, f: &FnDecl) {
+        let owning = self.owning_crate_for(f).to_string();
+        let Some(allowed) = self.cap_policy.budget_for_crate(&owning) else {
+            return;
+        };
+        let label = if owning.is_empty() { "root" } else { &owning };
+        let violations =
+            cap::fn_budget_violations(f, label, allowed, &self.fn_effects, &self.items.generics);
+        for v in violations {
+            self.check_crate_cap_budget(f, &v.effect, v.via_callee.as_deref(), &v.span);
+        }
     }
 
     pub(crate) fn check_crate_cap_budget(
@@ -860,6 +891,9 @@ mod tests;
 
 #[cfg(test)]
 mod tests_gate_v11;
+
+#[cfg(test)]
+mod tests_gate_v12;
 
 #[cfg(test)]
 mod tests_v3;

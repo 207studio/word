@@ -29,6 +29,32 @@ pub const TARGET_NAMES: [&str; 8] = [
     "baremetal-x64",
 ];
 
+pub fn check_target_name(target: &str) -> Result<(), PkgError> {
+    if TARGET_NAMES.contains(&target) {
+        return Ok(());
+    }
+    Err(PkgError::new(
+        PkgErrorCode::TargetUnsupported,
+        format!("unknown target '{}'", target),
+    )
+    .with_hint(format!("supported targets are {}", TARGET_NAMES.join(", "))))
+}
+
+fn check_manifest_target(
+    target: &str,
+    place: &str,
+    file: Option<&str>,
+    line: Option<usize>,
+) -> Result<(), PkgError> {
+    check_target_name(target).map_err(|e| PkgError {
+        code: PkgErrorCode::ManifestParse,
+        message: format!("{} in {place}", e.message),
+        file: file.map(str::to_string),
+        line,
+        ..e
+    })
+}
+
 const SEALABLE_EFFECTS: [&str; 3] = ["raw_mem", "ffi", "sync"];
 
 /// Dependency specification declared via `deps = [...]` or `[dependencies]`.
@@ -370,14 +396,12 @@ fn parse_target_section(
     table: &BTreeMap<String, (TomlValue, usize)>,
     file_str: Option<&str>,
 ) -> Result<(String, PathBuf), PkgError> {
-    if !TARGET_NAMES.contains(&target) {
-        return Err(make_parse_err(
-            file_str,
-            None,
-            &format!("unknown target in section `[target.{}]`", target),
-            &format!("supported targets are {}", TARGET_NAMES.join(", ")),
-        ));
-    }
+    check_manifest_target(
+        target,
+        &format!("section `[target.{}]`", target),
+        file_str,
+        None,
+    )?;
     match table.get("entry") {
         Some((TomlValue::Str(s), line)) => {
             let path = PathBuf::from(s);
@@ -722,7 +746,24 @@ fn build_package_manifest(
     };
 
     let targets = match pkg_tbl.get("targets") {
-        Some((val, line)) => Some(expect_string_set(val, "targets", file_str, *line)?),
+        Some((val, line)) => {
+            let set = expect_string_set(val, "targets", file_str, *line)?;
+            if set.is_empty() {
+                return Err(make_parse_err(
+                    file_str,
+                    Some(*line),
+                    "`targets` cannot be empty",
+                    &format!(
+                        "omit `targets` to support every target, or list any of {}",
+                        TARGET_NAMES.join(", ")
+                    ),
+                ));
+            }
+            for target in &set {
+                check_manifest_target(target, "`targets`", file_str, Some(*line))?;
+            }
+            Some(set)
+        }
         None => None,
     };
 

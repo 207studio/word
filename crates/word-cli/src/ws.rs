@@ -17,11 +17,12 @@ use word_codegen::{
     x64::CodegenX64,
 };
 use word_hash::{contract_hash, sha256_hex, CrateProofCache};
-use word_pkg::manifest::CrateKind;
+use word_manifest::manifest::{CrateKind, TARGET_NAMES};
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::{PkgError, PkgErrorCode};
-use word_verify::{audit_program_effects_sealed, CrateCapPolicy, Diagnostic, Verifier};
+use word_verify::{CrateCapPolicy, Diagnostic, Verifier};
 
+use crate::audit;
 use crate::json::{
     diag_to_json, emit_error, emit_human_diag, emit_pkg_error, json_opt_str, json_str,
     generic_suffix, json_str_array, ownership_prefix, wants_agent_format,
@@ -34,33 +35,14 @@ use crate::load::{self, sealed_sets, LoadedWorkspace};
 use crate::merge;
 use crate::pipeline;
 use crate::run;
+use crate::stack;
 
-pub const ALL_TARGETS: &[&str] = &[
-    "linux-x64",
-    "wasm32",
-    "baremetal-x64",
-    "windows-x64",
-    "linux-arm64",
-    "android-arm64",
-    "macos-arm64",
-    "ios-arm64",
-];
-
-pub const ALL_TARGETS_LIST: &str =
-    "linux-x64, baremetal-x64, wasm32, windows-x64, linux-arm64, android-arm64, macos-arm64, ios-arm64";
+pub fn target_list() -> String {
+    TARGET_NAMES.join(", ")
+}
 
 pub fn is_valid_target(target: &str) -> bool {
-    matches!(
-        target,
-        "linux-x64"
-            | "baremetal-x64"
-            | "wasm32"
-            | "windows-x64"
-            | "linux-arm64"
-            | "android-arm64"
-            | "macos-arm64"
-            | "ios-arm64"
-    )
+    TARGET_NAMES.contains(&target)
 }
 
 pub fn is_elf_exec_target(target: &str) -> bool {
@@ -278,7 +260,7 @@ pub fn ws_usage() {
     eprintln!("  wordc ws inspect        [dir] [--compact] [--target=<t>] [--std=DIR] [--format=agent|human]");
     eprintln!("  wordc ws audit          [dir] [--target=<t>] [--std=DIR] [--format=agent|human]");
     eprintln!("  wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--format=agent|human]");
-    eprintln!("  Targets: {}", ALL_TARGETS_LIST);
+    eprintln!("  Targets: {}", target_list());
 }
 
 fn parse_jobs(raw: &str, agent_fmt: bool) -> usize {
@@ -311,6 +293,28 @@ fn load_or_exit(dir: &Path, target: &str, std_dir: Option<&Path>, agent_fmt: boo
     }
 }
 
+fn require_crates(ws: &ResolvedWorkspace, dir: &str, target: &str, agent_fmt: bool) {
+    let crates = &ws.graph.crates;
+    if crates.values().any(|spec| spec.supports_target(target)) {
+        return;
+    }
+    let (code, message, hint) = if crates.is_empty() {
+        (
+            PkgErrorCode::ManifestParse,
+            format!("workspace '{}' has no crates: nothing was checked", dir),
+            "list at least one crate directory in `members` of the workspace Word.toml".to_string(),
+        )
+    } else {
+        (
+            PkgErrorCode::TargetUnsupported,
+            format!("none of the {} workspace crate(s) supports target '{}': nothing was checked", crates.len(), target),
+            format!("pass a `--target` that a crate supports, or add \"{}\" to the `targets` of a crate", target),
+        )
+    };
+    emit_pkg_error(&PkgError::new(code, message).with_hint(hint), agent_fmt);
+    process::exit(2);
+}
+
 pub fn std_root_field(std_used: Option<&str>) -> String {
     std_used
         .map(|p| format!("\"std_root\": {}, ", json_str(p)))
@@ -335,11 +339,11 @@ fn validate_target_or_exit(target: &str, agent_fmt: bool) {
             None,
             &format!(
                 "unknown target '{}' (supported targets: {})",
-                target, ALL_TARGETS_LIST
+                target, target_list()
             ),
             Some(&format!(
                 "pass `--target=<t>` where `<t>` is one of: {}",
-                ALL_TARGETS_LIST
+                target_list()
             )),
         );
         process::exit(2);
@@ -590,7 +594,7 @@ pub fn verify_workspace_crates(
 
             std::thread::scope(|s| {
                 for _ in 0..worker_count {
-                    s.spawn(|| loop {
+                    let worker = || loop {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                         if idx >= wave.len() {
                             break;
@@ -600,7 +604,11 @@ pub fn verify_workspace_crates(
                         if let Ok(mut guard) = collected.lock() {
                             guard.push(res);
                         }
-                    });
+                    };
+                    if let Err(e) = stack::compiler_thread().spawn_scoped(s, worker) {
+                        eprintln!("error: cannot start a verification worker: {}", e);
+                        process::exit(4);
+                    }
                 }
             });
 
@@ -768,7 +776,7 @@ fn cmd_ws_verify(args: &[String]) {
                     "missing value for `--target`",
                     Some(&format!(
                         "pass `--target=<t>` where `<t>` is one of: {}",
-                        ALL_TARGETS_LIST
+                        target_list()
                     )),
                 );
                 process::exit(2);
@@ -836,6 +844,7 @@ fn cmd_ws_verify(args: &[String]) {
     let std_used = loaded.std_used;
     let parse_us = t_parse.elapsed().as_micros();
 
+    require_crates(&ws, ws_dir, &target, agent_fmt);
     let selected = match select_crates_for_verify(&ws, crate_filter.as_deref(), &target) {
         Ok(list) => list,
         Err(e) => {
@@ -1067,7 +1076,7 @@ fn cmd_ws_build(args: &[String]) {
                     "missing value for `--target`",
                     Some(&format!(
                         "pass comma-separated `--target=<t1,t2,...>` from: {}",
-                        ALL_TARGETS_LIST
+                        target_list()
                     )),
                 );
                 process::exit(2);
@@ -1161,7 +1170,7 @@ fn cmd_ws_build(args: &[String]) {
                 "empty target in `--target` list",
                 Some(&format!(
                     "use comma-separated targets from: {}",
-                    ALL_TARGETS_LIST
+                    target_list()
                 )),
             );
             process::exit(2);
@@ -1270,7 +1279,7 @@ fn cmd_ws_build(args: &[String]) {
                 )
                 .with_hint(&format!(
                     "add a crate supporting this target or pass `--target=<t>` from: {}",
-                    ALL_TARGETS_LIST
+                    target_list()
                 ));
                 emit_pkg_error(&err, agent_fmt);
                 process::exit(2);
@@ -2218,76 +2227,6 @@ fn cmd_ws_inspect(args: &[String]) {
     );
 }
 
-fn linked_declarations(ws: &ResolvedWorkspace) -> ast::Program {
-    let mut combined = ast::Program::default();
-    for cname in &ws.graph.topo_order {
-        let program = &ws.crates[cname].resolved_program;
-        combined.consts.extend(program.consts.iter().cloned());
-        combined.resources.extend(program.resources.iter().cloned());
-        combined.structs.extend(program.structs.iter().cloned());
-        combined.enums.extend(program.enums.iter().cloned());
-        combined.type_aliases.extend(program.type_aliases.iter().cloned());
-        combined.ifaces.extend(program.ifaces.iter().cloned());
-        combined.iface_impls.extend(program.iface_impls.iter().cloned());
-        combined.functions.extend(program.functions.iter().cloned());
-        combined.drops.extend(program.drops.iter().cloned());
-        combined.extern_fns.extend(program.extern_fns.iter().cloned());
-    }
-    combined
-}
-
-fn with_uninstantiated(declared: &ast::Program, mut mono: ast::Program) -> ast::Program {
-    let instantiated: BTreeSet<(&str, &str)> = mono
-        .functions
-        .iter()
-        .filter_map(|f| Some((f.crate_name.as_str(), f.mono_origin.as_deref()?)))
-        .chain(mono.structs.iter().filter_map(|s| Some((s.crate_name.as_str(), s.mono_origin.as_deref()?))))
-        .chain(mono.enums.iter().filter_map(|e| Some((e.crate_name.as_str(), e.mono_origin.as_deref()?))))
-        .collect();
-    let pending = |crate_name: &str, name: &str| !instantiated.contains(&(crate_name, name));
-    let functions: Vec<ast::FnDecl> = declared
-        .functions
-        .iter()
-        .filter(|f| !f.type_params.is_empty() && pending(&f.crate_name, &f.name))
-        .cloned()
-        .collect();
-    let all_types = !functions.is_empty();
-    let structs: Vec<ast::StructDecl> = declared
-        .structs
-        .iter()
-        .filter(|s| !s.type_params.is_empty() && (all_types || pending(&s.crate_name, &s.name)))
-        .cloned()
-        .collect();
-    let enums: Vec<ast::EnumDecl> = declared
-        .enums
-        .iter()
-        .filter(|e| !e.type_params.is_empty() && (all_types || pending(&e.crate_name, &e.name)))
-        .cloned()
-        .collect();
-    let templates: BTreeSet<(&str, &str)> = structs
-        .iter()
-        .map(|s| (s.crate_name.as_str(), s.name.as_str()))
-        .chain(enums.iter().map(|e| (e.crate_name.as_str(), e.name.as_str())))
-        .collect();
-    let drops: Vec<ast::DropDecl> = declared
-        .drops
-        .iter()
-        .filter(|d| !d.type_params.is_empty() && templates.contains(&(d.crate_name.as_str(), d.type_name.as_str())))
-        .cloned()
-        .collect();
-    mono.functions.extend(functions);
-    mono.structs.extend(structs);
-    mono.enums.extend(enums);
-    mono.drops.extend(drops);
-    mono
-}
-
-fn audited_program(ws: &ResolvedWorkspace) -> Result<ast::Program, String> {
-    let declared = linked_declarations(ws);
-    let mono = word_mono::monomorphize_program(&declared)?;
-    Ok(with_uninstantiated(&declared, mono))
-}
-
 fn cmd_ws_audit(args: &[String]) {
     let agent_fmt_early = wants_agent_format(args, false);
     let mut dir: Option<String> = None;
@@ -2376,9 +2315,10 @@ fn cmd_ws_audit(args: &[String]) {
     let ws = loaded.ws;
     let std_used = loaded.std_used;
 
+    require_crates(&ws, ws_dir, &target, agent_fmt);
     let budgets = collect_all_budgets(&ws);
-    let audited = match audited_program(&ws) {
-        Ok(program) => program,
+    let report = match audit::report(&ws, &budgets) {
+        Ok(report) => report,
         Err(e) => {
             if agent_fmt {
                 println!(
@@ -2392,7 +2332,6 @@ fn cmd_ws_audit(args: &[String]) {
         }
     };
 
-    let report = audit_program_effects_sealed(&audited, &budgets, &sealed_sets(&ws));
     let raw_mem_crates: Vec<&str> = report.raw_mem_crates.iter().map(String::as_str).collect();
     let elapsed_us = t0.elapsed().as_micros();
     let ok = report.is_clean();

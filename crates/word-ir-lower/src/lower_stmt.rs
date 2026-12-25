@@ -1,8 +1,10 @@
 use word_ast::ast::*;
 
 use word_ir::ir::{IrBinOp, IrRetTy, IrType, IrUnOp, Inst, MemWidth, Terminator, ValueId};
-use word_ir::layout::{flatten_field_access, ir_type_of, is_numeric_literal, mem_width_of};
-use crate::lower::{Binding, FnLowerCtx, Place};
+use word_ir::layout::{
+    checked_binop, flatten_field_access, ir_type_of, is_numeric_literal, mem_width_of,
+};
+use crate::lower::{is_array_literal, Binding, FnLowerCtx, Place};
 use crate::lower_ext::is_diverging_call;
 
 fn is_legacy_class(ty: IrType) -> bool {
@@ -97,6 +99,60 @@ fn int_op(op: BinOp) -> Result<IrBinOp, String> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Literal {
+    Int(i64),
+    Float(f64),
+}
+
+fn literal_int_op(op: BinOp, a: i64, b: i64) -> Option<i64> {
+    match op {
+        BinOp::Shr => (0..64)
+            .contains(&b)
+            .then(|| ((a as u64) >> b) as i64),
+        BinOp::Add
+        | BinOp::Sub
+        | BinOp::Mul
+        | BinOp::Div
+        | BinOp::Mod
+        | BinOp::BitAnd
+        | BinOp::BitOr
+        | BinOp::BitXor
+        | BinOp::Shl => checked_binop(op, a, b).ok(),
+        _ => None,
+    }
+}
+
+fn literal_float_op(op: BinOp, a: f64, b: f64) -> Option<f64> {
+    let value = match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        BinOp::Div => a / b,
+        _ => return None,
+    };
+    (!value.is_nan()).then_some(value)
+}
+
+fn literal_value(expr: &Expr) -> Option<Literal> {
+    match &expr.kind {
+        ExprKind::Int(n) => Some(Literal::Int(*n)),
+        ExprKind::Float(bits) => Some(Literal::Float(f64::from_bits(*bits))),
+        ExprKind::UnOp(UnOp::Neg, x) => match literal_value(x)? {
+            Literal::Int(n) => n.checked_neg().map(Literal::Int),
+            Literal::Float(f) => Some(Literal::Float(-f)),
+        },
+        ExprKind::BinOp(op, l, r) => match (literal_value(l)?, literal_value(r)?) {
+            (Literal::Int(a), Literal::Int(b)) => literal_int_op(*op, a, b).map(Literal::Int),
+            (Literal::Float(a), Literal::Float(b)) => {
+                literal_float_op(*op, a, b).map(Literal::Float)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn ends_in_value_if(body: &[Stmt]) -> bool {
     matches!(
         body.last().map(|s| &s.kind),
@@ -173,36 +229,58 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     pub(crate) fn lower_coerced(&mut self, expr: &Expr, ty: &Type) -> Result<ValueId, String> {
-        let want = ir_type_of(ty);
-        let v = self.lower_typed(expr, Some(want))?;
+        self.lower_as(expr, ir_type_of(ty))
+    }
+
+    fn lower_as(&mut self, expr: &Expr, want: IrType) -> Result<ValueId, String> {
+        let v = match literal_value(expr) {
+            Some(value) => self.emit_literal(value, want)?,
+            None => self.lower_scalar_expr(expr)?,
+        };
         self.coerce(v, want)
     }
 
-    pub(crate) fn lower_scalar_expr(&mut self, expr: &Expr) -> Result<ValueId, String> {
-        self.lower_typed(expr, None)
+    pub(crate) fn lower_literal_operand(
+        &mut self,
+        expr: &Expr,
+        other: IrType,
+    ) -> Result<ValueId, String> {
+        if is_legacy_class(other) {
+            self.lower_scalar_expr(expr)
+        } else {
+            self.lower_as(expr, other)
+        }
     }
 
-    fn lower_int_literal(&mut self, n: i64, hint: Option<IrType>) -> Result<ValueId, String> {
-        match hint {
-            Some(t) if t.is_float() => {
-                let bits = if t == IrType::F32 {
-                    (n as f32).to_bits() as u64
-                } else {
-                    (n as f64).to_bits()
-                };
-                Ok(self.emit_const_float(bits, t))
-            }
-            Some(t) if !is_legacy_class(t) => {
-                let in_range = ast_int_type(t)
-                    .and_then(|a| a.int_bounds())
-                    .is_some_and(|(lo, hi)| (lo..=hi).contains(&(n as i128)));
-                if !in_range {
-                    return Err(format!("lower: literal {} does not fit {:?}", n, t));
-                }
-                Ok(self.emit_const_int(n, t))
-            }
-            _ => Ok(self.emit_const_int(n, IrType::I64)),
+    pub(crate) fn lower_scalar_expr(&mut self, expr: &Expr) -> Result<ValueId, String> {
+        if let Some(ty) = self.aggregate_type_of(expr) {
+            return Err(format!(
+                "lower: E_TYPE_MISMATCH: '{}' is `{}`, which has no scalar value",
+                expr.to_source(),
+                ty.display()
+            ));
         }
+        self.lower_value(expr)
+    }
+
+    fn emit_literal(&mut self, value: Literal, want: IrType) -> Result<ValueId, String> {
+        let n = match value {
+            Literal::Float(f) if want == IrType::F32 => {
+                return Ok(self.emit_const_float((f as f32).to_bits() as u64, IrType::F32));
+            }
+            Literal::Float(f) => return Ok(self.emit_const_float(f.to_bits(), IrType::F64)),
+            Literal::Int(n) => n,
+        };
+        if is_legacy_class(want) || want.is_float() {
+            return Ok(self.emit_const_int(n, IrType::I64));
+        }
+        let in_range = ast_int_type(want)
+            .and_then(|a| a.int_bounds())
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&(n as i128)));
+        if !in_range {
+            return Err(format!("lower: literal {} does not fit {:?}", n, want));
+        }
+        Ok(self.emit_const_int(n, want))
     }
 
     pub(crate) fn aggregate_type_of(&self, expr: &Expr) -> Option<Type> {
@@ -399,34 +477,13 @@ impl<'a> FnLowerCtx<'a> {
         }))
     }
 
-    pub(crate) fn lower_typed(
-        &mut self,
-        expr: &Expr,
-        hint: Option<IrType>,
-    ) -> Result<ValueId, String> {
-        if let Some(ty) = self.aggregate_type_of(expr) {
-            return Err(format!(
-                "lower: E_TYPE_MISMATCH: '{}' is `{}`, which has no scalar value",
-                expr.to_source(),
-                ty.display()
-            ));
+    pub(crate) fn lower_value(&mut self, expr: &Expr) -> Result<ValueId, String> {
+        if let Some(value) = literal_value(expr) {
+            return self.emit_literal(value, IrType::I64);
         }
-        self.lower_value(expr, hint)
-    }
-
-    pub(crate) fn lower_value(
-        &mut self,
-        expr: &Expr,
-        hint: Option<IrType>,
-    ) -> Result<ValueId, String> {
         match &expr.kind {
-            ExprKind::Int(n) => self.lower_int_literal(*n, hint),
-            ExprKind::Float(bits) => Ok(if hint == Some(IrType::F32) {
-                let narrow = (f64::from_bits(*bits) as f32).to_bits() as u64;
-                self.emit_const_float(narrow, IrType::F32)
-            } else {
-                self.emit_const_float(*bits, IrType::F64)
-            }),
+            ExprKind::Int(n) => Ok(self.emit_const_int(*n, IrType::I64)),
+            ExprKind::Float(bits) => Ok(self.emit_const_float(*bits, IrType::F64)),
             ExprKind::Cast(inner, ty) => self.lower_cast(inner, ty),
             ExprKind::Bool(b) => Ok(self.emit_const_int(if *b { 1 } else { 0 }, IrType::Bool)),
             ExprKind::Unit => Ok(self.emit_const_int(0, IrType::Unit)),
@@ -452,12 +509,7 @@ impl<'a> FnLowerCtx<'a> {
                 }
             }
             ExprKind::UnOp(UnOp::Neg, inner) => {
-                if let (ExprKind::Int(n), Some(t)) = (&inner.kind, hint) {
-                    if !is_legacy_class(t) && !t.is_float() {
-                        return self.lower_int_literal(n.wrapping_neg(), hint);
-                    }
-                }
-                let v = self.lower_typed(inner, hint)?;
+                let v = self.lower_scalar_expr(inner)?;
                 self.reject_unit(v)?;
                 let ty = self.val_type(v);
                 if ty.is_float() {
@@ -475,7 +527,7 @@ impl<'a> FnLowerCtx<'a> {
             ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), lhs, rhs) => {
                 self.lower_short_circuit(*op == BinOp::Or, lhs, rhs)
             }
-            ExprKind::BinOp(op, lhs, rhs) => self.lower_binop(*op, lhs, rhs, hint),
+            ExprKind::BinOp(op, lhs, rhs) => self.lower_binop(*op, lhs, rhs),
             ExprKind::FieldAccess(_, _) => self.lower_field_read(expr),
             ExprKind::Index(arr, idx) => self.lower_index_read(arr, idx),
             ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _) => {
@@ -485,7 +537,7 @@ impl<'a> FnLowerCtx<'a> {
                 "lower: unresolved ArrayRepeatConst length constant '{}'",
                 name
             )),
-            ExprKind::Call { callee, args, .. } => self.lower_call_expr(expr, callee, args, hint),
+            ExprKind::Call { callee, args, .. } => self.lower_call_expr(expr, callee, args),
             ExprKind::MethodCall { .. }
             | ExprKind::Try(_)
             | ExprKind::IfExpr { .. }
@@ -586,31 +638,21 @@ impl<'a> FnLowerCtx<'a> {
         &mut self,
         lhs: &Expr,
         rhs: &Expr,
-        hint: Option<IrType>,
         shift: bool,
     ) -> Result<(ValueId, ValueId), String> {
-        let (ll, rl) = (is_numeric_literal(lhs), is_numeric_literal(rhs));
-        let hint = hint.filter(|t| !is_legacy_class(*t));
-        if shift {
-            let lv = self.lower_typed(lhs, if ll { hint } else { None })?;
+        let mixed = !shift && is_numeric_literal(lhs) != is_numeric_literal(rhs);
+        if mixed && is_numeric_literal(lhs) {
             let rv = self.lower_scalar_expr(rhs)?;
+            let lv = self.lower_literal_operand(lhs, self.val_type(rv))?;
             return Ok((lv, rv));
         }
-        if ll && rl {
-            let lv = self.lower_typed(lhs, hint)?;
-            let rv = self.lower_typed(rhs, hint)?;
-            Ok((lv, rv))
-        } else if ll {
-            let rv = self.lower_scalar_expr(rhs)?;
-            let ty = self.val_type(rv);
-            let lv = self.lower_typed(lhs, Some(ty))?;
-            Ok((lv, rv))
+        let lv = self.lower_scalar_expr(lhs)?;
+        let rv = if mixed {
+            self.lower_literal_operand(rhs, self.val_type(lv))?
         } else {
-            let lv = self.lower_scalar_expr(lhs)?;
-            let ty = self.val_type(lv);
-            let rv = self.lower_typed(rhs, rl.then_some(ty))?;
-            Ok((lv, rv))
-        }
+            self.lower_scalar_expr(rhs)?
+        };
+        Ok((lv, rv))
     }
 
     fn lower_binop(
@@ -618,7 +660,6 @@ impl<'a> FnLowerCtx<'a> {
         op: BinOp,
         lhs: &Expr,
         rhs: &Expr,
-        hint: Option<IrType>,
     ) -> Result<ValueId, String> {
         let compare = matches!(
             op,
@@ -630,8 +671,7 @@ impl<'a> FnLowerCtx<'a> {
                 return Ok(result);
             }
         }
-        let hint = if compare { None } else { hint };
-        let (mut lv, mut rv) = self.lower_operands(lhs, rhs, hint, shift)?;
+        let (mut lv, mut rv) = self.lower_operands(lhs, rhs, shift)?;
         self.reject_unit(lv)?;
         self.reject_unit(rv)?;
         let (a, b) = (self.val_type(lv), self.val_type(rv));
@@ -671,9 +711,8 @@ impl<'a> FnLowerCtx<'a> {
         &mut self,
         callee: &str,
         args: &[Expr],
-        hint: Option<IrType>,
     ) -> Result<ValueId, String> {
-        let (lv, rv) = self.lower_operands(&args[0], &args[1], hint, false)?;
+        let (lv, rv) = self.lower_operands(&args[0], &args[1], false)?;
         self.reject_unit(lv)?;
         self.reject_unit(rv)?;
         let (a, b) = (self.val_type(lv), self.val_type(rv));
@@ -723,9 +762,8 @@ impl<'a> FnLowerCtx<'a> {
 
     fn lower_field_read(&mut self, expr: &Expr) -> Result<ValueId, String> {
         let (root, fields) = flatten_field_access(expr);
-        let root_ty = self
-            .infer_expr_type(root)
-            .ok_or_else(|| "lower: cannot infer base type of field access".to_string())?;
+        let root_ty =
+            self.require_type(root, "lower: cannot infer base type of field access")?;
         let (total_off, final_ty) = self
             .mod_ctx
             .layouts
@@ -751,9 +789,7 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     fn lower_index_read(&mut self, arr: &Expr, idx: &Expr) -> Result<ValueId, String> {
-        let arr_ty = self.infer_expr_type(arr).ok_or_else(|| {
-            format!("lower: cannot infer the type of '{}'", arr.to_source())
-        })?;
+        let arr_ty = self.require_type(arr, "lower: cannot infer the type of an indexed value")?;
         let elem_ty = self.element_type(&arr_ty)?;
         self.reject_droppable_temp(arr, &arr_ty)?;
         let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
@@ -796,10 +832,12 @@ impl<'a> FnLowerCtx<'a> {
         ty: &Type,
         value: &Expr,
     ) -> Result<(), String> {
-        let inferred = if *ty == Type::Infer {
-            self.infer_expr_type(value)
-        } else {
+        let inferred = if *ty != Type::Infer {
             Some(ty.clone())
+        } else if is_array_literal(value) {
+            Some(self.require_type(value, "lower: cannot infer the type of an array literal")?)
+        } else {
+            self.infer_expr_type(value)
         };
         let needs_value = *ty == Type::Infer
             && inferred
@@ -1186,6 +1224,12 @@ impl<'a> FnLowerCtx<'a> {
                     ));
                 }
                 let eff_ty = self.infer_let_match_type(ty, arms);
+                if eff_ty == Type::Infer {
+                    return Err(format!(
+                        "lower: E_TYPE_MISMATCH: annotate the type of 'let {}': a match arm has no single type",
+                        name
+                    ));
+                }
                 let target_slot = self.alloc_slot_for_type(&eff_ty)?;
                 self.lower_match(scrutinee, arms, Some((target_slot, &eff_ty)))?;
                 let mut binding = Binding::new(Place::Slot(target_slot), eff_ty.clone(), false);

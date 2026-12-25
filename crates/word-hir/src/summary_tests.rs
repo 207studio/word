@@ -1,4 +1,4 @@
-use crate::{compute_summaries, FnSummary, RoReturn, RoWrite};
+use crate::{compute_summaries, FnSummary, MemorySource, RoReturn, RoWrite};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use word_parse::lexer::tokenize;
@@ -244,6 +244,13 @@ fn canonical_bytes_cover_every_field() {
         |s, v, _| s.param_stores = BTreeMap::from([((0, String::new()), v)]),
         |s, v, _| s.returns_params = v,
         |s, v, _| s.mutates_params = v,
+        |s, v, _| s.memory.frees = v,
+        |s, v, _| s.memory.explicit_frees = v,
+        |s, v, _| s.memory.returns = v,
+        |s, _, _| s.memory.result = BTreeSet::from([MemorySource::Param(1)]),
+        |s, _, _| s.memory.result = BTreeSet::from([MemorySource::Memory(1)]),
+        |s, _, _| s.memory.stores = BTreeMap::from([(0, BTreeSet::from([MemorySource::Param(1)]))]),
+        |s, v, _| s.memory.loads = BTreeMap::from([((0, String::new()), v)]),
         |s, _, n| s.direct_effects = n,
         |s, _, n| s.transitive_effects = n,
         |s, _, _| s.in_recursive_scc = true,
@@ -283,4 +290,273 @@ fn dag_shaped_types_are_summarised_in_linear_time() {
     );
     assert_eq!(frees(&format!("{drops}fn f(own s: S0) -> i64 {{ ret 0; }}\n"), "f"), [0]);
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+const B: &str = "struct B { ptr: i64, cap: i64 }\nstruct O { inner: B, n: i64 }\n\
+    fn regrow(inout b: B) -> i64 eff { mem, raw_mem } { mem.free(b.ptr, 16); b.ptr = mem.alloc(16); ret 0; }\n";
+
+fn replaces(params: &str, body: &str) -> bool {
+    let src = format!("{B}fn target({params}) -> i64 eff {{ mem, raw_mem }} {{ {body} ret 0; }}\n");
+    let s = summary(&src, "target");
+    assert!(s.frees_params.contains(&0), "{body}");
+    s.replaces_params.contains(&0)
+}
+
+#[test]
+fn a_value_derived_from_the_freed_pointer_is_not_a_replacement() {
+    for body in [
+        "let q = b.ptr + 0; mem.free(b.ptr, 16); b.ptr = q;",
+        "let a: [i64; 1] = [b.ptr]; mem.free(b.ptr, 16); b.ptr = a[0];",
+        "let t = B { ptr: b.ptr, cap: 0 }; mem.free(b.ptr, 16); b.ptr = t.ptr;",
+        "let q = if b.cap > 0 { b.ptr } else { 0 }; mem.free(b.ptr, 16); b.ptr = q;",
+        "let q = match b.cap { 0 => 0, _ => b.ptr }; mem.free(b.ptr, 16); b.ptr = q;",
+        "let q = b.ptr as u64; mem.free(b.ptr, 16); b.ptr = q as i64;",
+        "let a = mem.alloc(16); mem.store_i64(a, 0, b.ptr); mem.free(b.ptr, 16); b.ptr = mem.load_i64(a, 0);",
+        "let q = b.ptr + 0; mem.free(b.ptr, 16); b = B { ptr: q, cap: 0 };",
+        "let q = b.ptr; b.ptr = mem.alloc(16); mem.free(q, 16); b.ptr = q;",
+        "let q = b.ptr; let z = regrow(b); b.ptr = q;",
+        "b = B { ptr: mem.alloc(16), cap: 16 }; mem.free(b.ptr, 16);",
+    ] {
+        assert!(!replaces("inout b: B", body), "{body}");
+    }
+    for body in [
+        "let q = b.cap + 0; mem.free(b.ptr, 16); b.ptr = q;",
+        "let a: [i64; 1] = [b.cap]; mem.free(b.ptr, 16); b.ptr = a[0];",
+        "let q = if b.cap > 0 { mem.alloc(16) } else { 0 }; mem.free(b.ptr, 16); b.ptr = q;",
+        "let z = regrow(b); let y = regrow(b);",
+    ] {
+        assert!(replaces("inout b: B", body), "{body}");
+    }
+}
+
+#[test]
+fn a_droppable_value_rebuilt_from_its_own_pointer_is_not_replaced() {
+    let swap = |body: &str| {
+        let src = format!("{D}fn swap(inout d: D) -> i64 eff {{ mem, raw_mem }} {{ {body} ret 0; }}\n");
+        let s = summary(&src, "swap");
+        assert_eq!(s.frees_params, BTreeSet::from([0]), "{body}");
+        s.replaces_params
+    };
+    let none = BTreeSet::new();
+    assert_eq!(swap("let q = d.p + 0; mem.free(d.p, 16); d.p = q;"), none);
+    assert_eq!(swap("d = D { p: d.p };"), none);
+    assert_eq!(swap("d = D { p: 0 };"), BTreeSet::from([0]));
+}
+
+#[test]
+fn replacing_a_local_copy_replaces_the_source_only_when_written_back() {
+    assert!(!replaces("inout b: O", "let c = b.inner; let z = regrow(c);"));
+    assert!(replaces("inout b: O", "let c = b.inner; let z = regrow(c); b.inner = c;"));
+}
+
+#[test]
+fn a_freed_parameter_moved_into_another_is_not_a_replacement() {
+    let src = format!(
+        "{B}fn mv(inout b: B, inout c: B) -> i64 eff {{ mem, raw_mem }} {{ mem.free(b.ptr, 16); mem.free(c.ptr, 16); b.ptr = c.ptr; c.ptr = mem.alloc(16); ret 0; }}\n"
+    );
+    assert_eq!(summary(&src, "mv").replaces_params, BTreeSet::from([1]));
+}
+
+#[test]
+fn moving_bytes_out_of_a_buffer_does_not_carry_its_pointer() {
+    for (from, to) in [("b.ptr", "fresh"), ("fresh", "b.ptr")] {
+        let body = format!(
+            "let fresh = mem.alloc(32); mem.move_bytes({to}, 0, {from}, 0, 16); if b.cap > 0 {{ mem.free(b.ptr, b.cap); }} b.ptr = fresh; b.cap = 32;"
+        );
+        assert!(replaces("inout b: B", &body), "{body}");
+    }
+}
+
+const MEM: &str = "struct P { ptr: i64, cap: i64 }\n\
+    struct S { buf: i64 }\n\
+    drop S(self) eff { mem, raw_mem } { let q = mem.load_i64(self.buf, 0); mem.free(q, 16); mem.free(self.buf, 16); }\n\
+    fn put_in(a: i64, p: i64) -> i64 eff { raw_mem } { mem.store_i64(a, 0, p); ret 0; }\n\
+    fn get_from(a: i64) -> i64 eff { raw_mem } { ret mem.load_i64(a, 0); }\n\
+    fn free_in(a: i64) -> i64 eff { mem, raw_mem } { mem.free(mem.load_i64(a, 0), 16); ret 0; }\n\
+    fn wrap(p: i64) -> i64 eff { mem, raw_mem } { let a = mem.alloc(16); mem.store_i64(a, 0, p); ret a; }\n\
+    fn swap_in(a: i64, p: i64) -> i64 eff { raw_mem } { let old = mem.load_i64(a, 0); mem.store_i64(a, 0, p); ret old; }\n\
+    fn set_ptr(inout b: P, p: i64) -> i64 { b.ptr = p; ret 0; }\n\
+    fn work(p: i64) -> i64 eff { mem, raw_mem } { mem.free(p, 16); ret 0; }\n";
+
+fn memory_kill(body: &str) -> Vec<usize> {
+    frees(&format!("{MEM}fn kill(p: i64) -> i64 eff {{ mem, raw_mem, sync }} {{ let a = mem.alloc(16); {body} ret 0; }}\n"), "kill")
+}
+
+#[test]
+fn provenance_survives_memory() {
+    for body in [
+        "mem.store_i64(a, 0, p); let q = mem.load_i64(a, 0); mem.free(q, 16);",
+        "mem.store_u64(a, 0, p as u64); mem.free(mem.load_u64(a, 0) as i64, 16);",
+        "mem.put::<P>(a, 0, P { ptr: p, cap: 0 }); let x: P = mem.take::<P>(a, 0); mem.free(x.ptr, 16);",
+        "mem.put::<P>(a, 0, P { ptr: p, cap: 0 }); let x: P = mem.copy::<P>(a, 0); mem.free(x.ptr, 16);",
+        "let c = mem.alloc(16); mem.store_i64(a, 0, p); mem.move_bytes(c, 0, a, 0, 16); mem.free(mem.load_i64(c, 0), 16);",
+        "atomic.store(a, 0, p); mem.free(atomic.load(a, 0), 16);",
+        "let o = atomic.cas(a, 0, 0, p); mem.free(mem.load_i64(a, 0), 16);",
+        "mem.store_i64(a, 0, p); mem.free(atomic.fetch_add(a, 0, 0), 16);",
+        "let s = mem.slice::<i64>(a, 0, 2); slice.set(s, 0, p); mem.free(mem.load_i64(a, 0), 16);",
+        "mem.store_i64(a, 0, p); let s = mem.slice::<i64>(a, 0, 2); mem.free(s[0], 16);",
+        "let z = set_ptr(mem.place::<P>(a, 0), p); let x: P = mem.take::<P>(a, 0); mem.free(x.ptr, 16);",
+        "let c = a + 8; mem.store_i64(c, 0, p); mem.free(mem.load_i64(a, 8), 16);",
+        "let c = mem.alloc(16); mem.store_i64(a, 0, p); mem.store_i64(c, 0, a); mem.free(mem.load_i64(mem.load_i64(c, 0), 0), 16);",
+        "let h = P { ptr: a, cap: 0 }; mem.store_i64(h.ptr, 0, p); mem.free(mem.load_i64(h.ptr, 0), 16);",
+        "mem.store_i64(4096, 0, p); mem.free(mem.load_i64(8192, 0), 16);",
+        "mem.unlisted(a, p); mem.free(mem.load_i64(a, 0), 16);",
+        "mem.free(mem.unlisted(p), 16);",
+    ] {
+        assert_eq!(memory_kill(body), [0], "{body}");
+    }
+}
+
+#[test]
+fn provenance_survives_memory_across_calls_and_drops() {
+    for body in [
+        "let z = put_in(a, p); mem.free(mem.load_i64(a, 0), 16);",
+        "mem.store_i64(a, 0, p); mem.free(get_from(a), 16);",
+        "mem.store_i64(a, 0, p); let z = free_in(a);",
+        "mem.free(mem.load_i64(wrap(p), 0), 16);",
+        "mem.store_i64(a, 0, p); let s = S { buf: a };",
+        "let z = swap_in(a, p); mem.free(swap_in(a, 0), 16);",
+        "let t = thread.spawn(work, p);",
+    ] {
+        assert_eq!(memory_kill(body), [0], "{body}");
+    }
+}
+
+#[test]
+fn unrelated_memory_is_not_freed() {
+    let none: [usize; 0] = [];
+    for body in [
+        "mem.store_i64(a, 0, p); mem.free(a, 16);",
+        "let t = mem.alloc(16); mem.store_i64(a, 0, p); mem.store_i64(a, 8, t); mem.free(mem.load_i64(a, 8), 16);",
+        "let t = mem.alloc(16); mem.store_i64(a, 0, p); mem.store_i64(a, 0, t); mem.free(mem.load_i64(a, 0), 16);",
+        "let w = wrap(p); let v = wrap(a); mem.free(get_from(v), 16);",
+        "mem.free(swap_in(a, p), 16);",
+        "mem.free(mem.load_i64(p, 0), 16);",
+        "let x = mem.size_of::<P>(); mem.free(a, x);",
+    ] {
+        assert_eq!(memory_kill(body), none, "{body}");
+    }
+}
+
+#[test]
+fn aliased_arguments_see_the_stores_of_the_callee() {
+    let src = format!(
+        "{MEM}fn through(x: i64, y: i64, p: i64) -> i64 eff {{ raw_mem }} {{ mem.store_i64(x, 0, p); ret mem.load_i64(y, 0); }}\n\
+         fn same(p: i64) -> i64 eff {{ mem, raw_mem }} {{ let a = mem.alloc(16); mem.free(through(a, a, p), 16); ret 0; }}\n\
+         fn apart(p: i64) -> i64 eff {{ mem, raw_mem }} {{ let a = mem.alloc(16); let c = mem.alloc(16); mem.free(through(a, c, p), 16); ret 0; }}\n"
+    );
+    assert_eq!(frees(&src, "same"), [0]);
+    let none: [usize; 0] = [];
+    assert_eq!(frees(&src, "apart"), none);
+}
+
+fn alias_chain(links: usize) -> Vec<usize> {
+    let mut body = String::from("let a: [i64; 2] = [0, 0]; let s0 = slice.from_array(a, 0, 2); ");
+    for i in 1..=links {
+        body.push_str(&format!("let s{i} = s{}; ", i - 1));
+    }
+    body.push_str(&format!("slice.set(s{links}, 0, p); mem.free(a[0], 16); ret 0;"));
+    kill_frees(&body)
+}
+
+#[test]
+fn a_saturated_alias_closure_reaches_every_candidate() {
+    for links in [5, 254, 255, 256, 257, 300] {
+        assert_eq!(alias_chain(links), [0], "{links}");
+    }
+    let mut fan = String::from("let a: [i64; 2] = [0, 0]; let s = slice.from_array(a, 0, 2); ");
+    for i in 0..300 {
+        fan.push_str(&format!("let t{i} = slice.sub(s, 0, 1); "));
+    }
+    fan.push_str("slice.set(t299, 0, p); let q = slice.get(t0, 0); mem.free(q, 16); ret 0;");
+    assert_eq!(kill_frees(&fan), [0]);
+}
+
+fn nested(depth: usize, leaf: &str) -> (String, String) {
+    let mut types: String = (0..depth).map(|i| format!("struct N{i} {{ f: N{} }}\n", i + 1)).collect();
+    types.push_str(&format!("struct N{depth} {{ {leaf} }}\n"));
+    (types, vec!["f"; depth].join("."))
+}
+
+#[test]
+fn paths_deeper_than_the_cap_stay_conservative() {
+    let (types, path) = nested(20, "p: i64, q: i64");
+    let run = |body: &str| {
+        summary(&format!("{types}fn go(inout n: N0) -> i64 eff {{ mem, raw_mem }} {{ {body} ret 0; }}\n"), "go")
+    };
+    let kept = run(&format!("let q = n.{path}.p; mem.free(n.{path}.p, 16); n.{path}.p = q;"));
+    assert_eq!(kept.frees_params, BTreeSet::from([0]));
+    assert!(kept.replaces_params.is_empty());
+    let (types, path) = nested(20, "s: Slice<u8>");
+    let src = format!("{types}fn poison(inout n: N0) -> i64 {{ n.{path}.s = \"ro\"; ret 0; }}\n");
+    assert_eq!(summary(&src, "poison").param_ro_writes.get(&0), Some(&RoWrite::Whole));
+}
+
+#[test]
+fn drops_nested_deeper_than_the_type_walk_still_free_memory() {
+    for depth in [1, 24, 25, 60] {
+        let mut src = String::from(MEM);
+        src.extend((0..depth).map(|i| format!("struct N{i} {{ f: N{} }}\n", i + 1)));
+        src.push_str(&format!("struct N{depth} {{ s: S }}\nfn sink(own n: N0) -> i64 {{ ret 0; }}\n"));
+        assert_eq!(summary(&src, "sink").memory.frees, BTreeSet::from([0]), "{depth}");
+    }
+}
+
+#[test]
+fn duplicate_declarations_terminate_and_join() {
+    let start = Instant::now();
+    let pair = |a: &str, b: &str| summary(&format!("{B}{a}\n{b}\n"), "dup");
+    let eff = "eff { mem, raw_mem }";
+    let writes = "fn dup(inout x: i64) { x = x + 1; }";
+    let reads = "fn dup() -> i64 { ret 6; }";
+    for s in [pair(writes, reads), pair(reads, writes)] {
+        assert_eq!(s.mutates_params, BTreeSet::from([0]));
+    }
+    let by_ref = format!("fn dup(inout b: B) -> i64 {eff} {{ mem.free(b.ptr, 16); b.ptr = mem.alloc(16); ret 0; }}");
+    let by_val = format!("fn dup(b: B) -> i64 {eff} {{ mem.free(b.ptr, 16); ret 0; }}");
+    for s in [pair(&by_ref, &by_val), pair(&by_val, &by_ref)] {
+        assert_eq!(s.frees_params, BTreeSet::from([0]));
+        assert!(s.replaces_params.is_empty());
+    }
+    let calls = "fn dup(a: i64) -> i64 { ret other(a); }";
+    let stores = "fn dup(a: i64) -> i64 { io.println(\"x\"); ret dup(a); }";
+    let other = "fn other(a: i64) -> i64 eff { mem, raw_mem } { mem.free(a, 16); ret a; }";
+    for (x, y) in [(calls, stores), (stores, calls)] {
+        let s = summary(&format!("{x}\n{y}\n{other}\n"), "dup");
+        assert_eq!(s.frees_params, BTreeSet::from([0]));
+        assert_eq!(s.returns_params, BTreeSet::from([0]));
+        assert!(s.in_recursive_scc);
+        assert!(s.transitive_effects.is_superset(&BTreeSet::from(["io".to_string(), "mem".to_string()])));
+    }
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+#[test]
+fn self_embedding_values_terminate() {
+    let start = Instant::now();
+    let src = "struct R { f: R, g: R, h: R, s: Slice<u8> }\n\
+         fn knot(inout r: R, p: i64) -> R eff { mem, raw_mem } {\n\
+             let i = 0;\n\
+             while i < 9 { r.f = r; r.g = r; r.h = r; r.s = \"ro\"; r = r.f; i = i + 1; }\n\
+             mem.free(r.g.f.h, 16);\n\
+             ret r;\n\
+         }\n";
+    let s = summary(src, "knot");
+    assert_eq!(s.frees_params, BTreeSet::from([0]));
+    assert!(s.replaces_params.is_empty());
+    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+}
+
+#[test]
+fn every_memory_intrinsic_has_an_explicit_rule() {
+    use crate::memory::{mem_rule, MemRule};
+    for name in [
+        "mem.size_of", "mem.alloc", "mem.free", "mem.slice", "mem.place", "mem.take", "mem.copy", "mem.put",
+        "mem.load_u8", "mem.load_i64", "mem.load_u64", "mem.store_u8", "mem.store_i64", "mem.store_u64",
+        "mem.move_bytes", "atomic.load", "atomic.store", "atomic.cas", "atomic.fetch_add",
+    ] {
+        assert!(!matches!(mem_rule(name), None | Some(MemRule::Opaque)), "{name}");
+    }
+    assert_eq!(mem_rule("atomic.unlisted"), Some(MemRule::Opaque));
+    assert_eq!(mem_rule("slice.get"), None);
 }

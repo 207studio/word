@@ -1178,7 +1178,6 @@ pub fn f2(y: i64) -> i64
     assert!(ok_out.contains("\"status\": \"merged_and_proven\""), "got: {}", ok_out);
     assert!(ok_out.contains("\"crates_verified\": 1"), "got: {}", ok_out);
 
-    // 3. Crate with 0 supported targets (`targets = []`) MUST fail-closed (exit 2) and NEVER report merged_and_proven!
     for d in [&base, &agent_a, &agent_b] {
         write_file(
             &d.join("crates/multi/Word.toml"),
@@ -1212,6 +1211,7 @@ allowed_effects = []
         String::from_utf8_lossy(&zero_res.stderr)
     );
     let zero_out = String::from_utf8_lossy(&zero_res.stdout);
+    assert!(zero_out.contains("E_MANIFEST_PARSE") && zero_out.contains("targets"), "got: {}", zero_out);
     assert!(zero_out.contains("\"ok\": false"), "got: {}", zero_out);
 
     let _ = fs::remove_dir_all(&dir);
@@ -1717,7 +1717,7 @@ pub fn main() -> i64 {
         .args(["ir", invalid.to_str().unwrap()])
         .output()
         .expect("run wordc ir invalid");
-    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(bad.status.code(), Some(2));
 
     let _ = fs::remove_dir_all(&dir);
 }

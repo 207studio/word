@@ -122,7 +122,46 @@ enum ConstVal {
     Int(i128),
     Bool(bool),
     Str(String),
-    Float(f64),
+    Float(ConstFloat),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ConstFloat {
+    Literal(f64),
+    F32(f32),
+    F64(f64),
+}
+
+impl ConstFloat {
+    fn to_f32(self) -> f32 {
+        match self {
+            ConstFloat::F32(f) => f,
+            ConstFloat::Literal(f) | ConstFloat::F64(f) => f as f32,
+        }
+    }
+
+    fn to_f64(self) -> f64 {
+        match self {
+            ConstFloat::F32(f) => f64::from(f),
+            ConstFloat::Literal(f) | ConstFloat::F64(f) => f,
+        }
+    }
+
+    fn convert(self, ty: &Type) -> Self {
+        if *ty == Type::F32 {
+            ConstFloat::F32(self.to_f32())
+        } else {
+            ConstFloat::F64(self.to_f64())
+        }
+    }
+
+    fn negate(self) -> Self {
+        match self {
+            ConstFloat::Literal(f) => ConstFloat::Literal(-f),
+            ConstFloat::F32(f) => ConstFloat::F32(-f),
+            ConstFloat::F64(f) => ConstFloat::F64(-f),
+        }
+    }
 }
 
 impl ConstVal {
@@ -135,21 +174,44 @@ impl ConstVal {
         }
     }
 
+    fn as_f32(&self) -> Result<f32, String> {
+        match self {
+            ConstVal::Float(f) => Ok(f.to_f32()),
+            ConstVal::Int(v) => Ok(*v as f32),
+            _ => Err("codegen: expected a numeric const".to_string()),
+        }
+    }
+
     fn as_f64(&self) -> Result<f64, String> {
         match self {
-            ConstVal::Float(f) => Ok(*f),
+            ConstVal::Float(f) => Ok(f.to_f64()),
             ConstVal::Int(v) => Ok(*v as f64),
             _ => Err("codegen: expected a numeric const".to_string()),
         }
     }
 }
 
-fn round_to(ty: &Type, f: f64) -> f64 {
-    if *ty == Type::F32 {
-        f as f32 as f64
-    } else {
-        f
-    }
+fn fold_float_op<T>(op: BinOp, a: T, b: T, typed: fn(T) -> ConstFloat) -> Option<ConstVal>
+where
+    T: PartialOrd
+        + std::ops::Add<Output = T>
+        + std::ops::Sub<Output = T>
+        + std::ops::Mul<Output = T>
+        + std::ops::Div<Output = T>,
+{
+    Some(match op {
+        BinOp::Add => ConstVal::Float(typed(a + b)),
+        BinOp::Sub => ConstVal::Float(typed(a - b)),
+        BinOp::Mul => ConstVal::Float(typed(a * b)),
+        BinOp::Div => ConstVal::Float(typed(a / b)),
+        BinOp::Eq => ConstVal::Bool(a == b),
+        BinOp::Ne => ConstVal::Bool(a != b),
+        BinOp::Lt => ConstVal::Bool(a < b),
+        BinOp::Le => ConstVal::Bool(a <= b),
+        BinOp::Gt => ConstVal::Bool(a > b),
+        BinOp::Ge => ConstVal::Bool(a >= b),
+        _ => return None,
+    })
 }
 
 pub fn build_enum_map(program: &Program) -> BTreeMap<String, BTreeMap<String, i64>> {
@@ -440,10 +502,10 @@ pub fn eval_program_consts(
         env.types.insert(c.name.clone(), c.ty.clone());
         match (&c.ty, val) {
             (Type::F32, ConstVal::Float(f)) => {
-                env.floats.insert(c.name.clone(), (*f as f32).to_bits() as u64);
+                env.floats.insert(c.name.clone(), u64::from(f.to_f32().to_bits()));
             }
             (Type::F64, ConstVal::Float(f)) => {
-                env.floats.insert(c.name.clone(), f.to_bits());
+                env.floats.insert(c.name.clone(), f.to_f64().to_bits());
             }
             (_, ConstVal::Float(_)) => {
                 return Err(format!(
@@ -525,8 +587,12 @@ fn resolve_const_decl(
         resolved,
         visiting,
     };
-    let val = eval.expr(&decl.value, &decl.ty)?;
+    let val = eval.expr(&decl.value)?;
     check_const_value(decl, &val, enums)?;
+    let val = match val {
+        ConstVal::Float(f) => ConstVal::Float(f.convert(&decl.ty)),
+        other => other,
+    };
     visiting.remove(name);
     resolved.insert(name.to_string(), val.clone());
     Ok(val)
@@ -574,11 +640,11 @@ impl ConstEval<'_, '_> {
         })
     }
 
-    fn expr(&mut self, e: &Expr, want: &Type) -> Result<ConstVal, String> {
+    fn expr(&mut self, e: &Expr) -> Result<ConstVal, String> {
         match &e.kind {
-            ExprKind::Float(bits) => Ok(ConstVal::Float(round_to(want, f64::from_bits(*bits)))),
+            ExprKind::Float(bits) => Ok(ConstVal::Float(ConstFloat::Literal(f64::from_bits(*bits)))),
             ExprKind::Cast(x, to) => {
-                let v = self.expr(x, to)?;
+                let v = self.expr(x)?;
                 self.cast(v, to)
             }
             ExprKind::Int(n) => Ok(ConstVal::Int(i128::from(*n))),
@@ -612,23 +678,23 @@ impl ConstEval<'_, '_> {
             ExprKind::Var(name) => {
                 resolve_const_decl(name, self.decls, self.enums, self.resolved, self.visiting)
             }
-            ExprKind::UnOp(UnOp::Neg, x) => match self.expr(x, want)? {
-                ConstVal::Float(f) => Ok(ConstVal::Float(-f)),
+            ExprKind::UnOp(UnOp::Neg, x) => match self.expr(x)? {
+                ConstVal::Float(f) => Ok(ConstVal::Float(f.negate())),
                 ConstVal::Int(n) => self.bounded(n.checked_neg(), "negation"),
                 _ => Err("codegen: cannot apply '-' to this const".to_string()),
             },
-            ExprKind::UnOp(UnOp::Not, x) => match self.expr(x, want)? {
+            ExprKind::UnOp(UnOp::Not, x) => match self.expr(x)? {
                 ConstVal::Bool(b) => Ok(ConstVal::Bool(!b)),
                 _ => Err("codegen: '!' needs a bool const".to_string()),
             },
             ExprKind::BinOp(op, l, r) => {
-                let lv = self.expr(l, want)?;
-                let rv = self.expr(r, want)?;
-                self.binop(*op, lv, rv, want)
+                let lv = self.expr(l)?;
+                let rv = self.expr(r)?;
+                self.binop(*op, lv, rv)
             }
             ExprKind::Call { callee, args, .. } if args.len() == 2 => {
-                let a = self.expr(&args[0], want)?.as_int()?;
-                let b = self.expr(&args[1], want)?.as_int()?;
+                let a = self.expr(&args[0])?.as_int()?;
+                let b = self.expr(&args[1])?.as_int()?;
                 match callee.as_str() {
                     "min" => Ok(ConstVal::Int(a.min(b))),
                     "max" => Ok(ConstVal::Int(a.max(b))),
@@ -640,7 +706,7 @@ impl ConstEval<'_, '_> {
                 }
             }
             ExprKind::Call { callee, args, .. } if callee == "str.len" && args.len() == 1 => {
-                match self.expr(&args[0], want)? {
+                match self.expr(&args[0])? {
                     ConstVal::Str(s) => Ok(ConstVal::Int(s.len() as i128)),
                     _ => Err("codegen: str.len expects a string constant".to_string()),
                 }
@@ -657,7 +723,11 @@ impl ConstEval<'_, '_> {
             if matches!(v, ConstVal::Bool(_)) {
                 return Err("codegen: cannot cast a bool const to a float".to_string());
             }
-            return Ok(ConstVal::Float(round_to(to, v.as_f64()?)));
+            return Ok(ConstVal::Float(if *to == Type::F32 {
+                ConstFloat::F32(v.as_f32()?)
+            } else {
+                ConstFloat::F64(v.as_f64()?)
+            }));
         }
         let Some((lo, hi)) = to.int_bounds() else {
             return Err(format!(
@@ -666,7 +736,7 @@ impl ConstEval<'_, '_> {
             ));
         };
         let (n, from_float) = match v {
-            ConstVal::Float(f) => ((f as i128).clamp(lo, hi), true),
+            ConstVal::Float(f) => ((f.to_f64() as i128).clamp(lo, hi), true),
             other => (other.as_int()?, false),
         };
         if (lo..=hi).contains(&n) && !(from_float && n > i128::from(i64::MAX)) {
@@ -680,13 +750,7 @@ impl ConstEval<'_, '_> {
         }
     }
 
-    fn binop(
-        &self,
-        op: BinOp,
-        lv: ConstVal,
-        rv: ConstVal,
-        want: &Type,
-    ) -> Result<ConstVal, String> {
+    fn binop(&self, op: BinOp, lv: ConstVal, rv: ConstVal) -> Result<ConstVal, String> {
         let invalid = || {
             Err(format!(
                 "codegen: operator '{}' is not valid for these const operands",
@@ -695,20 +759,19 @@ impl ConstEval<'_, '_> {
         };
         match (lv, rv) {
             (lv @ ConstVal::Float(_), rv) | (lv, rv @ ConstVal::Float(_)) => {
-                let (a, b) = (lv.as_f64()?, rv.as_f64()?);
-                Ok(match op {
-                    BinOp::Add => ConstVal::Float(round_to(want, a + b)),
-                    BinOp::Sub => ConstVal::Float(round_to(want, a - b)),
-                    BinOp::Mul => ConstVal::Float(round_to(want, a * b)),
-                    BinOp::Div => ConstVal::Float(round_to(want, a / b)),
-                    BinOp::Eq => ConstVal::Bool(a == b),
-                    BinOp::Ne => ConstVal::Bool(a != b),
-                    BinOp::Lt => ConstVal::Bool(a < b),
-                    BinOp::Le => ConstVal::Bool(a <= b),
-                    BinOp::Gt => ConstVal::Bool(a > b),
-                    BinOp::Ge => ConstVal::Bool(a >= b),
-                    _ => return invalid(),
-                })
+                let has = |ty: fn(&ConstFloat) -> bool| {
+                    [&lv, &rv]
+                        .into_iter()
+                        .any(|v| matches!(v, ConstVal::Float(f) if ty(f)))
+                };
+                let folded = if has(|f| matches!(f, ConstFloat::F64(_))) {
+                    fold_float_op(op, lv.as_f64()?, rv.as_f64()?, ConstFloat::F64)
+                } else if has(|f| matches!(f, ConstFloat::F32(_))) {
+                    fold_float_op(op, lv.as_f32()?, rv.as_f32()?, ConstFloat::F32)
+                } else {
+                    fold_float_op(op, lv.as_f64()?, rv.as_f64()?, ConstFloat::Literal)
+                };
+                folded.map_or_else(invalid, Ok)
             }
             (ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(match op {
                 BinOp::And => a && b,
@@ -1329,15 +1392,11 @@ pub fn infer_expr_type_with_env(
             None
         }
         ExprKind::ArrayLit(elems) => {
-            let elem_ty = elems
-                .iter()
-                .find(|e| !is_numeric_literal(e))
-                .or_else(|| elems.first())
-                .map_or(Some(Type::I64), infer)?;
+            let elem_ty = join_element_types(elems.iter().map(|e| (e, infer(e))))?;
             Some(Type::Array(Box::new(elem_ty), elems.len()))
         }
         ExprKind::ArrayRepeat(val, n) => {
-            let elem_ty = infer(val)?;
+            let elem_ty = join_element_types([(&**val, infer(val))])?;
             Some(Type::Array(Box::new(elem_ty), *n))
         }
         ExprKind::FieldAccess(_, _) => {
@@ -1405,6 +1464,83 @@ pub fn infer_expr_type_with_env(
     }
 }
 
+fn is_array_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _) => true,
+        ExprKind::Index(base, _) => is_array_literal(base),
+        _ => false,
+    }
+}
+
+fn is_untyped_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::ArrayLit(elems) => elems.iter().all(is_untyped_literal),
+        ExprKind::ArrayRepeat(val, _) | ExprKind::ArrayRepeatConst(val, _) => {
+            is_untyped_literal(val)
+        }
+        _ => is_numeric_literal(expr),
+    }
+}
+
+pub fn join_element_types<'a>(
+    elems: impl IntoIterator<Item = (&'a Expr, Option<Type>)>,
+) -> Option<Type> {
+    let elems: Vec<(&Expr, Option<Type>)> = elems.into_iter().collect();
+    if elems.is_empty() {
+        return Some(Type::I64);
+    }
+    let untyped = elems.iter().all(|(e, _)| is_untyped_literal(e));
+    let types: Vec<&Type> = elems
+        .iter()
+        .filter(|(e, _)| untyped || !is_untyped_literal(e))
+        .map(|(_, ty)| ty.as_ref())
+        .collect::<Option<_>>()?;
+    [Type::U64, Type::Usize].iter().find_map(|preferred| {
+        let widest = types.iter().copied().reduce(|a, b| {
+            if joins_into(a, b, untyped, preferred) {
+                b
+            } else {
+                a
+            }
+        })?;
+        elems
+            .iter()
+            .all(|(e, ty)| flows_into(e, ty.as_ref(), widest))
+            .then(|| widest.clone())
+    })
+}
+
+fn joins_into(from: &Type, to: &Type, untyped: bool, preferred: &Type) -> bool {
+    match (from, to) {
+        (Type::Array(a, n), Type::Array(b, m)) => n == m && joins_into(a, b, untyped, preferred),
+        _ if untyped && from.is_integer() && to.is_float() => true,
+        _ => from.can_widen_to(to) && (!to.can_widen_to(from) || to == preferred),
+    }
+}
+
+fn flows_into(expr: &Expr, ty: Option<&Type>, target: &Type) -> bool {
+    let elem = match ty {
+        Some(Type::Array(elem, _)) => Some(&**elem),
+        _ => None,
+    };
+    match (&expr.kind, target) {
+        (ExprKind::ArrayLit(elems), Type::Slice(_)) => elems.is_empty(),
+        (ExprKind::ArrayLit(elems), Type::Array(to, n)) => {
+            elems.len() == *n && elems.iter().all(|e| flows_into(e, elem, to))
+        }
+        (ExprKind::ArrayRepeat(val, len), Type::Array(to, n)) => {
+            len == n && flows_into(val, elem, to)
+        }
+        (ExprKind::ArrayRepeatConst(val, _), Type::Array(to, n)) => {
+            matches!(ty, Some(Type::Array(_, len)) if len == n) && flows_into(val, elem, to)
+        }
+        _ if is_numeric_literal(expr) => {
+            target.is_float() || target.is_integer() && !has_float_literal(expr)
+        }
+        _ => ty.is_some_and(|ty| ty.can_widen_to(target)),
+    }
+}
+
 fn common_result_type(
     l: &Expr,
     r: &Expr,
@@ -1455,6 +1591,7 @@ pub fn infer_effective_let_type(
         None if matches!(&value.kind, ExprKind::Call { callee, .. } if callee.contains('.')) => {
             Type::Infer
         }
+        None if is_array_literal(value) => Type::Infer,
         Some(Type::U8) | Some(Type::Infer) | None => Type::I64,
         Some(ty) => ty,
     }
@@ -1685,6 +1822,273 @@ mod tests {
         }
     }
 
+    const INTS: [Type; 9] = [
+        Type::I8,
+        Type::I16,
+        Type::I32,
+        Type::I64,
+        Type::U8,
+        Type::U16,
+        Type::U32,
+        Type::U64,
+        Type::Usize,
+    ];
+
+    fn arr(elem: Type, n: usize) -> Type {
+        Type::Array(Box::new(elem), n)
+    }
+
+    fn lit(elems: Vec<Expr>) -> Expr {
+        expr(ExprKind::ArrayLit(elems))
+    }
+
+    fn repeat(val: Expr, n: usize) -> Expr {
+        expr(ExprKind::ArrayRepeat(Box::new(val), n))
+    }
+
+    fn infer_with(e: &Expr, vars: &[(&str, Type)]) -> Option<Type> {
+        infer_expr_type_with_env(
+            e,
+            &BTreeMap::new(),
+            &vars
+                .iter()
+                .map(|(n, t)| (n.to_string(), t.clone()))
+                .collect(),
+            &TypeLayouts::default(),
+            &ConstEnv::default(),
+        )
+    }
+
+    fn infer_every_order(elems: &[Expr], vars: &[(&str, Type)]) -> Option<Type> {
+        let first = infer_with(&lit(elems.to_vec()), vars);
+        for turn in 0..elems.len() {
+            let mut turned = elems.to_vec();
+            turned.rotate_left(turn);
+            assert_eq!(infer_with(&lit(turned.clone()), vars), first);
+            turned.reverse();
+            assert_eq!(infer_with(&lit(turned), vars), first);
+        }
+        first
+    }
+
+    #[test]
+    fn array_literal_joins_every_integer_pair_in_any_order() {
+        for a in &INTS {
+            for b in &INTS {
+                let vars = [("x", a.clone()), ("y", b.clone())];
+                let join = if a == b || b.can_widen_to(a) && !a.can_widen_to(b) {
+                    Some(a.clone())
+                } else if a.can_widen_to(b) && !b.can_widen_to(a) {
+                    Some(b.clone())
+                } else if a.can_widen_to(b) {
+                    Some(Type::U64)
+                } else {
+                    None
+                };
+                for elems in [
+                    vec![var("x"), var("y")],
+                    vec![int(1), var("x"), var("y")],
+                    vec![var("x"), neg(int(1)), var("y"), int(2)],
+                ] {
+                    let want = join.clone().map(|t| arr(t, elems.len()));
+                    assert_eq!(infer_every_order(&elems, &vars), want, "{a:?} {b:?}");
+                }
+                let rows = [
+                    lit(vec![int(1), var("x")]),
+                    lit(vec![var("y"), int(2)]),
+                    repeat(int(0), 2),
+                ];
+                let want = join.map(|t| arr(arr(t, 2), 3));
+                assert_eq!(infer_every_order(&rows, &vars), want, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn array_literal_join_is_the_widest_of_all_elements() {
+        let vars = [("a", Type::I8), ("b", Type::U8), ("c", Type::I16)];
+        let elems = [var("a"), var("b"), var("c")];
+        assert_eq!(infer_every_order(&elems, &vars), Some(arr(Type::I16, 3)));
+        let rows = elems.map(|e| lit(vec![e, int(1)]));
+        assert_eq!(
+            infer_every_order(&rows, &vars),
+            Some(arr(arr(Type::I16, 2), 3))
+        );
+    }
+
+    #[test]
+    fn literal_only_arrays_default_to_i64_or_f64() {
+        assert_eq!(infer(&lit(vec![])), Some(arr(Type::I64, 0)));
+        let ints = lit(vec![int(1), bin(BinOp::Add, int(2), int(3))]);
+        assert_eq!(infer(&ints), Some(arr(Type::I64, 2)));
+        assert_eq!(
+            infer_every_order(&[ints.clone(), repeat(neg(int(4)), 2)], &[]),
+            Some(arr(arr(Type::I64, 2), 2))
+        );
+        let floats = lit(vec![float(1.5), float(2.5)]);
+        assert_eq!(infer(&floats), Some(arr(Type::F64, 2)));
+        assert_eq!(
+            infer_every_order(&[ints, floats], &[]),
+            Some(arr(arr(Type::F64, 2), 2))
+        );
+        assert_eq!(
+            infer_every_order(&[int(1), float(2.5)], &[]),
+            Some(arr(Type::F64, 2))
+        );
+    }
+
+    #[test]
+    fn nested_literal_rows_take_the_type_of_the_typed_element() {
+        for ty in INTS.iter().chain([&Type::F32, &Type::F64]) {
+            let vars = [("x", ty.clone())];
+            let plain = || lit(vec![int(1), int(2)]);
+            for typed in 0..3 {
+                for row in [
+                    lit(vec![int(4), var("x")]),
+                    lit(vec![var("x"), int(4)]),
+                    repeat(var("x"), 2),
+                ] {
+                    let mut rows = vec![plain(), repeat(int(0), 2), plain()];
+                    rows[typed] = row;
+                    let two = lit(rows);
+                    let want = arr(arr(ty.clone(), 2), 3);
+                    assert_eq!(infer_with(&two, &vars), Some(want.clone()));
+                    let flat = || lit(vec![plain(), plain(), plain()]);
+                    for outer in 0..3 {
+                        let mut planes = vec![flat(), repeat(plain(), 3), flat()];
+                        planes[outer] = two.clone();
+                        assert_eq!(
+                            infer_with(&lit(planes), &vars),
+                            Some(arr(want.clone(), 3))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn float_literals_adapt_to_typed_float_elements() {
+        let vars = [("x", Type::F32), ("y", Type::F64), ("n", Type::I32)];
+        assert_eq!(
+            infer_every_order(&[float(2.5), var("x"), neg(float(1.0))], &vars),
+            Some(arr(Type::F32, 3))
+        );
+        assert_eq!(
+            infer_every_order(&[float(2.5), var("x"), var("y")], &vars),
+            Some(arr(Type::F64, 3))
+        );
+        assert_eq!(infer_every_order(&[float(2.5), var("n")], &vars), None);
+        assert_eq!(infer_every_order(&[var("x"), var("n")], &vars), None);
+    }
+
+    #[test]
+    fn aggregate_elements_need_equal_types() {
+        let strukt = |n: &str| {
+            expr(ExprKind::StructLit {
+                name: n.to_string(),
+                type_args: Vec::new(),
+                fields: Vec::new(),
+            })
+        };
+        let vars = [
+            ("s", Type::Struct("S".to_string())),
+            ("narrow", arr(Type::I32, 2)),
+            ("wide", arr(Type::I64, 2)),
+            ("sizes", arr(Type::Usize, 2)),
+            ("x", Type::I32),
+            ("y", Type::I64),
+            ("u", Type::U64),
+            ("bytes", Type::Slice(Box::new(Type::U8))),
+            ("words", Type::Slice(Box::new(Type::I64))),
+        ];
+        let joined = |elems: &[Expr]| infer_every_order(elems, &vars);
+        let named = |n: &str| Type::Struct(n.to_string());
+        assert_eq!(
+            joined(&[strukt("S"), var("s")]),
+            Some(arr(named("S"), 2))
+        );
+        assert_eq!(joined(&[strukt("S"), strukt("T")]), None);
+        assert_eq!(joined(&[strukt("S"), int(1)]), None);
+        assert_eq!(joined(&[var("narrow"), var("wide")]), None);
+        assert_eq!(joined(&[var("bytes"), var("words")]), None);
+        let row = |e: Expr| lit(vec![e, int(1)]);
+        let rows = |t: Type| Some(arr(arr(t, 2), 2));
+        assert_eq!(joined(&[var("narrow"), row(var("x"))]), rows(Type::I32));
+        assert_eq!(joined(&[var("wide"), row(var("x"))]), rows(Type::I64));
+        assert_eq!(joined(&[var("sizes"), row(var("u"))]), rows(Type::Usize));
+        assert_eq!(joined(&[var("narrow"), row(var("y"))]), None);
+        assert_eq!(
+            joined(&[lit(vec![var("narrow")]), lit(vec![row(var("y"))])]),
+            None
+        );
+        assert_eq!(
+            joined(&[var("bytes"), lit(vec![])]),
+            Some(arr(Type::Slice(Box::new(Type::U8)), 2))
+        );
+    }
+
+    #[test]
+    fn rows_of_different_shape_have_no_join() {
+        let vars = [("x", Type::I32)];
+        let pairs = [
+            (lit(vec![int(1), int(2)]), lit(vec![int(3)])),
+            (lit(vec![var("x"), int(2)]), lit(vec![int(3)])),
+            (lit(vec![var("x")]), repeat(int(0), 2)),
+            (int(1), lit(vec![int(2)])),
+            (var("x"), lit(vec![int(2)])),
+        ];
+        for (a, b) in pairs {
+            assert_eq!(infer_every_order(&[a, b], &vars), None);
+        }
+    }
+
+    #[test]
+    fn unresolved_repeat_lengths_join_through_the_callers_type() {
+        let zeros = expr(ExprKind::ArrayRepeatConst(
+            Box::new(int(0)),
+            "N".to_string(),
+        ));
+        let row = lit(vec![int(1), var("x")]);
+        let elems = |n: usize| {
+            [
+                (&zeros, Some(arr(Type::I64, n))),
+                (&row, Some(arr(Type::I32, 2))),
+            ]
+        };
+        assert_eq!(join_element_types(elems(2)), Some(arr(Type::I32, 2)));
+        assert_eq!(join_element_types(elems(3)), None);
+    }
+
+    #[test]
+    fn untyped_let_of_an_array_without_a_join_fails_closed() {
+        let vars = BTreeMap::from([
+            ("x".to_string(), Type::I32),
+            ("y".to_string(), Type::I64),
+            ("u".to_string(), Type::U32),
+        ]);
+        let effective = |value: &Expr| {
+            infer_effective_let_type(
+                &Type::Infer,
+                value,
+                &BTreeMap::new(),
+                &vars,
+                &TypeLayouts::default(),
+                &ConstEnv::default(),
+            )
+        };
+        let mixed = lit(vec![var("x"), var("u")]);
+        assert_eq!(effective(&mixed), Type::Infer);
+        assert_eq!(effective(&repeat(mixed.clone(), 2)), Type::Infer);
+        let first = expr(ExprKind::Index(Box::new(mixed), Box::new(int(0))));
+        assert_eq!(effective(&first), Type::Infer);
+        assert!(TypeLayouts::default().size_of_type(&Type::Infer).is_err());
+        assert_eq!(
+            effective(&lit(vec![var("x"), var("y")])),
+            arr(Type::I64, 2)
+        );
+    }
+
     fn int(n: i64) -> Expr {
         expr(ExprKind::Int(n))
     }
@@ -1787,6 +2191,117 @@ mod tests {
         assert!(one(Type::Bool, int(1)).is_err());
         assert!(one(Type::I64, expr(ExprKind::Bool(true))).is_err());
         assert!(one(Type::F64, int(1)).is_err());
+    }
+
+    fn float(f: f64) -> Expr {
+        expr(ExprKind::Float(f.to_bits()))
+    }
+
+    fn var(name: &str) -> Expr {
+        expr(ExprKind::Var(name.into()))
+    }
+
+    const A: f32 = 0.7;
+    const B: f32 = 10.0;
+
+    fn with_f32_operands(ty: Type, value: Expr) -> ConstEnv {
+        consts(vec![
+            ("C", ty, value),
+            ("A", Type::F32, float(0.7)),
+            ("B", Type::F32, float(10.0)),
+            ("W", Type::F64, float(0.7)),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn f32_constants_fold_like_f32_arithmetic() {
+        use BinOp::*;
+        let ab = |op| bin(op, var("A"), var("B"));
+        let third = || cast(bin(Div, float(1.0), float(3.0)), Type::F32);
+        let t = (1.0f64 / 3.0) as f32;
+        let cases = [
+            ("add", ab(Add), A + B),
+            ("sub", ab(Sub), A - B),
+            ("mul", ab(Mul), A * B),
+            ("div", ab(Div), A / B),
+            ("neg", neg(ab(Mul)), -(A * B)),
+            ("literal right", bin(Mul, var("A"), float(0.1)), A * 0.1),
+            ("literal left", bin(Sub, float(0.1), var("A")), 0.1 - A),
+            (
+                "literal expression operand",
+                bin(Mul, var("A"), bin(Add, float(0.1), float(0.2))),
+                A * ((0.1f64 + 0.2f64) as f32),
+            ),
+            ("cast operand", bin(Mul, third(), var("B")), t * B),
+            ("two casts", bin(Add, third(), third()), t + t),
+            ("nested", bin(Add, ab(Mul), bin(Div, var("A"), third())), A * B + A / t),
+            (
+                "left to right",
+                bin(Sub, bin(Add, var("A"), float(1e8)), float(1e8)),
+                (A + 1e8) - 1e8,
+            ),
+            ("integer cast rounds once", cast(int(9007199791611905), Type::F32), 9007199791611905i64 as f32),
+        ];
+        for (what, e, expected) in cases {
+            let bits = |ty| with_f32_operands(ty, e.clone()).floats["C"];
+            assert_eq!(bits(Type::F32), u64::from(expected.to_bits()), "{what}");
+            assert_eq!(bits(Type::F64), f64::from(expected).to_bits(), "{what} widened");
+            let scaled = bin(Mul, e.clone(), float(1000.0));
+            let truncated = with_f32_operands(Type::I64, cast(scaled, Type::I64)).ints["C"];
+            assert_eq!(truncated, (expected * 1000.0) as i64, "{what} truncated");
+        }
+    }
+
+    #[test]
+    fn f32_products_truncate_after_f32_rounding() {
+        let product = || bin(BinOp::Mul, var("A"), var("B"));
+        let to_int = |e| with_f32_operands(Type::I64, cast(e, Type::I64)).ints["C"];
+        assert_eq!((f64::from(A) * f64::from(B)) as i64, 6);
+        assert_eq!(to_int(product()), 7);
+        assert_eq!(to_int(neg(product())), -7);
+        assert_eq!(to_int(cast(product(), Type::F64)), 7);
+        let wide = |x| cast(var(x), Type::F64);
+        assert_eq!(to_int(bin(BinOp::Mul, wide("A"), wide("B"))), 6);
+        let chain = consts(vec![
+            ("D", Type::I64, cast(bin(BinOp::Add, var("P"), var("A")), Type::I64)),
+            ("P", Type::F32, product()),
+            ("E", Type::I32, cast(bin(BinOp::Mul, var("P"), float(1.0)), Type::I32)),
+            ("A", Type::F32, float(0.7)),
+            ("B", Type::F32, float(10.0)),
+        ])
+        .unwrap();
+        assert_eq!(chain.ints["D"], (A * B + A) as i64);
+        assert_eq!(chain.ints["E"], 7);
+    }
+
+    #[test]
+    fn f32_comparisons_use_the_operand_type() {
+        let holds = |op, l, r| with_f32_operands(Type::Bool, bin(op, l, r)).bools["C"];
+        let product = || bin(BinOp::Mul, var("A"), var("B"));
+        assert!(holds(BinOp::Eq, product(), float(7.0)));
+        assert!(holds(BinOp::Ge, product(), float(7.0)));
+        assert!(!holds(BinOp::Lt, product(), float(7.0)));
+        assert!(holds(BinOp::Eq, var("A"), float(0.7)));
+        assert!(!holds(BinOp::Ne, float(0.7), var("A")));
+        assert!(!holds(BinOp::Gt, float(0.7), var("A")));
+        assert!(holds(BinOp::Le, float(0.7), var("A")));
+        assert!(holds(BinOp::Eq, var("W"), float(0.7)));
+        assert!(holds(BinOp::Ne, cast(var("A"), Type::F64), float(0.7)));
+    }
+
+    #[test]
+    fn literal_float_expressions_round_once() {
+        let sum = || bin(BinOp::Sub, bin(BinOp::Add, float(16777216.0), float(1.0)), float(16777216.0));
+        assert_eq!((16777216.0f32 + 1.0) - 16777216.0, 0.0);
+        for value in [sum(), cast(sum(), Type::F32)] {
+            let env = with_f32_operands(Type::F32, value);
+            assert_eq!(env.floats["C"], u64::from(1.0f32.to_bits()));
+        }
+        let env = with_f32_operands(Type::I64, cast(cast(sum(), Type::F32), Type::I64));
+        assert_eq!(env.ints["C"], 1);
+        let env = with_f32_operands(Type::F64, bin(BinOp::Mul, var("W"), float(10.0)));
+        assert_eq!(env.floats["C"], (0.7f64 * 10.0).to_bits());
     }
 
     fn layout_error(structs: Vec<StructDecl>) -> String {

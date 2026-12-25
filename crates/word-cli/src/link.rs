@@ -14,7 +14,7 @@ use word_verify::Diagnostic;
 
 use crate::json::emit_error;
 use crate::pipeline;
-use crate::ws::{is_elf_exec_target, is_valid_target, ALL_TARGETS_LIST};
+use crate::ws::{is_elf_exec_target, is_valid_target, target_list};
 
 pub const OBJ_WORKFLOW_HINT: &str =
     "use `--emit=obj` (or `--linker=none`) and link the object with your own toolchain";
@@ -244,7 +244,7 @@ pub fn take_target_flag(args: &[String], agent_fmt: bool) -> (Vec<String>, Strin
     if !is_valid_target(&target) {
         usage_exit(
             agent_fmt,
-            &format!("unknown target '{}' (supported targets: {})", target, ALL_TARGETS_LIST),
+            &format!("unknown target '{}' (supported targets: {})", target, target_list()),
             "pass a supported `--target=<t>`",
         );
     }

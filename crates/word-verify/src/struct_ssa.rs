@@ -136,6 +136,9 @@ impl<'a> Verifier<'a> {
             Type::U8 => st.assume_u8_range(ssa),
             t if t.is_integer() => {
                 if let Some((lo, hi)) = t.int_bounds() {
+                    if lo == 0 {
+                        st.nonneg.insert(ssa.to_string());
+                    }
                     st.path_conds
                         .push(Formula::ge(LinExpr::var(ssa), LinExpr::constant(lo)));
                     st.path_conds
@@ -639,10 +642,11 @@ impl<'a> Verifier<'a> {
             {
                 let eff_args = if lit_targs.is_empty() { type_args } else { lit_targs.as_slice() };
                 st.clear_struct_prefix_meta(dst_prefix);
-                let facts = st.path_conds.len();
+                let facts = (st.path_conds.len(), st.nonneg.clone());
                 let mut visiting = Vec::new();
                 self.bind_struct_lit_ssa_inner(f, st, dst_prefix, lit_name, eff_args, lit_fields, &mut visiting);
-                st.path_conds.truncate(facts);
+                st.path_conds.truncate(facts.0);
+                st.nonneg = facts.1;
                 self.bind_evaluated_fields_generic(st, dst_prefix, sname, eff_args, val_info);
             } else if !val_info.struct_field_ssas.is_empty() {
                 st.clear_struct_prefix_meta(dst_prefix);

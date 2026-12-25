@@ -3,7 +3,9 @@ use word_ast::ast::*;
 use word_ir::ir::{
     FuncId, Inst, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, MemWidth, SlotId, Terminator, ValueId,
 };
-use word_ir::layout::{mem_width_of, resolve_match_arm_binding_type, EnumLayout};
+use word_ir::layout::{
+    is_numeric_literal, mem_width_of, resolve_match_arm_binding_type, EnumLayout,
+};
 use crate::lower_ext::{check_projection_positions, is_diverging_call};
 use crate::lower::{Binding, Droppable, FnLowerCtx, ModuleLowerCtx, Place};
 
@@ -461,7 +463,10 @@ impl<'a> FnLowerCtx<'a> {
                 .ok_or_else(|| format!("lower: unknown enum variant {}::{}", enum_name, variant))?;
             return Ok(self.emit_const_int(disc, IrType::I64));
         }
-        let v = self.lower_typed(pat, Some(tag_ty))?;
+        if is_numeric_literal(pat) && tag_ty != IrType::Bool {
+            return self.lower_literal_operand(pat, tag_ty);
+        }
+        let v = self.lower_scalar_expr(pat)?;
         self.coerce(v, tag_ty)
     }
 

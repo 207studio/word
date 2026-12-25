@@ -1,8 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
-use word_ast::ast::ExprKind;
-use word_parse::lexer::{self, Token, TokenKind};
+use word_parse::lexer::{Token, TokenKind};
 use word_parse::parser::Parser;
+
+use crate::scan::Scan;
+
+const COMMENT: &str = "comment:";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Part {
@@ -24,6 +29,7 @@ struct Item {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Shell {
+    header: String,
     open: Part,
     close: Part,
 }
@@ -36,7 +42,6 @@ enum Slot {
 
 #[derive(Debug, Default)]
 struct Document {
-    preamble: String,
     order: Vec<Slot>,
     items: BTreeMap<String, Item>,
     shells: BTreeMap<String, Shell>,
@@ -44,101 +49,19 @@ struct Document {
     trailer: String,
 }
 
-#[derive(Default)]
-struct External {
-    types: HashSet<String>,
-    consts: Vec<String>,
-}
-
-impl External {
-    fn imported(tokens: &[Token]) -> Self {
-        let mut external = Self::default();
-        let mut in_use = false;
-        for (index, token) in tokens.iter().enumerate() {
-            match &token.kind {
-                TokenKind::Use => in_use = true,
-                TokenKind::Ident(name) if in_use => {
-                    let segment = tokens.get(index + 1).is_some_and(|t| t.kind == TokenKind::ColonColon);
-                    if !segment {
-                        external.declare(name);
-                    }
-                    in_use = tokens[..index]
-                        .iter()
-                        .rev()
-                        .take_while(|t| t.kind != TokenKind::Use)
-                        .any(|t| t.kind == TokenKind::LBrace)
-                        && tokens.get(index + 1).is_some_and(|t| t.kind != TokenKind::RBrace);
-                }
-                TokenKind::Star if in_use => in_use = false,
-                _ => {}
-            }
-        }
-        external
-    }
-
-    fn declare(&mut self, name: &str) {
-        if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
-            return;
-        }
-        if name.chars().any(|c| c.is_ascii_lowercase()) {
-            self.types.insert(name.to_string());
-        } else {
-            self.consts.push(name.to_string());
-        }
-    }
-
-    fn mentioned(tokens: &[Token]) -> Self {
-        let mut external = Self::imported(tokens);
-        for token in tokens {
-            if let TokenKind::Ident(name) = &token.kind {
-                if name.chars().any(|c| c.is_ascii_lowercase()) {
-                    external.declare(name);
-                }
-            }
-        }
-        external
-    }
-
-    fn parser(&self, tokens: Vec<Token>) -> Parser {
-        let mut parser = Parser::with_known_types_and_file(
-            tokens,
-            HashMap::new(),
-            self.types.clone(),
-            HashSet::new(),
-            0,
-        );
-        parser.bind_module_consts(self.consts.iter().map(|name| (name.clone(), ExprKind::Int(1))));
-        parser
-    }
-}
-
 struct Source<'a> {
     text: &'a str,
     tokens: Vec<Token>,
-    offsets: Vec<usize>,
+    spans: Vec<Range<usize>>,
     depths: Vec<usize>,
     lines: Vec<usize>,
-    external: External,
 }
 
 impl<'a> Source<'a> {
     fn new(text: &'a str) -> Option<Self> {
-        let tokens = lexer::tokenize(text).ok()?;
+        let Scan { tokens, spans, .. } = Scan::new(text).ok()?;
         let lines: Vec<usize> = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-            .collect();
-        let offsets = tokens
-            .iter()
-            .map(|t| {
-                if t.kind == TokenKind::Eof {
-                    return text.len();
-                }
-                let start = lines.get(t.span.line - 1).copied().unwrap_or(text.len());
-                text[start..]
-                    .char_indices()
-                    .nth(t.span.col - 1)
-                    .map_or(text.len(), |(i, _)| start + i)
-            })
             .collect();
         let mut depth = 0usize;
         let depths = tokens
@@ -155,17 +78,8 @@ impl<'a> Source<'a> {
                 _ => depth,
             })
             .collect();
-        let mut source = Self { text, tokens, offsets, depths, lines, external: External::default() };
-        if !source.parses(&[]) {
-            source.external = External::imported(&source.tokens);
-            if !source.parses(&[]) {
-                source.external = External::mentioned(&source.tokens);
-                if !source.parses(&[]) {
-                    return None;
-                }
-            }
-        }
-        Some(source)
+        let source = Self { text, tokens, spans, depths, lines };
+        source.parses(&[]).then_some(source)
     }
 
     fn parses(&self, boundaries: &[usize]) -> bool {
@@ -179,7 +93,7 @@ impl<'a> Source<'a> {
             }
             tokens.push(token.clone());
         }
-        self.external.parser(tokens).parse_program_raw().is_ok()
+        Parser::new(tokens).parse_program_syntax().is_ok()
     }
 
     fn boundaries(&self, candidates: &[usize]) -> Vec<usize> {
@@ -219,31 +133,36 @@ impl<'a> Source<'a> {
         self.lines.partition_point(|&start| start <= offset) - 1
     }
 
-    fn line(&self, index: usize) -> &'a str {
-        let end = self.lines.get(index + 1).copied().unwrap_or(self.text.len());
-        &self.text[self.lines[index]..end]
+    fn after_line_of(&self, token: usize) -> usize {
+        let line = self.line_of(self.spans[token].end.saturating_sub(1));
+        self.lines.get(line + 1).copied().unwrap_or(self.text.len())
     }
 
     fn split_before(&self, token: usize) -> (usize, usize) {
-        let offset = self.offsets[token];
-        let line = self.line_of(offset);
-        let line_start = self.lines[line];
-        if !self.text[line_start..offset].trim().is_empty() {
-            return (offset, offset);
-        }
-        let floor = token
-            .checked_sub(1)
-            .map_or(0, |previous| self.line_of(self.offsets[previous]) + 1);
-        let mut first = line;
-        while first > floor {
-            let above = self.line(first - 1);
-            let trimmed = above.trim();
-            if above.contains("\"\"\"") || !(trimmed.is_empty() || trimmed.starts_with("//")) {
-                break;
+        let offset = self.spans[token].start;
+        let line_start = self.lines[self.line_of(offset)];
+        let first = token.checked_sub(1).map_or(0, |previous| self.after_line_of(previous));
+        if first > line_start { (offset, offset) } else { (first, line_start) }
+    }
+
+    fn comments(&self, start: usize, end: usize, declaration_follows: bool) -> (Vec<Part>, usize) {
+        let mut units = Vec::new();
+        let (mut begin, mut at) = (start, start);
+        let mut inside = false;
+        for line in self.text[start..end].split_inclusive('\n') {
+            let blank = line.trim().is_empty();
+            if blank && inside {
+                units.push(self.part(begin, at, at));
+                begin = at;
             }
-            first -= 1;
+            inside = !blank;
+            at += line.len();
         }
-        (self.lines[first], line_start)
+        if inside && !declaration_follows {
+            units.push(self.part(begin, at, at));
+            begin = at;
+        }
+        (units, begin)
     }
 
     fn part(&self, start: usize, code: usize, end: usize) -> Part {
@@ -259,6 +178,19 @@ impl<'a> Source<'a> {
             _ => String::new(),
         }
     }
+}
+
+fn tight(tokens: &[Token], text: &str, spans: &[Range<usize>]) -> String {
+    let mut out = String::new();
+    for (token, span) in tokens.iter().zip(spans) {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let joined = matches!(token.kind, TokenKind::Lt | TokenKind::Gt | TokenKind::Comma | TokenKind::ColonColon);
+        if !joined && out.ends_with(|c| word(c) || matches!(c, '>' | ',')) {
+            out.push(' ');
+        }
+        out.push_str(&text[span.clone()]);
+    }
+    out
 }
 
 fn unique<V>(map: &BTreeMap<String, V>, key: String) -> String {
@@ -287,41 +219,33 @@ impl Document {
         let starts = source.item_starts();
         let mut doc = Self::default();
         let eof = source.tokens.len() - 1;
-        if starts.is_empty() {
-            doc.preamble = text.to_string();
-            return Some(doc);
-        }
-        let last = eof - 1;
-        let multiline = matches!(&source.tokens[last].kind, TokenKind::Str(s) if s.contains('\n'));
-        let end_of_code = if multiline {
-            text.len()
-        } else {
-            let line = source.line_of(source.offsets[last]);
-            source.lines.get(line + 1).copied().unwrap_or(text.len())
-        };
-        doc.trailer = text[end_of_code..].to_string();
+        let end_of_code = eof.checked_sub(1).map_or(0, |last| source.after_line_of(last));
         let splits: Vec<(usize, usize)> = starts.iter().map(|&t| source.split_before(t)).collect();
         for (index, &token) in starts.iter().enumerate() {
-            let (mut begin, code) = splits[index];
+            let (begin, code) = splits[index];
             let end_token = starts.get(index + 1).copied().unwrap_or(eof);
             let end = splits.get(index + 1).map_or(end_of_code, |s| s.0);
-            if index == 0 {
-                let head = &text[..code];
-                let cut = head
-                    .split_inclusive('\n')
-                    .scan(0, |at, line| {
-                        *at += line.len();
-                        Some((*at, line.trim().is_empty()))
-                    })
-                    .filter_map(|(at, blank)| blank.then_some(at))
-                    .last()
-                    .unwrap_or(0);
-                doc.preamble = text[..cut].to_string();
-                begin = cut;
-            }
+            let begin = doc.push_comments(&source, (begin, code), true, None);
             doc.add(&source, token, end_token, (begin, code, end));
         }
+        let trailer = if starts.is_empty() { 0 } else { end_of_code };
+        let rest = doc.push_comments(&source, (trailer, text.len()), false, None);
+        doc.trailer = text[rest..].to_string();
         Some(doc)
+    }
+
+    fn push_comments(
+        &mut self,
+        source: &Source,
+        region: (usize, usize),
+        declaration_follows: bool,
+        home: Option<&str>,
+    ) -> usize {
+        let (units, rest) = source.comments(region.0, region.1, declaration_follows);
+        for part in units {
+            self.push_item(format!("{}{}", COMMENT, comment_norm(&part.lead)), part, home);
+        }
+        rest
     }
 
     fn push_item(&mut self, key: String, part: Part, home: Option<&str>) {
@@ -367,10 +291,7 @@ impl Document {
                 let brace = (at..end_token)
                     .find(|&i| source.depths[i] == 0 && source.tokens[i].kind == TokenKind::LBrace)
                     .unwrap_or(at);
-                let header = source.text[source.offsets[at]..source.offsets[brace]]
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let header = tight(&source.tokens[at..brace], source.text, &source.spans[at..brace]);
                 return self.add_shell(source, at, end_token, span, Some(header));
             }
             TokenKind::Ident(word) => format!("{}:{}", word, source.name_after(at)),
@@ -389,10 +310,7 @@ impl Document {
     ) {
         let (begin, code, end) = span;
         let name = header.as_deref().unwrap_or("extern");
-        let shell = (0..)
-            .map(|n| format!("shell:{}#{}", name, n))
-            .find(|k| !self.shells.contains_key(k))
-            .unwrap_or_default();
+        let shell = unique(&self.shells, format!("shell:{}", name));
         let close = (at..end_token)
             .rev()
             .find(|&i| source.depths[i] == 0 && source.tokens[i].kind == TokenKind::RBrace)
@@ -410,15 +328,7 @@ impl Document {
             .chain([&close])
             .map(|&t| source.split_before(t))
             .collect();
-        let open_end = splits[0].0;
         let (close_begin, close_code) = splits[starts.len()];
-        self.shells.insert(
-            shell.clone(),
-            Shell {
-                open: source.part(begin, code, open_end),
-                close: source.part(close_begin, close_code, end),
-            },
-        );
         self.order.push(Slot::Shell(shell.clone()));
         self.members.entry(shell.clone()).or_default();
         for (index, &token) in starts.iter().enumerate() {
@@ -428,10 +338,196 @@ impl Document {
                 Some(header) => format!("{}::{}", header, method),
                 None => format!("extern:{}", method),
             };
-            let (begin, code) = splits[index];
-            self.push_item(key, source.part(begin, code, splits[index + 1].0), Some(&shell));
+            let begin = self.push_comments(source, splits[index], true, Some(&shell));
+            self.push_item(key, source.part(begin, splits[index].1, splits[index + 1].0), Some(&shell));
+        }
+        let rest = self.push_comments(source, (close_begin, close_code), false, Some(&shell));
+        self.shells.insert(
+            shell,
+            Shell {
+                header: name.to_string(),
+                open: source.part(begin, code, splits[0].0),
+                close: source.part(rest, close_code, end),
+            },
+        );
+    }
+
+    fn renamed(self, names: &BTreeMap<String, String>) -> Self {
+        let rename = |key: String| names.get(&key).cloned().unwrap_or(key);
+        Self {
+            order: self
+                .order
+                .into_iter()
+                .map(|slot| match slot {
+                    Slot::Item(key) => Slot::Item(rename(key)),
+                    Slot::Shell(key) => Slot::Shell(rename(key)),
+                })
+                .collect(),
+            items: self
+                .items
+                .into_iter()
+                .map(|(key, item)| (rename(key), Item { home: item.home.map(rename), ..item }))
+                .collect(),
+            shells: self.shells.into_iter().map(|(key, shell)| (rename(key), shell)).collect(),
+            members: self
+                .members
+                .into_iter()
+                .map(|(key, members)| (rename(key), members.into_iter().map(rename).collect()))
+                .collect(),
+            trailer: self.trailer,
         }
     }
+
+    fn shell_units(&self) -> Vec<ShellUnit> {
+        let shells = self.order.iter().filter_map(|slot| match slot {
+            Slot::Shell(key) => Some(key),
+            Slot::Item(_) => None,
+        });
+        shells
+            .map(|key| ShellUnit {
+                key: key.clone(),
+                header: self.shells[key].header.clone(),
+                members: self.members[key].iter().filter(|k| !is_comment(k)).cloned().collect(),
+            })
+            .collect()
+    }
+
+    fn comment_units(&self) -> Vec<CommentUnit> {
+        let outer: Vec<&String> = self.order.iter().map(Slot::key).collect();
+        let bodies = self.members.iter().map(|(shell, keys)| (Some(shell), keys.iter().collect()));
+        let mut units = Vec::new();
+        for (home, keys) in bodies.chain([(None, outer)]) {
+            let mut after: Option<&String> = None;
+            let mut first = units.len();
+            for key in keys {
+                if is_comment(key) {
+                    units.push(CommentUnit {
+                        key: key.clone(),
+                        text: comment_norm(&self.items[key].part.lead),
+                        home: home.cloned(),
+                        after: after.cloned(),
+                        before: None,
+                    });
+                } else {
+                    units[first..].iter_mut().for_each(|unit| unit.before = Some(key.clone()));
+                    first = units.len();
+                    after = Some(key);
+                }
+            }
+        }
+        units
+    }
+}
+
+impl Slot {
+    fn key(&self) -> &String {
+        match self {
+            Slot::Item(key) | Slot::Shell(key) => key,
+        }
+    }
+}
+
+trait Unit {
+    fn key(&self) -> &str;
+    fn identity(&self) -> String;
+    fn likeness(&self, other: &Self, in_base: bool) -> Option<usize>;
+}
+
+struct ShellUnit {
+    key: String,
+    header: String,
+    members: BTreeSet<String>,
+}
+
+impl Unit for ShellUnit {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn identity(&self) -> String {
+        let names: Vec<&str> = self.members.iter().filter_map(|m| m.rsplit(':').next()).collect();
+        format!("shell:{} {{{}}}", self.header, names.join(", "))
+    }
+
+    fn likeness(&self, other: &Self, _in_base: bool) -> Option<usize> {
+        let shared = self.members.intersection(&other.members).count();
+        let same_kind = self.header.split(' ').any(|word| word == "for")
+            || (self.members.is_empty() && other.members.is_empty());
+        (self.header == other.header && (shared > 0 || same_kind)).then_some(shared)
+    }
+}
+
+struct CommentUnit {
+    key: String,
+    text: String,
+    home: Option<String>,
+    after: Option<String>,
+    before: Option<String>,
+}
+
+impl Unit for CommentUnit {
+    fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn identity(&self) -> String {
+        format!("{}{}", COMMENT, self.text)
+    }
+
+    fn likeness(&self, other: &Self, in_base: bool) -> Option<usize> {
+        let same_home = self.home == other.home;
+        let anchors = usize::from(same_home && self.before == other.before) * 2
+            + usize::from(same_home && self.after == other.after);
+        if self.text == other.text {
+            (in_base || anchors > 0).then_some(4 + anchors)
+        } else {
+            (in_base && anchors > 0).then_some(anchors)
+        }
+    }
+}
+
+fn pairs(left: usize, right: usize, likeness: impl Fn(usize, usize) -> Option<usize>) -> Vec<Option<usize>> {
+    let mut candidates = Vec::new();
+    for l in 0..left {
+        candidates.extend((0..right).filter_map(|r| Some((Reverse(likeness(l, r)?), l, r))));
+    }
+    candidates.sort_unstable();
+    let mut taken = vec![false; left];
+    let mut found = vec![None; right];
+    for (_, l, r) in candidates {
+        if !taken[l] && found[r].is_none() {
+            taken[l] = true;
+            found[r] = Some(l);
+        }
+    }
+    found
+}
+
+fn aligned<U: Unit>(docs: [Document; 3], units: fn(&Document) -> Vec<U>) -> [Document; 3] {
+    let mut known: Vec<(String, U)> = Vec::new();
+    let mut used = BTreeMap::new();
+    let mut base = None;
+    docs.map(|doc| {
+        let own = units(&doc);
+        let in_base = *base.get_or_insert(own.len());
+        let matched = pairs(known.len(), own.len(), |l, r| known[l].1.likeness(&own[r], l < in_base));
+        let mut names = BTreeMap::new();
+        for (unit, matched) in own.into_iter().zip(matched) {
+            let name = match matched {
+                Some(l) => known[l].0.clone(),
+                None => unique(&used, unit.identity()),
+            };
+            names.insert(unit.key().to_string(), name.clone());
+            if used.insert(name.clone(), ()).is_none() {
+                known.push((name, unit));
+            }
+        }
+        doc.renamed(&names)
+    })
+}
+
+fn is_comment(key: &str) -> bool {
+    key.starts_with(COMMENT)
 }
 
 fn comment_norm(text: &str) -> String {
@@ -504,12 +600,55 @@ fn keys<'a, V>(docs: [&'a BTreeMap<String, V>; 3]) -> BTreeSet<&'a String> {
 }
 
 fn label(key: &str) -> String {
-    key.strip_prefix("fn:").unwrap_or(key).to_string()
+    match key.strip_prefix(COMMENT) {
+        Some(text) => format!("comment `{}`", text.lines().next().unwrap_or_default()),
+        None => key.strip_prefix("fn:").unwrap_or(key).to_string(),
+    }
 }
 
+fn position<K: PartialEq>(order: &[(K, bool)], slot: &K) -> Option<usize> {
+    order.iter().position(|(s, _)| s == slot)
+}
+
+fn leading_comments<K>(order: &[(K, bool)], key: fn(&K) -> &String) -> usize {
+    order.iter().take_while(|(s, _)| is_comment(key(s))).count()
+}
+
+fn place_comments<K: Clone + PartialEq>(
+    order: &mut Vec<(K, bool)>,
+    side: &[K],
+    key: fn(&K) -> &String,
+    survives: impl Fn(&K) -> bool,
+) {
+    for (at, slot) in side.iter().enumerate().rev() {
+        if !is_comment(key(slot)) || !survives(slot) || position(order, slot).is_some() {
+            continue;
+        }
+        let next = side.get(at + 1).and_then(|s| position(order, s));
+        let previous = at.checked_sub(1).and_then(|p| position(order, &side[p]));
+        let leading = side[..at].iter().all(|s| is_comment(key(s)));
+        let index = match (next, previous) {
+            (Some(n), _) if !leading || order[n].1 || is_comment(key(&order[n].0)) => n,
+            _ if leading => leading_comments(order, key),
+            (_, Some(p)) => p + 1,
+            _ => order.len(),
+        };
+        order.insert(index, (slot.clone(), true));
+    }
+}
+
+fn in_place<K: PartialEq>(sides: [&[K]; 2], previous: Option<&K>, slot: &K) -> bool {
+    sides
+        .iter()
+        .find_map(|side| Some((side, side.iter().position(|s| s == slot)?)))
+        .is_some_and(|(side, at)| at.checked_sub(1).map(|p| &side[p]) == previous)
+}
+
+#[derive(Default)]
 struct Writer {
     out: String,
     separate: bool,
+    detached: bool,
 }
 
 impl Writer {
@@ -524,10 +663,21 @@ impl Writer {
             self.separate = false;
         }
         let glued = |c: char| !c.is_whitespace();
-        if self.out.chars().last().is_some_and(glued) && text.chars().next().is_some_and(glued) {
+        let last_line = self.out.rsplit('\n').next().unwrap_or_default();
+        let touching = last_line.ends_with(glued) && text.starts_with(glued);
+        if touching || last_line.contains("//") {
             self.out.push('\n');
         }
         self.out.push_str(text);
+    }
+
+    fn unit(&mut self, key: &str, text: &str) {
+        if self.detached && !self.separate && !text.is_empty() && strip_blank_lines(text).len() == text.len() {
+            self.end_line();
+            self.out.push('\n');
+        }
+        self.push(text);
+        self.detached = is_comment(key);
     }
 
     fn end_line(&mut self) {
@@ -536,7 +686,7 @@ impl Writer {
         }
     }
 
-    fn insert_block(&mut self, text: &str) {
+    fn insert_block(&mut self, key: &str, text: &str) {
         self.separate = false;
         self.out.truncate(self.out.trim_end().len());
         if !self.out.is_empty() {
@@ -545,6 +695,7 @@ impl Writer {
         self.out.push_str(strip_blank_lines(text));
         self.end_line();
         self.separate = true;
+        self.detached = is_comment(key);
     }
 }
 
@@ -569,10 +720,11 @@ pub struct WordSourceMergeResult {
 
 pub fn three_way_merge_word_source(base_src: &str, a_src: &str, b_src: &str) -> WordSourceMergeResult {
     let parsed = (Document::parse(base_src), Document::parse(a_src), Document::parse(b_src));
-    let (base, a, b) = match parsed {
-        (Some(base), Some(a), Some(b)) => (base, a, b),
-        _ => (Document::opaque(base_src), Document::opaque(a_src), Document::opaque(b_src)),
+    let docs = match parsed {
+        (Some(base), Some(a), Some(b)) => [base, a, b],
+        _ => [Document::opaque(base_src), Document::opaque(a_src), Document::opaque(b_src)],
     };
+    let [base, a, b] = aligned(aligned(docs, Document::shell_units), Document::comment_units);
     let mut conflicts = Vec::new();
 
     let mut items: BTreeMap<&str, Item> = BTreeMap::new();
@@ -613,13 +765,14 @@ pub fn three_way_merge_word_source(base_src: &str, a_src: &str, b_src: &str) -> 
             |x, y| same_part(&x.open, &y.open) && same_part(&x.close, &y.close),
             |base, a, b| {
                 let fallback = Shell {
+                    header: a.header.clone(),
                     open: Part { lead: String::new(), code: a.open.code.clone() },
                     close: Part { lead: String::new(), code: a.close.code.clone() },
                 };
                 let base = base.unwrap_or(&fallback);
                 let (open, open_clean) = merge_part(&base.open, &a.open, &b.open);
                 let (close, close_clean) = merge_part(&base.close, &a.close, &b.close);
-                (Shell { open, close }, open_clean && close_clean)
+                (Shell { header: a.header.clone(), open, close }, open_clean && close_clean)
             },
         );
         if !clean {
@@ -638,14 +791,7 @@ pub fn three_way_merge_word_source(base_src: &str, a_src: &str, b_src: &str) -> 
         }
     }
 
-    let mut merge_outer = |base: &str, a: &str, b: &str, name: &str| {
-        merge_text(base, a, b, comment_norm).unwrap_or_else(|| {
-            conflicts.push(name.to_string());
-            a.to_string()
-        })
-    };
-    let preamble = merge_outer(&base.preamble, &a.preamble, &b.preamble, "<preamble>");
-    let trailer = merge_outer(&base.trailer, &a.trailer, &b.trailer, "<trailer>");
+    let trailer = merge_text(&base.trailer, &a.trailer, &b.trailer, comment_norm).unwrap_or_default();
 
     let survives = |slot: &Slot| match slot {
         Slot::Item(k) => items.get(k.as_str()).is_some_and(|i| i.home.is_none()),
@@ -658,10 +804,10 @@ pub fn three_way_merge_word_source(base_src: &str, a_src: &str, b_src: &str) -> 
         .map(|s| (s.clone(), false))
         .collect();
     let after_headers =
-        |order: &[(Slot, bool)]| order.iter().rposition(|(s, _)| is_header(s)).map_or(0, |i| i + 1);
+        |order: &[(Slot, bool)]| order.iter().rposition(|(s, _)| is_header(s)).map_or_else(|| leading_comments(order, Slot::key), |i| i + 1);
     let mut declaration_cursor = None;
     for slot in a.order.iter().chain(&b.order) {
-        if !survives(slot) || order.iter().any(|(s, _)| s == slot) {
+        if is_comment(slot.key()) || !survives(slot) || position(&order, slot).is_some() {
             continue;
         }
         let appended = match slot {
@@ -681,55 +827,51 @@ pub fn three_way_merge_word_source(base_src: &str, a_src: &str, b_src: &str) -> 
         }
     }
 
-    let mut writer = Writer { out: preamble, separate: false };
+    for side in [&a.order, &b.order] {
+        place_comments(&mut order, side, Slot::key, survives);
+    }
+
+    let mut writer = Writer::default();
+    let mut previous = None;
     for (slot, fresh) in &order {
+        let moved = *fresh && !in_place([&a.order, &b.order], previous, slot);
+        previous = Some(slot);
         match slot {
             Slot::Item(k) => {
-                let part = &items[k.as_str()].part;
-                if !fresh {
-                    writer.push(&part.text());
+                let text = items[k.as_str()].part.text();
+                if !moved {
+                    writer.unit(k, &text);
                 } else if is_header(slot) {
-                    writer.push(strip_blank_lines(&part.text()));
+                    writer.unit(k, strip_blank_lines(&text));
                     writer.end_line();
                 } else {
-                    writer.insert_block(&part.text());
+                    writer.insert_block(k, &text);
                 }
             }
             Slot::Shell(k) => {
                 let shell = &shells[k.as_str()];
-                let mut body: Vec<&String> = Vec::new();
-                let mut fresh_members = BTreeSet::new();
-                for (index, doc) in [&base, &a, &b].into_iter().enumerate() {
-                    for member in doc.members.get(k).into_iter().flatten() {
-                        let here = items
-                            .get(member.as_str())
-                            .is_some_and(|i| i.home.as_deref() == Some(k.as_str()));
-                        if here && !body.contains(&member) {
-                            body.push(member);
-                            if index > 0 && !fresh {
-                                fresh_members.insert(member);
-                            }
-                        }
-                    }
-                }
-                if *fresh {
-                    writer.insert_block(&shell.open.text());
+                if moved {
+                    writer.insert_block(k, &shell.open.text());
                     writer.separate = false;
                 } else {
-                    writer.push(&shell.open.text());
+                    writer.unit(k, &shell.open.text());
                 }
-                for member in body {
-                    let text = items[member.as_str()].part.text();
-                    if *fresh || fresh_members.contains(member) {
+                let sides = [&a, &b].map(|d| d.members.get(k).map_or(&[][..], Vec::as_slice));
+                let mut last = None;
+                for (member, fresh) in &body(k, &base, sides, &items) {
+                    let moved = *fresh && !in_place(sides, last, member);
+                    last = Some(member);
+                    if moved {
                         writer.end_line();
-                        writer.push(&text);
+                    }
+                    writer.unit(member, &items[member.as_str()].part.text());
+                    if moved {
                         writer.end_line();
-                    } else {
-                        writer.push(&text);
                     }
                 }
                 writer.push(&shell.close.text());
-                if *fresh {
+                writer.detached = false;
+                if moved {
                     writer.end_line();
                     writer.separate = true;
                 }
@@ -738,7 +880,33 @@ pub fn three_way_merge_word_source(base_src: &str, a_src: &str, b_src: &str) -> 
     }
     writer.separate = false;
     writer.push(&trailer);
-    WordSourceMergeResult { merged: writer.out, conflicts }
+    let starts_blank = |text: &str| strip_blank_lines(text).len() < text.len();
+    let merged = if [base_src, a_src, b_src].into_iter().any(starts_blank) {
+        writer.out
+    } else {
+        strip_blank_lines(&writer.out).to_string()
+    };
+    WordSourceMergeResult { merged, conflicts }
+}
+
+fn body(
+    shell: &str,
+    base: &Document,
+    sides: [&[String]; 2],
+    items: &BTreeMap<&str, Item>,
+) -> Vec<(String, bool)> {
+    let here = |key: &String| items.get(key.as_str()).is_some_and(|i| i.home.as_deref() == Some(shell));
+    let known = base.members.get(shell).into_iter().flatten().filter(|k| here(k));
+    let mut order: Vec<(String, bool)> = known.map(|k| (k.clone(), false)).collect();
+    for member in sides.into_iter().flatten().filter(|k| !is_comment(k)) {
+        if here(member) && position(&order, member).is_none() {
+            order.push((member.clone(), true));
+        }
+    }
+    for side in sides {
+        place_comments(&mut order, side, |k| k, here);
+    }
+    order
 }
 
 pub fn declarations(src: &str) -> BTreeMap<String, String> {
@@ -746,6 +914,7 @@ pub fn declarations(src: &str) -> BTreeMap<String, String> {
         .unwrap_or_else(|| Document::opaque(src))
         .items
         .into_iter()
+        .filter(|(key, _)| !is_comment(key))
         .map(|(key, item)| (key, code_norm(&item.part.code)))
         .collect()
 }

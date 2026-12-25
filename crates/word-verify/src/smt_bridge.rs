@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr, ProveErr};
 use crate::cap::fn_canonical_key;
+use crate::facts::Facts;
 use crate::state::{single_var, ConstVal, VerifyState};
 use crate::summary::{field_path, scan_stmts_loop_stack_taint, scan_stmts_loop_uaf_escape, RoSummaryCtx};
 use crate::Verifier;
@@ -457,7 +458,7 @@ impl<'a> Verifier<'a> {
         self.bool_meaning_of(e, st, subst).map(|(yes, _)| yes)
     }
 
-    pub(crate) fn extract_then_conjuncts(&self, e: &Expr, st: &VerifyState, out: &mut Vec<Formula>) {
+    pub(crate) fn extract_then_conjuncts(&self, e: &Expr, st: &VerifyState, out: &mut Facts) {
         let mut stack = vec![e];
         while let Some(cur) = stack.pop() {
             if let ExprKind::BinOp(BinOp::And, l, r) = &cur.kind {
@@ -696,8 +697,8 @@ impl<'a> Verifier<'a> {
 
         // Pass 2: Loop-local UAF escape (slice derived from any `freed_in_loop` buffer escaping to an outer var/field)
         if !freed_in_loop.is_empty() {
-            let mut origins: BTreeMap<String, BTreeSet<String>> = outer_st.slice_buf_origin.clone();
-            let mut tainted: BTreeSet<String> = outer_st.freed_slices.clone();
+            let mut origins: BTreeMap<String, BTreeSet<String>> = outer_st.slice_buf_origin.clone().into_inner();
+            let mut tainted: BTreeSet<String> = outer_st.freed_slices.clone().into_inner();
             for (k, origs) in &origins {
                 if origs.iter().any(|b| freed_in_loop.contains(b)) {
                     tainted.insert(k.clone());

@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use word_ast::ast::{Expr, Ownership, Type};
 use word_smt::{Formula, LinExpr};
+use crate::facts::{Facts, Meaning};
+use crate::shared::Shared;
 use crate::MAX_SLICE_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,42 +114,43 @@ impl ExprInfo {
 #[derive(Debug, Clone)]
 pub(crate) struct VerifyState {
     pub(crate) crate_name: String,
-    pub(crate) float_ssas: BTreeSet<String>,
+    pub(crate) float_ssas: Shared<BTreeSet<String>>,
     /// SSA names holding a `bool` (0 or 1).
-    pub(crate) bool_ssas: BTreeSet<String>,
+    pub(crate) bool_ssas: Shared<BTreeSet<String>>,
     /// What a `bool` SSA means: (holds when it is true, holds when it is false).
-    pub(crate) bool_defs: BTreeMap<String, (Formula, Formula)>,
-    pub(crate) ssa_map: HashMap<String, String>,
+    pub(crate) bool_defs: Shared<BTreeMap<String, Meaning>>,
+    pub(crate) ssa_map: Shared<HashMap<String, String>>,
     pub(crate) derived_paths: bool,
-    pub(crate) var_types: HashMap<String, Type>,
-    pub(crate) var_ownership: HashMap<String, Ownership>,
+    pub(crate) var_types: Shared<HashMap<String, Type>>,
+    pub(crate) var_ownership: Shared<HashMap<String, Ownership>>,
     /// Tracks keys in `ssa_map` that represent `Slice<T>` lengths (`*.len`) so merges/havocs
     /// preserve `0 <= len <= MAX_SLICE_LEN`.
-    pub(crate) slice_len_keys: HashSet<String>,
+    pub(crate) slice_len_keys: Shared<HashSet<String>>,
     /// Tracks struct field paths (e.g. `pkt.data`) initialized/assigned from a read-only `view` slice
     /// so storing a `view Slice<T>` in a struct cannot launder mutability.
-    pub(crate) view_fields: HashSet<String>,
+    pub(crate) view_fields: Shared<HashSet<String>>,
     /// Tracks enum variables carrying a read-only (`view`/`.rodata`) slice payload (directly or
     /// via a struct/nested enum/function return) to prevent mutability laundering via `match`.
-    pub(crate) ro_enum_vars: HashSet<String>,
-    pub(crate) buf_caps: HashMap<String, LinExpr>,
+    pub(crate) ro_enum_vars: Shared<HashSet<String>>,
+    pub(crate) buf_caps: Shared<HashMap<String, LinExpr>>,
     /// Maps slice variables / field paths to the backing buffer variable(s) they derive from.
-    pub(crate) slice_buf_origin: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) slice_buf_origin: Shared<BTreeMap<String, BTreeSet<String>>>,
     /// Buffer variables that have been freed (or possibly freed along a branch/loop).
-    pub(crate) freed_bufs: BTreeSet<String>,
+    pub(crate) freed_bufs: Shared<BTreeSet<String>>,
     /// Slice variables / field paths invalidated because a backing buffer was freed.
-    pub(crate) freed_slices: BTreeSet<String>,
+    pub(crate) freed_slices: Shared<BTreeSet<String>>,
     /// Slice/enum variables & struct field paths backed by a local stack array (`slice.from_array`).
-    pub(crate) stack_slices: BTreeSet<String>,
-    pub(crate) array_slice_aliases: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) stack_slices: Shared<BTreeSet<String>>,
+    pub(crate) array_slice_aliases: Shared<BTreeMap<String, BTreeSet<String>>>,
     /// Entry termination measure `dec` for the current function (for recursive call verification).
     pub(crate) fn_dec_entry: Option<LinExpr>,
     pub(crate) argc_ssa: Option<String>,
-    pub(crate) linear_state: HashMap<String, (String, Ownership, ResourceStatus)>,
-    pub(crate) path_conds: Vec<Formula>,
-    pub(crate) mul_terms: Vec<(LinExpr, LinExpr, String)>,
-    pub(crate) break_states: Vec<BreakExitState>,
-    pub(crate) active_loop_invs: Vec<(Vec<Expr>, HashSet<String>)>,
+    pub(crate) linear_state: Shared<HashMap<String, (String, Ownership, ResourceStatus)>>,
+    pub(crate) path_conds: Facts,
+    pub(crate) nonneg: Shared<BTreeSet<String>>,
+    pub(crate) mul_terms: Shared<Vec<(LinExpr, LinExpr, String)>>,
+    pub(crate) break_states: Vec<Rc<BreakExitState>>,
+    pub(crate) active_loop_invs: Shared<Vec<(Vec<Expr>, HashSet<String>)>>,
     pub(crate) ssa_counter: usize,
     pub(crate) proven_obligations: usize,
     pub(crate) eliminated_bounds_checks: usize,
@@ -155,44 +159,45 @@ pub(crate) struct VerifyState {
 
 #[derive(Clone, Debug)]
 pub(crate) struct BreakExitState {
-    pub(crate) linear_state: HashMap<String, (String, Ownership, ResourceStatus)>,
+    pub(crate) linear_state: Shared<HashMap<String, (String, Ownership, ResourceStatus)>>,
     pub(crate) view_vars: BTreeSet<String>,
     pub(crate) view_fields: BTreeSet<String>,
     pub(crate) ro_enum_vars: BTreeSet<String>,
-    pub(crate) freed_bufs: BTreeSet<String>,
-    pub(crate) freed_slices: BTreeSet<String>,
-    pub(crate) stack_slices: BTreeSet<String>,
-    pub(crate) slice_buf_origin: BTreeMap<String, BTreeSet<String>>,
-    pub(crate) array_slice_aliases: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) freed_bufs: Shared<BTreeSet<String>>,
+    pub(crate) freed_slices: Shared<BTreeSet<String>>,
+    pub(crate) stack_slices: Shared<BTreeSet<String>>,
+    pub(crate) slice_buf_origin: Shared<BTreeMap<String, BTreeSet<String>>>,
+    pub(crate) array_slice_aliases: Shared<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl VerifyState {
     pub(crate) fn new() -> Self {
         Self {
             crate_name: String::new(),
-            float_ssas: BTreeSet::new(),
-            bool_ssas: BTreeSet::new(),
-            bool_defs: BTreeMap::new(),
-            ssa_map: HashMap::new(),
+            float_ssas: Shared::default(),
+            bool_ssas: Shared::default(),
+            bool_defs: Shared::default(),
+            ssa_map: Shared::default(),
             derived_paths: false,
-            var_types: HashMap::new(),
-            var_ownership: HashMap::new(),
-            slice_len_keys: HashSet::new(),
-            view_fields: HashSet::new(),
-            ro_enum_vars: HashSet::new(),
-            buf_caps: HashMap::new(),
-            slice_buf_origin: BTreeMap::new(),
-            freed_bufs: BTreeSet::new(),
-            freed_slices: BTreeSet::new(),
-            stack_slices: BTreeSet::new(),
-            array_slice_aliases: BTreeMap::new(),
+            var_types: Shared::default(),
+            var_ownership: Shared::default(),
+            slice_len_keys: Shared::default(),
+            view_fields: Shared::default(),
+            ro_enum_vars: Shared::default(),
+            buf_caps: Shared::default(),
+            slice_buf_origin: Shared::default(),
+            freed_bufs: Shared::default(),
+            freed_slices: Shared::default(),
+            stack_slices: Shared::default(),
+            array_slice_aliases: Shared::default(),
             fn_dec_entry: None,
             argc_ssa: None,
-            linear_state: HashMap::new(),
-            path_conds: Vec::new(),
-            mul_terms: Vec::new(),
+            linear_state: Shared::default(),
+            path_conds: Facts::default(),
+            nonneg: Shared::default(),
+            mul_terms: Shared::default(),
             break_states: Vec::new(),
-            active_loop_invs: Vec::new(),
+            active_loop_invs: Shared::default(),
             ssa_counter: 0,
             proven_obligations: 0,
             eliminated_bounds_checks: 0,
@@ -219,7 +224,7 @@ impl VerifyState {
             return if c == 0 { (Formula::False, Formula::True) } else { (Formula::True, Formula::False) };
         }
         if let Some(meaning) = single_var(value).and_then(|v| self.bool_defs.get(v)) {
-            return meaning.clone();
+            return (**meaning).clone();
         }
         (
             Formula::eq(value.clone(), LinExpr::constant(1)),
@@ -256,15 +261,10 @@ impl VerifyState {
     }
 
     pub(crate) fn scoped_for_contract(&self, allowed_roots: &HashSet<String>) -> VerifyState {
+        let allowed = |k: &String| allowed_roots.contains(k.split('.').next().unwrap_or(k.as_str()));
         let mut view = self.clone();
-        view.var_types.retain(|k, _| {
-            let root = k.split('.').next().unwrap_or(k.as_str());
-            allowed_roots.contains(root)
-        });
-        view.ssa_map.retain(|k, _| {
-            let root = k.split('.').next().unwrap_or(k.as_str());
-            allowed_roots.contains(root)
-        });
+        view.var_types = self.var_types.iter().filter(|(k, _)| allowed(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        view.ssa_map = self.ssa_map.iter().filter(|(k, _)| allowed(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         view
     }
 
@@ -516,16 +516,20 @@ impl VerifyState {
             .push(Formula::le(LinExpr::var(var), LinExpr::constant(i64::MAX as i128)));
     }
 
-    pub(crate) fn assume_u8_range(&mut self, var: &str) {
+    pub(crate) fn assume_nonneg(&mut self, var: &str) {
+        self.nonneg.insert(var.to_string());
         self.path_conds
             .push(Formula::ge(LinExpr::var(var), LinExpr::constant(0)));
+    }
+
+    pub(crate) fn assume_u8_range(&mut self, var: &str) {
+        self.assume_nonneg(var);
         self.path_conds
             .push(Formula::le(LinExpr::var(var), LinExpr::constant(255)));
     }
 
     pub(crate) fn assume_slice_len_range(&mut self, var: &str) {
-        self.path_conds
-            .push(Formula::ge(LinExpr::var(var), LinExpr::constant(0)));
+        self.assume_nonneg(var);
         self.path_conds
             .push(Formula::le(LinExpr::var(var), LinExpr::constant(MAX_SLICE_LEN)));
     }

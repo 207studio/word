@@ -6,7 +6,7 @@ use crate::state::{single_var, VerifyState};
 use crate::summary::field_path;
 use crate::Verifier;
 
-const PAYLOAD: &str = "!p";
+pub(crate) const PAYLOAD: &str = "!p";
 
 pub(crate) fn payload_var(value: &LinExpr) -> Option<LinExpr> {
     single_var(value).map(|v| LinExpr::var(format!("{}{}", v, PAYLOAD)))

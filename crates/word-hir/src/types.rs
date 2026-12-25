@@ -223,40 +223,46 @@ impl TypeTables {
         &self,
         ty: &Type,
         crate_name: &str,
-        seen: &mut HashMap<String, usize>,
+        seen: &mut HashSet<String>,
         out: &mut BTreeSet<String>,
-        depth: usize,
     ) {
-        if depth > MAX_DROP_DEPTH || !self.drop_info.needs_drop(ty) {
-            return;
+        let mut work = vec![ty];
+        while let Some(ty) = work.pop() {
+            if !self.drop_info.needs_drop(ty) {
+                continue;
+            }
+            match ty {
+                Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
+                    if !seen.insert(n.clone()) {
+                        continue;
+                    }
+                    let qual = canonical_key(crate_name, n);
+                    if self.drop_info.decl(&qual).is_some() {
+                        out.insert(crate::summary::drop_node_key(&qual));
+                    } else if self.drop_info.decl(n).is_some() {
+                        out.insert(crate::summary::drop_node_key(n));
+                    }
+                    if let Some(fs) = qualified(&self.struct_fields, crate_name, n) {
+                        work.extend(fs.iter().map(|f| &f.1));
+                    }
+                    if let Some(ps) = qualified(&self.enum_payloads, crate_name, n) {
+                        work.extend(ps);
+                    }
+                }
+                Type::Array(e, _) | Type::NamedArray(e, _) => work.push(e),
+                _ => {}
+            }
         }
-        match ty {
-            Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
-                if seen.get(n).is_some_and(|&d| d <= depth) {
-                    return;
-                }
-                seen.insert(n.clone(), depth);
-                let qual = canonical_key(crate_name, n);
-                if self.drop_info.decl(&qual).is_some() {
-                    out.insert(crate::summary::drop_node_key(&qual));
-                } else if self.drop_info.decl(n).is_some() {
-                    out.insert(crate::summary::drop_node_key(n));
-                }
-                if let Some(fs) = qualified(&self.struct_fields, crate_name, n) {
-                    for (_, ft, _) in fs {
-                        self.collect_drop_nodes(ft, crate_name, seen, out, depth + 1);
-                    }
-                }
-                if let Some(ps) = qualified(&self.enum_payloads, crate_name, n) {
-                    for pt in ps {
-                        self.collect_drop_nodes(pt, crate_name, seen, out, depth + 1);
-                    }
-                }
+    }
+
+    pub fn field_names(&self, base: &Type, crate_name: &str) -> Vec<String> {
+        match base {
+            Type::Struct(n) | Type::Generic { name: n, .. } => {
+                qualified(&self.struct_fields, crate_name, n)
+                    .map(|fs| fs.iter().map(|f| f.0.clone()).collect())
+                    .unwrap_or_default()
             }
-            Type::Array(e, _) | Type::NamedArray(e, _) => {
-                self.collect_drop_nodes(e, crate_name, seen, out, depth + 1);
-            }
-            _ => {}
+            _ => Vec::new(),
         }
     }
 

@@ -3,6 +3,8 @@ pub mod const_eval;
 mod flow;
 pub mod hir;
 pub mod ids;
+pub mod memory;
+mod provenance;
 pub mod summary;
 pub mod ty;
 mod types;
@@ -13,6 +15,7 @@ pub use hir::{
     HirStmtKind, IntrinsicKind,
 };
 pub use ids::{canonical_key, CrateId, DefEntry, DefId, DefKind, DefTable, LocalId, Visibility};
+pub use memory::{MemoryFlow, MemorySource};
 pub use summary::{FnSummary, RoReturn, RoWrite, SummaryStore};
 pub use ty::HirTy;
 
@@ -152,3 +155,6 @@ mod tests {
 
 #[cfg(test)]
 mod summary_tests;
+
+#[cfg(test)]
+mod const_eval_tests;

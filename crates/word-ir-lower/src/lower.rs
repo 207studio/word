@@ -8,8 +8,8 @@ use word_ir::ir::{
 };
 use word_ir::layout::{
     build_enum_map, build_scalar_enum_map, eval_program_consts, flatten_field_access,
-    infer_effective_let_match_type, infer_expr_type_with_env, ir_type_of, mem_width_of,
-    validate_program_ast, ConstEnv, TypeLayouts,
+    infer_effective_let_match_type, infer_expr_type_with_env, ir_type_of, is_numeric_literal,
+    join_element_types, mem_width_of, validate_program_ast, ConstEnv, TypeLayouts,
 };
 use crate::lower_call::{c_symbol, is_c_scalar, scalar_by_ref};
 use crate::lower_drop::{check_supported_type, drop_fn_name, lower_drop_fn};
@@ -562,6 +562,28 @@ fn type_size_align(layouts: &TypeLayouts, ty: &Type) -> Result<(i32, i32), Strin
     }
 }
 
+pub(crate) fn is_array_literal(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _)
+    )
+}
+
+fn untyped_array_in(expr: &Expr) -> Option<&Expr> {
+    match &expr.kind {
+        ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _) => Some(expr),
+        ExprKind::Index(base, _) | ExprKind::FieldAccess(base, _) => untyped_array_in(base),
+        _ => None,
+    }
+}
+
+fn layouts_conflict(from: &Type, to: &Type) -> bool {
+    match (from, to) {
+        (Type::Array(a, n), Type::Array(b, m)) => n != m || layouts_conflict(a, b),
+        _ => from != to && (from.is_numeric() || to.is_numeric()),
+    }
+}
+
 fn lower_function(id: FuncId, f: &FnDecl, mod_ctx: &mut ModuleLowerCtx) -> Result<IrFunc, String> {
     let ret_ty = fn_ret_ty(&mod_ctx.layouts, f)?;
     let projection = f.ret_ownership != Ownership::Copy;
@@ -1043,16 +1065,15 @@ impl<'a> FnLowerCtx<'a> {
                     _ => None,
                 };
             }
-            ExprKind::ArrayLit(elems) => {
-                if let Some(elem) = elems.first().and_then(|e| self.intrinsic_result_type(e)) {
-                    return Some(Type::Array(Box::new(elem), elems.len()));
-                }
-            }
+            ExprKind::ArrayLit(elems) => return self.array_literal_type(elems, elems.len()),
             ExprKind::ArrayRepeat(value, n) => {
-                if let Some(elem) = self.intrinsic_result_type(value) {
-                    return Some(Type::Array(Box::new(elem), *n));
-                }
+                return self.array_literal_type(std::slice::from_ref(&**value), *n);
             }
+            ExprKind::Var(name) if self.vars.contains_key(name) => {
+                return self.vars.get(name).map(|b| b.ty.clone());
+            }
+            ExprKind::Var(_) => return self.infer_without_vars(expr),
+            _ if is_numeric_literal(expr) => return self.infer_without_vars(expr),
             _ => {}
         }
         if let ExprKind::Call { callee, args, .. } = &expr.kind {
@@ -1082,6 +1103,47 @@ impl<'a> FnLowerCtx<'a> {
             &self.mod_ctx.layouts,
             &self.mod_ctx.consts,
         )
+    }
+
+    fn infer_without_vars(&self, expr: &Expr) -> Option<Type> {
+        infer_expr_type_with_env(
+            expr,
+            &self.mod_ctx.fn_sigs,
+            &BTreeMap::new(),
+            &self.mod_ctx.layouts,
+            &self.mod_ctx.consts,
+        )
+    }
+
+    fn array_literal_type(&self, elems: &[Expr], len: usize) -> Option<Type> {
+        let elem = join_element_types(elems.iter().map(|e| (e, self.infer_expr_type(e))))?;
+        Some(Type::Array(Box::new(elem), len))
+    }
+
+    pub(crate) fn require_type(&self, expr: &Expr, otherwise: &str) -> Result<Type, String> {
+        self.infer_expr_type(expr)
+            .ok_or_else(|| match untyped_array_in(expr) {
+                Some(array) => format!(
+                    "lower: E_TYPE_MISMATCH: the elements of '{}' have no common type; annotate it or convert them with `as`",
+                    array.to_source()
+                ),
+                None => otherwise.to_string(),
+            })
+    }
+
+    pub(crate) fn check_array_value(&self, value: &Expr, expected: &Type) -> Result<(), String> {
+        if !matches!(expected, Type::Array(_, _)) || is_array_literal(value) {
+            return Ok(());
+        }
+        match self.infer_expr_type(value) {
+            Some(found) if layouts_conflict(&found, expected) => Err(format!(
+                "lower: E_TYPE_MISMATCH: '{}' is `{}`, expected `{}`",
+                value.to_source(),
+                found.display(),
+                expected.display()
+            )),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn infer_let_match_type(&self, declared_ty: &Type, arms: &[MatchArm]) -> Type {
@@ -1150,7 +1212,19 @@ impl<'a> FnLowerCtx<'a> {
                 Ok(())
             }
             Type::Array(elem, len) => {
+                self.check_array_value(value, ty)?;
                 let esize = self.mod_ctx.layouts.type_size(elem)?;
+                let provided = match &value.kind {
+                    ExprKind::ArrayLit(elems) => elems.len(),
+                    ExprKind::ArrayRepeat(_, count) => *count,
+                    _ => *len,
+                };
+                if provided > *len {
+                    return Err(format!(
+                        "lower: E_TYPE_MISMATCH: array has {} elements, the type needs {}",
+                        provided, len
+                    ));
+                }
                 match &value.kind {
                     ExprKind::ArrayLit(elems) => {
                         for (i, el) in elems.iter().enumerate() {
@@ -1564,39 +1638,41 @@ impl<'a> FnLowerCtx<'a> {
         }
     }
 
+    pub(crate) fn lower_agg_as(&mut self, expr: &Expr, ty: &Type) -> Result<ValueId, String> {
+        if !matches!(
+            expr.kind,
+            ExprKind::ArrayLit(_)
+                | ExprKind::ArrayRepeat(_, _)
+                | ExprKind::StructLit { .. }
+                | ExprKind::EnumVariant { .. }
+        ) {
+            self.check_array_value(expr, ty)?;
+            return self.lower_agg_addr(expr);
+        }
+        let slot = self.alloc_slot_for_type(ty)?;
+        let addr = self.emit_slot_addr(slot);
+        self.lower_init_at_addr(addr, ty, expr)?;
+        Ok(addr)
+    }
+
     pub(crate) fn lower_agg_addr(&mut self, expr: &Expr) -> Result<ValueId, String> {
         match &expr.kind {
             ExprKind::Var(name) => self.var_addr(name),
             ExprKind::StructLit { name, .. } => {
-                let ty = Type::Struct(name.clone());
-                let slot = self.alloc_slot_for_type(&ty)?;
-                let addr = self.emit_slot_addr(slot);
-                self.lower_init_at_addr(addr, &ty, expr)?;
-                Ok(addr)
+                self.lower_agg_as(expr, &Type::Struct(name.clone()))
             }
             ExprKind::EnumVariant { enum_name, .. }
                 if self.mod_ctx.layouts.is_payload_enum(enum_name) =>
             {
-                let ty = Type::Enum(enum_name.clone());
-                let slot = self.alloc_slot_for_type(&ty)?;
-                let addr = self.emit_slot_addr(slot);
-                self.lower_init_at_addr(addr, &ty, expr)?;
-                Ok(addr)
+                self.lower_agg_as(expr, &Type::Enum(enum_name.clone()))
             }
             ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _) => {
-                let arr_ty = self.infer_expr_type(expr).ok_or_else(|| {
-                    "lower: cannot infer array type for aggregate literal".to_string()
-                })?;
-                let slot = self.alloc_slot_for_type(&arr_ty)?;
-                let addr = self.emit_slot_addr(slot);
-                self.lower_init_at_addr(addr, &arr_ty, expr)?;
-                Ok(addr)
+                let arr_ty = self.require_type(expr, "lower: cannot infer array type for aggregate literal")?;
+                self.lower_agg_as(expr, &arr_ty)
             }
             ExprKind::FieldAccess(_, _) => {
                 let (root, fields) = flatten_field_access(expr);
-                let root_ty = self.infer_expr_type(root).ok_or_else(|| {
-                    "lower: cannot infer base type of aggregate field access".to_string()
-                })?;
+                let root_ty = self.require_type(root, "lower: cannot infer base type of aggregate field access")?;
                 self.reject_droppable_temp(root, &root_ty)?;
                 let (total_off, _) = self
                     .mod_ctx
@@ -1606,9 +1682,7 @@ impl<'a> FnLowerCtx<'a> {
                 Ok(self.add_const_offset(root_addr, total_off))
             }
             ExprKind::Index(arr, idx) => {
-                let arr_ty = self.infer_expr_type(arr).ok_or_else(|| {
-                    "lower: cannot infer indexable type for aggregate index".to_string()
-                })?;
+                let arr_ty = self.require_type(arr, "lower: cannot infer indexable type for aggregate index")?;
                 let elem_ty = match &arr_ty {
                     Type::Array(e, _) | Type::Slice(e) => (**e).clone(),
                     _ => {
@@ -1630,7 +1704,7 @@ impl<'a> FnLowerCtx<'a> {
                 Ok(addr)
             }
             ExprKind::Call { callee, .. } if self.is_ext_call(callee) => {
-                self.lower_value(expr, None)
+                self.lower_value(expr)
             }
             ExprKind::Call { callee, args, .. } if callee == "slice.get" && args.len() == 2 => {
                 let elem_ty = match self.infer_expr_type(&args[0]) {
@@ -1654,7 +1728,7 @@ impl<'a> FnLowerCtx<'a> {
                 self.lower_user_call(callee, args, Some(addr))?;
                 Ok(addr)
             }
-            _ => self.lower_value(expr, None),
+            _ => self.lower_value(expr),
         }
     }
 
@@ -1682,9 +1756,7 @@ impl<'a> FnLowerCtx<'a> {
             }
             ExprKind::FieldAccess(_, _) => {
                 let (root, fields) = flatten_field_access(expr);
-                let root_ty = self.infer_expr_type(root).ok_or_else(|| {
-                    "lower: cannot infer base type of slice field access".to_string()
-                })?;
+                let root_ty = self.require_type(root, "lower: cannot infer base type of slice field access")?;
                 self.reject_droppable_temp(root, &root_ty)?;
                 let (total_off, final_ty) = self
                     .mod_ctx
@@ -1703,9 +1775,7 @@ impl<'a> FnLowerCtx<'a> {
                 Ok((ptr, len))
             }
             ExprKind::Index(arr, idx) => {
-                let arr_ty = self
-                    .infer_expr_type(arr)
-                    .ok_or_else(|| "lower: cannot infer array type for slice index".to_string())?;
+                let arr_ty = self.require_type(arr, "lower: cannot infer array type for slice index")?;
                 let elem_ty = self.element_type(&arr_ty)?;
                 self.expect_slice_type(&elem_ty, expr)?;
                 let base_ptr = self.lower_indexable_base(arr, &arr_ty)?;
@@ -1747,9 +1817,7 @@ impl<'a> FnLowerCtx<'a> {
                     Ok((ptr, len))
                 }
                 "slice.from_array" if args.len() == 3 => {
-                    let arr_ty = self.infer_expr_type(&args[0]).ok_or_else(|| {
-                        "lower: slice.from_array requires array/slice".to_string()
-                    })?;
+                    let arr_ty = self.require_type(&args[0], "lower: slice.from_array requires array/slice")?;
                     let esize = match &arr_ty {
                         Type::Array(elem, _) | Type::Slice(elem) => {
                             self.mod_ctx.layouts.type_size(elem)?
@@ -1817,7 +1885,6 @@ impl<'a> FnLowerCtx<'a> {
         full_expr: &Expr,
         callee: &str,
         args: &[Expr],
-        hint: Option<IrType>,
     ) -> Result<ValueId, String> {
         if self.mod_ctx.externs.contains_key(callee) {
             return self.lower_extern_call(callee, args);
@@ -1829,7 +1896,7 @@ impl<'a> FnLowerCtx<'a> {
             "min" | "max" | "sat_sub" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
                 if args.len() == 2 =>
             {
-                return self.lower_math_builtin(callee, args, hint);
+                return self.lower_math_builtin(callee, args);
             }
             "slice.len" if args.len() == 1 => {
                 if let Some(s) = self.resolve_str_literal(&args[0]) {

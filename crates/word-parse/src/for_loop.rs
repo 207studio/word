@@ -1,0 +1,559 @@
+use word_ast::ast::*;
+
+use crate::copy::{copy_block, copy_expr};
+
+pub(crate) const MAX_LOWERED_DEPTH: usize = 80;
+
+pub(crate) struct ForLoop {
+    pub(crate) var: String,
+    pub(crate) var_span: Span,
+    pub(crate) lo: Expr,
+    pub(crate) hi: Expr,
+    pub(crate) inclusive: bool,
+    pub(crate) invariants: Vec<Expr>,
+    pub(crate) body: Vec<Stmt>,
+    pub(crate) id: usize,
+    pub(crate) enclosing: usize,
+    pub(crate) span: Span,
+}
+
+enum Node<'a> {
+    Block(&'a [Stmt]),
+    Expr(&'a Expr),
+}
+
+enum NodeMut<'a> {
+    Block(&'a mut [Stmt]),
+    Arm(&'a mut MatchArm),
+    Expr(&'a mut Expr),
+}
+
+#[derive(Default)]
+struct Breaks {
+    any: bool,
+    in_value: bool,
+}
+
+fn expr(kind: ExprKind, span: Span) -> Expr {
+    Expr { kind, span }
+}
+
+fn var(name: &str, span: Span) -> Expr {
+    expr(ExprKind::Var(name.to_string()), span)
+}
+
+fn int(n: i64, span: Span) -> Expr {
+    expr(ExprKind::Int(n), span)
+}
+
+fn bin(op: BinOp, l: Expr, r: Expr, span: Span) -> Expr {
+    expr(ExprKind::BinOp(op, Box::new(l), Box::new(r)), span)
+}
+
+fn not(e: Expr, span: Span) -> Expr {
+    expr(ExprKind::UnOp(UnOp::Not, Box::new(e)), span)
+}
+
+fn bind(name: &str, ty: Type, value: Expr, span: Span) -> Stmt {
+    Stmt {
+        kind: StmtKind::Let {
+            name: name.to_string(),
+            ownership: Ownership::Copy,
+            ty,
+            refinement: None,
+            value,
+        },
+        span,
+    }
+}
+
+fn assign(name: &str, value: Expr, span: Span) -> Stmt {
+    Stmt {
+        kind: StmtKind::Assign { name: name.to_string(), value },
+        span,
+    }
+}
+
+fn when(cond: Expr, then_body: Vec<Stmt>, span: Span) -> Stmt {
+    Stmt {
+        kind: StmtKind::If { cond, then_body, else_body: Vec::new() },
+        span,
+    }
+}
+
+fn push_operands<'a>(e: &'a Expr, out: &mut Vec<Node<'a>>) {
+    match &e.kind {
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => out.extend([Node::Expr(l), Node::Expr(r)]),
+        ExprKind::UnOp(_, x)
+        | ExprKind::Cast(x, _)
+        | ExprKind::FieldAccess(x, _)
+        | ExprKind::Try(x)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatConst(x, _) => out.push(Node::Expr(x)),
+        ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => out.extend(args.iter().map(Node::Expr)),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            out.push(Node::Expr(receiver));
+            out.extend(args.iter().map(Node::Expr));
+        }
+        ExprKind::StructLit { fields, .. } => out.extend(fields.iter().map(|(_, v)| Node::Expr(v))),
+        ExprKind::EnumVariant { payload, .. } => out.extend(payload.iter().map(|p| Node::Expr(p))),
+        ExprKind::IfExpr { cond, then_body, else_body } => {
+            out.extend([Node::Expr(cond), Node::Block(then_body), Node::Block(else_body)]);
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            out.push(Node::Expr(scrutinee));
+            out.extend(arms.iter().map(|a| Node::Block(&a.body)));
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Unit
+        | ExprKind::Var(_)
+        | ExprKind::NewResource { .. } => {}
+    }
+}
+
+fn find_breaks(body: &[Stmt]) -> Breaks {
+    let mut found = Breaks::default();
+    let mut stack = vec![(Node::Block(body), false)];
+    let mut operands = Vec::new();
+    while let Some((node, in_value)) = stack.pop() {
+        let stmts = match node {
+            Node::Block(stmts) => stmts,
+            Node::Expr(e) => {
+                push_operands(e, &mut operands);
+                stack.extend(operands.drain(..).map(|n| (n, true)));
+                continue;
+            }
+        };
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Break => {
+                    found.any = true;
+                    found.in_value |= in_value;
+                }
+                StmtKind::If { cond, then_body, else_body } => stack.extend([
+                    (Node::Expr(cond), true),
+                    (Node::Block(then_body), in_value),
+                    (Node::Block(else_body), in_value),
+                ]),
+                StmtKind::Match { scrutinee, arms } => {
+                    stack.push((Node::Expr(scrutinee), true));
+                    stack.extend(arms.iter().map(|a| (Node::Block(&a.body), in_value)));
+                }
+                StmtKind::LetMatch { scrutinee, arms, .. } => {
+                    stack.push((Node::Expr(scrutinee), true));
+                    stack.extend(arms.iter().map(|a| (Node::Block(&a.body), true)));
+                }
+                StmtKind::Let { value, .. }
+                | StmtKind::Assign { value, .. }
+                | StmtKind::FieldAssign { value, .. }
+                | StmtKind::Return(value)
+                | StmtKind::Expr(value) => stack.push((Node::Expr(value), true)),
+                StmtKind::IndexAssign { index, value, .. } => {
+                    stack.extend([(Node::Expr(index), true), (Node::Expr(value), true)]);
+                }
+                StmtKind::While { .. } | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            }
+        }
+    }
+    found
+}
+
+fn height(body: &[Stmt]) -> usize {
+    let mut deepest = 0;
+    let mut stack = vec![(body, 1)];
+    while let Some((stmts, level)) = stack.pop() {
+        deepest = deepest.max(level);
+        for s in stmts {
+            match &s.kind {
+                StmtKind::If { then_body, else_body, .. } => {
+                    stack.extend([(then_body.as_slice(), level + 1), (else_body.as_slice(), level + 1)]);
+                }
+                StmtKind::While { body, .. } => stack.push((body, level + 1)),
+                StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
+                    stack.extend(arms.iter().map(|a| (a.body.as_slice(), level + 1)));
+                }
+                _ => {}
+            }
+        }
+    }
+    deepest
+}
+
+fn push_operands_mut<'a>(e: &'a mut Expr, out: &mut Vec<NodeMut<'a>>) {
+    match &mut e.kind {
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => out.extend([NodeMut::Expr(l), NodeMut::Expr(r)]),
+        ExprKind::UnOp(_, x)
+        | ExprKind::Cast(x, _)
+        | ExprKind::FieldAccess(x, _)
+        | ExprKind::Try(x)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatConst(x, _) => out.push(NodeMut::Expr(x)),
+        ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => out.extend(args.iter_mut().map(NodeMut::Expr)),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            out.push(NodeMut::Expr(receiver));
+            out.extend(args.iter_mut().map(NodeMut::Expr));
+        }
+        ExprKind::StructLit { fields, .. } => out.extend(fields.iter_mut().map(|(_, v)| NodeMut::Expr(v))),
+        ExprKind::EnumVariant { payload, .. } => out.extend(payload.iter_mut().map(|p| NodeMut::Expr(p))),
+        ExprKind::IfExpr { cond, then_body, else_body } => {
+            out.extend([NodeMut::Expr(cond), NodeMut::Block(then_body), NodeMut::Block(else_body)]);
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            out.push(NodeMut::Expr(scrutinee));
+            out.extend(arms.iter_mut().map(NodeMut::Arm));
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Unit
+        | ExprKind::Var(_)
+        | ExprKind::NewResource { .. } => {}
+    }
+}
+
+fn retarget(place: &mut String, name: &str, to: &Expr) {
+    if let (true, ExprKind::Var(new)) = (place == name, &to.kind) {
+        place.clone_from(new);
+    }
+}
+
+fn substitute(root: NodeMut, name: &str, to: &Expr) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let stmts = match node {
+            NodeMut::Expr(e) => {
+                if matches!(&e.kind, ExprKind::Var(v) if v == name) {
+                    e.kind = to.kind.clone();
+                } else {
+                    push_operands_mut(e, &mut stack);
+                }
+                continue;
+            }
+            NodeMut::Arm(arm) if arm.binding.as_deref() == Some(name) => continue,
+            NodeMut::Arm(arm) => arm.body.as_mut_slice(),
+            NodeMut::Block(stmts) => stmts,
+        };
+        for s in stmts {
+            let rebinds = binds(s, name);
+            match &mut s.kind {
+                StmtKind::Let { value, refinement, .. } => {
+                    stack.push(NodeMut::Expr(value));
+                    if !rebinds && name != "v" {
+                        stack.extend(refinement.iter_mut().map(NodeMut::Expr));
+                    }
+                }
+                StmtKind::LetMatch { scrutinee, arms, refinement, .. } => {
+                    stack.push(NodeMut::Expr(scrutinee));
+                    stack.extend(arms.iter_mut().map(NodeMut::Arm));
+                    if !rebinds && name != "v" {
+                        stack.extend(refinement.iter_mut().map(NodeMut::Expr));
+                    }
+                }
+                StmtKind::Match { scrutinee, arms } => {
+                    stack.push(NodeMut::Expr(scrutinee));
+                    stack.extend(arms.iter_mut().map(NodeMut::Arm));
+                }
+                StmtKind::If { cond, then_body, else_body } => {
+                    stack.extend([NodeMut::Expr(cond), NodeMut::Block(then_body), NodeMut::Block(else_body)]);
+                }
+                StmtKind::While { cond, invariants, decreases, body } => {
+                    stack.extend(std::iter::once(cond).chain(invariants).chain(decreases).map(NodeMut::Expr));
+                    stack.push(NodeMut::Block(body));
+                }
+                StmtKind::Assign { name: place, value } | StmtKind::FieldAssign { target: place, value, .. } => {
+                    retarget(place, name, to);
+                    stack.push(NodeMut::Expr(value));
+                }
+                StmtKind::IndexAssign { array, index, value } => {
+                    retarget(array, name, to);
+                    stack.extend([NodeMut::Expr(index), NodeMut::Expr(value)]);
+                }
+                StmtKind::Transition { var, .. } | StmtKind::Consume { var } => retarget(var, name, to),
+                StmtKind::Return(value) | StmtKind::Expr(value) => stack.push(NodeMut::Expr(value)),
+                StmtKind::Break => {}
+            }
+            if rebinds {
+                break;
+            }
+        }
+    }
+}
+
+fn binds(s: &Stmt, name: &str) -> bool {
+    matches!(&s.kind, StmtKind::Let { name: bound, .. } | StmtKind::LetMatch { name: bound, .. } if bound == name)
+}
+
+fn separate_shadows(body: &mut [Stmt], name: &str, span: Span) {
+    let inner = format!("{name}~0");
+    let inner_ref = var(&inner, span);
+    let mut rest = body;
+    while let Some(at) = rest.iter().position(|s| binds(s, name)) {
+        let (head, tail) = rest.split_at_mut(at + 1);
+        if let StmtKind::Let { name: bound, refinement, .. } | StmtKind::LetMatch { name: bound, refinement, .. } =
+            &mut head[at].kind
+        {
+            bound.clone_from(&inner);
+            if let (Some(r), true) = (refinement, name != "v") {
+                substitute(NodeMut::Expr(r), name, &inner_ref);
+            }
+        }
+        substitute(NodeMut::Block(tail), name, &inner_ref);
+        rest = tail;
+    }
+}
+
+fn assigns(body: &[Stmt], name: &str) -> bool {
+    let mut stack = vec![Node::Block(body)];
+    while let Some(node) = stack.pop() {
+        let stmts = match node {
+            Node::Block(stmts) => stmts,
+            Node::Expr(e) => {
+                push_operands(e, &mut stack);
+                continue;
+            }
+        };
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Assign { name: place, value } => {
+                    if place == name {
+                        return true;
+                    }
+                    stack.push(Node::Expr(value));
+                }
+                StmtKind::Let { value, .. }
+                | StmtKind::FieldAssign { value, .. }
+                | StmtKind::Return(value)
+                | StmtKind::Expr(value) => stack.push(Node::Expr(value)),
+                StmtKind::IndexAssign { index, value, .. } => stack.extend([Node::Expr(index), Node::Expr(value)]),
+                StmtKind::If { cond, then_body, else_body } => {
+                    stack.extend([Node::Expr(cond), Node::Block(then_body), Node::Block(else_body)]);
+                }
+                StmtKind::While { cond, body, .. } => stack.extend([Node::Expr(cond), Node::Block(body)]),
+                StmtKind::Match { scrutinee, arms } | StmtKind::LetMatch { scrutinee, arms, .. } => {
+                    stack.push(Node::Expr(scrutinee));
+                    stack.extend(arms.iter().map(|a| Node::Block(&a.body)));
+                }
+                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            }
+            if binds(s, name) {
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn mentions(e: &Expr, name: &str) -> bool {
+    let mut stack = vec![Node::Expr(e)];
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Expr(e) if matches!(&e.kind, ExprKind::Var(v) if v == name) => return true,
+            Node::Expr(e) => push_operands(e, &mut stack),
+            Node::Block(_) => return true,
+        }
+    }
+    false
+}
+
+fn is_linear(e: &Expr) -> bool {
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Var(_) => {}
+            ExprKind::UnOp(_, x) => stack.push(x),
+            ExprKind::BinOp(
+                BinOp::And
+                | BinOp::Or
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::Add
+                | BinOp::Sub,
+                l,
+                r,
+            ) => stack.extend([&**l, &**r]),
+            ExprKind::BinOp(BinOp::Mul, l, r) if matches!(l.kind, ExprKind::Int(_)) => stack.push(r),
+            ExprKind::BinOp(BinOp::Mul, l, r) if matches!(r.kind, ExprKind::Int(_)) => stack.push(l),
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn conjuncts(e: Expr) -> Vec<Expr> {
+    let mut out = Vec::new();
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        match cur.kind {
+            ExprKind::BinOp(BinOp::And, l, r) => stack.extend([*r, *l]),
+            _ => out.push(cur),
+        }
+    }
+    out
+}
+
+fn guard_breaks(stmts: Vec<Stmt>, broke: &str, budget: usize) -> Option<Vec<Stmt>> {
+    let mut segments = vec![Vec::new()];
+    let mut stmts = stmts.into_iter().peekable();
+    while let Some(mut s) = stmts.next() {
+        let mut splits = false;
+        match &mut s.kind {
+            StmtKind::Break => {
+                segments.last_mut()?.push(assign(broke, expr(ExprKind::Bool(true), s.span), s.span));
+                break;
+            }
+            StmtKind::If { then_body, else_body, .. } => {
+                for branch in [then_body, else_body] {
+                    if find_breaks(branch).any {
+                        *branch = guard_breaks(std::mem::take(branch), broke, budget)?;
+                        splits = true;
+                    }
+                }
+            }
+            StmtKind::Match { arms, .. } => {
+                for arm in arms {
+                    if find_breaks(&arm.body).any {
+                        arm.body = guard_breaks(std::mem::take(&mut arm.body), broke, budget)?;
+                        splits = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        segments.last_mut()?.push(s);
+        if splits && stmts.peek().is_some() {
+            if segments.len() > budget {
+                return None;
+            }
+            segments.push(Vec::new());
+        }
+    }
+    let mut tail = segments.pop()?;
+    while let Some(mut segment) = segments.pop() {
+        let span = tail[0].span;
+        segment.push(when(not(var(broke, span), span), tail, span));
+        tail = segment;
+    }
+    Some(tail)
+}
+
+fn one_shot(
+    body: Vec<Stmt>,
+    user_invariants: &[Expr],
+    saved: Option<&str>,
+    hi: &Expr,
+    broke: &str,
+    f: &ForLoop,
+) -> Vec<Stmt> {
+    let span = f.span;
+    let at = saved.unwrap_or(&f.var);
+    let peel = format!("__for_peel_{}", f.id);
+    let peel_is = |op, n| bin(op, var(&peel, span), int(n, span), span);
+    let mut invariants = vec![peel_is(BinOp::Ge, 0), peel_is(BinOp::Le, 1)];
+    let next = bin(BinOp::Add, var(at, span), int(1, span), span);
+    for mut c in user_invariants.iter().map(copy_expr).flat_map(conjuncts) {
+        if saved.is_some() {
+            substitute(NodeMut::Expr(&mut c), &f.var, &var(at, span));
+        }
+        if !mentions(&c, at) {
+            invariants.push(c);
+            continue;
+        }
+        let c_span = c.span;
+        if is_linear(&c) {
+            let mut after = copy_expr(&c);
+            substitute(NodeMut::Expr(&mut after), at, &next);
+            let last = bin(BinOp::Ge, var(at, c_span), hi.clone(), c_span);
+            let left = bin(BinOp::Or, var(broke, c_span), last, c_span);
+            invariants.push(bin(BinOp::Or, left, after, c_span));
+        }
+        invariants.push(bin(BinOp::Or, peel_is(BinOp::Eq, 0), c, c_span));
+    }
+    let mut once = vec![assign(&peel, int(0, span), span)];
+    once.extend(saved.map(|saved| assign(&f.var, var(saved, span), span)));
+    once.extend(body);
+    once.push(assign(broke, expr(ExprKind::Bool(false), span), span));
+    vec![
+        assign(broke, expr(ExprKind::Bool(true), span), span),
+        bind(&peel, Type::I64, int(1, span), span),
+        Stmt {
+            kind: StmtKind::While {
+                cond: peel_is(BinOp::Gt, 0),
+                invariants,
+                decreases: Some(var(&peel, span)),
+                body: once,
+            },
+            span,
+        },
+    ]
+}
+
+pub(crate) fn lower(mut f: ForLoop) -> Vec<Stmt> {
+    let span = f.span;
+    let [lo, hi, broke] = ["lo", "hi", "broke"].map(|part| format!("__for_{}_{}", part, f.id));
+    let at = f.var.clone();
+    let [lo_ref, hi_ref, at_ref] = [&lo, &hi, &at].map(|name| var(name, span));
+    let compare = |op, l: &Expr, r: &Expr| bin(op, l.clone(), r.clone(), span);
+
+    let mut user_invariants = std::mem::take(&mut f.invariants);
+    let mut invariants = vec![
+        compare(BinOp::Ge, &at_ref, &lo_ref),
+        compare(BinOp::Le, &at_ref, &hi_ref),
+    ];
+    let mut prelude = vec![bind(&at, Type::I64, lo_ref.clone(), f.var_span)];
+    let mut body = std::mem::take(&mut f.body);
+    separate_shadows(&mut body, &at, f.var_span);
+    let saved = assigns(&body, &at).then(|| format!("__for_at_{}_{}", f.id, at.trim_start_matches('_')));
+
+    let mut test = None;
+    let (enter, cond) = if f.inclusive {
+        let mut exit = compare(BinOp::Ge, &at_ref, &hi_ref);
+        let breaks = find_breaks(&body);
+        if breaks.any {
+            prelude.insert(0, bind(&broke, Type::Bool, expr(ExprKind::Bool(false), span), span));
+            invariants.push(not(var(&broke, span), span));
+            exit = bin(BinOp::Or, var(&broke, span), exit, span);
+            let budget = MAX_LOWERED_DEPTH.saturating_sub(f.enclosing);
+            let guarded = if breaks.in_value {
+                None
+            } else {
+                guard_breaks(copy_block(&body), &broke, budget).filter(|b| height(b) <= budget)
+            };
+            body = guarded.unwrap_or_else(|| one_shot(body, &user_invariants, saved.as_deref(), &hi_ref, &broke, &f));
+        }
+        test = Some(when(exit, vec![Stmt { kind: StmtKind::Break, span }], span));
+        (BinOp::Le, expr(ExprKind::Bool(true), span))
+    } else {
+        (BinOp::Lt, compare(BinOp::Lt, &at_ref, &hi_ref))
+    };
+    if let Some(saved) = &saved {
+        body.insert(0, bind(saved, Type::I64, at_ref.clone(), f.var_span));
+        body.push(assign(&at, var(saved, span), span));
+    }
+    body.extend(test);
+    body.push(assign(&at, bin(BinOp::Add, at_ref.clone(), int(1, span), span), span));
+    invariants.append(&mut user_invariants);
+    let enter = compare(enter, &lo_ref, &hi_ref);
+    prelude.push(Stmt {
+        kind: StmtKind::While {
+            cond,
+            invariants,
+            decreases: Some(bin(BinOp::Sub, hi_ref, at_ref, span)),
+            body,
+        },
+        span,
+    });
+
+    vec![
+        bind(&lo, Type::I64, f.lo, span),
+        bind(&hi, Type::I64, f.hi, span),
+        when(enter, prelude, span),
+    ]
+}

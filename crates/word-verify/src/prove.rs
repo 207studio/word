@@ -1,14 +1,16 @@
 use std::collections::BTreeSet;
-use word_smt::{prove_implication, Formula, LinExpr, ProveErr};
+use std::rc::Rc;
+use word_smt::{prove_implication, Formula, LinExpr, ProveErr, SolverConfig};
 
 use crate::enum_eq::link_payload_equalities;
+use crate::facts::{Cone, Facts};
 use crate::smt_bridge::formula_size;
 use crate::state::VerifyState;
 use crate::Verifier;
 
 const INLINE_MEANING_LIMIT: usize = 32;
 
-fn formula_vars<'f>(f: &'f Formula, out: &mut Vec<&'f str>) {
+pub(crate) fn formula_vars<'f>(f: &'f Formula, out: &mut Vec<&'f str>) {
     match f {
         Formula::Le(e) => out.extend(e.coeffs.keys().map(String::as_str)),
         Formula::And(fs) | Formula::Or(fs) => fs.iter().for_each(|g| formula_vars(g, out)),
@@ -39,7 +41,7 @@ impl<'a> Verifier<'a> {
         st.assume_bool_range(&name);
         if let Some((yes, no)) = meaning {
             if formula_size(&yes) + formula_size(&no) <= INLINE_MEANING_LIMIT {
-                st.bool_defs.insert(name.clone(), (yes, no));
+                st.bool_defs.insert(name.clone(), Rc::new((yes, no)));
             } else {
                 self.named_bools += 1;
                 let shared = format!("?bool{}", self.named_bools);
@@ -55,17 +57,17 @@ impl<'a> Verifier<'a> {
                 st.path_conds.push(Formula::eq(LinExpr::var(&name), value));
                 st.bool_defs.insert(
                     name.clone(),
-                    (
+                    Rc::new((
                         Formula::eq(LinExpr::var(&shared), LinExpr::constant(1)),
                         Formula::eq(LinExpr::var(&shared), LinExpr::constant(0)),
-                    ),
+                    )),
                 );
             }
         }
         LinExpr::var(name)
     }
 
-    fn referenced_definitions(&self, conds: &[Formula], goal: &Formula) -> Vec<Formula> {
+    fn referenced_definitions(&self, conds: &Facts, goal: &Formula) -> Vec<Formula> {
         let mut out = Vec::new();
         if self.definitions.is_empty() {
             return out;
@@ -84,20 +86,24 @@ impl<'a> Verifier<'a> {
         out
     }
 
-    pub(crate) fn prove(&self, conds: &[Formula], goal: &Formula) -> Result<(), ProveErr> {
-        let definitions = self.referenced_definitions(conds, goal);
-        let mut all;
-        let mut assumptions = conds;
-        if !definitions.is_empty() {
-            all = conds.to_vec();
-            all.extend(definitions);
-            assumptions = &all;
+    pub(crate) fn prove(&self, conds: &Facts, goal: &Formula) -> Result<(), ProveErr> {
+        let Cone { facts, omitted } = if conds.len() > SolverConfig::default().coi_dead_branch_limit {
+            conds.cone(goal, &self.definitions)
+        } else {
+            let mut facts = conds.to_vec();
+            facts.extend(self.referenced_definitions(conds, goal));
+            Cone { facts, omitted: false }
+        };
+        let linked = link_payload_equalities(&facts, goal);
+        match prove_implication(linked.as_deref().unwrap_or(&facts), goal) {
+            Err(ProveErr::Counterexample(_)) if omitted => {
+                Err(ProveErr::Unknown("COI discarded assumptions exceed dead-branch limit".to_string()))
+            }
+            outcome => outcome,
         }
-        let linked = link_payload_equalities(assumptions, goal);
-        prove_implication(linked.as_deref().unwrap_or(assumptions), goal)
     }
 
-    pub(crate) fn mentions_float_atom(&self, conds: &[Formula], goal: &Formula) -> bool {
+    pub(crate) fn mentions_float_atom(&self, conds: &Facts, goal: &Formula) -> bool {
         std::iter::once(goal.clone())
             .chain(self.referenced_definitions(conds, goal))
             .any(|f| format!("{:?}", f).contains(crate::numeric::FLOAT_ATOM))

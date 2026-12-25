@@ -23,10 +23,6 @@ pub(crate) fn place_path(e: &Expr) -> Option<String> {
     }
 }
 
-pub(crate) fn buffer_key(path: &str) -> String {
-    format!("*{}", path)
-}
-
 pub(crate) fn storage_paths(e: &Expr, returned: &dyn Fn(&str) -> Vec<usize>) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![e];
@@ -45,11 +41,7 @@ pub(crate) fn storage_paths(e: &Expr, returned: &dyn Fn(&str) -> Vec<usize>) -> 
                 "slice.from_array" | "slice.sub" | "slice.subslice" | "slice.get" => {
                     stack.extend(args.first());
                 }
-                "slice.from_buf" => {
-                    if let Some(p) = args.first().and_then(place_path) {
-                        out.push(buffer_key(&p));
-                    }
-                }
+                "slice.from_buf" | "slice.load_i64" | "slice.ptr" => {}
                 _ => stack.extend(returned(callee).into_iter().filter_map(|i| args.get(i))),
             },
             ExprKind::IfExpr { then_body, else_body, .. } => {
@@ -142,7 +134,7 @@ impl SliceAliases {
         out
     }
 
-    pub fn closure(&self, path: &str) -> BTreeSet<String> {
+    pub fn closure(&self, path: &str) -> Option<BTreeSet<String>> {
         let mut seen = BTreeSet::from([path.to_string()]);
         let mut work = vec![path.to_string()];
         while let Some(cur) = work.pop() {
@@ -151,7 +143,10 @@ impl SliceAliases {
                 let (head, rest) = cur.split_at(end);
                 for (to, _) in self.links.get(head).into_iter().flatten() {
                     let next = format!("{}{}", to, rest);
-                    if seen.len() < MAX_PEERS && seen.insert(next.clone()) {
+                    if seen.insert(next.clone()) {
+                        if seen.len() > MAX_PEERS {
+                            return None;
+                        }
                         work.push(next);
                     }
                 }
@@ -161,6 +156,6 @@ impl SliceAliases {
                 }
             }
         }
-        seen
+        Some(seen)
     }
 }

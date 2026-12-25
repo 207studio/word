@@ -426,12 +426,10 @@ fn bare_imported_template_on_let_is_resolved() {
 
 #[test]
 fn canonical_crate_names_stay_distinct() {
-    let mut p = parse(
-        "struct Cell<T> { v: T }
-         struct Cell<T> { w: T }
-         fn a() { let x = Cell { v: 1 }; }
-         fn b() { let x = Cell { w: 1 }; }",
-    );
+    let mut p = parse("struct Cell<T> { v: T } fn a() { let x = Cell { v: 1 }; }");
+    let two = parse("struct Cell<T> { w: T } fn b() { let x = Cell { w: 1 }; }");
+    p.structs.extend(two.structs);
+    p.functions.extend(two.functions);
     p.structs[0].crate_name = "one".into();
     p.structs[1].crate_name = "two".into();
     p.functions[0].crate_name = "one".into();
@@ -452,9 +450,10 @@ fn canonical_crate_names_stay_distinct() {
 #[test]
 fn qualified_use_keeps_prefix_in_argument_mangling() {
     let mut p = parse(&format!(
-        "{ID}struct Foo {{ v: i64 }} struct Foo {{ w: u8 }}
+        "{ID}struct Foo {{ v: i64 }}
          fn f(a: i64, b: i64) {{ id(a); id(b); }}"
     ));
+    p.structs.extend(parse("struct Foo { w: u8 }").structs);
     p.functions[1].params[0].ty = Type::Struct("dep::Foo".into());
     p.functions[1].params[1].ty = Type::Struct("top::Foo".into());
     p.structs[0].crate_name = "dep".into();
@@ -726,12 +725,10 @@ fn gate_v8_mono_regressions() {
          fn main() -> i64 { let a: [u8; 2] = [3, 4]; let v: u8 = first(a[0]); ret v as i64; }",
     );
     let mono = check(&u8_let_in_generic);
-    let f = mono.functions.iter().find(|f| f.name == "first__u8").unwrap();
-    assert!(
-        matches!(&f.body[0].kind, word_ast::ast::StmtKind::Let { ty: word_ast::ast::Type::U8, .. }),
-        "inferred let in generic body must emit concrete u8: {:?}",
-        f.body[0].kind
-    );
+    let StmtKind::Let { ty, .. } = &func(&mono, "first__u8").body[0].kind else {
+        panic!()
+    };
+    assert_eq!(*ty, Type::U8);
 
     let mut nested = String::from(
         "enum E { A, B }\nfn id<T>(x: T) -> T { ret x; }\nfn main() -> i64 {\nlet e = E::A;\n",
@@ -843,4 +840,459 @@ fn comparison_chains_on_small_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+fn within_seconds(limit: u64, work: impl FnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            work();
+            tx.send(()).unwrap();
+        })
+        .unwrap();
+    match rx.recv_timeout(std::time::Duration::from_secs(limit)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("exceeded {limit}s"),
+        _ => worker.join().unwrap(),
+    }
+}
+
+fn nest(depth: usize, leaf: &str) -> String {
+    (0..depth).fold(leaf.to_string(), |t, _| format!("Box<{t}>"))
+}
+
+const TWO_IFACES: &str = "struct Box<T> { v: T }
+     pub iface A { fn a(view self) -> i64; }
+     pub iface B { fn b(view self) -> i64; }
+     impl<T: A + B> A for Box<T> { fn a(view self) -> i64 { ret 1; } }
+     impl<T: A + B> B for Box<T> { fn b(view self) -> i64 { ret 1; } }
+     impl B for i64 { fn b(view self) -> i64 { ret 1; } }
+     fn use_a<T: A>(view x: T) -> i64 { ret 1; }";
+
+#[test]
+fn shared_bounds_are_checked_once_per_type() {
+    within_seconds(5, || {
+        mono(&format!(
+            "{TWO_IFACES} impl A for i64 {{ fn a(view self) -> i64 {{ ret 1; }} }}
+             fn go(view x: {}) -> i64 {{ ret use_a(x); }}",
+            nest(40, "i64")
+        ));
+    });
+    within_seconds(5, || {
+        mono(&format!(
+            "struct Box<T> {{ v: T }}
+             pub iface Q<U> {{ fn q(view self) -> i64; }}
+             impl Q<i64> for i64 {{ fn q(view self) -> i64 {{ ret 1; }} }}
+             impl Q<u8> for i64 {{ fn q(view self) -> i64 {{ ret 1; }} }}
+             impl Q<bool> for i64 {{ fn q(view self) -> i64 {{ ret 1; }} }}
+             impl<T: Q<i64> + Q<u8> + Q<bool>> Q<i64> for Box<T> {{ fn q(view self) -> i64 {{ ret 1; }} }}
+             impl<T: Q<i64> + Q<u8> + Q<bool>> Q<u8> for Box<T> {{ fn q(view self) -> i64 {{ ret 1; }} }}
+             impl<T: Q<i64> + Q<u8> + Q<bool>> Q<bool> for Box<T> {{ fn q(view self) -> i64 {{ ret 1; }} }}
+             fn use_q<T: Q<u8>>(view x: T) -> i64 {{ ret 1; }}
+             fn go(view x: {}) -> i64 {{ ret use_q(x); }}",
+            nest(40, "i64")
+        ));
+    });
+    within_seconds(5, || {
+        mono(&format!(
+            "{TWO_IFACES} impl A for i64 {{ fn a(view self) -> i64 {{ ret 1; }} }}
+             fn go(view x: {}) -> i64 {{ ret x.a(); }}",
+            nest(40, "i64")
+        ));
+    });
+}
+
+#[test]
+fn shared_bounds_still_report_a_missing_leaf_impl() {
+    within_seconds(5, || {
+        fail(
+            &format!(
+                "{TWO_IFACES} fn go(view x: {}) -> i64 {{ ret use_a(x); }}",
+                nest(40, "i64")
+            ),
+            "E_IFACE_NOT_IMPLEMENTED",
+        );
+    });
+}
+
+#[test]
+fn cyclic_bounds_are_rejected() {
+    fail(
+        "pub iface A { fn a(view self) -> i64; }
+         pub iface B { fn b(view self) -> i64; }
+         impl<T: B> A for T { fn a(view self) -> i64 { ret 1; } }
+         impl<T: A> B for T { fn b(view self) -> i64 { ret 1; } }
+         fn use_a<T: A>(view x: T) -> i64 { ret 1; }
+         fn go(view x: i64) -> i64 { ret use_a(x); }",
+        "E_MONO_RECURSION",
+    );
+    fail(
+        "struct X { v: i64 }
+         pub iface Q<T> { fn q(view self) -> i64; }
+         impl<T: Q<T>> Q<T> for X { fn q(view self) -> i64 { ret 1; } }
+         fn use_q<T: Q<X>>(view x: T) -> i64 { ret 1; }
+         fn go(view x: X) -> i64 { ret use_q(x); }",
+        "E_MONO_RECURSION",
+    );
+}
+
+#[test]
+fn bound_depth_limit_does_not_depend_on_earlier_checks() {
+    let run = |depths: &[usize]| {
+        let calls: String = (0..depths.len())
+            .map(|i| format!("fn go{i}(view x: i64) -> i64 {{ ret use_a(x); }}"))
+            .collect();
+        let mut p = parse(&format!(
+            "struct Box<T> {{ v: T }}
+             pub iface A {{ fn a(view self) -> i64; }}
+             impl A for i64 {{ fn a(view self) -> i64 {{ ret 1; }} }}
+             impl<T: A> A for Box<T> {{ fn a(view self) -> i64 {{ ret 1; }} }}
+             fn use_a<T: A>(view x: T) -> i64 {{ ret 1; }} {calls}"
+        ));
+        for (i, depth) in depths.iter().enumerate() {
+            let f = p
+                .functions
+                .iter_mut()
+                .find(|f| f.name == format!("go{i}"))
+                .unwrap();
+            f.params[0].ty = (0..*depth).fold(Type::I64, |t, _| Type::Generic {
+                name: "Box".into(),
+                args: vec![t],
+            });
+        }
+        monomorphize_program(&p).map(|_| ())
+    };
+    for accepted in [&[64][..], &[10, 64], &[63, 64], &[64, 10]] {
+        assert_eq!(run(accepted), Ok(()), "{accepted:?}");
+    }
+    for rejected in [&[65][..], &[10, 65], &[64, 65]] {
+        let err = run(rejected).unwrap_err();
+        assert!(err.contains("E_MONO_RECURSION"), "{rejected:?}: {err}");
+    }
+}
+
+const INTS: [&str; 9] = [
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize",
+];
+
+const JOINED: [[&str; 9]; 9] = [
+    ["i8", "i16", "i32", "i64", "i64", "i64", "i64", "i64", "i64"],
+    ["i16", "i16", "i32", "i64", "i16", "i64", "i64", "i64", "i64"],
+    ["i32", "i32", "i32", "i64", "i32", "i32", "i64", "i64", "i64"],
+    ["i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"],
+    ["i64", "i16", "i32", "i64", "i64", "u16", "u32", "u64", "usize"],
+    ["i64", "i64", "i32", "i64", "u16", "u16", "u32", "u64", "usize"],
+    ["i64", "i64", "i64", "i64", "u32", "u32", "u32", "u64", "usize"],
+    ["i64", "i64", "i64", "i64", "u64", "u64", "u64", "u64", "usize"],
+    ["i64", "i64", "i64", "i64", "usize", "usize", "usize", "u64", "usize"],
+];
+
+const JOINING_BUILTINS: [&str; 6] = [
+    "min",
+    "max",
+    "sat_sub",
+    "wrapping_add",
+    "wrapping_sub",
+    "wrapping_mul",
+];
+
+fn instance_of_id(params: &str, arg: &str) -> String {
+    let out = mono(&format!("{ID}fn f({params}) {{ id({arg}); }}"));
+    let names = fn_names(&out);
+    assert_eq!(names.len(), 2, "{arg}: {names:?}");
+    names[0].strip_prefix("id__").unwrap().to_string()
+}
+
+#[test]
+fn integer_builtins_join_their_operand_types() {
+    for (a, row) in INTS.iter().zip(JOINED) {
+        for (b, want) in INTS.iter().zip(row) {
+            let params = format!("a: {a}, b: {b}");
+            for f in JOINING_BUILTINS {
+                assert_eq!(
+                    instance_of_id(&params, &format!("{f}(a, b)")),
+                    want,
+                    "{f}({a}, {b})"
+                );
+            }
+            assert_eq!(instance_of_id(&params, "a & b"), want, "{a} & {b}");
+        }
+    }
+}
+
+#[test]
+fn integer_builtins_give_literals_the_other_operand_type() {
+    for ty in INTS {
+        let want = if ty == "u8" { "i64" } else { ty };
+        let params = format!("a: {ty}");
+        for f in JOINING_BUILTINS {
+            for args in ["a, 2", "2, a", "a, 1 + 1", "2 * 3, a"] {
+                assert_eq!(
+                    instance_of_id(&params, &format!("{f}({args})")),
+                    want,
+                    "{f}({args}) with {ty}"
+                );
+            }
+        }
+    }
+    for f in JOINING_BUILTINS {
+        assert_eq!(instance_of_id("", &format!("{f}(2, 3)")), "i64");
+        assert_eq!(instance_of_id("a: i32", &format!("{f}(-a, -1)")), "i32");
+        assert_eq!(instance_of_id("n: i64, a: i32", &format!("{f}(1 << n, a)")), "i64");
+        assert_eq!(
+            instance_of_id("a: i16, b: u16", &format!("{f}({f}(a, 1), {f}(b, 1) as i32)")),
+            "i32"
+        );
+    }
+}
+
+#[test]
+fn integer_builtins_drive_struct_enum_and_let_inference() {
+    let out = mono(&format!(
+        "{OPT}struct P<A, B> {{ l: A, r: B }}
+         fn f(x: i32, y: u16) {{
+             let p = P {{ l: wrapping_add(x, 2), r: true }};
+             let o = Option::Some(sat_sub(y, 1));
+             let m = max(x, y);
+             let a = [min(y, 7); 3];
+         }}"
+    ));
+    assert_eq!(struct_names(&out), ["P__i32__bool"]);
+    assert_eq!(enum_names(&out), ["Option__u16"]);
+    let lets = let_types(func(&out, "f"));
+    assert_eq!(lets[2], Type::I32);
+    assert_eq!(lets[3], Type::Array(Box::new(Type::U16), 3));
+}
+
+#[test]
+fn only_undeclared_two_operand_builtins_are_typed() {
+    fail(&format!("{ID}fn f(a: i32) {{ id(min(a)); }}"), "E_MONO_INFER");
+    fail(&format!("{ID}fn f(a: i32) {{ id(mystery(a, a)); }}"), "E_MONO_INFER");
+    let out = mono(&format!(
+        "{ID}fn min(a: i32, b: i32) -> bool {{ ret a < b; }}
+         fn f(a: i32) {{ id(min(a, a)); }}"
+    ));
+    assert_eq!(fn_names(&out), ["id__bool", "min", "f"]);
+}
+
+fn let_types(f: &FnDecl) -> Vec<Type> {
+    fn walk(stmts: &[word_ast::ast::Stmt], out: &mut Vec<Type>) {
+        for s in stmts {
+            match &s.kind {
+                StmtKind::Let { ty, .. } => out.push(ty.clone()),
+                StmtKind::LetMatch { ty, arms, .. } => {
+                    out.push(ty.clone());
+                    arms.iter().for_each(|a| walk(&a.body, out));
+                }
+                StmtKind::While { body, .. } => walk(body, out),
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk(then_body, out);
+                    walk(else_body, out);
+                }
+                StmtKind::Match { arms, .. } => arms.iter().for_each(|a| walk(&a.body, out)),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&f.body, &mut out);
+    out
+}
+
+#[test]
+fn generic_and_plain_bodies_emit_the_same_let_types() {
+    let bodies = [
+        ("let acc = b; acc = acc + 300;", 1),
+        ("let e = sb[0]; id(e);", 1),
+        ("let e = slice.get(sb, 0); let n = -e;", 2),
+        ("let c = h16 as u8; let d = c + 1;", 2),
+        ("let m = min(b, b); let w = wrapping_add(h16, 1);", 2),
+        ("let h = h16; let k = h + 1; let a = [b, b];", 3),
+        ("let r = [b; 4]; let q = r[1];", 2),
+        ("let v = if h16 > 3 { b } else { b }; v = 999;", 1),
+        ("let o = Option::Some(b); let g = match o { Option::Some(i) => i, Option::None => 0 };", 2),
+        ("let i = 0; while i < 3 { let t = b; i = i + 1; }", 2),
+        ("if h16 > 3 { let t = b; } else { let t = h16; }", 2),
+        ("let f = p.r; let j = id(p.r); let u = id(b);", 3),
+        ("let f = id::<u8>(b); let g = b as u8; let k = P { l: x, r: b }; let q = k.r;", 4),
+    ];
+    for ty in ["u8", "i32", "u16", "i64", "bool"] {
+        for (body, count) in bodies {
+            let program = |params: &str, x: &str, targs: &str| {
+                mono(&format!(
+                    "{OPT}{ID}struct P<A, B> {{ l: A, r: B }}
+                     fn g{params}(x: {x}, b: u8, h16: u16, sb: Slice<u8>, p: P<{x}, u8>) {{ {body} }}
+                     fn main(x: {ty}, b: u8, h16: u16, sb: Slice<u8>, p: P<{ty}, u8>) {{
+                         g{targs}(x, b, h16, sb, p);
+                     }}"
+                ))
+            };
+            let generic = program("<T>", "T", &format!("::<{ty}>"));
+            let plain = program("", ty, "");
+            let generic = let_types(func(&generic, &format!("g__{ty}")));
+            let plain = let_types(func(&plain, "g"));
+            assert!(plain.len() >= count, "{body}: {plain:?}");
+            assert_eq!(generic, plain, "T = {ty}: {body}");
+        }
+    }
+}
+
+fn instance_at(ty: &str, body: &str) -> Program {
+    mono(&format!(
+        "{OPT}{ID}struct P<A, B> {{ l: A, r: B }}
+         pub iface Same {{ fn same(view self) -> Self; }}
+         pub iface Get<U> {{ fn get(view self) -> U; }}
+         impl Same for {ty} {{ fn same(view self) -> {ty} {{ ret self; }} }}
+         impl<V: Copy> Get<V> for P<V, u8> {{ fn get(view self) -> V {{ ret self.l; }} }}
+         fn two<U>(a: U, b: U) -> U {{ ret a; }}
+         fn sink<S>(a: S) {{ }}
+         fn g<T: Copy + Same>(x: T, b: u8, c: bool, s: Slice<T>, p: P<T, u8>, o: Option<T>) {{ {body} }}
+         fn main(x: {ty}, b: u8, c: bool, s: Slice<{ty}>, p: P<{ty}, u8>, o: Option<{ty}>) {{
+             g(x, b, c, s, p, o);
+         }}"
+    ))
+}
+
+fn sinks(program: &Program) -> Vec<String> {
+    fn_names(program)
+        .iter()
+        .filter_map(|n| n.strip_prefix("sink__").map(String::from))
+        .collect()
+}
+
+#[test]
+fn inferred_let_of_a_type_parameter_keeps_the_instance_type() {
+    let bodies = [
+        "let y = x; sink(y);",
+        "let z = x; let y = z; sink(y);",
+        "let y = id(x); sink(y);",
+        "let y = id::<T>(x); sink(y);",
+        "let y = two(b as T, x); sink(y);",
+        "let y = p.l; sink(y);",
+        "let q = P { l: p, r: b }; let i = q.l; let y = i.l; sink(y);",
+        "let q: P<T, u8> = P { l: x, r: b }; let y = q.l; sink(y);",
+        "let y = s[0]; sink(y);",
+        "let y = slice.get(s, 0); sink(y);",
+        "let r = slice.sub(s, 0, 1); let y = slice.get(r, 0); sink(y);",
+        "let a = [x, x]; let y = a[1]; sink(y);",
+        "let a = [x; 3]; let y = a[1]; sink(y);",
+        "let y = if c { x } else { id(x) }; sink(y);",
+        "let y = match o { Option::Some(v) => v, Option::None => x }; sink(y);",
+        "match o { Option::Some(v) => { let y = v; sink(y); } Option::None => { } }",
+        "let y = b as T; sink(y);",
+        "let y = mem.take::<T>(0); sink(y);",
+        "let y = x.same(); sink(y);",
+        "let y = p.get(); sink(y);",
+        "let i = 0; while i < 3 { let y = x; sink(y); i = i + 1; }",
+    ];
+    for ty in ["u8", "i32", "u16", "i64"] {
+        for body in bodies {
+            assert_eq!(sinks(&instance_at(ty, body)), [ty], "T = {ty}: {body}");
+        }
+    }
+}
+
+#[test]
+fn parameter_and_concrete_lets_are_typed_independently() {
+    let out = instance_at("u8", "let z = x; let w = b; w = w + 300;");
+    assert_eq!(let_types(func(&out, "g__u8")), [Type::U8, Type::Infer]);
+    let out = instance_at("u8", "let w = b; let z = x; let l = p.l; let r = p.r;");
+    assert_eq!(
+        let_types(func(&out, "g__u8")),
+        [Type::Infer, Type::U8, Type::U8, Type::Infer]
+    );
+    let out = instance_at("u8", "let r = p.r; sink(r);");
+    assert_eq!(sinks(&out), ["i64"]);
+    let out = instance_at("u8", "let r = id::<u8>(b); sink(r);");
+    assert_eq!(sinks(&out), ["i64"]);
+}
+
+#[test]
+fn drop_bodies_keep_field_parameter_types() {
+    let out = mono(
+        "fn sink<S>(a: S) { }
+         struct Cell<T> { l: T, r: u8 }
+         drop Cell<T>(own self) { let y = self.l; let z = self.r; sink(y); }
+         fn main(b: u8) { let own c = Cell { l: b, r: b }; consume c; }",
+    );
+    assert_eq!(sinks(&out), ["u8"]);
+}
+
+#[test]
+fn expected_type_settles_widened_parameter_arithmetic() {
+    for value in ["x + 1", "x & 7", "x >> 1", "-x", "min(x, x)", "wrapping_add(x, 1)", "(x + 1) * 2"] {
+        for ty in ["u8", "i32"] {
+            let out = mono(&format!(
+                "{ID}fn g<T>(x: T) -> T {{ let y = {value}; ret id(y); }}
+                 fn main(x: {ty}) {{ g(x); }}"
+            ));
+            let id = format!("id__{ty}");
+            assert!(fn_names(&out).contains(&id.as_str()), "T = {ty}: {value}");
+        }
+        let out = mono(&format!(
+            "{ID}fn g<T>(x: T) {{ id({value}); }} fn main(x: u8) {{ g(x); }}"
+        ));
+        assert_eq!(fn_names(&out), ["id__i64", "g__u8", "main"], "{value}");
+    }
+}
+
+#[test]
+fn shifts_are_weak_only_when_both_operands_are() {
+    for op in ["<<", ">>"] {
+        for ty in ["i8", "i16", "i32", "u16", "u32"] {
+            let params = format!("x: {ty}, n: i64");
+            for arg in [
+                format!("2 {op} n"),
+                format!("2 {op} x"),
+                format!("(1 + 1) {op} n"),
+                format!("(2 {op} n) & x"),
+                format!("x | (2 {op} n)"),
+                format!("max(2 {op} n, x)"),
+                format!("-(2 {op} n)"),
+            ] {
+                assert_eq!(instance_of_id(&params, &arg), "i64", "{arg}: {ty}");
+            }
+            for arg in [
+                format!("x {op} 2"),
+                format!("x {op} n"),
+                format!("(2 {op} 3) & x"),
+                format!("x + (2 {op} 3)"),
+                format!("min(2 {op} 3, x)"),
+            ] {
+                assert_eq!(instance_of_id(&params, &arg), ty, "{arg}: {ty}");
+            }
+        }
+    }
+}
+
+#[test]
+fn literal_operands_take_the_other_operand_type() {
+    for op in ["+", "-", "*", "/", "%", "&", "|", "^"] {
+        for ty in INTS {
+            let want = if ty == "u8" { "i64" } else { ty };
+            for arg in [
+                format!("x {op} 2"),
+                format!("2 {op} x"),
+                format!("(1 + 2) {op} x"),
+                format!("2 {op} 3 {op} x"),
+                format!("(2 << 1) {op} x"),
+            ] {
+                assert_eq!(instance_of_id(&format!("x: {ty}"), &arg), want, "{arg}: {ty}");
+            }
+        }
+    }
+}
+
+#[test]
+fn narrowed_builtin_and_operator_arguments_infer_the_same_type() {
+    for arg in ["min(x, 7)", "x & 7"] {
+        let out = mono(&format!(
+            "{ID}fn f(x: i64) -> i32 {{ let r: i32 = id({arg}); ret r; }}"
+        ));
+        assert_eq!(fn_names(&out), ["id__i64", "f"], "{arg}");
+    }
 }

@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use crate::manifest::{
     canonical_in_workspace, expand_workspace_members, manifest_is_file, CrateKind, DepSpec,
-    ManifestFile, PackageManifest, TARGET_NAMES,
+    ManifestFile, PackageManifest,
 };
+pub use crate::manifest::check_target_name;
 use crate::{is_valid_crate_name, normalize_crate_ident, PkgError, PkgErrorCode};
 
 /// Resolved metadata and direct dependency edges for a single crate in a workspace.
@@ -125,6 +126,19 @@ impl WorkspaceGraph {
                         root_pkg,
                     )?;
                 }
+            }
+            if crates.is_empty() && !ws.members.is_empty() {
+                return Err(PkgError::new(
+                    PkgErrorCode::ManifestParse,
+                    format!(
+                        "`[workspace].members` matches no crate: '{}'",
+                        ws.members.join("', '")
+                    ),
+                )
+                .with_file(root_manifest_path.display().to_string())
+                .with_hint(
+                    "point `members` at directories that contain Word.toml, such as `crates/*`",
+                ));
             }
         } else if let Some(root_pkg) = root_manifest.package.clone() {
             // Standalone package: load root and recursively discover any explicit path dependencies.
@@ -503,17 +517,6 @@ pub struct Assembly {
     pub trusted_seals: BTreeSet<String>,
     pub std_root: Option<PathBuf>,
     pub target: String,
-}
-
-pub fn check_target_name(target: &str) -> Result<(), PkgError> {
-    if TARGET_NAMES.contains(&target) {
-        return Ok(());
-    }
-    Err(PkgError::new(
-        PkgErrorCode::TargetUnsupported,
-        format!("unknown target '{}'", target),
-    )
-    .with_hint(format!("supported targets are {}", TARGET_NAMES.join(", "))))
 }
 
 /// Locates the std workspace: `explicit`, else `WORD_STD`, else the nearest ancestor of `start`

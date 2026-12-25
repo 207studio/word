@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use word_ast::ast::{ExprKind, StmtKind, Type};
+use word_ast::ast::{ExprKind, Program, StmtKind, Type};
 
 use crate::dce::eliminate_dead_code;
 use crate::graph::WorkspaceGraph;
@@ -485,18 +485,20 @@ fn test_ten_crate_aether_workspace_full_pipeline() {
     assert_eq!(mapped_crate, "aether-core");
     assert!(mapped_path.ends_with("c_ops.word"));
 
-    // Check modular `verify_program` for aether-app:
-    // upstream `pub fn`s have empty bodies (contract stubs), while aether-app's own fns keep bodies,
-    // and upstream private helpers are NOT exposed in aether-app's verify_program!
+    let body_of = |program: &Program, name: &str| {
+        let f = program.functions.iter().find(|f| f.name == name);
+        format!("{:?}", f.unwrap_or_else(|| panic!("no function {name}")).body)
+    };
     let app_verify = &ws.crates["aether-app"].verify_program;
+    let router = &ws.crates["aether-router"].resolved_program;
+    assert_eq!(
+        body_of(app_verify, "aether_router__dispatch"),
+        body_of(router, "aether_router__dispatch")
+    );
     assert!(app_verify
         .functions
         .iter()
-        .any(|f| f.name == "aether_router__dispatch" && f.body.is_empty()));
-    assert!(!app_verify
-        .functions
-        .iter()
-        .any(|f| f.name == "aether_router__helper"));
+        .any(|f| f.name == "aether_router__dispatch" && !f.body.is_empty()));
     assert!(app_verify
         .functions
         .iter()
@@ -2113,11 +2115,11 @@ fn main() -> i64 {
     };
     assert!(body_len("dep__id").unwrap() > 0);
     assert!(body_len("dep__inner").unwrap() > 0);
-    assert_eq!(body_len("dep__helper"), Some(0));
-    assert_eq!(body_len("dep__plain"), Some(0));
+    assert_eq!(body_len("dep__helper"), Some(2));
+    assert_eq!(body_len("dep__plain"), Some(1));
     assert_eq!(body_len("dep__unused"), None);
     assert!(verify.structs.iter().any(|s| s.name == "dep__Secret"));
-    assert!(verify.consts.is_empty());
+    assert_eq!(verify.consts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["dep__HIDDEN"]);
 
     let (linked, _) = ws.linked_program_with_dce("app", "linux-x64").unwrap();
     assert!(fn_names(&linked).contains(&"dep__inner"));
@@ -2170,10 +2172,10 @@ fn main() -> i64 {
             .find(|d| d.type_name == name)
             .map(|d| d.body.len())
     };
-    assert_eq!(drop_len("dep__Guard"), Some(0));
+    assert_eq!(drop_len("dep__Guard"), Some(1));
     assert_eq!(drop_len("dep__Held"), Some(1));
     assert!(fn_names(verify).contains(&"dep__on_generic_drop"));
-    assert!(!fn_names(verify).contains(&"dep__on_drop"));
+    assert!(fn_names(verify).contains(&"dep__on_drop"));
 
     let (linked, stats) = ws.linked_program_with_dce("app", "linux-x64").unwrap();
     let dropped: Vec<&str> = linked.drops.iter().map(|d| d.type_name.as_str()).collect();

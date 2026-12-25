@@ -5,3 +5,5 @@ pub use surface::{desugar_control_exprs, program_has_control_exprs, resolve_surf
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_gate_v12;

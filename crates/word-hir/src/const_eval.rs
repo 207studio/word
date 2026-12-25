@@ -62,6 +62,74 @@ impl ConstTable {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FloatTy {
+    F32,
+    F64,
+}
+
+impl FloatTy {
+    fn of(ty: &Type) -> Option<Self> {
+        match ty {
+            Type::F32 => Some(Self::F32),
+            Type::F64 => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    fn round(self, val: f64) -> f64 {
+        match self {
+            Self::F32 => f64::from(val as f32),
+            Self::F64 => val,
+        }
+    }
+
+    fn from_int(self, n: i128) -> f64 {
+        match self {
+            Self::F32 => f64::from(n as f32),
+            Self::F64 => n as f64,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Folded {
+    val: ConstVal,
+    float: Option<FloatTy>,
+}
+
+impl Folded {
+    fn exact(val: ConstVal) -> Self {
+        Self { val, float: None }
+    }
+}
+
+fn fold_float_op<T>(op: &BinOp, a: T, b: T) -> Option<ConstVal>
+where
+    T: Copy
+        + PartialOrd
+        + Into<f64>
+        + std::ops::Add<Output = T>
+        + std::ops::Sub<Output = T>
+        + std::ops::Mul<Output = T>
+        + std::ops::Div<Output = T>,
+{
+    let value = match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        BinOp::Div => a / b,
+        BinOp::Eq => return Some(ConstVal::Bool(a == b)),
+        BinOp::Ne => return Some(ConstVal::Bool(a != b)),
+        BinOp::Lt => return Some(ConstVal::Bool(a < b)),
+        BinOp::Le => return Some(ConstVal::Bool(a <= b)),
+        BinOp::Gt => return Some(ConstVal::Bool(a > b)),
+        BinOp::Ge => return Some(ConstVal::Bool(a >= b)),
+        _ => return None,
+    };
+    Some(ConstVal::Float(value.into().to_bits()))
+}
+
 struct EvalCtx<'a> {
     by_key: HashMap<String, &'a ConstDecl>,
     enums: HashMap<String, HashMap<String, i64>>,
@@ -210,14 +278,6 @@ fn const_key(crate_name: &str, name: &str) -> String {
     }
 }
 
-fn round_float(ty: &Type, val: f64) -> u64 {
-    if matches!(ty, Type::F32) {
-        ((val as f32) as f64).to_bits()
-    } else {
-        val.to_bits()
-    }
-}
-
 fn const_fits(n: i128, ty: &Type) -> bool {
     if ty.is_integer() {
         ty.int_bounds().is_some_and(|(lo, hi)| (lo..=hi).contains(&n))
@@ -258,11 +318,12 @@ impl<'a> EvalCtx<'a> {
             return None;
         }
         let decl = *self.by_key.get(key)?;
-        let raw = self.eval_expr(&decl.crate_name, &decl.value, &decl.ty, &decl.ty, 0);
-        let checked = raw.and_then(|v| match (&decl.ty, v) {
+        let raw = self.eval_expr(&decl.crate_name, &decl.value, &decl.ty, 0);
+        let checked = raw.and_then(|Folded { val: v, .. }| match (&decl.ty, v) {
             (Type::Bool, ConstVal::Bool(_)) => Some(v),
-            (ty, ConstVal::Float(bits)) if ty.is_float() => {
-                Some(ConstVal::Float(round_float(ty, f64::from_bits(bits))))
+            (ty, ConstVal::Float(bits)) => {
+                let value = FloatTy::of(ty)?.round(f64::from_bits(bits));
+                Some(ConstVal::Float(value.to_bits()))
             }
             (ty, ConstVal::Int(n)) if ty.is_integer() => {
                 let (lo, hi) = ty.int_bounds()?;
@@ -283,26 +344,25 @@ impl<'a> EvalCtx<'a> {
         checked
     }
 
-    fn eval_binop_vals(
-        op: &BinOp,
-        lv: ConstVal,
-        rv: ConstVal,
-        owner_ty: &Type,
-        want: &Type,
-    ) -> Option<ConstVal> {
+    fn eval_binop(op: &BinOp, l: Folded, r: Folded, owner_ty: &Type) -> Option<Folded> {
+        let (ConstVal::Float(a), ConstVal::Float(b)) = (l.val, r.val) else {
+            return Self::eval_exact_binop(op, l.val, r.val, owner_ty).map(Folded::exact);
+        };
+        let (a, b) = (f64::from_bits(a), f64::from_bits(b));
+        let float = match (l.float, r.float) {
+            (Some(x), Some(y)) if x != y => Some(FloatTy::F64),
+            (x, y) => x.or(y),
+        };
+        let val = match float {
+            Some(FloatTy::F32) => fold_float_op(op, a as f32, b as f32)?,
+            _ => fold_float_op(op, a, b)?,
+        };
+        let float = float.filter(|_| matches!(val, ConstVal::Float(_)));
+        Some(Folded { val, float })
+    }
+
+    fn eval_exact_binop(op: &BinOp, lv: ConstVal, rv: ConstVal, owner_ty: &Type) -> Option<ConstVal> {
         match (op, lv, rv) {
-            (BinOp::Add, ConstVal::Float(a), ConstVal::Float(b)) => {
-                Some(ConstVal::Float(round_float(want, f64::from_bits(a) + f64::from_bits(b))))
-            }
-            (BinOp::Sub, ConstVal::Float(a), ConstVal::Float(b)) => {
-                Some(ConstVal::Float(round_float(want, f64::from_bits(a) - f64::from_bits(b))))
-            }
-            (BinOp::Mul, ConstVal::Float(a), ConstVal::Float(b)) => {
-                Some(ConstVal::Float(round_float(want, f64::from_bits(a) * f64::from_bits(b))))
-            }
-            (BinOp::Div, ConstVal::Float(a), ConstVal::Float(b)) => {
-                Some(ConstVal::Float(round_float(want, f64::from_bits(a) / f64::from_bits(b))))
-            }
             (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => {
                 a.checked_add(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
             }
@@ -351,16 +411,15 @@ impl<'a> EvalCtx<'a> {
         crate_name: &str,
         expr: &Expr,
         owner_ty: &Type,
-        want: &Type,
         depth: usize,
-    ) -> Option<ConstVal> {
+    ) -> Option<Folded> {
         if depth > MAX_EXPR_DEPTH {
             return None;
         }
         match &expr.kind {
-            ExprKind::Int(n) => Some(ConstVal::Int(*n as i128)),
-            ExprKind::Bool(b) => Some(ConstVal::Bool(*b)),
-            ExprKind::Float(bits) => Some(ConstVal::Float(round_float(want, f64::from_bits(*bits)))),
+            ExprKind::Int(n) => Some(Folded::exact(ConstVal::Int(*n as i128))),
+            ExprKind::Bool(b) => Some(Folded::exact(ConstVal::Bool(*b))),
+            ExprKind::Float(bits) => Some(Folded::exact(ConstVal::Float(*bits))),
             ExprKind::EnumVariant { enum_name, variant, payload, .. } => {
                 if payload.is_some() {
                     return None;
@@ -371,34 +430,35 @@ impl<'a> EvalCtx<'a> {
                     .get(&qual)
                     .or_else(|| self.enums.get(enum_name))
                     .and_then(|m| m.get(variant))?;
-                Some(ConstVal::Int(*disc as i128))
+                Some(Folded::exact(ConstVal::Int(*disc as i128)))
             }
             ExprKind::Var(name) => {
-                let (k, _) = self.lookup_decl(crate_name, name)?;
-                self.table.values.get(&k).copied()
+                let (k, decl) = self.lookup_decl(crate_name, name)?;
+                let val = self.table.values.get(&k).copied()?;
+                Some(Folded { val, float: FloatTy::of(&decl.ty) })
             }
-            ExprKind::UnOp(UnOp::Neg, x) => {
-                match self.eval_expr(crate_name, x, owner_ty, want, depth + 1)? {
-                    ConstVal::Float(bits) => Some(ConstVal::Float((-f64::from_bits(bits)).to_bits())),
-                    ConstVal::Int(n) => n.checked_neg().filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int),
-                    _ => None,
-                }
-            }
-            ExprKind::UnOp(UnOp::Not, x) => {
-                match self.eval_expr(crate_name, x, owner_ty, want, depth + 1)? {
-                    ConstVal::Bool(b) => Some(ConstVal::Bool(!b)),
-                    _ => None,
-                }
+            ExprKind::UnOp(op, x) => {
+                let Folded { val, float } = self.eval_expr(crate_name, x, owner_ty, depth + 1)?;
+                let val = match (op, val) {
+                    (UnOp::Neg, ConstVal::Float(bits)) => ConstVal::Float((-f64::from_bits(bits)).to_bits()),
+                    (UnOp::Neg, ConstVal::Int(n)) => {
+                        ConstVal::Int(n.checked_neg().filter(|r| const_fits(*r, owner_ty))?)
+                    }
+                    (UnOp::Not, ConstVal::Bool(b)) => ConstVal::Bool(!b),
+                    _ => return None,
+                };
+                Some(Folded { val, float })
             }
             ExprKind::Cast(x, to) => {
-                let v = self.eval_expr(crate_name, x, owner_ty, to, depth + 1)?;
-                if to.is_float() {
-                    let f = match v {
-                        ConstVal::Int(n) => n as f64,
-                        ConstVal::Float(bits) => f64::from_bits(bits),
+                let v = self.eval_expr(crate_name, x, owner_ty, depth + 1)?.val;
+                if let Some(float) = FloatTy::of(to) {
+                    let value = match v {
+                        ConstVal::Int(n) => float.from_int(n),
+                        ConstVal::Float(bits) => float.round(f64::from_bits(bits)),
                         ConstVal::Bool(_) => return None,
                     };
-                    return Some(ConstVal::Float(round_float(to, f)));
+                    let val = ConstVal::Float(value.to_bits());
+                    return Some(Folded { val, float: Some(float) });
                 }
                 let (lo, hi) = to.int_bounds()?;
                 let from_float = matches!(v, ConstVal::Float(_));
@@ -408,7 +468,7 @@ impl<'a> EvalCtx<'a> {
                     ConstVal::Float(bits) => (f64::from_bits(bits) as i128).clamp(lo, hi),
                 };
                 if (lo..=hi).contains(&n) && !(from_float && n > i64::MAX as i128) {
-                    Some(ConstVal::Int(n))
+                    Some(Folded::exact(ConstVal::Int(n)))
                 } else {
                     None
                 }
@@ -420,10 +480,10 @@ impl<'a> EvalCtx<'a> {
                     chain.push((op, r));
                     cur = l;
                 }
-                let mut acc = self.eval_expr(crate_name, cur, owner_ty, want, depth + 1)?;
+                let mut acc = self.eval_expr(crate_name, cur, owner_ty, depth + 1)?;
                 for (op, r) in chain.into_iter().rev() {
-                    let rv = self.eval_expr(crate_name, r, owner_ty, want, depth + 1)?;
-                    acc = Self::eval_binop_vals(op, acc, rv, owner_ty, want)?;
+                    let rv = self.eval_expr(crate_name, r, owner_ty, depth + 1)?;
+                    acc = Self::eval_binop(op, acc, rv, owner_ty)?;
                 }
                 Some(acc)
             }

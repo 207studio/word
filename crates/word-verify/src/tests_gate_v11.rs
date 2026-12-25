@@ -86,7 +86,8 @@ fn inclusive_loop_exit_keeps_the_last_iteration() {
     assert_rejects("fn f() -> i64 { let acc: i64 = 1; for i in 0..=5 inv acc == 0 { acc = acc + 1; } ret acc; }", "E_LOOP_INV_ENTRY");
     assert_rejects("fn f() -> i64 { let acc: i64 = 0; for i in 0..=5 inv acc == 0 { acc = acc + 1; } ret acc; }", "E_LOOP_INV_PRESERVE");
     assert_rejects("fn a() -> i64 ens ret == 7 { let acc: i64 = 0; for i in 0..=5 inv acc == i { acc = acc + 1; } ret acc; }", "E_POSTCOND_FAIL");
-    assert_rejects("fn f() -> i64 { let acc: i64 = 0; for i in 0..=5 { let i: i64 = 0; acc = 1; } ret acc; }", "E_LOOP_NO_PROGRESS");
+    assert_ok("fn f() -> i64 { let acc: i64 = 0; for i in 0..=5 { let i: i64 = 0; acc = 1; } ret acc; }");
+    assert_rejects("fn f() -> i64 ens ret == 0 { let acc: i64 = 0; for i in 0..=5 { let i: i64 = 0; acc = 1; } ret acc; }", "E_POSTCOND_FAIL");
 }
 
 #[test]

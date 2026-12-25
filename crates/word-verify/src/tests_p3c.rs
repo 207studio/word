@@ -16,6 +16,10 @@ fn set(effects: &[&str]) -> BTreeSet<String> {
 }
 
 fn workspace(crates: &[(&str, &str)]) -> Program {
+    word_mono::monomorphize_program(&joined(crates)).expect("mono")
+}
+
+fn joined(crates: &[(&str, &str)]) -> Program {
     let joined: Vec<&str> = crates.iter().map(|(_, src)| *src).collect();
     let mut all = parse(&joined.join("\n"));
     let owner = |line: usize| {
@@ -36,7 +40,7 @@ fn workspace(crates: &[(&str, &str)]) -> Program {
     for d in &mut all.drops {
         d.crate_name = owner(d.span.line);
     }
-    word_mono::monomorphize_program(&all).expect("mono")
+    all
 }
 
 const BOXES: &str = r#"
@@ -231,4 +235,34 @@ fn a_plain_integer_may_be_kept_by_two_droppable_structs() {
     rejects(&format!("{HOLDER}fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); take(mk(p)); take(mk(p)); }}"), "E_USE_AFTER_FREE");
     rejects(&format!("{HOLDER}fn h(p: i64) eff {{ mem, raw_mem }} {{ take(mk(p)); }} fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); h(p); mem.free(p, 8) }}"), "E_USE_AFTER_FREE");
     rejects("fn rel(p: i64) eff { mem, raw_mem } { mem.free(p, 8) } fn f(p: i64) eff { mem, raw_mem } { rel(p); rel(p) }", "E_USE_AFTER_FREE");
+}
+
+#[test]
+fn a_generic_function_that_waits_for_instances_still_answers_to_its_budget() {
+    let lib = "pub struct G<T> { v: T }\ndrop G<T>(self) eff { io } { io.println(\"x\"); }\npub struct H<T> { g: G<T> }\npub fn log<T>(own v: T) eff { io } { io.println(\"x\"); }";
+    let run = |app: &str, budget: &[&str]| {
+        let mut program = joined(&[("lib", lib), ("app", app)]);
+        word_surface::resolve_surface(&mut program).expect("surface");
+        let mut policy = CrateCapPolicy::default();
+        policy.crate_budgets.insert("app".to_string(), set(budget));
+        let dir = std::env::temp_dir().join(format!("word_verify_p3c_unused_{}", std::process::id()));
+        let mut cache = ProofCache::load(&dir.to_string_lossy());
+        let (_, report) = Verifier::new(&program).with_cap_policy(policy).verify_modular_generics(&mut cache, false);
+        report.diagnostics
+    };
+    let over = |d: &[Diagnostic]| d.iter().any(|x| x.code == "E_CAP_BUDGET_EXCEEDED" && x.function == "f");
+    for app in [
+        "struct A<T> { g: G<T> }\nfn f<T>(own h: A<T>) -> i64 { ret 1; }",
+        "enum O<T> { Some(G<T>), None }\nfn f<T>(own o: O<T>) -> i64 { ret 1; }",
+        "fn f<T>(own h: H<T>) -> i64 { ret 1; }",
+        "fn f<T>(own h: [H<T>; 2]) -> i64 { ret 1; }",
+        "fn f<T>(own v: T) -> i64 eff { io } { log::<T>(v); ret 1; }",
+    ] {
+        let denied = run(app, &[]);
+        assert!(over(&denied), "{app}\n{:?}", summary(&denied));
+        let allowed = run(app, &["io"]);
+        assert!(!over(&allowed), "{app}\n{:?}", summary(&allowed));
+    }
+    let plain = run("fn f<T>(view h: H<T>) -> i64 { ret 1; }", &[]);
+    assert!(!over(&plain), "{:?}", summary(&plain));
 }

@@ -16,6 +16,10 @@ pub(crate) fn mentions_params(ty: &Type) -> bool {
     }
 }
 
+pub(crate) fn parametric(ty: Type) -> Option<Type> {
+    mentions_params(&ty).then_some(ty)
+}
+
 pub(crate) fn all_bound(ty: &Type, is_bound: &dyn Fn(&str) -> bool) -> bool {
     match ty {
         Type::TypeParam(p) => is_bound(p),

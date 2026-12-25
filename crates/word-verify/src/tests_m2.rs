@@ -1265,13 +1265,17 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         fn test_hygienic_temps() -> i64
             ens ret == 40
         {
-            let __eval_0: i64 = 40;
+            let eval_0: i64 = 40;
             let x: i64 = 1;
             let y = x + (if true { 1 } else { 0 });
-            ret __eval_0;
+            ret eval_0;
         }
         "#,
     );
+
+    let reserved = tokenize("fn f() -> i64 { let __eval_0: i64 = 40; ret __eval_0; }").expect("tokenize");
+    let err = Parser::new(reserved).parse_program().expect_err("reserved name");
+    assert!(err.to_string().contains("E_RESERVED_IDENT"), "{err}");
 
     let nested_generic_liskov = verify_modular_src(
         r#"

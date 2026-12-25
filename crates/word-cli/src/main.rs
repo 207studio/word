@@ -1,3 +1,4 @@
+mod audit;
 mod fmt;
 mod json;
 mod link;
@@ -5,8 +6,10 @@ mod load;
 mod merge;
 mod pipeline;
 mod run;
+mod scan;
 mod single;
 mod source;
+mod stack;
 mod units;
 mod ws;
 
@@ -18,9 +21,10 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
 
-use word_ast::{ast, SourceMap};
+use word_ast::{ast, SourceMap, Span};
 use word_parse::{lexer, parser};
 use word_hash::sha256_hex;
+use word_pkg::{PkgError, PkgErrorCode};
 
 use crate::json::{
     contract_projection_json, diag_to_json, emit_error, emit_human_diag, emit_pkg_error,
@@ -37,6 +41,14 @@ use crate::ws::is_valid_target;
 pub enum LoadError {
     Io(String),
     Parse(String),
+    Pkg(Box<PkgError>),
+}
+
+impl LoadError {
+    fn pkg(mut error: PkgError) -> Self {
+        error.crate_name = error.crate_name.filter(|name| !name.is_empty());
+        Self::Pkg(Box::new(error))
+    }
 }
 
 fn usage() {
@@ -51,131 +63,134 @@ fn usage() {
     eprintln!("  wordc inspect        <file.word|dir> [--format=agent|human]");
     eprintln!("  wordc parallel-check <base.word> <agent_a.word> <agent_b.word> [--format=agent|human]");
     eprintln!("  wordc parallel-merge <base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--format=agent|human]");
-    eprintln!("  Targets: {}", ws::ALL_TARGETS_LIST);
+    eprintln!("  Targets: {}", ws::target_list());
     eprintln!();
     ws::ws_usage();
 }
 
-/// Loads a WORD file and recursively resolves all `import "..."` modules deterministically
-/// using `BTreeMap`/`BTreeSet` and a populated `SourceMap`.
 pub fn load_program_with_imports(entry: &str) -> Result<(ast::Program, SourceMap), LoadError> {
-    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut aliases: BTreeMap<String, (ast::Type, Option<ast::Expr>)> = BTreeMap::new();
-    let mut struct_names: BTreeSet<String> = BTreeSet::new();
-    let mut enum_names: BTreeSet<String> = BTreeSet::new();
-    let mut consts: BTreeMap<String, ast::ExprKind> = BTreeMap::new();
-    let mut source_map = SourceMap::new();
-    let mut merged = ast::Program::default();
-    load_recursive(
-        Path::new(entry),
-        &mut visited,
-        &mut aliases,
-        &mut struct_names,
-        &mut enum_names,
-        &mut consts,
-        &mut source_map,
-        &mut merged,
-    )?;
+    let mut loader = Loader::default();
+    loader.file(Path::new(entry))?;
+    let Loader { merged, source_map, .. } = loader;
+    word_pkg::reject_builtin_names(&merged, "", &source_map).map_err(LoadError::pkg)?;
     Ok((merged, source_map))
 }
 
-fn load_recursive(
-    path: &Path,
-    visited: &mut BTreeSet<PathBuf>,
-    aliases: &mut BTreeMap<String, (ast::Type, Option<ast::Expr>)>,
-    struct_names: &mut BTreeSet<String>,
-    enum_names: &mut BTreeSet<String>,
-    consts: &mut BTreeMap<String, ast::ExprKind>,
-    source_map: &mut SourceMap,
-    merged: &mut ast::Program,
-) -> Result<(), LoadError> {
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(canon) {
-        return Ok(());
-    }
-    let src = source::read(path)
-        .map_err(|e| LoadError::Io(format!("cannot read '{}': {}", path.display(), e)))?;
-    let file_id = source_map.add_file("", path.display().to_string());
+#[derive(Default)]
+struct Loader {
+    visited: BTreeSet<PathBuf>,
+    aliases: HashMap<String, (ast::Type, Option<ast::Expr>)>,
+    struct_names: HashSet<String>,
+    enum_names: HashSet<String>,
+    consts: BTreeMap<String, ast::ExprKind>,
+    origins: BTreeMap<(&'static str, String), Span>,
+    source_map: SourceMap,
+    merged: ast::Program,
+}
 
-    // Pre-scan imports first so imported structs/enums/aliases/consts are visible to this file.
-    let tokens = lexer::tokenize_with_file(&src, file_id).map_err(LoadError::Parse)?;
-    let mut raw_imports = Vec::new();
-    let mut idx = 0usize;
-    while idx + 1 < tokens.len() {
-        if tokens[idx].kind == lexer::TokenKind::Import {
-            if let lexer::TokenKind::Str(ref rel) = tokens[idx + 1].kind {
-                raw_imports.push(rel.clone());
+impl Loader {
+    fn file(&mut self, path: &Path) -> Result<(), LoadError> {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !self.visited.insert(canon) {
+            return Ok(());
+        }
+        let src = source::read(path)
+            .map_err(|e| LoadError::Io(format!("cannot read '{}': {}", path.display(), e)))?;
+        let file_id = self.source_map.add_file("", path.display().to_string());
+
+        let tokens = lexer::tokenize_with_file(&src, file_id).map_err(LoadError::Parse)?;
+        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        for pair in tokens.windows(2) {
+            if let (lexer::TokenKind::Import, lexer::TokenKind::Str(rel)) = (&pair[0].kind, &pair[1].kind) {
+                self.file(&base_dir.join(rel))?;
             }
         }
-        idx += 1;
-    }
 
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    for rel in &raw_imports {
-        let child = base_dir.join(rel);
-        load_recursive(
-            &child,
-            visited,
-            aliases,
-            struct_names,
-            enum_names,
-            consts,
-            source_map,
-            merged,
-        )?;
-    }
+        let mut parser = parser::Parser::with_known_types_and_file(
+            tokens,
+            self.aliases.clone(),
+            self.struct_names.clone(),
+            self.enum_names.clone(),
+            file_id,
+        );
+        parser.bind_module_consts(self.consts.clone());
+        let prog = match parser.parse_program_raw() {
+            Ok(prog) => prog,
+            Err(e) => {
+                let tokens = lexer::tokenize_with_file(&src, file_id).map_err(LoadError::Parse)?;
+                if let Ok(prog) = parser::Parser::new_with_file(tokens, file_id).parse_program_syntax() {
+                    self.declare(&prog)?;
+                }
+                return Err(LoadError::Parse(e));
+            }
+        };
+        self.declare(&prog)?;
 
-    let parser_aliases: HashMap<String, (ast::Type, Option<ast::Expr>)> = aliases
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let parser_structs: HashSet<String> = struct_names.iter().cloned().collect();
-    let parser_enums: HashSet<String> = enum_names.iter().cloned().collect();
-
-    let mut parser = parser::Parser::with_known_types_and_file(
-        tokens,
-        parser_aliases,
-        parser_structs,
-        parser_enums,
-        file_id,
-    );
-    parser.bind_module_consts(consts.clone());
-    let prog = parser.parse_program_raw().map_err(LoadError::Parse)?;
-
-    for s in &prog.structs {
-        struct_names.insert(s.name.clone());
-    }
-    for e in &prog.enums {
-        enum_names.insert(e.name.clone());
-    }
-    for a in &prog.type_aliases {
-        let bound = parser.bound_alias(&a.name).ok_or_else(|| {
-            LoadError::Parse(format!(
-                "line {}:{}: type alias '{}' could not be bound in its defining file",
-                a.span.line, a.span.col, a.name
-            ))
-        })?;
-        aliases.insert(a.name.clone(), bound.clone());
-    }
-    for c in &prog.consts {
-        if let Some(value) = parser.bound_const(&c.name) {
-            consts.insert(c.name.clone(), value.clone());
+        self.struct_names.extend(prog.structs.iter().map(|s| s.name.clone()));
+        self.enum_names.extend(prog.enums.iter().map(|e| e.name.clone()));
+        for a in &prog.type_aliases {
+            let bound = parser.bound_alias(&a.name).ok_or_else(|| {
+                LoadError::Parse(format!(
+                    "line {}:{}: type alias '{}' could not be bound in its defining file",
+                    a.span.line, a.span.col, a.name
+                ))
+            })?;
+            self.aliases.insert(a.name.clone(), bound.clone());
         }
+        for c in &prog.consts {
+            if let Some(value) = parser.bound_const(&c.name) {
+                self.consts.insert(c.name.clone(), value.clone());
+            }
+        }
+
+        let merged = &mut self.merged;
+        merged.imports.extend(prog.imports);
+        merged.uses.extend(prog.uses);
+        merged.consts.extend(prog.consts);
+        merged.resources.extend(prog.resources);
+        merged.structs.extend(prog.structs);
+        merged.enums.extend(prog.enums);
+        merged.type_aliases.extend(prog.type_aliases);
+        merged.ifaces.extend(prog.ifaces);
+        merged.iface_impls.extend(prog.iface_impls);
+        merged.functions.extend(prog.functions);
+        merged.drops.extend(prog.drops);
+        merged.extern_fns.extend(prog.extern_fns);
+        Ok(())
     }
 
-    merged.imports.extend(prog.imports);
-    merged.uses.extend(prog.uses);
-    merged.consts.extend(prog.consts);
-    merged.resources.extend(prog.resources);
-    merged.structs.extend(prog.structs);
-    merged.enums.extend(prog.enums);
-    merged.type_aliases.extend(prog.type_aliases);
-    merged.ifaces.extend(prog.ifaces);
-    merged.iface_impls.extend(prog.iface_impls);
-    merged.functions.extend(prog.functions);
-    merged.drops.extend(prog.drops);
-    merged.extern_fns.extend(prog.extern_fns);
-    Ok(())
+    fn declare(&mut self, program: &ast::Program) -> Result<(), LoadError> {
+        let types = (program.structs.iter().map(|d| (&d.name, d.span)))
+            .chain(program.enums.iter().map(|d| (&d.name, d.span)))
+            .chain(program.type_aliases.iter().map(|d| (&d.name, d.span)))
+            .chain(program.resources.iter().map(|d| (&d.name, d.span)))
+            .chain(program.ifaces.iter().map(|d| (&d.name, d.span)))
+            .map(|(name, span)| ("type", name, span));
+        let consts = program.consts.iter().map(|d| ("const", &d.name, d.span));
+        let mut declared: Vec<_> = types.chain(consts).collect();
+        declared.sort_by_key(|(_, _, span)| (span.line, span.col));
+        for (kind, name, span) in declared {
+            let first = *self.origins.entry((kind, name.clone())).or_insert(span);
+            if first != span {
+                let place = |at: Span| {
+                    let file = self.source_map.get(at.file_id).map_or("", |(_, path)| path);
+                    (file.to_string(), at.line, at.col)
+                };
+                let ((file, line, col), (other, other_line, other_col)) = (place(span), place(first));
+                return Err(LoadError::pkg(
+                    PkgError::new(
+                        PkgErrorCode::DuplicateSymbol,
+                        format!(
+                            "duplicate {kind} '{name}': declared at {other}:{other_line}:{other_col} and again at {file}:{line}:{col}"
+                        ),
+                    )
+                    .with_location(file, line, col)
+                    .with_hint("a name has one definition: rename one declaration or remove the copy"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn collect_word_files(dir: &Path, out: &mut BTreeSet<PathBuf>) -> Result<(), String> {
@@ -245,23 +260,59 @@ fn report_rejection(
     }
 }
 
+const SIGPIPE: i32 = 13;
+
 #[cfg(unix)]
 fn restore_default_sigpipe() {
     extern "C" {
         fn signal(signum: i32, handler: usize) -> usize;
     }
-    const SIGPIPE: i32 = 13;
     const SIG_DFL: usize = 0;
     unsafe {
         signal(SIGPIPE, SIG_DFL);
     }
 }
 
+#[cfg(unix)]
+fn receive_sigpipe(receive: bool) {
+    extern "C" {
+        fn sigemptyset(set: *mut u64) -> i32;
+        fn sigaddset(set: *mut u64, signum: i32) -> i32;
+        fn pthread_sigmask(how: i32, set: *const u64, old: *mut u64) -> i32;
+    }
+    let sig_block = i32::from(cfg!(target_vendor = "apple"));
+    let mut set = [0u64; 16];
+    unsafe {
+        sigemptyset(set.as_mut_ptr());
+        sigaddset(set.as_mut_ptr(), SIGPIPE);
+        pthread_sigmask(sig_block + i32::from(receive), set.as_ptr(), std::ptr::null_mut());
+    }
+}
+
 #[cfg(not(unix))]
 fn restore_default_sigpipe() {}
 
+#[cfg(not(unix))]
+fn receive_sigpipe(_receive: bool) {}
+
 fn main() {
     restore_default_sigpipe();
+    receive_sigpipe(false);
+    let compiler = stack::compiler_thread().spawn(|| {
+        receive_sigpipe(true);
+        compiler_main();
+    });
+    match compiler.map(|thread| thread.join()) {
+        Ok(Ok(())) => {}
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(e) => {
+            eprintln!("error: cannot start the compiler thread: {}", e);
+            process::exit(4);
+        }
+    }
+}
+
+fn compiler_main() {
     let args: Vec<String> = env::args().collect();
     let agent_fmt_any = wants_agent_format(&args, false);
 
@@ -371,10 +422,7 @@ fn cmd_ir(args: &[String]) {
         None => {
             let (program, _source_map) = match load_program_with_imports(&file) {
                 Ok(p) => p,
-                Err(LoadError::Parse(msg)) | Err(LoadError::Io(msg)) => {
-                    eprintln!("error: {}", msg);
-                    process::exit(1);
-                }
+                Err(e) => merge::handle_load_error(e, &file, false),
             };
             match pipeline::monomorphize(&program, pipeline::diag_file(&program, &file), "") {
                 Ok(p) => p,
@@ -786,6 +834,10 @@ fn cmd_inspect(args: &[String]) {
                     let (code, msg) = match e {
                         LoadError::Parse(m) => ("E_PARSE", m),
                         LoadError::Io(m) => ("E_IO", m),
+                        LoadError::Pkg(e) => {
+                            err_modules.push((e.code.as_str(), f_str, e.line, e.col, e.message));
+                            continue;
+                        }
                     };
                     let (line, col) = extract_line_col(&msg);
                     err_modules.push((code, f_str, line, col, msg));
@@ -888,35 +940,7 @@ fn cmd_inspect(args: &[String]) {
                 );
             }
         }
-        Err(LoadError::Parse(msg)) => {
-            let (line, col) = extract_line_col(&msg);
-            emit_error(
-                !human_fmt,
-                "E_PARSE",
-                None,
-                Some(&file),
-                line,
-                col,
-                None,
-                &msg,
-                Some("fix the syntax error in the WORD source file at the reported line and column"),
-            );
-            process::exit(2);
-        }
-        Err(LoadError::Io(msg)) => {
-            emit_error(
-                !human_fmt,
-                "E_IO",
-                None,
-                Some(&file),
-                None,
-                None,
-                None,
-                &msg,
-                Some("verify the path exists and is readable"),
-            );
-            process::exit(4);
-        }
+        Err(e) => merge::handle_load_error(e, &file, !human_fmt),
     }
 }
 
@@ -1034,7 +1058,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                     "missing value for `--target`",
                     Some(&format!(
                         "pass `--target=<t>` where `<t>` is one of: {}",
-                        ws::ALL_TARGETS_LIST
+                        ws::target_list()
                     )),
                 );
                 process::exit(2);
@@ -1125,11 +1149,11 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             &format!(
                 "unknown target '{}' (supported targets: {})",
                 target,
-                ws::ALL_TARGETS_LIST
+                ws::target_list()
             ),
             Some(&format!(
                 "pass `--target=<t>` where `<t>` is one of: {}",
-                ws::ALL_TARGETS_LIST
+                ws::target_list()
             )),
         );
         process::exit(2);
@@ -1160,7 +1184,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             ),
             Some(&format!(
                 "use `wordc build --target=<t>` for cross targets ({})",
-                ws::ALL_TARGETS_LIST
+                ws::target_list()
             )),
         );
         process::exit(2);

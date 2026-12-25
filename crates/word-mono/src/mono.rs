@@ -8,8 +8,8 @@ use word_hir::ConstTable;
 
 use crate::mangle::mangle_instance;
 use crate::refs::Refs;
-use crate::subst::{zip_subst, Subst};
-use crate::walk::Probes;
+use crate::subst::{parametric, zip_subst, Subst};
+use crate::walk::{Probes, Slot};
 
 const MAX_DEPTH: usize = 64;
 const MAX_INSTANCES: usize = 4096;
@@ -102,13 +102,15 @@ pub(crate) struct Instance {
     ancestors: Vec<(bool, usize)>,
 }
 
+type BoundKey = (String, Vec<Type>, Type);
+
 enum Work {
     Type(String),
     Fn(String),
 }
 
 pub(crate) struct Mono<'a> {
-    program: &'a Program,
+    pub program: &'a Program,
     pub types: Index<TypeDecl<'a>>,
     pub fns: Index<FnRef<'a>>,
     pub consts: HashMap<String, Type>,
@@ -117,6 +119,7 @@ pub(crate) struct Mono<'a> {
     pub instances: HashMap<String, Instance>,
     fn_instances: HashMap<String, Instance>,
     pub probes: Probes,
+    proven_bounds: HashMap<BoundKey, Option<usize>>,
     queue: VecDeque<Work>,
     queued_types: HashSet<String>,
     queued_fns: HashSet<String>,
@@ -124,7 +127,7 @@ pub(crate) struct Mono<'a> {
     out_enums: HashMap<usize, BTreeMap<String, EnumDecl>>,
     out_fns: HashMap<usize, BTreeMap<String, FnDecl>>,
     out_drops: HashMap<usize, BTreeMap<String, DropDecl>>,
-    pub scopes: Vec<HashMap<String, Option<Type>>>,
+    pub scopes: Vec<HashMap<String, Slot>>,
     pub subst: Subst,
     pub crate_name: String,
     rec_depth: usize,
@@ -176,6 +179,7 @@ impl<'a> Mono<'a> {
             instances: HashMap::new(),
             fn_instances: HashMap::new(),
             probes: Probes::default(),
+            proven_bounds: HashMap::new(),
             queue: VecDeque::new(),
             queued_types: HashSet::new(),
             queued_fns: HashSet::new(),
@@ -445,7 +449,13 @@ impl<'a> Mono<'a> {
             self.span = p.span;
             let mut p2 = p.clone();
             p2.ty = self.concrete_here(&p.ty)?;
-            self.declare(&p2.name, Some(p2.ty.clone()));
+            self.bind(
+                &p2.name,
+                Slot {
+                    ty: Some(p2.ty.clone()),
+                    template: self.template_here(&p.ty),
+                },
+            );
             out.push(p2);
         }
         for p in &mut out {
@@ -507,9 +517,9 @@ impl<'a> Mono<'a> {
         Ok(())
     }
 
-    fn drop_decl(&mut self, d: &DropDecl, self_ty: Type) -> Result<DropDecl, String> {
+    fn drop_decl(&mut self, d: &DropDecl, self_slot: Slot) -> Result<DropDecl, String> {
         let mut out = d.clone();
-        self.declare(&d.self_name, Some(self_ty));
+        self.bind(&d.self_name, self_slot);
         out.body = self.block(&d.body, None)?;
         out.type_params = Vec::new();
         Ok(out)
@@ -592,8 +602,11 @@ impl<'a> Mono<'a> {
                     ),
                 );
             }
-            let self_ty = self.nominal(i, name.to_string());
-            let mut out = self.drop_decl(d, self_ty)?;
+            let self_slot = Slot {
+                ty: Some(self.nominal(i, name.to_string())),
+                template: parametric(self.template_pattern(i)),
+            };
+            let mut out = self.drop_decl(d, self_slot)?;
             out.type_name = name.to_string();
             out.mono_origin = Some(origin.clone());
             let mut refs = Refs::default();
@@ -631,7 +644,7 @@ impl<'a> Mono<'a> {
         Ok(())
     }
 
-    fn canonical_iface_name(&self, name: &str, context_crate: &str) -> String {
+    pub(crate) fn canonical_iface_name(&self, name: &str, context_crate: &str) -> String {
         if self.program.ifaces.iter().any(|i| i.name == name) {
             return name.to_string();
         }
@@ -817,27 +830,33 @@ impl<'a> Mono<'a> {
         context_crate: &str,
         span: Span,
     ) -> Result<(), String> {
-        self.check_type_bounds_depth(bounds, subst, context_crate, span, 0)
+        self.bound_levels(bounds, subst, context_crate, span, 0)
+            .map(|_| ())
     }
 
-    pub(crate) fn check_type_bounds_depth(
+    fn bound_recursion(span: Span) -> String {
+        Self::error(
+            span,
+            "E_MONO_RECURSION",
+            "recursive interface bound check exceeded depth limit",
+        )
+    }
+
+    fn bound_levels(
         &mut self,
         bounds: &[(String, Vec<TypeBound>)],
         subst: &Subst,
         context_crate: &str,
         span: Span,
         depth: usize,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         if bounds.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        if depth > 64 {
-            return Err(Self::error(
-                span,
-                "E_MONO_RECURSION",
-                "recursive interface bound check exceeded depth limit",
-            ));
+        if depth > MAX_DEPTH {
+            return Err(Self::bound_recursion(span));
         }
+        let mut nested = 0;
         for (tp, bs) in bounds {
             let Some(concrete) = subst.get(tp) else {
                 return Err(Self::error(
@@ -871,6 +890,19 @@ impl<'a> Mono<'a> {
                 for a in &b.args {
                     concrete_args.push(self.concretize(a, subst, context_crate)?);
                 }
+                let key = (
+                    self.canonical_iface_name(&b.iface, context_crate),
+                    concrete_args.iter().map(|a| self.normalize(a)).collect(),
+                    self.normalize(concrete),
+                );
+                match self.proven_bounds.get(&key) {
+                    Some(Some(levels)) if depth + levels <= MAX_DEPTH => {
+                        nested = nested.max(*levels);
+                        continue;
+                    }
+                    Some(_) => return Err(Self::bound_recursion(span)),
+                    None => {}
+                }
                 let Some((imp, imp_subst)) =
                     self.find_iface_impl(&b.iface, &concrete_args, concrete, context_crate)
                 else {
@@ -894,10 +926,20 @@ impl<'a> Mono<'a> {
                 };
                 let imp_bounds = imp.type_bounds.clone();
                 let imp_crate = imp.crate_name.clone();
-                self.check_type_bounds_depth(&imp_bounds, &imp_subst, &imp_crate, span, depth + 1)?;
+                self.proven_bounds.insert(key.clone(), None);
+                match self.bound_levels(&imp_bounds, &imp_subst, &imp_crate, span, depth + 1) {
+                    Ok(levels) => {
+                        self.proven_bounds.insert(key, Some(levels));
+                        nested = nested.max(levels);
+                    }
+                    Err(e) => {
+                        self.proven_bounds.remove(&key);
+                        return Err(e);
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(nested + 1)
     }
 
     fn subst_type_pure(ty: &Type, subst: &Subst) -> Type {
@@ -1139,7 +1181,11 @@ impl<'a> Mono<'a> {
                 Some(i) => self.nominal(i, d.type_name.clone()),
                 None => Type::Struct(d.type_name.clone()),
             };
-            drops.insert(slot, self.drop_decl(d, self_ty)?);
+            let self_slot = Slot {
+                ty: Some(self_ty),
+                template: None,
+            };
+            drops.insert(slot, self.drop_decl(d, self_slot)?);
         }
 
         let mut refs = Refs::default();

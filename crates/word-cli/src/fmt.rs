@@ -4,8 +4,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
-use word_parse::{lexer, parser};
+use word_parse::lexer::TokenKind;
+use word_parse::parser::Parser;
 
+use crate::scan::{Piece, Scan};
 use crate::source;
 
 pub fn cmd_fmt(args: &[String]) {
@@ -60,8 +62,7 @@ pub fn cmd_fmt(args: &[String]) {
                 eprintln!("would reformat {}", file.display());
                 unformatted += 1;
             } else {
-                let tmp = file.with_extension("word.fmt.tmp");
-                if let Err(e) = write_new(&tmp, &formatted).and_then(|()| fs::rename(&tmp, file)) {
+                if let Err(e) = replace(file, &formatted) {
                     eprintln!("wordc fmt: failed to write {}: {}", file.display(), e);
                     failed += 1;
                 }
@@ -77,13 +78,24 @@ pub fn cmd_fmt(args: &[String]) {
     }
 }
 
-fn write_new(path: &Path, content: &str) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
-    let written = file.write_all(content.as_bytes());
-    if written.is_err() {
-        let _ = fs::remove_file(path);
+fn replace(path: &Path, content: &str) -> io::Result<()> {
+    let target = fs::canonicalize(path)?;
+    let meta = fs::metadata(&target)?;
+    if !meta.is_file() {
+        return Err(io::Error::other("not a regular file; use `--check` to only inspect it"));
     }
-    written
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".fmt.tmp");
+    let tmp = target.with_file_name(name);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let done = file
+        .write_all(content.as_bytes())
+        .and_then(|()| fs::set_permissions(&tmp, meta.permissions()))
+        .and_then(|()| fs::rename(&tmp, &target));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
 }
 
 #[derive(Default)]
@@ -102,14 +114,8 @@ impl Walk {
     fn argument(&mut self, path: &Path) {
         match fs::metadata(path) {
             Ok(meta) if meta.is_dir() => self.directory(path),
-            Ok(_) => self.file(path),
+            Ok(_) => self.files.push(path.to_path_buf()),
             Err(e) => self.report(path, &e),
-        }
-    }
-
-    fn file(&mut self, path: &Path) {
-        if path.extension().and_then(|e| e.to_str()) == Some("word") {
-            self.files.push(path.to_path_buf());
         }
     }
 
@@ -133,7 +139,9 @@ impl Walk {
             }
             match fs::symlink_metadata(&child) {
                 Ok(meta) if meta.is_dir() => self.directory(&child),
-                Ok(meta) if meta.is_file() => self.file(&child),
+                Ok(meta) if meta.is_file() && child.extension().is_some_and(|e| e == "word") => {
+                    self.files.push(child);
+                }
                 Ok(_) => {}
                 Err(e) => self.report(&child, &e),
             }
@@ -142,212 +150,84 @@ impl Walk {
 }
 
 pub fn format_source(src: &str) -> Result<String, String> {
-    let tokens = lexer::tokenize(src)?;
-    let _ = parser::Parser::new(tokens).parse_program_raw()?;
-
-    let mut out = String::with_capacity(src.len() + 16);
-    let mut indent: usize = 0;
-    let mut prev_blank = false;
-    let mut in_multiline_str = false;
-
-    for raw_line in src.lines() {
-        if in_multiline_str {
-            out.push_str(raw_line.trim_end());
-            out.push('\n');
-            if count_triple_quotes(raw_line) % 2 == 1 {
-                in_multiline_str = false;
-            }
-            prev_blank = false;
-            continue;
-        }
-
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            if !out.is_empty() && !prev_blank {
-                out.push('\n');
-                prev_blank = true;
-            }
-            continue;
-        }
-        prev_blank = false;
-
-        let (code_part, comment_part) = split_line_comment(trimmed);
-        let code_trimmed = code_part.trim();
-
-        let leading_closes = code_trimmed
-            .chars()
-            .take_while(|&c| c == '}')
-            .count();
-        let line_indent = indent.saturating_sub(leading_closes);
-        let extra_contract = is_contract_continuation(code_trimmed);
-        let spaces = (line_indent + usize::from(extra_contract)) * 4;
-
-        for _ in 0..spaces {
-            out.push(' ');
-        }
-
-        if !code_trimmed.is_empty() {
-            out.push_str(&normalize_code_spacing(code_trimmed));
-            if let Some(c) = comment_part {
-                out.push(' ');
-                out.push_str(c.trim_end());
-            }
-        } else if let Some(c) = comment_part {
-            out.push_str(c.trim_end());
-        }
-        out.push('\n');
-
-        let (opens, closes, enters_multiline) = scan_braces(code_trimmed);
-        indent = indent.saturating_sub(closes) + opens;
-        if enters_multiline {
-            in_multiline_str = true;
-        }
-    }
-
-    while out.ends_with("\n\n") {
-        out.pop();
-    }
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-
-    let check_tokens = lexer::tokenize(&out)?;
-    let _ = parser::Parser::new(check_tokens).parse_program_raw()?;
+    let scan = Scan::new(src)?;
+    Parser::new(scan.tokens.clone()).parse_program_syntax()?;
+    let out = layout(src, &scan.pieces());
+    same_content(src, &scan, &out)?;
     Ok(out)
 }
 
-fn is_contract_continuation(code: &str) -> bool {
-    let first = code.split_whitespace().next().unwrap_or("");
-    matches!(first, "req" | "ens" | "inv" | "dec" | "eff")
-        && !code.starts_with("inv ") // top-level struct `inv` sits at indent 0; handled by caller indent
-        || (matches!(first, "req" | "ens" | "dec" | "eff"))
+fn same_content(src: &str, before: &Scan, out: &str) -> Result<(), String> {
+    let refuse = |detail: String| {
+        Err(format!("internal error [E_FMT_INTERNAL]: {}; nothing was written", detail))
+    };
+    let after = match Scan::new(out) {
+        Ok(after) => after,
+        Err(e) => return refuse(format!("the formatted text no longer lexes ({})", e)),
+    };
+    let (old, new) = (before.pieces(), after.pieces());
+    let changed = old
+        .iter()
+        .map(Some)
+        .chain(std::iter::repeat(None))
+        .zip(new.iter().map(Some).chain(std::iter::repeat(None)))
+        .take(old.len().max(new.len()))
+        .find(|(x, y)| match (x, y) {
+            (Some(Piece::Token(k, x)), Some(Piece::Token(l, y))) => k != l || src[x.clone()] != out[y.clone()],
+            (Some(Piece::Comment(x)), Some(Piece::Comment(y))) => src[x.clone()] != out[y.clone()],
+            _ => true,
+        });
+    let Some((x, y)) = changed else { return Ok(()) };
+    let show = |text: &str, piece: Option<&Piece>| {
+        piece.map_or("nothing".to_string(), |p| format!("`{}`", text[p.span()].escape_debug()))
+    };
+    refuse(format!("formatting would replace {} with {}", show(src, x), show(out, y)))
 }
 
-fn count_triple_quotes(line: &str) -> usize {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut n = 0;
-    while i + 2 < bytes.len() {
-        if bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-            n += 1;
-            i += 3;
-        } else {
-            i += 1;
+fn layout(src: &str, pieces: &[Piece]) -> String {
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut indent = 0usize;
+    let mut end = 0;
+    let mut rest = pieces;
+    while let Some(first) = rest.first() {
+        let breaks = src[end..first.span().start].matches('\n').count();
+        if breaks > 1 && !out.is_empty() {
+            out.push('\n');
         }
-    }
-    n
-}
-
-fn split_line_comment(line: &str) -> (&str, Option<&str>) {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    while i < bytes.len() {
-        if in_str {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            return (&line[..i], Some(&line[i..]));
-        }
-        i += 1;
-    }
-    (line, None)
-}
-
-fn scan_braces(code: &str) -> (usize, usize, bool) {
-    let bytes = code.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut opens = 0usize;
-    let mut closes = 0usize;
-    let mut triple_quotes = 0usize;
-    while i < bytes.len() {
-        if !in_str && i + 2 < bytes.len() && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-            triple_quotes += 1;
-            i += 3;
-            continue;
-        }
-        if in_str {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'"' => in_str = true,
-            b'{' => opens += 1,
-            b'}' => {
-                if opens > 0 {
-                    opens -= 1;
-                } else {
-                    closes += 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    (opens, closes, triple_quotes % 2 == 1)
-}
-
-fn normalize_code_spacing(code: &str) -> String {
-    let bytes = code.as_bytes();
-    let mut out = String::with_capacity(code.len());
-    let mut i = 0;
-    let mut in_str = false;
-    let mut prev_space = false;
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if in_str {
-            out.push(ch);
-            if ch == '\\' && i + 1 < bytes.len() {
-                i += 1;
-                out.push(bytes[i] as char);
-            } else if ch == '"' {
-                in_str = false;
-            }
-            prev_space = false;
-            i += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_str = true;
-            out.push(ch);
-            prev_space = false;
-            i += 1;
-            continue;
-        }
-        if ch == ' ' || ch == '\t' {
-            if !prev_space {
+        let len = 1 + rest
+            .windows(2)
+            .take_while(|pair| !src[pair[0].span().end..pair[1].span().start].contains('\n'))
+            .count();
+        let (line, following) = rest.split_at(len);
+        let is_close = |piece: &&Piece| matches!(piece, Piece::Token(TokenKind::RBrace, _));
+        let clause = matches!(
+            first,
+            Piece::Token(TokenKind::Req | TokenKind::Ens | TokenKind::Dec | TokenKind::Eff, _)
+        );
+        let level = indent.saturating_sub(line.iter().take_while(is_close).count()) + usize::from(clause);
+        out.push_str(&"    ".repeat(level));
+        end = first.span().start;
+        let (mut opens, mut closes) = (0usize, 0usize);
+        for piece in line {
+            let span = piece.span();
+            let spaced = matches!(piece, Piece::Comment(_)) && span.start != first.span().start;
+            if spaced || span.start > end {
                 out.push(' ');
-                prev_space = true;
             }
-            i += 1;
-            continue;
+            out.push_str(&src[span.clone()]);
+            end = span.end;
+            match piece {
+                Piece::Token(TokenKind::LBrace, _) => opens += 1,
+                Piece::Token(TokenKind::RBrace, _) if opens > 0 => opens -= 1,
+                Piece::Token(TokenKind::RBrace, _) => closes += 1,
+                _ => {}
+            }
         }
-        out.push(ch);
-        prev_space = false;
-        i += 1;
+        out.push('\n');
+        indent = indent.saturating_sub(closes) + opens;
+        rest = following;
     }
-    out.trim_end().to_string()
+    out
 }
 
 #[cfg(test)]

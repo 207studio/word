@@ -65,6 +65,7 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
     let (program, source_map) = load_program_with_imports(req.file).map_err(|e| match e {
         LoadError::Parse(m) => Failure::Parse(m),
         LoadError::Io(m) => Failure::Io(m),
+        LoadError::Pkg(e) => Failure::Pkg(*e),
     })?;
     let parse_us = t_parse.elapsed().as_micros();
 

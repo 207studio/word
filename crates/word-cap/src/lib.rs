@@ -1,5 +1,7 @@
+mod drops;
 pub mod items;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
 
@@ -216,6 +218,12 @@ pub fn intrinsic_required_effects(callee: &str) -> &'static [&'static str] {
     }
 }
 
+#[derive(Default)]
+struct DefaultQueue<'a> {
+    seen: BTreeSet<(&'a str, &'a str)>,
+    pending: Vec<&'a Expr>,
+}
+
 struct CapCollectCtx<'a> {
     fn_crate: &'a str,
     fn_declares_raw_mem: bool,
@@ -226,6 +234,7 @@ struct CapCollectCtx<'a> {
     enum_struct_variants: &'a BTreeMap<(String, String), String>,
     struct_fields: &'a BTreeMap<String, BTreeMap<String, Type>>,
     struct_defaults: &'a BTreeMap<String, Vec<(String, Expr)>>,
+    default_queue: &'a RefCell<DefaultQueue<'a>>,
     slice_vars: BTreeSet<String>,
     var_structs: BTreeMap<String, String>,
     alloc_vars: BTreeSet<String>,
@@ -483,6 +492,7 @@ fn collect_stmt_direct_calls_and_effects(
                     enum_struct_variants: ctx.enum_struct_variants,
                     struct_fields: ctx.struct_fields,
                     struct_defaults: ctx.struct_defaults,
+                    default_queue: ctx.default_queue,
                     slice_vars: base_slices.clone(),
                     var_structs: base_structs.clone(),
                     alloc_vars: base_allocs.clone(),
@@ -595,6 +605,7 @@ fn collect_stmt_direct_calls_and_effects(
                 enum_struct_variants: ctx.enum_struct_variants,
                 struct_fields: ctx.struct_fields,
                 struct_defaults: ctx.struct_defaults,
+                default_queue: ctx.default_queue,
                 slice_vars: base_slices.clone(),
                 var_structs: base_structs.clone(),
                 alloc_vars: base_allocs.clone(),
@@ -613,6 +624,7 @@ fn collect_stmt_direct_calls_and_effects(
                 enum_struct_variants: ctx.enum_struct_variants,
                 struct_fields: ctx.struct_fields,
                 struct_defaults: ctx.struct_defaults,
+                default_queue: ctx.default_queue,
                 slice_vars: base_slices,
                 var_structs: base_structs,
                 alloc_vars: base_allocs,
@@ -655,6 +667,7 @@ fn collect_stmt_direct_calls_and_effects(
                     enum_struct_variants: ctx.enum_struct_variants,
                     struct_fields: ctx.struct_fields,
                     struct_defaults: ctx.struct_defaults,
+                    default_queue: ctx.default_queue,
                     slice_vars: base_slices.clone(),
                     var_structs: base_structs.clone(),
                     alloc_vars: base_allocs.clone(),
@@ -725,62 +738,6 @@ fn collect_stmt_direct_calls_and_effects(
             collect_expr_direct_calls_and_effects(e, ctx, callees, intrinsic_effs);
         }
         StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
-    }
-}
-
-fn collect_default_expr_effects(
-    expr: &Expr,
-    ctx: &mut CapCollectCtx<'_>,
-    callees: &mut BTreeSet<String>,
-    intrinsic_effs: &mut BTreeSet<String>,
-    seen: &mut BTreeSet<(String, String)>,
-) {
-    let mut stack: Vec<&Expr> = vec![expr];
-    while let Some(cur) = stack.pop() {
-        match &cur.kind {
-            ExprKind::StructLit { name, fields, .. } => {
-                let mut provided = BTreeSet::new();
-                for (fname, v) in fields {
-                    provided.insert(fname.as_str());
-                    stack.push(v);
-                }
-                let qual = if !ctx.fn_crate.is_empty() && !name.contains("::") {
-                    Some(format!("{}::{}", ctx.fn_crate, name))
-                } else {
-                    None
-                };
-                let (key_name, defs) = if let Some(q) = qual.as_deref() {
-                    if let Some(d) = ctx.struct_defaults.get(q) {
-                        (q.to_string(), Some(d))
-                    } else {
-                        (name.clone(), ctx.struct_defaults.get(name.as_str()))
-                    }
-                } else {
-                    (name.clone(), ctx.struct_defaults.get(name.as_str()))
-                };
-                if let Some(defs) = defs {
-                    for (fname, def_expr) in defs {
-                        if !provided.contains(fname.as_str())
-                            && seen.insert((key_name.clone(), fname.clone()))
-                        {
-                            stack.push(def_expr);
-                        }
-                    }
-                }
-            }
-            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
-                stack.push(r);
-                stack.push(l);
-            }
-            ExprKind::UnOp(_, x)
-            | ExprKind::Cast(x, _)
-            | ExprKind::FieldAccess(x, _)
-            | ExprKind::ArrayRepeat(x, _)
-            | ExprKind::ArrayRepeatConst(x, _) => stack.push(x),
-            ExprKind::ArrayLit(xs) => stack.extend(xs.iter().rev()),
-            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
-            _ => collect_expr_direct_calls_and_effects(cur, ctx, callees, intrinsic_effs),
-        }
     }
 }
 
@@ -862,33 +819,14 @@ fn collect_expr_direct_calls_and_effects(
                 provided.insert(fname.as_str());
                 collect_expr_direct_calls_and_effects(v, ctx, callees, intrinsic_effs);
             }
-            let qual = if !ctx.fn_crate.is_empty() && !name.contains("::") {
-                Some(format!("{}::{}", ctx.fn_crate, name))
-            } else {
-                None
-            };
-            let (key_name, defs) = if let Some(q) = qual.as_deref() {
-                if let Some(d) = ctx.struct_defaults.get(q) {
-                    (q.to_string(), Some(d))
-                } else {
-                    (name.clone(), ctx.struct_defaults.get(name.as_str()))
-                }
-            } else {
-                (name.clone(), ctx.struct_defaults.get(name.as_str()))
-            };
-            if let Some(defs) = defs {
-                let mut seen = BTreeSet::new();
-                for (fname, def_expr) in defs {
-                    if !provided.contains(fname.as_str())
-                        && seen.insert((key_name.clone(), fname.clone()))
-                    {
-                        collect_default_expr_effects(
-                            def_expr,
-                            ctx,
-                            callees,
-                            intrinsic_effs,
-                            &mut seen,
-                        );
+            let qualified = format!("{}::{}", ctx.fn_crate, name);
+            let struct_defaults = ctx.struct_defaults;
+            let defaults = struct_defaults.get_key_value(&qualified).or_else(|| struct_defaults.get_key_value(name));
+            if let Some((key, defaults)) = defaults {
+                let mut queue = ctx.default_queue.borrow_mut();
+                for (field, value) in defaults {
+                    if !provided.contains(field.as_str()) && queue.seen.insert((key, field)) {
+                        queue.pending.push(value);
                     }
                 }
             }
@@ -913,6 +851,32 @@ fn collect_expr_direct_calls_and_effects(
         | ExprKind::IfExpr { .. }
         | ExprKind::MatchExpr { .. } => {}
     }
+}
+
+const IFACE_CALL: &str = "__iface::";
+
+fn iface_method_key(iface: &IfaceDecl, method: &str) -> String {
+    let callee = format!("{}{}::{}", IFACE_CALL, iface.name, method);
+    if iface.crate_name.is_empty() {
+        callee
+    } else {
+        format!("{}::{}", iface.crate_name, callee)
+    }
+}
+
+fn iface_method_keys(prog: &Program, caller_crate: &str, callee: &str) -> Vec<String> {
+    let Some((name, method)) = callee.strip_prefix(IFACE_CALL).and_then(|c| c.rsplit_once("::")) else {
+        return Vec::new();
+    };
+    let flat = |n: &str| n.replace("::", "__");
+    let named: Vec<&IfaceDecl> = prog
+        .ifaces
+        .iter()
+        .filter(|i| flat(&i.name) == flat(name) || flat(&format!("{}::{}", i.crate_name, i.name)) == flat(name))
+        .collect();
+    let own: Vec<&IfaceDecl> = named.iter().copied().filter(|i| i.crate_name == caller_crate).collect();
+    let chosen = if own.is_empty() { named } else { own };
+    chosen.into_iter().map(|i| iface_method_key(i, method)).collect()
 }
 
 /// Computes deterministic direct & transitive effect maps for every function in `prog`.
@@ -989,7 +953,13 @@ pub fn compute_transitive_effects(
     }
 
     let mut direct_effs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut direct_callees: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut direct_callees: BTreeMap<String, BTreeSet<(String, bool)>> = BTreeMap::new();
+    let mut instances_of: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for f in &prog.functions {
+        if let Some(origin) = &f.mono_origin {
+            instances_of.entry(origin).or_default().push(fn_canonical_key(f));
+        }
+    }
 
     for f in &prog.functions {
         let key = fn_canonical_key(f);
@@ -1004,6 +974,7 @@ pub fn compute_transitive_effects(
                 var_structs.insert(p.name.clone(), sname.clone());
             }
         }
+        let default_queue = RefCell::new(DefaultQueue::default());
         let mut ctx = CapCollectCtx {
             fn_crate: &f.crate_name,
             fn_declares_raw_mem: effs.contains("raw_mem"),
@@ -1014,6 +985,7 @@ pub fn compute_transitive_effects(
             enum_struct_variants: &enum_struct_variants,
             struct_fields: &struct_fields,
             struct_defaults: &struct_defaults,
+            default_queue: &default_queue,
             slice_vars,
             var_structs,
             alloc_vars: BTreeSet::new(),
@@ -1021,18 +993,22 @@ pub fn compute_transitive_effects(
         for s in &f.body {
             collect_stmt_direct_calls_and_effects(s, &mut ctx, &mut raw_callees, &mut effs);
         }
-        let mut resolved = BTreeSet::new();
+        loop {
+            let Some(value) = default_queue.borrow_mut().pending.pop() else { break };
+            collect_expr_direct_calls_and_effects(value, &mut ctx, &mut raw_callees, &mut effs);
+        }
+        let mut resolved: BTreeSet<(String, bool)> = BTreeSet::new();
         for c in raw_callees {
-            // Prefer same-crate callee if unqualified and present.
-            if !c.contains("::") && !f.crate_name.is_empty() {
-                let same_crate = format!("{}::{}", f.crate_name, c);
-                if name_to_key.contains_key(&same_crate) {
-                    resolved.insert(same_crate);
-                    continue;
-                }
-            }
-            if let Some(target_key) = name_to_key.get(&c) {
-                resolved.insert(target_key.clone());
+            let same_crate = format!("{}::{}", f.crate_name, c);
+            if !f.crate_name.is_empty() && !c.contains("::") && name_to_key.contains_key(&same_crate) {
+                resolved.insert((same_crate, false));
+            } else if let Some(target) = name_to_key.get(&c) {
+                resolved.insert((target.clone(), false));
+            } else if c.starts_with(IFACE_CALL) {
+                resolved.extend(iface_method_keys(prog, &f.crate_name, &c).into_iter().map(|k| (k, false)));
+            } else {
+                let instances = instances_of.get(c.as_str()).into_iter().flatten();
+                resolved.extend(instances.map(|k| (k.clone(), true)));
             }
         }
         direct_effs.insert(key.clone(), effs);
@@ -1058,17 +1034,36 @@ pub fn compute_transitive_effects(
         effects.insert(k.clone(), own);
     }
 
-    // Fixed-point propagation in deterministic BTreeMap order.
-    loop {
-        let mut changed = false;
-        for (k, callees) in &direct_callees {
+    for iface in &prog.ifaces {
+        let origin = if iface.crate_name.is_empty() { root_crate } else { &iface.crate_name };
+        for m in &iface.methods {
+            let declared = m
+                .effects
+                .iter()
+                .map(|e| (EffectSource { effect: e.clone(), origin: origin.to_string(), via_type: None }, None));
+            effects.entry(iface_method_key(iface, &m.name)).or_default().extend(declared);
+        }
+    }
+
+    let mut callers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (k, callees) in &direct_callees {
+        for (callee_key, _) in callees {
+            callers.entry(callee_key).or_default().push(k);
+        }
+    }
+    let mut current: BTreeSet<&str> = direct_callees.keys().map(String::as_str).collect();
+    let mut next: BTreeSet<&str> = BTreeSet::new();
+    while !current.is_empty() {
+        while let Some(k) = current.pop_first() {
             let caller = crate_of.get(k).copied().unwrap_or(root_crate);
             let mut additions: Vec<(EffectSource, String)> = Vec::new();
-            for callee_key in callees {
+            for (callee_key, for_template) in &direct_callees[k] {
                 let Some(callee_effects) = effects.get(callee_key) else { continue };
                 let argument = generics.dropped_argument(k, callee_key);
                 for source in callee_effects.keys() {
-                    if sealed_across(sealed, caller, &source.origin, &source.effect) {
+                    if sealed_across(sealed, caller, &source.origin, &source.effect)
+                        || (*for_template && generics.inherited(callee_key, source))
+                    {
                         continue;
                     }
                     let mut source = source.clone();
@@ -1078,20 +1073,76 @@ pub fn compute_transitive_effects(
                     additions.push((source, callee_key.clone()));
                 }
             }
-            let mine = effects.entry(k.clone()).or_default();
+            let mut changed = false;
+            let mine = effects.entry(k.to_string()).or_default();
             for (source, via) in additions {
                 mine.entry(source).or_insert_with(|| {
                     changed = true;
                     Some(via)
                 });
             }
+            if changed {
+                for caller_key in callers.get(k).into_iter().flatten().copied() {
+                    if caller_key > k {
+                        current.insert(caller_key);
+                    } else {
+                        next.insert(caller_key);
+                    }
+                }
+            }
         }
-        if !changed {
-            break;
-        }
+        std::mem::swap(&mut current, &mut next);
     }
 
     (direct_effs, effects)
+}
+
+fn charged_effects(
+    fn_key: &str,
+    fn_effects: &BTreeMap<String, FnEffects>,
+    generics: &Generics,
+) -> BTreeMap<String, Option<String>> {
+    let mut charged = BTreeMap::new();
+    for (source, via) in fn_effects.get(fn_key).into_iter().flatten() {
+        if !generics.inherited(fn_key, source) {
+            let first = charged.entry(source.effect.clone()).or_insert_with(|| via.clone());
+            if via.is_none() {
+                *first = None;
+            }
+        }
+    }
+    charged
+}
+
+pub fn fn_budget_violations(
+    f: &FnDecl,
+    crate_label: &str,
+    allowed: &BTreeSet<String>,
+    fn_effects: &BTreeMap<String, FnEffects>,
+    generics: &Generics,
+) -> Vec<EffectBudgetViolation> {
+    charged_effects(&fn_canonical_key(f), fn_effects, generics)
+        .into_iter()
+        .filter(|(effect, _)| !effect_permitted_by_budget(allowed, effect))
+        .map(|(effect, via_callee)| {
+            let action = match &via_callee {
+                Some(callee) => format!("remove call to `{}` from `{}`", callee, f.name),
+                None => format!("remove `eff {{ {} }}` from `{}`", effect, f.name),
+            };
+            let fix_hint = format!(
+                "{} or add \"{}\" to crate `{}` allowed_effects in word.toml",
+                action, effect, crate_label
+            );
+            EffectBudgetViolation {
+                crate_name: crate_label.to_string(),
+                fn_name: f.name.clone(),
+                effect,
+                via_callee,
+                span: f.span,
+                fix_hint,
+            }
+        })
+        .collect()
 }
 
 /// Audits direct & transitive effects per crate across a program and flags every capability budget violation.
@@ -1114,19 +1165,9 @@ pub fn audit_program_effects_sealed(
     let (fn_direct_effects, fn_effects) =
         compute_transitive_effects(&items.shadow, sealed, "", &items.generics);
     let mut fn_transitive_effects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut provenance: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
-    for (key, sources) in &fn_effects {
-        let effects = fn_transitive_effects.entry(key.clone()).or_default();
-        let prov = provenance.entry(key.clone()).or_default();
-        for (source, via) in sources {
-            if !items.generics.inherited(key, source) {
-                effects.insert(source.effect.clone());
-                let first = prov.entry(source.effect.clone()).or_insert_with(|| via.clone());
-                if via.is_none() {
-                    *first = None;
-                }
-            }
-        }
+    for key in fn_direct_effects.keys() {
+        let charged = charged_effects(key, &fn_effects, &items.generics);
+        fn_transitive_effects.insert(key.clone(), charged.keys().cloned().collect());
     }
     let mut crates: BTreeMap<String, CrateEffectAudit> = BTreeMap::new();
     let mut all_violations: Vec<EffectBudgetViolation> = Vec::new();
@@ -1185,32 +1226,9 @@ pub fn audit_program_effects_sealed(
         }
 
         if let Some(allowed) = budget {
-            if let Some(prov) = provenance.get(&key) {
-                for (eff, via_callee) in prov {
-                    if !effect_permitted_by_budget(allowed, eff) {
-                        let fix_hint = match via_callee {
-                            Some(callee) => format!(
-                                "remove call to `{}` from `{}` or add \"{}\" to crate `{}` allowed_effects in word.toml",
-                                callee, f.name, eff, crate_label
-                            ),
-                            None => format!(
-                                "remove `eff {{ {} }}` from `{}` or add \"{}\" to crate `{}` allowed_effects in word.toml",
-                                eff, f.name, eff, crate_label
-                            ),
-                        };
-                        let violation = EffectBudgetViolation {
-                            crate_name: crate_label.clone(),
-                            fn_name: f.name.clone(),
-                            effect: eff.clone(),
-                            via_callee: via_callee.clone(),
-                            span: f.span,
-                            fix_hint,
-                        };
-                        entry.violations.push(violation.clone());
-                        all_violations.push(violation);
-                    }
-                }
-            }
+            let found = fn_budget_violations(f, &crate_label, allowed, &fn_effects, &items.generics);
+            entry.violations.extend(found.iter().cloned());
+            all_violations.extend(found);
         }
     }
 
@@ -1232,3 +1250,6 @@ pub fn audit_program_effects_sealed(
 fn diverges(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit")
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,18 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use word_ast::ast::{
-    BinOp, Expr, ExprKind, FnDecl, MatchArm, Ownership, Stmt, StmtKind, Type, UnOp,
+    BinOp, DropDecl, Expr, ExprKind, FnDecl, MatchArm, Ownership, Stmt, StmtKind, Type, UnOp,
 };
 
-use crate::alias::{buffer_key, place_path, storage_paths, SliceAliases};
-use crate::summary::{compose_field_path, record_freed_field, resolve_callee_key, FnSummary};
+use crate::alias::{place_path, storage_paths, SliceAliases};
+use crate::memory::{mem_rule, Buffers, MemRule, MemoryFlow, MemorySource};
+use crate::provenance::{
+    add_path, blur, carries, flatten, join_atoms, join_paths, overlaps, params_of, prefixed,
+    project, under, Atom, Atoms, Paths,
+};
+use crate::summary::{record_freed_field, resolve_callee_key, FnSummary};
 use crate::types::{substitute, TypeTables};
 
-const MAX_PATH_DEPTH: usize = 16;
 const SCRUTINEE: &str = "$scrutinee";
 
 type Params = BTreeSet<usize>;
-type Paths = BTreeMap<String, Params>;
+type Places = BTreeSet<(usize, String)>;
 type Scope = Rc<BTreeMap<String, Var>>;
 
 pub(crate) struct Signatures<'a> {
@@ -29,13 +33,7 @@ pub(crate) struct FreeFacts {
     pub unreplaced: Params,
     pub param_stores: BTreeMap<(usize, String), Params>,
     pub ret_params: Params,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Origin {
-    param: usize,
-    path: String,
-    current: bool,
+    pub memory: MemoryFlow,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,15 +45,15 @@ struct Var {
     drops_on_write: bool,
     taken: bool,
     param: Option<usize>,
-    origin: Option<Origin>,
     source: Option<(usize, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 struct State {
     scopes: Vec<Scope>,
-    buffers: Paths,
-    pending: BTreeSet<(usize, String)>,
+    buffers: Buffers,
+    pending: Places,
+    freed: Places,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -64,6 +62,7 @@ struct Val {
     ty: Option<Type>,
     temp: bool,
     borrowed: bool,
+    cell: Atoms,
 }
 
 impl Val {
@@ -71,85 +70,34 @@ impl Val {
         Val { ty: Some(ty), ..Val::default() }
     }
 
-    fn all(&self) -> Params {
-        self.prov.values().flatten().copied().collect()
+    fn all(&self) -> Atoms {
+        flatten(&self.prov)
     }
 
-    fn whole(prov: Params, ty: Option<Type>) -> Self {
+    fn whole(prov: &Atoms, ty: Option<Type>) -> Self {
+        Val::holding(&blur(prov), ty)
+    }
+
+    fn holding(prov: &Atoms, ty: Option<Type>) -> Self {
         let mut out = Val { ty, ..Val::default() };
-        add_path(&mut out.prov, "", &prov);
+        add_path(&mut out.prov, "", prov);
         out
     }
 
     fn absorb(&mut self, other: &Val) {
-        for (k, v) in &other.prov {
-            add_path(&mut self.prov, k, v);
-        }
-    }
-}
-
-fn add_path(paths: &mut Paths, key: &str, set: &Params) {
-    if !set.is_empty() {
-        paths.entry(key.to_string()).or_default().extend(set.iter().copied());
-    }
-}
-
-fn under<'a>(key: &'a str, base: &str) -> Option<&'a str> {
-    if base.is_empty() {
-        return Some(key);
-    }
-    let rest = key.strip_prefix(base)?;
-    if rest.is_empty() {
-        Some(rest)
-    } else {
-        rest.strip_prefix('.')
-    }
-}
-
-fn overlaps(a: &str, b: &str) -> bool {
-    under(a, b).is_some() || under(b, a).is_some()
-}
-
-fn project(paths: &Paths, rel: &str) -> Paths {
-    let mut out = Paths::new();
-    for (k, v) in paths {
-        if under(rel, k).is_some() {
-            add_path(&mut out, "", v);
-        } else if let Some(rest) = under(k, rel) {
-            add_path(&mut out, rest, v);
-        }
-    }
-    out
-}
-
-fn prefixed(base: &str, rel: &str) -> String {
-    let joined = compose_field_path(base, &[], rel);
-    match joined.match_indices('.').nth(MAX_PATH_DEPTH) {
-        Some((i, _)) => joined[..i].to_string(),
-        None => joined,
+        join_paths(&mut self.prov, &other.prov);
+        join_atoms(&mut self.cell, other.cell.iter().cloned());
     }
 }
 
 fn join_var(a: &mut Var, b: &Var) {
-    for (k, v) in &b.prov {
-        add_path(&mut a.prov, k, v);
-    }
+    join_paths(&mut a.prov, &b.prov);
     if a.ty != b.ty {
         a.ty = None;
     }
     a.owned |= b.owned;
     a.drops_on_write |= b.drops_on_write;
     a.taken &= b.taken;
-    a.origin = match (a.origin.take(), &b.origin) {
-        (Some(x), Some(y)) => {
-            if (y.param, &y.path, y.current) > (x.param, &x.path, x.current) {
-                Some(y.clone())
-            } else {
-                Some(x)
-            }
-        }
-        (x, y) => x.or_else(|| y.clone()),
-    };
 }
 
 fn join(a: &mut State, b: &State) {
@@ -167,10 +115,9 @@ fn join(a: &mut State, b: &State) {
             }
         }
     }
-    for (k, v) in &b.buffers {
-        add_path(&mut a.buffers, k, v);
-    }
+    a.buffers.join(&b.buffers);
     a.pending.extend(b.pending.iter().cloned());
+    a.freed.extend(b.freed.iter().cloned());
 }
 
 fn has_type_param(ty: &Type) -> bool {
@@ -197,6 +144,11 @@ struct Scan<'a> {
     loops: Vec<Loop>,
     loop_cache: HashMap<*const Stmt, (usize, State, State, Vec<State>)>,
     aliases: SliceAliases,
+    sites: HashMap<*const Expr, usize>,
+    looped_sites: BTreeSet<usize>,
+    looping: usize,
+    inout: Params,
+    drop_memory: HashMap<Type, bool>,
     facts: FreeFacts,
 }
 
@@ -206,38 +158,76 @@ pub(crate) fn scan_param_frees<'a>(
     sigs: &'a Signatures<'a>,
     summaries: &'a BTreeMap<String, FnSummary>,
 ) -> FreeFacts {
+    let params = f.params.iter().map(|p| (p.name.as_str(), p.ownership, p.ty.clone()));
+    scan_body(params, &f.body, &f.crate_name, types, sigs, summaries)
+}
+
+pub(crate) fn drop_frees_memory<'a>(
+    d: &'a DropDecl,
+    types: &'a TypeTables,
+    sigs: &'a Signatures<'a>,
+    summaries: &'a BTreeMap<String, FnSummary>,
+) -> bool {
+    let ty = if d.type_params.is_empty() {
+        Type::Struct(d.type_name.clone())
+    } else {
+        Type::Generic {
+            name: d.type_name.clone(),
+            args: d.type_params.iter().cloned().map(Type::TypeParam).collect(),
+        }
+    };
+    let own = [(d.self_name.as_str(), Ownership::Inout, ty)];
+    let facts = scan_body(own.into_iter(), &d.body, &d.crate_name, types, sigs, summaries);
+    facts.memory.frees.contains(&0)
+}
+
+fn scan_body<'a>(
+    declared: impl Iterator<Item = (&'a str, Ownership, Type)>,
+    body: &'a [Stmt],
+    crate_name: &'a str,
+    types: &'a TypeTables,
+    sigs: &'a Signatures<'a>,
+    summaries: &'a BTreeMap<String, FnSummary>,
+) -> FreeFacts {
     let mut scan = Scan {
         types,
         sigs,
         summaries,
-        crate_name: &f.crate_name,
+        crate_name,
         state: State::default(),
         live: true,
         loops: Vec::new(),
         loop_cache: HashMap::new(),
         aliases: SliceAliases::default(),
+        sites: HashMap::new(),
+        looped_sites: BTreeSet::new(),
+        looping: 0,
+        inout: Params::new(),
+        drop_memory: HashMap::new(),
         facts: FreeFacts::default(),
     };
     let mut params = BTreeMap::new();
-    for (i, p) in f.params.iter().enumerate() {
-        let owned = !matches!(p.ownership, Ownership::View | Ownership::Inout);
+    for (i, (name, ownership, ty)) in declared.enumerate() {
+        let owned = !matches!(ownership, Ownership::View | Ownership::Inout);
+        if ownership == Ownership::Inout {
+            scan.inout.insert(i);
+        }
         params.insert(
-            p.name.clone(),
+            name.to_string(),
             Var {
-                prov: Paths::from([(String::new(), Params::from([i]))]),
-                ty: Some(p.ty.clone()),
+                prov: Paths::from([(String::new(), Atoms::from([Atom::param(i)]))]),
+                ty: Some(ty),
                 owned,
                 owns_on_write: owned,
-                drops_on_write: p.ownership != Ownership::View,
+                drops_on_write: ownership != Ownership::View,
                 taken: false,
                 param: Some(i),
-                origin: None,
                 source: None,
             },
         );
     }
     scan.state.scopes.push(Rc::new(params));
-    scan.stmts(&f.body);
+    scan.stmts(body);
     if scan.live {
         scan.exit_function();
     }
@@ -254,27 +244,20 @@ impl<'a> Scan<'a> {
         Rc::make_mut(scope).get_mut(name)
     }
 
-    fn lookup(&self, path: &str) -> Paths {
+    fn lookup_all(&self, path: &str) -> Atoms {
         let (root, rel) = path.split_once('.').unwrap_or((path, ""));
-        if root.starts_with('*') {
-            return project(&self.state.buffers, path);
-        }
-        self.var(root).map(|v| project(&v.prov, rel)).unwrap_or_default()
+        self.var(root).map(|v| flatten(&project(&v.prov, rel))).unwrap_or_default()
     }
 
-    fn lookup_all(&self, path: &str) -> Params {
-        self.lookup(path).into_values().flatten().collect()
-    }
-
-    fn store(&mut self, path: &str, set: &Params) {
+    fn store(&mut self, path: &str, set: &Atoms) {
         if set.is_empty() {
             return;
         }
-        for target in self.aliases.closure(path) {
-            if target.starts_with('*') {
-                add_path(&mut self.state.buffers, &target, set);
-                continue;
-            }
+        let Some(targets) = self.aliases.closure(path) else {
+            self.store_everywhere(set);
+            return;
+        };
+        for target in targets {
             let (root, rel) = target.split_once('.').unwrap_or((&target, ""));
             let rel = prefixed("", rel);
             let Some(var) = self.var_mut(root) else {
@@ -282,38 +265,185 @@ impl<'a> Scan<'a> {
             };
             add_path(&mut var.prov, &rel, set);
             if let Some(pi) = var.param {
-                self.param_store(pi, &rel, set);
+                self.store_into_param(pi, &rel, set);
             }
         }
     }
 
-    fn param_store(&mut self, pi: usize, rel: &str, set: &Params) {
-        for &src in set {
-            if src != pi {
-                self.facts
-                    .param_stores
-                    .entry((pi, rel.to_string()))
-                    .or_default()
-                    .insert(src);
+    fn store_everywhere(&mut self, set: &Atoms) {
+        let set = blur(set);
+        let mut params = Vec::new();
+        for scope in &mut self.state.scopes {
+            for var in Rc::make_mut(scope).values_mut() {
+                add_path(&mut var.prov, "", &set);
+                params.extend(var.param);
             }
         }
+        for pi in params {
+            self.store_into_param(pi, "", &set);
+        }
+        self.state.buffers.store_everywhere(&set);
+    }
+
+    fn store_into_param(&mut self, pi: usize, rel: &str, set: &Atoms) {
+        self.param_store(pi, rel, set);
+        if set.iter().any(|a| self.dangling(a, pi, rel)) {
+            self.state.pending.insert((pi, rel.to_string()));
+        }
+    }
+
+    fn param_store(&mut self, pi: usize, rel: &str, set: &Atoms) {
+        for atom in set {
+            match atom {
+                Atom::Param { param, .. } if *param != pi => {
+                    self.facts
+                        .param_stores
+                        .entry((pi, rel.to_string()))
+                        .or_default()
+                        .insert(*param);
+                }
+                Atom::Memory(src) if *src != pi => {
+                    self.facts
+                        .memory
+                        .loads
+                        .entry((pi, rel.to_string()))
+                        .or_default()
+                        .insert(*src);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn dangling(&self, atom: &Atom, target: usize, rel: &str) -> bool {
+        let Atom::Param { param, path, current, .. } = atom else {
+            return false;
+        };
+        let hit = |places: &Places| {
+            places.iter().any(|(p, f)| {
+                p == param
+                    && (under(path, f).is_some()
+                        || (*param == target && overlaps(path, f) && overlaps(rel, f)))
+            })
+        };
+        if path.is_empty() {
+            hit(&self.state.pending) || hit(&self.state.freed)
+        } else if *current {
+            hit(&self.state.pending)
+        } else {
+            hit(&self.state.freed)
+        }
+    }
+
+    fn site(&mut self, e: &Expr) -> Atom {
+        let next = self.sites.len();
+        let id = *self.sites.entry(e as *const Expr).or_insert(next);
+        if self.looping > 0 {
+            self.looped_sites.insert(id);
+        }
+        Atom::Site { id, exact: true }
+    }
+
+    fn slot(&self, atom: &Atom, offset: Option<i64>) -> Option<i64> {
+        match atom {
+            Atom::Site { exact: true, .. } => offset,
+            Atom::Param { param, path, exact: true, .. }
+                if path.is_empty() && !self.inout.contains(param) =>
+            {
+                offset
+            }
+            _ => None,
+        }
+    }
+
+    fn mem_store(&mut self, dst: &Atoms, offset: Option<i64>, set: &Atoms) {
+        let single = match dst.iter().next() {
+            Some(Atom::Site { id, exact: true }) if dst.len() == 1 => !self.looped_sites.contains(id),
+            _ => false,
+        };
+        if single {
+            if let (Some(atom), Some(offset)) = (dst.iter().next(), offset) {
+                self.state.buffers.clear(atom, offset);
+            }
+        }
+        if set.is_empty() {
+            return;
+        }
+        let mut named = false;
+        for atom in dst {
+            let slot = self.slot(atom, offset);
+            named |= self.state.buffers.store(atom, slot, set);
+            if let Atom::Param { param, .. } | Atom::Memory(param) = atom {
+                self.facts.memory.store(*param, set);
+            }
+        }
+        if !named {
+            self.state.buffers.store_unnamed(set);
+        }
+    }
+
+    fn mem_load(&self, src: &Atoms, offset: Option<i64>) -> Atoms {
+        let mut out = Atoms::new();
+        let mut named = false;
+        for atom in src {
+            named |= self.state.buffers.load(atom, self.slot(atom, offset), &mut out);
+        }
+        if named {
+            self.state.buffers.load_unnamed(&mut out);
+        } else {
+            self.state.buffers.load_everything(&mut out);
+        }
+        out
+    }
+
+    fn reach(&self, from: &Atoms) -> Atoms {
+        self.state.buffers.reach(self.mem_load(from, None))
     }
 
     fn may_drop(&self, ty: Option<&Type>) -> bool {
         self.types.may_drop(ty, self.crate_name)
     }
 
-    fn free_whole(&mut self, set: &Params) {
-        for &pi in set {
-            record_freed_field(&mut self.facts.frees_fields, pi, None);
+    fn free_whole(&mut self, set: &Atoms) {
+        for atom in set {
+            match atom {
+                Atom::Param { param, .. } => {
+                    record_freed_field(&mut self.facts.frees_fields, *param, None);
+                    self.facts.unreplaced.insert(*param);
+                    self.facts.frees.insert(*param);
+                }
+                Atom::Memory(param) => {
+                    self.facts.memory.frees.insert(*param);
+                }
+                Atom::Site { .. } | Atom::Saturated => {}
+            }
         }
-        self.facts.unreplaced.extend(set.iter().copied());
-        self.facts.frees.extend(set.iter().copied());
     }
 
-    fn discard(&mut self, set: &Params, ty: Option<&Type>) {
-        if !set.is_empty() && self.may_drop(ty) {
-            self.free_whole(set);
+    fn drop_frees_memory(&mut self, ty: Option<&Type>) -> bool {
+        let Some(ty) = ty.filter(|t| **t != Type::Infer) else {
+            return true;
+        };
+        if let Some(&hit) = self.drop_memory.get(ty) {
+            return hit;
+        }
+        let mut nodes = BTreeSet::new();
+        self.types
+            .collect_drop_nodes(ty, self.crate_name, &mut Default::default(), &mut nodes);
+        let hit = nodes
+            .iter()
+            .any(|n| self.summaries.get(n).is_some_and(|s| s.memory.frees.contains(&0)));
+        self.drop_memory.insert(ty.clone(), hit);
+        hit
+    }
+
+    fn discard(&mut self, set: &Atoms, ty: Option<&Type>) {
+        if set.is_empty() || !self.may_drop(ty) {
+            return;
+        }
+        self.free_whole(set);
+        if self.drop_frees_memory(ty) {
+            self.free_whole(&self.reach(set));
         }
     }
 
@@ -325,8 +455,7 @@ impl<'a> Scan<'a> {
 
     fn drop_var(&mut self, var: &Var) {
         if var.owned {
-            let all: Params = var.prov.values().flatten().copied().collect();
-            self.discard(&all, var.ty.as_ref());
+            self.discard(&flatten(&var.prov), var.ty.as_ref());
         }
     }
 
@@ -352,8 +481,30 @@ impl<'a> Scan<'a> {
         for var in &owned {
             self.drop_var(var);
         }
-        let pending: Vec<usize> = self.state.pending.iter().map(|p| p.0).collect();
-        self.facts.unreplaced.extend(pending);
+        self.facts.unreplaced.extend(self.state.pending.iter().map(|p| p.0));
+        self.publish_param_memory();
+    }
+
+    fn publish_param_memory(&mut self) {
+        if self.state.buffers.is_empty() {
+            return;
+        }
+        let Some(params) = self.state.scopes.first().cloned() else {
+            return;
+        };
+        for var in params.values() {
+            let Some(pi) = var.param else {
+                continue;
+            };
+            let by_value = !self.inout.contains(&pi) && var.ty.as_ref().is_some_and(Type::is_numeric);
+            let roots = if by_value {
+                Atoms::from([Atom::param(pi)])
+            } else {
+                flatten(&var.prov)
+            };
+            let held = self.reach(&roots);
+            self.facts.memory.store(pi, &held);
+        }
     }
 
     fn take(&mut self, name: &str) {
@@ -418,118 +569,128 @@ impl<'a> Scan<'a> {
         self.aliases.bind(target, value, shares, &returned);
     }
 
-    fn origin_of(&self, e: &Expr) -> Option<Origin> {
-        let path = place_path(e)?;
-        let (root, rel) = path.split_once('.').unwrap_or((&path, ""));
-        let var = self.var(root)?;
-        match (var.param, &var.origin) {
-            (Some(pi), _) if !rel.is_empty() => Some(Origin {
-                param: pi,
-                path: rel.to_string(),
-                current: true,
-            }),
-            (_, Some(o)) => Some(Origin {
-                param: o.param,
-                path: prefixed(&o.path, rel),
-                current: o.current,
-            }),
-            _ => None,
-        }
-    }
-
-    fn carries(&self, e: &Expr, rel: &str, pi: usize, path: &str) -> bool {
-        match &e.kind {
-            ExprKind::StructLit { fields, .. } => {
-                let (head, rest) = rel.split_once('.').unwrap_or((rel, ""));
-                fields
-                    .iter()
-                    .filter(|(f, _)| head.is_empty() || f == head)
-                    .any(|(_, v)| self.carries(v, rest, pi, path))
-            }
-            ExprKind::EnumVariant { payload: Some(p), .. } => self.carries(p, "", pi, path),
-            ExprKind::ArrayLit(xs) => xs.iter().any(|x| self.carries(x, "", pi, path)),
-            ExprKind::Var(_) | ExprKind::FieldAccess(..) => {
-                if let Some(o) = self.origin_of(e) {
-                    o.param == pi && overlaps(&o.path, path)
-                } else {
-                    match &e.kind {
-                        ExprKind::Var(v) => self.var(v).is_some_and(|v| v.param == Some(pi)),
-                        ExprKind::FieldAccess(b, _) => self.carries(b, rel, pi, path),
-                        _ => false,
-                    }
-                }
-            }
-            ExprKind::BinOp(_, l, r) => self.carries(l, rel, pi, path) || self.carries(r, rel, pi, path),
-            ExprKind::UnOp(_, x) | ExprKind::Cast(x, _) | ExprKind::Try(x) => self.carries(x, rel, pi, path),
-            ExprKind::Call { callee, args, .. } => {
-                let returned = self.returned();
-                returned(callee)
-                    .into_iter()
-                    .filter_map(|i| args.get(i))
-                    .any(|a| self.carries(a, rel, pi, path))
-            }
-            ExprKind::IfExpr { then_body, else_body, .. } => [then_body, else_body]
-                .into_iter()
-                .any(|b| matches!(b.last(), Some(Stmt { kind: StmtKind::Expr(v), .. }) if self.carries(v, rel, pi, path))),
-            ExprKind::MatchExpr { arms, .. } => arms.iter().any(
-                |a| matches!(a.body.last(), Some(Stmt { kind: StmtKind::Expr(v), .. }) if self.carries(v, rel, pi, path)),
-            ),
-            _ => false,
-        }
-    }
-
     fn detach(&mut self, pi: usize, path: &str) {
-        let stale = |o: &Origin| o.current && o.param == pi && under(&o.path, path).is_some();
+        let stale = |a: &Atom| {
+            matches!(a, Atom::Param { param, path: q, current: true, .. } if *param == pi && under(q, path).is_some())
+        };
+        let age = |set: &mut Atoms| {
+            if set.iter().any(stale) {
+                *set = std::mem::take(set)
+                    .into_iter()
+                    .map(|a| match a {
+                        Atom::Param { param, path, exact, .. } if stale(&a) => {
+                            Atom::Param { param, path, exact, current: false }
+                        }
+                        other => other,
+                    })
+                    .collect();
+            }
+        };
         for scope in &mut self.state.scopes {
-            if !scope.values().any(|v| v.origin.as_ref().is_some_and(stale)) {
+            if !scope.values().any(|v| v.prov.values().flatten().any(stale)) {
                 continue;
             }
             for var in Rc::make_mut(scope).values_mut() {
-                if let Some(o) = &mut var.origin {
-                    if stale(o) {
-                        o.current = false;
-                    }
+                let identity = var.param.map(Atom::param);
+                let held = var.prov.get("").zip(identity).filter(|(set, id)| set.contains(id));
+                let kept = held.map(|(_, id)| id);
+                var.prov.values_mut().for_each(age);
+                if let (Some(set), Some(id)) = (var.prov.get_mut(""), kept) {
+                    join_atoms(set, [id]);
                 }
             }
         }
+        self.state.buffers.for_each(age);
     }
 
-    fn replaced_in_place(&mut self, pi: usize, rel: &str, value: &Expr) {
+    fn replaced_in_place(&mut self, pi: usize, rel: &str, val: &Val) {
         let replaced: Vec<(usize, String)> = self
             .state
             .pending
             .iter()
             .filter(|(i, f)| {
-                *i == pi && under(f, rel).is_some_and(|rest| !self.carries(value, rest, pi, f))
+                *i == pi && under(f, rel).is_some_and(|rest| !carries(&project(&val.prov, rest), pi, f))
             })
             .cloned()
             .collect();
-        for entry in &replaced {
-            self.state.pending.remove(entry);
+        for entry in replaced {
+            self.state.pending.remove(&entry);
+            self.detach(pi, &entry.1);
+            self.state.freed.insert(entry);
         }
-        if !self.carries(value, "", pi, rel) || !replaced.is_empty() {
+        if !carries(&val.prov, pi, rel) {
             self.detach(pi, rel);
         }
     }
 
-    fn overwrite_free(&mut self, old: &Params, ty: Option<&Type>, root: Option<usize>, field: &str) {
-        if old.is_empty() || !self.may_drop(ty) {
-            return;
-        }
-        for &pi in old {
-            if root == Some(pi) {
-                record_freed_field(&mut self.facts.frees_fields, pi, Some(field.to_string()));
-            } else {
-                record_freed_field(&mut self.facts.frees_fields, pi, None);
-                self.facts.unreplaced.insert(pi);
+    fn refine(&self, prov: &mut Paths, ty: Option<&Type>, rel: &str) {
+        let mut ty = ty.cloned();
+        let mut at = String::new();
+        for seg in rel.split('.').filter(|s| !s.is_empty()) {
+            let Some(cur) = ty else {
+                return;
+            };
+            let names = self.types.field_names(&cur, self.crate_name);
+            if !names.iter().any(|n| n == seg) {
+                return;
             }
+            match prov.get(&at) {
+                Some(set) if set.contains(&Atom::Saturated) => return,
+                Some(_) => {
+                    let held = Paths::from([(String::new(), prov.remove(&at).unwrap_or_default())]);
+                    for name in &names {
+                        for set in project(&held, name).values() {
+                            add_path(prov, &prefixed(&at, name), set);
+                        }
+                    }
+                }
+                None => {}
+            }
+            ty = self.types.field_ty(&cur, seg, self.crate_name);
+            at = prefixed(&at, seg);
         }
-        self.facts.frees.extend(old.iter().copied());
+    }
+
+    fn vacate(&mut self, name: &str, rel: &str) {
+        let Some(var) = self.var(name) else {
+            return;
+        };
+        let (param, ty) = (var.param, var.ty.clone());
+        let mut prov = var.prov.clone();
+        if param.is_none() {
+            self.refine(&mut prov, ty.as_ref(), rel);
+        }
+        prov.retain(|k, _| under(k, rel).is_none());
+        if let Some(pi) = param.filter(|pi| rel.is_empty() && self.inout.contains(pi)) {
+            add_path(&mut prov, "", &Atoms::from([Atom::param(pi)]));
+        }
+        if let Some(var) = self.var_mut(name) {
+            var.prov = prov;
+        }
+    }
+
+    fn overwrite_free(&mut self, old: &Atoms, ty: Option<&Type>, root: Option<usize>, field: &str) -> bool {
+        if old.is_empty() || !self.may_drop(ty) {
+            return false;
+        }
+        let (own, other): (Atoms, Atoms) = old
+            .iter()
+            .cloned()
+            .partition(|a| matches!(a, Atom::Param { param, .. } if root == Some(*param)));
+        self.free_whole(&other);
+        if self.drop_frees_memory(ty) {
+            self.free_whole(&self.reach(old));
+        }
+        let Some(pi) = root.filter(|_| !own.is_empty()) else {
+            return false;
+        };
+        record_freed_field(&mut self.facts.frees_fields, pi, Some(field.to_string()));
+        self.facts.frees.insert(pi);
+        true
     }
 
     fn write(&mut self, name: &str, rel: &str, value: &'a Expr) {
         let root_param = self.var(name).and_then(|v| v.param);
-        let origin = self.origin_of(value);
         if let Some(var) = self.var_mut(name) {
             var.taken = false;
         }
@@ -543,7 +704,7 @@ impl<'a> Scan<'a> {
         let moved_into_itself = rel.is_empty() && var.taken;
         let drops = !moved_into_itself && var.drops_on_write && (var.owned || !var.owns_on_write);
         let root_ty = var.ty.clone();
-        let old: Params = project(&var.prov, rel).into_values().flatten().collect();
+        let old = flatten(&project(&var.prov, rel));
         let ty = if rel.is_empty() {
             root_ty
         } else {
@@ -552,20 +713,28 @@ impl<'a> Scan<'a> {
                     .try_fold(root, |t, f| self.types.field_ty(&t, f, self.crate_name))
             })
         };
-        if drops {
-            self.overwrite_free(&old, ty.as_ref(), root_param, rel);
+        if drops && self.overwrite_free(&old, ty.as_ref(), root_param, rel) {
+            self.state.pending.extend(root_param.map(|pi| (pi, prefixed(rel, ""))));
         }
         if let Some(pi) = root_param {
             self.param_store(pi, rel, &val.all());
-            self.replaced_in_place(pi, rel, value);
+            let dangling: Places = val
+                .prov
+                .iter()
+                .filter(|(k, set)| {
+                    let at = prefixed(rel, k);
+                    set.iter().any(|a| self.dangling(a, pi, &at))
+                })
+                .map(|(k, _)| (pi, prefixed(rel, k)))
+                .collect();
+            self.replaced_in_place(pi, rel, &val);
+            self.state.pending.extend(dangling);
         }
-        let target = prefixed(name, rel);
+        self.vacate(name, rel);
         if let Some(var) = self.var_mut(name) {
-            var.prov.retain(|k, _| under(k, rel).is_none());
             if rel.is_empty() {
                 var.owned = var.owns_on_write;
                 var.taken = false;
-                var.origin = origin;
                 if var.ty.is_none() {
                     var.ty = val.ty.clone();
                 }
@@ -574,10 +743,10 @@ impl<'a> Scan<'a> {
                 add_path(&mut var.prov, &prefixed(rel, k), v);
             }
         }
-        self.bind_aliases(&target, value, ty.as_ref().or(val.ty.as_ref()));
+        self.bind_aliases(&prefixed(name, rel), value, ty.as_ref().or(val.ty.as_ref()));
     }
 
-    fn declare(&mut self, name: &str, ownership: Ownership, declared: &Type, val: Val, value: Option<&Expr>, origin: Option<Origin>) {
+    fn declare(&mut self, name: &str, ownership: Ownership, declared: &Type, val: Val, value: Option<&Expr>) {
         let ty = if *declared != Type::Infer {
             Some(declared.clone())
         } else {
@@ -602,7 +771,6 @@ impl<'a> Scan<'a> {
             drops_on_write: ownership != Ownership::View,
             taken: false,
             param: None,
-            origin,
             source: None,
         };
         if let Some(scope) = self.state.scopes.last_mut() {
@@ -647,20 +815,19 @@ impl<'a> Scan<'a> {
     fn stmt(&mut self, s: &'a Stmt) {
         match &s.kind {
             StmtKind::Let { name, ownership, ty, value, .. } => {
-                let origin = self.origin_of(value);
                 let val = if matches!(ownership, Ownership::View | Ownership::Inout) {
                     self.eval(value)
                 } else {
                     self.consume(value)
                 };
                 if self.live {
-                    self.declare(name, *ownership, ty, val, Some(value), origin);
+                    self.declare(name, *ownership, ty, val, Some(value));
                 }
             }
             StmtKind::LetMatch { name, ownership, ty, scrutinee, arms, .. } => {
                 let val = self.matching(scrutinee, arms);
                 if self.live {
-                    self.declare(name, *ownership, ty, val, None, None);
+                    self.declare(name, *ownership, ty, val, None);
                     for arm in arms {
                         if let Some(Stmt { kind: StmtKind::Expr(v), .. }) = arm.body.last() {
                             self.bind_aliases(name, v, None);
@@ -684,16 +851,33 @@ impl<'a> Scan<'a> {
                     _ => None,
                 };
                 let (root, drops) = (var.param, var.drops_on_write);
-                let old: Params = var.prov.values().flatten().copied().collect();
-                if drops {
-                    self.overwrite_free(&old, elem.as_ref(), root, "");
+                let through = !matches!(var.ty, Some(Type::Array(..) | Type::NamedArray(..)));
+                let old = flatten(&var.prov);
+                if drops && self.overwrite_free(&old, elem.as_ref(), root, "") {
+                    self.facts
+                        .unreplaced
+                        .extend(root.filter(|&pi| carries(&val.prov, pi, "")));
                 }
-                self.store(array, &val.all());
+                let set = blur(&val.all());
+                self.store(array, &set);
+                if through {
+                    self.mem_store(&old, None, &set);
+                }
             }
             StmtKind::Return(value) => {
                 let val = self.consume(value);
                 if self.live {
-                    self.facts.ret_params.extend(val.all());
+                    let all = val.all();
+                    self.facts.ret_params.extend(params_of(&all));
+                    for atom in &all {
+                        if let Atom::Memory(src) = atom {
+                            self.facts.memory.returns.insert(*src);
+                        }
+                    }
+                    if !self.state.buffers.is_empty() {
+                        let held = self.reach(&all);
+                        self.facts.memory.result.extend(MemorySource::of(&held));
+                    }
                     self.exit_function();
                     self.live = false;
                 }
@@ -800,7 +984,6 @@ impl<'a> Scan<'a> {
                         drops_on_write: true,
                         taken: false,
                         param: None,
-                        origin: None,
                         source: None,
                     },
                 );
@@ -815,7 +998,7 @@ impl<'a> Scan<'a> {
                     _ => None,
                 };
                 let mut prov = Paths::new();
-                add_path(&mut prov, "", &scr.all());
+                add_path(&mut prov, "", &blur(&scr.all()));
                 scope.insert(
                     binding.clone(),
                     Var {
@@ -826,7 +1009,6 @@ impl<'a> Scan<'a> {
                         drops_on_write: false,
                         taken: false,
                         param: None,
-                        origin: None,
                         source,
                     },
                 );
@@ -863,6 +1045,7 @@ impl<'a> Scan<'a> {
             }
             entry = grown;
         }
+        self.looping += 1;
         loop {
             let links = self.aliases.len();
             self.state = entry.clone();
@@ -884,6 +1067,7 @@ impl<'a> Scan<'a> {
             if next == entry && links == self.aliases.len() {
                 self.loop_cache
                     .insert(key, (links, entry, exit.clone(), breaks.clone()));
+                self.looping -= 1;
                 self.finish_loop(exit, breaks);
                 return;
             }
@@ -913,8 +1097,8 @@ impl<'a> Scan<'a> {
                 Some(var) => Val {
                     prov: var.prov.clone(),
                     ty: var.ty.clone(),
-                    temp: false,
                     borrowed: var.param.is_some() && !var.drops_on_write,
+                    ..Val::default()
                 },
                 None => Val::default(),
             },
@@ -924,8 +1108,9 @@ impl<'a> Scan<'a> {
                 Val {
                     prov: project(&b.prov, field),
                     ty: b.ty.as_ref().and_then(|t| self.types.field_ty(t, field, self.crate_name)),
-                    temp: false,
                     borrowed: b.borrowed,
+                    cell: b.cell,
+                    ..Val::default()
                 }
             }
             ExprKind::Index(base, index) => {
@@ -938,8 +1123,12 @@ impl<'a> Scan<'a> {
                     _ => None,
                 };
                 let mut set = b.all();
-                set.extend(i.all());
-                Val::whole(set, ty)
+                if !matches!(b.ty, Some(Type::Array(..) | Type::NamedArray(..))) {
+                    let held = self.mem_load(&set, None);
+                    join_atoms(&mut set, held);
+                }
+                join_atoms(&mut set, i.all());
+                Val::whole(&set, ty)
             }
             ExprKind::BinOp(..) => {
                 let mut cur = e;
@@ -954,7 +1143,7 @@ impl<'a> Scan<'a> {
                 for (op, r) in rights.into_iter().rev() {
                     let v = self.eval(r);
                     self.discard_temp(&v);
-                    set.extend(v.all());
+                    join_atoms(&mut set, v.all());
                     if matches!(
                         op,
                         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or
@@ -962,16 +1151,16 @@ impl<'a> Scan<'a> {
                         acc.ty = Some(Type::Bool);
                     }
                 }
-                Val::whole(set, acc.ty)
+                Val::whole(&set, acc.ty)
             }
             ExprKind::UnOp(op, x) => {
                 let v = self.eval(x);
                 let ty = if *op == UnOp::Not { Some(Type::Bool) } else { v.ty.clone() };
-                Val::whole(v.all(), ty)
+                Val::whole(&v.all(), ty)
             }
             ExprKind::Cast(x, ty) => {
                 let v = self.eval(x);
-                Val::whole(v.all(), Some(ty.clone()))
+                Val::whole(&v.all(), Some(ty.clone()))
             }
             ExprKind::Try(x) => {
                 let v = self.consume(x);
@@ -984,24 +1173,24 @@ impl<'a> Scan<'a> {
                     Some(Type::Generic { args, .. }) => args.first().cloned(),
                     _ => None,
                 };
-                Val { ty, temp: true, ..v }
+                Val { temp: true, ..Val::whole(&v.all(), ty) }
             }
             ExprKind::ArrayRepeat(x, n) => {
                 let v = self.consume(x);
                 let ty = v.ty.clone().map(|t| Type::Array(Box::new(t), *n));
-                Val { ty, temp: true, ..v }
+                Val { temp: true, ..Val::whole(&v.all(), ty) }
             }
             ExprKind::ArrayRepeatConst(x, n) => {
                 let v = self.consume(x);
                 let ty = v.ty.clone().map(|t| Type::NamedArray(Box::new(t), n.clone()));
-                Val { ty, temp: true, ..v }
+                Val { temp: true, ..Val::whole(&v.all(), ty) }
             }
             ExprKind::ArrayLit(xs) => {
                 let mut out = Val { temp: true, ..Val::default() };
                 let mut elem = None;
                 for (i, x) in xs.iter().enumerate() {
                     let v = self.consume(x);
-                    out.absorb(&v);
+                    add_path(&mut out.prov, "", &blur(&v.all()));
                     if i == 0 {
                         elem = v.ty;
                     }
@@ -1032,9 +1221,9 @@ impl<'a> Scan<'a> {
                 };
                 let set = match payload {
                     Some(p) => self.consume(p).all(),
-                    None => Params::new(),
+                    None => Atoms::new(),
                 };
-                Val { temp: true, ..Val::whole(set, Some(ty)) }
+                Val { temp: true, ..Val::whole(&set, Some(ty)) }
             }
             ExprKind::IfExpr { cond, then_body, else_body } => {
                 let c = self.eval(cond);
@@ -1042,15 +1231,15 @@ impl<'a> Scan<'a> {
                 self.branches(then_body, else_body)
             }
             ExprKind::MatchExpr { scrutinee, arms } => self.matching(scrutinee, arms),
-            ExprKind::Call { callee, args, type_args } => self.call(callee, args, type_args),
+            ExprKind::Call { callee, args, type_args } => self.call(e, callee, args, type_args),
             ExprKind::NewResource { .. } => Val::default(),
             ExprKind::MethodCall { receiver, method, args, type_args } => {
-                self.method(receiver, method, args, type_args)
+                self.method(e, receiver, method, args, type_args)
             }
         }
     }
 
-    fn method(&mut self, receiver: &'a Expr, method: &str, args: &'a [Expr], type_args: &'a [Type]) -> Val {
+    fn method(&mut self, site: &Expr, receiver: &'a Expr, method: &str, args: &'a [Expr], type_args: &'a [Type]) -> Val {
         let recv_ty = match &receiver.kind {
             ExprKind::Var(v) => self.var(v).and_then(|v| v.ty.clone()),
             _ => None,
@@ -1067,45 +1256,41 @@ impl<'a> Scan<'a> {
         };
         let all: Vec<&'a Expr> = std::iter::once(receiver).chain(args).collect();
         match target {
-            Some(key) => self.user_call(&key, &all, type_args),
+            Some(key) => self.user_call(site, &key, &all, type_args),
             None => {
                 let mut out = Val { temp: true, ..Val::default() };
                 for a in all {
                     let v = self.eval(a);
                     self.discard_temp(&v);
-                    out.absorb(&v);
+                    add_path(&mut out.prov, "", &blur(&v.all()));
                 }
                 out
             }
         }
     }
 
-    fn call(&mut self, callee: &str, args: &'a [Expr], type_args: &'a [Type]) -> Val {
+    fn call(&mut self, site: &Expr, callee: &str, args: &'a [Expr], type_args: &'a [Type]) -> Val {
+        if let Some(rule) = mem_rule(callee) {
+            return self.intrinsic(site, callee, rule, args, type_args);
+        }
         match callee {
-            "mem.free" => {
-                let exact = args.first().and_then(|a| self.origin_of(a));
-                let vals: Vec<Val> = args.iter().map(|a| self.eval(a)).collect();
-                if let Some(v) = vals.first() {
-                    self.explicit_free(&v.all(), exact.as_ref());
-                }
-                vals.iter().for_each(|v| self.discard_temp(v));
-                Val::scalar(Type::Unit)
-            }
-            "slice.set" => {
+            "slice.set" | "slice.store_i64" => {
                 let vals: Vec<Val> = args
                     .iter()
                     .enumerate()
                     .map(|(i, a)| if i == 2 { self.consume(a) } else { self.eval(a) })
                     .collect();
-                if let (Some(dst), Some(v)) = (args.first(), vals.get(2)) {
-                    let set = v.all();
+                if let (Some(dst), Some(ptr), Some(v)) = (args.first(), vals.first(), vals.get(2)) {
+                    let set = blur(&v.all());
+                    self.mem_store(&ptr.all(), None, &set);
                     for p in self.storage(dst) {
                         self.store(&p, &set);
                     }
                 }
                 Val::scalar(Type::Unit)
             }
-            "slice.from_array" | "slice.from_buf" | "slice.sub" | "slice.subslice" | "slice.get" => {
+            "slice.from_array" | "slice.from_buf" | "slice.sub" | "slice.subslice" | "slice.get"
+            | "slice.load_i64" | "slice.ptr" => {
                 let vals: Vec<Val> = args.iter().map(|a| self.eval(a)).collect();
                 vals.iter().skip(1).for_each(|v| self.discard_temp(v));
                 let Some(first) = vals.first() else {
@@ -1113,14 +1298,13 @@ impl<'a> Scan<'a> {
                 };
                 let mut set = first.all();
                 if let Some(a) = args.first() {
-                    let sources = if callee == "slice.from_buf" {
-                        place_path(a).map(|p| buffer_key(&p)).into_iter().collect()
-                    } else {
-                        self.storage(a)
-                    };
-                    for p in sources {
-                        set.extend(self.lookup_all(&p));
+                    for p in self.storage(a) {
+                        join_atoms(&mut set, self.lookup_all(&p));
                     }
+                }
+                if matches!(callee, "slice.get" | "slice.load_i64") {
+                    let held = self.mem_load(&set, None);
+                    join_atoms(&mut set, held);
                 }
                 let elem = match &first.ty {
                     Some(Type::Array(el, _) | Type::NamedArray(el, _) | Type::Slice(el)) => Some(el.clone()),
@@ -1128,51 +1312,152 @@ impl<'a> Scan<'a> {
                 };
                 let ty = match callee {
                     "slice.from_buf" => Some(Type::Slice(Box::new(Type::U8))),
+                    "slice.load_i64" | "slice.ptr" => Some(Type::I64),
                     "slice.get" => elem.map(|e| *e),
                     _ => elem.map(Type::Slice),
                 };
-                Val::whole(set, ty)
+                Val::whole(&set, ty)
+            }
+            "thread.spawn" => {
+                let target = match args.first().map(|a| &a.kind) {
+                    Some(ExprKind::Var(name)) => self.resolve(name),
+                    _ => None,
+                };
+                let passed: Vec<&'a Expr> = args.iter().skip(1).collect();
+                match target {
+                    Some(key) => {
+                        self.user_call(site, &key, &passed, &[]);
+                    }
+                    None => {
+                        for a in passed {
+                            let v = self.eval(a);
+                            self.discard_temp(&v);
+                        }
+                    }
+                }
+                Val { temp: true, ..Val::default() }
             }
             _ => match self.resolve(callee) {
                 Some(key) if self.summaries.contains_key(&key) => {
                     let all: Vec<&'a Expr> = args.iter().collect();
-                    self.user_call(&key, &all, type_args)
+                    self.user_call(site, &key, &all, type_args)
                 }
                 resolved => {
-                    let mut set = Params::new();
+                    let mut set = Atoms::new();
                     for a in args {
                         let v = self.eval(a);
                         self.discard_temp(&v);
-                        set.extend(v.all());
+                        join_atoms(&mut set, v.all());
                     }
-                    let ty = match callee {
-                        "mem.take" => type_args.first().cloned(),
-                        _ => resolved.and_then(|k| self.sigs.ret_tys.get(&k).cloned()),
-                    };
-                    let kept = if callee.starts_with("__iface::") { set } else { Params::new() };
-                    Val { temp: true, ..Val::whole(kept, ty) }
+                    let ty = resolved.and_then(|k| self.sigs.ret_tys.get(&k).cloned());
+                    if !callee.starts_with("__iface::") {
+                        set.clear();
+                    }
+                    Val { temp: true, ..Val::whole(&set, ty) }
                 }
             },
         }
     }
 
-    fn explicit_free(&mut self, set: &Params, exact: Option<&Origin>) {
-        for &pi in set {
-            match exact {
-                Some(o) if o.param == pi => {
-                    record_freed_field(&mut self.facts.frees_fields, pi, Some(o.path.clone()));
-                    if o.current {
-                        self.state.pending.insert((pi, o.path.clone()));
-                    }
+    fn intrinsic(
+        &mut self,
+        site: &Expr,
+        callee: &str,
+        rule: MemRule,
+        args: &'a [Expr],
+        type_args: &'a [Type],
+    ) -> Val {
+        let vals: Vec<Val> = args.iter().map(|a| self.eval(a)).collect();
+        if !self.live {
+            return Val::default();
+        }
+        let atoms = |i: usize| vals.get(i).map(Val::all).unwrap_or_default();
+        let offset = |i: usize| args.get(i).and_then(const_offset);
+        let elem = type_args.first().cloned();
+        let out = match rule {
+            MemRule::Pure => Val::scalar(Type::I64),
+            MemRule::Alloc => Val::holding(&Atoms::from([self.site(site)]), Some(Type::I64)),
+            MemRule::Free => {
+                self.explicit_free(&atoms(0));
+                Val::scalar(Type::Unit)
+            }
+            MemRule::Address => {
+                Val::whole(&atoms(0), elem.map(|t| Type::Slice(Box::new(t))))
+            }
+            MemRule::Load { word } => {
+                let set = self.mem_load(&atoms(0), offset(1).filter(|_| word));
+                let ty = if callee.starts_with("atomic.") || callee.contains(".load_") {
+                    Some(Type::I64)
+                } else {
+                    elem
+                };
+                Val { temp: true, ..Val::holding(&set, ty) }
+            }
+            MemRule::Place => {
+                let ptr = atoms(0);
+                let set = blur(&self.mem_load(&ptr, None));
+                Val { borrowed: true, cell: ptr, ..Val::holding(&set, elem) }
+            }
+            MemRule::Store { value, word } => {
+                self.mem_store(&atoms(0), offset(1).filter(|_| word), &atoms(value));
+                Val::scalar(Type::Unit)
+            }
+            MemRule::Exchange { value } => {
+                let ptr = atoms(0);
+                let held = self.mem_load(&ptr, offset(1));
+                self.mem_store(&ptr, None, &atoms(value));
+                Val::whole(&held, Some(Type::I64))
+            }
+            MemRule::Move { dst, src } => {
+                let held = self.mem_load(&atoms(src), None);
+                self.mem_store(&atoms(dst), None, &blur(&held));
+                Val::scalar(Type::Unit)
+            }
+            MemRule::Opaque => {
+                let mut all = Atoms::new();
+                for v in &vals {
+                    join_atoms(&mut all, v.all());
                 }
-                _ => {
-                    record_freed_field(&mut self.facts.frees_fields, pi, None);
-                    self.facts.unreplaced.insert(pi);
+                let held = self.reach(&all);
+                join_atoms(&mut all, held);
+                let all = blur(&all);
+                for v in &vals {
+                    self.mem_store(&blur(&v.all()), None, &all);
                 }
+                self.state.buffers.store_unnamed(&all);
+                Val { temp: true, ..Val::holding(&all, None) }
+            }
+        };
+        vals.iter().for_each(|v| self.discard_temp(v));
+        out
+    }
+
+    fn explicit_free(&mut self, set: &Atoms) {
+        for atom in set {
+            match atom {
+                Atom::Param { param, path, exact, current } => {
+                    self.free_place(*param, path, *exact && !path.is_empty(), *current);
+                    self.facts.explicit.insert(*param);
+                }
+                Atom::Memory(param) => {
+                    self.facts.memory.frees.insert(*param);
+                    self.facts.memory.explicit_frees.insert(*param);
+                }
+                Atom::Site { .. } | Atom::Saturated => {}
             }
         }
-        self.facts.frees.extend(set.iter().copied());
-        self.facts.explicit.extend(set.iter().copied());
+    }
+
+    fn free_place(&mut self, pi: usize, path: &str, precise: bool, current: bool) {
+        self.facts.frees.insert(pi);
+        record_freed_field(&mut self.facts.frees_fields, pi, precise.then(|| path.to_string()));
+        if !precise {
+            self.facts.unreplaced.insert(pi);
+        } else if current {
+            self.state.pending.insert((pi, path.to_string()));
+        } else {
+            self.state.freed.insert((pi, path.to_string()));
+        }
     }
 
     fn return_ty(&self, f: &FnDecl, vals: &[Val], type_args: &[Type]) -> Option<Type> {
@@ -1209,7 +1494,7 @@ impl<'a> Scan<'a> {
         Some(ty)
     }
 
-    fn user_call(&mut self, key: &str, args: &[&'a Expr], type_args: &[Type]) -> Val {
+    fn user_call(&mut self, site: &Expr, key: &str, args: &[&'a Expr], type_args: &[Type]) -> Val {
         let vals: Vec<Val> = args.iter().map(|a| self.eval(a)).collect();
         if !self.live {
             return Val::default();
@@ -1225,85 +1510,84 @@ impl<'a> Scan<'a> {
             return Val { ty, temp: !borrowed, borrowed, ..Val::default() };
         };
 
-        for ((dst, rel), srcs) in &csum.param_stores {
-            let set: Params = srcs
-                .iter()
-                .filter_map(|&i| vals.get(i))
-                .flat_map(Val::all)
-                .collect();
-            if let Some(dst_arg) = args.get(*dst) {
-                for p in self.storage(dst_arg) {
-                    self.store(&prefixed(&p, rel), &set);
+        for &pidx in &csum.frees_params {
+            if let (Some(arg), Some(val)) = (args.get(pidx), vals.get(pidx)) {
+                self.callee_frees(csum, pidx, arg, val);
+            }
+        }
+        for &pidx in &csum.mutates_params {
+            if let Some((root, rel)) = args.get(pidx).and_then(|a| place_path(a)).map(split_root) {
+                if let Some(var) = self.var_mut(&root) {
+                    let pointer = var.ty.as_ref().is_some_and(Type::is_numeric);
+                    for (k, set) in &mut var.prov {
+                        if overlaps(k, &rel) {
+                            *set = if pointer {
+                                blur(set)
+                            } else {
+                                std::mem::take(set).into_iter().map(shifted).collect()
+                            };
+                        }
+                    }
                 }
             }
         }
 
-        for &pidx in &csum.frees_params {
-            let (Some(arg), Some(val)) = (args.get(pidx), vals.get(pidx)) else {
+        let passed: Vec<Atoms> = vals.iter().map(Val::all).collect();
+        let entry = self.entry_memory(csum, &passed);
+        let value = |i: &usize| passed.get(*i).cloned().unwrap_or_default();
+        let held = |i: &usize| entry.get(i).cloned().unwrap_or_default();
+        let resolve = |srcs: &BTreeSet<MemorySource>| {
+            let mut out = Atoms::new();
+            for src in srcs {
+                join_atoms(
+                    &mut out,
+                    match src {
+                        MemorySource::Param(i) => value(i),
+                        MemorySource::Memory(i) => held(i),
+                    },
+                );
+            }
+            blur(&out)
+        };
+
+        let mut stores: BTreeMap<(usize, &str), Atoms> = BTreeMap::new();
+        for ((dst, rel), srcs) in &csum.param_stores {
+            for src in srcs {
+                join_atoms(stores.entry((*dst, rel)).or_default(), value(src));
+            }
+        }
+        for ((dst, rel), srcs) in &csum.memory.loads {
+            for src in srcs {
+                join_atoms(stores.entry((*dst, rel)).or_default(), held(src));
+            }
+        }
+        for ((dst, rel), set) in stores {
+            let (Some(arg), Some(val)) = (args.get(dst), vals.get(dst)) else {
                 continue;
             };
-            let is_replaced = csum.replaces_params.contains(&pidx);
-            let is_explicit = csum.explicit_frees.contains(&pidx);
-            let precise = csum
-                .frees_param_fields
-                .get(&pidx)
-                .and_then(|o| o.as_ref())
-                .zip(place_path(arg));
-            let freed = match precise {
-                Some((rel_fields, path)) => {
-                    let (root, rest) = path.split_once('.').unwrap_or((&path, ""));
-                    let root_param = self.var(root).and_then(|v| v.param);
-                    let inherited = self.var(root).and_then(|v| v.origin.clone());
-                    let mut freed = Params::new();
-                    for rel in rel_fields {
-                        let full = prefixed(&path, rel);
-                        let prov = self.lookup_all(&full);
-                        let local = prefixed(rest, rel);
-                        let origin = match (root_param, &inherited) {
-                            (Some(pi), _) => Some(Origin { param: pi, path: local, current: true }),
-                            (None, Some(o)) => Some(Origin {
-                                param: o.param,
-                                path: prefixed(&o.path, &local),
-                                current: o.current,
-                            }),
-                            _ => None,
-                        };
-                        for &pi in &prov {
-                            match &origin {
-                                Some(o) if o.param == pi => {
-                                    record_freed_field(&mut self.facts.frees_fields, pi, Some(o.path.clone()));
-                                    if is_replaced {
-                                        self.detach(pi, &o.path);
-                                    } else if o.current {
-                                        self.state.pending.insert((pi, o.path.clone()));
-                                    }
-                                }
-                                _ => {
-                                    record_freed_field(&mut self.facts.frees_fields, pi, None);
-                                    if !is_replaced {
-                                        self.facts.unreplaced.insert(pi);
-                                    }
-                                }
-                            }
-                        }
-                        freed.extend(prov);
-                    }
-                    freed
-                }
-                None => {
-                    let prov = val.all();
-                    for &pi in &prov {
-                        record_freed_field(&mut self.facts.frees_fields, pi, None);
-                    }
-                    if !is_replaced {
-                        self.facts.unreplaced.extend(prov.iter().copied());
-                    }
-                    prov
-                }
-            };
-            self.facts.frees.extend(freed.iter().copied());
-            if is_explicit {
-                self.facts.explicit.extend(freed);
+            let set = blur(&set);
+            let direct = place_path(arg).is_some();
+            for p in self.storage(arg) {
+                let target = if direct { prefixed(&p, rel) } else { p };
+                self.store(&target, &set);
+            }
+            if !val.cell.is_empty() {
+                self.mem_store(&blur(&val.cell), None, &set);
+            }
+        }
+        for (dst, srcs) in &csum.memory.stores {
+            let mut cells = value(dst);
+            if !self.state.buffers.is_empty() {
+                let nested = self.reach(&cells);
+                join_atoms(&mut cells, nested);
+            }
+            self.mem_store(&blur(&cells), None, &resolve(srcs));
+        }
+        for pidx in &csum.memory.frees {
+            let freed = held(pidx);
+            self.free_whole(&freed);
+            if csum.memory.explicit_frees.contains(pidx) {
+                self.mark_explicit(&freed);
             }
         }
 
@@ -1320,12 +1604,156 @@ impl<'a> Scan<'a> {
             }
         }
 
-        let mut out = Val { ty, temp: !borrowed, borrowed, ..Val::default() };
-        for &i in &csum.returns_params {
-            if let Some(v) = vals.get(i) {
-                out.absorb(v);
+        let mut set = Atoms::new();
+        for i in &csum.returns_params {
+            join_atoms(&mut set, value(i));
+        }
+        for i in &csum.memory.returns {
+            join_atoms(&mut set, held(i));
+        }
+        let mut set = blur(&set);
+        let cell = if borrowed { set.clone() } else { Atoms::new() };
+        if csum.transitive_effects.contains("mem") || csum.transitive_effects.contains("raw_mem") {
+            let fresh = self.site(site);
+            self.mem_store(&blur(&Atoms::from([fresh.clone()])), None, &resolve(&csum.memory.result));
+            join_atoms(&mut set, [fresh]);
+        }
+        Val { temp: !borrowed, borrowed, cell, ..Val::holding(&set, ty) }
+    }
+
+    fn entry_memory(&self, csum: &FnSummary, passed: &[Atoms]) -> BTreeMap<usize, Atoms> {
+        let flow = &csum.memory;
+        let sources = flow.stores.values().flatten().chain(&flow.result);
+        let mut used: Params = sources
+            .filter_map(|s| match s {
+                MemorySource::Memory(i) => Some(*i),
+                MemorySource::Param(_) => None,
+            })
+            .collect();
+        used.extend(flow.frees.iter().chain(&flow.returns).chain(flow.loads.values().flatten()));
+        let reached = |i: usize| -> Atoms {
+            let set = passed.get(i).cloned().unwrap_or_default();
+            let mut out = self.reach(&set);
+            join_atoms(&mut out, set);
+            out
+        };
+        let mut entry: BTreeMap<usize, Atoms> = used
+            .iter()
+            .filter(|i| **i < passed.len())
+            .map(|&i| (i, self.reach(&passed[i])))
+            .collect();
+        loop {
+            let mut grown = entry.clone();
+            for (&i, held) in &mut grown {
+                let cells = Buffers::cells_of(&reached(i));
+                for (&dst, srcs) in flow.stores.iter().filter(|(d, _)| **d != i) {
+                    if Buffers::cells_of(&reached(dst)).is_disjoint(&cells) {
+                        continue;
+                    }
+                    for src in srcs {
+                        let set = match src {
+                            MemorySource::Param(p) => passed.get(*p),
+                            MemorySource::Memory(p) => entry.get(p),
+                        };
+                        join_atoms(held, set.map(blur).unwrap_or_default());
+                    }
+                }
+            }
+            if grown == entry {
+                return entry;
+            }
+            entry = grown;
+        }
+    }
+
+    fn mark_explicit(&mut self, set: &Atoms) {
+        for atom in set {
+            match atom {
+                Atom::Param { param, .. } => {
+                    self.facts.explicit.insert(*param);
+                }
+                Atom::Memory(param) => {
+                    self.facts.memory.explicit_frees.insert(*param);
+                }
+                Atom::Site { .. } | Atom::Saturated => {}
             }
         }
-        out
+    }
+
+    fn callee_frees(&mut self, csum: &FnSummary, pidx: usize, arg: &Expr, val: &Val) {
+        let replaced = csum.replaces_params.contains(&pidx);
+        let explicit = csum.explicit_frees.contains(&pidx);
+        let fields = csum.frees_param_fields.get(&pidx).and_then(|o| o.as_ref());
+        let whole = BTreeSet::from([String::new()]);
+        let place = place_path(arg).map(split_root);
+        let owner = place.as_ref().and_then(|(root, _)| self.var(root)).and_then(|v| v.param);
+        for rel in fields.unwrap_or(&whole) {
+            let at = place.as_ref().map(|(_, rest)| prefixed(rest, rel));
+            for atom in &flatten(&project(&val.prov, rel)) {
+                match atom {
+                    Atom::Param { param, path, exact, current } => {
+                        let named = *exact && !path.is_empty();
+                        let in_place = replaced
+                            && *exact
+                            && owner == Some(*param)
+                            && at.as_deref() == Some(&**path);
+                        if in_place {
+                            self.facts.frees.insert(*param);
+                            let field = (named && fields.is_some()).then(|| path.to_string());
+                            record_freed_field(&mut self.facts.frees_fields, *param, field);
+                            self.detach(*param, path);
+                            self.state.freed.insert((*param, path.to_string()));
+                        } else {
+                            let precise = named && (fields.is_some() || replaced);
+                            self.free_place(*param, path, precise, *current);
+                        }
+                        if explicit {
+                            self.facts.explicit.insert(*param);
+                        }
+                    }
+                    Atom::Memory(param) => {
+                        self.facts.memory.frees.insert(*param);
+                        if explicit {
+                            self.facts.memory.explicit_frees.insert(*param);
+                        }
+                    }
+                    Atom::Site { .. } | Atom::Saturated => {}
+                }
+            }
+        }
+        if let Some((root, rest)) = place.filter(|_| replaced) {
+            for rel in fields.unwrap_or(&whole) {
+                self.vacate(&root, &prefixed(&rest, rel));
+            }
+        }
+    }
+}
+
+fn split_root(path: String) -> (String, String) {
+    match path.split_once('.') {
+        Some((root, rel)) => (root.to_string(), rel.to_string()),
+        None => (path, String::new()),
+    }
+}
+
+fn shifted(atom: Atom) -> Atom {
+    match atom {
+        Atom::Site { id, .. } => Atom::Site { id, exact: false },
+        other => other,
+    }
+}
+
+fn const_offset(e: &Expr) -> Option<i64> {
+    match &e.kind {
+        ExprKind::Int(v) => Some(*v),
+        ExprKind::BinOp(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), l, r) => {
+            let (l, r) = (const_offset(l)?, const_offset(r)?);
+            match op {
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                _ => l.checked_mul(r),
+            }
+        }
+        _ => None,
     }
 }

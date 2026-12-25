@@ -3,6 +3,7 @@ use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
 use crate::own::children;
+use crate::shapes::type_key;
 use crate::state::VerifyState;
 use crate::summary::{field_path, field_root};
 use crate::Verifier;
@@ -1364,6 +1365,18 @@ impl<'a> Verifier<'a> {
         self.assume_invariants_at_inner(st, prefix, sname, type_args, &mut visiting);
     }
 
+    fn enter_invariant_scope(&self, sname: &str, type_args: &[Type], visiting: &mut Vec<String>) -> bool {
+        let key = type_key(sname, type_args);
+        let nested = !visiting.is_empty();
+        if visiting.contains(&key)
+            || (nested && !(self.struct_shape(sname, type_args).invariants && self.expands(sname, type_args)))
+        {
+            return false;
+        }
+        visiting.push(key);
+        true
+    }
+
     fn assume_invariants_at_inner(
         &self,
         st: &mut VerifyState,
@@ -1372,19 +1385,9 @@ impl<'a> Verifier<'a> {
         type_args: &[Type],
         visiting: &mut Vec<String>,
     ) {
-        let tkey = if type_args.is_empty() {
-            sname.to_string()
-        } else {
-            let args: Vec<String> = type_args.iter().map(Type::display).collect();
-            format!("{}<{}>", sname, args.join(","))
-        };
-        if visiting.contains(&tkey) {
+        if !self.enter_invariant_scope(sname, type_args, visiting) {
             return;
         }
-        if !visiting.is_empty() && (!self.struct_shape(sname, type_args).invariants || !self.expands(sname, type_args)) {
-            return;
-        }
-        visiting.push(tkey);
         if let Some(fields) = self.struct_fields_substituted(sname, type_args) {
             for (field, ty, _) in fields {
                 match &ty {
@@ -1411,16 +1414,9 @@ impl<'a> Verifier<'a> {
         prefix: &str,
         visiting: &mut Vec<String>,
     ) {
-        let tkey = if type_args.is_empty() {
-            sname.to_string()
-        } else {
-            let args: Vec<String> = type_args.iter().map(Type::display).collect();
-            format!("{}<{}>", sname, args.join(","))
-        };
-        if visiting.contains(&tkey) {
+        if !self.enter_invariant_scope(sname, type_args, visiting) {
             return;
         }
-        visiting.push(tkey);
         if let Some(fields) = self.struct_fields_substituted(sname, type_args) {
             for (field, ty, _) in fields {
                 match &ty {

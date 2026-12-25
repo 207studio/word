@@ -1,29 +1,29 @@
 use crate::resolve_surface;
 use word_ast::ast::*;
 
-const SPAN: Span = Span::new(3, 4);
+pub(crate) const SPAN: Span = Span::new(3, 4);
 
-fn expr(kind: ExprKind) -> Expr {
+pub(crate) fn expr(kind: ExprKind) -> Expr {
     Expr { kind, span: SPAN }
 }
 
-fn var(n: &str) -> Expr {
+pub(crate) fn var(n: &str) -> Expr {
     expr(ExprKind::Var(n.into()))
 }
 
-fn int(i: i64) -> Expr {
+pub(crate) fn int(i: i64) -> Expr {
     expr(ExprKind::Int(i))
 }
 
-fn stmt(kind: StmtKind) -> Stmt {
+pub(crate) fn stmt(kind: StmtKind) -> Stmt {
     Stmt { kind, span: SPAN }
 }
 
-fn tail(e: Expr) -> Stmt {
+pub(crate) fn tail(e: Expr) -> Stmt {
     stmt(StmtKind::Expr(e))
 }
 
-fn bind(n: &str, value: Expr) -> Stmt {
+pub(crate) fn bind(n: &str, value: Expr) -> Stmt {
     stmt(StmtKind::Let {
         name: n.into(),
         ownership: Ownership::Copy,
@@ -33,7 +33,7 @@ fn bind(n: &str, value: Expr) -> Stmt {
     })
 }
 
-fn branch(then_body: Vec<Stmt>, otherwise: Expr) -> Expr {
+pub(crate) fn branch(then_body: Vec<Stmt>, otherwise: Expr) -> Expr {
     expr(ExprKind::IfExpr {
         cond: Box::new(expr(ExprKind::Bool(true))),
         then_body,
@@ -41,7 +41,7 @@ fn branch(then_body: Vec<Stmt>, otherwise: Expr) -> Expr {
     })
 }
 
-fn constant(n: &str, ty: Type, value: Expr) -> ConstDecl {
+pub(crate) fn constant(n: &str, ty: Type, value: Expr) -> ConstDecl {
     ConstDecl {
         is_pub: false,
         crate_name: String::new(),
@@ -52,7 +52,7 @@ fn constant(n: &str, ty: Type, value: Expr) -> ConstDecl {
     }
 }
 
-fn structure(n: &str, ty: Type, default: Expr) -> StructDecl {
+pub(crate) fn structure(n: &str, ty: Type, default: Expr) -> StructDecl {
     StructDecl {
         is_pub: false,
         crate_name: String::new(),
@@ -68,7 +68,7 @@ fn structure(n: &str, ty: Type, default: Expr) -> StructDecl {
     }
 }
 
-fn literal(n: &str) -> Expr {
+pub(crate) fn literal(n: &str) -> Expr {
     expr(ExprKind::StructLit {
         name: n.into(),
         fields: vec![],
@@ -76,7 +76,7 @@ fn literal(n: &str) -> Expr {
     })
 }
 
-fn program(body: Vec<Stmt>) -> Program {
+pub(crate) fn program(body: Vec<Stmt>) -> Program {
     Program {
         functions: vec![FnDecl {
             is_pub: false,

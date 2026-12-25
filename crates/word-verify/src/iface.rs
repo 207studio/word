@@ -1400,20 +1400,23 @@ impl<'a> Verifier<'a> {
         let mut total_divs = 0usize;
         let mut proof_hashes = std::collections::BTreeMap::new();
 
-        let generics: Vec<FnDecl> = self
-            .program
+        let program = self.program;
+        let (generics, skipped): (Vec<&FnDecl>, Vec<&FnDecl>) = program
             .functions
             .iter()
             .filter(|f| {
-                (crate_filter.is_empty()
-                    || f.crate_name.is_empty()
-                    || f.crate_name == crate_filter)
-                    && self.can_verify_generic_modular(f)
+                !f.type_params.is_empty()
+                    && (crate_filter.is_empty()
+                        || f.crate_name.is_empty()
+                        || f.crate_name == crate_filter)
             })
-            .cloned()
-            .collect();
+            .partition(|f| self.can_verify_generic_modular(f));
+        for f in skipped {
+            self.check_transitive_budget(f);
+        }
 
-        for f in &generics {
+        self.ensure_placed();
+        for &f in &generics {
             let phash = self.proof_hash_for_fn(f);
             proof_hashes.insert(crate::cap::fn_canonical_key(f), phash.clone());
             if use_cache && cache.is_verified(&phash) {

@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::{
-    DropInfo, Expr, ExprKind, FnDecl, Ownership, Program, Stmt, StmtKind, Type,
+    DropDecl, DropInfo, Expr, ExprKind, FnDecl, Ownership, Param, Program, Stmt, StmtKind, Type,
 };
 
 use crate::alias::SliceAliases;
-use crate::flow::{scan_param_frees, FreeFacts, Signatures};
+use crate::flow::{drop_frees_memory, scan_param_frees, FreeFacts, Signatures};
+use crate::memory::{MemoryFlow, MemorySource};
 use crate::types::TypeTables;
 
 use crate::const_eval::ConstTable;
@@ -38,6 +40,7 @@ pub struct FnSummary {
     pub param_stores: BTreeMap<(usize, String), BTreeSet<usize>>,
     pub returns_params: BTreeSet<usize>,
     pub mutates_params: BTreeSet<usize>,
+    pub memory: MemoryFlow,
     pub direct_effects: BTreeSet<String>,
     pub transitive_effects: BTreeSet<String>,
     pub in_recursive_scc: bool,
@@ -45,6 +48,38 @@ pub struct FnSummary {
 }
 
 impl FnSummary {
+    fn join_facts(&mut self, facts: FreeFacts) {
+        self.frees_params.extend(facts.frees);
+        for (pi, fields) in &facts.frees_fields {
+            merge_freed_fields_entry(&mut self.frees_param_fields, *pi, fields);
+        }
+        self.explicit_frees.extend(facts.explicit);
+        for (dst, srcs) in facts.param_stores {
+            self.param_stores.entry(dst).or_default().extend(srcs);
+        }
+        self.returns_params.extend(facts.ret_params);
+        self.memory.join(facts.memory);
+    }
+
+    fn join(&mut self, other: FnSummary) {
+        merge_ro_return(&mut self.ret_ro, other.ret_ro);
+        for (pi, write) in other.param_ro_writes {
+            merge_ro_write(self.param_ro_writes.entry(pi).or_default(), write);
+        }
+        self.join_facts(FreeFacts {
+            frees: other.frees_params,
+            frees_fields: other.frees_param_fields,
+            explicit: other.explicit_frees,
+            unreplaced: BTreeSet::new(),
+            param_stores: other.param_stores,
+            ret_params: other.returns_params,
+            memory: other.memory,
+        });
+        self.mutates_params.extend(other.mutates_params);
+        self.direct_effects.extend(other.direct_effects);
+        self.transitive_effects.extend(other.transitive_effects);
+    }
+
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let Self {
             canonical_key,
@@ -57,6 +92,7 @@ impl FnSummary {
             param_stores,
             returns_params,
             mutates_params,
+            memory,
             direct_effects,
             transitive_effects,
             in_recursive_scc,
@@ -112,6 +148,7 @@ impl FnSummary {
         }
         push_usize_set(&mut out, returns_params);
         push_usize_set(&mut out, mutates_params);
+        push_memory(&mut out, memory);
         push_str_set(&mut out, direct_effects);
         push_str_set(&mut out, transitive_effects);
         out.push(if *in_recursive_scc { 1 } else { 0 });
@@ -133,6 +170,37 @@ fn push_usize_set(out: &mut Vec<u8>, set: &BTreeSet<usize>) {
     push_usize(out, set.len());
     for v in set {
         push_usize(out, *v);
+    }
+}
+
+fn push_sources(out: &mut Vec<u8>, set: &BTreeSet<MemorySource>) {
+    push_usize(out, set.len());
+    for src in set {
+        let (tag, i) = match src {
+            MemorySource::Param(i) => (0, i),
+            MemorySource::Memory(i) => (1, i),
+        };
+        out.push(tag);
+        push_usize(out, *i);
+    }
+}
+
+fn push_memory(out: &mut Vec<u8>, memory: &MemoryFlow) {
+    let MemoryFlow { frees, explicit_frees, returns, result, stores, loads } = memory;
+    push_usize_set(out, frees);
+    push_usize_set(out, explicit_frees);
+    push_usize_set(out, returns);
+    push_sources(out, result);
+    push_usize(out, stores.len());
+    for (dst, srcs) in stores {
+        push_usize(out, *dst);
+        push_sources(out, srcs);
+    }
+    push_usize(out, loads.len());
+    for ((dst, fld), srcs) in loads {
+        push_usize(out, *dst);
+        push_str(out, fld);
+        push_usize_set(out, srcs);
     }
 }
 
@@ -227,6 +295,7 @@ impl SummaryStore {
                 if !f.crate_name.is_empty()
                     && f.effects.iter().any(|e| e == "mem" || e == "raw_mem")
                 {
+                    sum.memory = opaque_memory(f);
                     for (i, p) in f.params.iter().enumerate() {
                         if matches!(p.ty, Type::I64) {
                             sum.frees_params.insert(i);
@@ -236,33 +305,38 @@ impl SummaryStore {
                     }
                 }
             }
-            store.by_key.insert(key, sum);
+            match store.by_key.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(sum);
+                }
+                Entry::Occupied(slot) => slot.into_mut().join(sum),
+            }
         }
 
-        let mut drop_nodes: BTreeMap<String, (String, Vec<Stmt>, BTreeSet<String>)> = BTreeMap::new();
+        let mut drops: BTreeMap<String, Vec<&DropDecl>> = BTreeMap::new();
         for d in &program.drops {
-            let tkey = canonical_key(&d.crate_name, &d.type_name);
-            let dkey = drop_node_key(&tkey);
-            let effs: BTreeSet<String> = d.effects.iter().cloned().collect();
-            drop_nodes.insert(dkey.clone(), (d.crate_name.clone(), d.body.clone(), effs));
+            let dkey = drop_node_key(&canonical_key(&d.crate_name, &d.type_name));
             store.name_to_key.entry(dkey.clone()).or_insert_with(|| dkey.clone());
             store.by_key.entry(dkey.clone()).or_insert_with(|| FnSummary {
-                canonical_key: dkey,
+                canonical_key: dkey.clone(),
                 ..FnSummary::default()
             });
+            drops.entry(dkey).or_default().push(d);
         }
 
         let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (dkey, (dcrate, dbody, deffs)) in &drop_nodes {
-            let mut callees = BTreeSet::new();
-            let mut body_effects = deffs.clone();
-            collect_calls_and_effects(dbody, dcrate, &store.name_to_key, &mut callees, &mut body_effects);
-            collect_stmt_drop_nodes(dbody, dcrate, &types, &mut HashMap::new(), &mut callees);
-            if let Some(sum) = store.by_key.get_mut(dkey) {
-                sum.direct_effects.extend(body_effects.iter().cloned());
-                sum.transitive_effects.extend(body_effects);
+        for (dkey, decls) in &drops {
+            for d in decls {
+                let mut callees = BTreeSet::new();
+                let mut body_effects: BTreeSet<String> = d.effects.iter().cloned().collect();
+                collect_calls_and_effects(&d.body, &d.crate_name, &store.name_to_key, &mut callees, &mut body_effects);
+                collect_stmt_drop_nodes(&d.body, &d.crate_name, &types, &mut HashSet::new(), &mut callees);
+                if let Some(sum) = store.by_key.get_mut(dkey) {
+                    sum.direct_effects.extend(body_effects.iter().cloned());
+                    sum.transitive_effects.extend(body_effects);
+                }
+                adj.entry(dkey.clone()).or_default().extend(callees);
             }
-            adj.insert(dkey.clone(), callees);
         }
         for f in &program.functions {
             let caller = canonical_key(&f.crate_name, &f.name);
@@ -275,7 +349,7 @@ impl SummaryStore {
                 sum.direct_effects.extend(body_effects.iter().cloned());
                 sum.transitive_effects.extend(body_effects);
             }
-            adj.insert(caller, callees);
+            adj.entry(caller).or_default().extend(callees);
         }
 
         let sccs = compute_sccs(&adj);
@@ -340,58 +414,34 @@ impl SummaryStore {
                         }
                     }
                 }
+                for &node in &scc_keys {
+                    for d in drops.get(node).into_iter().flatten() {
+                        if drop_frees_memory(d, &types, &sigs, &store.by_key) {
+                            changed |= store.by_key.get_mut(node).unwrap().memory.frees.insert(0);
+                        }
+                    }
+                }
                 for &(caller, f) in &scc_fns {
                     let facts = scan_param_frees(f, &types, &sigs, &store.by_key);
-                    let FreeFacts {
-                        mut frees,
-                        mut frees_fields,
-                        explicit: mut explicit_frees,
-                        unreplaced: now_unreplaced,
-                        mut param_stores,
-                        mut ret_params,
-                    } = facts;
                     let kept = unreplaced.entry(caller).or_default();
-                    kept.extend(now_unreplaced);
-                    frees.extend(store.by_key[caller].frees_params.iter().copied());
-                    for (&pi, prev_fs) in &store.by_key[caller].frees_param_fields {
-                        merge_freed_fields_entry(&mut frees_fields, pi, prev_fs);
-                    }
-                    explicit_frees.extend(store.by_key[caller].explicit_frees.iter().copied());
-                    for (dst, srcs) in &store.by_key[caller].param_stores {
-                        param_stores.entry(dst.clone()).or_default().extend(srcs.iter().copied());
-                    }
-                    ret_params.extend(store.by_key[caller].returns_params.iter().copied());
-                    let replaces_params: BTreeSet<usize> = f
-                        .params
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, p)| {
-                            p.ownership == Ownership::Inout && frees.contains(i) && !kept.contains(i)
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-                    if frees != store.by_key[caller].frees_params
-                        || frees_fields != store.by_key[caller].frees_param_fields
-                        || explicit_frees != store.by_key[caller].explicit_frees
-                        || replaces_params != store.by_key[caller].replaces_params
-                        || param_stores != store.by_key[caller].param_stores
-                        || ret_params != store.by_key[caller].returns_params
-                    {
-                        let entry = store.by_key.get_mut(caller).unwrap();
-                        entry.frees_params = frees;
-                        entry.frees_param_fields = frees_fields;
-                        entry.explicit_frees = explicit_frees;
-                        entry.replaces_params = replaces_params;
-                        entry.param_stores = param_stores;
-                        entry.returns_params = ret_params;
-                        changed = true;
-                    }
-
+                    kept.extend(facts.unreplaced.iter().copied());
                     let mutates = scan_param_mutations(f, sigs.name_to_key, &store.by_key);
-                    if mutates != store.by_key[caller].mutates_params {
-                        store.by_key.get_mut(caller).unwrap().mutates_params = mutates;
-                        changed = true;
-                    }
+                    let by_reference = |i: &usize| {
+                        fn_by_key[caller]
+                            .iter()
+                            .all(|d| d.params.get(*i).is_some_and(|p| p.ownership == Ownership::Inout))
+                    };
+                    let entry = store.by_key.get_mut(caller).unwrap();
+                    let before = entry.clone();
+                    entry.join_facts(facts);
+                    entry.mutates_params.extend(mutates);
+                    entry.replaces_params = entry
+                        .frees_params
+                        .iter()
+                        .copied()
+                        .filter(|i| by_reference(i) && !kept.contains(i))
+                        .collect();
+                    changed |= *entry != before;
 
                     let (ret_ro, param_writes) = scan_ro_summary(
                         f,
@@ -421,6 +471,24 @@ impl SummaryStore {
     }
 }
 
+fn opaque_memory(f: &FnDecl) -> MemoryFlow {
+    let all = || {
+        (0..f.params.len()).flat_map(|i| [MemorySource::Param(i), MemorySource::Memory(i)])
+    };
+    let raw = |p: &Param| p.ty == Type::I64;
+    MemoryFlow {
+        frees: (0..f.params.len()).filter(|&i| raw(&f.params[i])).collect(),
+        explicit_frees: (0..f.params.len()).filter(|&i| raw(&f.params[i])).collect(),
+        returns: (0..f.params.len()).collect(),
+        result: all().collect(),
+        stores: (0..f.params.len())
+            .filter(|&i| f.params[i].ownership != Ownership::View)
+            .map(|i| (i, all().collect()))
+            .collect(),
+        loads: BTreeMap::new(),
+    }
+}
+
 fn merge_ro_return(dst: &mut RoReturn, src: RoReturn) -> bool {
     match (dst, src) {
         (_, RoReturn::None) => false,
@@ -429,16 +497,22 @@ fn merge_ro_return(dst: &mut RoReturn, src: RoReturn) -> bool {
             *d = RoReturn::Whole;
             true
         }
-        (RoReturn::StructFields(df), RoReturn::StructFields(sf)) => {
-            let before = df.len();
-            df.extend(sf);
-            df.len() != before
-        }
         (d @ RoReturn::None, RoReturn::StructFields(sf)) if !sf.is_empty() => {
             *d = RoReturn::StructFields(sf);
             true
         }
-        _ => false,
+        (d, RoReturn::StructFields(sf)) => {
+            let RoReturn::StructFields(df) = d else {
+                return false;
+            };
+            let before = df.len();
+            df.extend(sf);
+            let grown = df.len() != before;
+            if df.len() > MAX_RO_FIELDS {
+                *d = RoReturn::Whole;
+            }
+            grown
+        }
     }
 }
 
@@ -450,16 +524,22 @@ fn merge_ro_write(dst: &mut RoWrite, src: RoWrite) -> bool {
             *d = RoWrite::Whole;
             true
         }
-        (RoWrite::StructFields(df), RoWrite::StructFields(sf)) => {
-            let before = df.len();
-            df.extend(sf);
-            df.len() != before
-        }
         (d @ RoWrite::None, RoWrite::StructFields(sf)) if !sf.is_empty() => {
             *d = RoWrite::StructFields(sf);
             true
         }
-        _ => false,
+        (d, RoWrite::StructFields(sf)) => {
+            let RoWrite::StructFields(df) = d else {
+                return false;
+            };
+            let before = df.len();
+            df.extend(sf);
+            let grown = df.len() != before;
+            if df.len() > MAX_RO_FIELDS {
+                *d = RoWrite::Whole;
+            }
+            grown
+        }
     }
 }
 
@@ -736,10 +816,10 @@ fn collect_fn_drop_nodes(
     types: &TypeTables,
     out: &mut BTreeSet<String>,
 ) {
-    let seen = &mut HashMap::new();
+    let seen = &mut HashSet::new();
     for p in &f.params {
         if p.ownership != Ownership::View && !var_trivially_returned(&f.body, &p.name) {
-            types.collect_drop_nodes(&p.ty, &f.crate_name, seen, out, 0);
+            types.collect_drop_nodes(&p.ty, &f.crate_name, seen, out);
         }
     }
     collect_stmt_drop_nodes(&f.body, &f.crate_name, types, seen, out);
@@ -749,17 +829,17 @@ fn collect_stmt_drop_nodes(
     stmts: &[Stmt],
     crate_name: &str,
     types: &TypeTables,
-    seen: &mut HashMap<String, usize>,
+    seen: &mut HashSet<String>,
     out: &mut BTreeSet<String>,
 ) {
     for s in stmts {
         match &s.kind {
             StmtKind::Let { ty, value, .. } => {
-                types.collect_drop_nodes(ty, crate_name, seen, out, 0);
+                types.collect_drop_nodes(ty, crate_name, seen, out);
                 collect_expr_drop_nodes(value, crate_name, types, seen, out);
             }
             StmtKind::LetMatch { ty, scrutinee, arms, .. } => {
-                types.collect_drop_nodes(ty, crate_name, seen, out, 0);
+                types.collect_drop_nodes(ty, crate_name, seen, out);
                 collect_expr_drop_nodes(scrutinee, crate_name, types, seen, out);
                 for a in arms {
                     collect_stmt_drop_nodes(&a.body, crate_name, types, seen, out);
@@ -799,7 +879,7 @@ fn collect_expr_drop_nodes(
     e: &Expr,
     crate_name: &str,
     types: &TypeTables,
-    seen: &mut HashMap<String, usize>,
+    seen: &mut HashSet<String>,
     out: &mut BTreeSet<String>,
 ) {
     match &e.kind {
@@ -809,7 +889,7 @@ fn collect_expr_drop_nodes(
             } else {
                 Type::Generic { name: name.clone(), args: type_args.clone() }
             };
-            types.collect_drop_nodes(&ty, crate_name, seen, out, 0);
+            types.collect_drop_nodes(&ty, crate_name, seen, out);
             for (_, v) in fields {
                 collect_expr_drop_nodes(v, crate_name, types, seen, out);
             }
@@ -820,7 +900,7 @@ fn collect_expr_drop_nodes(
             } else {
                 Type::Generic { name: enum_name.clone(), args: type_args.clone() }
             };
-            types.collect_drop_nodes(&ty, crate_name, seen, out, 0);
+            types.collect_drop_nodes(&ty, crate_name, seen, out);
             if let Some(p) = payload {
                 collect_expr_drop_nodes(p, crate_name, types, seen, out);
             }
@@ -1102,6 +1182,7 @@ fn scan_expr_mut(
 }
 
 const MAX_RO_FIELD_DEPTH: usize = 16;
+const MAX_RO_FIELDS: usize = 2048;
 
 fn push_ro_field(
     ro_vars: &mut BTreeSet<String>,
@@ -1111,8 +1192,13 @@ fn push_ro_field(
 ) {
     if path.is_empty() || path.bytes().filter(|&b| b == b'.').count() >= MAX_RO_FIELD_DEPTH {
         ro_vars.insert(var.to_string());
-    } else {
-        ro_fields.entry(var.to_string()).or_default().insert(path);
+        return;
+    }
+    let held = ro_fields.entry(var.to_string()).or_default();
+    if held.len() < MAX_RO_FIELDS {
+        held.insert(path);
+    } else if !held.contains(&path) {
+        ro_vars.insert(var.to_string());
     }
 }
 
