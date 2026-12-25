@@ -210,14 +210,34 @@ mod tests {
     }
 
     fn run_linux_x64(prog: &Program) -> (i32, String) {
-        let _guard = EXEC_LOCK.lock().unwrap();
+        let _guard = EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = format!("/tmp/word_codegen_test_{}_{}", std::process::id(), id);
             CodegenX64::compile_to_elf(prog, &path).expect("compile_to_elf failed");
-            let output = Command::new(&path).output().expect("failed to execute ELF");
+            let mut last_err = None;
+            let mut output = None;
+            for _ in 0..20 {
+                match Command::new(&path).output() {
+                    Ok(out) => {
+                        output = Some(out);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&path);
+                        panic!("failed to execute ELF: {:?}", e);
+                    }
+                }
+            }
             let _ = std::fs::remove_file(&path);
+            let output = output.unwrap_or_else(|| {
+                panic!("failed to execute ELF after ETXTBSY retries: {:?}", last_err)
+            });
             let code = output.status.code().unwrap_or(-1);
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             (code, stdout)
