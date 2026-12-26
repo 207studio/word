@@ -43,6 +43,7 @@ use crate::link::{
     can_link_apple, check_system_linker, link_executable, link_object, take_linker_flag,
     take_std_flag, take_target_flag, Linker, TempDir, LINK_HINT, OBJ_WORKFLOW_HINT,
 };
+use crate::pipeline::ArtifactKind;
 use crate::ws::is_valid_target;
 
 #[derive(Debug)]
@@ -69,7 +70,7 @@ fn usage() {
     eprintln!("WORD v2.2 — Universal 6-Platform & Bare-Metal Proof-Carrying Language");
     eprintln!("Usage:");
     eprintln!("  wordc verify         <file.word> [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
-    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--release] [--debug|-g] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
+    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
     eprintln!("  wordc run            <file.word> [--release] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!(
@@ -545,15 +546,14 @@ fn cmd_ir(args: &[String]) {
     };
 
     let checked = check_single(
-        &single::Request {
+        single::inspect(single::Request {
             file: &file,
             target: &target,
             std_dir: std_dir.as_deref(),
             use_cache: false,
             jobs: crate::ws::default_jobs(),
-            link: true,
-            export_pub: false,
-        },
+            artifact: ArtifactKind::build(&target, false),
+        }),
         false,
     );
     let unit = checked.unit.expect("linked IR input");
@@ -564,7 +564,7 @@ fn cmd_ir(args: &[String]) {
     };
     let module = match unit.to_ir(
         word_ir_lower::LowerOptions {
-            keep_pub_exports: true,
+            keep_pub_exports: unit.kind.keep_public(),
         },
         opt,
     ) {
@@ -1040,8 +1040,11 @@ fn cmd_inspect(args: &[String]) {
     }
 }
 
-fn check_single(request: &single::Request, format_agent: bool) -> single::Checked {
-    match single::check(request) {
+fn check_single(
+    result: Result<single::Checked, single::Failure>,
+    format_agent: bool,
+) -> single::Checked {
+    match result {
         Ok(c) => c,
         Err(single::Failure::Load(e)) => merge::handle_load_error(e, format_agent),
         Err(single::Failure::Rejected {
@@ -1077,6 +1080,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let mut target = String::from("linux-x64");
     let mut target_explicit = false;
     let mut emit_obj = false;
+    let mut size_report = false;
     let mut release = false;
     let mut debug = false;
     let mut interp = false;
@@ -1164,6 +1168,8 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             release = true;
         } else if cmd == "build" && matches!(arg, "--debug" | "-g") {
             debug = true;
+        } else if cmd == "build" && arg == "--size-report" {
+            size_report = true;
         } else if cmd == "build" && arg == "--emit=obj" {
             emit_obj = true;
         } else if cmd == "build" && arg == "--emit" {
@@ -1398,10 +1404,22 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         std_dir: std_dir.as_deref(),
         use_cache,
         jobs,
-        link: cmd != "verify",
-        export_pub: emit_obj || (ws::is_apple_object_target(&target) && cmd == "build"),
+        artifact: match cmd {
+            "verify" => ArtifactKind::CheckOnly,
+            "build" => {
+                let apple_object = ws::is_apple_object_target(&target)
+                    && (!can_link_apple(&target)
+                        || match linker {
+                            Some(Linker::System) => false,
+                            Some(Linker::None) => true,
+                            None => out_path.ends_with(".o"),
+                        });
+                ArtifactKind::build(&target, emit_obj || apple_object)
+            }
+            _ => ArtifactKind::Executable,
+        },
     };
-    let checked = check_single(&request, format_agent);
+    let checked = check_single(single::check_input(&request, None), format_agent);
     let single::Checked {
         unit,
         source_map,
@@ -1453,19 +1471,8 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
 
     let mut unit = unit.expect("linked build or run input");
     let has_main = unit.program().functions.iter().any(|f| f.name == "main");
-    let link_build = cmd == "build"
-        && !emit_obj
-        && can_link_apple(&target)
-        && has_main
-        && match linker {
-            Some(Linker::System) => true,
-            Some(Linker::None) => false,
-            None => !out_path.ends_with(".o"),
-        };
-    if link_build {
-        unit.select_executable_exports();
-    }
-    let program = unit.program();
+    let link_build =
+        cmd == "build" && can_link_apple(&target) && unit.kind == ArtifactKind::Executable;
     if interp {
         run::interpret(
             &unit,
@@ -1482,7 +1489,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         word_ir_lower::OptLevel::Fast
     };
     let opts = word_ir_lower::LowerOptions {
-        keep_pub_exports: elf_object || target == "wasm32" || ws::is_apple_object_target(&target),
+        keep_pub_exports: unit.kind.keep_public(),
     };
     let module = unit.emit(opts, opt, debug);
     if linker == Some(Linker::System) {
@@ -1523,17 +1530,25 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     } else {
         String::new()
     };
-    let compiled = module.and_then(|(module, stats)| {
-        if debug {
-            let info = word_ir::debug::DebugInfo::new(program, &source_map);
-            word_codegen::compile_ir_with_debug(&module, &target, &info)
-        } else if elf_object {
-            word_codegen::x64::CodegenX64::compile_ir_to_elf_object_bytes(&module)
-                .map(Artifact::Bytes)
-        } else {
-            ws::compile_module_bytes(&unit, &module).map(Artifact::Bytes)
+    if size_report {
+        if let Ok((ir, _)) = &module {
+            unit.roots.record_module(ir);
         }
-        .map(|artifact| (artifact, stats))
+    }
+    let program = unit.program();
+    let (compiled, plan) = word_ir::live::capture(size_report, || {
+        module.and_then(|(module, stats)| {
+            if debug {
+                let info = word_ir::debug::DebugInfo::for_module(program, &source_map, &module);
+                word_codegen::compile_ir_with_debug(&module, &target, &info)
+            } else if elf_object {
+                word_codegen::x64::CodegenX64::compile_ir_to_elf_object_bytes(&module)
+                    .map(Artifact::Bytes)
+            } else {
+                ws::compile_module_bytes(&unit, &module).map(Artifact::Bytes)
+            }
+            .map(|artifact| (artifact, stats))
+        })
     });
     let (artifact, ir) = match compiled {
         Ok(b) => b,
@@ -1553,6 +1568,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         }
     };
 
+    let mut object_bytes = None;
     let (run_dir_guard, target_bin, compiled_bytes) = if cmd == "run" {
         let compiled_bytes = artifact.into_bytes();
         let dir = match TempDir::create() {
@@ -1613,10 +1629,13 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         }
         let compiled_bytes = if link_build {
             let exe = Path::new(&out_path);
-            let linked = match artifact {
-                Artifact::Bytes(bytes) => link_executable(&bytes, exe),
-                Artifact::MachODebug(object) => link::link_debug_executable(&object, exe),
+            let linked = match &artifact {
+                Artifact::Bytes(bytes) => link_executable(bytes, exe),
+                Artifact::MachODebug(object) => link::link_debug_executable(object, exe),
             };
+            if size_report {
+                object_bytes = Some(artifact.into_bytes());
+            }
             match linked {
                 Ok(b) => b,
                 Err(e) => {
@@ -1657,9 +1676,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("word_module");
-            if let Err(e) =
-                ws::write_sibling_c_header(Path::new(&out_path), &unit.header_program(), stem)
-            {
+            if let Err(e) = ws::write_sibling_c_header(Path::new(&out_path), &unit, stem) {
                 emit_error(
                     format_agent,
                     "E_IO",
@@ -1698,6 +1715,33 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         (None, out_path, compiled_bytes)
     };
 
+    let size_fields = if size_report {
+        unit.roots
+            .report_fields(
+                plan.as_ref(),
+                &target,
+                unit.kind,
+                &compiled_bytes,
+                object_bytes.as_deref(),
+                format_agent,
+            )
+            .unwrap_or_else(|e| {
+                emit_error(
+                    format_agent,
+                    "E_SIZE_REPORT",
+                    None,
+                    Some(&target_bin),
+                    None,
+                    None,
+                    None,
+                    &e,
+                    None,
+                );
+                process::exit(4);
+            })
+    } else {
+        String::new()
+    };
     let out_bytes = compiled_bytes.len();
     let sha256 = sha256_hex(&compiled_bytes);
     let codegen_us = t_cg.elapsed().as_micros();
@@ -1706,7 +1750,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     if cmd == "build" {
         if format_agent {
             println!(
-                "{{{}{debug_field}\"ok\": true, \"status\": \"built\", \"release\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"hir_fallbacks\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
+                "{{{}{debug_field}{size_fields}\"ok\": true, \"status\": \"built\", \"release\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"hir_fallbacks\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
                 ws::std_root_field(std_used.as_deref()),
                 release,
                 json_str(&target),
@@ -1743,6 +1787,9 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 codegen_us,
                 total_us
             );
+            if size_report {
+                println!("{size_fields}");
+            }
         }
         return;
     }

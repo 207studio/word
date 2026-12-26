@@ -120,10 +120,10 @@ impl CodegenAArch64 {
     }
 
     pub(crate) fn patch_func_addrs(&mut self) -> Result<(), String> {
-        for (pos, rd, target) in std::mem::take(&mut self.addr_fixups) {
+        for &(pos, rd, ref target) in &self.addr_fixups {
             let off = *self
                 .fn_offsets
-                .get(&target)
+                .get(target)
                 .ok_or_else(|| format!("codegen (aarch64): unresolved function '{}'", target))?;
             let delta = i32::try_from(off as i64 - pos as i64)
                 .map_err(|_| "codegen (aarch64): function address out of range".to_string())?

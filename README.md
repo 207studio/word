@@ -182,6 +182,19 @@ The release pipeline includes mem2reg and inlining, with a linear scan register 
 
 The [Phase 7 benchmarks](bench/BENCHMARK_PHASE7.md) compare runtime inputs and checksums for WORD, Blood and C on four kernels, including repeated map deletion and reinsertion.
 
+### Reachability and size reports
+
+`wordc build` checks the full verification scope before selecting code for the output. An executable keeps `main`, C ABI definitions and their dependencies. A public WORD declaration alone does not make a function an executable export. Object builds retain the public ABI, including the types and constants used by their C header. WASM host modules keep their public wrappers and required memory. A test harness starts from the selected tests and its dispatcher.
+
+```sh
+wordc build bench/word3/reach/println.word --target=linux-x64 --emit=obj --release --size-report --format=agent -o /tmp/print.o
+wordc ws build std/word-ui --crate=word-ui-draw --target=wasm32 --release --size-report --format=agent -o /tmp/dashboard.wasm
+```
+
+Read `roots` and `size_report` on the build result or on each entry in `artifacts` for a workspace build. The root sets distinguish checked declarations, instantiated bodies, planned emission, surviving functions after inlining, and ABI exports. The report records helper paths, imports and symbol references. On a linked Apple executable, `size_report.object` describes the input object with its own offsets.
+
+Each range uses a file offset in bytes and an exclusive end. Sum `sections[].bytes` once to get `file_bytes`. The `spans` array attributes bytes within sections, and `functions`, `helpers`, `startup` and `data` select subsets of those spans. Virtual memory reservations have a separate count. The dead runtime check measures whole compiler-emitted helper bodies. It excludes host library internals. With no helpers, the dead byte count is zero and `dead_runtime_ratio` is `null`. See the [independent file checks](bench/word3/README.md#stage-9-checks).
+
 ### Native debugging
 
 `wordc build --debug` (or `-g`) adds function symbols, DWARF v4 line tables, frame-relative variable locations and inline call sites to Linux x64 executables and macOS ARM64 Mach-O objects. On an Apple Silicon Mac, the default macOS executable link also embeds the debug sections. Without these flags the compiler uses the original compact output format.

@@ -719,3 +719,137 @@ fn linux_only_facilities_still_fail_closed() {
         assert!(err.contains(needle), "{needle}: {err}");
     }
 }
+
+fn checked_plan(src: &str) -> word_ir::live::RuntimePlan {
+    use std::collections::{BTreeMap, BTreeSet};
+    use word_ir::live::{capture, SpanKind};
+    let (pe, plan) = capture(true, || compile(src));
+    assert_eq!(pe, compile(src));
+    let plan = plan.unwrap();
+    let opt = rd32(&pe, 0x3c) as usize + 24;
+    let text = opt + 240;
+    let raw = rd32(&pe, text + 20) as usize;
+    let va = rd32(&pe, text + 12);
+    let mut slots = BTreeMap::new();
+    let mut desc = file_offset(&pe, rd32(&pe, opt + 120));
+    while rd32(&pe, desc + 12) != 0 {
+        let dll = cstr(&pe, file_offset(&pe, rd32(&pe, desc + 12)));
+        let mut slot = file_offset(&pe, rd32(&pe, desc + 16));
+        while rd32(&pe, slot) != 0 {
+            let name = cstr(&pe, file_offset(&pe, rd32(&pe, slot)) + 2);
+            slots.insert(format!("{dll}!{name}"), slot);
+            slot += 8;
+        }
+        desc += 20;
+    }
+    assert_eq!(plan.imports, slots.keys().cloned().collect());
+    let mut reachable = plan.roots.clone();
+    let mut pending: Vec<_> = reachable.iter().cloned().collect();
+    while let Some(name) = pending.pop() {
+        let span = plan.spans.iter().find(|s| s.owner == name).unwrap();
+        for edge in &span.relocations {
+            assert!(span.start <= edge.offset && edge.offset + 4 <= span.end);
+            let rip = va + (edge.offset + 4 - raw) as u32;
+            let target = file_offset(&pe, rip.wrapping_add(rd32(&pe, edge.offset)));
+            if let Some(&slot) = slots.get(&edge.target) {
+                assert_eq!(target, slot);
+                assert_eq!(&pe[edge.offset - 2..edge.offset], &[0xff, 0x15]);
+                reachable.insert(edge.target.clone());
+            } else {
+                assert_eq!(
+                    target,
+                    plan.spans
+                        .iter()
+                        .find(|s| s.owner == edge.target)
+                        .unwrap()
+                        .start
+                );
+                if reachable.insert(edge.target.clone()) {
+                    pending.push(edge.target.clone());
+                }
+            }
+        }
+    }
+    assert!(plan.imports.is_subset(&reachable));
+    let mut cursor = raw;
+    let mut helpers = BTreeSet::new();
+    for span in plan.spans.iter().filter(|s| s.section == ".text") {
+        assert_eq!(cursor, span.start);
+        cursor = span.end;
+        assert!(reachable.contains(&span.owner), "{}", span.owner);
+        if span.kind == SpanKind::Helper {
+            helpers.insert(span.owner.clone());
+        }
+    }
+    assert_eq!(cursor, raw + rd32(&pe, text + 8) as usize);
+    assert_eq!(helpers, plan.planned);
+    plan
+}
+
+#[test]
+fn actual_fixups_cover_runtime_dependencies_and_iat_slots() {
+    for src in [FS, NET, THREADS, ENV] {
+        checked_plan(src);
+    }
+    let plan = checked_plan("fn main() -> i64 eff { net } { ret net.close(5); }");
+    assert_eq!(
+        plan.planned,
+        ["$win.NetClose", "$win.NetStartup", "$win.WsaError"]
+            .map(String::from)
+            .into()
+    );
+    let plan = checked_plan(
+        r#"
+        extern "C" fn resize(p: i64) -> i64 eff { mem, raw_mem } { ret mem.realloc(p, 16, 32); }
+        fn main() -> i64 { ret 0; }
+    "#,
+    );
+    assert_eq!(plan.exports, ["resize".into()].into());
+    assert_eq!(
+        plan.planned,
+        ["$win.WinAlloc", "$win.WinFree", "$win.WinRealloc"]
+            .map(String::from)
+            .into()
+    );
+    assert_eq!(
+        plan.imports,
+        [
+            "KERNEL32.dll!ExitProcess",
+            "KERNEL32.dll!VirtualAlloc",
+            "KERNEL32.dll!VirtualFree"
+        ]
+        .map(String::from)
+        .into()
+    );
+}
+
+#[test]
+fn crt_flush_follows_calls_and_both_exit_paths() {
+    let plan = checked_plan(r#"extern "C" fn labs(v: i64) -> i64; fn main() -> i64 { ret 0; }"#);
+    assert_eq!(plan.imports, ["KERNEL32.dll!ExitProcess".into()].into());
+    let plan = checked_plan(
+        r#"
+        extern "C" fn labs(v: i64) -> i64;
+        fn main() -> i64 eff { os, ffi } { os.exit(labs(-1)); }
+    "#,
+    );
+    assert_eq!(
+        plan.imports,
+        [
+            "KERNEL32.dll!ExitProcess",
+            "msvcrt.dll!labs",
+            "msvcrt.dll!fflush"
+        ]
+        .map(String::from)
+        .into()
+    );
+    for owner in ["$start", "main"] {
+        let span = plan.spans.iter().find(|s| s.owner == owner).unwrap();
+        let targets = span
+            .relocations
+            .iter()
+            .map(|e| e.target.as_str())
+            .collect::<Vec<_>>();
+        assert!(targets.ends_with(&["msvcrt.dll!fflush", "KERNEL32.dll!ExitProcess"]));
+    }
+}

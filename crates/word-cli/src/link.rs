@@ -10,13 +10,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use word_ast::ast;
 use word_codegen::macho64::MachODebugObject;
 use word_hash::ProofCache;
-use word_pkg::dce::{eliminate_dead_code, DceStats};
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::PkgError;
 use word_verify::{CrateCapPolicy, Diagnostic};
 
 use crate::json::{diag_to_json, emit_error, emit_human_diag};
-use crate::pipeline;
+use crate::pipeline::{self, ArtifactKind};
 use crate::scheduler::Scheduler;
 use crate::ws::{is_elf_exec_target, is_valid_target, target_list};
 
@@ -239,17 +238,20 @@ pub fn linked_target_program(
     ws: &ResolvedWorkspace,
     bin_crate: &str,
     target: &str,
-    export_pub: bool,
+    kind: ArtifactKind,
     scheduler: &Scheduler,
     use_cache: bool,
 ) -> Result<(pipeline::CheckedUnit, LinkStats), LinkError> {
-    let mut linked = ws
-        .linked_program(bin_crate, target)
+    let (linked, dce) = ws
+        .linked_program_for(bin_crate, target, |program| {
+            kind.for_program(target, program).declarations(program)
+        })
         .map_err(LinkError::Pkg)?;
-    let dce = retain_reachable(&mut linked, export_pub);
     let start = Instant::now();
     let (unit, fresh_queries) = check_linked(ws, linked, bin_crate, target, scheduler, use_cache)?;
-    let unit = unit.with_contract_only(dce.contract_only);
+    let unit = unit
+        .select(kind, &ws.source_map)
+        .map_err(LinkError::Rejected)?;
     let verify_us = start.elapsed().as_micros();
     Ok((
         unit,
@@ -311,45 +313,6 @@ pub fn reject_link(diagnostics: &[Diagnostic], agent_fmt: bool) -> ! {
             1
         },
     );
-}
-
-pub fn retain_reachable(linked: &mut ast::Program, export_pub: bool) -> DceStats {
-    let has_main = linked.functions.iter().any(|f| f.name == "main");
-    if export_pub || !has_main {
-        let mut roots: Vec<String> = vec!["main".to_string()];
-        roots.extend(
-            linked
-                .functions
-                .iter()
-                .filter(|f| f.is_pub)
-                .map(|f| f.name.clone()),
-        );
-        roots.extend(
-            linked
-                .consts
-                .iter()
-                .filter(|c| c.is_pub)
-                .map(|c| c.name.clone()),
-        );
-        roots.extend(
-            linked
-                .structs
-                .iter()
-                .filter(|s| s.is_pub)
-                .map(|s| s.name.clone()),
-        );
-        roots.extend(
-            linked
-                .enums
-                .iter()
-                .filter(|e| e.is_pub)
-                .map(|e| e.name.clone()),
-        );
-        let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-        eliminate_dead_code(linked, &refs)
-    } else {
-        eliminate_dead_code(linked, &["main"])
-    }
 }
 
 fn usage_exit(agent_fmt: bool, message: &str, hint: &str) -> ! {
@@ -475,9 +438,14 @@ mod tests {
             true,
         );
         assert!(summary.is_ok());
-        let Ok((_, stats)) =
-            linked_target_program(&ws, "app", target, false, &Scheduler::new(2), true)
-        else {
+        let Ok((_, stats)) = linked_target_program(
+            &ws,
+            "app",
+            target,
+            ArtifactKind::Executable,
+            &Scheduler::new(2),
+            true,
+        ) else {
             panic!("valid linked program rejected");
         };
         assert!(stats.verify_us > 0);
@@ -490,9 +458,14 @@ mod tests {
             panic!()
         };
         value.kind = ast::ExprKind::Int(41);
-        let Err(LinkError::Rejected(diagnostics)) =
-            linked_target_program(&ws, "app", target, false, &Scheduler::new(2), true)
-        else {
+        let Err(LinkError::Rejected(diagnostics)) = linked_target_program(
+            &ws,
+            "app",
+            target,
+            ArtifactKind::Executable,
+            &Scheduler::new(2),
+            true,
+        ) else {
             panic!("changed body accepted after linking");
         };
         assert!(

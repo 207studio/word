@@ -1,5 +1,5 @@
 mod cache;
-pub use cache::{compile_cached, CacheStats, CompileOptions, FragmentCache};
+pub use cache::{compile_cached, compile_selected, CacheStats, CompileOptions, FragmentCache};
 mod exits;
 mod hir_types;
 pub mod lower;
@@ -14,7 +14,6 @@ pub use lower::{lower_hir_program, lower_program, LowerOptions};
 use word_ast::ast::Program;
 use word_hir::HirProgram;
 use word_ir::{verify_module, IrModule};
-use word_ir_opt::optimize_module;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OptLevel {
@@ -29,7 +28,11 @@ pub fn compile_to_ir_with_opt(
     opts: LowerOptions,
     opt_level: OptLevel,
 ) -> Result<IrModule, String> {
-    verified(lower_program(program, opts)?, opt_level)
+    verified(
+        lower_program(program, opts)?,
+        opt_level,
+        &Default::default(),
+    )
 }
 
 pub fn compile_hir_to_ir_with_opt(
@@ -38,7 +41,11 @@ pub fn compile_hir_to_ir_with_opt(
     opts: LowerOptions,
     opt_level: OptLevel,
 ) -> Result<IrModule, String> {
-    verified(lower_hir_program(hir, program, opts)?, opt_level)
+    verified(
+        lower_hir_program(hir, program, opts)?,
+        opt_level,
+        &Default::default(),
+    )
 }
 
 pub fn compile_hir_with_lines(
@@ -82,14 +89,19 @@ pub fn compile_checked(
     verified(
         lower::lower_typed(hir, program, plans, opts, track_lines, contract_only)?,
         opt_level,
+        contract_only,
     )
 }
 
-fn verified(mut module: IrModule, opt_level: OptLevel) -> Result<IrModule, String> {
+fn verified(
+    mut module: IrModule,
+    opt_level: OptLevel,
+    contract_only: &std::collections::BTreeSet<String>,
+) -> Result<IrModule, String> {
     verify_module(&module)
         .map_err(|errs| format!("word-ir pre-opt verify failed:\n{}", errs.join("\n")))?;
     if opt_level == OptLevel::Release {
-        optimize_module(&mut module);
+        word_ir_opt::opt::optimize_selected(&mut module, contract_only)?;
         verify_module(&module)
             .map_err(|errs| format!("word-ir post-opt verify failed:\n{}", errs.join("\n")))?;
     }
@@ -106,6 +118,7 @@ mod tests {
     use super::*;
     use word_ir::format_module;
     use word_ir_interp::{interpret_entry, InterpResult, InterpVal};
+    use word_ir_opt::optimize_module;
     use word_parse::lexer::tokenize;
     use word_parse::parser::Parser;
 

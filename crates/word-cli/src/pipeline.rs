@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use word_hir::canonical_key;
 
 use word_ast::{ast, Span};
 use word_hash::ProofCache;
@@ -126,7 +127,288 @@ pub fn order_diagnostics(diagnostics: &mut [Diagnostic]) {
     });
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArtifactKind {
+    Executable,
+    Object,
+    WasmModule,
+    #[cfg(unix)]
+    TestHarness,
+    #[default]
+    CheckOnly,
+}
+
+impl ArtifactKind {
+    pub fn build(target: &str, object: bool) -> Self {
+        if target == "wasm32" {
+            Self::WasmModule
+        } else if object {
+            Self::Object
+        } else {
+            Self::Executable
+        }
+    }
+
+    pub fn for_program(self, target: &str, program: &ast::Program) -> Self {
+        if self == Self::Executable
+            && crate::ws::is_apple_object_target(target)
+            && !program.functions.iter().any(|f| f.name == "main")
+        {
+            Self::Object
+        } else {
+            self
+        }
+    }
+
+    pub fn keep_public(self) -> bool {
+        matches!(self, Self::Object | Self::WasmModule)
+    }
+
+    fn manifest(self, owner: Option<&str>, crate_name: &str) -> bool {
+        self == Self::Object
+            || self == Self::WasmModule && owner.is_none_or(|name| name == crate_name)
+    }
+
+    fn root(self, f: &ast::FnDecl, owner: Option<&str>) -> bool {
+        if f.is_lemma {
+            return false;
+        }
+        match self {
+            Self::CheckOnly => false,
+            #[cfg(unix)]
+            Self::TestHarness => f.name == crate::test::DISPATCH,
+            _ => {
+                f.name == "main"
+                    || f.is_extern_c
+                    || f.is_pub
+                        && f.mono_origin.is_none()
+                        && self.manifest(owner, &f.crate_name)
+                        && (self == Self::Object
+                            || owner.is_none_or(str::is_empty)
+                            || f.method_name.is_none())
+            }
+        }
+    }
+
+    fn owner(program: &ast::Program) -> Option<&str> {
+        program
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .map(|f| f.crate_name.as_str())
+    }
+
+    fn abi_items(self, program: &ast::Program) -> impl Iterator<Item = (&str, String)> {
+        let owner = Self::owner(program);
+        let structs = program
+            .structs
+            .iter()
+            .filter(move |s| s.is_pub && self.manifest(owner, &s.crate_name))
+            .map(|s| (s.name.as_str(), canonical_key(&s.crate_name, &s.name)));
+        let enums = program
+            .enums
+            .iter()
+            .filter(move |e| e.is_pub && self.manifest(owner, &e.crate_name))
+            .map(|e| (e.name.as_str(), canonical_key(&e.crate_name, &e.name)));
+        let constants = program
+            .consts
+            .iter()
+            .filter(move |c| c.is_pub && self.manifest(owner, &c.crate_name))
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    format!("const {}", canonical_key(&c.crate_name, &c.name)),
+                )
+            });
+        structs.chain(enums).chain(constants)
+    }
+
+    pub fn declarations(self, program: &ast::Program) -> BTreeSet<String> {
+        let owner = Self::owner(program);
+        program
+            .functions
+            .iter()
+            .filter(|f| self.root(f, owner))
+            .map(|f| f.name.clone())
+            .chain(self.abi_items(program).map(|(name, _)| name.to_owned()))
+            .collect()
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Object => "object",
+            Self::WasmModule => "wasm_module",
+            Self::Executable => "executable",
+            Self::CheckOnly => "check_only",
+            #[cfg(unix)]
+            Self::TestHarness => "test_harness",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Roots {
+    declared: BTreeSet<String>,
+    pub check: BTreeSet<String>,
+    instantiated: BTreeSet<String>,
+    pub emit: BTreeSet<String>,
+    emitted: BTreeSet<String>,
+    pub expose: BTreeMap<String, String>,
+    pub abi_types: BTreeSet<String>,
+    pub reason: BTreeMap<String, String>,
+}
+
+impl Roots {
+    fn select(&mut self, program: &ast::Program, kind: ArtifactKind) -> Result<(), String> {
+        if kind == ArtifactKind::CheckOnly {
+            return Ok(());
+        }
+        self.abi_types
+            .extend(kind.abi_items(program).map(|(_, key)| key));
+        let owner = ArtifactKind::owner(program);
+        let mut seeds = word_mono::MonoSeeds {
+            functions: program
+                .functions
+                .iter()
+                .filter(|f| kind.root(f, owner))
+                .map(|f| canonical_key(&f.crate_name, &f.name))
+                .collect(),
+            abi_types: self.abi_types.clone(),
+        };
+        if kind.keep_public() {
+            let public = word_mono::public_instances(program)?;
+            seeds.functions.extend(
+                program
+                    .functions
+                    .iter()
+                    .filter(|f| {
+                        kind.manifest(owner, &f.crate_name) && f.is_pub && f.mono_origin.is_some()
+                    })
+                    .map(|f| canonical_key(&f.crate_name, &f.name))
+                    .filter(|key| public.contains(key)),
+            );
+        }
+        let planned = word_mono::plan(program, &seeds, word_mono::PlanMode::Emit)?;
+        self.reason = planned.reason;
+        for f in &planned.program.functions {
+            let key = canonical_key(&f.crate_name, &f.name);
+            self.emit.insert(key.clone());
+            if kind.root(f, owner) || kind.keep_public() && f.is_pub {
+                let symbol = if f.is_extern_c {
+                    f.name.rsplit("::").next().unwrap_or(&f.name)
+                } else {
+                    &f.name
+                };
+                if self.expose.insert(symbol.into(), key).is_some() {
+                    return Err(format!("duplicate export '{symbol}'"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_declarations(&mut self, program: &ast::Program) {
+        self.declared.extend(
+            program
+                .functions
+                .iter()
+                .map(|f| canonical_key(&f.crate_name, &f.name)),
+        );
+    }
+
+    pub fn record_crate(&mut self, program: &ast::Program, result: &crate::ws::CrateVerifyResult) {
+        self.record_declarations(program);
+        self.check.extend(result.checked.iter().cloned());
+        self.instantiated.extend(result.instances.iter().cloned());
+    }
+
+    fn validate_module(&self, program: &ast::Program, module: &IrModule) -> Result<(), String> {
+        let mut exports: BTreeSet<_> = self.expose.values().map(String::as_str).collect();
+        for f in &program.functions {
+            let key = canonical_key(&f.crate_name, &f.name);
+            if let Some(id) = module.fn_index.get(&f.name) {
+                let ir = module
+                    .functions
+                    .get(id.0 as usize)
+                    .ok_or_else(|| format!("invalid lowered ID for {key}"))?;
+                if ir.name != f.name || ir.crate_name != f.crate_name || !self.emit.contains(&key) {
+                    return Err(format!("lowered body outside emission plan: {key}"));
+                }
+                let exposed = exports.remove(key.as_str());
+                if ir.is_extern_c != f.is_extern_c || ir.is_pub != (f.is_pub && exposed) {
+                    return Err(format!("lowered ABI disagrees with export plan: {key}"));
+                }
+            }
+        }
+        if let Some(key) = exports.first() {
+            return Err(format!("missing lowered export: {key}"));
+        }
+        Ok(())
+    }
+
+    pub fn record_module(&mut self, module: &IrModule) {
+        let key = |f: &word_ir::IrFunc| canonical_key(&f.crate_name, &f.name);
+        self.emitted = module.functions.iter().map(key).collect();
+        for f in &module.functions {
+            for id in word_ir::live::targets(f) {
+                let target = &module.functions[id.0 as usize];
+                self.reason.entry(key(target)).or_insert_with(|| key(f));
+            }
+        }
+    }
+
+    fn json(&self) -> String {
+        let strings = |s: &BTreeSet<String>| json_str_array(s.iter().map(String::as_str));
+        let reason = self
+            .reason
+            .iter()
+            .map(|(k, v)| format!("{}: {}", json_str(k), json_str(v)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            r#"{{"declared": {}, "check": {}, "instantiated": {}, "emit": {}, "emitted": {}, "expose": {}, "abi_types": {}, "reason": {{{}}}}}"#,
+            strings(&self.declared),
+            strings(&self.check),
+            strings(&self.instantiated),
+            strings(&self.emit),
+            strings(&self.emitted),
+            json_str_array(self.expose.keys().map(String::as_str)),
+            strings(&self.abi_types),
+            reason
+        )
+    }
+
+    pub fn report_fields(
+        &self,
+        plan: Option<&word_ir::live::RuntimePlan>,
+        target: &str,
+        kind: ArtifactKind,
+        bytes: &[u8],
+        object: Option<&[u8]>,
+        agent: bool,
+    ) -> Result<String, String> {
+        let plan = plan.ok_or_else(|| format!("missing runtime plan for {target}"))?;
+        let json = word_codegen::size::report_with_format(
+            plan,
+            target,
+            kind.label(),
+            bytes,
+            object,
+            agent,
+        )?;
+        if !agent {
+            return Ok(json);
+        }
+        Ok(format!(
+            r#""size_report": {json}, "roots": {}, "#,
+            self.json()
+        ))
+    }
+}
+
 pub struct CheckedUnit {
+    pub kind: ArtifactKind,
+    pub roots: Roots,
     fragments: crate::fragments::Fragments,
     program: ast::Program,
     hir: HirProgram,
@@ -161,6 +443,12 @@ impl CheckedUnit {
             .map_err(|error| vec![hir_diagnostic(error, sources)])?;
         Ok((
             Self {
+                kind: ArtifactKind::CheckOnly,
+                roots: Roots {
+                    check: exits.keys().cloned().collect(),
+                    instantiated: concrete_instances(&program),
+                    ..Default::default()
+                },
                 fragments: crate::fragments::Fragments::new(target, &report.proof_hashes, enabled),
                 program,
                 hir,
@@ -185,33 +473,24 @@ impl CheckedUnit {
         &self.target
     }
 
-    pub fn with_contract_only(mut self, names: BTreeSet<String>) -> Self {
-        self.excluded_exports.extend(names);
-        self
-    }
-
-    pub fn select_executable_exports(&mut self) {
-        let Some(entry) = self.program.functions.iter().find(|f| f.name == "main") else {
-            return;
-        };
-        self.excluded_exports.extend(
-            self.program
-                .functions
-                .iter()
-                .filter(|f| f.is_pub && !f.is_extern_c && f.crate_name != entry.crate_name)
-                .map(|f| f.name.clone()),
-        );
-    }
-
-    pub fn header_program(&self) -> std::borrow::Cow<'_, ast::Program> {
-        if self.excluded_exports.is_empty() && !self.program.functions.iter().any(|f| f.is_lemma) {
-            return std::borrow::Cow::Borrowed(&self.program);
-        }
-        let mut header = self.program.clone();
-        header
+    pub fn select(
+        mut self,
+        kind: ArtifactKind,
+        sources: &word_ast::SourceMap,
+    ) -> Result<Self, Vec<Diagnostic>> {
+        self.kind = kind.for_program(&self.target, &self.program);
+        self.roots
+            .select(&self.program, self.kind)
+            .map_err(|msg| vec![hir_diagnostic(mismatch(msg), sources)])?;
+        let exposed: BTreeSet<_> = self.roots.expose.values().collect();
+        self.excluded_exports = self
+            .program
             .functions
-            .retain(|f| !f.is_lemma && (f.is_extern_c || !self.excluded_exports.contains(&f.name)));
-        std::borrow::Cow::Owned(header)
+            .iter()
+            .filter(|f| !exposed.contains(&canonical_key(&f.crate_name, &f.name)))
+            .map(|f| f.name.clone())
+            .collect();
+        Ok(self)
     }
 
     pub fn to_ir(&self, opts: LowerOptions, opt: OptLevel) -> Result<IrModule, String> {
@@ -229,7 +508,7 @@ impl CheckedUnit {
         opt: OptLevel,
         track_lines: bool,
     ) -> Result<(IrModule, CacheStats), String> {
-        word_ir_lower::compile_cached(
+        let result = word_ir_lower::compile_selected(
             &self.hir,
             &self.program,
             &self.exits,
@@ -240,8 +519,13 @@ impl CheckedUnit {
                 contract_only: &self.excluded_exports,
             },
             &self.fragments,
-        )
-        .inspect(|_| self.fragments.commit())
+            (self.kind != ArtifactKind::CheckOnly).then_some(&self.roots.expose),
+        )?;
+        if self.kind != ArtifactKind::CheckOnly {
+            self.roots.validate_module(&self.program, &result.0)?;
+        }
+        self.fragments.commit();
+        Ok(result)
     }
 }
 
@@ -432,8 +716,22 @@ pub fn elaborate_checked(
     })
 }
 
-fn bare(name: &str) -> &str {
-    name.rsplit("::").next().unwrap_or(name)
+pub fn modular_templates(
+    program: &ast::Program,
+    names: Vec<String>,
+    owner: &str,
+) -> BTreeSet<String> {
+    let names: BTreeSet<_> = names.into_iter().collect();
+    program
+        .functions
+        .iter()
+        .filter(|f| {
+            !f.type_params.is_empty()
+                && (owner.is_empty() || f.crate_name == owner)
+                && names.contains(&f.name)
+        })
+        .map(|f| format!("fn {}", canonical_key(&f.crate_name, &f.name)))
+        .collect()
 }
 
 pub fn generic_templates(program: &ast::Program) -> BTreeSet<String> {
@@ -441,36 +739,45 @@ pub fn generic_templates(program: &ast::Program) -> BTreeSet<String> {
         .structs
         .iter()
         .filter(|s| !s.type_params.is_empty())
-        .map(|s| format!("struct {}", bare(&s.name)));
+        .map(|s| format!("struct {}", canonical_key(&s.crate_name, &s.name)));
     let enums = program
         .enums
         .iter()
         .filter(|e| !e.type_params.is_empty())
-        .map(|e| format!("enum {}", bare(&e.name)));
+        .map(|e| format!("enum {}", canonical_key(&e.crate_name, &e.name)));
     let functions = program
         .functions
         .iter()
         .filter(|f| !f.type_params.is_empty())
-        .map(|f| format!("fn {}", bare(&f.name)));
+        .map(|f| format!("fn {}", canonical_key(&f.crate_name, &f.name)));
     structs.chain(enums).chain(functions).collect()
 }
 
-pub fn instantiated_templates(mono: &ast::Program) -> BTreeSet<String> {
-    let structs = mono
-        .structs
-        .iter()
-        .filter_map(|s| s.mono_origin.as_deref())
-        .map(|n| format!("struct {}", bare(n)));
-    let enums = mono
-        .enums
-        .iter()
-        .filter_map(|e| e.mono_origin.as_deref())
-        .map(|n| format!("enum {}", bare(n)));
-    let functions = mono
+pub fn concrete_instances(program: &ast::Program) -> BTreeSet<String> {
+    program
         .functions
         .iter()
-        .filter_map(|f| f.mono_origin.as_deref())
-        .map(|n| format!("fn {}", bare(n)));
+        .filter(|f| f.mono_origin.is_some())
+        .map(|f| canonical_key(&f.crate_name, &f.name))
+        .collect()
+}
+
+pub fn instantiated_templates(mono: &ast::Program) -> BTreeSet<String> {
+    let structs = mono.structs.iter().filter_map(|s| {
+        s.mono_origin
+            .as_deref()
+            .map(|n| format!("struct {}", canonical_key(&s.crate_name, n)))
+    });
+    let enums = mono.enums.iter().filter_map(|e| {
+        e.mono_origin
+            .as_deref()
+            .map(|n| format!("enum {}", canonical_key(&e.crate_name, n)))
+    });
+    let functions = mono.functions.iter().filter_map(|f| {
+        f.mono_origin
+            .as_deref()
+            .map(|n| format!("fn {}", canonical_key(&f.crate_name, n)))
+    });
     structs.chain(enums).chain(functions).collect()
 }
 
@@ -506,6 +813,29 @@ mod tests {
         word_parse::parser::Parser::new(tokens)
             .parse_program()
             .unwrap()
+    }
+
+    #[test]
+    fn distinct_owners_do_not_share_generic_coverage() {
+        let mut p = parse("fn id<T>(x:T)->T { ret x }");
+        p.functions[0].crate_name = "left".into();
+        let mut other = p.functions[0].clone();
+        other.crate_name = "right".into();
+        p.functions.push(other);
+        let covered = modular_templates(&p, vec!["id".into()], "left");
+        let missing: Vec<_> = generic_templates(&p)
+            .difference(&covered)
+            .cloned()
+            .collect();
+        assert_eq!(missing, ["fn right::id"]);
+    }
+
+    #[test]
+    fn size_report_requires_a_recorded_plan() {
+        let error = Roots::default()
+            .report_fields(None, "wasm32", ArtifactKind::WasmModule, &[], None, true)
+            .unwrap_err();
+        assert!(error.contains("missing runtime plan"));
     }
 
     #[test]

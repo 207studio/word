@@ -4,6 +4,7 @@ use word_ast::{Program, SourceMap};
 
 pub struct DebugInfo<'a> {
     program: &'a Program,
+    module: Option<&'a crate::IrModule>,
     drops: BTreeMap<String, word_ast::Span>,
     sources: &'a SourceMap,
 }
@@ -233,8 +234,20 @@ impl<'a> DebugInfo<'a> {
         }
         Self {
             program,
+            module: None,
             sources,
             drops,
+        }
+    }
+
+    pub fn for_module(
+        program: &'a Program,
+        sources: &'a SourceMap,
+        module: &'a crate::IrModule,
+    ) -> Self {
+        Self {
+            module: Some(module),
+            ..Self::new(program, sources)
         }
     }
 
@@ -261,6 +274,19 @@ impl<'a> DebugInfo<'a> {
             .iter()
             .map(|(name, span)| (name.as_str(), *span, false));
         for (name, span, global) in ordinary.chain(drops) {
+            let global = if let Some(module) = self.module {
+                let Some(&id) = module.fn_index.get(name) else {
+                    continue;
+                };
+                let func = module
+                    .functions
+                    .get(id.0 as usize)
+                    .filter(|f| f.id == id && f.name == name)
+                    .ok_or_else(|| format!("invalid debug function index for '{name}'"))?;
+                func.is_pub || func.is_extern_c || Some(id) == module.entry
+            } else {
+                global
+            };
             let Some(&start) = offsets.get(name) else {
                 continue;
             };

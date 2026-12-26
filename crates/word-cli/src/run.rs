@@ -212,7 +212,14 @@ pub fn cmd_ws_run(args: &[String]) {
     }
 
     crate::ws::release_verification(&mut ws);
-    let unit = match linked_target_program(&ws, &bin, target, false, &scheduler, use_cache) {
+    let unit = match linked_target_program(
+        &ws,
+        &bin,
+        target,
+        crate::pipeline::ArtifactKind::Executable,
+        &scheduler,
+        use_cache,
+    ) {
         Ok((p, _)) => p,
         Err(LinkError::Pkg(e)) => {
             emit_pkg_error(&e, agent_fmt);

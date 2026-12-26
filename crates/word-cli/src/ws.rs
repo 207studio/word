@@ -31,7 +31,7 @@ use crate::link::{
 };
 use crate::load::{self, sealed_sets, LoadedWorkspace};
 use crate::merge;
-use crate::pipeline::{self, CheckedUnit};
+use crate::pipeline::{self, ArtifactKind, CheckedUnit};
 use crate::run;
 use crate::scheduler::{Phase, Scheduler};
 use crate::trust::Trust;
@@ -56,10 +56,9 @@ pub fn lower_unit(
     unit: &CheckedUnit,
     opt: word_ir_lower::OptLevel,
 ) -> Result<(word_ir::IrModule, word_ir_lower::CacheStats), String> {
-    let target = unit.target();
     unit.emit(
         word_ir_lower::LowerOptions {
-            keep_pub_exports: target == "wasm32" || is_apple_object_target(target),
+            keep_pub_exports: unit.kind.keep_public(),
         },
         opt,
         false,
@@ -87,13 +86,13 @@ pub fn compile_module_bytes(
 
 pub fn write_sibling_c_header(
     out_path: &Path,
-    prog: &ast::Program,
+    unit: &CheckedUnit,
     stem: &str,
 ) -> Result<(), String> {
-    write_header(out_path, c_header_source(prog, stem))
+    write_header(out_path, c_header_source(unit, stem))
 }
 
-fn c_header_source(prog: &ast::Program, stem: &str) -> String {
+fn c_header_source(unit: &CheckedUnit, stem: &str) -> String {
     let guard: String = stem
         .chars()
         .map(|c| {
@@ -104,7 +103,12 @@ fn c_header_source(prog: &ast::Program, stem: &str) -> String {
             }
         })
         .collect();
-    c_header::generate_c_header(prog, &format!("WORD_{}_H", guard))
+    c_header::generate_c_header_for(
+        unit.program(),
+        &format!("WORD_{}_H", guard),
+        &unit.roots.expose,
+        &unit.roots.abi_types,
+    )
 }
 
 fn write_header(out_path: &Path, header_src: String) -> Result<(), String> {
@@ -144,6 +148,8 @@ pub struct CrateVerifyResult {
     pub diagnostics: Vec<Diagnostic>,
     pub templates: BTreeSet<String>,
     pub instantiated: BTreeSet<String>,
+    pub checked: BTreeSet<String>,
+    pub instances: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -248,7 +254,7 @@ pub fn dispatch_ws(args: &[String]) {
 pub fn ws_usage() {
     eprintln!("WORD v2.0 Workspace Commands:");
     eprintln!("  wordc ws verify         [dir] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
-    eprintln!("  wordc ws build          [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--linker=system|none] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc ws build          [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--linker=system|none] [--size-report] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc ws run            [dir] --crate=<bin> [--std=DIR] [--jobs=N] [--no-cache] [-- args]");
     eprintln!("  wordc ws inspect        [dir] [--compact] [--target=<t>] [--std=DIR] [--format=agent|human]");
     eprintln!("  wordc ws audit          [dir] [--target=<t>] [--std=DIR] [--format=agent|human]");
@@ -504,12 +510,12 @@ fn verify_single_crate(
                     diagnostics: mod_report.diagnostics,
                     templates,
                     instantiated: BTreeSet::new(),
+                    checked: BTreeSet::new(),
+                    instances: BTreeSet::new(),
                 });
             }
-            for name in verified_fns {
-                let bare = name.rsplit("::").next().unwrap_or(&name);
-                modular_verified.insert(format!("fn {}", bare));
-            }
+            modular_verified =
+                pipeline::modular_templates(&rc.resolved_program, verified_fns, &rc.name);
         }
     }
 
@@ -530,6 +536,8 @@ fn verify_single_crate(
                     diagnostics: vec![*d],
                     templates: BTreeSet::new(),
                     instantiated: BTreeSet::new(),
+                    checked: BTreeSet::new(),
+                    instances: BTreeSet::new(),
                 });
             }
         };
@@ -577,6 +585,13 @@ fn verify_single_crate(
         }
     }
     let mut instantiated = pipeline::instantiated_templates(&program);
+    let mut checked: BTreeSet<_> = report
+        .proof_hashes
+        .keys()
+        .filter(|k| k.contains("::"))
+        .cloned()
+        .collect();
+    checked.extend(modular_verified.iter().cloned());
     instantiated.extend(modular_verified);
     pipeline::order_diagnostics(&mut own_diags);
     let result = CrateVerifyResult {
@@ -592,6 +607,8 @@ fn verify_single_crate(
         diagnostics: own_diags,
         templates,
         instantiated,
+        checked,
+        instances: pipeline::concrete_instances(&program),
     };
     Ok(result)
 }
@@ -985,6 +1002,9 @@ fn cmd_ws_verify(args: &[String]) {
 }
 
 struct Assembled {
+    plan: Option<word_ir::live::RuntimePlan>,
+    roots: pipeline::Roots,
+    kind: ArtifactKind,
     bytes: Vec<u8>,
     header: Option<String>,
     link_stats: crate::link::LinkStats,
@@ -1033,6 +1053,7 @@ impl AssemblyError {
 }
 
 struct BuildArtifactTelemetry {
+    size_fields: String,
     crate_name: String,
     target: String,
     output: String,
@@ -1095,6 +1116,7 @@ fn cmd_ws_build(args: &[String]) {
     let mut crate_filter: Option<String> = None;
     let mut release = false;
     let mut target_raw = String::from("linux-x64");
+    let mut size_report = false;
     let mut out_opt: Option<String> = None;
     let mut jobs = default_jobs();
     let mut agent_fmt = false;
@@ -1147,6 +1169,8 @@ fn cmd_ws_build(args: &[String]) {
             }
         } else if arg == "--release" {
             release = true;
+        } else if arg == "--size-report" {
+            size_report = true;
         } else if arg == "--no-cache" {
             use_cache = false;
         } else if let Some(c) = arg.strip_prefix("--crate=") {
@@ -1501,26 +1525,18 @@ fn cmd_ws_build(args: &[String]) {
             let (bin_crate, target) = &plan[i];
             let ws = &loads[target].ws;
             let t_cg = Instant::now();
-            let (mut linked, link_stats) = linked_target_program(
-                ws,
-                bin_crate,
-                target,
-                is_apple_object_target(target),
-                worker,
-                use_cache,
-            )
-            .map_err(AssemblyError::Link)?;
+            let link_exe = linker == Some(Linker::System)
+                && is_apple_object_target(target)
+                && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
+            let kind = ArtifactKind::build(target, is_apple_object_target(target) && !link_exe);
+            let (mut linked, link_stats) =
+                linked_target_program(ws, bin_crate, target, kind, worker, use_cache)
+                    .map_err(AssemblyError::Link)?;
             let opt = if release {
                 word_ir_lower::OptLevel::Release
             } else {
                 word_ir_lower::OptLevel::Fast
             };
-            let link_exe = linker == Some(Linker::System)
-                && is_apple_object_target(target)
-                && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
-            if link_exe {
-                linked.select_executable_exports();
-            }
             let module = lower_unit(&linked, opt);
             if linker == Some(Linker::System) {
                 check_system_linker(
@@ -1530,11 +1546,29 @@ fn cmd_ws_build(args: &[String]) {
                 .map_err(AssemblyError::Linker)?;
             }
             let (module, ir) = module.map_err(AssemblyError::Codegen)?;
-            let bytes = compile_module_bytes(&linked, &module).map_err(AssemblyError::Codegen)?;
-            let header = is_apple_object_target(target)
-                .then(|| c_header_source(&linked.header_program(), bin_crate));
+            if size_report {
+                let closure = ws
+                    .graph
+                    .transitive_closure(bin_crate)
+                    .expect("validated closure");
+                for r in &target_summaries[target].results {
+                    if closure.contains(&r.crate_name) {
+                        linked
+                            .roots
+                            .record_crate(&ws.crates[&r.crate_name].resolved_program, r);
+                    }
+                }
+                linked.roots.record_module(&module);
+            }
+            let (bytes, plan) =
+                word_ir::live::capture(size_report, || compile_module_bytes(&linked, &module));
+            let header =
+                is_apple_object_target(target).then(|| c_header_source(&linked, bin_crate));
             Ok(Assembled {
-                bytes,
+                plan,
+                kind: linked.kind,
+                roots: linked.roots,
+                bytes: bytes.map_err(AssemblyError::Codegen)?,
                 header,
                 link_stats,
                 link_exe,
@@ -1549,6 +1583,9 @@ fn cmd_ws_build(args: &[String]) {
         .collect();
     for ((bin_crate, target), artifact) in plan.iter().zip(ready) {
         let Assembled {
+            plan,
+            roots,
+            kind,
             bytes,
             header,
             link_stats,
@@ -1585,12 +1622,17 @@ fn cmd_ws_build(args: &[String]) {
             }
         }
         let mut header_base = out_path.clone();
+        let mut object_bytes = None;
         let written = if link_exe {
             if out_opt.as_deref().map(Path::new) != Some(out_path.as_path()) {
                 out_path.set_extension("");
             }
             header_base = PathBuf::from(format!("{}.o", out_path.display()));
-            link_executable(&bytes, &out_path).map_err(|e| ("E_LINK", e, LINK_HINT))
+            let result = link_executable(&bytes, &out_path).map_err(|e| ("E_LINK", e, LINK_HINT));
+            if size_report {
+                object_bytes = Some(bytes);
+            }
+            result
         } else {
             fs::write(&out_path, &bytes).map(|()| bytes).map_err(|e| {
                 (
@@ -1655,6 +1697,33 @@ fn cmd_ws_build(args: &[String]) {
             }
         }
 
+        let size_fields = if size_report {
+            roots
+                .report_fields(
+                    plan.as_ref(),
+                    target,
+                    kind,
+                    &bytes,
+                    object_bytes.as_deref(),
+                    agent_fmt,
+                )
+                .unwrap_or_else(|e| {
+                    emit_error(
+                        agent_fmt,
+                        "E_SIZE_REPORT",
+                        Some(bin_crate),
+                        Some(&out_path.display().to_string()),
+                        None,
+                        None,
+                        None,
+                        &e,
+                        None,
+                    );
+                    process::exit(4)
+                })
+        } else {
+            String::new()
+        };
         let sha256 = sha256_hex(&bytes);
         let link_and_codegen_us = elapsed + t_cg.elapsed().as_micros();
 
@@ -1687,6 +1756,7 @@ fn cmd_ws_build(args: &[String]) {
 
         let (verify_us, codegen_us) = link_stats.timings(crate_verify_us, link_and_codegen_us);
         artifacts.push(BuildArtifactTelemetry {
+            size_fields,
             crate_name: bin_crate.clone(),
             target: target.clone(),
             output: out_path.display().to_string(),
@@ -1709,7 +1779,8 @@ fn cmd_ws_build(args: &[String]) {
             .iter()
             .map(|a| {
                 format!(
-                    "{{\"crate\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"dce_removed_fns\": {}, \"eliminated_bounds_checks\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}}}",
+                    "{{{}\"crate\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"dce_removed_fns\": {}, \"eliminated_bounds_checks\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}}}",
+                    a.size_fields,
                     json_str(&a.crate_name),
                     json_str(&a.target),
                     json_str(&a.output),
@@ -1764,6 +1835,9 @@ fn cmd_ws_build(args: &[String]) {
                 a.verify_us,
                 a.codegen_us,
             );
+            if size_report {
+                println!("  {}", a.size_fields);
+            }
         }
     }
 }

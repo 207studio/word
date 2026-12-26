@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use word_ast::ast::Program;
 
-use crate::{apple_artifact, apple_codegen, finish_apple_artifact, Arm64Artifact};
+#[cfg(test)]
+use crate::apple_artifact;
+use crate::{apple_codegen, finish_apple_artifact, Arm64Artifact, CodegenAArch64};
 use word_ir::debug::{DebugFunction, DebugInfo, DwarfSection};
 use word_ir::IrModule;
 use word_ir_lower::{compile_to_ir, LowerOptions};
@@ -98,8 +100,8 @@ pub fn compile_ir_to_macho_arm64_bytes(
     module: &IrModule,
     platform: ApplePlatform,
 ) -> Result<Vec<u8>, String> {
-    let artifact = apple_artifact(module, platform)?;
-    wrap_macho64_arm64_object(&artifact, platform)
+    encode_module(module, apple_codegen(module, platform)?, platform, &[], &[])
+        .map(|(bytes, _)| bytes)
 }
 
 pub struct MachODebugObject {
@@ -115,13 +117,12 @@ pub fn compile_ir_to_macho_arm64_debug(
 ) -> Result<MachODebugObject, String> {
     let cg = apple_codegen(module, platform)?;
     let functions = debug.functions(&cg.fn_offsets, &cg.lines, "main", 0, cg.code.len())?;
-    let artifact = finish_apple_artifact(module, cg)?;
     let sections = word_ir::debug::dwarf_sections(&functions)?;
-    let bytes = encode_object(&artifact, platform, &functions, &sections)?;
+    let (bytes, entry_offset) = encode_module(module, cg, platform, &functions, &sections)?;
     Ok(MachODebugObject {
         bytes,
         sections,
-        entry_offset: artifact.entry_offset,
+        entry_offset,
     })
 }
 
@@ -180,6 +181,32 @@ fn pack_arm64_reloc_word(
         | ((reloc_type & 0xF) << 28)
 }
 
+fn commands_size(nsects: usize) -> usize {
+    SEGMENT_COMMAND_64_SIZE
+        + SECTION_64_SIZE * nsects
+        + BUILD_VERSION_COMMAND_SIZE
+        + SYMTAB_COMMAND_SIZE
+}
+
+fn encode_module(
+    module: &IrModule,
+    cg: CodegenAArch64,
+    platform: ApplePlatform,
+    functions: &[DebugFunction<'_>],
+    dwarf: &[DwarfSection],
+) -> Result<(Vec<u8>, usize), String> {
+    let nsects = 1 + usize::from(!cg.rodata.is_empty()) + dwarf.len();
+    let plan = cg.runtime_plan(module, MACH_HEADER_64_SIZE + commands_size(nsects));
+    let artifact = finish_apple_artifact(module, cg)?;
+    let bytes = encode_object(&artifact, platform, functions, dwarf)?;
+    if let Some(mut plan) = plan {
+        plan.exports.extend(artifact.exports.into_keys());
+        word_ir::live::publish(plan);
+    }
+    Ok((bytes, artifact.entry_offset))
+}
+
+#[cfg(test)]
 pub(crate) fn wrap_macho64_arm64_object(
     artifact: &Arm64Artifact,
     platform: ApplePlatform,
@@ -196,7 +223,7 @@ fn encode_object(
     let has_rodata = !artifact.rodata.is_empty();
     let nsects = 1 + usize::from(has_rodata) + dwarf.len();
     let seg_cmd_size = SEGMENT_COMMAND_64_SIZE + SECTION_64_SIZE * nsects;
-    let sizeofcmds = seg_cmd_size + BUILD_VERSION_COMMAND_SIZE + SYMTAB_COMMAND_SIZE;
+    let sizeofcmds = commands_size(nsects);
 
     let text_fileoff = MACH_HEADER_64_SIZE + sizeofcmds;
     debug_assert!(text_fileoff % 8 == 0);

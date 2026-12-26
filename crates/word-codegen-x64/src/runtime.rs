@@ -1,4 +1,5 @@
-use word_ir::{IntrinsicKind, ValueId};
+use std::collections::BTreeSet;
+use word_ir::{Inst, IntrinsicKind, IrModule, ValueId};
 
 use super::{CodegenX64, FrameLayout, Reg, PAGE_SIZE, R10, RSI};
 
@@ -8,6 +9,73 @@ const THREAD_MAP_SIZE: u32 = GUARD_SIZE + STACK_SIZE;
 const CONTROL_SIZE: u32 = 64;
 const CLONE_THREAD_FLAGS: u32 =
     0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x4_0000 | 0x10_0000 | 0x20_0000;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Helper {
+    PrintI64,
+    PrintlnStr,
+    FsOpen,
+    NetListen,
+    NetConnect,
+    ExecSh,
+    ThreadSpawn,
+    ThreadJoin,
+    Env,
+}
+
+impl Helper {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::PrintI64 => "__word_print_i64",
+            Self::PrintlnStr => "__word_println_str",
+            Self::FsOpen => "__word_fs_open",
+            Self::NetListen => "__word_net_tcp_listen",
+            Self::NetConnect => "__word_net_tcp_connect",
+            Self::ExecSh => "__word_os_exec_sh",
+            Self::ThreadSpawn => "__word_thread_spawn",
+            Self::ThreadJoin => "__word_thread_join",
+            Self::Env => "__word_env",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RuntimeNeeds {
+    pub initial_stack: bool,
+    pub helpers: BTreeSet<Helper>,
+}
+
+impl RuntimeNeeds {
+    pub(super) fn scan(module: &IrModule) -> Self {
+        use IntrinsicKind::*;
+        let mut needs = Self::default();
+        for inst in module
+            .functions
+            .iter()
+            .filter(|f| f.leaf_const_ret.is_none())
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+        {
+            let Inst::Intrinsic { kind, args, .. } = inst else {
+                continue;
+            };
+            needs.initial_stack |= matches!(kind, OsArgc | OsArgv | OsEnvLen | OsEnv);
+            needs.helpers.insert(match (kind, args.len()) {
+                (IoPrintI64, 1 | 2) | (IoWrite | IoPrintln, 1) => Helper::PrintI64,
+                (IoPrintln, 2) => Helper::PrintlnStr,
+                (FsOpen, 4) => Helper::FsOpen,
+                (NetTcpListen, 1) => Helper::NetListen,
+                (NetTcpConnect, 2) => Helper::NetConnect,
+                (OsExecSh, 2) => Helper::ExecSh,
+                (ThreadSpawn, 2) => Helper::ThreadSpawn,
+                (ThreadJoin, 1) => Helper::ThreadJoin,
+                (OsEnvLen | OsEnv, 2) => Helper::Env,
+                _ => continue,
+            });
+        }
+        needs
+    }
+}
 
 impl CodegenX64 {
     pub(super) fn load_args(
@@ -92,8 +160,6 @@ impl CodegenX64 {
     }
 
     pub(super) fn emit_runtime_thread_spawn(&mut self) {
-        self.fn_offsets
-            .insert("__word_thread_spawn".to_string(), self.code.len());
         self.emit(&[0x57, 0x56, 0x31, 0xff, 0xbe]);
         self.emit_u32(THREAD_MAP_SIZE);
         self.emit(&[0xba, 3, 0, 0, 0, 0x41, 0xba, 0x22, 0x40, 0, 0]);
@@ -136,8 +202,6 @@ impl CodegenX64 {
     }
 
     pub(super) fn emit_runtime_thread_join(&mut self) {
-        self.fn_offsets
-            .insert("__word_thread_join".to_string(), self.code.len());
         let wait = self.code.len();
         self.emit(&[0x8b, 0x07, 0x85, 0xc0]);
         let jz_done = self.emit_jz_placeholder();
@@ -158,8 +222,6 @@ impl CodegenX64 {
     }
 
     pub(super) fn emit_runtime_env(&mut self) {
-        self.fn_offsets
-            .insert("__word_env".to_string(), self.code.len());
         self.emit(&[0x4c, 0x8d, 0x05]);
         let pos = self.code.len();
         self.emit_i32(0);

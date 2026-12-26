@@ -1058,7 +1058,7 @@ fn branch_rotates_registers_and_spills_then_fans_out_on_exit() {
     use word_ir::regalloc::{allocate_with_temporaries, CopyOp, Location};
     use ValueId as V;
 
-    let mut module = module_of("fn main() -> i64 eff { io } { io.println(1); ret 1; }");
+    let mut module = module_of("fn main() -> i64 { ret 1; }");
     module.used_intrinsics.insert(IntrinsicKind::IoPrintln);
     let f = &mut module.functions[0];
     f.leaf_const_ret = None;

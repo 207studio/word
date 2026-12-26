@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod cache;
-pub use cache::{optimize_cached, OptReport};
+pub use cache::{optimize_cached, optimize_cached_selected, OptReport};
 mod cse;
 mod inline;
 mod loops;
@@ -60,6 +60,10 @@ fn prepare(func: &mut IrFunc, stable: bool) {
 }
 
 pub fn optimize_module(module: &mut IrModule) {
+    optimize_selected(module, &BTreeSet::new()).expect("invalid optimized IR references");
+}
+
+pub fn optimize_selected(module: &mut IrModule, excluded: &BTreeSet<String>) -> Result<(), String> {
     let mut stable = single_threaded(module);
     if has_calls(module) {
         for func in &mut module.functions {
@@ -71,7 +75,7 @@ pub fn optimize_module(module: &mut IrModule) {
     for func in &mut module.functions {
         optimize_func(func, stable);
     }
-    recompute_used_intrinsics(module);
+    word_ir::live::compact(module, excluded)
 }
 
 fn optimize_func(func: &mut IrFunc, stable: bool) {
@@ -1383,31 +1387,6 @@ fn detect_leaf_const_ret(func: &IrFunc) -> Option<i64> {
     None
 }
 
-fn recompute_used_intrinsics(module: &mut IrModule) {
-    let mut used: BTreeSet<IntrinsicKind> = BTreeSet::new();
-    for func in &module.functions {
-        for block in &func.blocks {
-            for inst in &block.insts {
-                if let Inst::Intrinsic { kind, .. } = *inst {
-                    used.insert(kind);
-                }
-            }
-        }
-    }
-    module.used_intrinsics = used;
-    let called: BTreeSet<&str> = module
-        .functions
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-        .filter_map(|inst| match inst {
-            Inst::ExternCall { name, .. } => Some(name.as_str()),
-            _ => None,
-        })
-        .collect();
-    module.externs.retain(|e| called.contains(e.name.as_str()));
-}
-
 #[cfg(test)]
 pub(crate) fn check_stages(input: &IrModule, mut check: impl FnMut(&str, &IrModule)) {
     let mut module = input.clone();
@@ -1423,6 +1402,7 @@ pub(crate) fn check_stages(input: &IrModule, mut check: impl FnMut(&str, &IrModu
             promote::compact_slots(func);
         }
     }
+    word_ir::live::reindex(&mut module).unwrap();
     check("mem2reg", &module);
     for func in &mut module.functions {
         cse::simplify_params(func);

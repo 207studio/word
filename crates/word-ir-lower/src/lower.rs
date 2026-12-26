@@ -83,15 +83,15 @@ pub(crate) fn assemble(
     let callees = Callees::new(hir, program);
     let bodies = HirBodies::new(hir, program, &callees)?;
 
-    let mut roots = export_roots(program, &bodies, &layouts, opts, contract_only);
-    let own = collect_reachable_fns(program, &bodies, &layouts, roots.clone());
-    for (d, types) in program.drops.iter().zip(&bodies.drops) {
-        collect_stmt_callees(&d.body, types, &mut roots, &layouts);
-    }
-    let reachable = collect_reachable_fns(program, &bodies, &layouts, roots);
-
-    let mut fn_index: BTreeMap<String, FuncId> = BTreeMap::new();
-    for (idx, &i) in reachable.iter().enumerate() {
+    let roots = export_roots(program, opts, contract_only, session.expose)?;
+    let ordinary: Vec<_> = program
+        .functions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| (!f.is_lemma).then_some(i))
+        .collect();
+    let mut fn_index = BTreeMap::new();
+    for (idx, &i) in ordinary.iter().enumerate() {
         fn_index.insert(program.functions[i].name.clone(), FuncId(idx as u32));
     }
 
@@ -105,7 +105,7 @@ pub(crate) fn assemble(
     drop_types.retain(|(t, _)| drops.needs_drop(t));
     let mut drop_fns = BTreeMap::new();
     for (i, (ty, crate_name)) in drop_types.iter().enumerate() {
-        let id = FuncId((reachable.len() + i) as u32);
+        let id = FuncId((ordinary.len() + i) as u32);
         if let Type::Struct(n) | Type::Enum(n) = ty {
             drop_fns.insert(n.clone(), (id, word_hir::canonical_key(crate_name, n)));
             fn_index.insert(drop_fn_name(n), id);
@@ -116,11 +116,11 @@ pub(crate) fn assemble(
         enabled: track_lines && session.cache.is_some(),
         ..Default::default()
     };
+    if fn_index.len() != ordinary.len() + drop_types.len() {
+        return Err("lower: ambiguous function identity".into());
+    }
     if session.cache.is_some() {
         session.prepare(program, &consts, &mut origins);
-        if fn_index.len() != reachable.len() + drop_types.len() {
-            return Err("lower: ambiguous function identity".into());
-        }
         session.names.resize(fn_index.len(), String::new());
         for (name, &id) in &fn_index {
             session.names[id.0 as usize] = name.clone();
@@ -141,14 +141,13 @@ pub(crate) fn assemble(
         helper_order: Vec::new(),
         track_lines,
         helpers: Vec::new(),
-        helper_base: 0,
+        helper_base: fn_index.len() as u32,
         layouts,
         consts,
         enums,
         fn_index,
         strings: Vec::new(),
         string_map: BTreeMap::new(),
-        used_intrinsics: BTreeSet::new(),
         drops,
         drop_fns,
         ir_externs: BTreeMap::new(),
@@ -165,394 +164,163 @@ pub(crate) fn assemble(
         }
     }
 
-    mod_ctx.helper_base = (reachable.len() + drop_types.len()) as u32;
-    let mut functions = Vec::with_capacity(reachable.len() + drop_types.len());
-    for (idx, &i) in reachable.iter().enumerate() {
-        let f = &program.functions[i];
-        let types = &bodies.functions[i];
-        let exits = BodyExits::function(plans, f)?;
-        let id = FuncId(idx as u32);
-        if session.cache.is_some() {
-            session.body_key(
-                &f.name,
-                &word_hir::canonical_key(&f.crate_name, &f.name),
-                (&f.span, &f.body),
-                types,
-                (&exits.index, exits.plan),
-                &mut mod_ctx.origins,
-            );
-        }
-        functions.push(session.lower(&mut mod_ctx, id, |ctx| {
-            lower_function(id, f, types, exits, ctx)
-        })?);
-    }
-    for (i, (ty, crate_name)) in drop_types.iter().enumerate() {
-        let id = FuncId((reachable.len() + i) as u32);
-        let body = program
-            .drops
-            .iter()
-            .zip(&bodies.drops)
-            .find(|(d, _)| drop_decl_matches(d, ty));
-        if session.cache.is_some() {
-            let name = session.names[id.0 as usize].clone();
-            if let Some((decl, types)) = body {
-                let exits = BodyExits::destructor(plans, crate_name, decl)?;
-                let proof_name = word_hir::canonical_key(
-                    crate_name,
-                    &exits::drop_name(crate_name, &decl.type_name),
-                );
+    let mut pending: BTreeSet<_> = roots.iter().map(|name| mod_ctx.fn_index[name]).collect();
+    let entry = roots.contains("main").then(|| mod_ctx.fn_index["main"]);
+    let mut functions = BTreeMap::new();
+    while let Some(id) = pending.pop_first() {
+        let idx = id.0 as usize;
+        let function = if let Some(&i) = ordinary.get(idx) {
+            let f = &program.functions[i];
+            let types = &bodies.functions[i];
+            let exits = BodyExits::function(plans, f)?;
+            if session.cache.is_some() {
                 session.body_key(
-                    &name,
-                    &proof_name,
-                    (&decl.span, &decl.body),
+                    &f.name,
+                    &word_hir::canonical_key(&f.crate_name, &f.name),
+                    (&f.span, &f.body),
                     types,
                     (&exits.index, exits.plan),
                     &mut mod_ctx.origins,
                 );
-            } else {
-                session.helper_key(&name, None);
+            }
+            let mut function = session.lower(&mut mod_ctx, id, |ctx| {
+                lower_function(id, f, types, exits, ctx)
+            })?;
+            function.is_pub &= roots.contains(&f.name);
+            function
+        } else if let Some((ty, crate_name)) = drop_types.get(idx - ordinary.len()) {
+            let body = program
+                .drops
+                .iter()
+                .zip(&bodies.drops)
+                .find(|(d, _)| drop_decl_matches(d, ty));
+            if session.cache.is_some() {
+                let name = session.names[id.0 as usize].clone();
+                if let Some((decl, types)) = body {
+                    let exits = BodyExits::destructor(plans, crate_name, decl)?;
+                    let proof_name = word_hir::canonical_key(
+                        crate_name,
+                        &exits::drop_name(crate_name, &decl.type_name),
+                    );
+                    session.body_key(
+                        &name,
+                        &proof_name,
+                        (&decl.span, &decl.body),
+                        types,
+                        (&exits.index, exits.plan),
+                        &mut mod_ctx.origins,
+                    );
+                } else {
+                    session.helper_key(&name, None);
+                }
+            }
+            session.lower(&mut mod_ctx, id, |ctx| {
+                lower_drop_fn(id, ty, crate_name, body, plans, &bodies.glue, ctx)
+            })?
+        } else {
+            let helper = *mod_ctx
+                .helpers
+                .get(idx - mod_ctx.helper_base as usize)
+                .ok_or_else(|| format!("lower: missing helper {id:?}"))?;
+            if session.cache.is_some() {
+                let name = session.names[id.0 as usize].clone();
+                let target = match helper {
+                    Helper::Thread(target) => bodies.glue.function(target).map(|f| f.name.as_str()),
+                    _ => None,
+                };
+                session.helper_key(&name, target);
+            }
+            let function = session.lower(&mut mod_ctx, id, |ctx| match helper {
+                Helper::Thread(target) => lower_trampoline(id, target, &bodies.glue, ctx),
+                Helper::Decimal | Helper::Scale => lower_decimal(id, helper, &bodies.glue, ctx),
+            })?;
+            if mod_ctx.fn_index.insert(function.name.clone(), id).is_some() {
+                return Err(format!("lower: duplicate helper '{}'", function.name));
+            }
+            function
+        };
+        for target in word_ir::live::targets(&function) {
+            if target != id && !functions.contains_key(&target) {
+                pending.insert(target);
+                if let Some(Helper::Thread(thread)) = target
+                    .0
+                    .checked_sub(mod_ctx.helper_base)
+                    .and_then(|i| mod_ctx.helpers.get(i as usize))
+                {
+                    let decl = bodies
+                        .glue
+                        .function(*thread)
+                        .ok_or("lower: missing thread target")?;
+                    let callee = *mod_ctx
+                        .fn_index
+                        .get(&decl.name)
+                        .ok_or("lower: missing thread function")?;
+                    if callee != id && !functions.contains_key(&callee) {
+                        pending.insert(callee);
+                    }
+                }
             }
         }
-        functions.push(session.lower(&mut mod_ctx, id, |ctx| {
-            lower_drop_fn(id, ty, crate_name, body, plans, &bodies.glue, ctx)
-        })?);
+        functions.insert(id, function);
     }
-
-    while let Some(&helper) = mod_ctx
-        .helpers
-        .get(functions.len() - mod_ctx.helper_base as usize)
-    {
-        let id = FuncId(functions.len() as u32);
-        if session.cache.is_some() {
-            let name = session.names[id.0 as usize].clone();
-            let target = match helper {
-                Helper::Thread(target) => bodies.glue.function(target).map(|f| f.name.as_str()),
-                _ => None,
-            };
-            session.helper_key(&name, target);
-        }
-        let function = session.lower(&mut mod_ctx, id, |ctx| match helper {
-            Helper::Thread(target) => lower_trampoline(id, target, &bodies.glue, ctx),
-            Helper::Decimal | Helper::Scale => lower_decimal(id, helper, &bodies.glue, ctx),
-        })?;
-        mod_ctx.fn_index.insert(function.name.clone(), id);
-        functions.push(function);
-    }
-
-    let own_names: BTreeSet<&str> = own
-        .iter()
-        .map(|&i| program.functions[i].name.as_str())
-        .collect();
     session.origins = mod_ctx.origins.table;
-    let mut fn_index = mod_ctx.fn_index;
-    prune_functions(
-        &mut functions,
-        &mut fn_index,
-        &own_names,
-        &mut mod_ctx.strings,
-    );
-    let entry = fn_index.get("main").copied();
-
-    let (used_intrinsics, externs) = collect_uses(&functions, mod_ctx.ir_externs);
-
-    Ok(IrModule {
-        functions,
-        fn_index,
+    let mut module = IrModule {
+        functions: functions.into_values().collect(),
+        fn_index: mod_ctx.fn_index,
         entry,
         strings: mod_ctx.strings,
         layouts: mod_ctx.layouts,
         consts: mod_ctx.consts,
-        used_intrinsics,
-        externs,
-    })
-}
-
-fn collect_uses(
-    functions: &[IrFunc],
-    mut declared: BTreeMap<String, IrExtern>,
-) -> (BTreeSet<IntrinsicKind>, Vec<IrExtern>) {
-    let mut intrinsics = BTreeSet::new();
-    let mut called = BTreeSet::new();
-    for inst in functions
-        .iter()
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-    {
-        match inst {
-            Inst::Intrinsic { kind, .. } => {
-                intrinsics.insert(*kind);
-            }
-            Inst::ExternCall { name, .. } => {
-                called.insert(name.clone());
-            }
-            _ => {}
-        }
-    }
-    declared.retain(|name, _| called.contains(name));
-    (intrinsics, declared.into_values().collect())
-}
-
-/// Removes drop glue (and helpers only reachable from drop bodies) that nothing calls.
-fn prune_functions(
-    functions: &mut Vec<IrFunc>,
-    fn_index: &mut BTreeMap<String, FuncId>,
-    roots: &BTreeSet<&str>,
-    strings: &mut Vec<String>,
-) {
-    let mut live = vec![false; functions.len()];
-    let mut live_strings = vec![false; strings.len()];
-    let mut queue: Vec<usize> = functions
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| roots.contains(f.name.as_str()))
-        .map(|(i, _)| i)
-        .collect();
-    while let Some(i) = queue.pop() {
-        if std::mem::replace(&mut live[i], true) {
-            continue;
-        }
-        for inst in functions[i].blocks.iter().flat_map(|b| &b.insts) {
-            match inst {
-                Inst::Call { callee, .. } | Inst::FuncAddr { func: callee, .. } => {
-                    queue.push(callee.0 as usize)
-                }
-                Inst::StrPtr { str_id, .. } => live_strings[str_id.0 as usize] = true,
-                _ => {}
-            }
-        }
-    }
-    if live.iter().all(|&l| l) && live_strings.iter().all(|&l| l) {
-        return;
-    }
-    let remap = retain_live(functions, &live, FuncId);
-    let str_remap = retain_live(strings, &live_strings, StrId);
-    for f in functions.iter_mut() {
-        f.id = remap[f.id.0 as usize];
-        for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-            match inst {
-                Inst::Call { callee, .. } | Inst::FuncAddr { func: callee, .. } => {
-                    *callee = remap[callee.0 as usize]
-                }
-                Inst::StrPtr { str_id, .. } => *str_id = str_remap[str_id.0 as usize],
-                _ => {}
-            }
-        }
-    }
-    fn_index.retain(|_, id| live[id.0 as usize]);
-    for id in fn_index.values_mut() {
-        *id = remap[id.0 as usize];
-    }
-}
-
-fn retain_live<T, I>(items: &mut Vec<T>, live: &[bool], id: impl Fn(u32) -> I) -> Vec<I> {
-    let mut remap = Vec::with_capacity(items.len());
-    let mut next = 0;
-    items.retain(|_| {
-        let keep = live[remap.len()];
-        remap.push(id(next));
-        next += u32::from(keep);
-        keep
-    });
-    remap
+        used_intrinsics: BTreeSet::new(),
+        externs: mod_ctx.ir_externs.into_values().collect(),
+    };
+    word_ir::live::reindex(&mut module)?;
+    Ok(module)
 }
 
 fn export_roots(
     program: &Program,
-    bodies: &HirBodies,
-    layouts: &TypeLayouts,
     opts: LowerOptions,
     contract_only: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut roots = BTreeSet::new();
-    let mut runtime = BTreeSet::new();
-    let keep_exports = opts.keep_pub_exports || !program.functions.iter().any(|f| f.name == "main");
-    let eligible = |f: &FnDecl| {
-        !contract_only.contains(&f.name)
-            && !f
-                .mono_origin
-                .as_ref()
-                .is_some_and(|origin| contract_only.contains(origin))
+    expose: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeSet<String>, String> {
+    if let Some(exports) = expose {
+        let selected = exports.values().collect::<BTreeSet<_>>();
+        return Ok(program
+            .functions
+            .iter()
+            .filter(|f| {
+                !f.is_lemma && selected.contains(&word_hir::canonical_key(&f.crate_name, &f.name))
+            })
+            .map(|f| f.name.clone())
+            .collect());
+    }
+    let public = opts.keep_pub_exports || !program.functions.iter().any(|f| f.name == "main");
+    let instances = if public {
+        word_mono::public_instances(program)?
+    } else {
+        BTreeSet::new()
     };
-    for f in program.functions.iter().filter(|f| !f.is_lemma) {
-        if f.name == "main" || f.is_extern_c {
-            roots.insert(f.name.clone());
-        }
-        if keep_exports && f.mono_origin.is_none() && eligible(f) {
-            runtime.insert(f.name.clone());
-        }
-    }
-    if keep_exports {
-        for i in collect_reachable_fns(program, bodies, layouts, runtime) {
-            let f = &program.functions[i];
-            if f.is_pub && eligible(f) {
-                roots.insert(f.name.clone());
-            }
-        }
-    }
-    roots
-}
-
-fn collect_reachable_fns(
-    program: &Program,
-    bodies: &HirBodies,
-    layouts: &TypeLayouts,
-    mut pending: BTreeSet<String>,
-) -> Vec<usize> {
-    let fn_map: BTreeMap<&str, usize> = program
+    Ok(program
         .functions
         .iter()
-        .enumerate()
-        .filter(|(_, f)| !f.is_lemma)
-        .map(|(i, f)| (f.name.as_str(), i))
-        .collect();
-
-    let mut visited = vec![false; program.functions.len()];
-    while let Some(name) = pending.pop_first() {
-        let Some(&i) = fn_map.get(name.as_str()) else {
-            continue;
-        };
-        if !std::mem::replace(&mut visited[i], true) {
-            collect_stmt_callees(
-                &program.functions[i].body,
-                &bodies.functions[i],
-                &mut pending,
-                layouts,
-            );
-        }
-    }
-    visited
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &live)| live.then_some(i))
-        .collect()
-}
-
-fn collect_stmt_callees(
-    stmts: &[Stmt],
-    types: &BodyTypes,
-    out: &mut BTreeSet<String>,
-    layouts: &TypeLayouts,
-) {
-    for stmt in stmts {
-        match &stmt.kind {
-            StmtKind::GhostLet { .. } => {}
-            StmtKind::Expr(e) if types.proof_call(e) => {}
-            StmtKind::Let { value, .. }
-            | StmtKind::Assign { value, .. }
-            | StmtKind::FieldAssign { value, .. } => {
-                collect_expr_callees(value, out, layouts);
-            }
-            StmtKind::IndexAssign { index, value, .. } => {
-                collect_expr_callees(index, out, layouts);
-                collect_expr_callees(value, out, layouts);
-            }
-            StmtKind::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                collect_expr_callees(cond, out, layouts);
-                collect_stmt_callees(then_body, types, out, layouts);
-                collect_stmt_callees(else_body, types, out, layouts);
-            }
-            StmtKind::Match { scrutinee, arms }
-            | StmtKind::LetMatch {
-                scrutinee, arms, ..
-            } => {
-                collect_expr_callees(scrutinee, out, layouts);
-                for arm in arms {
-                    if let Some(ref pat) = arm.pattern {
-                        collect_expr_callees(pat, out, layouts);
-                    }
-                    collect_stmt_callees(&arm.body, types, out, layouts);
-                }
-            }
-            StmtKind::While {
-                test_prefix,
-                cond,
-                body,
-                ..
-            } => {
-                collect_stmt_callees(test_prefix, types, out, layouts);
-                collect_expr_callees(cond, out, layouts);
-                collect_stmt_callees(body, types, out, layouts);
-            }
-            StmtKind::Return(e) | StmtKind::Expr(e) => {
-                collect_expr_callees(e, out, layouts);
-            }
-            StmtKind::Break
-            | StmtKind::Continue
-            | StmtKind::Transition { .. }
-            | StmtKind::Consume { .. } => {}
-        }
-    }
-}
-
-fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>, layouts: &TypeLayouts) {
-    match &expr.kind {
-        ExprKind::BinOp(_, lhs, rhs) => {
-            collect_expr_callees(lhs, out, layouts);
-            collect_expr_callees(rhs, out, layouts);
-        }
-        ExprKind::UnOp(_, inner)
-        | ExprKind::FieldAccess(inner, _)
-        | ExprKind::Cast(inner, _)
-        | ExprKind::ArrayRepeat(inner, _)
-        | ExprKind::ArrayRepeatConst(inner, _) => {
-            collect_expr_callees(inner, out, layouts);
-        }
-        ExprKind::Index(arr, idx) => {
-            collect_expr_callees(arr, out, layouts);
-            collect_expr_callees(idx, out, layouts);
-        }
-        ExprKind::ArrayLit(elems) => {
-            for el in elems {
-                collect_expr_callees(el, out, layouts);
-            }
-        }
-        ExprKind::StructLit { name, fields, .. } => {
-            for (_, val) in fields {
-                collect_expr_callees(val, out, layouts);
-            }
-            if let Some(decl) = layouts.struct_decls.get(name) {
-                for def in decl.defaults.iter().flatten() {
-                    collect_expr_callees(def, out, layouts);
-                }
-            }
-        }
-        ExprKind::EnumVariant {
-            payload: Some(p), ..
-        } => {
-            collect_expr_callees(p, out, layouts);
-        }
-        ExprKind::Call { callee, args, .. } => {
-            out.insert(callee.clone());
-            if callee == "thread.spawn" {
-                if let Some(ExprKind::Var(target)) = args.first().map(|a| &a.kind) {
-                    out.insert(target.clone());
-                }
-            }
-            for a in args {
-                collect_expr_callees(a, out, layouts);
-            }
-        }
-        ExprKind::Quantifier { .. }
-        | ExprKind::Int(_)
-        | ExprKind::SpecInt(_)
-        | ExprKind::RefSubject(_)
-        | ExprKind::Float(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Str(_)
-        | ExprKind::Unit
-        | ExprKind::Var(_)
-        | ExprKind::EnumVariant { payload: None, .. }
-        | ExprKind::NewResource { .. }
-        | ExprKind::Closure(_)
-        | ExprKind::MethodCall { .. }
-        | ExprKind::Try(_)
-        | ExprKind::IfExpr { .. }
-        | ExprKind::MatchExpr { .. } => {}
-    }
+        .filter(|f| {
+            !f.is_lemma
+                && !contract_only.contains(&f.name)
+                && !f
+                    .mono_origin
+                    .as_ref()
+                    .is_some_and(|name| contract_only.contains(name))
+                && (f.name == "main"
+                    || f.is_extern_c
+                    || public
+                        && f.is_pub
+                        && (f.mono_origin.is_none()
+                            || instances
+                                .contains(&word_hir::canonical_key(&f.crate_name, &f.name))))
+        })
+        .map(|f| f.name.clone())
+        .collect())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -574,7 +342,6 @@ pub(crate) struct ModuleLowerCtx {
     pub(crate) fn_index: BTreeMap<String, FuncId>,
     pub(crate) strings: Vec<String>,
     pub(crate) string_map: BTreeMap<String, StrId>,
-    used_intrinsics: BTreeSet<IntrinsicKind>,
     pub(crate) drops: DropInfo,
     pub(crate) drop_fns: BTreeMap<String, (FuncId, String)>,
     pub(crate) ir_externs: BTreeMap<String, IrExtern>,
@@ -1209,7 +976,6 @@ impl<'a> FnLowerCtx<'a> {
         dst_ty: Option<IrType>,
         dst_len_ty: Option<IrType>,
     ) -> (Option<ValueId>, Option<ValueId>) {
-        self.mod_ctx.used_intrinsics.insert(kind);
         let dst = dst_ty.map(|t| self.alloc_val(t));
         let dst_len = dst_len_ty.map(|t| self.alloc_val(t));
         self.emit(Inst::Intrinsic {

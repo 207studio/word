@@ -2358,9 +2358,15 @@ fn test_imported_generic_file_parses_and_verifies() {
         &["verify", "main.word", "--format=agent", "--no-cache"],
     );
     assert_eq!(code, Some(0), "{}{}", out, err);
-    let (code, out, err) = wordc_in(&dir, &["ir", "main.word"]);
+    let (code, out, err) = wordc_in(&dir, &["ir", "main.word", "--no-opt"]);
     assert_eq!(code, Some(0), "{}{}", out, err);
     assert!(out.contains("first__u8") && out.contains("drop"), "{}", out);
+    let (code, out, err) = wordc_in(&dir, &["ir", "main.word"]);
+    assert_eq!(code, Some(0), "{}{}", out, err);
+    assert!(
+        out.contains("entry @main") && !out.contains("first__u8") && !out.contains("drop"),
+        "{out}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -3519,4 +3525,84 @@ fn test_gate_v8_parallel_merge_impl_and_opaque_struct_regressions() {
         err2
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn public_specializations_from_private_and_drop_bodies_are_abi_roots() {
+    let dir = temp_dir("specialized_abi");
+    write_file(
+        &dir.join("app.word"),
+        r#"
+        pub fn identity<T>(x: T) -> T { ret x }
+        struct Guard { v: i64 }
+        drop Guard(self) { let a = identity(self.v); }
+        fn unused() -> bool { ret identity(true); }
+        fn main() -> i64 {
+            ghost let proof: u8 = identity::<u8>(1);
+            let g = Guard { v: 7 };
+            ret 0
+        }
+    "#,
+    );
+    for args in [
+        &["--emit=obj", "--target=linux-x64"][..],
+        &["--target=wasm32"][..],
+    ] {
+        let mut build = vec![
+            "build",
+            "app.word",
+            "--no-cache",
+            "--size-report",
+            "--release",
+            "-o",
+            "app.bin",
+        ];
+        build.extend_from_slice(args);
+        let (code, out, err) = wordc_in(&dir, &build);
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(
+            out.contains("SIZE [") && out.contains("dead_runtime_bytes=0"),
+            "{out}"
+        );
+        assert!(
+            out.contains("identity__i64") && out.contains("identity__bool"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("identity__u8") && !out.contains("unused"),
+            "{out}"
+        );
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn linked_size_report_distinguishes_private_functions_from_host_imports() {
+    let dir = temp_dir("report_host");
+    write_file(
+        &dir.join("app.word"),
+        r#"fn write() -> i64 eff { io } { io.println("abc") ret 0 }
+fn main() -> i64 eff { io } { ret write() }"#,
+    );
+    let mut args = vec![
+        "build",
+        "app.word",
+        "--target=macos-arm64",
+        "--no-cache",
+        "-o",
+        "app",
+    ];
+    let (code, out, err) = wordc_in(&dir, &args);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let binary = fs::read(dir.join("app")).unwrap();
+    args.extend(["--size-report", "--format=agent"]);
+    let (code, out, err) = wordc_in(&dir, &args);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        out.contains("$local.write") && out.contains(r#""target":"write""#),
+        "{out}"
+    );
+    assert_eq!(binary, fs::read(dir.join("app")).unwrap());
+    let _ = fs::remove_dir_all(dir);
 }

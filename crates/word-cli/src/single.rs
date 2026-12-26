@@ -19,8 +19,7 @@ pub struct Request<'a> {
     pub std_dir: Option<&'a Path>,
     pub use_cache: bool,
     pub jobs: usize,
-    pub link: bool,
-    pub export_pub: bool,
+    pub artifact: pipeline::ArtifactKind,
 }
 
 #[derive(Default)]
@@ -66,20 +65,37 @@ pub fn cache_root(enabled: bool) -> Option<std::path::PathBuf> {
     enabled.then(word_hash::record::root).flatten()
 }
 
-pub fn check(req: &Request) -> Result<Checked, Failure> {
-    check_input(req, None)
+pub fn inspect(req: Request) -> Result<Checked, Failure> {
+    let t_parse = Instant::now();
+    match load::single_input(req.file, req.target, req.std_dir, None)? {
+        Some(loaded) => check_std(&req, loaded, t_parse.elapsed().as_micros()),
+        None => check_file(
+            &Request {
+                artifact: pipeline::ArtifactKind::Object,
+                ..req
+            },
+            None,
+            t_parse,
+        ),
+    }
 }
 
 pub fn check_input(req: &Request, replacement: Option<&str>) -> Result<Checked, Failure> {
     let t_parse = Instant::now();
     match load::single_input(req.file, req.target, req.std_dir, replacement)? {
         Some(loaded) => check_std(req, loaded, t_parse.elapsed().as_micros()),
-        None => {
-            let (program, source_map) =
-                load_source_with_imports(req.file, replacement).map_err(Failure::Load)?;
-            check_plain(req, program, source_map, t_parse)
-        }
+        None => check_file(req, replacement, t_parse),
     }
+}
+
+fn check_file(
+    req: &Request,
+    replacement: Option<&str>,
+    t_parse: Instant,
+) -> Result<Checked, Failure> {
+    let (program, source_map) =
+        load_source_with_imports(req.file, replacement).map_err(Failure::Load)?;
+    check_plain(req, program, source_map, t_parse)
 }
 
 pub fn check_plain(
@@ -121,10 +137,7 @@ pub fn check_plain(
                 pipeline::order_diagnostics(&mut mod_report.diagnostics);
                 return Err(rejected(mod_report.diagnostics, Vec::new()));
             }
-            for name in verified_fns {
-                let bare = name.rsplit("::").next().unwrap_or(&name);
-                modular_verified.insert(format!("fn {}", bare));
-            }
+            modular_verified = pipeline::modular_templates(&program, verified_fns, "");
         }
     }
     let declared = program;
@@ -138,7 +151,7 @@ pub fn check_plain(
     )
     .map_err(|d| rejected(vec![*d], Vec::new()))?;
     let mut covered = pipeline::instantiated_templates(&program);
-    covered.extend(modular_verified);
+    covered.extend(modular_verified.iter().cloned());
     let unverified: Vec<String> = templates.difference(&covered).cloned().collect();
     let (unit, report) = pipeline::CheckedUnit::verify(
         program,
@@ -152,6 +165,11 @@ pub fn check_plain(
     if let Some(cache) = cache {
         let _ = cache.save();
     }
+    let mut unit = unit
+        .select(req.artifact, &source_map)
+        .map_err(|diagnostics| rejected(diagnostics, unverified.clone()))?;
+    unit.roots.record_declarations(&declared);
+    unit.roots.check.extend(modular_verified);
     let trust = Trust::of_program(&declared)
         .union(Trust::of_program(unit.program()))
         .with_unverified(&unverified);
@@ -237,16 +255,20 @@ pub(crate) fn check_std(
     }
     crate::ws::release_verification(&mut ws);
     let mut linked_queries = 0;
-    let unit = if req.link {
+    let unit = if req.artifact != pipeline::ArtifactKind::CheckOnly {
         match linked_target_program(
             &ws,
             "root",
             req.target,
-            req.export_pub,
+            req.artifact,
             &scheduler,
             req.use_cache,
         ) {
-            Ok((unit, stats)) => {
+            Ok((mut unit, stats)) => {
+                for r in &results {
+                    unit.roots
+                        .record_crate(&ws.crates[&r.crate_name].resolved_program, r);
+                }
                 linked_queries = stats.fresh_queries;
                 Some(unit)
             }

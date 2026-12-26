@@ -1,6 +1,5 @@
-use std::collections::BTreeMap;
-
-use word_ir::{Inst, IntrinsicKind, IrModule};
+use crate::Body;
+use word_ir::IntrinsicKind;
 
 use crate::{
     emit_global_get, emit_global_set, emit_i32_const, emit_i64_const, emit_local_get,
@@ -76,20 +75,6 @@ pub(crate) fn param_count(kind: IntrinsicKind) -> Option<usize> {
     }
 }
 
-pub(crate) fn used_helpers(module: &IrModule) -> BTreeMap<IntrinsicKind, usize> {
-    module
-        .functions
-        .iter()
-        .filter(|f| f.leaf_const_ret.is_none())
-        .flat_map(|f| &f.blocks)
-        .flat_map(|b| &b.insts)
-        .filter_map(|inst| match inst {
-            Inst::Intrinsic { kind, .. } => param_count(*kind).map(|n| (*kind, n)),
-            _ => None,
-        })
-        .collect()
-}
-
 fn get(o: &mut Vec<u8>, l: u32) {
     emit_local_get(o, l);
 }
@@ -106,16 +91,16 @@ fn c64(o: &mut Vec<u8>, v: i64) {
     emit_i64_const(o, v);
 }
 
-fn mem(o: &mut Vec<u8>, opcode: u8, align: u8, offset: u32) {
-    o.extend_from_slice(&[opcode, align]);
+fn mem(o: &mut Body, opcode: u8, align: u8, offset: u32) {
+    o.memory(&[opcode, align]);
     write_uleb(o, offset);
 }
 
-fn load32(o: &mut Vec<u8>, offset: u32) {
+fn load32(o: &mut Body, offset: u32) {
     mem(o, 0x28, 2, offset);
 }
 
-fn store32(o: &mut Vec<u8>, offset: u32) {
+fn store32(o: &mut Body, offset: u32) {
     mem(o, 0x36, 2, offset);
 }
 
@@ -123,8 +108,8 @@ fn trap_if(o: &mut Vec<u8>) {
     o.extend_from_slice(&[IF, VOID, UNREACHABLE, END]);
 }
 
-fn memory_bytes(o: &mut Vec<u8>) {
-    o.extend_from_slice(&[0x3f, 0x00, EXTEND_U]);
+fn memory_bytes(o: &mut Body) {
+    o.memory(&[0x3f, 0x00, EXTEND_U]);
     c64(o, 16);
     o.push(I64_SHL);
 }
@@ -168,7 +153,7 @@ fn tag(o: &mut Vec<u8>, base: i32, class: u32) {
     o.push(I32_OR);
 }
 
-fn alloc(o: &mut Vec<u8>, heap: &Heap, size: u32, class: u32, block: u32, end: u32) {
+fn alloc(o: &mut Body, heap: &Heap, size: u32, class: u32, block: u32, end: u32) {
     trap_unless_alloc_size(o, size);
     size_class(o, size, class);
     class_slot(o, heap, class);
@@ -185,7 +170,7 @@ fn alloc(o: &mut Vec<u8>, heap: &Heap, size: u32, class: u32, block: u32, end: u
     c32(o, 0);
     get(o, size);
     o.push(WRAP);
-    o.extend_from_slice(&[0xfc, 0x0b, 0x00]);
+    o.memory(&[0xfc, 0x0b, 0x00]);
     o.push(ELSE);
     emit_global_get(o, heap.top_global);
     o.push(EXTEND_U);
@@ -205,7 +190,8 @@ fn alloc(o: &mut Vec<u8>, heap: &Heap, size: u32, class: u32, block: u32, end: u
     c64(o, 65535);
     o.push(I64_ADD);
     c64(o, 16);
-    o.extend_from_slice(&[I64_SHR_U, WRAP, 0x40, 0x00]);
+    o.extend_from_slice(&[I64_SHR_U, WRAP]);
+    o.memory(&[0x40, 0x00]);
     c32(o, -1);
     o.push(0x46);
     trap_if(o);
@@ -228,7 +214,7 @@ fn alloc(o: &mut Vec<u8>, heap: &Heap, size: u32, class: u32, block: u32, end: u
     o.extend_from_slice(&[I32_ADD, EXTEND_U]);
 }
 
-fn check_block(o: &mut Vec<u8>, heap: &Heap, class: u32, block: u32) {
+fn check_block(o: &mut Body, heap: &Heap, class: u32, block: u32) {
     let (ptr, size) = (0, 1);
     trap_unless_addr32(o, ptr);
     trap_unless_alloc_size(o, size);
@@ -266,7 +252,7 @@ fn check_block(o: &mut Vec<u8>, heap: &Heap, class: u32, block: u32) {
     trap_if(o);
 }
 
-fn release(o: &mut Vec<u8>, heap: &Heap, class: u32, block: u32) {
+fn release(o: &mut Body, heap: &Heap, class: u32, block: u32) {
     get(o, block);
     tag(o, TAG_FREE, class);
     store32(o, 0);
@@ -279,7 +265,7 @@ fn release(o: &mut Vec<u8>, heap: &Heap, class: u32, block: u32) {
     store32(o, 0);
 }
 
-fn realloc(o: &mut Vec<u8>, heap: &Heap) {
+fn realloc(o: &mut Body, heap: &Heap) {
     let (ptr, old, new, class, block, new_class, new_block, end, fresh) =
         (0, 1, 2, 3, 4, 5, 6, 7, 8);
     check_block(o, heap, class, block);
@@ -291,12 +277,13 @@ fn realloc(o: &mut Vec<u8>, heap: &Heap) {
     for value in [old, new, old, new] {
         get(o, value);
     }
-    o.extend_from_slice(&[I64_LT_U, 0x1b, WRAP, 0xfc, 0x0a, 0, 0]);
+    o.extend_from_slice(&[I64_LT_U, 0x1b, WRAP]);
+    o.memory(&[0xfc, 0x0a, 0, 0]);
     release(o, heap, class, block);
     get(o, fresh);
 }
 
-fn trap_unless_range(o: &mut Vec<u8>, ptr: u32, len: u32) {
+fn trap_unless_range(o: &mut Body, ptr: u32, len: u32) {
     trap_unless_addr32(o, ptr);
     get(o, ptr);
     get(o, len);
@@ -306,7 +293,7 @@ fn trap_unless_range(o: &mut Vec<u8>, ptr: u32, len: u32) {
     trap_if(o);
 }
 
-fn copy_byte(o: &mut Vec<u8>, dst: u32, src: u32, idx: u32) {
+fn copy_byte(o: &mut Body, dst: u32, src: u32, idx: u32) {
     get(o, dst);
     get(o, idx);
     o.push(I32_ADD);
@@ -317,7 +304,7 @@ fn copy_byte(o: &mut Vec<u8>, dst: u32, src: u32, idx: u32) {
     mem(o, 0x3a, 0, 0);
 }
 
-fn memmove(o: &mut Vec<u8>) {
+fn memmove(o: &mut Body) {
     let (dst, src, len, d, s, n, i) = (0, 1, 2, 3, 4, 5, 6);
     trap_unless_addr32(o, len);
     trap_unless_range(o, dst, len);
@@ -361,14 +348,14 @@ fn atomic_addr(o: &mut Vec<u8>, ptr: u32) {
     o.push(WRAP);
 }
 
-fn atomic_load(o: &mut Vec<u8>, ptr: u32) {
+fn atomic_load(o: &mut Body, ptr: u32) {
     atomic_addr(o, ptr);
     mem(o, 0x29, 3, 0);
 }
 
-pub(crate) fn helper_body(kind: IntrinsicKind, heap: Option<&Heap>) -> Result<Vec<u8>, String> {
+pub(crate) fn helper_body(kind: IntrinsicKind, heap: Option<&Heap>) -> Result<Body, String> {
     let need_heap = || heap.ok_or_else(|| "wasm: allocator used without a heap".to_string());
-    let mut o = Vec::new();
+    let mut o = Body::default();
     match kind {
         IntrinsicKind::MemAlloc => {
             o.extend_from_slice(&[2, 2, 0x7f, 1, 0x7e]);

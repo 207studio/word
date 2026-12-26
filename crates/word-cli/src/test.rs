@@ -18,7 +18,8 @@ use crate::json::{
 use crate::link::{check_linked, host_target, take_std_flag, LinkError};
 use crate::trust::Trust;
 use crate::{load, load_program_with_imports, single, ws, LoadError};
-use harness::{Suite, DISPATCH};
+use harness::Suite;
+pub(crate) use harness::DISPATCH;
 
 pub const USAGE: &str =
     "<file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--release] [--std=DIR] [--format=agent|human]";
@@ -197,8 +198,11 @@ impl Options<'_> {
             std_dir: self.std,
             use_cache: false,
             jobs: crate::ws::default_jobs(),
-            link: true,
-            export_pub: false,
+            artifact: if suite.is_some() {
+                crate::pipeline::ArtifactKind::TestHarness
+            } else {
+                crate::pipeline::ArtifactKind::CheckOnly
+            },
         };
         let checked = match single::check_plain(&req, program, map, start) {
             Ok(checked) => checked,
@@ -295,10 +299,16 @@ impl Options<'_> {
                 .linked_program(&name, self.target)
                 .map_err(|e| report.package(&e))?;
             linked.functions.push(suite.dispatch.clone());
-            let dce = word_pkg::eliminate_dead_code(&mut linked, &[DISPATCH]);
+            word_pkg::eliminate_dead_code(&mut linked, &[DISPATCH]);
             let unit = match check_linked(&workspace, linked, &name, self.target, &scheduler, false)
-            {
-                Ok((unit, _)) => unit.with_contract_only(dce.contract_only),
+                .and_then(|(unit, _)| {
+                    unit.select(
+                        crate::pipeline::ArtifactKind::TestHarness,
+                        &workspace.source_map,
+                    )
+                    .map_err(LinkError::Rejected)
+                }) {
+                Ok(unit) => unit,
                 Err(LinkError::Rejected(diagnostics)) => {
                     report.diagnostics.extend(diagnostics);
                     continue;

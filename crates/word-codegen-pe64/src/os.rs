@@ -38,91 +38,23 @@ const JA: u8 = 0x87;
 const JS: u8 = 0x88;
 const JG: u8 = 0x8f;
 
-const FS_KINDS: [IntrinsicKind; 3] = [
-    IntrinsicKind::FsRead,
-    IntrinsicKind::FsWrite,
-    IntrinsicKind::FsClose,
-];
-
-const NET_KINDS: [IntrinsicKind; 6] = [
-    IntrinsicKind::NetTcpListen,
-    IntrinsicKind::NetTcpAccept,
-    IntrinsicKind::NetTcpConnect,
-    IntrinsicKind::NetSend,
-    IntrinsicKind::NetRecv,
-    IntrinsicKind::NetClose,
-];
-
-pub(super) fn add_os_imports(
-    module: &IrModule,
-    kernel32: &mut Vec<&'static str>,
-) -> Vec<&'static str> {
-    let mut need = |used: bool, names: &[&'static str]| {
-        if used {
-            for &name in names {
-                if !kernel32.contains(&name) {
-                    kernel32.push(name);
-                }
-            }
-        }
-    };
-    let uses = |kind| module.uses_intrinsic(kind);
-    need(
-        uses(IntrinsicKind::FsOpen),
-        &["CreateFileA", "CloseHandle", "GetLastError"],
-    );
-    need(
-        module.uses_any_intrinsic(&FS_KINDS),
-        &["GetStdHandle", "GetLastError"],
-    );
-    need(uses(IntrinsicKind::FsRead), &["ReadFile"]);
-    need(uses(IntrinsicKind::FsWrite), &["WriteFile"]);
-    need(uses(IntrinsicKind::FsClose), &["CloseHandle"]);
-    need(
-        uses(IntrinsicKind::ThreadSpawn),
-        &[
-            "VirtualAlloc",
-            "VirtualFree",
-            "CreateThread",
-            "GetLastError",
-        ],
-    );
-    need(
-        uses(IntrinsicKind::ThreadJoin),
-        &["WaitForSingleObject", "CloseHandle", "VirtualFree"],
-    );
-    need(
-        module.uses_any_intrinsic(&[IntrinsicKind::OsEnvLen, IntrinsicKind::OsEnv]),
-        &["GetEnvironmentVariableA", "VirtualAlloc", "VirtualFree"],
-    );
-
-    let mut ws2: Vec<&'static str> = Vec::new();
-    let mut need_ws2 = |used: bool, names: &[&'static str]| {
-        if used {
-            for &name in names {
-                if !ws2.contains(&name) {
-                    ws2.push(name);
-                }
-            }
-        }
-    };
-    need_ws2(
-        module.uses_any_intrinsic(&NET_KINDS),
-        &["WSAStartup", "WSAGetLastError"],
-    );
-    need_ws2(
-        uses(IntrinsicKind::NetTcpListen),
-        &["socket", "setsockopt", "bind", "listen", "closesocket"],
-    );
-    need_ws2(uses(IntrinsicKind::NetTcpAccept), &["accept"]);
-    need_ws2(
-        uses(IntrinsicKind::NetTcpConnect),
-        &["socket", "connect", "closesocket"],
-    );
-    need_ws2(uses(IntrinsicKind::NetSend), &["send"]);
-    need_ws2(uses(IntrinsicKind::NetRecv), &["recv"]);
-    need_ws2(uses(IntrinsicKind::NetClose), &["closesocket"]);
-    ws2
+pub(super) fn os_target(kind: IntrinsicKind) -> Option<(CallTarget, usize)> {
+    Some(match kind {
+        IntrinsicKind::FsOpen => (CallTarget::FsOpen, 4),
+        IntrinsicKind::FsRead => (CallTarget::FsRead, 3),
+        IntrinsicKind::FsWrite => (CallTarget::FsWrite, 3),
+        IntrinsicKind::FsClose => (CallTarget::FsClose, 1),
+        IntrinsicKind::NetTcpListen => (CallTarget::NetListen, 1),
+        IntrinsicKind::NetTcpAccept => (CallTarget::NetAccept, 1),
+        IntrinsicKind::NetTcpConnect => (CallTarget::NetConnect, 2),
+        IntrinsicKind::NetSend => (CallTarget::NetSend, 3),
+        IntrinsicKind::NetRecv => (CallTarget::NetRecv, 3),
+        IntrinsicKind::NetClose => (CallTarget::NetClose, 1),
+        IntrinsicKind::ThreadSpawn => (CallTarget::ThreadSpawn, 2),
+        IntrinsicKind::ThreadJoin => (CallTarget::ThreadJoin, 1),
+        IntrinsicKind::OsEnvLen | IntrinsicKind::OsEnv => (CallTarget::Env, 2),
+        _ => return None,
+    })
 }
 
 fn expect_args(kind: IntrinsicKind, args: &[ValueId], n: usize) -> Result<(), String> {
@@ -213,26 +145,11 @@ impl CodegenPe64 {
                 self.emit(&[0xcc]);
             }
             _ => {
-                let (target, arity) = match kind {
-                    IntrinsicKind::FsOpen => (CallTarget::FsOpen, 4),
-                    IntrinsicKind::FsRead => (CallTarget::FsRead, 3),
-                    IntrinsicKind::FsWrite => (CallTarget::FsWrite, 3),
-                    IntrinsicKind::FsClose => (CallTarget::FsClose, 1),
-                    IntrinsicKind::NetTcpListen => (CallTarget::NetListen, 1),
-                    IntrinsicKind::NetTcpAccept => (CallTarget::NetAccept, 1),
-                    IntrinsicKind::NetTcpConnect => (CallTarget::NetConnect, 2),
-                    IntrinsicKind::NetSend => (CallTarget::NetSend, 3),
-                    IntrinsicKind::NetRecv => (CallTarget::NetRecv, 3),
-                    IntrinsicKind::NetClose => (CallTarget::NetClose, 1),
-                    IntrinsicKind::ThreadSpawn => (CallTarget::ThreadSpawn, 2),
-                    IntrinsicKind::ThreadJoin => (CallTarget::ThreadJoin, 1),
-                    IntrinsicKind::OsEnvLen | IntrinsicKind::OsEnv => (CallTarget::Env, 2),
-                    other => {
-                        return Err(format!(
-                            "codegen (pe64): intrinsic {other:?} is not supported on Windows PE32+ target"
-                        ));
-                    }
-                };
+                let (target, arity) = os_target(kind).ok_or_else(|| {
+                    format!(
+                    "codegen (pe64): intrinsic {kind:?} is not supported on Windows PE32+ target"
+                )
+                })?;
                 expect_args(kind, args, arity)?;
                 if kind == IntrinsicKind::OsEnv && dst_len.is_none() {
                     return Err("codegen (pe64): OsEnv without a length result".to_string());
@@ -277,59 +194,35 @@ impl CodegenPe64 {
         Ok(())
     }
 
-    pub(super) fn emit_os_runtime(&mut self, module: &IrModule) {
-        let uses = |kind| module.uses_intrinsic(kind);
-        if module.uses_any_intrinsic(&FS_KINDS) {
-            self.emit_runtime_fd_handle();
-        }
-        if module.uses_any_intrinsic(&FS_KINDS)
-            || uses(IntrinsicKind::FsOpen)
-            || uses(IntrinsicKind::ThreadSpawn)
-        {
-            self.emit_runtime_error(CallTarget::LastError, KERNEL32, "GetLastError");
-        }
-        if module.uses_any_intrinsic(&NET_KINDS) {
-            self.emit_runtime_error(CallTarget::WsaError, WS2_32, "WSAGetLastError");
-            self.emit_runtime_net_startup();
-        }
-        if uses(IntrinsicKind::FsOpen) {
-            self.emit_runtime_fs_open();
-        }
-        if uses(IntrinsicKind::FsRead) {
-            self.emit_runtime_fs_transfer(CallTarget::FsRead, "ReadFile", true);
-        }
-        if uses(IntrinsicKind::FsWrite) {
-            self.emit_runtime_fs_transfer(CallTarget::FsWrite, "WriteFile", false);
-        }
-        if uses(IntrinsicKind::FsClose) {
-            self.emit_runtime_fs_close();
-        }
-        if uses(IntrinsicKind::NetTcpListen) {
-            self.emit_runtime_net_listen();
-        }
-        if uses(IntrinsicKind::NetTcpAccept) {
-            self.emit_runtime_net_accept();
-        }
-        if uses(IntrinsicKind::NetTcpConnect) {
-            self.emit_runtime_net_connect();
-        }
-        if uses(IntrinsicKind::NetSend) {
-            self.emit_runtime_net_transfer(CallTarget::NetSend, "send");
-        }
-        if uses(IntrinsicKind::NetRecv) {
-            self.emit_runtime_net_transfer(CallTarget::NetRecv, "recv");
-        }
-        if uses(IntrinsicKind::NetClose) {
-            self.emit_runtime_net_close();
-        }
-        if uses(IntrinsicKind::ThreadSpawn) {
-            self.emit_runtime_thread_spawn();
-        }
-        if uses(IntrinsicKind::ThreadJoin) {
-            self.emit_runtime_thread_join();
-        }
-        if module.uses_any_intrinsic(&[IntrinsicKind::OsEnvLen, IntrinsicKind::OsEnv]) {
-            self.emit_runtime_env();
+    pub(super) fn emit_runtime_helper(&mut self, target: CallTarget) {
+        use CallTarget::*;
+        match target {
+            Func(_) => unreachable!(),
+            WinWrite => self.emit_runtime_win_write(),
+            WinWriteln => self.emit_runtime_win_writeln(),
+            PrintI64 => self.emit_runtime_print_i64(),
+            WinAlloc => self.emit_runtime_win_alloc(),
+            WinRealloc => self.emit_runtime_win_realloc(),
+            WinFree => self.emit_runtime_win_free(),
+            WinQpc => self.emit_runtime_win_qpc(),
+            FdHandle => self.emit_runtime_fd_handle(),
+            LastError => self.emit_runtime_error(target, KERNEL32, "GetLastError"),
+            WsaError => self.emit_runtime_error(target, WS2_32, "WSAGetLastError"),
+            NetStartup => self.emit_runtime_net_startup(),
+            FsOpen => self.emit_runtime_fs_open(),
+            FsRead => self.emit_runtime_fs_transfer(target, "ReadFile", true),
+            FsWrite => self.emit_runtime_fs_transfer(target, "WriteFile", false),
+            FsClose => self.emit_runtime_fs_close(),
+            NetListen => self.emit_runtime_net_listen(),
+            NetAccept => self.emit_runtime_net_accept(),
+            NetConnect => self.emit_runtime_net_connect(),
+            NetSend => self.emit_runtime_net_transfer(target, "send"),
+            NetRecv => self.emit_runtime_net_transfer(target, "recv"),
+            NetClose => self.emit_runtime_net_close(),
+            ThreadSpawn => self.emit_runtime_thread_spawn(),
+            ThreadStart => self.emit_runtime_thread_start(),
+            ThreadJoin => self.emit_runtime_thread_join(),
+            Env => self.emit_runtime_env(),
         }
     }
 
@@ -851,7 +744,9 @@ impl CodegenPe64 {
         self.bind(ok);
         self.bind(released);
         self.emit_epilogue(&frame);
+    }
 
+    fn emit_runtime_thread_start(&mut self) {
         let frame = self.emit_enter(CallTarget::ThreadStart, 32, &[RBX]);
         self.emit_mov_reg_reg(RBX, RCX);
         self.emit_load_reg_disp(RCX, RBX, 8, MemWidth::I64);

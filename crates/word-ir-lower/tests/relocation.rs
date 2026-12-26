@@ -107,8 +107,55 @@ fn warm(stats: CacheStats, count: usize) {
 }
 
 #[test]
+fn last_inline_removes_private_body_and_dead_references_on_cache_hits() {
+    let source = r#"extern "C" fn missing(x:i64) -> i64;
+        fn helper(x:i64) -> i64 eff {io,ffi} {
+            if false { io.println("discard"); ret missing(x); }
+            io.write_str("keep"); ret x+1;
+        }
+        fn main() -> i64 eff {io,ffi} { ret helper(41); }"#;
+    let store = Store::default();
+    let (fast, _) = check(&store, source, 0, OptLevel::Fast);
+    assert_eq!(fast.functions.len(), 2);
+    assert_eq!(fast.externs.len(), 1);
+    assert_eq!(fast.strings, ["discard", "keep"]);
+    for file in [0, 3] {
+        check(&store, source, file, OptLevel::Release);
+        let (m, stats) = check(&store, source, file, OptLevel::Release);
+        warm(stats, 2);
+        assert_eq!(m.functions.len(), 1);
+        assert_eq!(m.entry, Some(word_ir::FuncId(0)));
+        assert_eq!(m.strings, ["keep"]);
+        assert!(m.externs.is_empty());
+        assert_eq!(
+            m.used_intrinsics,
+            BTreeSet::from([word_ir::IntrinsicKind::IoWriteStr])
+        );
+        let result = interpret_entry(&m).unwrap();
+        assert_eq!(
+            (result.ret, result.stdout),
+            (InterpVal::Scalar(42), b"keep".to_vec())
+        );
+    }
+}
+
+#[test]
+fn moved_return_does_not_request_a_destructor_plan_or_cache_fragment() {
+    let src = r#"struct Token { id: i64 }
+        fn unused() eff {io} { io.println("discard"); }
+        drop Token(self) eff {io} { unused(); }
+        pub fn pass(t: Token) -> Token { ret t; }"#;
+    let store = Store::default();
+    let (m, stats) = check(&store, src, 0, OptLevel::Fast);
+    assert_eq!(stats.lower_runs, 1);
+    assert_eq!(m.functions.len(), 1);
+    assert!(m.strings.is_empty());
+    assert_eq!(check(&store, src, 0, OptLevel::Fast).1.lower_hits, 1);
+}
+
+#[test]
 fn reordered_functions_restore_literal_order_and_inline_origins() {
-    let a = r#"fn first(x: i64) -> i64 eff { io } { io.write_str("A"); ret x+1; }"#;
+    let a = r#"pub fn first(x: i64) -> i64 eff { io } { io.write_str("A"); ret x+1; }"#;
     let b = r#"fn next(x: i64) -> i64 eff { io } { io.write_str("B"); ret x+2; }"#;
     let entry = "fn main() -> i64 eff { io } { let x = first(39); ret next(x); }";
     let source = format!("{a} {b} {entry}");
@@ -121,6 +168,8 @@ fn reordered_functions_restore_literal_order_and_inline_origins() {
         warm(hits, 3);
         assert_ne!(before.entry, after.entry);
         assert_ne!(before.strings, after.strings);
+        assert_eq!(after.functions.len(), 2);
+        assert!(!after.fn_index.contains_key("next"));
         let result = interpret_entry(&after).unwrap();
         assert_eq!(result.stdout, b"AB");
         assert_eq!(result.ret, InterpVal::Scalar(42));
@@ -200,7 +249,15 @@ fn function_addresses_and_generated_trampolines_are_relocated() {
     let store = Store::default();
     check(&store, &format!("{a} {b}"), 0, OptLevel::Release);
     let (m, hits) = check(&store, &format!("{b} {a}"), 0, OptLevel::Release);
-    assert_eq!(m.functions.len(), 6);
+    assert_eq!(m.functions.len(), 4);
+    for (caller, target) in [("spawn_a", "thread$inc"), ("spawn_b", "thread$twice")] {
+        let f = &m.functions[m.fn_index[caller].0 as usize];
+        assert_eq!(
+            word_ir::live::targets(f).collect::<Vec<_>>(),
+            [m.fn_index[target]]
+        );
+        assert!(!m.functions[m.fn_index[target].0 as usize].is_pub);
+    }
     warm(hits, 6);
 }
 
@@ -359,4 +416,124 @@ fn structurally_invalid_records_are_misses_even_with_valid_checksums() {
     bytes.extend(checksum.as_bytes());
     store.store(&domain, &key, &bytes);
     assert_eq!(check(&store, source, 0, OptLevel::Fast).1.lower_runs, 1);
+}
+
+#[test]
+fn cache_and_debug_visibility_follow_each_artifacts_exports() {
+    use word_ir::debug::{DebugInfo, LineTable};
+    let src = r#"pub fn internal(x:i64) -> i64 { ret x+1; }
+        extern "C" fn bridge(x:i64) -> i64 { ret internal(x); }
+        pub fn spare() -> i64 { ret 7; }
+        fn main() -> i64 { ret internal(41); }"#;
+    let (program, plans) = parsed(src, 0);
+    let hir = word_hir::build_hir(&program);
+    let mut sources = word_ast::SourceMap::new();
+    sources.add_file("", "artifact.word");
+    let store = Store::default();
+    let build = |level, exports, skip: &[&str]| {
+        let hidden = skip.iter().map(|s| s.to_string()).collect();
+        let mut opts = options(level, true, &hidden);
+        opts.opts.keep_pub_exports = exports;
+        compile_cached(&hir, &program, &plans, opts, &store)
+            .unwrap()
+            .0
+    };
+    for level in [OptLevel::Fast, OptLevel::Release] {
+        let object = build(level, true, &[]);
+        assert!(object.functions[object.fn_index["internal"].0 as usize].is_pub);
+        let exe = build(level, false, &[]);
+        assert!(!exe.fn_index.contains_key("spare"));
+        let bridge = &exe.functions[exe.fn_index["bridge"].0 as usize];
+        assert!(bridge.is_extern_c);
+        assert_eq!(bridge.export_name.as_deref(), Some("bridge"));
+        let internal = &exe.functions[exe.fn_index["internal"].0 as usize];
+        assert!(!internal.is_pub);
+        let offsets = exe
+            .functions
+            .iter()
+            .map(|f| (f.name.clone(), f.id.0 as usize * 4))
+            .collect();
+        let debug = DebugInfo::for_module(&program, &sources, &exe);
+        let funcs = debug
+            .functions(
+                &offsets,
+                &LineTable::default(),
+                "main",
+                0,
+                exe.functions.len() * 4,
+            )
+            .unwrap();
+        assert_eq!(funcs.len(), 3);
+        assert!(funcs.iter().all(|f| f.global == (f.name != "internal")));
+        let hidden = build(level, true, &["main", "bridge", "internal"]);
+        assert_eq!(hidden.entry, None);
+        assert_eq!(hidden.functions.len(), 1);
+        assert_eq!(hidden.functions[0].name, "spare");
+        assert_eq!(build(level, true, &[]).functions, object.functions);
+    }
+}
+
+#[test]
+fn float_helpers_are_transitive_and_disappear_with_the_last_use() {
+    let store = Store::default();
+    for (cond, expected) in [("true", "1.5\n"), ("false", "")] {
+        let src =
+            format!("fn main() -> i64 eff {{io}} {{ if {cond} {{ io.println(1.5); }} ret 0; }}");
+        check(&store, &src, 0, OptLevel::Release);
+        let (module, stats) = check(&store, &src, 0, OptLevel::Release);
+        warm(stats, 3);
+        let names: Vec<_> = module.functions.iter().map(|f| f.name.as_str()).collect();
+        if cond == "true" {
+            assert_eq!(names, ["main", "float$text", "float$scale"]);
+        } else {
+            assert_eq!(names, ["main"]);
+            assert!(module.strings.is_empty());
+            assert!(module.used_intrinsics.is_empty());
+        }
+        assert_eq!(
+            interpret_entry(&module).unwrap().stdout,
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn selected_dispatch_only_retains_referenced_bodies() {
+    let source = r#"fn main() -> i64 { ret 42; }
+        pub fn test_skipped() -> i64 { ret 0; }
+        extern "C" fn external() -> i64 { ret 9; }
+        pub fn test_selected() -> i64 { if false { ret external(); } ret main(); }
+        pub fn dispatch() -> i64 { ret test_selected(); }"#;
+    let (program, plans) = parsed(source, 0);
+    let hir = word_hir::build_hir(&program);
+    let skip = program
+        .functions
+        .iter()
+        .filter(|f| f.name != "dispatch")
+        .map(|f| f.name.clone())
+        .collect();
+    let store = Store::default();
+    for level in [OptLevel::Fast, OptLevel::Release] {
+        let opts = options(level, false, &skip);
+        let cold = compile_checked(&hir, &program, &plans, opts.opts, level, false, &skip).unwrap();
+        compile_cached(&hir, &program, &plans, opts, &store).unwrap();
+        let (module, stats) =
+            compile_cached(&hir, &program, &plans, options(level, false, &skip), &store).unwrap();
+        assert_eq!(module.functions, cold.functions);
+        assert_eq!(stats.lower_hits, 4);
+        assert_eq!(module.entry, None);
+        let names: Vec<_> = module.functions.iter().map(|f| f.name.as_str()).collect();
+        if level == OptLevel::Fast {
+            assert_eq!(names, ["main", "external", "test_selected", "dispatch"]);
+            assert!(module.functions[1].is_extern_c);
+        } else {
+            assert_eq!(names, ["dispatch"]);
+            warm(stats, 4);
+            assert_eq!(module.functions[0].leaf_const_ret, Some(42));
+        }
+        assert!(module
+            .functions
+            .iter()
+            .all(|f| f.is_pub == (f.name == "dispatch")));
+    }
 }

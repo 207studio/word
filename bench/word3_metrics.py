@@ -23,7 +23,7 @@ from functools import partial
 from pathlib import Path
 
 import run_bench
-from word3 import ranges
+from word3 import ledger, ranges
 from word3.cache import measure, scale
 from word3.proof import observe
 
@@ -177,7 +177,7 @@ class Run:
         self.inputs = {"corpus": corpus_hashes()}
         harness = {p.relative_to(ROOT).as_posix(): digest(p.read_bytes())
                    for p in [Path(__file__).resolve(), Path(run_bench.__file__), Path(observe.__file__),
-                             Path(scale.__file__), Path(measure.__file__), Path(ranges.__file__)]}
+                             Path(scale.__file__), Path(measure.__file__), Path(ranges.__file__), Path(ledger.__file__)]}
         self.report = {
             "revision": git("rev-parse", "HEAD").decode().strip(), "baseline": BASE,
             "host": HOST, "target": TARGET, "suite": args.suite, "seed": 2026, "harness": harness,
@@ -2125,12 +2125,16 @@ def closure_program(run, case, form, release_ir):
         trace = 'extern "C" fn trace(n: i64) eff { ffi };\n'
         path.write_text(trace + source.replace("io.println", "trace").replace("{ io }", "{ ffi }"),
                         encoding="utf-8")
-    binary = artifact(run, label, path, "wasm32", "--release")
+    binary = artifact(run, label, path, "wasm32", "--release", "--size-report")
     build = run.observed[label]["result"]
     same([True, "wasm32", 0, ["ffi"] if drops else []],
          [build["release"], build["target"], build["hir_fallbacks"], build["trust_assumptions"]], label)
-    cost = wasm_cost((run.root / binary).read_bytes())
-    same(build["functions"], len(cost["frame_bytes"]), label)
+    payload = (run.root / binary).read_bytes()
+    cost = wasm_cost(payload)
+    checked_image(payload, build, "wasm32", "wasm_module")
+    same(sorted(build["roots"]["emitted"]), sorted(f["name"] for f in build["size_report"]["functions"]),
+         label + " surviving functions")
+    same(len(build["roots"]["emitted"]), len(cost["frame_bytes"]), label + " WASM bodies")
     _, stdout, _ = run.command(label + "-execute", "node", "-e", CLOSURE_NODE, binary, json.dumps(args))
     output = json.loads(stdout)
     same({"result": 42, "trace": drops, "probe": expected, "drops": [85] if drops else [],
@@ -2940,6 +2944,209 @@ def cache_bench(run):
     run.report["work"]["errors"] = 0
 
 
+SIZE_LIMITS = {"linux-x64": 206, "linux-arm64": 196, "wasm32": 61, "baremetal-x64": 23,
+               "windows-x64": 1536, "macos-arm64": 264}
+KERNEL_TEXT = {"sum": (992, 992), "bsearch": (15500, 6100),
+               "collections": (16174, 7512), "hash_churn": (16406, 7976)}
+PRINTLN = CORPUS / "reach/println.word"
+
+
+def checked_image(data, result, target, kind):
+    try:
+        return ledger.validate(data, result["size_report"], target, kind)
+    except (ValueError, KeyError, TypeError, IndexError) as error:
+        raise Gate("size report", f"{target} {kind}: {error}") from error
+
+
+def size_pair(run, label, source, target, *flags, workspace=False, output=None, release=True):
+    path = run.root / (output or label)
+    command = ("ws", "build") if workspace else ("build",)
+    args = (*command, source, f"--target={target}", "--no-cache", *flags, "-o", path)
+    if release:
+        args += ("--release",)
+    pairs = []
+    for mode, extra in (("off", ()), ("on", ("--size-report",))):
+        data = run.agent(f"{label}-{mode}", *args, *extra, cwd=ROOT)
+        same("built", data["status"], label)
+        results = data["artifacts"] if workspace else [data]
+        same(sorted(target.split(",")), sorted(r["target"] for r in results), label)
+        snapshot = {}
+        for result in results:
+            arch, file = result["target"], Path(result["output"])
+            require(file.is_relative_to(run.root) and file.is_file(), "missing artifact", file)
+            binary = file.read_bytes()
+            same([len(binary), digest(binary)], [result["bytes"], result["sha256"]], label)
+            header = file.with_suffix(".h")
+            text = header.read_text() if header.exists() else None
+            if mode == "off":
+                require("size_report" not in result, "unrequested size report", label)
+                file.rename(file.with_name(file.name + ".off"))
+                if text is not None:
+                    header.rename(header.with_name(header.name + ".off"))
+            snapshot[arch] = (binary, text, result)
+        pairs.append((data, snapshot))
+    (off, before), (on, after) = pairs
+    for field in ("trust_assumptions", "warnings", "proven_obligations", "functions"):
+        same(off.get(field), on.get(field), f"{label} {field}")
+    checked = {}
+    for arch, (binary, header, result) in after.items():
+        previous, previous_header, _ = before[arch]
+        require(binary == previous, "report changed file", label)
+        same(previous_header, header, label + " header")
+        obj = "--emit=obj" in flags or "--linker=none" in flags or arch == "ios-arm64"
+        kind = "object" if obj else "wasm_module" if arch == "wasm32" else "executable"
+        image = checked_image(binary, result, arch, kind)
+        checked[arch] = (binary, header, result, image)
+    return checked if workspace else checked[target]
+
+
+def root_gate(run, reference):
+    source = run.root / "visibility.word"
+    source.write_text("pub struct Pair { left: i64, right: i64 }\n" +
+                      (CORPUS / "abi/exports.word").read_text() +
+                      'fn unused() -> i64 { ret str.len("unreachable-s9") }\n')
+    variants = [("linux-x64", ()), ("linux-x64", ("--emit=obj",)), ("macos-arm64", ("--emit=obj",)),
+                ("macos-arm64", ("--linker=none",)), ("wasm32", ()), ("windows-x64", ())]
+    if TARGET == "macos-arm64":
+        variants.append((TARGET, ()))
+    for i, (target, flags) in enumerate(variants):
+        label = f"roots-{i}-{target}"
+        binary, header, result, image = size_pair(run, label, source, target, *flags)
+        public = image.kind != "executable"
+        expected = {"word_entry", "main"} | ({"visible"} if public else set())
+        names = {s["name"] for s in result["size_report"]["functions"]}
+        same(sorted(expected), sorted(names), label + " bodies")
+        require(b"unreachable-s9" not in binary, "dead literal", label)
+        if image.kind == "object":
+            require("struct Pair" in header and "visible(" in header and "word_entry(" in header,
+                    "object ABI", label)
+        if image.kind == "executable" and header is not None:
+            require("word_entry(" in header and "visible(" not in header and "struct Pair" not in header,
+                    "executable ABI", label)
+        exports = expected
+        if image.format == "elf":
+            exports = expected - {"main"} if public else set()
+        if image.format == "pe":
+            exports = {"word_entry"}
+        same(sorted(exports), sorted(image.exports), label + " exports")
+        telemetry = result["roots"]
+        same(["hidden", "main", "unused", "visible", "word_entry"], sorted(telemetry["check"]), label + " check")
+        for field in ("emit", "expose"):
+            same(sorted(expected), sorted(telemetry[field]), label + " " + field)
+        same(["Pair"] if public else [], telemetry["abi_types"], label + " ABI types")
+        require(all(telemetry["reason"].get(k) for k in expected), "missing root reasons", label)
+        if target == "wasm32":
+            run.command("roots-wasm", "node", "-e", """
+const e = new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))).exports
+if (e.main() !== 0n || e.visible() !== 7n || e.word_entry(41n) !== 42n) process.exit(1)
+""", result["output"])
+    bad = run.root / "unreachable.word"
+    bad.write_text("fn broken(x: i64) -> i64 ens ret == x { ret 1 }\nfn main() -> i64 { ret 0 }\n")
+    for op in ("verify", "build"):
+        out = run.root / "broken"
+        flags = ("--release", "--size-report", "-o", out) if op == "build" else ()
+        rejected = run.agent("roots-bad-" + op, op, bad, "--target=linux-x64", "--no-cache", *flags, exits=(1,))
+        require(not out.exists() and any(d["code"] == "E_POSTCOND_FAIL" and d["fn"] == "broken"
+                                        for d in rejected["diagnostics"]), "unreachable verification", op)
+    if TARGET == "macos-arm64":
+        tests = run.root / "selection.word"
+        tests.write_text("fn main() -> i64 { ret 42 }\nfn test_kept() -> i64 { ret wrapping_sub(main(), 42) }\n"
+                         "fn test_unused() -> i64 { ret 1 }\n")
+        selected = run.agent("roots-selected", "test", tests, "--filter=kept", "--release")
+        same([("test_kept", "passed")], [(case["name"], case["status"]) for case in selected["tests"]],
+             "selected test dispatch")
+
+
+def dead_runtime(run, reference):
+    _, _, report, image = size_pair(run, "runtime-println-obj", PRINTLN, "linux-x64", "--emit=obj")
+    same([image.start], list(image.calls.values()), "string printer starts at text offset zero")
+    same(1, len(report["size_report"]["helpers"]), "string helper count")
+    for label, operation in (("string", 'io.println("abc")'), ("integer", "io.println(42)"),
+                             ("one", "io.write(41)"), ("two", 'io.print("abc")'),
+                             ("three", 'io.write(1, str.ptr("abc"), 3)')):
+        source = run.root / f"{label}.word"
+        source.write_text(f"fn main() -> i64 eff {{ io }} {{ {operation} ret 0 }}\n")
+        for target in ("linux-x64", "linux-arm64", "windows-x64", "macos-arm64"):
+            flags = ("--emit=obj",) if target == "macos-arm64" else ()
+            size_pair(run, f"runtime-{label}-{target}", source, target, *flags)
+    wasm = run.root / "host.word"
+    wasm.write_text('extern "C" { fn host(x: i64) -> i64 eff { ffi }; fn unused(x: i64) -> i64 eff { ffi }; }\n'
+                    'fn main() -> i64 eff { ffi, mem } { let p = mem.alloc(8) mem.free(p, 8) ret host(41) }\n')
+    binary, _, result, image = size_pair(run, "runtime-heap", wasm, "wasm32")
+    same(["host"], sorted(image.imports), "WASM used imports")
+    require(image.virtual and "memory" in image.exports, "WASM memory", image.exports)
+    run.command("runtime-host", "node", "-e", """
+const mod = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))
+const e = new WebAssembly.Instance(mod, {env:{host: x => x + 1n}}).exports
+if (e.main() !== 42n) process.exit(1)
+""", result["output"])
+    try:
+        run.record("runtime-controls", ledger.controls(binary, result["size_report"]))
+    except ledger.Invalid as error:
+        raise Gate("runtime mutation", str(error)) from error
+    if TARGET == "macos-arm64":
+        _, _, result, _ = size_pair(run, "runtime-linked", PRINTLN, TARGET)
+        _, stdout, _ = run.command("runtime-execute", result["output"])
+        same("abc\n", stdout, "native println")
+
+
+def size_ledger(run, reference):
+    run.report["expected"].update(minimal_bytes=SIZE_LIMITS, kernel_text_bytes=KERNEL_TEXT)
+    for target, limit in SIZE_LIMITS.items():
+        flags = ("--emit=obj",) if target == "macos-arm64" else ()
+        binary, _, result, _ = size_pair(run, "ledger-" + target, CORPUS / "reach/minimal.word", target, *flags)
+        require(len(binary) <= limit, "minimal size", f"{target}: {len(binary)} > {limit}")
+        same(0, result["size_report"]["runtime_bytes"], target + " minimal runtime")
+    for target in ("ios-arm64", "android-arm64"):
+        size_pair(run, "ledger-" + target, PRINTLN, target)
+    size_pair(run, "ledger-workspace", CORPUS / "proof/minimal", "linux-x64,linux-arm64",
+              "--jobs=2", workspace=True)
+    size_pair(run, "ledger-fast", PRINTLN, "linux-x64", release=False)
+    literals = run.root / "literals.word"
+    literals.write_text('fn main() -> i64 eff { io } { io.println("abc") io.println("xyz") ret 0 }\n')
+    binary, _, result, _ = size_pair(run, "ledger-literals", literals, "macos-arm64", "--emit=obj")
+    table = next(s for s in result["size_report"]["sections"] if s["name"] == "__text.relocations")
+    sites = [p for p in range(table["start"] + 4, table["end"], 8) if binary[p + 3] == 0x4c]
+    same(2, len(sites), "literal PAGEOFF12 count")
+    damaged = bytearray(binary)
+    damaged[sites[0]:sites[0] + 3] = binary[sites[1]:sites[1] + 3]
+    try:
+        ledger.validate(damaged, result["size_report"], "macos-arm64", "object")
+    except ledger.Invalid as error:
+        require("PAGEOFF12" in str(error), "wrong relocation rejection", error)
+        run.record("pageoff12-mutation", str(error))
+    else:
+        raise Gate("relocation mutation", "inconsistent PAGEOFF12 was accepted")
+    for op, source in ((("build",), PRINTLN), (("ws", "build"), CORPUS / "proof/minimal")):
+        label = "human-" + "-".join(op)
+        _, text, _ = run.command(label, run.wordc, *op, source, "--target=linux-x64", "--no-cache",
+                                 "--size-report", "-o", run.root / label, cwd=ROOT)
+        require("SIZE [linux-x64]" in text and "dead_runtime_bytes=0" in text
+                and "unattributed_word_bytes=0" in text, "human size report", label)
+    if TARGET != "macos-arm64":
+        run.record("kernel-lane", {"skipped": HOST, "requires": "macos-arm64"})
+        return
+    size_pair(run, "ledger-linked-workspace", CORPUS / "proof/minimal", TARGET,
+              "--linker=system", workspace=True)
+    size_pair(run, "ledger-debug", literals, TARGET, "-g")
+    for kernel, (ceiling, probe) in KERNEL_TEXT.items():
+        source = f"bench/kernels/{kernel}.word"
+        run.inputs[source] = digest((ROOT / source).read_bytes())
+        _, header, result, image = size_pair(run, "ledger-" + kernel, source, TARGET, STD, output=kernel + "-word")
+        size = image.end - image.start
+        require(size <= ceiling, "kernel text", f"{kernel}: {size} > {ceiling}")
+        same(["bench_input", "main"], sorted(image.exports), kernel + " public symbols")
+        require("bench_input(" in header, "missing C ABI", kernel)
+        _, output, _ = run.command("ledger-exec-" + kernel, result["output"])
+        match = re.fullmatch(r"(-?\d+)\n(\d+)\n", output)
+        require(match and int(match[2]) > 0, "kernel output", output)
+        checksum(kernel, match[1])
+        run.record("ledger-text-" + kernel, {"bytes": size, "probe_delta": size - probe, "checksum": match[1]})
+
+
+SIZE_SUITES = {"roots": root_gate, "dead-runtime": dead_runtime, "size-ledger": size_ledger}
+
+
 CACHE_SUITES = {"cache-matrix": cache_matrix, "ir-equivalence": ir_equivalence, "scheduler": scheduler}
 REPAIR_SUITES = {"edits": edits, "repair-faults": repair_faults}
 
@@ -2948,7 +3155,7 @@ STANDALONE = {"detector-controls": detector_controls, "dag": dag, "shared-hir": 
               "try-exits": try_exits, "closures": closures,
               **{name: partial(stage_three, name) for name in RANGE_SUITES},
               **{name: partial(stage_two, suite) for name, suite in LOOP_SUITES.items()},
-              **LIBRARY_SUITES, **REPAIR_SUITES, **CACHE_SUITES}
+              **LIBRARY_SUITES, **REPAIR_SUITES, **CACHE_SUITES, **SIZE_SUITES}
 SUITES = {"baseline": baseline, **STANDALONE}
 
 
@@ -2971,7 +3178,9 @@ def arguments():
     for key in ("wordc", "baseline_wordc", "reference", "out"):
         if path := getattr(args, key, None):
             setattr(args, key, path.expanduser().resolve())
-    if args.suite in (*LOOP_SUITES, *RANGE_SUITES, *LIBRARY_SUITES, *REPAIR_SUITES,
+    if args.suite in SIZE_SUITES and not args.wordc and os.environ.get("WORDC"):
+        args.wordc = Path(os.environ["WORDC"]).expanduser().resolve()
+    if args.suite in (*SIZE_SUITES, *LOOP_SUITES, *RANGE_SUITES, *LIBRARY_SUITES, *REPAIR_SUITES,
                       *CACHE_SUITES, "cache-bench", "closures") and not args.wordc:
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
         args.wordc = (target / "release" / ("wordc.exe" if os.name == "nt" else "wordc")).resolve()

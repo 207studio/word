@@ -2,6 +2,8 @@ use std::process::Command;
 use word_ast::{Program, SourceMap};
 use word_codegen_x64::CodegenX64;
 use word_ir::debug::DebugInfo;
+use word_ir::live::{capture, RuntimePlan, SpanKind};
+use word_ir::{Inst, IntrinsicKind};
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
 
@@ -136,7 +138,12 @@ const FFI: &str = r#"
 
 #[test]
 fn object_has_the_required_sections_symbols_and_relocations() {
-    let obj = CodegenX64::compile_to_elf_object_bytes(&parse(FFI)).expect("object");
+    let (obj, plan) = capture(true, || {
+        CodegenX64::compile_to_elf_object_bytes(&parse(FFI)).expect("object")
+    });
+    let plan = plan.unwrap();
+    assert_eq!(plan.imports, ["alpha".into(), "host_log".into()].into());
+    assert_eq!(plan.exports, ["exported".into(), "visible".into()].into());
     let secs = sections(&obj, 1);
     for name in [
         ".text",
@@ -178,15 +185,25 @@ fn object_has_the_required_sections_symbols_and_relocations() {
         let addend = u64_at(r, 16) as i64;
         let target = &syms[(info >> 32) as usize];
         assert_eq!(u32_at(text, at), 0);
+        let offset = find(&secs, ".text").offset as usize + at;
+        let edge = plan
+            .spans
+            .iter()
+            .flat_map(|s| &s.relocations)
+            .find(|e| e.offset == offset)
+            .unwrap();
         match info as u32 {
             4 => {
                 assert_eq!(addend, -4);
                 assert_eq!(text[at - 1], 0xe8);
+                assert_eq!(edge.target, target.name);
                 plt.push(target.name.clone());
             }
             2 => {
                 assert_eq!((target.kind, addend), (3, -4));
                 assert_eq!(secs[target.shndx as usize].name, ".rodata");
+                let literal = plan.spans.iter().find(|s| s.owner == edge.target).unwrap();
+                assert_eq!(literal.start, find(&secs, ".rodata").offset as usize);
                 pc32 += 1;
             }
             other => panic!("unexpected relocation type {}", other),
@@ -238,7 +255,7 @@ fn baremetal_enables_sse_only_for_programs_using_floats() {
 
 fn program_with_helper() -> String {
     format!(
-        "fn main() -> i64 eff {{ io, os }} {{ io.println(\"hello\"); ret helper(os.argc()); }}{}fn helper(x: i64) -> i64 {{ ret x + 7; }}",
+        "fn main() -> i64 eff {{ io, os, diverge }} {{ io.println(\"hello\"); ret helper(os.argc()); }}{}fn helper(x: i64) -> i64 eff {{ diverge }} {{ if x < 0 {{ ret helper(0); }} ret wrapping_add(x, 7); }}",
         "\n".repeat(70000)
     )
 }
@@ -251,8 +268,9 @@ fn debug_elf(src: &str) -> Vec<u8> {
     let debug = DebugInfo::new(&program, &sources);
     let plain = CodegenX64::compile_ir_to_elf_bytes(&module).unwrap();
     let emit = || CodegenX64::compile_ir_to_elf_bytes_with_debug(&module, &debug).unwrap();
-    let elf = emit();
+    let (elf, plan) = capture(true, emit);
     assert_eq!(elf, emit());
+    check_payload(&elf, &plan.unwrap(), u64_at(&elf, 24) as usize, plain.len());
     assert_eq!(plain, CodegenX64::compile_ir_to_elf_bytes(&module).unwrap());
     assert_eq!(u64_at(&plain, 40), 0);
     assert_eq!(&plain[58..64], &[0; 6]);
@@ -320,6 +338,14 @@ fn debug_leaf_covers_the_minimal_exit_sequence() {
     assert_eq!((main.value, main.size), (text.address, text.size));
     assert_eq!(find(&secs, ".symtab").info, 1);
     check_rows(&secs, &[(main, 1)]);
+}
+
+#[test]
+fn debug_symbols_omit_inlined_private_functions() {
+    let elf = debug_elf("fn main() -> i64 eff { os } { ret helper(os.argc()); } fn helper(x: i64) -> i64 { ret x + 7; }");
+    let syms = symbols(&sections(&elf, 3));
+    assert!(syms.iter().any(|s| s.name == "main"));
+    assert!(!syms.iter().any(|s| s.name == "helper"));
 }
 
 #[test]
@@ -533,5 +559,165 @@ fn float_indexed_load_and_comparison_keep_their_scalar_width() {
             .position(|w| w[..3] == [0x45, 0x0f, 0x2e] && w[3] >= 0xc0)
             .unwrap_or_else(|| panic!("{ty}: {code:02x?}"));
         assert_eq!(code[cmp - 1] == 0x66, ty == "f64");
+    }
+}
+
+#[test]
+fn println_string_object_starts_with_its_only_call_target() {
+    let program = parse(include_str!("../../../bench/word3/reach/println.word"));
+    let bytes = CodegenX64::compile_to_elf_object_bytes(&program).unwrap();
+    let secs = sections(&bytes, 1);
+    let main = symbols(&secs)
+        .into_iter()
+        .find(|s| s.name == "main")
+        .unwrap();
+    let text = &find(&secs, ".text").data;
+    let start = main.value as usize;
+    let call = start + text[start..].iter().position(|&b| b == 0xe8).unwrap();
+    let displacement = u32_at(text, call + 1) as i32;
+    assert_eq!((call + 5).wrapping_add_signed(displacement as isize), 0);
+}
+
+fn check_payload(bytes: &[u8], plan: &RuntimePlan, mut cursor: usize, end: usize) {
+    for span in &plan.spans {
+        assert_eq!(span.start, cursor);
+        assert!(span.start < span.end);
+        cursor = span.end;
+        for edge in &span.relocations {
+            assert!(span.start <= edge.offset && edge.offset + 4 <= span.end);
+            let displacement = u32_at(bytes, edge.offset) as i32;
+            let target = plan.spans.iter().find(|s| s.owner == edge.target).unwrap();
+            assert_eq!(
+                (edge.offset + 4).wrapping_add_signed(displacement as isize),
+                target.start
+            );
+        }
+    }
+    assert_eq!(cursor, end);
+}
+
+#[test]
+fn runtime_selection_follows_ir_operand_count() {
+    use IntrinsicKind::{IoPrintI64, IoPrintln, IoWrite};
+    let program = parse("fn main() -> i64 eff { io, fs } { ret io.write(2, 42, 1); }");
+    let base = word_ir_lower::compile_to_ir(&program, Default::default()).unwrap();
+    for (op, n, helper) in [
+        (IoWrite, 1, Some("__word_print_i64")),
+        (IoWrite, 2, None),
+        (IoWrite, 3, None),
+        (IoPrintI64, 2, Some("__word_print_i64")),
+        (IoPrintln, 1, Some("__word_print_i64")),
+        (IoPrintln, 2, Some("__word_println_str")),
+    ] {
+        let mut module = base.clone();
+        module.used_intrinsics = [op].into();
+        for inst in &mut module.functions[0].blocks[0].insts {
+            if let Inst::Intrinsic { kind, args, .. } = inst {
+                *kind = op;
+                args.truncate(n);
+            }
+        }
+        let (elf, plan) = capture(true, || {
+            CodegenX64::compile_ir_to_elf_bytes(&module).unwrap()
+        });
+        let plan = plan.unwrap();
+        check_payload(&elf, &plan, u64_at(&elf, 24) as usize, elf.len());
+        assert_eq!(plan.planned, helper.into_iter().map(String::from).collect());
+        assert_eq!(
+            plan.spans
+                .iter()
+                .filter(|s| s.kind == SpanKind::Helper)
+                .map(|s| s.owner.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+            plan.planned
+        );
+        let main = plan.spans.iter().find(|s| s.owner == "main").unwrap();
+        assert_eq!(
+            main.relocations
+                .iter()
+                .map(|e| e.target.as_str())
+                .collect::<Vec<_>>(),
+            helper.into_iter().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn flat_capture_accounts_for_literals_startup_and_stack() {
+    for (src, bare, phdrs) in [
+        ("fn main() -> i64 { ret 42; }", false, 2),
+        ("fn main() -> i64 eff { os } { ret os.argc(); }", false, 3),
+        (
+            r#"fn main() -> i64 eff { os } { ret os.env_len("KEY"); }"#,
+            false,
+            3,
+        ),
+        (r#"fn main() -> i64 { ret str.ptr("bare"); }"#, true, 0),
+    ] {
+        let program = parse(src);
+        let emit = || {
+            if bare {
+                CodegenX64::compile_to_baremetal_bytes(&program, 0).unwrap()
+            } else {
+                CodegenX64::compile_to_elf_bytes(&program).unwrap()
+            }
+        };
+        let (bytes, plan) = capture(true, emit);
+        assert_eq!(bytes, emit());
+        let plan = plan.unwrap();
+        let start = if bare {
+            0
+        } else {
+            assert_eq!(u16_at(&bytes, 56), phdrs);
+            u64_at(&bytes, 24) as usize
+        };
+        check_payload(&bytes, &plan, start, bytes.len());
+        assert_eq!(
+            plan.planned.contains("__word_env"),
+            src.contains("os.env_len")
+        );
+        assert_eq!(
+            plan.spans.iter().any(|s| s.kind == SpanKind::Data),
+            src.contains('"')
+        );
+    }
+}
+
+#[test]
+fn thread_address_and_calls_are_distinct_references() {
+    let program = parse(
+        r#"
+        fn worker(x: i64) -> i64 eff { diverge } { if x < 0 { ret worker(0); } ret x; }
+        fn main() -> i64 eff { thread, mem, diverge } {
+            let h = thread.spawn(worker, 42);
+            ret thread.join(h);
+        }
+    "#,
+    );
+    let (elf, plan) = capture(true, || CodegenX64::compile_to_elf_bytes(&program).unwrap());
+    let plan = plan.unwrap();
+    check_payload(&elf, &plan, u64_at(&elf, 24) as usize, elf.len());
+    assert_eq!(
+        plan.planned,
+        ["__word_thread_spawn".into(), "__word_thread_join".into()].into()
+    );
+    assert_eq!(plan.roots, ["$start".into()].into());
+    let main = plan.spans.iter().find(|s| s.owner == "main").unwrap();
+    let trampoline = plan
+        .spans
+        .iter()
+        .find(|s| s.owner == "thread$worker")
+        .unwrap();
+    assert!(trampoline
+        .relocations
+        .iter()
+        .any(|e| e.target == "worker" && elf[e.offset - 1] == 0xe8));
+    for name in ["thread$worker", "__word_thread_spawn", "__word_thread_join"] {
+        let edge = main.relocations.iter().find(|e| e.target == name).unwrap();
+        if name == "thread$worker" {
+            assert_eq!(elf[edge.offset - 2], 0x8d);
+        } else {
+            assert_eq!(elf[edge.offset - 1], 0xe8);
+        }
     }
 }

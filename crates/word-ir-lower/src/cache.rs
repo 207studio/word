@@ -72,6 +72,7 @@ fn location(span: &Span) -> Option<SourceLocation> {
 
 #[derive(Default)]
 pub(crate) struct Session<'a> {
+    pub(crate) expose: Option<&'a BTreeMap<String, String>>,
     pub(crate) cache: Option<&'a dyn FragmentCache>,
     pub(crate) names: Vec<String>,
     pub(crate) helpers: BTreeMap<String, Helper>,
@@ -234,7 +235,19 @@ pub fn compile_cached(
     options: CompileOptions<'_>,
     cache: &dyn FragmentCache,
 ) -> Result<(IrModule, CacheStats), String> {
+    compile_selected(hir, program, plans, options, cache, None)
+}
+
+pub fn compile_selected(
+    hir: &HirProgram,
+    program: &Program,
+    plans: &word_own::ExitPlans,
+    options: CompileOptions<'_>,
+    cache: &dyn FragmentCache,
+    expose: Option<&BTreeMap<String, String>>,
+) -> Result<(IrModule, CacheStats), String> {
     let mut session = Session {
+        expose,
         cache: cache.enabled().then_some(cache),
         ..Session::default()
     };
@@ -251,16 +264,25 @@ pub fn compile_cached(
         if options.opt_level == OptLevel::Release {
             session.stats.opt_runs = module.functions.len();
         }
-        return Ok((crate::verified(module, options.opt_level)?, session.stats));
+        return Ok((
+            crate::verified(module, options.opt_level, options.contract_only)?,
+            session.stats,
+        ));
     }
     verify_module(&module)
         .map_err(|errs| format!("word-ir pre-opt verify failed:\n{}", errs.join("\n")))?;
     let mut optimized = Vec::new();
     if options.opt_level == OptLevel::Release {
-        let report =
-            word_ir_opt::optimize_cached(&mut module, cache, &session.keys, &session.origins)?;
+        let candidates = module.functions.len();
+        let report = word_ir_opt::opt::optimize_cached_selected(
+            &mut module,
+            cache,
+            &session.keys,
+            &session.origins,
+            options.contract_only,
+        )?;
         session.stats.opt_hits = report.hits;
-        session.stats.opt_runs = module.functions.len() - report.hits;
+        session.stats.opt_runs = candidates - report.hits;
         optimized = report.pending;
     }
     if options.track_lines {

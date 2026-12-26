@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use word_ir::reloc::{Decision, Fragment, FragmentCache, Optimization, OriginTable, RelocFunc};
-use word_ir::{verify_module, FuncId, IrFunc, IrModule, StrId};
+use word_ir::{FuncId, IrFunc, IrModule, StrId};
 
 const OPT: &str = "WORD_OPT_3";
 
@@ -200,6 +200,16 @@ pub fn optimize_cached(
     lower: &BTreeMap<String, String>,
     origins: &OriginTable,
 ) -> Result<OptReport, String> {
+    optimize_cached_selected(module, storage, lower, origins, &BTreeSet::new())
+}
+
+pub fn optimize_cached_selected(
+    module: &mut IrModule,
+    storage: &dyn FragmentCache,
+    lower: &BTreeMap<String, String>,
+    origins: &OriginTable,
+    excluded: &BTreeSet<String>,
+) -> Result<OptReport, String> {
     let stable_before = super::single_threaded(module);
     let has_calls = super::has_calls(module);
     let flags = [stable_before as u8, has_calls as u8];
@@ -212,9 +222,12 @@ pub fn optimize_cached(
         .collect();
     let mut units = Vec::with_capacity(module.functions.len());
     for f in &mut module.functions {
-        let key = lower
-            .get(&f.name)
-            .map(|lower| storage.digest(OPT, &[b"release-v3", lower.as_bytes(), &flags]));
+        let key = lower.get(&f.name).map(|lower| {
+            storage.digest(
+                OPT,
+                &[b"release-v3", lower.as_bytes(), &flags, &[f.is_pub as u8]],
+            )
+        });
         let saved = key.as_ref().and_then(|key| {
             let entry = Fragment::load(storage, OPT, key)?;
             let mut record = entry.optimization?;
@@ -278,7 +291,7 @@ pub fn optimize_cached(
     }
     let stable = stable_before || (has_calls && super::single_threaded(module));
     if has_calls {
-        verify_module(module)
+        word_ir::verify::verify_bodies(module)
             .map_err(|e| format!("word-ir pre-inline verify failed:\n{}", e.join("\n")))?;
     }
     let mut pass = Pass {
@@ -295,6 +308,6 @@ pub fn optimize_cached(
         super::inline::expand(&mut module.functions, stable, order, Some(&mut pass));
     }
     let report = pass.finish(&mut module.functions, has_calls, stable);
-    super::recompute_used_intrinsics(module);
+    word_ir::live::compact(module, excluded)?;
     Ok(report)
 }

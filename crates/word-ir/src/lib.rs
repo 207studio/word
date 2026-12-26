@@ -3,6 +3,7 @@ pub mod debug;
 pub mod fmt;
 pub mod ir;
 pub mod layout;
+pub mod live;
 pub mod regalloc;
 pub mod reloc;
 pub mod verify;

@@ -1557,3 +1557,95 @@ fn collection_proofs_preserve_logical_calls_and_specialize_runtime_reads() {
     func(&p, "same__u8");
     func(&p, "same__bool");
 }
+
+fn emit(src: &str, roots: &[&str]) -> crate::MonoPlan {
+    let program = parse(src);
+    let seeds = crate::MonoSeeds {
+        functions: roots.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    crate::plan(&program, &seeds, crate::PlanMode::Emit).unwrap()
+}
+
+#[test]
+fn emission_queues_plain_and_generic_bodies_independently_of_checking() {
+    let plain = "fn plain() -> i64 { ret 2 } pub fn unused() -> i64 { ret 3 } fn main() -> i64 { ret plain() }";
+    assert_eq!(fn_names(&emit(plain, &["main"]).program), ["plain", "main"]);
+    let src = format!("{ID}fn plain() -> i64 {{ ret id(2) }} pub fn unused() -> bool {{ ret id(true) }} fn main() -> i64 {{ ret plain() }}");
+    let checked = mono(&src);
+    assert_eq!(
+        fn_names(&checked),
+        ["id__bool", "id__i64", "plain", "unused", "main"]
+    );
+    let result = emit(&src, &["main"]);
+    assert_eq!(fn_names(&result.program), ["id__i64", "plain", "main"]);
+    assert_eq!(result.reason["plain"], "main");
+    assert_eq!(result.reason["id__i64"], "plain");
+    assert_eq!(
+        fn_names(&emit(&src, &["unused", "main"]).program),
+        fn_names(&checked)
+    );
+}
+
+#[test]
+fn proof_only_calls_do_not_propagate_until_a_runtime_use() {
+    let src = "fn witness(x: i64) -> i64 { ret x } fn check_only(x: i64) -> i64 req witness(x) == x { ret x } fn live() -> i64 { ret witness(1) }";
+    assert_eq!(
+        fn_names(&emit(src, &["check_only"]).program),
+        ["check_only"]
+    );
+    assert_eq!(
+        fn_names(&emit(src, &["check_only", "live"]).program),
+        ["witness", "check_only", "live"]
+    );
+}
+
+#[test]
+fn emit_skips_unselected_growth_but_check_reports_its_chain() {
+    let src = "struct B<T> { v: i64 } fn grow<T>(x: B<T>) { let y: B<B<T>> = B { v: 0 }; grow(y); } fn bad(x: B<i64>) { grow(x); } fn main() {}";
+    assert_eq!(fn_names(&emit(src, &["main"]).program), ["main"]);
+    let err = monomorphize_program(&parse(src)).unwrap_err();
+    assert!(
+        err.contains("E_MONO_RECURSION") && err.contains("bad -> grow__i64 -> grow__B__i64"),
+        "{err}"
+    );
+}
+
+#[test]
+fn emit_reaches_nested_destructors_threads_and_only_called_imports() {
+    let src = r#"
+        extern "C" { fn used(n: i64) -> i64; fn spare() -> i64; }
+        struct Inner { n: i64 }
+        drop Inner(self) { used(self.n); }
+        struct Outer { items: [Inner; 2] }
+        fn worker(n: i64) -> i64 { ret n }
+        fn start(p: Outer) { let t = thread.spawn(worker, 2); }
+    "#;
+    let planned = emit(src, &["start"]);
+    assert_eq!(fn_names(&planned.program), ["worker", "start"]);
+    assert_eq!(struct_names(&planned.program), ["Inner", "Outer"]);
+    assert_eq!(planned.program.drops.len(), 1);
+    assert_eq!(planned.program.extern_fns.len(), 1);
+    assert_eq!(planned.program.extern_fns[0].name, "used");
+    assert_eq!(planned.reason["worker"], "thread worker");
+    assert_eq!(planned.reason["extern used"], "drop Inner");
+}
+
+#[test]
+fn qualified_roots_select_only_the_owner_and_missing_roots_fail_closed() {
+    let mut program = parse("fn same() -> i64 { ret 0 }");
+    program.functions.push(program.functions[0].clone());
+    program.functions[0].crate_name = "a".into();
+    program.functions[1].crate_name = "b".into();
+    let mut seeds = crate::MonoSeeds {
+        functions: ["b::same".to_owned()].into(),
+        ..Default::default()
+    };
+    let p = crate::plan(&program, &seeds, crate::PlanMode::Emit).unwrap();
+    assert_eq!(p.program.functions.len(), 1);
+    assert_eq!(p.program.functions[0].crate_name, "b");
+    seeds.functions.insert("c::same".into());
+    assert!(crate::plan(&program, &seeds, crate::PlanMode::Emit)
+        .unwrap_err()
+        .contains("c::same"));
+}

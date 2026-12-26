@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::cfg::ControlFlow;
 use crate::ir::{
     BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy, IrType,
@@ -12,6 +14,50 @@ enum DefSite {
 }
 
 pub fn verify_module(module: &IrModule) -> Result<(), Vec<String>> {
+    let mut errors = verify_bodies(module).err().unwrap_or_default();
+    let mut literals = vec![false; module.strings.len()];
+    let mut imports = BTreeSet::new();
+    let mut intrinsics = BTreeSet::new();
+    for inst in module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+    {
+        match inst {
+            Inst::StrPtr { str_id, .. } => {
+                if let Some(used) = literals.get_mut(str_id.0 as usize) {
+                    *used = true;
+                }
+            }
+            Inst::ExternCall { name, .. } => {
+                imports.insert(name.as_str());
+            }
+            Inst::Intrinsic { kind, .. } => {
+                intrinsics.insert(*kind);
+            }
+            _ => {}
+        }
+    }
+    if let Some(i) = literals.iter().position(|used| !used) {
+        errors.push(format!("unreferenced StrId({i})"));
+    }
+    for ext in &module.externs {
+        if !imports.contains(ext.name.as_str()) {
+            errors.push(format!("unreferenced extern '{}'", ext.name));
+        }
+    }
+    for kind in intrinsics.symmetric_difference(&module.used_intrinsics) {
+        errors.push(format!("used_intrinsics mismatch for {kind:?}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+pub fn verify_bodies(module: &IrModule) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     let fn_count = module.functions.len();
 
@@ -21,6 +67,8 @@ pub fn verify_module(module: &IrModule) -> Result<(), Vec<String>> {
                 "module entry FuncId({}) out of bounds (functions.len() = {})",
                 entry.0, fn_count
             ));
+        } else if module.fn_index.get("main").is_some_and(|&id| id != entry) {
+            errors.push(format!("module entry {entry:?} does not match main"));
         }
     }
 
@@ -48,7 +96,19 @@ pub fn verify_module(module: &IrModule) -> Result<(), Vec<String>> {
         }
     }
 
+    let mut exports = BTreeSet::new();
     for (fn_idx, func) in module.functions.iter().enumerate() {
+        if module.fn_index.get(&func.name) != Some(&func.id) {
+            errors.push(format!(
+                "fn_index missing or inconsistent for '{}'",
+                func.name
+            ));
+        }
+        match &func.export_name {
+            Some(name) if func.is_extern_c && !name.is_empty() && exports.insert(name) => {}
+            None if !func.is_extern_c => {}
+            _ => errors.push(format!("invalid or duplicate C export for '{}'", func.name)),
+        }
         verify_func(module, fn_idx, func, &mut errors);
     }
 
@@ -356,19 +416,26 @@ fn check_use_defined(
 
 fn verify_inst(module: &IrModule, func: &IrFunc, inst: &Inst, ctx: &str, errors: &mut Vec<String>) {
     match inst {
-        Inst::Debug(event) => {
-            if let crate::debug::DebugEvent::Local(local) = event.as_ref() {
-                if local.slot.0 as usize >= func.slots.len() {
-                    errors.push(format!("{ctx}: invalid debug slot {}", local.slot.0));
-                }
+        Inst::Debug(event) => match event.as_ref() {
+            crate::debug::DebugEvent::Local(local) if local.slot.0 as usize >= func.slots.len() => {
+                errors.push(format!("{ctx}: invalid debug slot {}", local.slot.0));
             }
-        }
+            crate::debug::DebugEvent::Scope(stack)
+                if stack.iter().any(|s| s.call.line == 0 || s.name.is_empty()) =>
+            {
+                errors.push(format!("{ctx}: invalid debug inline site"));
+            }
+            _ => {}
+        },
         Inst::SourceLine(source) => {
             if source.line == 0 {
                 errors.push(format!("{ctx}: invalid source line 0"));
             }
         }
-        Inst::StrPtr { str_id, .. } => {
+        Inst::StrPtr { dst, str_id } => {
+            if type_of(func, *dst).is_some_and(|ty| ty != IrType::Ptr) {
+                errors.push(format!("{ctx}: StrPtr dst must be Ptr"));
+            }
             if (str_id.0 as usize) >= module.strings.len() {
                 errors.push(format!(
                     "{}: StrPtr str_id {} out of bounds (strings.len() = {})",
@@ -559,7 +626,12 @@ fn verify_inst(module: &IrModule, func: &IrFunc, inst: &Inst, ctx: &str, errors:
             arg_tys,
             ret_ty,
         } => {
-            match module.externs.iter().find(|e| e.name == *name) {
+            match module
+                .externs
+                .binary_search_by(|e| e.name.cmp(name))
+                .ok()
+                .map(|i| &module.externs[i])
+            {
                 None => errors.push(format!("{}: extern '{}' is not declared", ctx, name)),
                 Some(e) if e.arg_tys != *arg_tys || e.ret_ty != *ret_ty => errors.push(format!(
                     "{}: extern '{}' signature differs from its declaration",
@@ -1305,6 +1377,8 @@ mod tests {
             len: None,
         };
         m.functions = vec![main_fn, thread];
+        m.fn_index = m.functions.iter().map(|f| (f.name.clone(), f.id)).collect();
+        m.entry = Some(FuncId(0));
         m
     }
 
@@ -1338,7 +1412,70 @@ mod tests {
             kind,
             args: (0..argc).map(ValueId).collect(),
         });
-        single_block(insts, types)
+        let mut m = single_block(insts, types);
+        m.used_intrinsics.insert(kind);
+        m
+    }
+
+    #[test]
+    fn rejects_inconsistent_live_indices_and_inline_locations() {
+        use crate::debug::{DebugEvent, InlineSite, SourceLocation};
+        let base = single_block(
+            vec![Inst::Debug(Box::new(DebugEvent::Scope(vec![InlineSite {
+                name: "removed_by_inlining".into(),
+                call: SourceLocation {
+                    file_id: 0,
+                    line: 3,
+                },
+                instance: 1,
+            }])))],
+            vec![],
+        );
+        verify_module(&base).unwrap();
+        let rejects = |what: &str, change: fn(&mut IrModule)| {
+            let mut m = base.clone();
+            change(&mut m);
+            let errors = verify_module(&m).unwrap_err();
+            assert!(errors.iter().any(|e| e.contains(what)), "{errors:?}");
+        };
+        rejects("fn_index", |m| {
+            m.fn_index.remove("thread$f");
+        });
+        rejects("func.id", |m| m.functions[1].id = FuncId(3));
+        rejects("entry", |m| m.entry = Some(FuncId(1)));
+        rejects("Call callee FuncId(9) out of bounds", |m| {
+            m.functions[0].blocks[0].insts.push(Inst::Call {
+                callee: FuncId(9),
+                dst: None,
+                dst_len: None,
+                args: vec![],
+                sret: None,
+            });
+        });
+        rejects("StrId", |m| m.strings.push("unused".into()));
+        rejects("unreferenced extern", |m| {
+            m.externs.push(crate::IrExtern {
+                name: "dead".into(),
+                arg_tys: vec![],
+                ret_ty: IrType::Unit,
+            })
+        });
+        rejects("used_intrinsics", |m| {
+            m.used_intrinsics.insert(IntrinsicKind::Trap);
+        });
+        rejects("debug inline", |m| {
+            crate::reloc::visit_origins(&mut m.functions[0], |location| {
+                location.line = 0;
+                Some(())
+            })
+            .unwrap();
+        });
+        let mut missing = intrinsic_module(IntrinsicKind::Trap, 0, None, false);
+        missing.used_intrinsics.clear();
+        assert!(verify_module(&missing)
+            .unwrap_err()
+            .join(" ")
+            .contains("used_intrinsics"));
     }
 
     #[test]

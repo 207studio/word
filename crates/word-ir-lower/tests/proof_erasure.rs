@@ -168,3 +168,38 @@ fn stale_lemma_targets_cannot_erase_runtime_calls() {
     *target = HirCallTarget::Direct(proof, Vec::new());
     assert!(word_ir_lower::lower_hir_program(&hir, &program, LowerOptions::default()).is_err());
 }
+
+#[test]
+fn exit_cleanup_reaches_nested_glue_and_calls_from_an_active_destructor() {
+    let src = r#"
+        struct Dead { value:i64 }
+        drop Dead(self) eff {io} { io.write_str("dead"); }
+        struct Tag { value:i64 }
+        drop Tag(self) eff {io} { trace(self.value); }
+        struct Wrapper { tag:Tag }
+        fn trace(value:i64) eff {io} { io.println(value); }
+        fn main() -> i64 eff {io} {
+            let wrapper = Wrapper { tag: Tag { value: 42 } };
+            ret 0;
+        }
+    "#;
+    for level in [OptLevel::Fast, OptLevel::Release] {
+        let module = compile(src, level, false);
+        assert!(!module.fn_index.contains_key("drop$Dead"));
+        assert!(!module.strings.iter().any(|s| s == "dead"));
+        if level == OptLevel::Fast {
+            for (from, to) in [
+                ("main", "drop$Wrapper"),
+                ("drop$Wrapper", "drop$Tag"),
+                ("drop$Tag", "trace"),
+            ] {
+                let f = &module.functions[module.fn_index[from].0 as usize];
+                assert!(word_ir::live::targets(f).any(|id| id == module.fn_index[to]));
+            }
+        } else {
+            assert_eq!(module.functions.len(), 1);
+            assert_eq!(module.functions[0].name, "main");
+        }
+        assert_eq!(interpret_entry(&module).unwrap().stdout, b"42\n");
+    }
+}

@@ -6,6 +6,7 @@ mod runtime;
 mod scalar;
 mod select;
 
+use runtime::{Helper, RuntimeNeeds};
 use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
@@ -13,6 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use word_ast::ast::{Expr, ExprKind, Program, Stmt, StmtKind};
 use word_ir::debug::DebugInfo;
+use word_ir::live::{self, RuntimePlan, SpanKind};
 use word_ir::regalloc::{allocate_with_caller_saved, Allocation, CopyOp, Location};
 use word_ir::{
     align_up_i32, BasicBlock, Inst, IntrinsicKind, IrFunc, IrModule, IrRetTy, IrType, IrUnOp,
@@ -26,12 +28,6 @@ const PAGE_SIZE: u32 = 4096;
 const FUTEX_WAIT_PRIVATE: i64 = 128;
 const FUTEX_WAKE_PRIVATE: i64 = 129;
 const CLOCK_FORBIDDEN: &str = "E_TARGET_UNSUPPORTED: codegen (baremetal-x64): Linux-only intrinsic 'clock.now_ns' is forbidden on bare-metal target";
-const INITIAL_STACK_INTRINSICS: [IntrinsicKind; 4] = [
-    IntrinsicKind::OsArgc,
-    IntrinsicKind::OsArgv,
-    IntrinsicKind::OsEnvLen,
-    IntrinsicKind::OsEnv,
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Reg {
@@ -346,6 +342,7 @@ pub struct CodegenX64 {
     call_fixups: Vec<(usize, String)>,
     extern_fixups: Vec<(usize, String)>,
     is_baremetal: bool,
+    plan: Option<RuntimePlan>,
 }
 
 impl CodegenX64 {
@@ -369,6 +366,15 @@ impl CodegenX64 {
             call_fixups: Vec::new(),
             extern_fixups: Vec::new(),
             is_baremetal,
+            plan: live::recording().then(|| {
+                let mut plan = RuntimePlan::default();
+                for f in &module.functions {
+                    if f.is_extern_c {
+                        plan.roots.insert(f.name.clone());
+                    }
+                }
+                plan
+            }),
         }
     }
 
@@ -433,6 +439,16 @@ impl CodegenX64 {
                 let mut cg = Self::new(module, false);
                 cg.emit_mov_reg_imm64(RDI, c);
                 cg.emit(&[0xb8, 231, 0, 0, 0, 0x0f, 0x05]);
+                if let Some(plan) = &mut cg.plan {
+                    plan.roots.insert(entry_fn.name.clone());
+                    plan.span(
+                        ".text",
+                        0,
+                        cg.code.len(),
+                        &entry_fn.name,
+                        SpanKind::Function,
+                    );
+                }
                 if debug.is_some() {
                     cg.fn_offsets.insert(entry_fn.name.clone(), 0);
                 }
@@ -441,8 +457,8 @@ impl CodegenX64 {
         }
 
         let mut cg = Self::new(module, false);
-        let uses_os_rsp = module.uses_any_intrinsic(&INITIAL_STACK_INTRINSICS);
-        if uses_os_rsp {
+        let needs = RuntimeNeeds::scan(module);
+        if needs.initial_stack {
             cg.emit(&[0x4c, 0x8d, 0x1d]);
             let bss_pos = cg.code.len();
             cg.emit_i32(0);
@@ -453,7 +469,8 @@ impl CodegenX64 {
         cg.emit_call_placeholder(&entry_fn.name);
         cg.emit(&[0x48, 0x89, 0xc7, 0xb8, 231, 0, 0, 0, 0x0f, 0x05]);
 
-        cg.emit_runtime_helpers(module);
+        cg.record_startup();
+        cg.emit_runtime_helpers(&needs);
 
         for func in &module.functions {
             cg.compile_ir_fn(module, func)?;
@@ -461,7 +478,7 @@ impl CodegenX64 {
 
         cg.patch_calls()?;
         cg.patch_strings_rip(cg.code.len());
-        wrap_elf64_pie_wx(cg, uses_os_rsp, &entry_fn.name, debug)
+        wrap_elf64_pie_wx(cg, needs.initial_stack, &entry_fn.name, debug)
     }
 
     pub fn compile_to_elf(program: &Program, out_path: &str) -> Result<usize, String> {
@@ -534,6 +551,7 @@ impl CodegenX64 {
         }
         cg.emit_call_placeholder(&entry_fn.name);
         cg.emit(&[0xf4, 0xeb, 0xfd]);
+        cg.record_startup();
 
         for func in &module.functions {
             cg.compile_ir_fn(module, func)?;
@@ -546,6 +564,9 @@ impl CodegenX64 {
         let mut raw = Vec::with_capacity(cg.code.len() + cg.rodata.len());
         raw.extend_from_slice(&cg.code);
         raw.extend_from_slice(&cg.rodata);
+        if let Some(plan) = cg.finish_plan(0) {
+            live::publish(plan);
+        }
         Ok(raw)
     }
 
@@ -571,13 +592,14 @@ impl CodegenX64 {
 
     pub fn compile_ir_to_elf_object_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
         Self::validate_target_intrinsics(module, false)?;
-        if module.uses_any_intrinsic(&INITIAL_STACK_INTRINSICS) {
+        let needs = RuntimeNeeds::scan(module);
+        if needs.initial_stack {
             return Err(
                 "E_TARGET_UNSUPPORTED: codegen (x64 object): os.argc/os.argv/os.env need the static executable entry point"
                     .to_string(),
             );
         }
-        if module.uses_intrinsic(IntrinsicKind::ThreadSpawn) && !module.externs.is_empty() {
+        if needs.helpers.contains(&Helper::ThreadSpawn) && !module.externs.is_empty() {
             return Err(
                 "E_TARGET_UNSUPPORTED: codegen (x64 object): thread.spawn threads have no C thread-local storage and cannot be combined with extern C calls"
                     .to_string(),
@@ -585,7 +607,7 @@ impl CodegenX64 {
         }
 
         let mut cg = Self::new(module, false);
-        cg.emit_runtime_helpers(module);
+        cg.emit_runtime_helpers(&needs);
         let mut ranges = Vec::with_capacity(module.functions.len());
         for func in &module.functions {
             let start = cg.code.len();
@@ -622,40 +644,91 @@ impl CodegenX64 {
                 addend: -4,
             });
         }
-        object::write_elf_object(cg.code.clone(), cg.rodata.clone(), &funcs, &relocs)
+        let bytes = object::write_elf_object(cg.code.clone(), cg.rodata.clone(), &funcs, &relocs)?;
+        if let Some(mut plan) = cg.finish_plan(EHDR_SIZE as usize) {
+            plan.roots.extend(
+                module
+                    .functions
+                    .iter()
+                    .filter(|f| f.is_pub || Some(f.id) == module.entry)
+                    .map(|f| f.name.clone()),
+            );
+            plan.exports
+                .extend(funcs.iter().filter(|f| f.global).map(|f| f.name.to_owned()));
+            live::publish(plan);
+        }
+        Ok(bytes)
     }
 
-    fn emit_runtime_helpers(&mut self, module: &IrModule) {
-        if module.uses_any_intrinsic(&[
-            IntrinsicKind::IoPrintI64,
-            IntrinsicKind::IoWrite,
-            IntrinsicKind::IoPrintln,
-        ]) {
-            self.emit_runtime_print_i64();
+    fn record_startup(&mut self) {
+        if let Some(plan) = &mut self.plan {
+            plan.roots.insert("$start".into());
+            plan.span(".text", 0, self.code.len(), "$start", SpanKind::Startup);
         }
-        if module.uses_intrinsic(IntrinsicKind::IoPrintln) {
-            self.emit_runtime_println_str();
+    }
+
+    fn finish_plan(&mut self, base: usize) -> Option<RuntimePlan> {
+        let mut plan = self.plan.take()?;
+        for span in &mut plan.spans {
+            span.start += base;
+            span.end += base;
         }
-        if module.uses_intrinsic(IntrinsicKind::FsOpen) {
-            self.emit_runtime_fs_open();
+        for (pos, name) in &self.call_fixups {
+            plan.edge(base + pos, name);
         }
-        if module.uses_intrinsic(IntrinsicKind::NetTcpListen) {
-            self.emit_runtime_net_tcp_listen();
+        for (pos, name) in &self.extern_fixups {
+            plan.imports.insert(name.clone());
+            plan.edge(base + pos, name);
         }
-        if module.uses_intrinsic(IntrinsicKind::NetTcpConnect) {
-            self.emit_runtime_net_tcp_connect();
+        for (pos, off) in &self.str_fixups {
+            plan.edge(base + pos, &format!("$str.{off}"));
         }
-        if module.uses_intrinsic(IntrinsicKind::OsExecSh) {
-            self.emit_runtime_os_exec_sh();
+        let data = base + self.code.len();
+        for (i, &off) in self.str_rodata_offs.iter().enumerate() {
+            let end = self
+                .str_rodata_offs
+                .get(i + 1)
+                .copied()
+                .unwrap_or(self.rodata.len());
+            plan.span(
+                ".rodata",
+                data + off,
+                data + end,
+                &format!("$str.{off}"),
+                SpanKind::Data,
+            );
         }
-        if module.uses_intrinsic(IntrinsicKind::ThreadSpawn) {
-            self.emit_runtime_thread_spawn();
+        Some(plan)
+    }
+
+    fn emit_runtime_helpers(&mut self, needs: &RuntimeNeeds) {
+        if let Some(plan) = &mut self.plan {
+            plan.planned
+                .extend(needs.helpers.iter().map(|h| h.name().to_owned()));
         }
-        if module.uses_intrinsic(IntrinsicKind::ThreadJoin) {
-            self.emit_runtime_thread_join();
-        }
-        if module.uses_any_intrinsic(&[IntrinsicKind::OsEnvLen, IntrinsicKind::OsEnv]) {
-            self.emit_runtime_env();
+        for &helper in &needs.helpers {
+            let start = self.code.len();
+            self.fn_offsets.insert(helper.name().into(), start);
+            match helper {
+                Helper::PrintI64 => self.emit_runtime_print_i64(),
+                Helper::PrintlnStr => self.emit_runtime_println_str(),
+                Helper::FsOpen => self.emit_runtime_fs_open(),
+                Helper::NetListen => self.emit_runtime_net_tcp_listen(),
+                Helper::NetConnect => self.emit_runtime_net_tcp_connect(),
+                Helper::ExecSh => self.emit_runtime_os_exec_sh(),
+                Helper::ThreadSpawn => self.emit_runtime_thread_spawn(),
+                Helper::ThreadJoin => self.emit_runtime_thread_join(),
+                Helper::Env => self.emit_runtime_env(),
+            }
+            if let Some(plan) = &mut self.plan {
+                plan.span(
+                    ".text",
+                    start,
+                    self.code.len(),
+                    helper.name(),
+                    SpanKind::Helper,
+                );
+            }
         }
     }
 
@@ -668,8 +741,22 @@ impl CodegenX64 {
     }
 
     fn compile_ir_fn(&mut self, module: &IrModule, func: &IrFunc) -> Result<(), String> {
-        self.fn_offsets.insert(func.name.clone(), self.code.len());
+        let start = self.code.len();
+        self.fn_offsets.insert(func.name.clone(), start);
+        self.emit_function_body(module, func)?;
+        if let Some(plan) = &mut self.plan {
+            plan.span(
+                ".text",
+                start,
+                self.code.len(),
+                &func.name,
+                SpanKind::Function,
+            );
+        }
+        Ok(())
+    }
 
+    fn emit_function_body(&mut self, module: &IrModule, func: &IrFunc) -> Result<(), String> {
         if let Some(c) = func.leaf_const_ret {
             self.emit_mov_rax_imm64(c);
             if matches!(func.ret_ty, IrRetTy::Scalar(t) if t.is_float()) {
@@ -1019,7 +1106,7 @@ impl CodegenX64 {
                 1 => {
                     self.emit_read(RDI, frame.value(args[0])?);
                     self.emit(&[0x31, 0xf6]);
-                    self.emit_call_placeholder("__word_print_i64");
+                    self.emit_call_placeholder(Helper::PrintI64.name());
                 }
                 2 => {
                     self.emit_read(RSI, frame.value(args[0])?);
@@ -1043,12 +1130,12 @@ impl CodegenX64 {
                 1 => {
                     self.emit_read(RDI, frame.value(args[0])?);
                     self.emit(&[0x31, 0xf6]);
-                    self.emit_call_placeholder("__word_print_i64");
+                    self.emit_call_placeholder(Helper::PrintI64.name());
                 }
                 2 => {
                     self.emit_read(RDI, frame.value(args[0])?);
                     self.emit_read(RSI, frame.value(args[1])?);
-                    self.emit_call_placeholder("__word_print_i64");
+                    self.emit_call_placeholder(Helper::PrintI64.name());
                 }
                 n => {
                     return Err(format!(
@@ -1061,12 +1148,12 @@ impl CodegenX64 {
                 2 => {
                     self.emit_read(RDI, frame.value(args[0])?);
                     self.emit_read(RSI, frame.value(args[1])?);
-                    self.emit_call_placeholder("__word_println_str");
+                    self.emit_call_placeholder(Helper::PrintlnStr.name());
                 }
                 1 => {
                     self.emit_read(RDI, frame.value(args[0])?);
                     self.emit(&[0xbe, 1, 0, 0, 0]);
-                    self.emit_call_placeholder("__word_print_i64");
+                    self.emit_call_placeholder(Helper::PrintI64.name());
                 }
                 n => {
                     return Err(format!(
@@ -1182,7 +1269,7 @@ impl CodegenX64 {
                 }
                 self.emit_read(RDI, frame.value(args[0])?);
                 self.emit_read(RSI, frame.value(args[1])?);
-                self.emit_call_placeholder("__word_os_exec_sh");
+                self.emit_call_placeholder(Helper::ExecSh.name());
             }
             IntrinsicKind::FsOpen => {
                 if args.len() != 4 {
@@ -1195,7 +1282,7 @@ impl CodegenX64 {
                 self.emit_read(RSI, frame.value(args[1])?);
                 self.emit_read(RDX, frame.value(args[2])?);
                 self.emit_read(RCX, frame.value(args[3])?);
-                self.emit_call_placeholder("__word_fs_open");
+                self.emit_call_placeholder(Helper::FsOpen.name());
             }
             IntrinsicKind::FsRead => {
                 if args.len() != 3 {
@@ -1240,7 +1327,7 @@ impl CodegenX64 {
                     ));
                 }
                 self.emit_read(RDI, frame.value(args[0])?);
-                self.emit_call_placeholder("__word_net_tcp_listen");
+                self.emit_call_placeholder(Helper::NetListen.name());
             }
             IntrinsicKind::NetTcpAccept => {
                 if args.len() != 1 {
@@ -1261,7 +1348,7 @@ impl CodegenX64 {
                 }
                 self.emit_read(RDI, frame.value(args[0])?);
                 self.emit_read(RSI, frame.value(args[1])?);
-                self.emit_call_placeholder("__word_net_tcp_connect");
+                self.emit_call_placeholder(Helper::NetConnect.name());
             }
             IntrinsicKind::NetSend => {
                 if args.len() != 3 {
@@ -1350,11 +1437,11 @@ impl CodegenX64 {
             }
             IntrinsicKind::ThreadSpawn => {
                 self.load_args(frame, kind, args, &[RDI, RSI])?;
-                self.emit_call_placeholder("__word_thread_spawn");
+                self.emit_call_placeholder(Helper::ThreadSpawn.name());
             }
             IntrinsicKind::ThreadJoin => {
                 self.load_args(frame, kind, args, &[RDI])?;
-                self.emit_call_placeholder("__word_thread_join");
+                self.emit_call_placeholder(Helper::ThreadJoin.name());
             }
             IntrinsicKind::OsExit => {
                 self.load_args(frame, kind, args, &[RDI])?;
@@ -1362,12 +1449,12 @@ impl CodegenX64 {
             }
             IntrinsicKind::OsEnvLen => {
                 self.load_args(frame, kind, args, &[RDI, RSI])?;
-                self.emit_call_placeholder("__word_env");
+                self.emit_call_placeholder(Helper::Env.name());
                 self.emit_mov_reg_reg(RAX, RDX);
             }
             IntrinsicKind::OsEnv => {
                 self.load_args(frame, kind, args, &[RDI, RSI])?;
-                self.emit_call_placeholder("__word_env");
+                self.emit_call_placeholder(Helper::Env.name());
                 self.emit(&[0x48, 0x85, 0xd2, 0x79, 0x02, 0x31, 0xd2]);
             }
             IntrinsicKind::OsSyscall6 => {
@@ -1641,9 +1728,6 @@ impl CodegenX64 {
     }
 
     fn emit_runtime_print_i64(&mut self) {
-        self.fn_offsets
-            .insert("__word_print_i64".to_string(), self.code.len());
-
         self.emit(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40]);
         self.emit(&[0x49, 0x89, 0xe8, 0x49, 0x89, 0xe9]);
 
@@ -1682,8 +1766,6 @@ impl CodegenX64 {
     }
 
     fn emit_runtime_println_str(&mut self) {
-        self.fn_offsets
-            .insert("__word_println_str".to_string(), self.code.len());
         self.emit(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10]);
         self.emit_mov_reg_reg(RDX, RSI);
         self.emit_mov_reg_reg(RSI, RDI);
@@ -1699,8 +1781,6 @@ impl CodegenX64 {
     }
 
     fn emit_runtime_fs_open(&mut self) {
-        self.fn_offsets
-            .insert("__word_fs_open".to_string(), self.code.len());
         self.emit(&[0x48, 0x85, 0xf6]);
         let jns_nonneg = self.emit_jcc_placeholder(0x89);
         self.emit_mov_rax_imm64(-22);
@@ -1733,8 +1813,6 @@ impl CodegenX64 {
     }
 
     fn emit_runtime_net_tcp_listen(&mut self) {
-        self.fn_offsets
-            .insert("__word_net_tcp_listen".to_string(), self.code.len());
         self.emit(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 48]);
         self.emit_store_rbp(-8, RDI);
         self.emit(&[
@@ -1791,8 +1869,6 @@ impl CodegenX64 {
     }
 
     fn emit_runtime_net_tcp_connect(&mut self) {
-        self.fn_offsets
-            .insert("__word_net_tcp_connect".to_string(), self.code.len());
         self.emit(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 48]);
         self.emit_store_rbp(-8, RDI);
         self.emit_store_rbp(-16, RSI);
@@ -1837,8 +1913,6 @@ impl CodegenX64 {
     }
 
     fn emit_runtime_os_exec_sh(&mut self) {
-        self.fn_offsets
-            .insert("__word_os_exec_sh".to_string(), self.code.len());
         self.emit(&[0x55, 0x48, 0x89, 0xe5]);
         self.emit(&[0x48, 0x85, 0xf6]);
         let jns_nonneg = self.emit_jcc_placeholder(0x89);
@@ -1986,6 +2060,7 @@ fn wrap_elf64_pie_wx(
     out.extend_from_slice(&0u64.to_le_bytes());
     out.extend_from_slice(&16u64.to_le_bytes());
 
+    let plan = cg.finish_plan(out.len());
     if let Some(debug) = debug {
         let functions =
             debug.functions(&cg.fn_offsets, &cg.lines, entry, header_size, cg.code.len())?;
@@ -1999,6 +2074,9 @@ fn wrap_elf64_pie_wx(
     } else {
         out.extend_from_slice(&cg.code);
         out.extend_from_slice(&cg.rodata);
+    }
+    if let Some(plan) = plan {
+        live::publish(plan);
     }
     Ok(out)
 }

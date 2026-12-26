@@ -2,7 +2,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use word_ast::ast::Program;
-use word_ir::IntrinsicKind;
+use word_ir::live::capture;
 use word_ir_interp::{interpret_entry, InterpVal};
 use word_ir_lower::{compile_to_ir, LowerOptions};
 
@@ -339,9 +339,15 @@ fn sync_traps_on_equal_low_words_or_unaligned_addresses() {
 #[test]
 fn runtime_is_emitted_only_when_used() {
     let plain = "fn main() -> i64 { let s = slice.from_str(\"a\"); ret s[0]; }";
-    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(plain)).expect("wasm");
-    let module = ir(plain);
-    assert!(runtime::used_helpers(&module).is_empty());
+    let emit = |src| {
+        let (wasm, plan) = capture(true, || {
+            CodegenWasm::compile_to_wasm_bytes(&parse(src)).unwrap()
+        });
+        (wasm, plan.unwrap())
+    };
+    let (wasm, plan) = emit(plain);
+    assert!(plan.planned.is_empty());
+    assert!(plan.spans.iter().all(|s| s.section != "global"));
     let section = |wasm: &[u8]| {
         node(
             wasm,
@@ -352,10 +358,12 @@ fn runtime_is_emitted_only_when_used() {
     assert_eq!(section(&wasm), "0 main,memory");
 
     let alloc = "fn main() -> i64 { let p = mem.alloc(8); mem.free(p, 8); ret 0; }";
-    let with = CodegenWasm::compile_to_wasm_bytes(&parse(alloc)).expect("wasm");
+    let (with, plan) = emit(alloc);
     assert_eq!(section(&with), "0 main,memory");
-    let used: Vec<_> = runtime::used_helpers(&ir(alloc)).into_keys().collect();
-    assert_eq!(used, [IntrinsicKind::MemAlloc, IntrinsicKind::MemFree]);
+    assert_eq!(
+        plan.planned,
+        BTreeSet::from(["$rt_MemAlloc".into(), "$rt_MemFree".into()])
+    );
 }
 
 #[test]
@@ -372,4 +380,76 @@ fn unsupported_intrinsics_fail_closed() {
         let err = CodegenWasm::compile_to_wasm_bytes(&parse(src)).expect_err(src);
         assert!(err.contains("E_TARGET_UNSUPPORTED"), "{}: {}", src, err);
     }
+}
+
+#[test]
+fn literal_memory_does_not_allocate_a_stack_global() {
+    let module = ir("fn main() -> i64 { let s = slice.from_str(\"a\"); ret s[0]; }");
+    let wasm = CodegenWasm::compile_ir_to_wasm_bytes(&module).unwrap();
+    let mut offset = 8;
+    while offset < wasm.len() {
+        assert_ne!(wasm[offset], 6);
+        offset += 1;
+        let mut len = 0;
+        for shift in (0..35).step_by(7) {
+            let byte = wasm[offset];
+            offset += 1;
+            len |= usize::from(byte & 127) << shift;
+            if byte < 128 {
+                break;
+            }
+        }
+        offset += len;
+    }
+    assert_eq!(offset, wasm.len());
+}
+
+#[test]
+fn unreferenced_module_entries_leave_the_binary_unchanged() {
+    let mut module = ir("fn main() -> i64 { ret 42; }");
+    let expected = CodegenWasm::compile_ir_to_wasm_bytes(&module).unwrap();
+    module.strings.push("unreferenced".into());
+    module.externs.push(IrExtern {
+        name: "unused".into(),
+        arg_tys: vec![IrType::Ptr],
+        ret_ty: IrType::I32,
+    });
+    module
+        .used_intrinsics
+        .extend([IntrinsicKind::IoWriteFloat, IntrinsicKind::MemAlloc]);
+    let (bytes, plan) = capture(true, || {
+        CodegenWasm::compile_ir_to_wasm_bytes(&module).unwrap()
+    });
+    assert_eq!(bytes, expected);
+    let plan = plan.unwrap();
+    assert!(plan.imports.is_empty());
+    assert_eq!(plan.exports, BTreeSet::from(["main".into()]));
+    assert_eq!(plan.spans.len(), 1);
+}
+
+#[test]
+fn free_without_alloc_checks_the_heap_bound() {
+    let module = ir("pub fn dispose(p: i64) eff { mem } { mem.free(p, 8); }");
+    let (wasm, plan) = capture(true, || {
+        CodegenWasm::compile_ir_to_wasm_bytes(&module).unwrap()
+    });
+    let plan = plan.unwrap();
+    assert_eq!(plan.planned, BTreeSet::from(["$rt_MemFree".into()]));
+    let globals: Vec<_> = plan
+        .spans
+        .iter()
+        .filter(|s| s.section == "global")
+        .collect();
+    let top = globals.iter().position(|s| s.owner == "$heap_top").unwrap();
+    let free = plan
+        .spans
+        .iter()
+        .find(|s| s.owner == "$rt_MemFree")
+        .unwrap();
+    let get = free
+        .relocations
+        .iter()
+        .find(|e| e.target == "$heap_top")
+        .unwrap();
+    assert_eq!(&wasm[get.offset..get.offset + 2], &[0x23, top as u8]);
 }

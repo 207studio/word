@@ -4,6 +4,7 @@ mod os;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use word_ast::ast::Program;
+use word_ir::live::{self, RuntimePlan, SpanKind};
 use word_ir::regalloc::{allocate_with_immediates, Allocation, CopyOp, Location};
 use word_ir::{
     FuncId, Inst, IntrinsicKind, IrExtern, IrFunc, IrModule, IrParam, IrRetTy, IrType, MemWidth,
@@ -123,6 +124,87 @@ enum CallTarget {
     ThreadStart,
     ThreadJoin,
     Env,
+}
+
+impl CallTarget {
+    fn owner(self, module: &IrModule) -> String {
+        match self {
+            Self::Func(id) => module.functions[id.0 as usize].name.clone(),
+            helper => format!("$win.{helper:?}"),
+        }
+    }
+
+    fn dependencies(self) -> &'static [Self] {
+        use CallTarget::*;
+        match self {
+            WinWriteln | PrintI64 => &[WinWrite],
+            WinRealloc => &[WinAlloc, WinFree],
+            FsOpen => &[LastError],
+            FsRead | FsWrite | FsClose => &[FdHandle, LastError],
+            NetListen | NetAccept | NetConnect | NetSend | NetRecv | NetClose => {
+                &[WsaError, NetStartup]
+            }
+            ThreadSpawn => &[LastError, ThreadStart],
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Default)]
+struct RuntimeNeeds {
+    helpers: BTreeSet<CallTarget>,
+    uses_crt: bool,
+}
+
+impl RuntimeNeeds {
+    fn require(&mut self, target: CallTarget) {
+        if self.helpers.insert(target) {
+            for &dep in target.dependencies() {
+                self.require(dep);
+            }
+        }
+    }
+
+    fn scan(module: &IrModule) -> Result<Self, String> {
+        use IntrinsicKind::*;
+        let mut needs = Self::default();
+        for inst in module
+            .functions
+            .iter()
+            .filter(|f| f.leaf_const_ret.is_none())
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+        {
+            match inst {
+                Inst::ExternCall { name, .. } => {
+                    if name.is_empty() || name.contains('\0') {
+                        return Err(format!(
+                            "codegen (pe64): unresolved extern symbol '{}': not a valid import name",
+                            name.escape_default()
+                        ));
+                    }
+                    needs.uses_crt = true;
+                }
+                Inst::Intrinsic { kind, args, .. } => {
+                    needs.require(match (*kind, args.len()) {
+                        (IoPrintI64, 1 | 2) | (IoWrite | IoPrintln, 1) => CallTarget::PrintI64,
+                        (IoPrintln, 2) => CallTarget::WinWriteln,
+                        (IoWriteStr | IoWriteFloat, 2) | (IoWrite, 2 | 3) => CallTarget::WinWrite,
+                        (MemAlloc, 1) => CallTarget::WinAlloc,
+                        (MemRealloc, 3) => CallTarget::WinRealloc,
+                        (MemFree, 2) => CallTarget::WinFree,
+                        (ClockNowNs, 0) => CallTarget::WinQpc,
+                        (kind, n) => match os::os_target(kind) {
+                            Some((target, arity)) if n == arity => target,
+                            _ => continue,
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(needs)
+    }
 }
 
 fn rex(w: bool, r: bool, x: bool, b: bool) -> u8 {
@@ -380,106 +462,14 @@ impl CodegenPe64 {
             }
         }
 
-        let uses_io = module.uses_any_intrinsic(&[
-            IntrinsicKind::IoWriteStr,
-            IntrinsicKind::IoWriteFloat,
-            IntrinsicKind::IoWrite,
-            IntrinsicKind::IoPrintI64,
-            IntrinsicKind::IoPrintln,
-        ]);
-        let mut uses_print_i64 = false;
-        let mut uses_writeln = false;
-        for f in &module.functions {
-            for bb in &f.blocks {
-                for inst in &bb.insts {
-                    if let Inst::Intrinsic { kind, args, .. } = inst {
-                        match (kind, args.len()) {
-                            (IntrinsicKind::IoPrintI64, _)
-                            | (IntrinsicKind::IoWrite, 1)
-                            | (IntrinsicKind::IoPrintln, 1) => uses_print_i64 = true,
-                            (IntrinsicKind::IoPrintln, 2) => uses_writeln = true,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-        let uses_realloc = module.uses_intrinsic(IntrinsicKind::MemRealloc);
-        let uses_mem_alloc = uses_realloc || module.uses_intrinsic(IntrinsicKind::MemAlloc);
-        let uses_mem_free = uses_realloc || module.uses_intrinsic(IntrinsicKind::MemFree);
-        let uses_clock = module.uses_intrinsic(IntrinsicKind::ClockNowNs);
-
-        let mut kernel32 = vec!["ExitProcess"];
-        if uses_io {
-            kernel32.push("GetStdHandle");
-            kernel32.push("WriteFile");
-        }
-        if uses_mem_alloc {
-            kernel32.push("VirtualAlloc");
-        }
-        if uses_mem_free {
-            kernel32.push("VirtualFree");
-        }
-        if uses_clock {
-            kernel32.push("QueryPerformanceCounter");
-        }
-        let ws2 = os::add_os_imports(module, &mut kernel32);
-        let mut imports = vec![DllImports {
-            dll: KERNEL32,
-            names: kernel32.iter().map(|n| n.to_string()).collect(),
-        }];
-        if !ws2.is_empty() {
-            imports.push(DllImports {
-                dll: os::WS2_32,
-                names: ws2.iter().map(|n| n.to_string()).collect(),
-            });
-        }
-        let mut ntdll = Vec::new();
-        if module.uses_intrinsic(IntrinsicKind::SyncWait) {
-            ntdll.push(RTL_WAIT.to_string());
-        }
-        if module.uses_intrinsic(IntrinsicKind::SyncWakeOne) {
-            ntdll.push(RTL_WAKE_ONE.to_string());
-        }
-        if !ntdll.is_empty() {
-            imports.push(DllImports {
-                dll: NTDLL,
-                names: ntdll,
-            });
-        }
-
-        let mut c_symbols = BTreeSet::new();
-        for f in &module.functions {
-            for bb in &f.blocks {
-                for inst in &bb.insts {
-                    if let Inst::ExternCall { name, .. } = inst {
-                        if name.is_empty() || name.contains('\0') {
-                            return Err(format!(
-                                "codegen (pe64): unresolved extern symbol '{}': not a valid import name",
-                                name.escape_default()
-                            ));
-                        }
-                        c_symbols.insert(name.clone());
-                    }
-                }
-            }
-        }
-        let uses_crt = !c_symbols.is_empty();
-        if uses_crt {
-            c_symbols.insert("fflush".to_string());
-            imports.push(DllImports {
-                dll: MSVCRT,
-                names: c_symbols.into_iter().collect(),
-            });
-        }
-
+        let needs = RuntimeNeeds::scan(module)?;
         let mut cg = Self::new(module);
-        cg.uses_crt = uses_crt;
+        cg.uses_crt = needs.uses_crt;
 
         cg.emit(&[0x48, 0x83, 0xe4, 0xf0]);
         cg.emit(&[0x48, 0x83, 0xec, 0x20]);
         cg.emit_call_target(CallTarget::Func(entry_id));
-        if uses_crt {
+        if cg.uses_crt {
             cg.emit(&[0x89, 0xc3]);
             cg.emit(&[0x31, 0xc9]);
             cg.emit_import_call(MSVCRT, "fflush");
@@ -490,28 +480,9 @@ impl CodegenPe64 {
         cg.emit_iat_call("ExitProcess");
         cg.emit(&[0xcc]);
 
-        if uses_io {
-            cg.emit_runtime_win_write();
+        for &target in &needs.helpers {
+            cg.emit_runtime_helper(target);
         }
-        if uses_writeln {
-            cg.emit_runtime_win_writeln();
-        }
-        if uses_print_i64 {
-            cg.emit_runtime_print_i64();
-        }
-        if uses_mem_alloc {
-            cg.emit_runtime_win_alloc();
-        }
-        if uses_realloc {
-            cg.emit_runtime_win_realloc();
-        }
-        if uses_mem_free {
-            cg.emit_runtime_win_free();
-        }
-        if uses_clock {
-            cg.emit_runtime_win_qpc();
-        }
-        cg.emit_os_runtime(module);
 
         for func in &module.functions {
             cg.compile_func(func)?;
@@ -540,7 +511,66 @@ impl CodegenPe64 {
                 ));
             }
         }
-        cg.assemble_pe32_plus(&imports, &exports)
+        let imports = cg.imports();
+        let plan = live::recording().then(|| cg.runtime_plan(module, &needs));
+        cg.assemble_pe32_plus(&imports, &exports, plan)
+    }
+
+    fn imports(&self) -> Vec<DllImports> {
+        let mut imports = Vec::new();
+        for dll in [KERNEL32, os::WS2_32, NTDLL, MSVCRT] {
+            let mut seen = BTreeSet::new();
+            let mut names = Vec::new();
+            for (_, library, name) in &self.iat_fixups {
+                if *library == dll && seen.insert(name) {
+                    names.push(name.clone());
+                }
+            }
+            if matches!(dll, MSVCRT | NTDLL) {
+                names.sort_unstable();
+            }
+            if !names.is_empty() {
+                imports.push(DllImports { dll, names });
+            }
+        }
+        imports
+    }
+
+    fn runtime_plan(&self, module: &IrModule, needs: &RuntimeNeeds) -> RuntimePlan {
+        let mut plan = RuntimePlan::default();
+        plan.planned
+            .extend(needs.helpers.iter().map(|h| h.owner(module)));
+        plan.roots.insert("$start".into());
+        for f in module.functions.iter().filter(|f| f.is_extern_c) {
+            plan.roots.insert(f.name.clone());
+        }
+        let base = SIZE_OF_HEADERS as usize;
+        let mut starts: Vec<_> = self
+            .targets
+            .iter()
+            .map(|(&target, &off)| (base + off, target))
+            .collect();
+        starts.sort_unstable();
+        plan.span(".text", base, starts[0].0, "$start", SpanKind::Startup);
+        for (i, &(start, target)) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).map_or(base + self.code.len(), |t| t.0);
+            let kind = if matches!(target, CallTarget::Func(_)) {
+                SpanKind::Function
+            } else {
+                SpanKind::Helper
+            };
+            plan.span(".text", start, end, &target.owner(module), kind);
+        }
+        for &(pos, target) in &self.call_fixups {
+            plan.edge(base + pos, &target.owner(module));
+        }
+        for (pos, dll, name) in &self.iat_fixups {
+            plan.edge(base + pos, &format!("{dll}!{name}"));
+        }
+        for (pos, off) in &self.str_fixups {
+            plan.edge(base + pos, &format!("$str.{off}"));
+        }
+        plan
     }
 
     fn compile_func(&mut self, func: &IrFunc) -> Result<(), String> {
@@ -1423,6 +1453,7 @@ impl CodegenPe64 {
         &mut self,
         imports: &[DllImports],
         exports: &BTreeMap<String, usize>,
+        plan: Option<RuntimePlan>,
     ) -> Result<Vec<u8>, String> {
         let text_vsize = u32::try_from(self.code.len())
             .map_err(|_| "codegen (pe64): .text section exceeds u32::MAX".to_string())?;
@@ -1491,6 +1522,7 @@ impl CodegenPe64 {
         }
         let iat_rva = rdata_rva;
 
+        let imports_end = rdata_buf.len();
         let export_dir = if exports.is_empty() {
             (0, 0)
         } else {
@@ -1707,6 +1739,7 @@ impl CodegenPe64 {
         }
 
         debug_assert!(out.len() <= SIZE_OF_HEADERS as usize);
+        let headers_end = out.len();
         out.resize(SIZE_OF_HEADERS as usize, 0);
 
         out.extend_from_slice(&self.code);
@@ -1715,6 +1748,62 @@ impl CodegenPe64 {
         out.extend_from_slice(&rdata_buf);
         out.resize((rdata_raw_ptr + rdata_raw_size) as usize, 0);
 
+        if let Some(mut plan) = plan {
+            for dll in imports {
+                for name in &dll.names {
+                    plan.imports.insert(format!("{}!{name}", dll.dll));
+                }
+            }
+            plan.exports.extend(exports.keys().cloned());
+            let text = text_raw_ptr as usize;
+            let rdata = rdata_raw_ptr as usize;
+            let data = rdata + rodata_base_off as usize;
+            plan.span(
+                ".rdata",
+                rdata,
+                rdata + imports_end,
+                "$imports",
+                SpanKind::Import,
+            );
+            if !exports.is_empty() {
+                plan.span(
+                    ".rdata",
+                    data - export_dir.1 as usize,
+                    data,
+                    "$exports",
+                    SpanKind::Metadata,
+                );
+            }
+            for (i, &off) in self.str_offsets.iter().enumerate() {
+                let end = self
+                    .str_offsets
+                    .get(i + 1)
+                    .copied()
+                    .unwrap_or(self.rodata.len());
+                plan.span(
+                    ".rdata",
+                    data + off,
+                    data + end,
+                    &format!("$str.{off}"),
+                    SpanKind::Data,
+                );
+            }
+            for (name, start, end) in [
+                ("$headers.pad", headers_end, text),
+                ("$text.pad", text + self.code.len(), rdata),
+                (
+                    "$imports.pad",
+                    rdata + imports_end,
+                    data - export_dir.1 as usize,
+                ),
+                ("$rdata.pad", rdata + rdata_buf.len(), out.len()),
+            ] {
+                if start < end {
+                    plan.span("padding", start, end, name, SpanKind::Padding);
+                }
+            }
+            live::publish(plan);
+        }
         Ok(out)
     }
 
@@ -2630,7 +2719,7 @@ mod tests {
     #[test]
     fn test_sat_sub_preserves_rflags_and_alloc_only_omits_virtual_free() {
         let sat_src = r#"
-            fn f(x: i64, y: i64) -> i64 {
+            extern "C" fn f(x: i64, y: i64) -> i64 {
                 let a: i64 = sat_sub(x, y);
                 let b: i64 = sat_sub(x, y + 1);
                 ret a + b;
@@ -3215,6 +3304,65 @@ mod tests {
             consts: ConstEnv::default(),
             used_intrinsics: BTreeSet::new(),
             externs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn io_helpers_follow_ir_operand_count() {
+        use IntrinsicKind::{IoPrintI64, IoPrintln, IoWrite};
+        for (kind, n, direct) in [
+            (IoWrite, 1, "$win.PrintI64"),
+            (IoWrite, 2, "$win.WinWrite"),
+            (IoWrite, 3, "$win.WinWrite"),
+            (IoPrintI64, 2, "$win.PrintI64"),
+            (IoPrintln, 1, "$win.PrintI64"),
+            (IoPrintln, 2, "$win.WinWriteln"),
+        ] {
+            let mut module = one_block_module(
+                vec![IrType::I64; 2],
+                vec![
+                    Inst::ConstInt {
+                        dst: ValueId(0),
+                        val: 1,
+                        ty: IrType::I64,
+                    },
+                    Inst::Intrinsic {
+                        dst: Some(ValueId(1)),
+                        dst_len: None,
+                        kind,
+                        args: vec![ValueId(0); n],
+                    },
+                ],
+            );
+            module.used_intrinsics.insert(kind);
+            module.functions[0].blocks[0].term = Terminator::Return {
+                val: Some(ValueId(1)),
+                len: None,
+            };
+            let (pe, plan) = live::capture(true, || compile_ir_to_pe64_bytes(&module).unwrap());
+            assert_eq!(pe, compile_ir_to_pe64_bytes(&module).unwrap());
+            let plan = plan.unwrap();
+            let main = plan.spans.iter().find(|s| s.owner == "main").unwrap();
+            assert_eq!(main.relocations.len(), 1);
+            assert_eq!(main.relocations[0].target, direct);
+            let emitted: BTreeSet<_> = plan
+                .spans
+                .iter()
+                .filter(|s| s.kind == SpanKind::Helper)
+                .map(|s| s.owner.clone())
+                .collect();
+            assert_eq!(emitted, [direct.to_owned(), "$win.WinWrite".into()].into());
+            assert_eq!(plan.planned, emitted);
+            assert_eq!(
+                plan.imports,
+                [
+                    "KERNEL32.dll!ExitProcess",
+                    "KERNEL32.dll!GetStdHandle",
+                    "KERNEL32.dll!WriteFile"
+                ]
+                .map(String::from)
+                .into()
+            );
         }
     }
 

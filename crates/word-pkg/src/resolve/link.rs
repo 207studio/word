@@ -115,15 +115,26 @@ impl ResolvedWorkspace {
         Ok(merged)
     }
 
+    pub fn linked_program_for(
+        &self,
+        bin_crate: &str,
+        target: &str,
+        roots: impl FnOnce(&Program) -> BTreeSet<String>,
+    ) -> Result<(Program, DceStats), PkgError> {
+        let mut program = self.linked_program(bin_crate, target)?;
+        let names = roots(&program);
+        let roots = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let stats = eliminate_dead_code(&mut program, &roots);
+        Ok((program, stats))
+    }
+
     /// Convenience helper combining [`Self::linked_program`] and [`eliminate_dead_code`] rooted at `"main"`.
     pub fn linked_program_with_dce(
         &self,
         bin_crate: &str,
         target: &str,
     ) -> Result<(Program, DceStats), PkgError> {
-        let mut prog = self.linked_program(bin_crate, target)?;
-        let stats = eliminate_dead_code(&mut prog, &["main"]);
-        Ok((prog, stats))
+        self.linked_program_for(bin_crate, target, |_| BTreeSet::from(["main".to_owned()]))
     }
 }
 

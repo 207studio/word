@@ -144,6 +144,20 @@ Use release binaries for the candidate and the previous compiler. These commands
 
 The benchmark runs five baseline/candidate rounds after warmup at two jobs targeting macOS arm64. In `report.json`, `samples` contains each observation and `counters` gives medians, minima, maxima and baseline/candidate ratios. Wall time spans compiler spawn through exit. Compiler time comes from agent `total_us`. Peak RSS comes from `wait4` for that compiler process. Build hit totals include dependencies once per artifact. Treat overlapping ranges as inconclusive. A passing run establishes output parity and complete measurements. Review timing and memory ranges separately before claiming an improvement.
 
+## Stage 9 checks
+
+```bash
+python3 bench/word3_metrics.py check roots --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py check dead-runtime --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py check size-ledger --wordc "$W" --out "$OUT"
+```
+
+Each suite builds the same output path twice with caching disabled. It compares file bytes, digests, generated headers and verification results with and without `--size-report`. The Python readers in `ledger.py` decode the emitted files independently. They check code boundaries, symbols, direct calls, literal references, PE import slots, Mach-O relocations and stubs, and WASM function indices. The x64 reader follows the relative call and RIP-relative address forms used by these fixtures. The flat ELF code and literal boundary uses the first reported literal and checks its address against the instructions.
+
+`roots` checks declaration-wide verification, emitted bodies, exposed symbols, public types, unreachable invalid code, and a WASM C wrapper. Apple Silicon also runs a filtered test calling the original entry point. `dead-runtime` covers integer and string output, three write shapes and a WASM heap with a host import. It removes a helper or import and inserts an extra helper in separate copies of the report. Each internally consistent mutation must fail against the unchanged WASM file. Node.js runs the WASM behavior checks.
+
+`size-ledger` checks six minimal file budgets, Android and iOS emission, a fast build and both artifacts from a workspace build. On Apple Silicon it executes the four release kernels, checks their checksums and public C boundaries, and records measured `__text` bytes and differences from the probe in `ledger-text-*`. Other hosts record the skipped kernel lane. The separate `compare` command measures performance.
+
 ## Frozen inputs
 
 - `loops/positive.tsv` holds 118 clauses on 56 explicit loops. The example, kernel and standard library counts are 14/30, 13/26 and 29/62 respectively. The only unranked loop is the diverging spin in `std-alloc`. `loops/negative.tsv` isolates 12 clauses on six loops. The Rust collector uses the compiler lexer and syntax declarations before lowering. Offsets are half-open UTF-8 byte ranges. `ordinal` counts loops within their original owner, `path` includes enclosing loops, and `from` and `to` delimit each written clause including its keyword. The hash covers those exact bytes.

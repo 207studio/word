@@ -264,7 +264,7 @@ impl M {
         let functions: Vec<IrFunc> = funcs.into_iter().map(|f| f.func).collect();
         let fn_index: BTreeMap<String, FuncId> =
             functions.iter().map(|f| (f.name.clone(), f.id)).collect();
-        IrModule {
+        let mut module = IrModule {
             entry: fn_index.get("main").copied(),
             functions,
             fn_index,
@@ -273,7 +273,9 @@ impl M {
             consts: Default::default(),
             used_intrinsics: BTreeSet::new(),
             externs: Vec::new(),
-        }
+        };
+        module.used_intrinsics = crate::intrinsics_of(&module);
+        module
     }
 }
 
@@ -1383,5 +1385,74 @@ fn narrow_and_float_memory_operands_use_allocated_registers() {
         assert!(words
             .windows(2)
             .any(|w| w == [load | operands, store | (1 << 10) | operands]));
+    }
+}
+
+#[test]
+fn output_helpers_follow_the_emitted_operand_shape() {
+    use crate::macho64::compile_ir_to_macho_arm64_bytes;
+    use word_ir::live::{capture, SpanKind};
+    for (kind, arity, printer) in [
+        (K::IoWrite, 1, Some("$rt_print_i64")),
+        (K::IoWrite, 2, None),
+        (K::IoWrite, 3, None),
+        (K::IoPrintln, 1, Some("$rt_print_i64")),
+        (K::IoPrintln, 2, Some("$rt_println_str")),
+    ] {
+        let mut m = M::default();
+        let (mut f, _) = F::new(0, "main", None);
+        let one = f.int(1);
+        let args = if arity == 1 {
+            vec![one]
+        } else {
+            let (p, n) = m.str(&mut f, "abc");
+            if arity == 2 {
+                vec![p, n]
+            } else {
+                vec![one, p, n]
+            }
+        };
+        f.intr(kind, &args);
+        f.ret(0);
+        let module = m.module(vec![f]);
+        for platform in [None, Some(ApplePlatform::MacOS), Some(ApplePlatform::IOS)] {
+            let emit = || match platform {
+                Some(p) => compile_ir_to_macho_arm64_bytes(&module, p).unwrap(),
+                None => elf_from_module(&module).unwrap(),
+            };
+            let (bytes, plan) = capture(true, emit);
+            assert_eq!(bytes, emit());
+            let plan = plan.unwrap();
+            let mut expected: BTreeSet<_> = printer.into_iter().map(str::to_owned).collect();
+            if platform.is_some() {
+                expected.insert("$rt_write_all".to_owned());
+            }
+            assert_eq!(plan.planned, expected);
+            let emitted = plan
+                .spans
+                .iter()
+                .filter(|s| s.kind == SpanKind::Helper)
+                .map(|s| s.owner.clone())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(emitted, expected);
+            for owner in &expected {
+                let target = plan.spans.iter().find(|s| &s.owner == owner).unwrap();
+                let mut found = false;
+                for edge in plan
+                    .spans
+                    .iter()
+                    .flat_map(|s| &s.relocations)
+                    .filter(|e| &e.target == owner)
+                {
+                    let at = edge.offset;
+                    let op = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+                    assert_eq!(op >> 26, 0x25);
+                    let delta = ((op << 6) as i32) >> 4;
+                    assert_eq!(at as i64 + i64::from(delta), target.start as i64);
+                    found = true;
+                }
+                assert!(found);
+            }
+        }
     }
 }

@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use word_ast::ast::{
     Bound, DropDecl, EnumDecl, ExternFnDecl, FnDecl, IfaceImplDecl, Param, Program, Span,
     StructDecl, Type,
 };
-use word_hir::ConstTable;
+use word_hir::{canonical_key, ConstTable};
 
 use crate::closure::{Closures, Specialization};
 use crate::mangle::{mangle_instance, mangle_static};
@@ -104,11 +104,53 @@ pub(crate) struct Instance {
     ancestors: Vec<(bool, usize)>,
 }
 
+impl Instance {
+    fn plain(template: usize) -> Self {
+        Self {
+            template,
+            args: Vec::new(),
+            rec_depth: 0,
+            ancestors: Vec::new(),
+        }
+    }
+}
+
 type BoundKey = (String, Vec<Type>, Type);
 
+#[derive(Debug, Clone, Default)]
+pub struct MonoSeeds {
+    pub functions: BTreeSet<String>,
+    pub abi_types: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlanMode {
+    Check,
+    Emit,
+}
+
+#[derive(Debug)]
+pub struct MonoPlan {
+    pub program: Program,
+    pub reason: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Hash, Eq, PartialEq)]
 enum Work {
-    Type(String),
-    Fn(String),
+    Layout(usize, String),
+    Body(usize, String),
+    Constant(usize),
+    Extern(usize),
+    Drop(usize, String),
+    Trampoline(String),
+    Literal(String),
+}
+
+#[derive(PartialEq, Eq)]
+enum State {
+    Queued,
+    Expanding,
+    Done,
 }
 
 pub(crate) struct Mono<'a> {
@@ -125,8 +167,12 @@ pub(crate) struct Mono<'a> {
     pub in_proof: bool,
     proven_bounds: HashMap<BoundKey, Option<usize>>,
     queue: VecDeque<Work>,
-    queued_types: HashSet<String>,
-    queued_fns: HashSet<String>,
+    states: HashMap<Work, State>,
+    mode: PlanMode,
+    rewrite_bodies: bool,
+    reason: BTreeMap<String, String>,
+    current: String,
+    constants: Index<usize>,
     out_structs: HashMap<usize, BTreeMap<String, StructDecl>>,
     out_enums: HashMap<usize, BTreeMap<String, EnumDecl>>,
     out_fns: HashMap<usize, BTreeMap<String, FnDecl>>,
@@ -170,6 +216,10 @@ impl<'a> Mono<'a> {
         for f in &program.extern_fns {
             fns.add(&f.crate_name, &f.name, FnRef::Extern(f));
         }
+        let mut constants = Index::new();
+        for (i, c) in program.consts.iter().enumerate() {
+            constants.add(&c.crate_name, &c.name, i);
+        }
         let const_table = word_hir::eval_program_consts(program);
         let const_ints = const_table.as_i64_map();
         Self {
@@ -186,8 +236,12 @@ impl<'a> Mono<'a> {
             in_proof: false,
             proven_bounds: HashMap::new(),
             queue: VecDeque::new(),
-            queued_types: HashSet::new(),
-            queued_fns: HashSet::new(),
+            states: HashMap::new(),
+            mode: PlanMode::Check,
+            rewrite_bodies: true,
+            reason: BTreeMap::new(),
+            current: String::new(),
+            constants,
             out_structs: HashMap::new(),
             out_enums: HashMap::new(),
             out_fns: HashMap::new(),
@@ -328,10 +382,22 @@ impl<'a> Mono<'a> {
             || (!self.probes.active
                 && self.instances.len() + self.fn_instances.len() >= MAX_INSTANCES)
         {
-            let shown: String = name.chars().take(80).collect();
+            let mut chain = vec![name.to_owned()];
+            let mut at = self.current.as_str();
+            while !at.is_empty() && chain.len() <= self.reason.len() {
+                chain.push(at.to_owned());
+                let Some(parent) = self.reason.get(at) else {
+                    break;
+                };
+                at = parent;
+            }
+            chain.reverse();
             return self.fail(
                 "E_MONO_RECURSION",
-                &format!("generic instantiation does not terminate at '{}'", shown),
+                &format!(
+                    "generic instantiation does not terminate: {}",
+                    chain.join(" -> ")
+                ),
             );
         }
         let mut ancestors = self.ancestors.clone();
@@ -439,24 +505,103 @@ impl<'a> Mono<'a> {
         Ok(name)
     }
 
-    fn commit(&mut self, refs: Refs) -> Result<(), String> {
+    fn refs(&self) -> Refs<'a> {
+        Refs {
+            runtime: (self.mode == PlanMode::Emit).then_some(self.program),
+            ..Refs::default()
+        }
+    }
+
+    fn key(&self, work: &Work) -> String {
+        match work {
+            Work::Body(i, n) => canonical_key(&self.fns.items[*i].crate_name, n),
+            Work::Layout(i, n) => format!(
+                "type {}",
+                canonical_key(&self.types.items[*i].crate_name, n)
+            ),
+            Work::Constant(i) => {
+                let c = &self.program.consts[*i];
+                format!("const {}", canonical_key(&c.crate_name, &c.name))
+            }
+            Work::Extern(i) => format!("extern {}", self.program.extern_fns[*i].name),
+            Work::Drop(i, n) => format!(
+                "drop {}",
+                canonical_key(&self.program.drops[*i].crate_name, n)
+            ),
+            Work::Trampoline(n) => format!("thread {n}"),
+            Work::Literal(value) => format!("literal {:016x}", crate::mangle::fingerprint(value)),
+        }
+    }
+
+    fn enqueue(&mut self, work: Work) {
+        if self.states.contains_key(&work) {
+            return;
+        }
+        let key = self.key(&work);
+        self.reason
+            .entry(key)
+            .or_insert_with(|| self.current.clone());
+        self.states.insert(work.clone(), State::Queued);
+        self.queue.push_back(work);
+    }
+
+    fn enqueue_fn(&mut self, name: &str) -> bool {
+        let name = self
+            .closures
+            .owners
+            .get(name)
+            .map_or(name, |(target, _)| target);
+        if let Some(inst) = self.fn_instances.get(name) {
+            self.enqueue(Work::Body(inst.template, name.to_owned()));
+        } else if let Some(i) = self.fns.find(name, &self.crate_name) {
+            match self.fns.items[i].decl {
+                FnRef::Fn(f) if f.type_params.is_empty() && !f.is_lemma => {
+                    self.enqueue(Work::Body(i, f.name.clone()))
+                }
+                FnRef::Extern(_) => self.enqueue(Work::Extern(i - self.program.functions.len())),
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn commit(&mut self, refs: Refs<'_>) -> Result<(), String> {
         if let Some(span) = refs.closure {
             return Self::escape(span);
         }
         for name in refs.types {
-            if self.instances.contains_key(&name) && self.queued_types.insert(name.clone()) {
-                self.queue.push_back(Work::Type(name));
+            if let Some(inst) = self.instances.get(&name) {
+                self.enqueue(Work::Layout(inst.template, name));
+            } else if let Some(i) = self.types.find(&name, &self.crate_name) {
+                if self.type_params(i).is_empty()
+                    && i < self.program.structs.len() + self.program.enums.len()
+                {
+                    self.enqueue(Work::Layout(i, self.types.items[i].name.clone()));
+                }
             }
         }
         for name in refs.fns {
-            let name = self
-                .closures
-                .owners
-                .get(&name)
-                .map(|(target, _)| target.clone())
-                .unwrap_or(name);
-            if self.fn_instances.contains_key(&name) && self.queued_fns.insert(name.clone()) {
-                self.queue.push_back(Work::Fn(name));
+            self.enqueue_fn(&name);
+        }
+        if self.mode == PlanMode::Emit {
+            for name in refs.constants {
+                if let Some(i) = self.constants.find(&name, &self.crate_name) {
+                    self.enqueue(Work::Constant(i));
+                }
+            }
+            for name in refs.threads {
+                let Some(i) = self.fns.find(&name, &self.crate_name) else {
+                    return self.fail("E_MONO_UNKNOWN", &format!("missing thread target '{name}'"));
+                };
+                self.enqueue(Work::Trampoline(canonical_key(
+                    &self.fns.items[i].crate_name,
+                    &self.fns.items[i].name,
+                )));
+            }
+            for value in refs.literals {
+                self.enqueue(Work::Literal(value));
             }
         }
         Ok(())
@@ -577,11 +722,12 @@ impl<'a> Mono<'a> {
             .collect()
     }
 
-    fn expand_type(&mut self, name: &str) -> Result<(), String> {
-        let Some(inst) = self.instances.get(name).cloned() else {
-            return Ok(());
-        };
-        let i = inst.template;
+    fn expand_type(&mut self, i: usize, name: &str) -> Result<(), String> {
+        let inst = self
+            .instances
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Instance::plain(i));
         let subst = zip_subst(self.type_params(i), &inst.args);
         let origin = self.types.items[i].name.clone();
         match self.types.items[i].decl {
@@ -594,18 +740,22 @@ impl<'a> Mono<'a> {
                     subst.clone(),
                 );
                 let mut out = s.clone();
-                for (j, (_, ty)) in out.fields.iter_mut().enumerate() {
-                    *ty = self.concrete_here(ty)?;
-                    if let Some(Some(d)) = out.defaults.get_mut(j) {
-                        self.span = d.span;
-                        *d = self.rewrite(d, Some(ty))?;
+                if self.rewrite_bodies {
+                    for (j, (_, ty)) in out.fields.iter_mut().enumerate() {
+                        *ty = self.concrete_here(ty)?;
+                        if let Some(Some(d)) = out.defaults.get_mut(j) {
+                            self.span = d.span;
+                            *d = self.rewrite(d, Some(ty))?;
+                        }
                     }
+                    self.invariants(&mut out)?;
                 }
-                self.invariants(&mut out)?;
-                out.name = name.to_string();
-                out.type_params = Vec::new();
-                out.mono_origin = Some(origin.clone());
-                let mut refs = Refs::default();
+                if !inst.args.is_empty() {
+                    out.name = name.to_string();
+                    out.type_params.clear();
+                    out.mono_origin = Some(origin.clone());
+                }
+                let mut refs = self.refs();
                 refs.struct_decl(&out);
                 self.commit(refs)?;
                 self.out_structs
@@ -622,15 +772,19 @@ impl<'a> Mono<'a> {
                     subst.clone(),
                 );
                 let mut out = e.clone();
-                for v in &mut out.variants {
-                    if let Some(p) = &v.payload {
-                        v.payload = Some(self.concrete_here(p)?);
+                if self.rewrite_bodies {
+                    for v in &mut out.variants {
+                        if let Some(p) = &v.payload {
+                            v.payload = Some(self.concrete_here(p)?);
+                        }
                     }
                 }
-                out.name = name.to_string();
-                out.type_params = Vec::new();
-                out.mono_origin = Some(origin.clone());
-                let mut refs = Refs::default();
+                if !inst.args.is_empty() {
+                    out.name = name.to_string();
+                    out.type_params.clear();
+                    out.mono_origin = Some(origin.clone());
+                }
+                let mut refs = self.refs();
                 out.variants
                     .iter()
                     .filter_map(|v| v.payload.as_ref())
@@ -642,50 +796,75 @@ impl<'a> Mono<'a> {
                     .insert(name.to_string(), out);
             }
         }
-        for (slot, d) in self.drops_of(i) {
-            let drop_subst = zip_subst(&d.type_params, &inst.args);
-            self.enter(
-                &d.crate_name,
-                d.span,
-                inst.rec_depth,
-                inst.ancestors.clone(),
-                drop_subst,
-            );
-            let params = self.type_params(i);
-            if !d.type_params.is_empty() && d.type_params.len() != params.len() {
-                return self.fail(
-                    "E_MONO_ARITY",
-                    &format!(
-                        "drop for '{}' declares {} type parameter(s), type has {}",
-                        d.type_name,
-                        d.type_params.len(),
-                        params.len()
-                    ),
-                );
-            }
-            let self_slot = Slot {
-                local: Default::default(),
-                ty: Some(self.nominal(i, name.to_string())),
-                template: parametric(self.template_pattern(i)),
-            };
-            let mut out = self.drop_decl(d, self_slot)?;
-            out.type_name = name.to_string();
-            out.mono_origin = Some(origin.clone());
-            let mut refs = Refs::default();
-            refs.drop_decl(&out);
-            self.commit(refs)?;
-            self.out_drops
-                .entry(slot)
-                .or_default()
-                .insert(name.to_string(), out);
+        for (slot, _) in self.drops_of(i) {
+            self.enqueue(Work::Drop(slot, name.to_owned()));
         }
         Ok(())
     }
 
-    fn expand_fn(&mut self, name: &str) -> Result<(), String> {
-        let Some(inst) = self.fn_instances.get(name).cloned() else {
-            return Ok(());
+    fn expand_drop(&mut self, slot: usize, name: &str) -> Result<(), String> {
+        let d = &self.program.drops[slot];
+        let found = self.types.find(&d.type_name, &d.crate_name);
+        let inst = self
+            .instances
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Instance::plain(found.unwrap_or_default()));
+        let drop_subst = zip_subst(&d.type_params, &inst.args);
+        self.enter(
+            &d.crate_name,
+            d.span,
+            inst.rec_depth,
+            inst.ancestors.clone(),
+            drop_subst,
+        );
+        let params = found.map_or(&[][..], |i| self.type_params(i));
+        if !d.type_params.is_empty() && d.type_params.len() != params.len() {
+            return self.fail(
+                "E_MONO_ARITY",
+                &format!(
+                    "drop for '{}' declares {} type parameter(s), type has {}",
+                    d.type_name,
+                    d.type_params.len(),
+                    params.len()
+                ),
+            );
+        }
+        let self_slot = Slot {
+            local: Default::default(),
+            ty: Some(found.map_or_else(
+                || Type::Struct(name.to_owned()),
+                |i| self.nominal(i, name.to_owned()),
+            )),
+            template: found
+                .filter(|_| !inst.args.is_empty())
+                .and_then(|i| parametric(self.template_pattern(i))),
         };
+        let mut out = if self.rewrite_bodies {
+            self.drop_decl(d, self_slot)?
+        } else {
+            d.clone()
+        };
+        if !inst.args.is_empty() {
+            out.type_name = name.to_string();
+            out.mono_origin = Some(d.type_name.clone());
+        }
+        let mut refs = self.refs();
+        refs.drop_decl(&out);
+        self.commit(refs)?;
+        self.out_drops
+            .entry(slot)
+            .or_default()
+            .insert(name.to_string(), out);
+        Ok(())
+    }
+
+    fn expand_fn(&mut self, i: usize, name: &str) -> Result<(), String> {
+        let inst = self
+            .fn_instances
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Instance::plain(i));
         let FnRef::Fn(f) = self.fns.items[inst.template].decl else {
             return Ok(());
         };
@@ -705,16 +884,20 @@ impl<'a> Mono<'a> {
             f.span,
             callbacks.as_ref().map(|s| (f.params.as_slice(), s)),
         )?;
-        let mut out = if let Some(callbacks) = callbacks {
+        let mut out = if !self.rewrite_bodies {
+            f.clone()
+        } else if let Some(callbacks) = callbacks {
             let specialized = self.specialize_callbacks(f, callbacks)?;
             self.function(&specialized)?
         } else {
             self.function(f)?
         };
-        out.name = name.to_string();
-        out.type_bounds.clear();
-        out.mono_origin = Some(f.name.clone());
-        let mut refs = Refs::default();
+        if !f.type_params.is_empty() {
+            out.name = name.to_string();
+            out.type_bounds.clear();
+            out.mono_origin = Some(f.name.clone());
+        }
+        let mut refs = self.refs();
         refs.function(&out);
         self.commit(refs)?;
         self.out_fns
@@ -1213,7 +1396,14 @@ impl<'a> Mono<'a> {
         true
     }
 
-    pub(crate) fn run(mut self) -> Result<(Program, Vec<usize>), String> {
+    pub(crate) fn run(
+        mut self,
+        seeds: &MonoSeeds,
+        mode: PlanMode,
+        rewrite_bodies: bool,
+    ) -> Result<(MonoPlan, Vec<usize>), String> {
+        self.mode = mode;
+        self.rewrite_bodies = rewrite_bodies;
         let program = self.program;
         let mut out = Program {
             imports: program.imports.clone(),
@@ -1236,145 +1426,101 @@ impl<'a> Mono<'a> {
             }
         }
 
-        for c in &program.consts {
-            self.enter(&c.crate_name, c.span, 0, Vec::new(), Subst::new());
-            let ty = self.concrete_here(&c.ty)?;
-            self.consts.insert(c.name.clone(), ty);
-        }
-        for c in &program.consts {
-            self.enter(&c.crate_name, c.span, 0, Vec::new(), Subst::new());
-            let mut c2 = c.clone();
-            c2.ty = self.concrete_here(&c.ty)?;
-            c2.value = self.rewrite(&c.value, Some(&c2.ty))?;
-            out.consts.push(c2);
-        }
-        for a in &program.type_aliases {
-            self.enter(&a.crate_name, a.span, 0, Vec::new(), Subst::new());
-            let mut a2 = a.clone();
-            a2.base = self.concrete_here(&a.base)?;
-            if let Some(r) = &mut a2.refinement {
-                self.declare("self", Some(a2.base.clone()));
-                self.refinement(r, Slot::concrete(&a2.base))?;
-            }
-            out.type_aliases.push(a2);
-        }
-
-        let mut structs = HashMap::new();
-        for (i, s) in program.structs.iter().enumerate() {
-            if !s.type_params.is_empty() {
-                continue;
-            }
-            self.enter(&s.crate_name, s.span, 0, Vec::new(), Subst::new());
-            let mut s2 = s.clone();
-            for (j, (_, ty)) in s2.fields.iter_mut().enumerate() {
-                *ty = self.concrete_here(ty)?;
-                if let Some(Some(d)) = s2.defaults.get_mut(j) {
-                    *d = self.rewrite(d, Some(ty))?;
-                }
-            }
-            self.invariants(&mut s2)?;
-            structs.insert(i, s2);
-        }
-        let mut enums = HashMap::new();
-        for (i, e) in program.enums.iter().enumerate() {
-            if !e.type_params.is_empty() {
-                continue;
-            }
-            self.enter(&e.crate_name, e.span, 0, Vec::new(), Subst::new());
-            let mut e2 = e.clone();
-            for v in &mut e2.variants {
-                if let Some(p) = &v.payload {
-                    v.payload = Some(self.concrete_here(p)?);
-                }
-            }
-            enums.insert(i, e2);
-        }
-        for f in &program.extern_fns {
-            self.enter(&f.crate_name, f.span, 0, Vec::new(), Subst::new());
-            let mut f2 = f.clone();
-            f2.params = self.params(&f.params)?;
-            self.span = f.span;
-            f2.ret_ty = self.concrete_here(&f.ret_ty)?;
-            out.extern_fns.push(f2);
-        }
-        let mut fns = HashMap::new();
-        for (i, f) in program.functions.iter().enumerate() {
-            if !f.type_params.is_empty() {
-                continue;
-            }
-            self.enter(&f.crate_name, f.span, 0, Vec::new(), Subst::new());
-            fns.insert(i, self.function(f)?);
-        }
-        let mut drops = HashMap::new();
-        let mut generic_drops = HashSet::new();
-        for (slot, d) in program.drops.iter().enumerate() {
-            self.enter(&d.crate_name, d.span, 0, Vec::new(), Subst::new());
+        for d in &program.drops {
             let found = self.types.find(&d.type_name, &d.crate_name);
-            if found.is_some_and(|i| !self.type_params(i).is_empty()) {
-                generic_drops.insert(slot);
-                continue;
-            }
-            if !d.type_params.is_empty() {
-                let code = if found.is_some() {
-                    "E_MONO_ARITY"
-                } else {
-                    "E_MONO_UNKNOWN"
-                };
-                return self.fail(
-                    code,
+            if !d.type_params.is_empty() && !found.is_some_and(|i| !self.type_params(i).is_empty())
+            {
+                return Err(Self::error(
+                    d.span,
+                    if found.is_some() {
+                        "E_MONO_ARITY"
+                    } else {
+                        "E_MONO_UNKNOWN"
+                    },
                     &format!("generic drop for non-generic type '{}'", d.type_name),
+                ));
+            }
+        }
+        if self.rewrite_bodies {
+            for c in &program.consts {
+                self.enter(&c.crate_name, c.span, 0, Vec::new(), Subst::new());
+                let ty = self.concrete_here(&c.ty)?;
+                self.consts.insert(c.name.clone(), ty);
+            }
+        }
+        if mode == PlanMode::Check {
+            self.current = "check".into();
+            for i in 0..program.consts.len() {
+                self.enqueue(Work::Constant(i));
+            }
+            for a in &program.type_aliases {
+                self.enter(&a.crate_name, a.span, 0, Vec::new(), Subst::new());
+                let mut alias = a.clone();
+                alias.base = self.concrete_here(&a.base)?;
+                let mut refs = self.refs();
+                refs.ty(&alias.base);
+                if let Some(r) = &mut alias.refinement {
+                    self.declare("self", Some(alias.base.clone()));
+                    self.refinement(r, Slot::concrete(&alias.base))?;
+                    refs.expr(r);
+                }
+                self.commit(refs)?;
+                out.type_aliases.push(alias);
+            }
+            for i in 0..program.structs.len() + program.enums.len() {
+                if self.type_params(i).is_empty() {
+                    self.enqueue(Work::Layout(i, self.types.items[i].name.clone()));
+                }
+            }
+            for i in 0..program.extern_fns.len() {
+                self.enqueue(Work::Extern(i));
+            }
+            for (i, f) in program.functions.iter().enumerate() {
+                if f.type_params.is_empty() {
+                    self.enqueue(Work::Body(i, f.name.clone()));
+                }
+            }
+            for (i, d) in program.drops.iter().enumerate() {
+                if !self
+                    .types
+                    .find(&d.type_name, &d.crate_name)
+                    .is_some_and(|i| !self.type_params(i).is_empty())
+                {
+                    self.enqueue(Work::Drop(i, d.type_name.clone()));
+                }
+            }
+        } else {
+            self.current = "root".into();
+            self.crate_name.clear();
+            for name in &seeds.functions {
+                if !self.enqueue_fn(name) {
+                    return self.fail(
+                        "E_MONO_UNKNOWN",
+                        &format!("missing concrete function root '{name}'"),
+                    );
+                }
+            }
+            self.current = "abi".into();
+            for name in &seeds.abi_types {
+                if let Some(n) = name.strip_prefix("const ") {
+                    if let Some(i) = self.constants.find(n, "") {
+                        self.enqueue(Work::Constant(i));
+                        continue;
+                    }
+                } else if let Some(i) = self.types.find(name, "") {
+                    if self.type_params(i).is_empty() {
+                        self.enqueue(Work::Layout(i, self.types.items[i].name.clone()));
+                        continue;
+                    }
+                }
+                return self.fail(
+                    "E_MONO_UNKNOWN",
+                    &format!("missing concrete ABI root '{name}'"),
                 );
             }
-            let self_ty = match found {
-                Some(i) => self.nominal(i, d.type_name.clone()),
-                None => Type::Struct(d.type_name.clone()),
-            };
-            let self_slot = Slot {
-                local: Default::default(),
-                ty: Some(self_ty),
-                template: None,
-            };
-            drops.insert(slot, self.drop_decl(d, self_slot)?);
         }
-
-        let mut refs = Refs::default();
-        for c in &out.consts {
-            refs.ty(&c.ty);
-            refs.expr(&c.value);
-        }
-        for a in &out.type_aliases {
-            refs.ty(&a.base);
-            a.refinement.iter().for_each(|r| refs.expr(r));
-        }
-        for (i, _) in program.structs.iter().enumerate() {
-            if let Some(s) = structs.get(&i) {
-                refs.struct_decl(s);
-            }
-        }
-        for (i, _) in program.enums.iter().enumerate() {
-            if let Some(e) = enums.get(&i) {
-                e.variants
-                    .iter()
-                    .filter_map(|v| v.payload.as_ref())
-                    .for_each(|t| refs.ty(t));
-            }
-        }
-        for f in &out.extern_fns {
-            refs.params(&f.params);
-            refs.ty(&f.ret_ty);
-        }
-        for (i, _) in program.functions.iter().enumerate() {
-            if let Some(f) = fns.get(&i) {
-                refs.function(f);
-            }
-        }
-        for (slot, _) in program.drops.iter().enumerate() {
-            if let Some(d) = drops.get(&slot) {
-                refs.drop_decl(d);
-            }
-        }
-        self.commit(refs)?;
-
+        let mut constants = BTreeMap::new();
+        let mut externs = BTreeMap::new();
         let mut bodies = Vec::new();
         while !self.queue.is_empty() || !self.closures.pending.is_empty() {
             if let Some(body) = self.closures.pending.pop_front() {
@@ -1385,70 +1531,106 @@ impl<'a> Mono<'a> {
                     body.ancestors.clone(),
                     body.subst.clone(),
                 );
+                let key = canonical_key(&body.decl.crate_name, &body.decl.name);
+                self.reason
+                    .entry(key.clone())
+                    .or_insert_with(|| body.context.owner.clone());
+                self.current = key;
                 self.closures.context = body.context.clone();
                 for (name, binding) in &body.context.forwarded {
                     self.bind(name, Slot::callback(binding.clone()));
                 }
                 let f = self.function(&body.decl)?;
-                let mut refs = Refs::default();
+                let mut refs = self.refs();
                 refs.function(&f);
                 self.commit(refs)?;
                 bodies.push(f);
                 continue;
             }
-            match self.queue.pop_front().unwrap() {
-                Work::Type(name) => self.expand_type(&name)?,
-                Work::Fn(name) => self.expand_fn(&name)?,
+            let work = self.queue.pop_front().unwrap();
+            self.current = self.key(&work);
+            self.states.insert(work.clone(), State::Expanding);
+            match &work {
+                Work::Layout(i, name) => self.expand_type(*i, name)?,
+                Work::Body(i, name) => self.expand_fn(*i, name)?,
+                Work::Drop(i, name) => self.expand_drop(*i, name)?,
+                Work::Constant(i) => {
+                    let mut c = program.consts[*i].clone();
+                    self.enter(&c.crate_name, c.span, 0, Vec::new(), Subst::new());
+                    if self.rewrite_bodies {
+                        c.ty = self.concrete_here(&c.ty)?;
+                        c.value = self.rewrite(&c.value, Some(&c.ty))?;
+                    }
+                    let mut refs = self.refs();
+                    refs.ty(&c.ty);
+                    refs.expr(&c.value);
+                    self.commit(refs)?;
+                    constants.insert(*i, c);
+                }
+                Work::Extern(i) => {
+                    let mut f = program.extern_fns[*i].clone();
+                    self.enter(&f.crate_name, f.span, 0, Vec::new(), Subst::new());
+                    if self.rewrite_bodies {
+                        f.params = self.params(&f.params)?;
+                        f.ret_ty = self.concrete_here(&f.ret_ty)?;
+                    }
+                    let mut refs = self.refs();
+                    refs.params(&f.params);
+                    refs.ty(&f.ret_ty);
+                    self.commit(refs)?;
+                    externs.insert(*i, f);
+                }
+                Work::Trampoline(n) => {
+                    if !self.enqueue_fn(n) {
+                        return self.fail("E_MONO_UNKNOWN", &format!("missing thread body '{n}'"));
+                    }
+                }
+                Work::Literal(_) => {}
             }
+            self.states.insert(work, State::Done);
         }
-
+        out.consts.extend(constants.into_values());
+        out.extern_fns.extend(externs.into_values());
         let struct_count = program.structs.len();
         for i in 0..struct_count {
-            match structs.remove(&i) {
-                Some(s) => out.structs.push(s),
-                None => out.structs.extend(
-                    self.out_structs
-                        .remove(&i)
-                        .unwrap_or_default()
-                        .into_values(),
-                ),
-            }
+            out.structs.extend(
+                self.out_structs
+                    .remove(&i)
+                    .unwrap_or_default()
+                    .into_values(),
+            );
         }
         let mut origins = Vec::new();
         for i in 0..program.enums.len() {
-            match enums.remove(&i) {
-                Some(e) => out.enums.push(e),
-                None => out.enums.extend(
-                    self.out_enums
-                        .remove(&(struct_count + i))
-                        .unwrap_or_default()
-                        .into_values(),
-                ),
-            }
+            out.enums.extend(
+                self.out_enums
+                    .remove(&(struct_count + i))
+                    .unwrap_or_default()
+                    .into_values(),
+            );
             origins.resize(out.enums.len(), i);
         }
         for i in 0..program.functions.len() {
-            match fns.remove(&i) {
-                Some(f) => out.functions.push(f),
-                None => out
-                    .functions
-                    .extend(self.out_fns.remove(&i).unwrap_or_default().into_values()),
-            }
+            out.functions
+                .extend(self.out_fns.remove(&i).unwrap_or_default().into_values());
         }
+        bodies.sort_by(|a, b| a.name.cmp(&b.name));
         out.functions.extend(bodies);
         self.emit_owners(&mut out.functions);
         for slot in 0..program.drops.len() {
-            if generic_drops.contains(&slot) {
-                out.drops.extend(
-                    self.out_drops
-                        .remove(&slot)
-                        .unwrap_or_default()
-                        .into_values(),
-                );
-            } else if let Some(d) = drops.remove(&slot) {
-                out.drops.push(d);
-            }
+            out.drops.extend(
+                self.out_drops
+                    .remove(&slot)
+                    .unwrap_or_default()
+                    .into_values(),
+            );
         }
-        Ok((out, origins))
+        Ok((
+            MonoPlan {
+                program: out,
+                reason: self.reason,
+            },
+            origins,
+        ))
     }
 }

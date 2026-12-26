@@ -1,7 +1,7 @@
 use word_ir::{IrFunc, IrParam, IrRetTy, IrType};
 
 use crate::num::{emit_canonicalise, emit_float_from_bits, emit_float_to_bits};
-use crate::{emit_i32_const, emit_i64_const, emit_local_get, emit_local_set, write_uleb};
+use crate::{emit_i32_const, emit_i64_const, emit_local_get, emit_local_set, write_uleb, Body};
 
 pub(crate) const VAL_I32: u8 = 0x7f;
 pub(crate) const VAL_I64: u8 = 0x7e;
@@ -97,7 +97,7 @@ pub(crate) fn export_has_pointer(func: &IrFunc) -> bool {
     export_param_types(func).contains(&IrType::Ptr)
 }
 
-pub(crate) fn export_wrapper(func: &IrFunc, target: u32) -> Result<(Sig, Vec<u8>), String> {
+pub(crate) fn export_wrapper(func: &IrFunc, target: u32) -> Result<(Sig, Body), String> {
     let params = export_param_types(func);
     let ret = match func.ret_ty {
         IrRetTy::Unit => IrType::Unit,
@@ -112,7 +112,7 @@ pub(crate) fn export_wrapper(func: &IrFunc, target: u32) -> Result<(Sig, Vec<u8>
     let sig = c_sig(&params, ret)?;
     let scratch = params.len() as u32;
 
-    let mut body = Vec::new();
+    let mut body = Body::default();
     write_uleb(&mut body, 1);
     write_uleb(&mut body, 1);
     body.push(VAL_I64);
@@ -120,8 +120,7 @@ pub(crate) fn export_wrapper(func: &IrFunc, target: u32) -> Result<(Sig, Vec<u8>
         emit_local_get(&mut body, i as u32);
         emit_from_c(&mut body, ty)?;
     }
-    body.push(0x10);
-    write_uleb(&mut body, target);
+    body.call(target);
     if ret == IrType::Unit {
         body.push(0x1a);
     } else {

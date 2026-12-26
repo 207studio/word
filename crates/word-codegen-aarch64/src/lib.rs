@@ -5,6 +5,7 @@ pub mod macho64;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod native_tests;
 mod num;
+mod plan;
 mod regs;
 mod rt;
 #[cfg(test)]
@@ -459,7 +460,11 @@ struct RuntimeNeeds {
 impl RuntimeNeeds {
     fn scan(module: &IrModule) -> Self {
         let mut needs = Self::default();
-        for func in &module.functions {
+        for func in module
+            .functions
+            .iter()
+            .filter(|f| f.leaf_const_ret.is_none())
+        {
             for bb in &func.blocks {
                 for inst in &bb.insts {
                     if let Inst::Intrinsic { kind, args, .. } = inst {
@@ -752,7 +757,11 @@ fn elf_from_module(module: &IrModule) -> Result<Vec<u8>, String> {
     payload.extend_from_slice(&cg.code);
     payload.extend_from_slice(&cg.rodata);
 
-    Ok(wrap_elf64_arm64_pie_wx(&payload, needs.os_rsp, bss_vaddr))
+    let bytes = wrap_elf64_arm64_pie_wx(&payload, needs.os_rsp, bss_vaddr);
+    if let Some(plan) = cg.runtime_plan(module, header_size as usize) {
+        word_ir::live::publish(plan);
+    }
+    Ok(bytes)
 }
 
 pub fn compile_to_elf_arm64(prog: &Program, path: &str) -> Result<(), String> {
@@ -1943,7 +1952,7 @@ impl CodegenAArch64 {
                 1 => {
                     self.emit_load_val(X0, args[0], layout)?;
                     self.emit_u32(enc_movz(X1, 0, 0));
-                    self.emit_bl_placeholder("__word_print_i64");
+                    self.emit_runtime_call("$rt_print_i64");
                 }
                 2 => {
                     self.emit_u32(enc_movz(X0, 1, 0));
@@ -1973,17 +1982,17 @@ impl CodegenAArch64 {
                 } else {
                     self.emit_u32(enc_movz(X1, 0, 0));
                 }
-                self.emit_bl_placeholder("__word_print_i64");
+                self.emit_runtime_call("$rt_print_i64");
             }
             IntrinsicKind::IoPrintln => {
                 if args.len() == 1 {
                     self.emit_load_val(X0, args[0], layout)?;
                     self.emit_u32(enc_movz(X1, 1, 0));
-                    self.emit_bl_placeholder("__word_print_i64");
+                    self.emit_runtime_call("$rt_print_i64");
                 } else {
                     self.emit_load_val(X0, args[0], layout)?;
                     self.emit_load_val(X1, args[1], layout)?;
-                    self.emit_bl_placeholder("__word_println_str");
+                    self.emit_runtime_call("$rt_println_str");
                 }
             }
             IntrinsicKind::ClockNowNs => {
@@ -2047,19 +2056,19 @@ impl CodegenAArch64 {
             }
             IntrinsicKind::OsArgv => {
                 self.emit_load_val(X0, args[0], layout)?;
-                self.emit_bl_placeholder("__word_os_argv");
+                self.emit_runtime_call("$rt_os_argv");
             }
             IntrinsicKind::OsExecSh => {
                 self.emit_load_val(X0, args[0], layout)?;
                 self.emit_load_val(X1, args[1], layout)?;
-                self.emit_bl_placeholder("__word_os_exec_sh");
+                self.emit_runtime_call("$rt_os_exec_sh");
             }
             IntrinsicKind::FsOpen => {
                 self.emit_load_val(X0, args[0], layout)?;
                 self.emit_load_val(X1, args[1], layout)?;
                 self.emit_load_val(X2, args[2], layout)?;
                 self.emit_load_val(X3, args[3], layout)?;
-                self.emit_bl_placeholder("__word_fs_open");
+                self.emit_runtime_call("$rt_fs_open");
             }
             IntrinsicKind::FsRead => {
                 self.emit_load_val(X0, args[0], layout)?;
@@ -2082,7 +2091,7 @@ impl CodegenAArch64 {
             }
             IntrinsicKind::NetTcpListen => {
                 self.emit_load_val(X0, args[0], layout)?;
-                self.emit_bl_placeholder("__word_net_tcp_listen");
+                self.emit_runtime_call("$rt_net_tcp_listen");
             }
             IntrinsicKind::NetTcpAccept => {
                 self.emit_load_val(X0, args[0], layout)?;
@@ -2094,7 +2103,7 @@ impl CodegenAArch64 {
             IntrinsicKind::NetTcpConnect => {
                 self.emit_load_val(X0, args[0], layout)?;
                 self.emit_load_val(X1, args[1], layout)?;
-                self.emit_bl_placeholder("__word_net_tcp_connect");
+                self.emit_runtime_call("$rt_net_tcp_connect");
             }
             IntrinsicKind::NetSend => {
                 self.emit_load_val(X0, args[0], layout)?;
@@ -2130,7 +2139,7 @@ impl CodegenAArch64 {
             IntrinsicKind::OsEnvLen | IntrinsicKind::OsEnv => {
                 self.emit_load_val(X0, args[0], layout)?;
                 self.emit_load_val(X1, args[1], layout)?;
-                self.emit_bl_placeholder("$rt_env");
+                self.emit_runtime_call("$rt_env");
                 if kind == IntrinsicKind::OsEnvLen {
                     self.emit_u32(enc_mov_reg(X0, X1));
                 } else {
@@ -2220,8 +2229,7 @@ impl CodegenAArch64 {
     }
 
     fn emit_runtime_print_i64(&mut self) {
-        self.fn_offsets
-            .insert("__word_print_i64".to_string(), self.code.len());
+        self.begin_runtime("$rt_print_i64");
         self.emit_u32(enc_sub_imm(SP, SP, 32, false));
         self.emit_print_i64_digits();
         self.emit_u32(enc_movz(X0, 1, 0));
@@ -2273,8 +2281,7 @@ impl CodegenAArch64 {
     }
 
     fn emit_runtime_println_str(&mut self) {
-        self.fn_offsets
-            .insert("__word_println_str".to_string(), self.code.len());
+        self.begin_runtime("$rt_println_str");
         self.emit_u32(enc_sub_imm(SP, SP, 16, false));
         self.emit_u32(enc_movz(X9, b'\n' as u16, 0));
         self.emit_u32(enc_strb_uimm(X9, SP, 0));
@@ -2310,8 +2317,7 @@ impl CodegenAArch64 {
     }
 
     fn emit_runtime_os_argv(&mut self) {
-        self.fn_offsets
-            .insert("__word_os_argv".to_string(), self.code.len());
+        self.begin_runtime("$rt_os_argv");
         self.emit_load_bss_addr(X9);
         self.emit_u32(enc_ldr_uimm(X9, X9, 0));
         self.emit_u32(enc_ldr_uimm(X10, X9, 0));
@@ -2345,8 +2351,7 @@ impl CodegenAArch64 {
     }
 
     fn emit_runtime_fs_open(&mut self) {
-        self.fn_offsets
-            .insert("__word_fs_open".to_string(), self.code.len());
+        self.begin_runtime("$rt_fs_open");
         self.emit_u32(enc_cmp_imm(X1, 0));
         let bge_nonneg = self.emit_b_cond_placeholder(COND_GE);
         self.emit_mov_imm64(X0, (-22i64) as u64);
@@ -2384,8 +2389,7 @@ impl CodegenAArch64 {
     }
 
     fn emit_runtime_net_tcp_listen(&mut self) {
-        self.fn_offsets
-            .insert("__word_net_tcp_listen".to_string(), self.code.len());
+        self.begin_runtime("$rt_net_tcp_listen");
         self.emit_sp_sub(48);
         self.emit_u32(enc_str_uimm(X0, SP, 3));
 
@@ -2454,8 +2458,7 @@ impl CodegenAArch64 {
     }
 
     fn emit_runtime_net_tcp_connect(&mut self) {
-        self.fn_offsets
-            .insert("__word_net_tcp_connect".to_string(), self.code.len());
+        self.begin_runtime("$rt_net_tcp_connect");
         self.emit_sp_sub(48);
         self.emit_u32(enc_str_uimm(X0, SP, 3));
         self.emit_u32(enc_str_uimm(X1, SP, 4));
@@ -2506,8 +2509,7 @@ impl CodegenAArch64 {
     }
 
     fn emit_runtime_os_exec_sh(&mut self) {
-        self.fn_offsets
-            .insert("__word_os_exec_sh".to_string(), self.code.len());
+        self.begin_runtime("$rt_os_exec_sh");
         self.emit_u32(enc_cmp_imm(X1, 0));
         let bge_nonneg = self.emit_b_cond_placeholder(COND_GE);
         self.emit_mov_imm64(X0, (-22i64) as u64);

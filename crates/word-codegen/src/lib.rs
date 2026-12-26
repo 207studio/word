@@ -1,3 +1,4 @@
+pub mod size;
 pub use word_c_abi::c_header;
 pub use word_codegen_aarch64 as aarch64;
 pub use word_codegen_aarch64::macho64;

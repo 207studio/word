@@ -672,7 +672,9 @@ impl<'a> DceState<'a> {
                     if let Some((iname, _)) = rest.rsplit_once("::") {
                         self.mark_iface(iname);
                     }
-                } else if !locals.contains(callee) && !is_builtin_callee(callee) {
+                } else if !locals.contains(callee)
+                    && (self.fn_index.contains_key(callee) || self.extern_names.contains(callee))
+                {
                     self.mark_fn(callee);
                 }
                 if callee == "thread.spawn" {
@@ -931,17 +933,4 @@ impl<'a> DceState<'a> {
             self.mark_fn(method);
         }
     }
-}
-
-fn is_builtin_callee(callee: &str) -> bool {
-    word_hash::is_builtin_callee(callee)
-        || callee.starts_with("io.")
-        || callee.starts_with("os.")
-        || callee.starts_with("mem.")
-        || callee.starts_with("str.")
-        || callee.starts_with("clock.")
-        || callee.starts_with("hw.")
-        || callee.starts_with("slice.")
-        || callee.starts_with("fs.")
-        || callee.starts_with("net.")
 }

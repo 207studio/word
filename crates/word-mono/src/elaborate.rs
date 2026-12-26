@@ -4,7 +4,7 @@ use word_ast::{
     builtin_os_result_enums, Expr, ExprKind, MatchArm, Program, Span, Stmt, StmtKind, TryExpansion,
 };
 
-use crate::mono::Mono;
+use crate::mono::{Mono, MonoPlan, MonoSeeds, PlanMode};
 
 pub fn elaborate_program(program: &Program) -> Result<Program, String> {
     elaborate_program_with(program, word_hir::plan_closures)
@@ -14,19 +14,67 @@ pub fn elaborate_program_with(
     program: &Program,
     plan: impl FnOnce(&Program) -> Result<word_hir::Elaboration, String>,
 ) -> Result<Program, String> {
+    plan_with(program, &MonoSeeds::default(), PlanMode::Check, plan).map(|p| p.program)
+}
+
+pub fn public_instances(program: &Program) -> Result<std::collections::BTreeSet<String>, String> {
+    if !program
+        .functions
+        .iter()
+        .any(|f| f.is_pub && f.mono_origin.is_some())
+    {
+        return Ok(Default::default());
+    }
+    let seeds = MonoSeeds {
+        functions: program
+            .functions
+            .iter()
+            .filter(|f| !f.is_lemma && f.mono_origin.is_none() && f.type_params.is_empty())
+            .map(|f| word_hir::canonical_key(&f.crate_name, &f.name))
+            .collect(),
+        ..Default::default()
+    };
+    let runtime = plan(program, &seeds, PlanMode::Emit)?;
+    Ok(runtime
+        .program
+        .functions
+        .into_iter()
+        .filter(|f| f.is_pub && f.mono_origin.is_some() && !f.is_lemma)
+        .map(|f| word_hir::canonical_key(&f.crate_name, &f.name))
+        .collect())
+}
+
+pub fn plan(program: &Program, seeds: &MonoSeeds, mode: PlanMode) -> Result<MonoPlan, String> {
+    plan_with(program, seeds, mode, word_hir::plan_closures)
+}
+
+pub fn plan_with(
+    program: &Program,
+    seeds: &MonoSeeds,
+    mode: PlanMode,
+    closures: impl FnOnce(&Program) -> Result<word_hir::Elaboration, String>,
+) -> Result<MonoPlan, String> {
     let mut resolved = program.clone();
     word_surface::resolve_names_and_defaults(&mut resolved)?;
-    if !resolved.has_generics() {
-        return expand_identity(resolved);
+    let rewrite = resolved.has_generics();
+    if !rewrite && mode == PlanMode::Check {
+        return Ok(MonoPlan {
+            program: expand_identity(resolved)?,
+            reason: Default::default(),
+        });
     }
-    let plans = plan(&resolved)?;
+    let plans = if rewrite {
+        closures(&resolved)?
+    } else {
+        Default::default()
+    };
     let builtins = builtin_os_result_enums();
-    let (mut concrete, origins) = Mono::new(&resolved, &builtins, plans).run()?;
-    if word_surface::program_has_control_exprs(&concrete) {
-        let expansions = expansions(&resolved, &concrete, &origins)?;
-        expand(&mut concrete, expansions)?;
+    let (mut result, origins) = Mono::new(&resolved, &builtins, plans).run(seeds, mode, rewrite)?;
+    if word_surface::program_has_control_exprs(&result.program) {
+        let expansions = expansions(&resolved, &result.program, &origins)?;
+        expand(&mut result.program, expansions)?;
     }
-    Ok(concrete)
+    Ok(result)
 }
 
 pub fn elaborate_templates(program: &Program) -> Result<Program, String> {

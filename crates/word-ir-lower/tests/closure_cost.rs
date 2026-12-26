@@ -76,7 +76,12 @@ struct Release {
 
 fn canonical_ir(mut module: IrModule, names: &[&str], inline: bool, label: &str) -> String {
     println!("word3-ir {label}\n{}word3-end", format_module(&module));
-    let mut order: Vec<_> = names.iter().map(|name| module.fn_index[*name]).collect();
+    assert_eq!(module.entry, Some(module.fn_index["main"]));
+    assert!(module.fn_index.contains_key("probe"));
+    let mut order: Vec<_> = names
+        .iter()
+        .filter_map(|name| module.fn_index.get(*name).copied())
+        .collect();
     if let Some(id) = module.fn_index.get("drop$Tag") {
         order.push(*id);
     }
@@ -123,6 +128,7 @@ fn canonical_ir(mut module: IrModule, names: &[&str], inline: bool, label: &str)
         }
     }
     if inline {
+        assert_eq!(order.len(), 2, "{label}");
         assert_eq!(calls, 0, "{label}");
         assert_eq!(slot_bytes, 0, "{label}");
     }

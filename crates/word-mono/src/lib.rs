@@ -10,5 +10,9 @@ mod walk;
 #[cfg(test)]
 mod tests;
 
-pub use elaborate::{elaborate_program, elaborate_program_with, elaborate_templates};
-pub use mono::monomorphize_program;
+pub use elaborate::{
+    elaborate_program, elaborate_program_with, elaborate_templates, plan, plan_with,
+    public_instances,
+};
+pub use mono::{monomorphize_program, MonoPlan, MonoSeeds, PlanMode};
+pub use word_hir::canonical_key;

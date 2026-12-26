@@ -1581,3 +1581,100 @@ mod native {
         assert_eq!(out.status.code(), Some(55), "{:?}", out.status);
     }
 }
+
+fn checked_plan(
+    target: &str,
+    kind: &str,
+    emit: impl Fn() -> Vec<u8>,
+) -> word_ir::live::RuntimePlan {
+    let (bytes, plan) = word_ir::live::capture(true, &emit);
+    assert_eq!(bytes, emit());
+    let plan = plan.unwrap();
+    crate::size::report(&plan, target, kind, &bytes, None).unwrap();
+    plan
+}
+
+#[test]
+fn arm_and_wasm_minimal_and_println_ledgers() {
+    let minimal = include_str!("../../../bench/word3/reach/minimal.word");
+    let println = include_str!("../../../bench/word3/reach/println.word");
+    for source in [minimal, println] {
+        let module = lower(source);
+        for target in ["linux-arm64", "android-arm64"] {
+            let plan = checked_plan(target, "executable", || {
+                crate::aarch64::compile_ir_to_elf_arm64_bytes(&module).unwrap()
+            });
+            assert_eq!(plan.planned.len(), usize::from(source == println));
+            assert!(!plan.planned.contains("$rt_print_i64"));
+        }
+        for (target, platform) in [
+            ("macos-arm64", ApplePlatform::MacOS),
+            ("ios-arm64", ApplePlatform::IOS),
+        ] {
+            let plan = checked_plan(target, "object", || {
+                crate::macho64::compile_ir_to_macho_arm64_bytes(&module, platform).unwrap()
+            });
+            assert_eq!(plan.planned.len(), 2 * usize::from(source == println));
+            assert!(!plan.planned.contains("$rt_print_i64"));
+        }
+    }
+    let unsupported = CodegenWasm::compile_to_wasm_bytes(&parse(println)).unwrap_err();
+    assert!(unsupported.contains("E_TARGET_UNSUPPORTED"));
+    let plan = checked_plan("wasm32", "wasm_module", || {
+        CodegenWasm::compile_to_wasm_bytes(&parse(minimal)).unwrap()
+    });
+    assert!(plan.planned.is_empty());
+    assert!(!plan.exports.contains("memory"));
+}
+
+#[test]
+fn arm_debug_and_thread_address_ledgers() {
+    let source = "fn work(own n: i64) -> i64 { ret n + 1; }
+        fn main() -> i64 { let t = thread.spawn(work, 41); io.println(\"abc\"); ret thread.join(t); }";
+    let program = parse(source);
+    let module = lower(source);
+    let mut sources = word_ast::SourceMap::new();
+    sources.add_file("test", "threads.word");
+    let debug = word_ir::debug::DebugInfo::new(&program, &sources);
+    let elf = checked_plan("linux-arm64", "executable", || {
+        crate::aarch64::compile_ir_to_elf_arm64_bytes(&module).unwrap()
+    });
+    assert!(elf.planned.contains("$rt_thread_spawn"));
+    assert!(elf.planned.contains("$rt_thread_join"));
+    let plan = checked_plan("macos-arm64", "object", || {
+        crate::compile_ir_with_debug(&module, "macos-arm64", &debug)
+            .unwrap()
+            .into_bytes()
+    });
+    assert!(plan.imports.contains("pthread_create"));
+    assert!(plan.imports.contains("write"));
+}
+
+#[test]
+fn wasm_abi_ledger_tracks_shifted_calls_and_heap() {
+    let module = lower(
+        r#"
+        extern "C" fn labs(x: i64) -> i64;
+        pub extern "C" fn root(x: i64) -> i64 eff { ffi, mem } {
+            let p = mem.alloc(8);
+            mem.free(p, 8);
+            ret labs(x);
+        }
+    "#,
+    );
+    let plan = checked_plan("wasm32", "wasm_module", || {
+        CodegenWasm::compile_ir_to_wasm_bytes(&module).unwrap()
+    });
+    assert!(plan.imports.contains("labs"));
+    assert!(plan.exports.contains("memory"));
+    assert!(plan.exports.contains("root"));
+    assert_eq!(plan.planned.len(), 2);
+    assert!(plan.spans.iter().any(|s| s.owner == "$heap_top"));
+    for global in plan.spans.iter().filter(|s| s.section == "global") {
+        assert!(plan
+            .spans
+            .iter()
+            .flat_map(|s| &s.relocations)
+            .any(|e| e.target == global.owner));
+    }
+}

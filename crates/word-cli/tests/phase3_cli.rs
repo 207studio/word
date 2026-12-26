@@ -603,9 +603,12 @@ fn interpreter_runs_std_programs_with_step_and_leak_limits() {
         .has("live_heap_blocks=1");
     wordc(&app, &["run", "--interp", "leak.word"]).assert(0);
 
-    wordc(&app, &["ir", "main.word"])
+    wordc(&app, &["ir", "main.word", "--no-opt"])
         .assert(0)
         .has("std_raw__roundtrip");
+    let optimized = wordc(&app, &["ir", "main.word"]);
+    optimized.assert(0).has("intrinsic mem_alloc");
+    assert!(!optimized.out.contains("std_raw__roundtrip"));
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -653,8 +656,11 @@ fn linked_executables_keep_their_abi_without_exporting_unused_dependencies() {
         let symbols = String::from_utf8(nm.stdout).unwrap();
         let header = fs::read_to_string(artifact.with_extension("h")).unwrap();
         for listing in [&symbols, &header] {
-            assert!(
-                listing.contains("explicit_boundary") && listing.contains("owner_api"),
+            assert!(listing.contains("explicit_boundary"), "{name}: {listing}");
+            assert_eq!(listing.contains("owner_api"), object, "{name}: {listing}");
+            assert_eq!(
+                listing.contains("std_util__twice"),
+                object,
                 "{name}: {listing}"
             );
             assert_eq!(

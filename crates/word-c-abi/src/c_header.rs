@@ -128,17 +128,64 @@ fn numeric_c_type(ty: &Type) -> Option<&'static str> {
 pub fn generate_c_header(prog: &Program, guard_name: &str) -> String {
     if prog.has_generics() {
         return match word_mono::monomorphize_program(prog) {
-            Ok(mono) => emit_header(&mono, guard_name),
+            Ok(mono) => emit_header(&mono, guard_name, None),
             Err(e) => format!(
                 "#error \"word: cannot generate header: {}\"\n",
                 e.replace(['"', '\\', '\n'], " ")
             ),
         };
     }
-    emit_header(prog, guard_name)
+    emit_header(prog, guard_name, None)
 }
 
-fn emit_header(prog: &Program, guard_name: &str) -> String {
+struct Selection<'a> {
+    expose: &'a BTreeMap<String, String>,
+    abi_types: &'a BTreeSet<String>,
+}
+
+pub fn generate_c_header_for(
+    prog: &Program,
+    guard_name: &str,
+    expose: &BTreeMap<String, String>,
+    abi_types: &BTreeSet<String>,
+) -> String {
+    emit_header(prog, guard_name, Some(Selection { expose, abi_types }))
+}
+
+fn emit_header(prog: &Program, guard_name: &str, selection: Option<Selection<'_>>) -> String {
+    let exposed = |f: &FnDecl| {
+        let symbol = if f.is_extern_c {
+            f.name.rsplit("::").next().unwrap_or(&f.name)
+        } else {
+            &f.name
+        };
+        f.ret_ownership == Ownership::Copy
+            && selection.as_ref().map_or_else(
+                || f.is_pub || f.is_extern_c || f.name == "main",
+                |roots| {
+                    roots
+                        .expose
+                        .get(symbol)
+                        .is_some_and(|key| *key == word_mono::canonical_key(&f.crate_name, &f.name))
+                },
+            )
+    };
+    let abi = |owner: &str, name: &str, is_pub: bool| {
+        selection.as_ref().map_or(is_pub, |roots| {
+            roots
+                .abi_types
+                .contains(&word_mono::canonical_key(owner, name))
+        })
+    };
+    let constant = |c: &ConstDecl| {
+        selection.as_ref().map_or(c.is_pub, |roots| {
+            roots.abi_types.contains(&format!(
+                "const {}",
+                word_mono::canonical_key(&c.crate_name, &c.name)
+            ))
+        })
+    };
+
     let guard = sanitize_guard(guard_name);
     let scalar_enums = build_scalar_enum_map(prog);
     let consts = eval_program_consts(prog, &scalar_enums).unwrap_or_default();
@@ -165,22 +212,22 @@ fn emit_header(prog: &Program, guard_name: &str) -> String {
     let mut needed_enums: BTreeSet<String> = BTreeSet::new();
 
     for s in &prog.structs {
-        if s.is_pub {
+        if abi(&s.crate_name, &s.name, s.is_pub) {
             needed_structs.insert(s.name.clone());
         }
     }
     for e in &prog.enums {
-        if e.is_pub {
+        if abi(&e.crate_name, &e.name, e.is_pub) {
             needed_enums.insert(e.name.clone());
         }
     }
     for c in &prog.consts {
-        if c.is_pub {
+        if constant(c) {
             collect_type_deps(&c.ty, &mut needed_structs, &mut needed_enums);
         }
     }
     for f in &prog.functions {
-        if has_c_prototype(f) {
+        if exposed(f) {
             collect_type_deps(&f.ret_ty, &mut needed_structs, &mut needed_enums);
             for p in &f.params {
                 collect_type_deps(&p.ty, &mut needed_structs, &mut needed_enums);
@@ -256,7 +303,7 @@ fn emit_header(prog: &Program, guard_name: &str) -> String {
     }
 
     // Emit `pub const` declarations AFTER scalar enum typedefs so `pub const C: E = ...` compiles in C11.
-    let pub_consts: Vec<&ConstDecl> = prog.consts.iter().filter(|c| c.is_pub).collect();
+    let pub_consts: Vec<&ConstDecl> = prog.consts.iter().filter(|c| constant(c)).collect();
     if !pub_consts.is_empty() {
         for c in pub_consts {
             emit_const_decl(&mut out, c, &consts);
@@ -307,7 +354,7 @@ fn emit_header(prog: &Program, guard_name: &str) -> String {
 
     // Emit `extern "C"` prototypes for every `pub fn` (and `main` if present).
     for f in &prog.functions {
-        if !has_c_prototype(f) {
+        if !exposed(f) {
             continue;
         }
         let symbol = if f.is_extern_c {
@@ -363,12 +410,6 @@ fn emit_header(prog: &Program, guard_name: &str) -> String {
     out.push_str("#endif\n\n");
     out.push_str(&format!("#endif /* {} */\n", guard));
     out
-}
-
-/// Exported functions callable from C. Projections (`-> view T` / `-> inout T`)
-/// return a borrowed address that no C prototype here can express.
-fn has_c_prototype(f: &FnDecl) -> bool {
-    (f.is_pub || f.is_extern_c || f.name == "main") && f.ret_ownership == Ownership::Copy
 }
 
 fn sanitize_guard(raw: &str) -> String {
@@ -835,6 +876,33 @@ mod tests {
             String::from_utf8_lossy(&cc_out.stderr),
             hdr
         );
+    }
+
+    #[test]
+    fn selected_manifest_keeps_signature_dependencies_and_hides_internal_public_items() {
+        let src =
+            "pub struct Point { x: i64 } pub struct Spare { y: i64 } pub struct Hidden { z: i64 }
+            pub const LIMIT: i64 = 7
+            pub fn exposed(p: Point) -> i64 { ret internal(p.x) }
+            pub fn internal(n: i64) -> i64 { ret n }";
+        let prog = parser::Parser::new(lexer::tokenize(src).unwrap())
+            .parse_program()
+            .unwrap();
+        let header = super::generate_c_header_for(
+            &prog,
+            "probe",
+            &[("exposed".into(), "exposed".into())].into(),
+            &["Spare".into(), "const LIMIT".into()].into(),
+        );
+        for expected in ["exposed(", "Point", "Spare", "LIMIT"] {
+            assert!(header.contains(expected), "{header}");
+        }
+        assert!(
+            !header.contains("internal") && !header.contains("Hidden"),
+            "{header}"
+        );
+        let probe = format!("{header}\nint64_t consume(Point *p) {{ return LIMIT + exposed(p); }}");
+        assert_eq!(cc_syntax_check("selected", &probe), Some(true), "{probe}");
     }
 
     fn header_for(src: &str) -> String {

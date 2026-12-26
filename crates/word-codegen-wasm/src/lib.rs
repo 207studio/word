@@ -1,7 +1,9 @@
 mod abi;
 mod num;
+mod plan;
 mod runtime;
 
+use plan::{Body, Needs, Recorder, Reference};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use word_ast::ast::Program;
@@ -249,21 +251,33 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         }
     }
 
+    let needs = Needs::scan(module);
     let mut data_buf = Vec::new();
-    let mut str_addrs = Vec::with_capacity(module.strings.len());
-    for s in &module.strings {
+    let mut str_addrs = vec![0; module.strings.len()];
+    for &id in &needs.strings {
+        let s = module
+            .strings
+            .get(id as usize)
+            .ok_or_else(|| format!("wasm: invalid StrId({id})"))?;
         let len_i32 = i32::try_from(data_buf.len())
             .map_err(|_| "wasm: .rodata section size overflow".to_string())?;
         let addr = WASM_RODATA_BASE
             .checked_add(len_i32)
             .ok_or_else(|| "wasm: .rodata address overflow".to_string())?;
-        str_addrs.push(addr);
+        str_addrs[id as usize] = addr;
         data_buf.extend_from_slice(s.as_bytes());
         data_buf.push(0);
     }
 
-    let mut externs = module.externs.clone();
-    if module.uses_intrinsic(IntrinsicKind::IoWriteFloat) {
+    let mut externs: Vec<_> = module
+        .externs
+        .iter()
+        .filter(|ext| {
+            needs.imports.contains(ext.name.as_str()) || (needs.writer && ext.name == WORD_WRITE)
+        })
+        .cloned()
+        .collect();
+    if needs.writer {
         let writer = IrExtern {
             name: WORD_WRITE.into(),
             arg_tys: vec![IrType::Ptr, IrType::I32],
@@ -303,23 +317,10 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         }
     }
 
-    let exports_pointer = module
-        .functions
-        .iter()
-        .any(|f| f.is_extern_c && abi::export_has_pointer(f));
-    let used_helpers = runtime::used_helpers(module);
-    let needs_memory = !imports.is_empty()
-        || exports_pointer
-        || !data_buf.is_empty()
-        || !used_helpers.is_empty()
-        || module_uses_memory(module);
-    let needs_slice_ret = module.has_slice_return();
-    let sp_global = if needs_memory { Some(0) } else { None };
-    let ret1_global = if needs_slice_ret {
-        Some(if needs_memory { 1 } else { 0 })
-    } else {
-        None
-    };
+    let used_helpers = needs.helpers;
+    let needs_memory = needs.memory;
+    let sp_global = needs.stack.then_some(0);
+    let ret1_global = needs.ret1.then_some(u32::from(needs.stack));
 
     let heap = if used_helpers.contains_key(&IntrinsicKind::MemAlloc)
         || used_helpers.contains_key(&IntrinsicKind::MemRealloc)
@@ -350,6 +351,7 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         helpers,
     };
 
+    let mut recorder = Recorder::new(module, &externs, &env.helpers);
     let mut compiled_bodies = Vec::with_capacity(module.functions.len());
     for func in &module.functions {
         compiled_bodies.push(compile_func(func, &env)?);
@@ -392,6 +394,7 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
             let (sig, body) = abi::export_wrapper(func, index)?;
             let wrapper = env.imports.len() + fn_type_indices.len();
             fn_type_indices.push(types.intern(sig));
+            recorder.wrapper(name);
             compiled_bodies.push(body);
             exports.push((name, 0x00, wrapper as u32));
         } else if func.name == "main" || func.is_pub {
@@ -415,18 +418,20 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         write_uleb(&mut type_sec, sig.results.len() as u32);
         type_sec.extend_from_slice(&sig.results);
     }
-    emit_section(&mut wasm, 1, &type_sec);
+    recorder.section(&mut wasm, 1, &type_sec);
 
     if !externs.is_empty() {
         let mut imp_sec = Vec::new();
         write_uleb(&mut imp_sec, externs.len() as u32);
         for (ext, tidx) in externs.iter().zip(&import_type_indices) {
+            let start = imp_sec.len();
             write_str(&mut imp_sec, "env");
             write_str(&mut imp_sec, &ext.name);
             imp_sec.push(0x00);
             write_uleb(&mut imp_sec, *tidx);
+            recorder.import(start, imp_sec.len(), &ext.name);
         }
-        emit_section(&mut wasm, 2, &imp_sec);
+        recorder.section(&mut wasm, 2, &imp_sec);
     }
 
     let mut func_sec = Vec::new();
@@ -434,7 +439,7 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     for tidx in &fn_type_indices {
         write_uleb(&mut func_sec, *tidx);
     }
-    emit_section(&mut wasm, 3, &func_sec);
+    recorder.section(&mut wasm, 3, &func_sec);
 
     if needs_memory {
         let total_bytes = match &heap {
@@ -444,9 +449,11 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         let min_pages = total_bytes.div_ceil(65536).max(2) as u32;
         let mut mem_sec = Vec::new();
         write_uleb(&mut mem_sec, 1);
+        let start = mem_sec.len();
         mem_sec.push(0x00);
         write_uleb(&mut mem_sec, min_pages);
-        emit_section(&mut wasm, 5, &mem_sec);
+        recorder.memory(start, mem_sec.len());
+        recorder.section(&mut wasm, 5, &mem_sec);
     }
 
     let global_count = u32::from(sp_global.is_some())
@@ -456,45 +463,53 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         let mut glob_sec = Vec::new();
         write_uleb(&mut glob_sec, global_count);
         if sp_global.is_some() {
+            let start = glob_sec.len();
             glob_sec.push(0x7f);
             glob_sec.push(0x01);
             glob_sec.push(0x41);
             write_sleb(&mut glob_sec, WASM_STACK_TOP as i64);
             glob_sec.push(0x0b);
+            recorder.global(start, glob_sec.len(), "$sp");
         }
         if ret1_global.is_some() {
+            let start = glob_sec.len();
             glob_sec.push(0x7e);
             glob_sec.push(0x01);
             glob_sec.push(0x42);
             write_sleb(&mut glob_sec, 0);
             glob_sec.push(0x0b);
+            recorder.global(start, glob_sec.len(), "$ret1");
         }
         if let Some(h) = &heap {
+            let start = glob_sec.len();
             glob_sec.extend_from_slice(&[0x7f, 0x01, 0x41]);
             write_sleb(&mut glob_sec, i64::from(h.start));
             glob_sec.push(0x0b);
+            recorder.global(start, glob_sec.len(), "$heap_top");
         }
-        emit_section(&mut wasm, 6, &glob_sec);
+        recorder.section(&mut wasm, 6, &glob_sec);
     }
 
     if !exports.is_empty() {
         let mut exp_sec = Vec::new();
         write_uleb(&mut exp_sec, exports.len() as u32);
         for (name, kind, idx) in exports {
+            recorder.export(name, kind, idx);
             write_str(&mut exp_sec, name);
             exp_sec.push(kind);
             write_uleb(&mut exp_sec, idx);
         }
-        emit_section(&mut wasm, 7, &exp_sec);
+        recorder.section(&mut wasm, 7, &exp_sec);
     }
 
     let mut code_sec = Vec::new();
     write_uleb(&mut code_sec, compiled_bodies.len() as u32);
-    for body_bytes in &compiled_bodies {
+    for (i, body_bytes) in compiled_bodies.iter().enumerate() {
         write_uleb(&mut code_sec, body_bytes.len() as u32);
+        recorder.body(env.imports.len() + i, code_sec.len(), body_bytes);
         code_sec.extend_from_slice(body_bytes);
     }
-    emit_section(&mut wasm, 10, &code_sec);
+    recorder.section(&mut wasm, 10, &code_sec);
 
     if !data_buf.is_empty() {
         let mut data_sec = Vec::new();
@@ -504,10 +519,17 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         write_sleb(&mut data_sec, WASM_RODATA_BASE as i64);
         data_sec.push(0x0b);
         write_uleb(&mut data_sec, data_buf.len() as u32);
+        recorder.strings(
+            data_sec.len(),
+            &needs.strings,
+            &env.str_addrs,
+            &module.strings,
+        );
         data_sec.extend_from_slice(&data_buf);
-        emit_section(&mut wasm, 11, &data_sec);
+        recorder.section(&mut wasm, 11, &data_sec);
     }
 
+    recorder.publish();
     Ok(wasm)
 }
 
@@ -529,33 +551,9 @@ impl TypeTable {
     }
 }
 
-fn module_uses_memory(module: &IrModule) -> bool {
-    for func in &module.functions {
-        if func.leaf_const_ret.is_some() {
-            continue;
-        }
-        for bb in &func.blocks {
-            for inst in &bb.insts {
-                if matches!(
-                    inst,
-                    Inst::SlotAddr { .. }
-                        | Inst::Load { .. }
-                        | Inst::Store { .. }
-                        | Inst::MemCopy { .. }
-                        | Inst::MemZero { .. }
-                        | Inst::StrPtr { .. }
-                ) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn compile_func(func: &IrFunc, env: &ModuleEnv) -> Result<Vec<u8>, String> {
+fn compile_func(func: &IrFunc, env: &ModuleEnv) -> Result<Body, String> {
     if let Some(c) = func.leaf_const_ret {
-        let mut out = Vec::with_capacity(12);
+        let mut out = Body::default();
         write_uleb(&mut out, 0);
         out.push(0x42);
         write_sleb(&mut out, c);
@@ -564,7 +562,17 @@ fn compile_func(func: &IrFunc, env: &ModuleEnv) -> Result<Vec<u8>, String> {
     }
 
     let layout = FnLayout::build(func)?;
-    let mut body = Vec::new();
+    let mut body = Body::default();
+    let group_count = u32::from(layout.extra_i64_count > 0) + u32::from(layout.extra_i32_count > 0);
+    write_uleb(&mut body, group_count);
+    if layout.extra_i64_count > 0 {
+        write_uleb(&mut body, layout.extra_i64_count);
+        body.push(0x7e);
+    }
+    if layout.extra_i32_count > 0 {
+        write_uleb(&mut body, layout.extra_i32_count);
+        body.push(0x7f);
+    }
 
     if let Some(fp) = layout.fp_local {
         let sp = env
@@ -627,19 +635,7 @@ fn compile_func(func: &IrFunc, env: &ModuleEnv) -> Result<Vec<u8>, String> {
         body.push(0x0b);
     }
 
-    let mut out = Vec::with_capacity(body.len() + 12);
-    let group_count = u32::from(layout.extra_i64_count > 0) + u32::from(layout.extra_i32_count > 0);
-    write_uleb(&mut out, group_count);
-    if layout.extra_i64_count > 0 {
-        write_uleb(&mut out, layout.extra_i64_count);
-        out.push(0x7e);
-    }
-    if layout.extra_i32_count > 0 {
-        write_uleb(&mut out, layout.extra_i32_count);
-        out.push(0x7f);
-    }
-    out.extend_from_slice(&body);
-    Ok(out)
+    Ok(body)
 }
 
 fn emit_terminator(
@@ -649,7 +645,7 @@ fn emit_terminator(
     pc: u32,
     layout: &FnLayout,
     env: &ModuleEnv,
-    out: &mut Vec<u8>,
+    out: &mut Body,
 ) -> Result<(), String> {
     match &bb.term {
         Terminator::Jump { target, args } => {
@@ -727,7 +723,7 @@ fn emit_return(
     layout: &FnLayout,
     env: &ModuleEnv,
     explicit_ret: bool,
-    out: &mut Vec<u8>,
+    out: &mut Body,
 ) -> Result<(), String> {
     if matches!(func.ret_ty, IrRetTy::Slice) {
         let ret1 = env
@@ -777,7 +773,7 @@ fn value_type(func: &IrFunc, v: ValueId) -> Result<IrType, String> {
 }
 
 fn emit_import(
-    out: &mut Vec<u8>,
+    out: &mut Body,
     layout: &FnLayout,
     index: u32,
     sig: &IrExtern,
@@ -793,8 +789,7 @@ fn emit_import(
     for (&arg, &ty) in args.iter().zip(&sig.arg_tys) {
         abi::push_c_value(out, layout.local(arg)?, ty)?;
     }
-    out.push(0x10);
-    write_uleb(out, index);
+    out.call(index);
     if sig.ret_ty != IrType::Unit {
         abi::emit_from_c(out, sig.ret_ty)?;
         match dst {
@@ -810,7 +805,7 @@ fn emit_inst(
     inst: &Inst,
     layout: &FnLayout,
     env: &ModuleEnv,
-    out: &mut Vec<u8>,
+    out: &mut Body,
 ) -> Result<(), String> {
     match inst {
         Inst::Debug(_) | Inst::SourceLine(_) => {}
@@ -823,6 +818,7 @@ fn emit_inst(
                 .str_addrs
                 .get(str_id.0 as usize)
                 .ok_or_else(|| format!("wasm: invalid StrId({})", str_id.0))?;
+            out.reference(Reference::String(str_id.0));
             emit_i64_const(out, addr as i64);
             emit_local_set(out, layout.local(*dst)?);
         }
@@ -924,7 +920,7 @@ fn emit_inst(
                 MemWidth::U32 | MemWidth::F32 => (0x35, 2),
                 MemWidth::I64 | MemWidth::U64 | MemWidth::F64 => (0x29, 3),
             };
-            out.extend_from_slice(&[opcode, align]);
+            out.memory(&[opcode, align]);
             write_uleb(out, mem_off);
             emit_local_set(out, layout.local(*dst)?);
         }
@@ -950,7 +946,7 @@ fn emit_inst(
                 MemWidth::I32 | MemWidth::U32 | MemWidth::F32 => (0x3e, 2),
                 MemWidth::I64 | MemWidth::U64 | MemWidth::F64 => (0x37, 3),
             };
-            out.extend_from_slice(&[opcode, align]);
+            out.memory(&[opcode, align]);
             write_uleb(out, mem_off);
         }
         Inst::MemCopy { dst, src, size } => {
@@ -984,8 +980,8 @@ fn emit_inst(
             emit_local_get(out, s);
             emit_local_get(out, i);
             out.push(0x6a);
-            out.extend_from_slice(&[0x31, 0x00, 0x00]);
-            out.extend_from_slice(&[0x3c, 0x00, 0x00]);
+            out.memory(&[0x31, 0x00, 0x00]);
+            out.memory(&[0x3c, 0x00, 0x00]);
             emit_local_get(out, i);
             emit_i32_const(out, 1);
             out.push(0x6a);
@@ -1010,8 +1006,8 @@ fn emit_inst(
             emit_local_get(out, s);
             emit_local_get(out, i);
             out.push(0x6a);
-            out.extend_from_slice(&[0x31, 0x00, 0x00]);
-            out.extend_from_slice(&[0x3c, 0x00, 0x00]);
+            out.memory(&[0x31, 0x00, 0x00]);
+            out.memory(&[0x3c, 0x00, 0x00]);
             emit_local_get(out, i);
             emit_br_if(out, 0);
             out.push(0x0b);
@@ -1037,7 +1033,7 @@ fn emit_inst(
             emit_local_get(out, i);
             out.push(0x6a);
             emit_i64_const(out, 0);
-            out.extend_from_slice(&[0x3c, 0x00, 0x00]);
+            out.memory(&[0x3c, 0x00, 0x00]);
             emit_local_get(out, i);
             emit_i32_const(out, 1);
             out.push(0x6a);
@@ -1060,8 +1056,7 @@ fn emit_inst(
             for &arg in args {
                 emit_local_get(out, layout.local(arg)?);
             }
-            out.push(0x10);
-            write_uleb(out, env.func_index(callee.0)?);
+            out.call(env.func_index(callee.0)?);
             if let Some(d) = dst {
                 emit_local_set(out, layout.local(*d)?);
             } else {
@@ -1112,8 +1107,7 @@ fn emit_inst(
             for &arg in args {
                 emit_local_get(out, layout.local(arg)?);
             }
-            out.push(0x10);
-            write_uleb(out, index);
+            out.call(index);
             match dst {
                 Some(d) => emit_local_set(out, layout.local(*d)?),
                 None => out.push(0x1a),
@@ -1139,12 +1133,14 @@ fn emit_local_tee(out: &mut Vec<u8>, idx: u32) {
     write_uleb(out, idx);
 }
 
-fn emit_global_get(out: &mut Vec<u8>, idx: u32) {
+fn emit_global_get(out: &mut Body, idx: u32) {
+    out.reference(Reference::Global(idx));
     out.push(0x23);
     write_uleb(out, idx);
 }
 
-fn emit_global_set(out: &mut Vec<u8>, idx: u32) {
+fn emit_global_set(out: &mut Body, idx: u32) {
+    out.reference(Reference::Global(idx));
     out.push(0x24);
     write_uleb(out, idx);
 }
@@ -1167,12 +1163,6 @@ fn emit_br(out: &mut Vec<u8>, depth: u32) {
 fn emit_br_if(out: &mut Vec<u8>, depth: u32) {
     out.push(0x0d);
     write_uleb(out, depth);
-}
-
-fn emit_section(out: &mut Vec<u8>, id: u8, data: &[u8]) {
-    out.push(id);
-    write_uleb(out, data.len() as u32);
-    out.extend_from_slice(data);
 }
 
 fn write_str(out: &mut Vec<u8>, s: &str) {

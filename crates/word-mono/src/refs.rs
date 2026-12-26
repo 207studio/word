@@ -3,17 +3,25 @@ use word_ast::ast::{
 };
 
 #[derive(Default)]
-pub(crate) struct Refs {
+pub(crate) struct Refs<'a> {
+    pub runtime: Option<&'a word_ast::Program>,
+    pub constants: Vec<String>,
+    pub threads: Vec<String>,
+    pub literals: Vec<String>,
     pub types: Vec<String>,
     pub fns: Vec<String>,
     pub closure: Option<word_ast::Span>,
 }
 
-impl Refs {
+impl Refs<'_> {
     pub(crate) fn ty(&mut self, ty: &Type) {
         match ty {
             Type::Struct(n) | Type::Enum(n) => self.types.push(n.clone()),
-            Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => self.ty(e),
+            Type::NamedArray(e, n) => {
+                self.constants.push(n.clone());
+                self.ty(e);
+            }
+            Type::Array(e, _) | Type::Slice(e) => self.ty(e),
             _ => {}
         }
     }
@@ -33,10 +41,10 @@ impl Refs {
             | ExprKind::RefSubject(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
-            | ExprKind::Str(_)
             | ExprKind::Unit
-            | ExprKind::Var(_)
             | ExprKind::NewResource { .. } => {}
+            ExprKind::Str(value) => self.literals.push(value.clone()),
+            ExprKind::Var(name) => self.constants.push(name.clone()),
             ExprKind::BinOp(_, _, _) => {
                 let mut stack = vec![e];
                 while let Some(cur) = stack.pop() {
@@ -52,10 +60,13 @@ impl Refs {
                 self.expr(l);
                 self.expr(r);
             }
-            ExprKind::UnOp(_, x)
-            | ExprKind::ArrayRepeat(x, _)
-            | ExprKind::ArrayRepeatConst(x, _)
-            | ExprKind::FieldAccess(x, _) => self.expr(x),
+            ExprKind::UnOp(_, x) | ExprKind::ArrayRepeat(x, _) | ExprKind::FieldAccess(x, _) => {
+                self.expr(x)
+            }
+            ExprKind::ArrayRepeatConst(x, name) => {
+                self.constants.push(name.clone());
+                self.expr(x);
+            }
             ExprKind::Cast(x, ty) => {
                 self.ty(ty);
                 self.expr(x);
@@ -66,6 +77,17 @@ impl Refs {
                 args,
                 type_args,
             } => {
+                if self.runtime.is_some_and(|p| {
+                    callee == "assert"
+                        || p.functions.iter().any(|f| f.is_lemma && f.name == *callee)
+                }) {
+                    return;
+                }
+                if callee == "thread.spawn" {
+                    if let Some(ExprKind::Var(name)) = args.first().map(|x| &x.kind) {
+                        self.threads.push(name.clone());
+                    }
+                }
                 self.fns.push(callee.clone());
                 type_args.iter().for_each(|t| self.ty(t));
                 args.iter().for_each(|x| self.expr(x));
@@ -111,11 +133,11 @@ impl Refs {
 
     pub(crate) fn struct_decl(&mut self, s: &StructDecl) {
         s.fields.iter().for_each(|(_, t)| self.ty(t));
-        s.defaults
-            .iter()
-            .chain(&s.field_ranges)
-            .flatten()
-            .for_each(|d| self.expr(d));
+        s.defaults.iter().flatten().for_each(|d| self.expr(d));
+        if self.runtime.is_some() {
+            return;
+        }
+        s.field_ranges.iter().flatten().for_each(|d| self.expr(d));
         s.models.iter().for_each(|m| {
             self.ty(&m.ty);
             self.expr(&m.expr);
@@ -126,7 +148,9 @@ impl Refs {
     pub(crate) fn params(&mut self, params: &[Param]) {
         for p in params {
             self.ty(&p.ty);
-            p.refinement.iter().for_each(|r| self.expr(r));
+            if self.runtime.is_none() {
+                p.refinement.iter().for_each(|r| self.expr(r));
+            }
         }
     }
 
@@ -141,6 +165,9 @@ impl Refs {
         for s in stmts {
             match &s.kind {
                 StmtKind::GhostLet { ty, value, .. } => {
+                    if self.runtime.is_some() {
+                        continue;
+                    }
                     self.ty(ty);
                     self.expr(value);
                 }
@@ -151,7 +178,9 @@ impl Refs {
                     ..
                 } => {
                     self.ty(ty);
-                    refinement.iter().for_each(|r| self.expr(r));
+                    if self.runtime.is_none() {
+                        refinement.iter().for_each(|r| self.expr(r));
+                    }
                     self.expr(value);
                 }
                 StmtKind::LetMatch {
@@ -162,7 +191,9 @@ impl Refs {
                     ..
                 } => {
                     self.ty(ty);
-                    refinement.iter().for_each(|r| self.expr(r));
+                    if self.runtime.is_none() {
+                        refinement.iter().for_each(|r| self.expr(r));
+                    }
                     self.expr(scrutinee);
                     self.arms(arms);
                 }
@@ -196,8 +227,12 @@ impl Refs {
                 } => {
                     self.stmts(test_prefix);
                     self.expr(cond);
-                    invariants.iter().for_each(|i| self.expr(i));
-                    decreases.iter().for_each(|d| self.expr(d));
+                    if self.runtime.is_none() {
+                        invariants.iter().for_each(|i| self.expr(i));
+                    }
+                    if self.runtime.is_none() {
+                        decreases.iter().for_each(|d| self.expr(d));
+                    }
                     self.stmts(body);
                 }
                 StmtKind::Break
@@ -211,10 +246,12 @@ impl Refs {
     pub(crate) fn function(&mut self, f: &FnDecl) {
         self.params(&f.params);
         self.ty(&f.ret_ty);
-        f.ret_refinement.iter().for_each(|r| self.expr(r));
-        f.requires.iter().for_each(|r| self.expr(r));
-        f.ensures.iter().for_each(|r| self.expr(r));
-        f.decreases.iter().for_each(|r| self.expr(r));
+        if self.runtime.is_none() {
+            f.ret_refinement.iter().for_each(|r| self.expr(r));
+            f.requires.iter().for_each(|r| self.expr(r));
+            f.ensures.iter().for_each(|r| self.expr(r));
+            f.decreases.iter().for_each(|r| self.expr(r));
+        }
         self.stmts(&f.body);
     }
 

@@ -66,8 +66,7 @@ fn publish_verified(out: &str, content: &str, target: &str) -> Result<Trust, sin
             std_dir: None,
             use_cache: false,
             jobs: crate::ws::default_jobs(),
-            link: false,
-            export_pub: false,
+            artifact: crate::pipeline::ArtifactKind::CheckOnly,
         },
         Some(content),
     )?;
