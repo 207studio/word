@@ -1,15 +1,16 @@
 use crate::borrow;
 use crate::cap::fn_canonical_key;
 use crate::old::{bind_old, rewrite_old};
+use crate::prov;
 use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::field_path;
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 use word_smt::LinExpr;
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn check_no_leaks(
         &mut self,
         f: &FnDecl,
@@ -88,11 +89,7 @@ impl<'a> Verifier<'a> {
         if self.can_verify_generic_modular(f) {
             return false;
         }
-        let generic = Program {
-            functions: vec![f.clone()],
-            ..Program::default()
-        }
-        .has_generics();
+        let generic = f.has_generics();
         if generic {
             self.emit_fn_diag(
                 f,
@@ -190,7 +187,8 @@ impl<'a> Verifier<'a> {
             .cloned();
         // Dependents see only the signature of a non-generic item, so foreign effects under a
         // sealed name would be hidden along with the crate's own.
-        let foreign = if f.mono_origin.is_some() || self.items.generics.instances.contains_key(&key)
+        let foreign = if (self.instance_drop.is_some() || f.mono_origin.is_some())
+            || self.items.generics.instances.contains_key(&key)
         {
             None
         } else {
@@ -227,11 +225,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn ensure_placed(&mut self) {
-        self.ensure_param_writes();
-        if self.placed.is_some() {
-            return;
-        }
+    pub(crate) fn place_bodies(&self) -> borrow::Placed {
         let root = self.cap_policy.crate_name.as_str();
         let stub = |f: &FnDecl| {
             f.is_extern_c
@@ -250,31 +244,25 @@ impl<'a> Verifier<'a> {
             drops.insert(u.key.clone(), key.clone());
             bodies.insert(key, (&u.function, true));
         }
-        let placed = borrow::place_all(
+        borrow::place_all(
             borrow::Context {
                 table: &self.types,
                 frees: &self.fn_frees_params,
                 returns: &self.fn_returns_params,
                 explicit: &self.fn_explicit_frees,
-                placements: &BTreeMap::new(),
+                placements: &prov::Placements::new(),
                 drops: &drops,
                 track: bodies
                     .values()
                     .any(|(f, _)| f.effects.iter().any(|e| e == "raw_mem")),
             },
             &bodies,
-        );
-        self.placed = Some(placed);
+        )
     }
 
     pub(crate) fn report_borrows(&mut self, f: &FnDecl) {
-        self.ensure_placed();
         let key = fn_canonical_key(f);
-        let known = self
-            .placed
-            .as_ref()
-            .and_then(|p| p.reports.get(&key))
-            .cloned();
+        let known = self.placed.reports.get(&key).cloned();
         let report = known.unwrap_or_default();
         self.untracked = report.untracked;
         for (span, message) in report.diags {

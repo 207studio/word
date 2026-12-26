@@ -202,13 +202,12 @@ impl<'a> FnLowerCtx<'a> {
             .get(callee)
             .ok_or_else(|| format!("lower: unknown function '{}'", callee))?;
         let decl = self
-            .mod_ctx
-            .callee(self.types, call)
-            .cloned()
+            .types
+            .callee(call)
             .ok_or_else(|| format!("lower: missing signature for function '{}'", callee))?;
         let ir_args = self.lower_args(callee, &decl.params, args, decl.is_extern_c)?;
 
-        let (dst, dst_len) = match fn_ret_ty(&self.mod_ctx.layouts, &decl)? {
+        let (dst, dst_len) = match fn_ret_ty(&self.mod_ctx.layouts, decl)? {
             IrRetTy::Unit | IrRetTy::SRet(_) => (None, None),
             IrRetTy::Scalar(ir_ty) => (Some(self.alloc_val(ir_ty)), None),
             IrRetTy::Slice => (
@@ -216,6 +215,12 @@ impl<'a> FnLowerCtx<'a> {
                 Some(self.alloc_val(IrType::I64)),
             ),
         };
+        if self.mod_ctx.track_lines && call.span.line != 0 {
+            self.emit(Inst::SourceLine(word_ir::debug::SourceLocation {
+                file_id: call.span.file_id,
+                line: u32::try_from(call.span.line).map_err(|_| "source line overflow")?,
+            }));
+        }
         self.emit(Inst::Call {
             dst,
             dst_len,
@@ -232,9 +237,8 @@ impl<'a> FnLowerCtx<'a> {
             return Err("lower: internal: an extern call is not a call".to_string());
         };
         let decl = self
-            .mod_ctx
-            .extern_callee(self.types, call)
-            .cloned()
+            .types
+            .extern_callee(call)
             .ok_or_else(|| format!("lower: unknown extern function '{}'", callee))?;
         if !(decl.ret_ty == Type::Unit || is_c_scalar(&decl.ret_ty))
             || self.mod_ctx.layouts.is_aggregate_type(&decl.ret_ty)

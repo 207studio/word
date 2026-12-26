@@ -4,6 +4,7 @@ use word_ast::ast::*;
 /// Statistics returned by [`eliminate_dead_code`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DceStats {
+    pub contract_only: BTreeSet<String>,
     pub functions_before: usize,
     pub functions_after: usize,
     pub functions_removed: usize,
@@ -40,10 +41,12 @@ enum WorkItem {
     TypeAlias(String),
     Drop(String),
     Iface(String),
+    Impl(usize),
 }
 
 pub(crate) struct Live {
     fns: BTreeSet<String>,
+    contract_only: BTreeSet<String>,
     structs: BTreeSet<String>,
     enums: BTreeSet<String>,
     consts: BTreeSet<String>,
@@ -81,7 +84,7 @@ pub fn eliminate_dead_code(prog: &mut Program, roots: &[&str]) -> DceStats {
     let live = reachable(prog, &all_roots);
     retain_live(prog, &live);
 
-    let functions_after = prog.functions.len();
+    let functions_after = prog.functions.len() - live.contract_only.len();
     let structs_after = prog.structs.len();
     let enums_after = prog.enums.len();
     let consts_after = prog.consts.len();
@@ -91,6 +94,7 @@ pub fn eliminate_dead_code(prog: &mut Program, roots: &[&str]) -> DceStats {
     let extern_fns_after = prog.extern_fns.len();
 
     DceStats {
+        contract_only: live.contract_only,
         functions_before,
         functions_after,
         functions_removed: functions_before - functions_after,
@@ -127,15 +131,10 @@ pub(crate) fn retain_live(prog: &mut Program, live: &Live) {
     prog.type_aliases
         .retain(|ta| live.aliases.contains(&ta.name));
     prog.ifaces.retain(|i| live.ifaces.contains(&i.name));
-    let mut idx = 0usize;
-    prog.iface_impls.retain(|imp| {
-        let keep = live.iface_impls.contains(&idx)
-            || (!imp.method_fns.is_empty()
-                && imp
-                    .method_fns
-                    .iter()
-                    .any(|(_, fn_name)| live.fns.contains(fn_name)));
-        idx += 1;
+    let mut index = 0;
+    prog.iface_impls.retain(|_| {
+        let keep = live.iface_impls.contains(&index);
+        index += 1;
         keep
     });
     prog.drops
@@ -178,7 +177,11 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
         iface_index.entry(iface.name.clone()).or_default().push(i);
     }
     let mut iface_impl_index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut method_impls: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, imp) in prog.iface_impls.iter().enumerate() {
+        for (_, method) in &imp.method_fns {
+            method_impls.entry(method).or_default().push(i);
+        }
         iface_impl_index
             .entry(imp.iface_name.clone())
             .or_default()
@@ -254,9 +257,24 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
     }
 
     let mut seen_impls = BTreeSet::new();
-    while let Some(item) = state.queue.pop_front() {
+    let mut declarations = BTreeSet::new();
+    let mut contracts = VecDeque::new();
+    let mut contract_only = BTreeSet::new();
+    let mut checking_contracts = false;
+    while let Some(item) = state.queue.pop_front().or_else(|| {
+        checking_contracts = true;
+        contracts.pop_front()
+    }) {
         match item {
-            WorkItem::Fn(name) => state.visit_fn_item(prog, name),
+            WorkItem::Fn(name) => {
+                if checking_contracts && fn_index.contains_key(&name) {
+                    contract_only.insert(name.clone());
+                }
+                if let Some(owners) = method_impls.get(name.as_str()) {
+                    contracts.extend(owners.iter().copied().map(WorkItem::Impl));
+                }
+                state.visit_fn_item(prog, name);
+            }
             WorkItem::Struct(name) => {
                 if let Some(indices) = struct_index.get(&name) {
                     let empty = BTreeSet::new();
@@ -332,26 +350,42 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                 }
             }
             WorkItem::Iface(name) => {
-                state.visit_iface_item(
-                    prog,
-                    name,
-                    &iface_index,
-                    &iface_impl_index,
-                    &mut seen_impls,
-                );
+                if declarations.insert(name.clone()) {
+                    state.visit_iface_decl(prog, &name, &iface_index);
+                }
+                let short = name.rsplit("::").next().unwrap_or(&name);
+                let short = short.rsplit_once("__").map_or(short, |(_, t)| t);
+                for key in [name.as_str(), short] {
+                    if let Some(indices) = iface_impl_index.get(key) {
+                        state
+                            .queue
+                            .extend(indices.iter().copied().map(WorkItem::Impl));
+                    }
+                }
+            }
+            WorkItem::Impl(idx) => {
+                if !seen_impls.insert(idx) {
+                    continue;
+                }
+                let imp = &prog.iface_impls[idx];
+                if declarations.insert(imp.iface_name.clone()) {
+                    state.visit_iface_decl(prog, &imp.iface_name, &iface_index);
+                }
+                state.visit_impl(imp);
             }
         }
     }
 
     Live {
         fns: state.live_fns,
+        contract_only,
         structs: state.live_structs,
         enums: state.live_enums,
         consts: state.live_consts,
         resources: state.live_resources,
         aliases: state.live_aliases,
         externs: state.live_externs,
-        ifaces: state.live_ifaces,
+        ifaces: declarations,
         iface_impls: seen_impls,
     }
 }
@@ -778,15 +812,13 @@ impl<'a> DceState<'a> {
         }
     }
 
-    fn visit_iface_item(
+    fn visit_iface_decl(
         &mut self,
         prog: &Program,
-        name: String,
+        name: &str,
         iface_index: &BTreeMap<String, Vec<usize>>,
-        iface_impl_index: &BTreeMap<String, Vec<usize>>,
-        seen_impls: &mut BTreeSet<usize>,
     ) {
-        if let Some(indices) = iface_index.get(&name) {
+        if let Some(indices) = iface_index.get(name) {
             for &idx in indices {
                 let iface = &prog.ifaces[idx];
                 self.current_crate = iface.crate_name.clone();
@@ -822,34 +854,26 @@ impl<'a> DceState<'a> {
                 }
             }
         }
-        let short = name.rsplit("::").next().unwrap_or(&name);
-        let short = short.rsplit_once("__").map_or(short, |(_, t)| t);
-        for key in [name.as_str(), short] {
-            if let Some(indices) = iface_impl_index.get(key) {
-                for &idx in indices {
-                    if !seen_impls.insert(idx) {
-                        continue;
-                    }
-                    let imp = &prog.iface_impls[idx];
-                    self.visit_type(&imp.target_ty);
-                    for a in &imp.iface_args {
-                        self.visit_type(a);
-                    }
-                    for (_, bs) in &imp.type_bounds {
-                        for b in bs {
-                            if b.iface != "Copy" {
-                                self.mark_iface(&b.iface);
-                            }
-                            for a in &b.args {
-                                self.visit_type(a);
-                            }
-                        }
-                    }
-                    for (_, fname) in &imp.method_fns {
-                        self.mark_fn(fname);
-                    }
+    }
+
+    fn visit_impl(&mut self, imp: &IfaceImplDecl) {
+        self.current_crate = imp.crate_name.clone();
+        self.visit_type(&imp.target_ty);
+        for arg in &imp.iface_args {
+            self.visit_type(arg);
+        }
+        for (_, bounds) in &imp.type_bounds {
+            for bound in bounds {
+                if bound.iface != "Copy" {
+                    self.mark_iface(&bound.iface);
+                }
+                for arg in &bound.args {
+                    self.visit_type(arg);
                 }
             }
+        }
+        for (_, method) in &imp.method_fns {
+            self.mark_fn(method);
         }
     }
 }

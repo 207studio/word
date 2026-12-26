@@ -2,15 +2,15 @@ use crate::borrow;
 use crate::cap::fn_canonical_key;
 use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::HashMap;
 use std::rc::Rc;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
-impl<'a> Verifier<'a> {
-    pub(crate) fn verify_fn(&mut self, f: &FnDecl) -> (usize, usize, usize) {
-        self.ensure_consts_evaluated();
+impl<'a> UnitCx<'_, 'a> {
+    pub(crate) fn verify_fn(&mut self, unit: crate::unit::UnitId) -> (usize, usize, usize) {
+        let f = unit.declaration(self.frozen);
         self.defaults.clear();
         self.unmodeled_assumption = false;
 
@@ -28,7 +28,7 @@ impl<'a> Verifier<'a> {
             return (0, 0, 0);
         }
         let body = crate::shadow::rename_shadowed(f);
-        self.enter_hir(f, &body);
+        self.enter_hir(unit, &body);
         st.array_escapes = Some(Rc::new(self.array_escapes(f, &body)));
         self.report_undefined_names(f);
         self.report_seal_purity(f);
@@ -251,8 +251,6 @@ impl<'a> Verifier<'a> {
             }
         }
 
-        self.leave_hir();
-
         (
             st.proven_obligations,
             st.eliminated_bounds_checks,
@@ -333,7 +331,7 @@ impl<'a> Verifier<'a> {
                 value,
             } => {
                 let resolved_ty = self.resolve_type(ty, &f.name, &f.crate_name, &stmt.span);
-                let typed = self.view.binding_ty(stmt).cloned();
+                let typed = self.facts.binding_ty(stmt).cloned();
                 let _ = self.bind_let_value(
                     f,
                     name,

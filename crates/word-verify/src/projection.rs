@@ -3,7 +3,7 @@ use word_ast::ast::*;
 use crate::items::{child_blocks, for_each_stmt_expr};
 use crate::own::{children, overlaps, place_path, PLACE};
 use crate::summary::{field_path, field_root};
-use crate::Verifier;
+use crate::UnitCx;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Allow {
@@ -33,7 +33,7 @@ fn variables(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
     !matches!(e.kind, ExprKind::Call { .. }) && children(e).into_iter().all(|c| variables(c, out))
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn projection_kind(&self, f: &FnDecl, e: &Expr) -> Option<Ownership> {
         let ExprKind::Call { callee, .. } = &e.kind else {
             return None;
@@ -291,7 +291,13 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn check_projection_source(&self, f: &FnDecl, e: &Expr, inout: bool) -> Result<(), String> {
+    fn check_projection_source(
+        &self,
+        f: &FnDecl,
+        e: &Expr,
+        ret_ty: &Type,
+        inout: bool,
+    ) -> Result<(), String> {
         let root_ok = |name: &str| {
             f.params.iter().any(|p| {
                 p.name == name
@@ -308,7 +314,7 @@ impl<'a> Verifier<'a> {
             if callee == PLACE {
                 let mut places = Vec::new();
                 let pure = args.first().is_some_and(|a| variables(a, &mut places));
-                if type_args.first() != Some(&f.ret_ty) {
+                if type_args.first() != Some(ret_ty) {
                     return rejected("does not have the declared borrowed type");
                 }
                 if !pure
@@ -327,7 +333,7 @@ impl<'a> Verifier<'a> {
             {
                 return rejected("does not return a borrow of the required kind");
             }
-            if sig.ret_ty != f.ret_ty {
+            if &sig.ret_ty != ret_ty {
                 return rejected("does not have the declared borrowed type");
             }
             let mut roots = 0usize;
@@ -368,7 +374,7 @@ impl<'a> Verifier<'a> {
                 Some(Type::Struct(_))
             );
         if through_slice
-            || self.resolve_field_chain_type(&param.ty, &fields).as_ref() != Some(&f.ret_ty)
+            || self.resolve_field_chain_type(&param.ty, &fields).as_ref() != Some(ret_ty)
         {
             return rejected("is not a field with the declared borrowed type");
         }
@@ -380,11 +386,7 @@ impl<'a> Verifier<'a> {
         let Some(ret_ty) = ret_ty else {
             return Err(format!("`{}` is not a borrow", e.to_source()));
         };
-        let probe = FnDecl {
-            ret_ty,
-            ..f.clone()
-        };
-        self.check_projection_source(&probe, e, inout)
+        self.check_projection_source(f, e, &ret_ty, inout)
     }
 
     fn check_definition(&self, f: &FnDecl, stmts: &[Stmt], out: &mut Vec<Finding>) {
@@ -433,9 +435,12 @@ impl<'a> Verifier<'a> {
             }
             for_each_stmt_expr(s, &mut |e| self.check_projection_mutation(f, e, out));
             if let StmtKind::Return(e) = &s.kind {
-                if let Err(why) =
-                    self.check_projection_source(f, e, f.ret_ownership == Ownership::Inout)
-                {
+                if let Err(why) = self.check_projection_source(
+                    f,
+                    e,
+                    &f.ret_ty,
+                    f.ret_ownership == Ownership::Inout,
+                ) {
                     escape(out, s.span, why);
                 }
             }

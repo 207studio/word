@@ -1,4 +1,5 @@
 use word_ast::ast::*;
+use word_ast::ExpansionRole::{self, *};
 
 use crate::copy::{copy_block, copy_expr};
 
@@ -511,13 +512,19 @@ fn conjuncts(e: Expr) -> Vec<Expr> {
     out
 }
 
-fn guard_breaks(stmts: Vec<Stmt>, broke: &str, budget: usize) -> Option<Vec<Stmt>> {
+fn guard_breaks(
+    stmts: Vec<Stmt>,
+    broke: &str,
+    budget: usize,
+    rewrites: &mut impl FnMut(Span, ExpansionRole),
+) -> Option<Vec<Stmt>> {
     let mut segments = vec![Vec::new()];
     let mut stmts = stmts.into_iter().peekable();
     while let Some(mut s) = stmts.next() {
         let mut splits = false;
         match &mut s.kind {
             StmtKind::Break => {
+                rewrites(s.span, ForBreakAssign);
                 segments.last_mut()?.push(assign(
                     broke,
                     expr(ExprKind::Bool(true), s.span),
@@ -532,7 +539,7 @@ fn guard_breaks(stmts: Vec<Stmt>, broke: &str, budget: usize) -> Option<Vec<Stmt
             } => {
                 for branch in [then_body, else_body] {
                     if find_breaks(branch).any {
-                        *branch = guard_breaks(std::mem::take(branch), broke, budget)?;
+                        *branch = guard_breaks(std::mem::take(branch), broke, budget, rewrites)?;
                         splits = true;
                     }
                 }
@@ -540,7 +547,8 @@ fn guard_breaks(stmts: Vec<Stmt>, broke: &str, budget: usize) -> Option<Vec<Stmt
             StmtKind::Match { arms, .. } => {
                 for arm in arms {
                     if find_breaks(&arm.body).any {
-                        arm.body = guard_breaks(std::mem::take(&mut arm.body), broke, budget)?;
+                        arm.body =
+                            guard_breaks(std::mem::take(&mut arm.body), broke, budget, rewrites)?;
                         splits = true;
                     }
                 }
@@ -558,6 +566,7 @@ fn guard_breaks(stmts: Vec<Stmt>, broke: &str, budget: usize) -> Option<Vec<Stmt
     let mut tail = segments.pop()?;
     while let Some(mut segment) = segments.pop() {
         let span = tail[0].span;
+        rewrites(span, ForBreakGuard);
         segment.push(when(not(var(broke, span), span), tail, span));
         tail = segment;
     }
@@ -615,18 +624,29 @@ fn one_shot(
     ]
 }
 
-pub(crate) fn lower(mut f: ForLoop) -> Vec<Stmt> {
+pub(crate) fn lower(
+    mut f: ForLoop,
+    mut tracking: Option<&mut crate::origins::Tracking>,
+) -> Vec<Stmt> {
+    let tracked = tracking.is_some();
+    let mut generated = |role| {
+        if let Some(t) = &mut tracking {
+            t.generate(role);
+        }
+    };
     let span = f.span;
     let [lo, hi, broke] = ["lo", "hi", "broke"].map(|part| format!("__for_{}_{}", part, f.id));
     let at = f.var.clone();
     let [lo_ref, hi_ref, at_ref] = [&lo, &hi, &at].map(|name| var(name, span));
     let compare = |op, l: &Expr, r: &Expr| bin(op, l.clone(), r.clone(), span);
 
+    let mut rewrites = Vec::new();
     let mut user_invariants = std::mem::take(&mut f.invariants);
     let mut invariants = vec![
         compare(BinOp::Ge, &at_ref, &lo_ref),
         compare(BinOp::Le, &at_ref, &hi_ref),
     ];
+    generated(ForBinding);
     let mut prelude = vec![bind(&at, Type::I64, lo_ref.clone(), f.var_span)];
     let mut body = std::mem::take(&mut f.body);
     separate_shadows(&mut body, &at, f.var_span);
@@ -638,6 +658,7 @@ pub(crate) fn lower(mut f: ForLoop) -> Vec<Stmt> {
         let mut exit = compare(BinOp::Ge, &at_ref, &hi_ref);
         let breaks = find_breaks(&body);
         if breaks.any {
+            generated(ForBreakFlag);
             prelude.insert(
                 0,
                 bind(&broke, Type::Bool, expr(ExprKind::Bool(false), span), span),
@@ -648,9 +669,23 @@ pub(crate) fn lower(mut f: ForLoop) -> Vec<Stmt> {
             let guarded = if breaks.in_value {
                 None
             } else {
-                guard_breaks(copy_block(&body), &broke, budget).filter(|b| height(b) <= budget)
+                guard_breaks(copy_block(&body), &broke, budget, &mut |span, role| {
+                    if tracked {
+                        rewrites.push((span, role));
+                    }
+                })
+                .filter(|b| height(b) <= budget)
             };
             body = guarded.unwrap_or_else(|| {
+                rewrites.clear();
+                generated(ForPeelFlag);
+                generated(ForPeelBinding);
+                generated(ForPeelLoop);
+                generated(ForPeelReset);
+                if saved.is_some() {
+                    generated(ForPeelRestore);
+                }
+                generated(ForPeelFinish);
                 one_shot(
                     body,
                     &user_invariants,
@@ -661,6 +696,8 @@ pub(crate) fn lower(mut f: ForLoop) -> Vec<Stmt> {
                 )
             });
         }
+        generated(ForExitGuard);
+        generated(ForExitBreak);
         test = Some(when(
             exit,
             vec![Stmt {
@@ -674,10 +711,13 @@ pub(crate) fn lower(mut f: ForLoop) -> Vec<Stmt> {
         (BinOp::Lt, compare(BinOp::Lt, &at_ref, &hi_ref))
     };
     if let Some(saved) = &saved {
+        generated(ForSave);
+        generated(ForRestore);
         body.insert(0, bind(saved, Type::I64, at_ref.clone(), f.var_span));
         body.push(assign(&at, var(saved, span), span));
     }
     body.extend(test);
+    generated(ForIncrement);
     body.push(assign(
         &at,
         bin(BinOp::Add, at_ref.clone(), int(1, span), span),
@@ -685,6 +725,7 @@ pub(crate) fn lower(mut f: ForLoop) -> Vec<Stmt> {
     ));
     invariants.append(&mut user_invariants);
     let enter = compare(enter, &lo_ref, &hi_ref);
+    generated(ExpansionRole::ForLoop);
     prelude.push(Stmt {
         kind: StmtKind::While {
             cond,
@@ -695,6 +736,14 @@ pub(crate) fn lower(mut f: ForLoop) -> Vec<Stmt> {
         span,
     });
 
+    generated(ForLowerBound);
+    generated(ForUpperBound);
+    generated(ForGuard);
+    if let Some(t) = tracking {
+        for (span, role) in rewrites {
+            t.rewrite(span, role);
+        }
+    }
     vec![
         bind(&lo, Type::I64, f.lo, span),
         bind(&hi, Type::I64, f.hi, span),

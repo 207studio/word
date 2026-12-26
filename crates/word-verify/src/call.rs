@@ -1,7 +1,7 @@
 use crate::hir_view::Callee;
 use crate::intrinsics::CallArgs;
 use crate::state::{ExprInfo, VerifyState};
-use crate::Verifier;
+use crate::UnitCx;
 use word_ast::ast::*;
 use word_smt::LinExpr;
 
@@ -17,7 +17,7 @@ pub(crate) struct CallCx<'a> {
     pub(crate) target: &'a Callee,
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     #[inline(never)]
     pub(crate) fn verify_call(
         &mut self,

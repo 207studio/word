@@ -9,8 +9,8 @@ use crate::link::{
     host_target, link_object, linked_target_program, take_std_flag, LinkError, TempDir, LINK_HINT,
 };
 use crate::load;
-use crate::pipeline::Lowerable;
-use crate::ws::{compile_target_bytes, default_jobs, verify_workspace_crates};
+use crate::pipeline::CheckedUnit;
+use crate::ws::{compile_module_bytes, default_jobs, lower_unit, verify_workspace_crates};
 
 pub const DEFAULT_STEP_LIMIT: u64 = 500_000_000;
 
@@ -30,7 +30,7 @@ pub fn exit_code_of(status: process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
-pub fn interpret(unit: Lowerable<'_>, steps: u64, leak_check: bool, agent_fmt: bool) -> ! {
+pub fn interpret(unit: &CheckedUnit, steps: u64, leak_check: bool, agent_fmt: bool) -> ! {
     let module = match unit.to_ir(
         word_ir_lower::LowerOptions {
             keep_pub_exports: false,
@@ -216,18 +216,18 @@ pub fn cmd_ws_run(args: &[String]) {
         process::exit(summary.failure_exit_code());
     }
 
-    let program = match linked_target_program(&ws, &bin, target, false) {
+    let unit = match linked_target_program(&ws, &bin, target, false) {
         Ok((p, _)) => p,
         Err(LinkError::Pkg(e)) => {
             emit_pkg_error(&e, agent_fmt);
             process::exit(2);
         }
-        Err(LinkError::Mono(d)) => {
-            emit_human_diag(&d);
-            process::exit(1);
-        }
+        Err(LinkError::Rejected(diagnostics)) => crate::link::reject_link(&diagnostics, agent_fmt),
+        Err(LinkError::Io(message)) => fail(agent_fmt, "E_IO", &message, None, 4),
     };
-    let bytes = match compile_target_bytes(&program, target) {
+    let bytes = match lower_unit(&unit, word_ir_lower::OptLevel::Release)
+        .and_then(|module| compile_module_bytes(&unit, &module))
+    {
         Ok(b) => b,
         Err(e) => fail(agent_fmt, "E_CODEGEN", &e, None, 4),
     };

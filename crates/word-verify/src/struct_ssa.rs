@@ -2,7 +2,7 @@ use crate::cap::fn_canonical_key;
 use crate::confirm::Term;
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{field_path, field_root};
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
@@ -28,7 +28,7 @@ pub(crate) struct RetFields<'a> {
     pub(crate) out_field_ssas: &'a mut BTreeMap<String, String>,
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn is_generic_enum(&self, ty: &Type) -> bool {
         matches!(ty, Type::Generic { name, .. } if self.enums.contains_key(name))
     }
@@ -1394,7 +1394,7 @@ fn subst_struct_ty(ty: &Type, map: &HashMap<String, Type>) -> Type {
     }
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn assume_range_for_ssa_key(&self, st: &mut VerifyState, key: &str, ssa: &str) {
         if st.slice_len_keys.contains(key) {
             st.assume_slice_len_range(ssa);

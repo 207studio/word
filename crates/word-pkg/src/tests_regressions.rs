@@ -85,6 +85,34 @@ model m: i64 = n + PRIV_K
 }
 
 #[test]
+fn direct_method_retains_its_interface_and_sibling_contracts() {
+    let dir = TempDir::new("direct_method");
+    two_crate_ws(
+        &dir,
+        "pub iface Tag { fn tag(view self) -> i64; fn other(view self) -> i64; }",
+        r#"
+use dep::Tag
+struct Item { n: i64 }
+impl Tag for Item {
+    fn tag(view self) -> i64 { ret self.n }
+    fn other(view self) -> i64 { ret 0 }
+}
+fn main() -> i64 { let x = Item { n: 7 } ret x.tag() }
+"#,
+    );
+    let ws = ResolvedWorkspace::load(dir.path()).unwrap();
+    let (program, _) = ws.linked_program_with_dce("app", "linux-x64").unwrap();
+    assert_eq!(program.iface_impls.len(), 1);
+    let implementation = &program.iface_impls[0];
+    assert_eq!(program.ifaces.len(), 1);
+    assert_eq!(program.ifaces[0].name, implementation.iface_name);
+    assert_eq!(implementation.method_fns.len(), 2);
+    for (_, name) in &implementation.method_fns {
+        assert!(program.functions.iter().any(|f| &f.name == name), "{name}");
+    }
+}
+
+#[test]
 fn test_m2b_reaudit_opaque_if_match_expr_and_dce_preserves_iface_impls() {
     let td = TempDir::new("m2b_reaudit_if_opaque");
     two_crate_ws(

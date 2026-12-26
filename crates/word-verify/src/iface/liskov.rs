@@ -1,21 +1,14 @@
-use super::{rename_vars_in_expr, subst_type};
 use crate::confirm::Term;
 use crate::old::{bind_old, rewrite_old};
 use crate::smt_bridge::Obligation;
 use crate::state::VerifyState;
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::{BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::LinExpr;
+use word_verify_contracts::iface::rename_vars_in_expr;
 
-#[derive(Clone, Copy)]
-struct LiskovCx<'a> {
-    iface: &'a IfaceDecl,
-    im: &'a IfaceMethodDecl,
-    imp: &'a IfaceImplDecl,
-    impl_fn: &'a FnDecl,
-}
-
+use word_verify_contracts::iface::{BoundClauses, MethodContract as LiskovCx};
 struct LiskovEntry {
     st: VerifyState,
     pre_subst: HashMap<String, LinExpr>,
@@ -29,7 +22,7 @@ struct LiskovExit {
     param_tys: Vec<(String, Ownership, Type)>,
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(super) fn verify_liskov_method(
         &mut self,
         iface: &IfaceDecl,
@@ -44,7 +37,29 @@ impl<'a> Verifier<'a> {
             imp,
             impl_fn,
         };
-        let Some((param_rename, actual_ret)) = self.check_liskov_signature(&cx, ty_subst) else {
+        let contracts = self.frozen.view.contracts();
+        let mut issues = Vec::new();
+        let bound = contracts.instantiate(
+            cx,
+            ty_subst,
+            |ty, span| self.resolve_type(ty, &impl_fn.name, &impl_fn.crate_name, span),
+            &mut issues,
+        );
+        for issue in issues {
+            self.emit_fn_diag(
+                impl_fn,
+                issue.code,
+                &issue.span,
+                issue.message,
+                issue.contract,
+                issue.hint,
+            );
+        }
+        let Some(BoundClauses {
+            param_rename,
+            actual_ret,
+        }) = bound
+        else {
             return;
         };
 
@@ -89,138 +104,6 @@ impl<'a> Verifier<'a> {
         self.check_liskov_postconditions(&cx, &mut st, exit);
     }
 
-    fn check_liskov_signature(
-        &mut self,
-        cx: &LiskovCx<'_>,
-        ty_subst: &HashMap<String, Type>,
-    ) -> Option<(HashMap<String, String>, Type)> {
-        let LiskovCx {
-            iface,
-            im,
-            imp,
-            impl_fn,
-        } = *cx;
-        if impl_fn.params.len() != im.params.len() {
-            self.emit_fn_diag(
-                impl_fn,
-                "E_IFACE_SIG_MISMATCH",
-                &impl_fn.span,
-                format!(
-                    "method `{}` in `impl {} for {}` expects {} param(s), found {}",
-                    im.name,
-                    iface.name,
-                    imp.target_base,
-                    im.params.len(),
-                    impl_fn.params.len()
-                ),
-                None,
-                format!(
-                    "match the parameter count declared in `iface {}`",
-                    iface.name
-                ),
-            );
-            return None;
-        }
-
-        let mut param_rename = HashMap::new();
-        for (ip, fp) in im.params.iter().zip(impl_fn.params.iter()) {
-            let expected_res = self.resolve_type(
-                &subst_type(&ip.ty, ty_subst),
-                &impl_fn.name,
-                &impl_fn.crate_name,
-                &impl_fn.span,
-            );
-            let expected_ty = self.normalize_liskov_ty(&expected_res);
-            let actual_res =
-                self.resolve_type(&fp.ty, &impl_fn.name, &impl_fn.crate_name, &fp.span);
-            let actual_ty = self.normalize_liskov_ty(&actual_res);
-            if ip.ownership != fp.ownership
-                || !self.liskov_types_equal(&impl_fn.crate_name, &expected_ty, &actual_ty)
-            {
-                self.emit_fn_diag(
-                    impl_fn,
-                    "E_IFACE_SIG_MISMATCH",
-                    &fp.span,
-                    format!(
-                        "parameter `{}` in `impl {} for {}::{}` has incompatible signature (expected `{:?} {}`, found `{:?} {}`)",
-                        fp.name,
-                        iface.name,
-                        imp.target_base,
-                        im.name,
-                        ip.ownership,
-                        expected_ty.display(),
-                        fp.ownership,
-                        actual_ty.display()
-                    ),
-                    None,
-                    format!("match parameter type and ownership declared in `iface {}`", iface.name),
-                );
-                return None;
-            }
-            if ip.name != fp.name {
-                param_rename.insert(ip.name.clone(), fp.name.clone());
-            }
-        }
-
-        let expected_ret_res = self.resolve_type(
-            &subst_type(&im.ret_ty, ty_subst),
-            &impl_fn.name,
-            &impl_fn.crate_name,
-            &impl_fn.span,
-        );
-        let expected_ret = self.normalize_liskov_ty(&expected_ret_res);
-        let actual_ret_res = self.resolve_type(
-            &impl_fn.ret_ty,
-            &impl_fn.name,
-            &impl_fn.crate_name,
-            &impl_fn.span,
-        );
-        let actual_ret = self.normalize_liskov_ty(&actual_ret_res);
-        if im.ret_ownership != impl_fn.ret_ownership
-            || !self.liskov_types_equal(&impl_fn.crate_name, &expected_ret, &actual_ret)
-        {
-            self.emit_fn_diag(
-                impl_fn,
-                "E_IFACE_SIG_MISMATCH",
-                &impl_fn.span,
-                format!(
-                    "return type of `{}` in `impl {} for {}` does not match `iface {}` (expected `{}`, found `{}`)",
-                    im.name,
-                    iface.name,
-                    imp.target_base,
-                    iface.name,
-                    expected_ret.display(),
-                    actual_ret.display()
-                ),
-                None,
-                format!("return `{}` as declared in `iface {}`", expected_ret.display(), iface.name),
-            );
-            return None;
-        }
-
-        let allowed_effs: BTreeSet<&str> = im.effects.iter().map(String::as_str).collect();
-        for eff in &impl_fn.effects {
-            if !allowed_effs.contains(eff.as_str()) {
-                self.emit_fn_diag(
-                    impl_fn,
-                    "E_IFACE_EFFECT_VIOLATION",
-                    &impl_fn.span,
-                    format!(
-                        "Liskov effect violation: `impl {} for {}::{}` declares effect `{}` not allowed by `iface {}`",
-                        iface.name, imp.target_base, im.name, eff, iface.name
-                    ),
-                    Some(format!("impl.effects ⊆ iface.effects ({:?})", im.effects)),
-                    format!(
-                        "remove effect `{}` from `{}` or declare it in `iface {}`",
-                        eff, im.name, iface.name
-                    ),
-                );
-            }
-        }
-
-        Some((param_rename, actual_ret))
-    }
-
     fn liskov_entry_state(&mut self, impl_fn: &FnDecl) -> LiskovEntry {
         let mut st = VerifyState::new();
         st.crate_name = impl_fn.crate_name.clone();
@@ -229,7 +112,7 @@ impl<'a> Verifier<'a> {
 
         for p in &impl_fn.params {
             let p_res = self.resolve_type(&p.ty, &impl_fn.name, &impl_fn.crate_name, &p.span);
-            let p_ty = self.normalize_liskov_ty(&p_res);
+            let p_ty = self.contracts().normalize_liskov_ty(&p_res);
             st.var_types.insert(p.name.clone(), p_ty.clone());
             st.var_ownership.insert(p.name.clone(), p.ownership);
             st.bind_ssa(p.name.clone(), p.name.clone());

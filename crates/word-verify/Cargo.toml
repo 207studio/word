@@ -11,6 +11,9 @@ word-hir = { path = "../word-hir" }
 word-smt = { path = "../word-smt" }
 word-hash = { path = "../word-hash" }
 word-ir = { path = "../word-ir" }
+word-verify-borrow = { path = "../word-verify-borrow" }
+word-verify-logic = { path = "../word-verify-logic" }
+word-verify-contracts = { path = "../word-verify-contracts" }
 
 [dev-dependencies]
 word-parse = { path = "../word-parse" }

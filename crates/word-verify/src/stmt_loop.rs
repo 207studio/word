@@ -3,12 +3,12 @@ use crate::smt_bridge::Obligation;
 use crate::state::{ResourceStatus, VerifyState};
 use crate::stmt::has_call;
 use crate::summary::stmts_contain_break;
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     #[inline(never)]
     pub(crate) fn while_stmt(
         &mut self,

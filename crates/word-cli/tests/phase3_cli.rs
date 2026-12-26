@@ -450,6 +450,70 @@ fn host_builds_link_executables_and_ws_run_propagates_the_exit_code() {
 }
 
 #[test]
+fn unused_interface_sibling_is_checked_without_linking_its_extern() {
+    let t = Temp::new("sibling");
+    t.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    t.crate_files(
+        "",
+        "dep",
+        "kind = \"lib\"\n",
+        "pub iface Tag { fn tag(view self) -> i64; fn other(view self) -> i64 eff { ffi }; }
+         pub fn helper(x: i64) -> i64 { ret x; }",
+    );
+    let source = r#"use dep::{Tag, helper}
+extern "C" fn unused_call(x: i64) -> i64 eff { ffi };
+pub struct Item { n: i64 }
+impl Tag for Item {
+    fn tag(view self) -> i64 { ret self.n }
+    fn other(view self) -> i64 eff { ffi } { ret unused_call(helper(self.n)) }
+}
+fn main() -> i64 { let x = Item { n: 7 } ret x.tag() }
+"#;
+    t.crate_files(
+        "",
+        "app",
+        "kind = \"bin\"\nentry = \"src/lib.word\"\nallowed_effects = [\"ffi\"]\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        source,
+    );
+    let link = [
+        "ws",
+        "build",
+        ".",
+        "--target=linux-x64",
+        "--linker=system",
+        "--no-cache",
+        "--format=agent",
+        "-o",
+        "app.elf",
+    ];
+    wordc(&t.0, &link).assert(0).has("\"dce_removed_fns\": 2");
+    wordc(
+        &t.0,
+        &[
+            "ws",
+            "build",
+            ".",
+            "--target=wasm32",
+            "--no-cache",
+            "-o",
+            "app.wasm",
+        ],
+    )
+    .assert(0);
+    let wasm = fs::read(t.0.join("app.wasm")).unwrap();
+    let contains = |s: &[u8]| wasm.windows(s.len()).any(|part| part == s);
+    assert!(contains(b"__m_tag"));
+    assert!(!contains(b"__m_other") && !contains(b"unused_call") && !contains(b"dep__helper"));
+    t.write(
+        "crates/app/src/lib.word",
+        &source
+            .replace("x.tag()", "x.other()")
+            .replace("main() -> i64 {", "main() -> i64 eff { ffi } {"),
+    );
+    wordc(&t.0, &link).assert(2).has("E_LINKER");
+}
+
+#[test]
 fn linker_requests_that_cannot_be_honoured_fail_closed() {
     let t = Temp::new("linker");
     t.write("m.word", "fn main() -> i64 {\n  ret 0\n}\n");

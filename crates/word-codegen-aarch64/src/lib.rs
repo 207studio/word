@@ -1573,6 +1573,10 @@ impl CodegenAArch64 {
         is_object: bool,
     ) -> Result<(), String> {
         match inst {
+            Inst::Debug(event) => {
+                self.lines
+                    .event(self.code.len(), event, 29, &layout.slot_disps)?
+            }
             Inst::SourceLine(source) => self.lines.record(self.code.len(), *source),
             Inst::ConstInt { dst, val, .. } => {
                 if !matches!(layout.loc(*dst)?, Location::Immediate(_)) {

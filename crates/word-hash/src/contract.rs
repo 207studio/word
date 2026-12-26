@@ -26,6 +26,10 @@ pub(crate) fn hash_type_bounds(h: &mut DomainHasher, bounds: &[(String, Vec<Type
 }
 
 pub fn contract_hash(f: &FnDecl) -> String {
+    contract_hash_with_origin(f, f.mono_origin.as_deref())
+}
+
+pub(crate) fn contract_hash_with_origin(f: &FnDecl, mono_origin: Option<&str>) -> String {
     let mut h = DomainHasher::new(DOMAIN_ABI_V2);
     h.write_tag("CONTRACT");
     h.write_str(&f.crate_name);
@@ -33,7 +37,7 @@ pub fn contract_hash(f: &FnDecl) -> String {
     h.write_str(&f.name);
     hash_strs(&mut h, &f.type_params);
     hash_type_bounds(&mut h, &f.type_bounds);
-    hash_opt_str(&mut h, f.mono_origin.as_deref());
+    hash_opt_str(&mut h, mono_origin);
     hash_opt_str(&mut h, f.method_of.as_deref());
     hash_opt_str(&mut h, f.method_name.as_deref());
     h.write_bool(f.is_extern_c);

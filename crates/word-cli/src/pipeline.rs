@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 
 use word_ast::{ast, Span};
-use word_hir::HirProgram;
+use word_hash::ProofCache;
+use word_hir::{HirError, HirIssue, HirIssueKind, HirProgram};
 use word_ir::ir::IrModule;
 use word_ir_lower::{LowerOptions, OptLevel};
-use word_verify::Diagnostic;
+use word_verify::{CrateCapPolicy, Diagnostic, Verifier, VerifyReport};
 
 use crate::json::{extract_line_col, json_str, json_str_array};
 
@@ -50,36 +51,201 @@ fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) {
         .unwrap_or(("E_MONO", "fix the generic declaration or instantiation"))
 }
 
-#[derive(Clone, Copy)]
-pub struct Lowerable<'a> {
-    program: &'a ast::Program,
-    verified_hir: Option<&'a HirProgram>,
+pub struct CheckedUnit {
+    program: ast::Program,
+    hir: HirProgram,
+    contract_only: BTreeSet<String>,
+    target: String,
+    hir_fallbacks: usize,
 }
 
-impl<'a> Lowerable<'a> {
-    pub fn unshared(program: &'a ast::Program) -> Self {
-        Self {
-            program,
-            verified_hir: None,
+impl CheckedUnit {
+    pub fn verify(
+        program: ast::Program,
+        target: &str,
+        sources: &word_ast::SourceMap,
+        policy: CrateCapPolicy,
+        cache: &mut ProofCache,
+        use_cache: bool,
+    ) -> Result<(Self, VerifyReport), Vec<Diagnostic>> {
+        let mut verifier = Verifier::new_for_target(&program, target)
+            .with_sourcemap(sources)
+            .with_cap_policy(policy);
+        let report = verifier.verify_program(cache, use_cache);
+        if !report.diagnostics.is_empty() {
+            return Err(report.diagnostics);
         }
+        let hir_fallbacks = verifier.hir_fallbacks();
+        let hir = verifier.into_hir();
+        validate_hir(&program, &hir, hir_fallbacks)
+            .and_then(|()| check_coverage(&program, &report))
+            .map_err(|error| vec![hir_diagnostic(error, sources)])?;
+        Ok((
+            Self {
+                program,
+                hir,
+                contract_only: BTreeSet::new(),
+                target: target.into(),
+                hir_fallbacks,
+            },
+            report,
+        ))
     }
 
-    pub fn verified(program: &'a ast::Program, hir: &'a HirProgram) -> Self {
-        Self {
-            program,
-            verified_hir: Some(hir),
-        }
+    pub fn program(&self) -> &ast::Program {
+        &self.program
     }
 
-    pub fn program(self) -> &'a ast::Program {
-        self.program
+    pub fn hir_fallbacks(&self) -> usize {
+        self.hir_fallbacks
     }
 
-    pub fn to_ir(self, opts: LowerOptions, opt: OptLevel) -> Result<IrModule, String> {
-        match self.verified_hir {
-            Some(hir) => word_ir_lower::compile_hir_to_ir_with_opt(hir, self.program, opts, opt),
-            None => word_ir_lower::compile_to_ir_with_opt(self.program, opts, opt),
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub fn with_contract_only(mut self, names: BTreeSet<String>) -> Self {
+        self.contract_only = names;
+        self
+    }
+
+    pub fn to_ir(&self, opts: LowerOptions, opt: OptLevel) -> Result<IrModule, String> {
+        word_ir_lower::compile_linked_hir(
+            &self.hir,
+            &self.program,
+            opts,
+            opt,
+            false,
+            &self.contract_only,
+        )
+    }
+
+    pub fn to_ir_with_lines(&self, opts: LowerOptions, opt: OptLevel) -> Result<IrModule, String> {
+        word_ir_lower::compile_linked_hir(
+            &self.hir,
+            &self.program,
+            opts,
+            opt,
+            true,
+            &self.contract_only,
+        )
+    }
+}
+
+fn mismatch(message: impl Into<String>) -> HirError {
+    HirError {
+        code: "E_HIR_MIRROR",
+        owner_crate: String::new(),
+        function: String::new(),
+        span: Span::new(0, 0),
+        message: message.into(),
+    }
+}
+
+fn check_coverage(program: &ast::Program, report: &VerifyReport) -> Result<(), HirError> {
+    for f in &program.functions {
+        if !report
+            .proof_hashes
+            .contains_key(&word_cap::fn_canonical_key(f))
+        {
+            return Err(HirError {
+                owner_crate: f.crate_name.clone(),
+                function: f.name.clone(),
+                span: f.span,
+                ..mismatch("missing proof for concrete function")
+            });
         }
+    }
+    let verified = report.total_functions;
+    let info = ast::DropInfo::new(program);
+    let drops = program
+        .structs
+        .iter()
+        .map(|s| ast::Type::Struct(s.name.clone()))
+        .chain(
+            program
+                .enums
+                .iter()
+                .map(|e| ast::Type::Enum(e.name.clone())),
+        )
+        .filter(|ty| info.needs_drop(ty))
+        .count();
+    let expected = program.functions.len() + drops;
+    if verified != expected {
+        return Err(mismatch(format!(
+            "verified {verified} units, expected {expected} functions and drops"
+        )));
+    }
+    Ok(())
+}
+
+fn open_iface_signature(program: &ast::Program, issue: &HirIssue) -> bool {
+    issue.kind == HirIssueKind::UnknownType
+        && program.ifaces.iter().any(|iface| {
+            !iface.type_params.is_empty()
+                && iface.crate_name == issue.owner_crate
+                && iface.methods.iter().any(|method| {
+                    method.name == issue.function
+                        && ((method.span == issue.span && method.ret_ty.contains_generic())
+                            || method.params.iter().any(|param| {
+                                param.span == issue.span && param.ty.contains_generic()
+                            }))
+                })
+        })
+}
+
+pub fn validate_hir(
+    program: &ast::Program,
+    hir: &HirProgram,
+    fallbacks: usize,
+) -> Result<(), HirError> {
+    if fallbacks != 0 {
+        return Err(mismatch(format!(
+            "verification used {fallbacks} HIR fallbacks"
+        )));
+    }
+    if program.has_generics() {
+        return Err(mismatch("open generic declarations cannot be emitted"));
+    }
+    hir.validate_structure(program)?;
+    if let Some(issue) = hir.validate_complete().err().and_then(|issues| {
+        issues
+            .into_iter()
+            .find(|issue| !open_iface_signature(program, issue))
+    }) {
+        return Err(HirError {
+            code: "E_HIR_INCOMPLETE",
+            owner_crate: issue.owner_crate,
+            function: issue.function,
+            span: issue.span,
+            message: issue.detail,
+        });
+    }
+    Ok(())
+}
+
+pub fn hir_diagnostic(error: HirError, sources: &word_ast::SourceMap) -> Diagnostic {
+    let (name, file) = sources
+        .get(error.span.file_id)
+        .unwrap_or((&error.owner_crate, ""));
+    let hint = "check the concrete program and its typed declarations";
+    Diagnostic {
+        code: error.code,
+        cause: word_verify::DiagCause::Semantic,
+        crate_name: name.into(),
+        owner_crate: error.owner_crate,
+        file: file.into(),
+        function: error.function,
+        line: error.span.line,
+        col: error.span.col,
+        span: error.span,
+        message: error.message,
+        violated_contract: None,
+        counterexample: None,
+        known: Vec::new(),
+        missing: None,
+        repair_hint: hint.into(),
+        fix_hint: Some(hint.into()),
     }
 }
 
@@ -183,5 +349,85 @@ pub fn print_unverified_warning(unverified: &[String]) {
             UNVERIFIED_GENERIC_MESSAGE,
             unverified.join(", ")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(source: &str) -> ast::Program {
+        let tokens = word_parse::lexer::tokenize(source).unwrap();
+        word_parse::parser::Parser::new(tokens)
+            .parse_program()
+            .unwrap()
+    }
+
+    #[test]
+    fn open_iface_does_not_mask_incomplete_concrete_method_namesake() {
+        let source = "struct Wrap<T> { val: T }
+                      iface Maker<T> { fn make(view self) -> Wrap<T>; }
+                      fn make() -> i64 { ret 7; }";
+        let program = monomorphize(&parse(source), "", "").unwrap();
+        let mut hir = word_hir::build_hir(&program);
+        validate_hir(&program, &hir, 0).unwrap();
+        hir.fns[0].ret_ty = word_hir::HirTy::Unknown("Wrap".into());
+        let error = validate_hir(&program, &hir, 0).unwrap_err();
+        assert_eq!(error.code, "E_HIR_INCOMPLETE");
+        assert_eq!(error.span, program.functions[0].span);
+    }
+
+    #[test]
+    fn both_emitters_consume_the_checked_body() {
+        let program = parse("fn main() -> i64 { ret 7; }");
+        let scratch = crate::link::TempDir::create().unwrap();
+        let mut cache = ProofCache::load(&scratch.path.to_string_lossy());
+        let (mut unit, _) = CheckedUnit::verify(
+            program,
+            "macos-arm64",
+            &word_ast::SourceMap::new(),
+            CrateCapPolicy::unrestricted(),
+            &mut cache,
+            false,
+        )
+        .unwrap();
+        let opts = LowerOptions::default();
+        unit.to_ir(opts, OptLevel::Fast).unwrap();
+        unit.to_ir_with_lines(opts, OptLevel::Release).unwrap();
+        unit.hir.fns.clear();
+        for result in [
+            unit.to_ir(opts, OptLevel::Fast),
+            unit.to_ir_with_lines(opts, OptLevel::Release),
+        ] {
+            assert!(result.unwrap_err().contains("E_HIR_MIRROR"));
+        }
+    }
+
+    #[test]
+    fn concrete_mirror_rejects_wrong_bodies_missing_drops_and_fallbacks() {
+        let source = "struct Inner { n: i64 } drop Inner(self) {} struct Outer { x: Inner } fn main() -> i64 { ret 7; }";
+        let program = parse(source);
+        let mut hir = word_hir::build_hir(&program);
+        validate_hir(&program, &hir, 0).unwrap();
+        let scratch = crate::link::TempDir::create().unwrap();
+        let mut cache = ProofCache::load(&scratch.path.to_string_lossy());
+        let mut report =
+            Verifier::new_with_hir(&program, &hir, "linux-x64").verify_program(&mut cache, false);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        check_coverage(&program, &report).unwrap();
+        assert_eq!(report.total_functions, 3);
+        report.total_functions -= 1;
+        assert!(check_coverage(&program, &report).is_err());
+        report.total_functions += 1;
+        report.proof_hashes.remove("main");
+        assert!(check_coverage(&program, &report).is_err());
+        let wrong = parse(&source.replace("ret 7", "ret 8"));
+        assert_eq!(
+            validate_hir(&wrong, &hir, 0).unwrap_err().code,
+            "E_HIR_MIRROR"
+        );
+        assert!(validate_hir(&program, &hir, 1).is_err());
+        hir.drops.clear();
+        assert!(validate_hir(&program, &hir, 0).is_err());
     }
 }

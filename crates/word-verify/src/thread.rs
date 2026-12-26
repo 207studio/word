@@ -4,7 +4,7 @@ use word_smt::LinExpr;
 
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{field_path, field_root};
-use crate::Verifier;
+use crate::UnitCx;
 
 pub(crate) const THREAD: &str = "Thread";
 const DEPTH_LIMIT: usize = 24;
@@ -16,7 +16,7 @@ fn running() -> Type {
     }
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     fn thread_error(
         &mut self,
         f: &FnDecl,

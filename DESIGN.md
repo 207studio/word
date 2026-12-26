@@ -74,7 +74,7 @@
 
 릴리스 최적화에는 mem2reg와 인라이닝이 포함되며 네이티브 코드 생성에는 선형 스캔 레지스터 할당기(linear scan register allocator)를 사용한다. [Phase 4 벤치마크](bench/BENCHMARK_PHASE4.md)에서 Apple M4의 WORD 릴리스 실행 시간 중앙값을 Apple clang `-O2`의 중앙값으로 나눈 비율은 `sum` 1.03x, `bsearch` 1.10x, `collections` 1.89x였다. 각 변형을 5회 측정했으며 1보다 크면 WORD의 실행 시간이 더 길다.
 
-`wordc build --debug` 또는 `-g`를 지정하면 `linux-x64` ELF 실행 파일과 `macos-arm64` Mach-O 오브젝트에 함수 심볼과 DWARF v4 행 표를 넣는다. 각 함수의 시작 주소를 원본 파일과 선언 위치(`FnDecl.span.line`)에 연결한다. Apple Silicon Mac에서 실행 파일을 만들 때는 시스템 링커가 배치한 주소로 행 표를 재배치한다. 기본 빌드에는 이 정보가 추가되지 않는다. 문장 단위 위치, 인라인된 호출 지점과 지역 변수는 지원하지 않는다.
+`wordc build --debug` 또는 `-g`를 지정하면 `linux-x64` ELF 실행 파일과 `macos-arm64` Mach-O 오브젝트에 함수 심볼과 DWARF v4 정보를 넣는다. 행 표는 함수 선언과 실행 문장을 원본 파일에 연결한다. 매개변수와 지역 변수의 위치는 프레임 기준 오프셋으로 기록하고, 인라인된 함수의 주소 범위와 호출 파일·행도 함께 기록한다. Apple Silicon Mac에서 실행 파일을 만들 때는 시스템 링커가 배치한 주소에 맞춰 행 표와 디버그 정보의 주소를 재배치한다. 기본 빌드에는 이 정보가 추가되지 않는다.
 
 파서는 `ens`와 반환형의 정제 조건 안에서 `ret`를 결과 값으로 해석한다. 본문에서 `x +` 다음 줄에 `ret 0`이 오면 `ret`의 행과 열에 `E_PARSE`를 보고한다. `if`와 `match`는 값을 만드는 식으로 사용할 수 있다.
 
@@ -222,7 +222,7 @@ Dead-Function Elimination(DCE) + Static PIE(`ET_DYN`) + 조건부 `.bss`/Data + 
 ## WORD v2.0 — Mega-Repo & 6-Platform Direct Native Compiler (`3 ISA × 4 Containers`)
 
 ### 1. Architecture (7 Zero-Dependency Crates at v2.0)
-The layout below is the v2.0 one; the workspace now has 23 crates (see `README.md`).
+The layout below describes v2.0. The current workspace has 26 crates, including three verifier libraries (see `README.md`).
 
 - `crates/word-ast`: `Span { file_id, line, col }`, `SourceMap`, `pub`, `use`, `const`, `u8`, `Slice<T>`, explicit `enum` discriminants, struct `defaults`, nested `a.b.c = v`, `[val; N]`, `for i in lo..hi` / `lo..=hi` (overflow-safe peeled last iteration), `StmtKind::LetMatch`, multiline `"""..."""`, qualified struct literals.
 - `crates/word-smt`: Checked `i128` QF_LIA SMT solver with Cone-of-Influence (COI) O(E) slicing, O(N) equality substitution, isolated box-variable pruning, deterministic work budgets.

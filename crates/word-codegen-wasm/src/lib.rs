@@ -771,7 +771,7 @@ fn emit_inst(
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     match inst {
-        Inst::SourceLine(_) => {}
+        Inst::Debug(_) | Inst::SourceLine(_) => {}
         Inst::ConstInt { dst, val, .. } => {
             emit_i64_const(out, *val);
             emit_local_set(out, layout.local(*dst)?);

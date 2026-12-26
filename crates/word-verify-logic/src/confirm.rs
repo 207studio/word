@@ -1,4 +1,5 @@
-use crate::DiagCause;
+use crate::facts::Facts;
+use crate::payload::link_payload_equalities;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -9,13 +10,13 @@ use word_smt::{Formula, LinExpr};
 const MAX_TERM_DEPTH: usize = 128;
 
 #[derive(Debug)]
-pub(crate) struct Guard {
-    pub(crate) condition: Formula,
-    pub(crate) facts: Option<Formula>,
+pub struct Guard {
+    pub condition: Formula,
+    pub facts: Option<Formula>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum Term {
+pub enum Term {
     Input,
     Contract,
     Linear(LinExpr),
@@ -42,19 +43,19 @@ enum Slot {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Terms {
+pub struct Terms {
     slots: HashMap<String, Slot>,
     disturbed: HashSet<String>,
     lost_assumption: bool,
     havocking: bool,
 }
 
-pub(crate) type TermTable = Rc<RefCell<Terms>>;
-pub(crate) type Range = (LinExpr, i128, i128);
-pub(crate) type Model = BTreeMap<String, i128>;
+pub type TermTable = Rc<RefCell<Terms>>;
+pub type Range = (LinExpr, i128, i128);
+pub type Model = BTreeMap<String, i128>;
 
 impl Terms {
-    pub(crate) fn issue(&mut self, name: &str) {
+    pub fn issue(&mut self, name: &str) {
         let fresh = if self.havocking {
             Slot::Known(Term::Contract)
         } else {
@@ -66,11 +67,11 @@ impl Terms {
             .or_insert(fresh);
     }
 
-    pub(crate) fn set_havocking(&mut self, havocking: bool) {
+    pub fn set_havocking(&mut self, havocking: bool) {
         self.havocking = havocking;
     }
 
-    pub(crate) fn define(&mut self, name: &str, term: Term) {
+    pub fn define(&mut self, name: &str, term: Term) {
         match self.slots.entry(name.to_string()) {
             Entry::Vacant(vacant) => {
                 vacant.insert(Slot::Known(term));
@@ -87,18 +88,18 @@ impl Terms {
         }
     }
 
-    pub(crate) fn forget(&mut self, name: &str) {
+    pub fn forget(&mut self, name: &str) {
         self.slots.insert(name.to_string(), Slot::Unusable);
     }
 
-    pub(crate) fn alias_of(&self, name: &str) -> Option<LinExpr> {
+    pub fn alias_of(&self, name: &str) -> Option<LinExpr> {
         match self.slots.get(name) {
             Some(Slot::Known(Term::Linear(value))) => Some(value.clone()),
             _ => None,
         }
     }
 
-    pub(crate) fn binary_of(&self, name: &str) -> Option<(BinOp, LinExpr, LinExpr, Type)> {
+    pub fn binary_of(&self, name: &str) -> Option<(BinOp, LinExpr, LinExpr, Type)> {
         match self.slots.get(name) {
             Some(Slot::Known(Term::Binary { op, lhs, rhs, ty })) => {
                 Some((*op, lhs.clone(), rhs.clone(), ty.clone()))
@@ -107,20 +108,24 @@ impl Terms {
         }
     }
 
-    pub(crate) fn lose_assumption(&mut self) {
+    pub fn lose_assumption(&mut self) {
         self.lost_assumption = true;
     }
 
-    pub(crate) fn disturb(&mut self, base: &str) {
+    pub fn disturb(&mut self, base: &str) {
         self.disturbed.insert(base.to_string());
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Candidate<'a> {
-    pub(crate) terms: &'a Terms,
-    pub(crate) params: &'a [Param],
-    pub(crate) model: &'a Model,
+pub struct Candidate<'a> {
+    pub terms: &'a Terms,
+    pub params: &'a [Param],
+    pub model: &'a Model,
+    pub facts: &'a Facts,
+    pub ranges: &'a [Range],
+    pub guards: &'a [Formula],
+    pub goal: &'a Formula,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,7 +163,7 @@ impl<'a> Exact<'a> {
         if name.contains(['#', '?', ':']) {
             return false;
         }
-        let path = name.trim_end_matches(crate::enum_eq::PAYLOAD);
+        let path = name.trim_end_matches(crate::payload::PAYLOAD);
         let root = path.split('.').next().unwrap_or(path);
         self.candidate.params.iter().any(|p| p.name == root)
     }
@@ -298,16 +303,26 @@ fn apply(op: BinOp, a: i128, b: i128, ty: &Type) -> Option<i128> {
     result.filter(|v| fits(*v))
 }
 
-pub(crate) fn falsifying_witness(
-    candidate: Candidate<'_>,
-    assumptions: &[Formula],
-    ranges: &[Range],
-    guards: &[Formula],
-    goal: &Formula,
-) -> Option<(DiagCause, Model)> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum WitnessClass {
+    Real(Model),
+    Contract(Model),
+    Unconfirmed,
+}
+
+pub fn replay(candidate: Candidate<'_>) -> WitnessClass {
     if candidate.terms.lost_assumption {
-        return None;
+        return WitnessClass::Unconfirmed;
     }
+    let Candidate {
+        facts,
+        ranges,
+        guards,
+        goal,
+        ..
+    } = candidate;
+    let facts = facts.to_vec();
+    let assumptions = link_payload_equalities(&facts, goal).unwrap_or(facts);
     let mut exact = Exact::new(candidate, Replay::Contracts);
     let assumed = assumptions
         .iter()
@@ -317,7 +332,7 @@ pub(crate) fn falsifying_witness(
             .iter()
             .all(|(lin, lo, hi)| exact.lin(lin, 0).is_some_and(|v| v >= *lo && v <= *hi));
     if !in_range || !exact.falsifies(guards, goal) {
-        return None;
+        return WitnessClass::Unconfirmed;
     }
     let mut witness = candidate.model.clone();
     witness.extend(
@@ -327,7 +342,7 @@ pub(crate) fn falsifying_witness(
             .filter_map(|(name, value)| Some((name, value?))),
     );
     if !exact.read_contract {
-        return Some((DiagCause::RealCounterexample, witness));
+        return WitnessClass::Real(witness);
     }
     let mut direct = Exact::new(
         Candidate {
@@ -341,16 +356,15 @@ pub(crate) fn falsifying_witness(
         .iter()
         .any(|fact| direct.formula(fact, 0) == Some(false))
     {
-        return None;
+        return WitnessClass::Unconfirmed;
     }
-    let cause = if direct.falsifies(guards, goal) {
-        DiagCause::RealCounterexample
+    if direct.falsifies(guards, goal) {
+        WitnessClass::Real(witness)
     } else {
-        DiagCause::ContractCounterexample
-    };
-    Some((cause, witness))
+        WitnessClass::Contract(witness)
+    }
 }
 
-pub(crate) fn model_satisfies(candidate: Candidate<'_>, goal: &Formula) -> bool {
-    Exact::new(candidate, Replay::LoopModel).formula(goal, 0) == Some(true)
+pub fn model_satisfies(candidate: Candidate<'_>) -> bool {
+    Exact::new(candidate, Replay::LoopModel).formula(candidate.goal, 0) == Some(true)
 }

@@ -1407,18 +1407,7 @@ pub(crate) fn scan_stmts_loop_stack_taint(
     }
 }
 
-pub(crate) fn field_path(e: &Expr) -> Option<String> {
-    match &e.kind {
-        ExprKind::Var(v) => Some(v.clone()),
-        ExprKind::FieldAccess(base, field) => {
-            let mut p = field_path(base)?;
-            p.push('.');
-            p.push_str(field);
-            Some(p)
-        }
-        _ => None,
-    }
-}
+pub(crate) use word_verify_contracts::field_path;
 
 pub(crate) fn field_root(e: &Expr) -> Option<&str> {
     match &e.kind {

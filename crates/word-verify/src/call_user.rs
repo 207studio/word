@@ -4,7 +4,7 @@ use crate::call_post::PostSubst;
 use crate::cap::fn_canonical_key;
 use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, VerifyState};
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::{BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
@@ -21,7 +21,7 @@ pub(crate) struct ArgProv {
     pub(crate) any_freed_arg: bool,
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn judge_user_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
         let CallCx {
             f,
@@ -65,10 +65,11 @@ impl<'a> Verifier<'a> {
         } = *call.cx;
         let sig = call.sig;
         let callee_key = call.callee_key;
-        let is_mono_pub_iface_dispatch = f.mono_origin.is_some()
+        let is_mono_pub_iface_dispatch = (self.instance_drop.is_some() || f.mono_origin.is_some())
             && self.program.iface_impls.iter().any(|imp| {
                 imp.method_fns.iter().any(|(_, m)| m == &sig.name)
                     && self
+                        .contracts()
                         .find_iface_decl(&imp.iface_name)
                         .is_some_and(|i| i.is_pub)
             });

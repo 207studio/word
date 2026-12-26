@@ -322,6 +322,7 @@ pub struct StackSlot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inst {
+    Debug(Box<crate::debug::DebugEvent>),
     SourceLine(crate::debug::SourceLocation),
     ConstInt {
         dst: ValueId,
@@ -440,7 +441,8 @@ impl Inst {
             | Inst::ConstFloat { dst, .. }
             | Inst::Cast { dst, .. } => vec![*dst],
             Inst::ExternCall { dst, .. } => dst.iter().copied().collect(),
-            Inst::SourceLine(_)
+            Inst::Debug(_)
+            | Inst::SourceLine(_)
             | Inst::Store { .. }
             | Inst::MemCopy { .. }
             | Inst::MemZero { .. } => Vec::new(),
@@ -459,7 +461,8 @@ impl Inst {
 
     pub fn uses(&self) -> Vec<ValueId> {
         match self {
-            Inst::SourceLine(_)
+            Inst::Debug(_)
+            | Inst::SourceLine(_)
             | Inst::ConstInt { .. }
             | Inst::StrPtr { .. }
             | Inst::SlotAddr { .. }

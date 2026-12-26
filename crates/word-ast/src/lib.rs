@@ -2,7 +2,7 @@ pub mod ast;
 pub mod sourcemap;
 
 pub use ast::*;
-pub use sourcemap::SourceMap;
+pub use sourcemap::*;
 
 #[cfg(test)]
 mod tests {

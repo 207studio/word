@@ -1,0 +1,8 @@
+[package]
+name = "word-verify-borrow"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+word-ast = { path = "../word-ast" }
+word-own = { path = "../word-own" }

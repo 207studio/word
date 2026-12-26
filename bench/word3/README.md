@@ -40,6 +40,23 @@ Each invocation prints a new evidence directory. Its `report.json` contains the 
 
 Capture and baseline replay run the actual Rust workspace tests. Install the same host tools as the compiler tests, including the disassembler, line-table dumper, SDK and applicable runtime images. A missing execution path can block the gate. Baseline and comparison runs check the candidate executable against Cargo's release artifact for the current checkout. The report links the input digest and source digest to that build command. The instrumented compiler uses a separate `word3-observer` profile that inherits release settings.
 
+## Stage 1 checks
+
+These checks run against the current checkout. They print a fresh evidence directory and accept an optional `--out "$OUT"`.
+
+```bash
+python3 bench/word3_metrics.py check dag
+python3 bench/word3_metrics.py check shared-hir
+python3 bench/word3_metrics.py check origins
+python3 bench/word3_metrics.py check detector-controls
+```
+
+The DAG check compares all 26 local packages and 79 direct product dependencies with the Stage 1 graph. It checks development dependencies against the lockfile separately and rejects external packages. The shared HIR check exercises verification, proof summaries, cache selection, lowering and rejection of mismatched input. The origins check follows UTF-8 byte ranges through parsing, generated loops, imported sources, remapping and workspace resolution. A missing required test fails its suite.
+
+The CLI obtains the checked HIR from the verifier with `into_hir`. The verifier can reuse proofs for the HIR it builds from the program. Callers of `Verifier::new_with_hir` can supply edited bindings or call targets, so those checks neither read nor populate the program's proof cache. Linked verification keeps public declarations visible and records separately which functions are needed only to check interface contracts. These functions do not create export roots.
+
+Baseline replay keeps the 23-package capture immutable and verifies the three additional verifier libraries against the Stage 1 graph. It still compares non-debug artifact hashes exactly. The four debug fixtures must each describe three frame-relative variables and preserve the ordered source files and line numbers. The fast profiles keep the original instruction addresses. Release profiles retain stack stores for debugging, so replay checks the entry address and increasing instruction addresses while recording the new bytes and hashes.
+
 ## Frozen inputs
 
 - `loops/positive.tsv` holds 118 clauses on 56 explicit loops. The example, kernel and standard library counts are 14/30, 13/26 and 29/62 respectively. The only unranked loop is the diverging spin in `std-alloc`. `loops/negative.tsv` isolates 12 clauses on six loops. The Rust collector uses the compiler lexer and syntax declarations before lowering. Offsets are half-open UTF-8 byte ranges. `ordinal` counts loops within their original owner, `path` includes enclosing loops, and `from` and `to` delimit each written clause including its keyword. The hash covers those exact bytes.

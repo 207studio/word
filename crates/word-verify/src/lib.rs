@@ -2,7 +2,7 @@ pub use word_cap as cap;
 mod array_alias;
 mod array_ssa;
 mod bitwise;
-mod borrow;
+pub(crate) use word_verify_borrow as borrow;
 mod call;
 mod call_args;
 mod call_fs_net;
@@ -12,7 +12,6 @@ mod call_os;
 mod call_post;
 mod call_user;
 mod carry;
-mod confirm;
 mod construct;
 mod consts;
 mod defaults;
@@ -20,20 +19,18 @@ pub mod diag;
 mod enum_eq;
 mod escape;
 mod expr;
-mod facts;
 mod float_order;
 mod iface;
-mod interval;
 mod intrinsics;
 mod invariant;
 mod loops;
 mod names;
 mod projection;
-mod prov;
+pub(crate) use word_verify_borrow::prov;
 mod scope;
 mod shadow;
 mod shapes;
-mod shared;
+pub(crate) use word_verify_logic::{confirm, facts, interval, shared};
 mod thread;
 mod typecheck;
 pub(crate) use word_cap::items;
@@ -44,9 +41,12 @@ mod prove;
 pub(crate) use word_own as own;
 mod fn_checks;
 mod hir_view;
+mod session;
 mod slice;
 mod smt_bridge;
 mod state;
+mod unit;
+use session::UnitCx;
 mod stmt;
 mod stmt_assign;
 mod stmt_branch;
@@ -69,7 +69,7 @@ use word_ast::ast::*;
 use word_ast::SourceMap;
 use word_hash::{cap_policy_hash, CrateProofCache, ProgramIndex, ProofCache};
 
-use crate::cap::{compute_transitive_effects, fn_canonical_key};
+use crate::cap::fn_canonical_key;
 use crate::own::TypeTable;
 use crate::state::ConstVal;
 use crate::summary::collect_all_struct_slice_fields;
@@ -103,13 +103,20 @@ pub(crate) struct Report<'a> {
 pub(crate) type StructDecls = HashMap<String, Vec<(String, Type, Option<Expr>)>>;
 
 pub struct Verifier<'a> {
+    frozen: Frozen<'a>,
+    prepared: bool,
+    fallbacks: usize,
+    preparation_diags: Vec<Diagnostic>,
+}
+
+pub(crate) struct Frozen<'a> {
     program: &'a Program,
     program_index: ProgramIndex<'a>,
     target: String,
     sourcemap: Option<SourceMap>,
     cap_policy: CrateCapPolicy,
     dep_abi_hashes: BTreeMap<String, String>,
-    items: items::Items,
+    items: items::Items<'a>,
     item_diags: Vec<items::ItemDiag>,
     drop_info: DropInfo,
     fn_effects: BTreeMap<String, cap::FnEffects>,
@@ -139,23 +146,12 @@ pub struct Verifier<'a> {
     enum_discs: HashMap<String, Vec<i64>>,
     const_env: BTreeMap<String, ConstVal>,
     const_types: BTreeMap<String, Type>,
-    consts_evaluated: bool,
-    diagnostics: Vec<Diagnostic>,
     types: TypeTable<'a>,
     layouts: Option<TypeLayouts>,
-    untracked: HashSet<Span>,
-    entry_ssa: HashMap<String, String>,
     /// Type invariants and contract-position definitions that proofs may rely on indirectly.
     contract_digest: String,
-    opaque_counter: std::cell::Cell<usize>,
-    named_bools: usize,
-    shapes: shapes::Shapes,
-    defaults: defaults::Defaults,
-    placed: Option<borrow::Placed>,
-    param_writes: Option<std::rc::Rc<array_alias::WriteTable>>,
-    definitions: BTreeMap<String, word_smt::Formula>,
-    unmodeled_assumption: bool,
-    wanted: std::cell::RefCell<Option<Vec<nonlinear::Wanted>>>,
+    placed: borrow::Placed,
+    param_writes: array_alias::WriteTable,
 }
 
 fn contract_digest(program: &Program) -> String {
@@ -308,7 +304,7 @@ impl<'a> Verifier<'a> {
         target: &str,
     ) -> Self {
         let (items, item_diags) = items::build(program);
-        let view = hir_view::HirView::new(program, &items.externs, hir);
+        let view = hir_view::HirView::new(program, items.externs.iter().cloned(), hir);
         let mut resource_states = HashMap::new();
         resource_states.insert(
             thread::THREAD.to_string(),
@@ -375,8 +371,7 @@ impl<'a> Verifier<'a> {
                 enum_discs.insert(qual, discs);
             }
         }
-        let (_, fn_effects) =
-            compute_transitive_effects(&items.shadow, &BTreeMap::new(), "", &items.generics);
+        let (_, fn_effects) = items.effects(&BTreeMap::new(), "");
         let mut fn_returns_ro_slice: BTreeMap<String, bool> = BTreeMap::new();
         let mut fn_returns_ro_struct_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut fn_returns_ro_enum: BTreeMap<String, bool> = BTreeMap::new();
@@ -437,81 +432,77 @@ impl<'a> Verifier<'a> {
                 fn_returns_params.insert(key.clone(), s.returns_params.clone());
             }
         }
-        let call_graph = CallGraph::build(&items.shadow);
+        let call_graph = CallGraph::build(&items);
         Self {
-            program,
-            program_index: ProgramIndex::new(program),
-            target: target.to_string(),
-            sourcemap: None,
-            cap_policy: CrateCapPolicy::unrestricted(),
-            dep_abi_hashes: BTreeMap::new(),
-            items,
-            item_diags,
-            drop_info: DropInfo::new(program),
-            fn_effects,
-            fn_returns_ro_slice,
-            fn_returns_ro_struct_fields,
-            fn_returns_ro_enum,
-            fn_writes_ro_to_param_fields,
-            view,
-            fn_frees_params,
-            fn_explicit_frees,
-            fn_replaces_params,
-            fn_returns_params,
-            call_graph,
-            resource_states,
-            structs,
-            enums,
-            enum_order,
-            enum_discs,
-            const_env: BTreeMap::new(),
-            const_types: BTreeMap::new(),
-            consts_evaluated: false,
-            diagnostics: Vec::new(),
-            types: TypeTable::new(program),
-            layouts: TypeLayouts::build(program).ok(),
-            untracked: HashSet::new(),
-            entry_ssa: HashMap::new(),
-            contract_digest: contract_digest(program),
-            opaque_counter: std::cell::Cell::new(0),
-            named_bools: 0,
-            shapes,
-            defaults: defaults::Defaults::default(),
-            placed: None,
-            param_writes: None,
-            definitions: BTreeMap::new(),
-            unmodeled_assumption: false,
-            wanted: std::cell::RefCell::new(None),
+            prepared: false,
+            fallbacks: 0,
+            preparation_diags: Vec::new(),
+            frozen: Frozen {
+                program,
+                program_index: ProgramIndex::with_hir(program, &view.program),
+                target: target.to_string(),
+                sourcemap: None,
+                cap_policy: CrateCapPolicy::unrestricted(),
+                dep_abi_hashes: BTreeMap::new(),
+                items,
+                item_diags,
+                drop_info: DropInfo::new(program),
+                fn_effects,
+                fn_returns_ro_slice,
+                fn_returns_ro_struct_fields,
+                fn_returns_ro_enum,
+                fn_writes_ro_to_param_fields,
+                view,
+                fn_frees_params,
+                fn_explicit_frees,
+                fn_replaces_params,
+                fn_returns_params,
+                call_graph,
+                resource_states,
+                structs,
+                enums,
+                enum_order,
+                enum_discs,
+                const_env: BTreeMap::new(),
+                const_types: BTreeMap::new(),
+                types: TypeTable::new(program),
+                layouts: TypeLayouts::build(program).ok(),
+                contract_digest: contract_digest(program),
+                placed: borrow::Placed::default(),
+                param_writes: array_alias::WriteTable::new(),
+            },
         }
     }
 
     pub fn with_sourcemap(mut self, sm: &SourceMap) -> Self {
-        self.sourcemap = Some(sm.clone());
+        self.prepared = false;
+        self.frozen.sourcemap = Some(sm.clone());
         self
     }
 
     pub fn with_cap_policy(mut self, policy: CrateCapPolicy) -> Self {
-        self.cap_policy = policy;
-        let (_, effects) = compute_transitive_effects(
-            &self.items.shadow,
-            &self.cap_policy.sealed,
-            &self.cap_policy.crate_name,
-            &self.items.generics,
+        self.prepared = false;
+        self.frozen.cap_policy = policy;
+        let (_, effects) = self.frozen.items.effects(
+            &self.frozen.cap_policy.sealed,
+            &self.frozen.cap_policy.crate_name,
         );
-        self.fn_effects = effects;
+        self.frozen.fn_effects = effects;
         self
     }
 
     pub fn with_crate_budgets(mut self, budgets: BTreeMap<String, BTreeSet<String>>) -> Self {
-        self.cap_policy.crate_budgets = budgets;
+        self.frozen.cap_policy.crate_budgets = budgets;
         self
     }
 
     pub fn with_dep_abi_hashes(mut self, dep_abi_hashes: BTreeMap<String, String>) -> Self {
-        self.dep_abi_hashes = dep_abi_hashes;
+        self.frozen.dep_abi_hashes = dep_abi_hashes;
         self
     }
+}
 
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn resolve_location(&self, fallback_crate: &str, span: &Span) -> (String, String) {
         if let Some(ref sm) = self.sourcemap {
             if let Some((cname, path)) = sm.get(span.file_id) {
@@ -643,18 +634,22 @@ impl<'a> Verifier<'a> {
 
     fn proof_hash_for_fn(&self, f: &FnDecl) -> String {
         let mut cap_hash = self.cap_hash_for_fn(f);
-        if let Some(placed) = &self.placed {
-            for key in placed.asked.get(&fn_canonical_key(f)).into_iter().flatten() {
-                cap_hash.push_str(&format!("|{key}={:?}", placed.placements.get(key)));
-            }
+        let placed = &self.placed;
+        for key in placed.asked.get(&fn_canonical_key(f)).into_iter().flatten() {
+            cap_hash.push_str(&format!("|{key}={:?}", placed.placements.get(key)));
         }
         cap_hash.push_str(&self.param_writes_digest(f));
-        self.program_index
-            .proof_unit_hash_v2(f, &self.target, &cap_hash, &self.dep_abi_hashes)
+        self.program_index.proof_unit_hash_v2_with_origin(
+            f,
+            self.instance_drop.or(f.mono_origin.as_deref()),
+            &self.target,
+            &cap_hash,
+            &self.dep_abi_hashes,
+        )
     }
 
     fn emit_item_diags(&mut self, only_crate: &str) {
-        let mut diags = std::mem::take(&mut self.item_diags);
+        let mut diags = Vec::new();
         diags.extend(self.invariant_item_errors().into_iter().map(|(code, item, crate_name, span, message)| {
             items::ItemDiag {
                 code,
@@ -677,7 +672,7 @@ impl<'a> Verifier<'a> {
             span,
             hint: "store repeated data in a slice or array instead of duplicating nested struct fields",
         }));
-        for d in &diags {
+        for d in self.frozen.item_diags.iter().chain(&diags) {
             let is_mono_item = self
                 .program
                 .structs
@@ -710,181 +705,6 @@ impl<'a> Verifier<'a> {
                     d.hint.to_string(),
                 );
             }
-        }
-        self.item_diags = diags;
-    }
-
-    pub fn verify_program(&mut self, cache: &mut ProofCache, use_cache: bool) -> VerifyReport {
-        self.ensure_consts_evaluated();
-
-        self.emit_item_diags("");
-        if self
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E_RECURSIVE_TYPE")
-        {
-            return VerifyReport {
-                total_functions: 0,
-                cached_hits: 0,
-                proven_obligations: 0,
-                eliminated_bounds_checks: 0,
-                eliminated_div_checks: 0,
-                proof_hashes: BTreeMap::new(),
-                diagnostics: self.diagnostics.clone(),
-            };
-        }
-        self.verify_iface_impls("");
-
-        let mut cached_hits = 0usize;
-        let mut total_obligations = 0usize;
-        let mut total_bounds = 0usize;
-        let mut total_divs = 0usize;
-        let mut proof_hashes = BTreeMap::new();
-
-        let mut units: Vec<FnDecl> = self.program.functions.clone();
-        let root = self.cap_policy.crate_name.clone();
-        units.extend(
-            self.items
-                .units
-                .iter()
-                .map(|u| u.function.clone())
-                .filter(|u| {
-                    let stripped = u.body.is_empty()
-                        && !root.is_empty()
-                        && !u.crate_name.is_empty()
-                        && u.crate_name != root;
-                    !stripped
-                }),
-        );
-        let total_functions = units.len();
-
-        self.ensure_placed();
-        for f in &units {
-            let phash = self.proof_hash_for_fn(f);
-            proof_hashes.insert(fn_canonical_key(f), phash.clone());
-            if !f.crate_name.is_empty() {
-                proof_hashes
-                    .entry(f.name.clone())
-                    .or_insert_with(|| phash.clone());
-            }
-
-            if use_cache && cache.is_verified(&phash) {
-                cached_hits += 1;
-                continue;
-            }
-
-            let err_before = self.diagnostics.len();
-            let (obs, bnds, divs) = self.verify_fn(f);
-            total_obligations += obs;
-            total_bounds += bnds;
-            total_divs += divs;
-
-            if self.diagnostics.len() == err_before {
-                cache.mark_verified(phash);
-            }
-        }
-
-        VerifyReport {
-            total_functions,
-            cached_hits,
-            proven_obligations: total_obligations,
-            eliminated_bounds_checks: total_bounds,
-            eliminated_div_checks: total_divs,
-            proof_hashes,
-            diagnostics: self.diagnostics.clone(),
-        }
-    }
-
-    pub fn verify_program_with_crate_cache(
-        &mut self,
-        cache: &CrateProofCache,
-        use_cache: bool,
-    ) -> VerifyReport {
-        self.ensure_consts_evaluated();
-
-        let crate_name = cache.crate_name();
-        self.emit_item_diags(crate_name);
-        if self
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E_RECURSIVE_TYPE")
-        {
-            return VerifyReport {
-                total_functions: 0,
-                cached_hits: 0,
-                proven_obligations: 0,
-                eliminated_bounds_checks: 0,
-                eliminated_div_checks: 0,
-                proof_hashes: BTreeMap::new(),
-                diagnostics: self.diagnostics.clone(),
-            };
-        }
-        self.verify_iface_impls(crate_name);
-        let mut total_functions = 0usize;
-        let mut cached_hits = 0usize;
-        let mut total_obligations = 0usize;
-        let mut total_bounds = 0usize;
-        let mut total_divs = 0usize;
-        let mut proof_hashes = BTreeMap::new();
-
-        let mut units: Vec<FnDecl> = self.program.functions.clone();
-        units.extend(self.items.units.iter().map(|u| {
-            let mut f = u.function.clone();
-            let instance = self.program.drops.iter().any(|d| {
-                d.mono_origin.is_some()
-                    && d.type_name == u.type_name
-                    && d.crate_name == f.crate_name
-            });
-            if instance {
-                f.mono_origin = Some(u.type_name.clone());
-            }
-            f
-        }));
-
-        self.ensure_placed();
-        for f in &units {
-            // Neon #4: Skip external imported dep `pub fn` empty-body stubs (verified in their own crate).
-            if !crate_name.is_empty()
-                && !f.crate_name.is_empty()
-                && f.crate_name != crate_name
-                && f.mono_origin.is_none()
-            {
-                continue;
-            }
-            total_functions += 1;
-
-            let phash = self.proof_hash_for_fn(f);
-            proof_hashes.insert(fn_canonical_key(f), phash.clone());
-            if !f.crate_name.is_empty() {
-                proof_hashes
-                    .entry(f.name.clone())
-                    .or_insert_with(|| phash.clone());
-            }
-
-            if use_cache && cache.is_verified(&phash) {
-                cached_hits += 1;
-                continue;
-            }
-
-            let err_before = self.diagnostics.len();
-            let (obs, bnds, divs) = self.verify_fn(f);
-            total_obligations += obs;
-            total_bounds += bnds;
-            total_divs += divs;
-
-            if self.diagnostics.len() == err_before {
-                let _ = cache.mark_verified(&phash);
-            }
-        }
-
-        VerifyReport {
-            total_functions,
-            cached_hits,
-            proven_obligations: total_obligations,
-            eliminated_bounds_checks: total_bounds,
-            eliminated_div_checks: total_divs,
-            proof_hashes,
-            diagnostics: self.diagnostics.clone(),
         }
     }
 

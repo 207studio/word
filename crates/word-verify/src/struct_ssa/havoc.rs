@@ -1,11 +1,11 @@
 use super::{struct_visit_key, StructTy};
 use crate::state::VerifyState;
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::{BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::LinExpr;
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn havoc_struct_fields(
         &self,
         st: &mut VerifyState,

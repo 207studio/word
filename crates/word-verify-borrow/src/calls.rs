@@ -36,7 +36,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         let mut ret = Paths::new();
         let mut exits = Vec::new();
         let mut cells = Vec::new();
-        if let Some(callee_out) = &known {
+        if let Some(callee_out) = known {
             let sites: BTreeSet<usize> = callee_out
                 .rets
                 .values()

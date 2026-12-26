@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use word_ast::ast::Span;
 use word_ast::sourcemap::SourceMap;
-use word_parse::lexer::{tokenize_with_file, TokenKind};
+use word_parse::lexer::{tokenize_with_file, tokenize_with_ranges, TokenKind};
 
 use super::errors::{span_error, syntax_error};
 use super::scan::scan_top_level_symbols;
@@ -429,7 +429,6 @@ pub(super) fn tokenize_workspace(
 
         for path in paths {
             let path_str = path.display().to_string();
-            let file_id = source_map.add_file(&spec.name, &path_str);
             let src = fs::read_to_string(&path).map_err(|e| {
                 PkgError::new(
                     PkgErrorCode::ManifestIo,
@@ -438,7 +437,9 @@ pub(super) fn tokenize_workspace(
                 .with_crate(&spec.name)
                 .with_file(&path_str)
             })?;
-            let tokens = tokenize_with_file(&src, file_id)
+            let file_id = source_map.add_source(&spec.name, &path_str, src);
+            let snapshot = source_map.snapshot(file_id).unwrap();
+            let (tokens, ranges) = tokenize_with_ranges(snapshot.text(), file_id)
                 .map_err(|e| syntax_error(&e, true, &spec.name, &path_str))?;
 
             let raw_uses = scan_top_level_symbols(&tokens, &mut catalog);
@@ -446,6 +447,7 @@ pub(super) fn tokenize_workspace(
                 file_id,
                 path,
                 tokens,
+                ranges,
                 raw_uses,
             });
         }

@@ -5,7 +5,7 @@ use crate::stmt_branch::{arm_guards, joined_value, merge_buf_cap};
 use crate::struct_ssa::Scrutinee;
 use crate::struct_ssa::StructTy;
 use crate::summary::{field_path, place_root_var};
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 use word_hir::HirTy;
@@ -37,7 +37,7 @@ fn widened(found: Option<&Type>) -> Type {
     }
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_let_value(
         &mut self,
@@ -577,7 +577,7 @@ impl<'a> Verifier<'a> {
         let mut surviving_arms: Vec<VerifyState> = Vec::new();
         let mut new_breaks = Vec::new();
         let mut inferred_ty: Option<Type> = match resolved_ty {
-            Type::Infer => self.backend_type(&f.crate_name, None, self.view.binding_ty(stmt)),
+            Type::Infer => self.backend_type(&f.crate_name, None, self.facts.binding_ty(stmt)),
             _ => None,
         };
 
@@ -615,7 +615,7 @@ impl<'a> Verifier<'a> {
                                     .backend_type(
                                         &f.crate_name,
                                         Some(&pty),
-                                        self.view.payload_ty(arm),
+                                        self.facts.payload_ty(arm),
                                     )
                                     .unwrap_or(pty);
                                 self.bind_match_payload(

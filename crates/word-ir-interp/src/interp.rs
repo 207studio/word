@@ -713,8 +713,11 @@ impl<'a> Interpreter<'a> {
 
             if inst_idx < bb.insts.len() {
                 let inst = &bb.insts[inst_idx];
-                self.tick()?;
                 frames.last_mut().expect("non-empty frame stack").inst_idx = inst_idx + 1;
+                if matches!(inst, Inst::Debug(_) | Inst::SourceLine(_)) {
+                    continue;
+                }
+                self.tick()?;
                 if let Some(new_frame) = self.exec_inst(
                     inst,
                     frames.last_mut().expect("non-empty frame stack"),
@@ -875,7 +878,7 @@ impl<'a> Interpreter<'a> {
         let func_name = &frame.func.name;
         let vals = &mut frame.vals;
         match inst {
-            Inst::SourceLine(_) => {}
+            Inst::Debug(_) | Inst::SourceLine(_) => {}
             Inst::FuncAddr { dst, func } => {
                 self.resolve_func(*func)?;
                 set_val(vals, *dst, FUNC_TAG | i64::from(func.0));
@@ -2119,6 +2122,38 @@ mod tests {
             err2.contains("null/guard dereference"),
             "unexpected err: {}",
             err2
+        );
+    }
+
+    #[test]
+    fn debug_metadata_does_not_consume_step_budget() {
+        let function = base_fn(
+            0,
+            "main",
+            vec![],
+            IrRetTy::Unit,
+            vec![BasicBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    Inst::Debug(Box::new(word_ir::debug::DebugEvent::Scope(vec![]))),
+                    Inst::SourceLine(word_ir::debug::SourceLocation {
+                        file_id: 0,
+                        line: 1,
+                    }),
+                ],
+                term: Terminator::Return {
+                    val: None,
+                    len: None,
+                },
+            }],
+        );
+        let module = make_module(vec![function], Some(FuncId(0)), vec![]);
+        let mut hosts = HostRegistry::new();
+        hosts.set_step_limit(1);
+        assert_eq!(
+            interpret_entry_with_hosts(&module, &hosts).unwrap().ret,
+            InterpVal::Unit
         );
     }
 

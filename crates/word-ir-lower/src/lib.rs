@@ -43,7 +43,21 @@ pub fn compile_hir_with_lines(
     opts: LowerOptions,
     opt_level: OptLevel,
 ) -> Result<IrModule, String> {
-    verified(lower::lower_typed(hir, program, opts, true)?, opt_level)
+    compile_linked_hir(hir, program, opts, opt_level, true, &Default::default())
+}
+
+pub fn compile_linked_hir(
+    hir: &HirProgram,
+    program: &Program,
+    opts: LowerOptions,
+    opt_level: OptLevel,
+    track_lines: bool,
+    contract_only: &std::collections::BTreeSet<String>,
+) -> Result<IrModule, String> {
+    verified(
+        lower::lower_typed(hir, program, opts, track_lines, contract_only)?,
+        opt_level,
+    )
 }
 
 fn verified(mut module: IrModule, opt_level: OptLevel) -> Result<IrModule, String> {

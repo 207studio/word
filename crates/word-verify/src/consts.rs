@@ -1,34 +1,35 @@
 use crate::state::{ConstEvalMark, ConstVal};
-use crate::{Owner, Verifier, MAX_SLICE_LEN};
+use crate::{Owner, UnitCx, MAX_SLICE_LEN};
 use std::collections::BTreeMap;
 use std::ops::{Add, Div, Mul, Sub};
 use word_ast::ast::*;
 use word_hir::{canonical_key, DefKind};
 
-impl<'a> Verifier<'a> {
+struct ConstEval<'s, 'a> {
+    cx: UnitCx<'s, 'a>,
+    const_env: BTreeMap<String, ConstVal>,
+    const_types: BTreeMap<String, Type>,
+}
+
+impl<'a> ConstEval<'_, 'a> {
     /// Evaluates all top-level `const` declarations in DAG order with cycle detection,
     /// checked i64 arithmetic, checked shift bounds, and checked div-by-0.
-    pub(crate) fn ensure_consts_evaluated(&mut self) {
-        if self.consts_evaluated {
-            return;
-        }
-        self.consts_evaluated = true;
-
+    fn evaluate(&mut self) {
         let mut decl_map: BTreeMap<String, &'a ConstDecl> = BTreeMap::new();
-        for c in &self.program.consts {
+        for c in &self.cx.program.consts {
             decl_map.insert(canonical_key(&c.crate_name, &c.name), c);
             decl_map.entry(c.name.clone()).or_insert(c);
         }
 
         let mut marks: BTreeMap<String, ConstEvalMark> = BTreeMap::new();
         let mut deps_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for c in &self.program.consts {
+        for c in &self.cx.program.consts {
             let mut deps = Vec::new();
             let mut stack: Vec<&Expr> = vec![&c.value];
             while let Some(cur) = stack.pop() {
                 match &cur.kind {
                     ExprKind::Var(n) => {
-                        if let Some(dep) = decl_map.get(&self.const_slot(&c.crate_name, n)) {
+                        if let Some(dep) = decl_map.get(&self.cx.const_slot(&c.crate_name, n)) {
                             deps.push(canonical_key(&dep.crate_name, &dep.name));
                         }
                     }
@@ -56,8 +57,8 @@ impl<'a> Verifier<'a> {
             deps_map.insert(canonical_key(&c.crate_name, &c.name), deps);
         }
         let mut topo_state: BTreeMap<String, u8> = BTreeMap::new();
-        let mut order: Vec<String> = Vec::with_capacity(self.program.consts.len());
-        for c in &self.program.consts {
+        let mut order: Vec<String> = Vec::with_capacity(self.cx.program.consts.len());
+        for c in &self.cx.program.consts {
             let root = canonical_key(&c.crate_name, &c.name);
             if topo_state.contains_key(&root) {
                 continue;
@@ -85,25 +86,8 @@ impl<'a> Verifier<'a> {
                 let _ = self.eval_const_decl(c, &decl_map, &mut marks);
             }
         }
-        for c in &self.program.consts {
+        for c in &self.cx.program.consts {
             let _ = self.eval_const_decl(c, &decl_map, &mut marks);
-        }
-        self.check_const_agreement();
-
-        // Resolve NamedArray field types inside structs now that const_env is populated.
-        let struct_keys: Vec<String> = self.structs.keys().cloned().collect();
-        for skey in struct_keys {
-            if let Some(fields) = self.structs.get(&skey).cloned() {
-                let mut resolved_fields = Vec::with_capacity(fields.len());
-                for (fname, fty, def) in fields {
-                    let owner = skey
-                        .rsplit_once("::")
-                        .map_or("", |(crate_name, _)| crate_name);
-                    let rty = self.resolve_type(&fty, "<struct>", owner, &Span::new(0, 0));
-                    resolved_fields.push((fname, rty, def));
-                }
-                self.structs.insert(skey, resolved_fields);
-            }
         }
     }
 
@@ -119,7 +103,7 @@ impl<'a> Verifier<'a> {
         }
         match marks.get(&key) {
             Some(ConstEvalMark::Visiting) => {
-                self.emit_diag(
+                self.cx.emit_diag(
                     "E_CONST_CYCLE",
                     Owner {
                         function: &format!("const {}", c.name),
@@ -168,7 +152,7 @@ impl<'a> Verifier<'a> {
                         Some(v)
                     } else {
                         let name = ty.display();
-                        self.emit_diag(
+                        self.cx.emit_diag(
                             "E_CONST_OVERFLOW",
                             Owner {
                                 function: &format!("const {}", c.name),
@@ -187,6 +171,7 @@ impl<'a> Verifier<'a> {
                 }
                 (Type::Enum(ename), ConstVal::Int(n)) => {
                     let valid = self
+                        .cx
                         .enum_discs
                         .get(ename)
                         .map(|ds| ds.iter().any(|d| *d as i128 == n))
@@ -195,7 +180,7 @@ impl<'a> Verifier<'a> {
                         self.define_const(c, v, c.ty.clone());
                         Some(v)
                     } else {
-                        self.emit_diag(
+                        self.cx.emit_diag(
                             "E_TYPE_MISMATCH",
                             Owner {
                                 function: &format!("const {}", c.name),
@@ -213,7 +198,7 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 _ => {
-                    self.emit_diag(
+                    self.cx.emit_diag(
                         "E_TYPE_MISMATCH",
                         Owner {
                             function: &format!("const {}", c.name),
@@ -255,7 +240,7 @@ impl<'a> Verifier<'a> {
                         ConstVal::Int(n) => n as f64,
                         ConstVal::Float(bits) => f64::from_bits(bits),
                         ConstVal::Bool(_) => {
-                            self.emit_diag(
+                            self.cx.emit_diag(
                                 "E_TYPE_MISMATCH",
                                 Owner {
                                     function: &ctx_fn,
@@ -291,7 +276,7 @@ impl<'a> Verifier<'a> {
                         Some(ConstVal::Int(n))
                     }
                     _ => {
-                        self.emit_diag(
+                        self.cx.emit_diag(
                             "E_CAST_RANGE",
                             Owner {
                                 function: &ctx_fn,
@@ -317,9 +302,9 @@ impl<'a> Verifier<'a> {
                 payload,
                 ..
             } => {
-                if let Some(vdecl) = self.enums.get(enum_name).and_then(|m| m.get(variant)) {
+                if let Some(vdecl) = self.cx.enums.get(enum_name).and_then(|m| m.get(variant)) {
                     if payload.is_some() || vdecl.payload.is_some() {
-                        self.emit_diag(
+                        self.cx.emit_diag(
                             "E_CONST_INVALID",
                             Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                             &expr.span,
@@ -334,7 +319,7 @@ impl<'a> Verifier<'a> {
                     }
                     Some(ConstVal::Int(vdecl.discriminant as i128))
                 } else {
-                    self.emit_diag(
+                    self.cx.emit_diag(
                         "E_UNKNOWN_VARIANT",
                         Owner {
                             function: &ctx_fn,
@@ -352,14 +337,14 @@ impl<'a> Verifier<'a> {
                 }
             }
             ExprKind::Var(name) => {
-                let slot = self.const_slot(&owner.crate_name, name);
+                let slot = self.cx.const_slot(&owner.crate_name, name);
                 if let Some(&v) = self.const_env.get(&slot) {
                     return Some(v);
                 }
                 if let Some(&dep_decl) = decl_map.get(&slot) {
                     self.eval_const_decl(dep_decl, decl_map, marks)
                 } else {
-                    self.emit_diag(
+                    self.cx.emit_diag(
                         "E_UNRESOLVED_CONST",
                         Owner {
                             function: &ctx_fn,
@@ -386,7 +371,7 @@ impl<'a> Verifier<'a> {
                         match n.checked_neg().filter(|r| const_fits(*r, &owner.ty)) {
                             Some(res) => Some(ConstVal::Int(res)),
                             None => {
-                                self.emit_diag(
+                                self.cx.emit_diag(
                                 "E_CONST_OVERFLOW",
                                 Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                 &expr.span,
@@ -399,7 +384,7 @@ impl<'a> Verifier<'a> {
                         }
                     }
                     ConstVal::Bool(_) => {
-                        self.emit_diag(
+                        self.cx.emit_diag(
                             "E_TYPE_MISMATCH",
                             Owner {
                                 function: &ctx_fn,
@@ -419,7 +404,7 @@ impl<'a> Verifier<'a> {
                 match v {
                     ConstVal::Bool(b) => Some(ConstVal::Bool(!b)),
                     ConstVal::Int(_) | ConstVal::Float(_) => {
-                        self.emit_diag(
+                        self.cx.emit_diag(
                             "E_TYPE_MISMATCH",
                             Owner {
                                 function: &ctx_fn,
@@ -461,7 +446,7 @@ impl<'a> Verifier<'a> {
                 Some(lv)
             }
             _ => {
-                self.emit_diag(
+                self.cx.emit_diag(
                     "E_CONST_INVALID",
                     Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                     &expr.span,
@@ -497,7 +482,7 @@ impl<'a> Verifier<'a> {
                 match res.filter(|_| !mixed) {
                     Some(x) => Some(ConstVal::Float(x.to_bits())),
                     None => {
-                        self.emit_diag(
+                        self.cx.emit_diag(
                             "E_TYPE_MISMATCH",
                             Owner {
                                 function: &ctx_fn,
@@ -521,7 +506,7 @@ impl<'a> Verifier<'a> {
                     BinOp::Add => match a.checked_add(b).filter(|r| const_fits(*r, &owner.ty)) {
                         Some(res) => Some(ConstVal::Int(res)),
                         None => {
-                            self.emit_diag(
+                            self.cx.emit_diag(
                                 "E_CONST_OVERFLOW",
                                 Owner {
                                     function: &ctx_fn,
@@ -542,7 +527,7 @@ impl<'a> Verifier<'a> {
                     BinOp::Sub => match a.checked_sub(b).filter(|r| const_fits(*r, &owner.ty)) {
                         Some(res) => Some(ConstVal::Int(res)),
                         None => {
-                            self.emit_diag(
+                            self.cx.emit_diag(
                                 "E_CONST_OVERFLOW",
                                 Owner {
                                     function: &ctx_fn,
@@ -563,7 +548,7 @@ impl<'a> Verifier<'a> {
                     BinOp::Mul => match a.checked_mul(b).filter(|r| const_fits(*r, &owner.ty)) {
                         Some(res) => Some(ConstVal::Int(res)),
                         None => {
-                            self.emit_diag(
+                            self.cx.emit_diag(
                                 "E_CONST_OVERFLOW",
                                 Owner {
                                     function: &ctx_fn,
@@ -583,7 +568,7 @@ impl<'a> Verifier<'a> {
                     },
                     BinOp::Div => {
                         if b == 0 {
-                            self.emit_diag(
+                            self.cx.emit_diag(
                                 "E_DIV_BY_ZERO",
                                 Owner {
                                     function: &ctx_fn,
@@ -599,7 +584,7 @@ impl<'a> Verifier<'a> {
                             match a.checked_div(b).filter(|r| const_fits(*r, &owner.ty)) {
                                 Some(res) => Some(ConstVal::Int(res)),
                                 None => {
-                                    self.emit_diag(
+                                    self.cx.emit_diag(
                                             "E_CONST_OVERFLOW",
                                             Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                             &expr.span,
@@ -614,7 +599,7 @@ impl<'a> Verifier<'a> {
                     }
                     BinOp::Mod => {
                         if b == 0 {
-                            self.emit_diag(
+                            self.cx.emit_diag(
                                 "E_DIV_BY_ZERO",
                                 Owner {
                                     function: &ctx_fn,
@@ -630,7 +615,7 @@ impl<'a> Verifier<'a> {
                             match a.checked_rem(b).filter(|r| const_fits(*r, &owner.ty)) {
                                 Some(res) => Some(ConstVal::Int(res)),
                                 None => {
-                                    self.emit_diag(
+                                    self.cx.emit_diag(
                                         "E_CONST_OVERFLOW",
                                         Owner {
                                             function: &ctx_fn,
@@ -654,7 +639,7 @@ impl<'a> Verifier<'a> {
                     BinOp::BitXor => Some(ConstVal::Int(a ^ b)),
                     BinOp::Shl => {
                         if !(0..64).contains(&b) {
-                            self.emit_diag(
+                            self.cx.emit_diag(
                                 "E_SHIFT_OVERFLOW",
                                 Owner {
                                     function: &ctx_fn,
@@ -685,7 +670,7 @@ impl<'a> Verifier<'a> {
                     }
                     BinOp::Shr => {
                         if !(0..64).contains(&b) {
-                            self.emit_diag(
+                            self.cx.emit_diag(
                                 "E_SHIFT_OVERFLOW",
                                 Owner {
                                     function: &ctx_fn,
@@ -711,7 +696,7 @@ impl<'a> Verifier<'a> {
                     BinOp::Gt => Some(ConstVal::Bool(a > b)),
                     BinOp::Ge => Some(ConstVal::Bool(a >= b)),
                     BinOp::And | BinOp::Or => {
-                        self.emit_diag(
+                        self.cx.emit_diag(
                             "E_TYPE_MISMATCH",
                             Owner {
                                 function: &ctx_fn,
@@ -736,7 +721,7 @@ impl<'a> Verifier<'a> {
                 BinOp::Eq => Some(ConstVal::Bool(a == b)),
                 BinOp::Ne => Some(ConstVal::Bool(a != b)),
                 _ => {
-                    self.emit_diag(
+                    self.cx.emit_diag(
                         "E_TYPE_MISMATCH",
                         Owner {
                             function: &ctx_fn,
@@ -755,7 +740,7 @@ impl<'a> Verifier<'a> {
                 }
             },
             _ => {
-                self.emit_diag(
+                self.cx.emit_diag(
                     "E_TYPE_MISMATCH",
                     Owner {
                         function: &ctx_fn,
@@ -790,6 +775,56 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn define_const(&mut self, c: &ConstDecl, v: ConstVal, ty: Type) {
+        let key = canonical_key(&c.crate_name, &c.name);
+        let shadowed = key != c.name
+            && self
+                .cx
+                .program
+                .consts
+                .iter()
+                .any(|o| o.crate_name.is_empty() && o.name == c.name);
+        if key != c.name && !shadowed {
+            self.const_env.insert(c.name.clone(), v);
+            self.const_types.insert(c.name.clone(), ty.clone());
+        }
+        self.const_env.insert(key.clone(), v);
+        self.const_types.insert(key, ty);
+    }
+}
+
+impl crate::Frozen<'_> {
+    pub(super) fn prepare_constants(&mut self) -> Vec<crate::Diagnostic> {
+        let mut eval = ConstEval {
+            cx: UnitCx::new(self),
+            const_env: BTreeMap::new(),
+            const_types: BTreeMap::new(),
+        };
+        eval.evaluate();
+        let ConstEval {
+            cx,
+            const_env,
+            const_types,
+        } = eval;
+        let mut diagnostics = cx.diagnostics;
+        self.const_env = const_env;
+        self.const_types = const_types;
+        let mut structs = std::mem::take(&mut self.structs);
+        let mut cx = UnitCx::new(self);
+        cx.check_const_agreement();
+        for (key, fields) in &mut structs {
+            let owner = key.rsplit_once("::").map_or("", |(name, _)| name);
+            for (_, ty, _) in fields {
+                *ty = cx.resolve_type(ty, "<struct>", owner, &Span::new(0, 0));
+            }
+        }
+        diagnostics.extend(cx.diagnostics);
+        self.structs = structs;
+        diagnostics
+    }
+}
+
+impl<'a> UnitCx<'_, 'a> {
     /// Resolves `Type::NamedArray` using `self.const_env`, rejecting unresolved or negative lengths cleanly.
     pub(crate) fn resolve_type(
         &mut self,
@@ -884,22 +919,6 @@ impl<'a> Verifier<'a> {
             }
             other => other.clone(),
         }
-    }
-
-    fn define_const(&mut self, c: &ConstDecl, v: ConstVal, ty: Type) {
-        let key = canonical_key(&c.crate_name, &c.name);
-        let shadowed = key != c.name
-            && self
-                .program
-                .consts
-                .iter()
-                .any(|o| o.crate_name.is_empty() && o.name == c.name);
-        if key != c.name && !shadowed {
-            self.const_env.insert(c.name.clone(), v);
-            self.const_types.insert(c.name.clone(), ty.clone());
-        }
-        self.const_env.insert(key.clone(), v);
-        self.const_types.insert(key, ty);
     }
 
     pub(crate) fn const_slot(&self, crate_name: &str, name: &str) -> String {

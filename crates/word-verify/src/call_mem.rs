@@ -2,11 +2,11 @@ use crate::call::CallCx;
 use crate::confirm::Term;
 use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, VerifyState};
-use crate::{Verifier, MAX_SLICE_LEN};
+use crate::{UnitCx, MAX_SLICE_LEN};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn judge_mem_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
         let CallCx {
             f,

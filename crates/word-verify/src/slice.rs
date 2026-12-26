@@ -1,12 +1,12 @@
 use crate::intrinsics::CallArgs;
 use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, VerifyState};
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::BTreeSet;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn verify_slice_intrinsic(
         &mut self,
         f: &FnDecl,

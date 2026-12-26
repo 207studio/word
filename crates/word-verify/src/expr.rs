@@ -4,7 +4,7 @@ use crate::float_order::FloatValue;
 use crate::smt_bridge::Obligation;
 use crate::state::{single_var, ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{field_path, field_root};
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
@@ -47,7 +47,7 @@ fn record_element(
     }
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn verify_expr(
         &mut self,
         f: &FnDecl,

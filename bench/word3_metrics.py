@@ -1,5 +1,6 @@
 import argparse
 import csv
+import graphlib
 import hashlib
 import io
 import json
@@ -528,6 +529,12 @@ def debug_rows(run, target, profile, *flags):
             r"rows\.word\s+(\d+)\s+(0x\w+)", output)]
     require("rows.word" in output and set(range(2, 8)) <= {r[1] for r in rows}
             and len({r[0] for r in rows}) >= 6, "DWARF statement rows", name)
+    if run.args.command != "capture":
+        tool = ("dwarfdump", "--debug-info") if platform.system() == "Darwin" else ("readelf", "--debug-dump=info")
+        _, info, _ = run.command(name + "-locals", *tool, path)
+        require("DW_TAG_subprogram" in info and "DW_TAG_base_type" in info
+                and info.count("DW_TAG_variable") == info.count("DW_OP_fbreg") == 3,
+                "DWARF frame locals", name)
     run.record(name + "-lines", rows)
 
 
@@ -866,11 +873,42 @@ def profile_reference(run, archive, build):
     same(run.samples["word-cold"]["output_sha256"], run.samples["word-warm"]["output_sha256"], "profile artifact")
 
 
+VERIFIER_LEAVES = {"word-verify-borrow", "word-verify-logic", "word-verify-contracts"}
+
+
+def stage_one_packages(frozen, graph):
+    same(23, len(frozen), "frozen package count")
+    same(sorted(frozen + list(VERIFIER_LEAVES)), sorted(graph), "Stage 1 packages")
+    return sorted(graph)
+
+
+def compare_baseline(frozen, actual):
+    expected = dict(frozen)
+    same(sorted(frozen), sorted(actual), "baseline observations")
+    expected["packages"] = stage_one_packages(frozen["packages"], actual["packages"])
+    for name in frozen:
+        if re.fullmatch(r"rows-(linux-x64|macos-arm64)-(fast|release)", name):
+            report = actual[name]["result"]
+            require(report["bytes"] > 0 and re.fullmatch(r"[0-9a-f]{64}", report["sha256"]),
+                    "debug artifact", name)
+            result = dict(frozen[name]["result"], bytes=report["bytes"], sha256=report["sha256"])
+            expected[name] = dict(frozen[name], result=result)
+            if name.endswith("-release"):
+                key = name + "-lines"
+                rows = actual[key]
+                same([row[1:] for row in frozen[key]], [row[1:] for row in rows], key)
+                same(frozen[key][0][0], rows[0][0], key + " entry")
+                require(all(left[0] < right[0] for left, right in zip(rows, rows[1:])),
+                        "DWARF instruction order", key)
+                expected[key] = rows
+    same(expected, actual, "baseline")
+
+
 def baseline(run, reference):
     capture = run.args.command == "capture"
     run.report["flags"].update(verification_target="linux-x64", workspace_jobs=1)
     run.report["expected"].update(loop_counts=DENOMINATOR, holdout_pairs=40, ablated_clauses=51,
-                                  local_crates=23, cache_hits=[0, 3, 2, 0])
+                                  local_crates=23 if capture else 26, cache_hits=[0, 3, 2, 0])
     if not capture:
         run.report["expected"]["minimum_rust_tests"] = reference["counters"]["rust_passed"]
     require(TARGET in ("macos-arm64", "linux-x64"), "baseline host", HOST, "BLOCKED")
@@ -887,8 +925,8 @@ def baseline(run, reference):
     if not capture:
         bind_candidate(run)
         same(reference["inputs"]["archive_sha256"], run.inputs["archive_sha256"], "pinned archive")
-    run.record("packages", packages(run.root if capture else ROOT))
-    same(packages(run.root), run.observed["packages"], "local dependencies")
+    frozen = packages(run.root)
+    run.record("packages", frozen if capture else stage_one_packages(frozen, product_graph(ROOT)[0]))
     print("Checking named Rust tests", flush=True)
     rust_gate(run, capture, reference)
     shutil.copytree(CORPUS, run.root / "bench/word3", ignore=shutil.ignore_patterns("__pycache__"))
@@ -911,7 +949,7 @@ def baseline(run, reference):
         frozen_tree(archive)
         profile_reference(run, archive, build)
     else:
-        same(reference["observed"], run.observed, "baseline")
+        compare_baseline(reference["observed"], run.observed)
         print("Tracing the candidate's verification instances", flush=True)
         copy_candidate(run, archive)
         snapshot_observer(run, archive)
@@ -1130,7 +1168,196 @@ def release(run, reference):
     same(1, len(apps), "shared application digest")
 
 
-SUITES = {"baseline": baseline, "detector-controls": detector_controls}
+PRODUCT = {
+    "ast": "", "manifest": "", "smt": "",
+    "own": "ast", "surface": "ast", "hir": "ast", "ir": "ast",
+    "parse": "ast surface", "cap": "ast own", "hash": "ast hir",
+    "mono": "ast surface hir", "pkg": "manifest ast parse surface hir hash",
+    "ir-interp": "ir", "ir-opt": "ir", "ir-lower": "ast mono ir ir-opt hir",
+    "c-abi": "ast mono ir",
+    "codegen-x64": "ast ir ir-lower", "codegen-aarch64": "ast ir ir-lower",
+    "codegen-pe64": "ast ir ir-lower", "codegen-wasm": "ast ir ir-lower",
+    "codegen": "ast ir c-abi codegen-x64 codegen-aarch64 codegen-pe64 codegen-wasm",
+    "verify-borrow": "ast own", "verify-logic": "ast smt", "verify-contracts": "ast hir",
+    "verify": "ast cap own hir smt hash ir verify-borrow verify-logic verify-contracts",
+    "cli": "manifest ast parse surface cap hash hir ir ir-interp ir-lower ir-opt mono pkg verify codegen",
+}
+
+
+def product_graph(root):
+    expected = {f"word-{name}": sorted(f"word-{dep}" for dep in deps.split())
+                for name, deps in PRODUCT.items()}
+    same(26, len(expected), "product nodes")
+    manifest = tomllib.loads((root / "Cargo.toml").read_text())
+    workspace = manifest["workspace"]
+    same(sorted(f"crates/{name}" for name in expected), sorted(workspace["members"]), "members")
+    require(not workspace.get("exclude") and not workspace.get("dependencies"), "workspace overrides", workspace)
+    require(not manifest.keys() & {"package", "patch", "replace", "dependencies", "target",
+                                   "build-dependencies", "dev-dependencies"}, "virtual workspace", root)
+    graph, locked = {}, {}
+    for name in expected:
+        path = root / "crates" / name / "Cargo.toml"
+        data = tomllib.loads(path.read_text())
+        same(name, data["package"]["name"], str(path))
+        same({"workspace": True}, data["package"]["version"], f"{name}.version")
+        require(not data.keys() & {"target", "build-dependencies", "build_dependencies",
+                                   "dev_dependencies", "workspace", "patch", "replace"}, "dependency scope", path)
+        for section in ("dependencies", "dev-dependencies"):
+            for dep, spec in data.get(section, {}).items():
+                require(dep in expected, "external dependency", f"{name} -> {dep}")
+                same({"path": f"../{dep}"}, spec, f"{name}.{section}.{dep}")
+        graph[name] = sorted(data.get("dependencies", {}))
+        locked[name] = sorted(set(graph[name]).union(data.get("dev-dependencies", {})))
+    try:
+        order = list(graphlib.TopologicalSorter(graph).static_order())
+    except graphlib.CycleError as error:
+        raise Gate("product cycle", error.args[1]) from error
+    same(expected, graph, "product dependencies")
+    lock = tomllib.loads((root / "Cargo.lock").read_text())
+    require(not lock.keys() - {"version", "package"}, "unexpected lock sections", sorted(lock))
+    same(sorted(expected), sorted(pkg["name"] for pkg in lock["package"]), "lock packages")
+    for pkg in lock["package"]:
+        name = pkg["name"]
+        require(not pkg.keys() & {"source", "checksum"}, "external lock package", name)
+        same(workspace["package"]["version"], pkg["version"], f"{name}.version")
+        same(locked[name], sorted(pkg.get("dependencies", [])), f"{name}.locked")
+    return graph, order
+
+
+def dag(run, reference):
+    graph, order = product_graph(ROOT)
+    run.record("product", graph)
+    run.record("dependency_order", order)
+    run.counters.update(nodes=len(graph), edges=sum(map(len, graph.values())), external=0)
+
+
+STAGE_TESTS = {
+    ("word-parse", "origins"): (
+        "ranges_match_legacy_positions_and_raw_bytes",
+        "shadowed_for_loop_survives_path_remap",
+        "nested_loops_have_distinct_lexical_parents",
+        "imported_types_and_split_angles_keep_original_offsets",
+        "consecutive_expressions_have_distinct_roots",
+        "failed_expression_leaves_no_open_root",
+        "guarded_loop_preserves_operand_and_rewrite_ranges",
+        "failed_program_discards_only_uncommitted_origins",
+        "repeated_breaks_and_guards_have_distinct_parents",
+        "binary_subtrees_follow_precedence_and_associativity",
+    ),
+    ("word-cli", "origins"): (
+        "scan_keeps_raw_literals_and_only_real_comments",
+    ),
+    ("word-cli", "hir_ssot"): (
+        "hir_is_complete_on_every_production_program_form",
+        "verifier_and_backend_run_on_one_shared_hir",
+        "std_single_file_build_reuses_verified_hir_without_fallbacks",
+        "a_hir_of_another_program_cannot_drive_the_backend",
+        "a_match_bound_local_is_proven_at_the_width_the_backend_compiles",
+        "mixed_bool_and_integer_builtins_cannot_type_as_bool",
+        "dep_extern_c_symbol_never_binds_to_app_prefixed_function",
+        "checked_cli_preserves_shadowed_locals_and_rejects_unproven_ir_without_caching",
+        "baremetal_clock_guard_distinguishes_hardware_cycles_from_host_time",
+    ),
+    ("word-ir-lower", "hir_ssot"): (
+        "lower_program_is_the_hir_path",
+        "a_hir_of_another_program_is_rejected",
+        "the_let_type_in_the_hir_decides_the_layout",
+        "an_edited_scalar_let_type_is_never_silently_ignored",
+        "the_call_target_in_the_hir_decides_the_callee",
+        "untyped_operands_beside_word_sized_builtins_and_shifts_compute_in_i64",
+        "a_let_match_takes_the_type_of_the_first_arm_that_has_a_value",
+        "builtin_calls_without_a_result_type_stop_before_lowering",
+    ),
+    ("word-ir-lower", "fail_closed"): (
+        "value_match_arm_without_a_value_is_rejected",
+        "value_if_in_a_match_arm_yields_the_taken_branch",
+        "value_if_drops_each_branch_local_once",
+        "value_match_arms_that_yield_or_diverge_still_run",
+        "value_match_must_cover_the_scrutinee",
+        "falling_off_a_value_function_is_rejected",
+        "exhaustive_returns_need_no_trailing_ret",
+        "unit_is_never_a_value",
+        "unbindable_or_non_slice_operands_are_rejected",
+        "u64_constants_above_i64_max_compare_and_compute_unsigned",
+        "u64_and_usize_constants_keep_their_type_through_storage",
+        "u64_constant_does_not_narrow_implicitly",
+        "builtin_status_calls_stay_usable_as_i64",
+    ),
+}
+
+
+def stage_tests(run, package, target, *cases):
+    label = f"{package}-{target}"
+    required = cases or STAGE_TESTS[package, target]
+    selection = ["--test", target]
+    if cases:
+        selection = ["--bin", "wordc"] if package == "word-cli" else ["--lib"]
+    filters = ["--exact", *cases] if cases else []
+    _, stdout, stderr = run.command(label, "hstn", "cargo", "test", "--frozen", "-p", package,
+                                    *selection, "--", "--format", "pretty", "--show-output", *filters, cwd=ROOT)
+    passed = re.findall(r"^test (\S+) \.\.\. ok$", stdout.partition("\nsuccesses:")[0], re.M)
+    missing = sorted(set(required) - set(passed))
+    require(not missing, "missing Rust cases", f"{label}: {missing}")
+    count = len(passed)
+    require(len(set(passed)) == count and f"test result: ok. {count} passed; 0 failed; 0 ignored;" in stdout,
+            "Rust selection", label)
+    require(not re.search(r"\bSKIP(?:PED)?\b", stdout + stderr), "skipped Rust execution", label)
+    run.counters[label] = count
+    run.record(label, sorted(passed))
+
+
+def check_lowering_paths(source):
+    bypass = re.compile(r"\b(?:unshared|lower_program|compile_to_\w+|compile_with_debug)\b")
+    for path in sorted(source.rglob("*.rs")):
+        match = bypass.search(path.read_text())
+        if match:
+            raise Gate("unchecked lowering", f"{path}: {match.group()}")
+    require(re.search(r"\bstruct\s+CheckedUnit\b", (source / "pipeline.rs").read_text()),
+            "missing checked unit", "pipeline.rs")
+
+
+def shared_hir(run, reference):
+    cargo_environment(run)
+    stage_tests(run, "word-cli", "hir_ssot")
+    stage_tests(run, "word-cli", "checked-unit",
+                "pipeline::tests::concrete_mirror_rejects_wrong_bodies_missing_drops_and_fallbacks",
+                "pipeline::tests::both_emitters_consume_the_checked_body",
+                "pipeline::tests::open_iface_does_not_mask_incomplete_concrete_method_namesake",
+                "link::tests::changed_dependency_body_is_rechecked_after_successful_crate_proofs")
+    stage_tests(run, "word-ir-lower", "hir_ssot")
+    stage_tests(run, "word-ir-lower", "fail_closed")
+    stage_tests(run, "word-hash", "summaries",
+                "tests::shared_hir_preserves_proof_digests_and_reuses_the_summary_store")
+    stage_tests(run, "word-cap", "effect-bodies",
+                "tests::effects_keep_the_declared_body_and_include_implicit_drops")
+    stage_tests(run, "word-verify", "unit-selection",
+                "unit::frozen_is_sync_and_outcomes_are_send",
+                "tests_hir::broken_hir_cannot_read_or_populate_the_proof_cache",
+                "tests_hir::retargeting_a_call_never_reuses_or_publishes_the_ast_proof",
+                "tests_hir::opaque_indexed_field_uses_the_resolved_hir_owner",
+                "tests_hir::overlapping_array_impls_use_their_own_crates_constants",
+                "tests::file_and_crate_selection_preserve_foreign_drop_instances",
+                "tests::modular_selection_keeps_local_templates_and_their_cache_keys",
+                "tests::test_neon4_crate_cache_skips_external_dep_stubs_with_100pct_hit",
+                "tests_v3::foreign_generic_instances_are_verified_in_crate_cache_mode",
+                "tests_p3b::shadowed_bindings_in_branches_do_not_leak_facts")
+    stage_tests(run, "word-codegen", "baremetal", "tests::test_baremetal_rejects_linux_only_intrinsics")
+    check_lowering_paths(ROOT / "crates/word-cli/src")
+    run.record("unchecked_lowering_calls", 0)
+
+
+def origins(run, reference):
+    cargo_environment(run)
+    stage_tests(run, "word-parse", "origins")
+    stage_tests(run, "word-cli", "origins")
+    stage_tests(run, "word-cli", "wordc",
+                "source::tests::imported_loop_origins_survive_entry_replacement_and_path_remapping")
+    stage_tests(run, "word-pkg", "origins",
+                "tests_workspace::workspace_keeps_origins_in_the_defining_file")
+
+
+STANDALONE = {"detector-controls": detector_controls, "dag": dag, "shared-hir": shared_hir, "origins": origins}
+SUITES = {"baseline": baseline, **STANDALONE}
 
 
 def arguments():
@@ -1152,7 +1379,7 @@ def arguments():
     for key in ("wordc", "baseline_wordc", "reference", "out"):
         if path := getattr(args, key, None):
             setattr(args, key, path.expanduser().resolve())
-    if args.suite != "detector-controls":
+    if args.suite not in STANDALONE:
         if not args.reference or not args.out:
             parser.error("--reference and --out are required")
         if args.command in ("check", "compare") and not args.wordc:
@@ -1181,7 +1408,7 @@ def execute(run):
         baseline(run, None)
         return
     reference = None
-    if args.suite != "detector-controls":
+    if args.suite not in STANDALONE:
         reference = reference_at(args.reference)
         run.report["reference_sha256"] = digest(canonical(reference))
     if args.command == "compare":

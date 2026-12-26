@@ -1,13 +1,13 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use word_smt::{Formula, LinExpr};
 
-use crate::enum_eq::PAYLOAD;
-use crate::prove::formula_vars;
+use crate::payload::PAYLOAD;
+use crate::prove::{formula_vars, Definitions};
 use crate::shared::Shared;
 
-pub(crate) type Meaning = Rc<(Formula, Formula)>;
+pub type Meaning = Rc<(Formula, Formula)>;
 
 const GROUND: u32 = 0;
 const NONE: u32 = u32::MAX;
@@ -67,15 +67,15 @@ struct Fact {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Facts {
+pub struct Facts {
     items: Shared<Vec<Rc<Fact>>>,
     latest: Shared<Vec<u32>>,
     names: Rc<RefCell<Names>>,
 }
 
-pub(crate) struct Cone {
-    pub(crate) facts: Vec<Formula>,
-    pub(crate) omitted: bool,
+pub struct Cone {
+    pub facts: Vec<Formula>,
+    pub omitted: bool,
 }
 
 impl Extend<Formula> for Facts {
@@ -85,7 +85,7 @@ impl Extend<Formula> for Facts {
 }
 
 impl Facts {
-    pub(crate) fn push(&mut self, formula: Formula) {
+    pub fn push(&mut self, formula: Formula) {
         let at = self.items.len() as u32;
         let vars = self.names.borrow_mut().of(&formula);
         let latest: &mut Vec<u32> = &mut self.latest;
@@ -105,11 +105,15 @@ impl Facts {
         self.items.push(Rc::new(Fact { formula, uses }));
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.items.len()
     }
 
-    pub(crate) fn truncate(&mut self, len: usize) {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn truncate(&mut self, len: usize) {
         while self.items.len() > len {
             if let Some(fact) = self.items.pop() {
                 for used in fact.uses.iter() {
@@ -119,19 +123,19 @@ impl Facts {
         }
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &Formula> {
+    pub fn iter(&self) -> impl Iterator<Item = &Formula> {
         self.items.iter().map(|fact| &fact.formula)
     }
 
-    pub(crate) fn to_vec(&self) -> Vec<Formula> {
+    pub fn to_vec(&self) -> Vec<Formula> {
         self.iter().cloned().collect()
     }
 
-    pub(crate) fn cone_of_value(&self, value: &LinExpr) -> Cone {
-        self.cone(&Formula::Le(value.clone()), &BTreeMap::new())
+    pub fn cone_of_value(&self, value: &LinExpr) -> Cone {
+        self.cone(&Formula::Le(value.clone()), &Definitions::new())
     }
 
-    pub(crate) fn cone(&self, goal: &Formula, definitions: &BTreeMap<String, Formula>) -> Cone {
+    pub fn cone(&self, goal: &Formula, definitions: &Definitions) -> Cone {
         let mut names = self.names.borrow_mut();
         let items: &[Rc<Fact>] = &self.items;
         let mut queue = names.of(goal);

@@ -1,0 +1,306 @@
+mod contract_ty;
+pub mod iface;
+mod model;
+pub mod old;
+pub mod privacy;
+#[cfg(test)]
+mod tests;
+
+use iface::subst_type as subst_inv_ty;
+use std::collections::HashMap;
+use std::sync::Arc;
+use word_ast::ast::*;
+use word_hir::{DefId, DefKind, HirProgram};
+
+pub type Bindings = HashMap<String, Type>;
+pub type ItemIssue = (&'static str, String, String, Span, String);
+
+pub struct ContractIssue {
+    pub code: &'static str,
+    pub span: Span,
+    pub message: String,
+    pub contract: Option<String>,
+    pub hint: String,
+}
+
+#[derive(Clone)]
+pub enum Signature<'a> {
+    Declared(&'a FnDecl),
+    Generated(Arc<FnDecl>),
+}
+
+impl std::ops::Deref for Signature<'_> {
+    type Target = FnDecl;
+
+    fn deref(&self) -> &FnDecl {
+        match self {
+            Self::Declared(f) => f,
+            Self::Generated(f) => f,
+        }
+    }
+}
+
+pub struct ContractIndex<'p> {
+    program: &'p Program,
+    structs: HashMap<DefId, &'p StructDecl>,
+    enums: HashMap<DefId, &'p EnumDecl>,
+    sigs: HashMap<DefId, Signature<'p>>,
+    ifaces: HashMap<DefId, &'p IfaceDecl>,
+}
+
+pub fn prepare<'p>(
+    hir: &HirProgram,
+    program: &'p Program,
+) -> Result<ContractIndex<'p>, word_hir::HirError> {
+    hir.validate_structure(program)?;
+    Ok(ContractIndex {
+        program,
+        structs: hir
+            .structs
+            .iter()
+            .zip(&program.structs)
+            .map(|(h, d)| (h.def, d))
+            .collect(),
+        enums: hir
+            .enums
+            .iter()
+            .take(hir.program_enum_count)
+            .zip(&program.enums)
+            .map(|(h, d)| (h.def, d))
+            .collect(),
+        sigs: hir
+            .fns
+            .iter()
+            .zip(&program.functions)
+            .map(|(h, d)| (h.def_id, Signature::Declared(d)))
+            .collect(),
+        ifaces: hir
+            .ifaces
+            .iter()
+            .zip(&program.ifaces)
+            .map(|(h, d)| (h.def, d))
+            .collect(),
+    })
+}
+
+impl<'p> ContractIndex<'p> {
+    pub fn with_externs(
+        mut self,
+        hir: &HirProgram,
+        externs: impl IntoIterator<Item = Arc<FnDecl>>,
+    ) -> Self {
+        self.sigs.extend(
+            hir.externs
+                .iter()
+                .zip(externs)
+                .map(|(h, f)| (h.def, Signature::Generated(f))),
+        );
+        self
+    }
+
+    pub fn signature(&self, id: DefId) -> Option<Signature<'p>> {
+        self.sigs.get(&id).cloned()
+    }
+
+    pub fn bind<'s>(&'s self, hir: &'s HirProgram) -> Contracts<'s, 'p> {
+        Contracts { index: self, hir }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Contracts<'s, 'p> {
+    index: &'s ContractIndex<'p>,
+    hir: &'s HirProgram,
+}
+
+impl<'p> Contracts<'_, 'p> {
+    fn struct_decl(&self, owner: &str, name: &str) -> Option<&'p StructDecl> {
+        let id = self.hir.defs.lookup(DefKind::Struct, owner, name)?;
+        self.index.structs.get(&id).copied()
+    }
+
+    fn enum_decl(&self, owner: &str, name: &str) -> Option<&'p EnumDecl> {
+        let id = self.hir.defs.lookup(DefKind::Enum, owner, name)?;
+        self.index.enums.get(&id).copied()
+    }
+
+    fn sig_named(&self, owner: &str, name: &str) -> Option<Signature<'p>> {
+        self.index.signature(self.hir.defs.lookup_fn(owner, name)?)
+    }
+
+    pub fn function(&self, owner: &str, name: &str) -> Option<&'p FnDecl> {
+        match self.sig_named(owner, name)? {
+            Signature::Declared(f) => Some(f),
+            Signature::Generated(_) => None,
+        }
+    }
+}
+
+pub fn field_path(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Var(v) => Some(v.clone()),
+        ExprKind::FieldAccess(base, field) => {
+            let mut p = field_path(base)?;
+            p.push('.');
+            p.push_str(field);
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
+fn build_field_access_expr(target: &str, fields: &[String], span: Span) -> Expr {
+    let mut e = Expr {
+        kind: ExprKind::Var(target.to_string()),
+        span,
+    };
+    for fld in fields {
+        e = Expr {
+            kind: ExprKind::FieldAccess(Box::new(e), fld.clone()),
+            span,
+        };
+    }
+    e
+}
+
+fn unify_inv_ty(pat: &Type, actual: &Type, map: &mut HashMap<String, Type>) {
+    match (pat, actual) {
+        (Type::TypeParam(tp), _) => {
+            map.entry(tp.clone()).or_insert_with(|| actual.clone());
+        }
+        (Type::Slice(a), Type::Slice(b))
+        | (Type::Array(a, _), Type::Array(b, _))
+        | (Type::NamedArray(a, _), Type::NamedArray(b, _)) => unify_inv_ty(a, b, map),
+        (
+            Type::Generic {
+                name: pa,
+                args: pargs,
+            },
+            Type::Generic {
+                name: aa,
+                args: aargs,
+            },
+        ) if pa == aa && pargs.len() == aargs.len() => {
+            for (p, a) in pargs.iter().zip(aargs.iter()) {
+                unify_inv_ty(p, a, map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn contract_stmt_exprs<'b>(stmts: &'b [Stmt], out: &mut Vec<&'b Expr>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Let {
+                value, refinement, ..
+            } => {
+                out.push(value);
+                if let Some(r) = refinement {
+                    out.push(r);
+                }
+            }
+            StmtKind::LetMatch {
+                scrutinee,
+                arms,
+                refinement,
+                ..
+            } => {
+                out.push(scrutinee);
+                if let Some(r) = refinement {
+                    out.push(r);
+                }
+                for a in arms {
+                    if let Some(p) = &a.pattern {
+                        out.push(p);
+                    }
+                    contract_stmt_exprs(&a.body, out);
+                }
+            }
+            StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => out.push(value),
+            StmtKind::IndexAssign { index, value, .. } => {
+                out.push(index);
+                out.push(value);
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                out.push(cond);
+                contract_stmt_exprs(then_body, out);
+                contract_stmt_exprs(else_body, out);
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                out.push(scrutinee);
+                for a in arms {
+                    if let Some(p) = &a.pattern {
+                        out.push(p);
+                    }
+                    contract_stmt_exprs(&a.body, out);
+                }
+            }
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
+                out.push(cond);
+                for inv in invariants {
+                    out.push(inv);
+                }
+                if let Some(dec) = decreases {
+                    out.push(dec);
+                }
+                contract_stmt_exprs(body, out);
+            }
+            StmtKind::Return(e) | StmtKind::Expr(e) => out.push(e),
+            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        }
+    }
+}
+
+fn contract_child_exprs<'b>(expr: &'b Expr, out: &mut Vec<&'b Expr>) {
+    match &expr.kind {
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            out.push(cond);
+            contract_stmt_exprs(then_body, out);
+            contract_stmt_exprs(else_body, out);
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            out.push(scrutinee);
+            for a in arms {
+                if let Some(p) = &a.pattern {
+                    out.push(p);
+                }
+                contract_stmt_exprs(&a.body, out);
+            }
+        }
+        ExprKind::Try(inner) => out.push(inner),
+        ExprKind::MethodCall { receiver, args, .. } => {
+            out.push(receiver);
+            out.extend(args.iter());
+        }
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => out.extend([l.as_ref(), r.as_ref()]),
+        ExprKind::UnOp(_, x)
+        | ExprKind::Cast(x, _)
+        | ExprKind::FieldAccess(x, _)
+        | ExprKind::ArrayRepeat(x, _)
+        | ExprKind::ArrayRepeatConst(x, _) => out.push(x),
+        ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => out.extend(args),
+        ExprKind::StructLit { fields, .. } => out.extend(fields.iter().map(|(_, e)| e)),
+        ExprKind::EnumVariant { payload, .. } => out.extend(payload.as_deref()),
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Unit
+        | ExprKind::Var(_)
+        | ExprKind::NewResource { .. } => {}
+    }
+}

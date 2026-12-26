@@ -673,7 +673,7 @@ impl CodegenPe64 {
         layout: &FnLayout,
     ) -> Result<(), String> {
         match inst {
-            Inst::SourceLine(_) => {}
+            Inst::Debug(_) | Inst::SourceLine(_) => {}
             Inst::ConstInt { dst, val, .. } => {
                 if !matches!(layout.location(*dst)?, Location::Immediate(_)) {
                     let out = layout.output(*dst)?;

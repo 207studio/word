@@ -227,6 +227,19 @@ fn reached_by_dropping(extra: Vec<StructDecl>, ty: Type) -> BTreeSet<String> {
 }
 
 #[test]
+fn effects_keep_the_declared_body_and_include_implicit_drops() {
+    let mut program = library();
+    program.functions.push(consumer(of("G", vec![param()])));
+    let (items, _) = crate::items::build(&program);
+    let (decl, implicit) = items.functions().next().unwrap();
+    assert!(std::ptr::eq(decl, &program.functions[0]));
+    assert_eq!(decl.body.len(), 1);
+    assert!(!implicit.is_empty());
+    let (_, effects) = items.effects(&BTreeMap::new(), "");
+    assert!(effects["app::f"].keys().any(|s| s.effect == "io"));
+}
+
+#[test]
 fn generic_struct_field_contributes_its_drop() {
     let holder = structure("app", "H", &["T"], vec![("g", of("G", vec![param()]))]);
     assert_eq!(
@@ -392,8 +405,7 @@ fn long_generic_chains_propagate_in_one_visit_per_definition() {
         .push(consumer(of(&name(0), vec![param()])));
     let (items, _) = crate::items::build(&program);
     let start = Instant::now();
-    let (_, effects) =
-        compute_transitive_effects(&items.shadow, &BTreeMap::new(), "", &items.generics);
+    let (_, effects) = items.effects(&BTreeMap::new(), "");
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(effects["app::f"].keys().any(|s| s.effect == "io"));
 }

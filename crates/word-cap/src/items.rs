@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use word_ast::ast::*;
 
 use crate::drops::DropReach;
@@ -21,12 +22,24 @@ pub struct DropUnit {
     pub function: FnDecl,
 }
 
-pub struct Items {
+pub struct Items<'p> {
+    pub program: &'p Program,
     pub units: Vec<DropUnit>,
-    pub externs: Vec<FnDecl>,
+    pub externs: Vec<Arc<FnDecl>>,
     pub own: BTreeMap<String, OwnReport>,
-    pub shadow: Program,
+    implicit: Vec<Vec<Stmt>>,
     pub generics: Generics,
+}
+
+impl Items<'_> {
+    pub fn functions(&self) -> impl Iterator<Item = (&FnDecl, &[Stmt])> + Clone {
+        self.program
+            .functions
+            .iter()
+            .chain(self.units.iter().map(|u| &u.function))
+            .zip(self.implicit.iter().map(Vec::as_slice))
+            .chain(self.externs.iter().map(|f| (f.as_ref(), &[][..])))
+    }
 }
 
 pub fn type_key(crate_name: &str, name: &str) -> String {
@@ -805,7 +818,7 @@ fn check_duplicate_fns(program: &Program, diags: &mut Vec<ItemDiag>) {
     }
 }
 
-pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
+pub fn build(program: &Program) -> (Items<'_>, Vec<ItemDiag>) {
     let table = TypeTable::new(program);
     let mut diags = Vec::new();
     check_duplicate_fns(program, &mut diags);
@@ -815,7 +828,7 @@ pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
     check_foreign_invariants(program, &mut types, &mut diags);
     let units = drop_units(program, &table, &mut diags);
 
-    let externs: Vec<FnDecl> = program
+    let externs = program
         .extern_fns
         .iter()
         .map(|e| {
@@ -832,7 +845,7 @@ pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
                 f.effects.push("ffi".to_string());
             }
             f.is_pub = e.is_pub;
-            f
+            Arc::new(f)
         })
         .collect();
 
@@ -842,8 +855,7 @@ pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
         units.iter().map(|u| u.key.clone()).collect(),
     );
     let mut own = BTreeMap::new();
-    let mut shadow = program.clone();
-    let mut functions = Vec::new();
+    let mut implicit = Vec::with_capacity(program.functions.len() + units.len());
     let all = program.functions.iter().map(|f| (f, None)).chain(
         units
             .iter()
@@ -851,10 +863,9 @@ pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
     );
     for (f, self_param) in all {
         let report = analyze(&table, f, self_param.map(|p| p.name.as_str()));
-        let mut stub = f.clone();
+        let mut calls = Vec::new();
         for (ty, span) in &report.drops {
-            stub.body
-                .push(call_stmt(drop_node_name(ty), Vec::new(), *span));
+            calls.push(call_stmt(drop_node_name(ty), Vec::new(), *span));
         }
         let mut implied =
             reach.argument_targets(f, self_param.map(|p| p.name.as_str()), &report.drops);
@@ -864,24 +875,20 @@ pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
             }
         }
         for key in &implied {
-            stub.body
-                .push(call_stmt(drop_node_name(key), Vec::new(), f.span));
+            calls.push(call_stmt(drop_node_name(key), Vec::new(), f.span));
         }
-        let mut spawned = Vec::new();
-        spawn_calls(&f.body, &mut spawned);
-        stub.body.extend(spawned);
+        spawn_calls(&f.body, &mut calls);
         own.insert(crate::fn_canonical_key(f), report);
-        functions.push(stub);
+        implicit.push(calls);
     }
-    functions.extend(externs.iter().cloned());
     let generics = generics(program, &units);
-    shadow.functions = functions;
     (
         Items {
+            program,
             units,
             externs,
             own,
-            shadow,
+            implicit,
             generics,
         },
         diags,

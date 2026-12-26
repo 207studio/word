@@ -8,7 +8,7 @@ use crate::interval::extract_lin_bounds;
 use crate::numeric::pinned;
 use crate::prove::formula_vars;
 use crate::state::{single_var, ExprInfo, VerifyState};
-use crate::Verifier;
+use crate::UnitCx;
 
 pub(crate) const MAX_TRACKED_LEN: usize = 64;
 pub(crate) const MAX_PER_KEY_LEN: usize = 16;
@@ -206,7 +206,7 @@ impl VerifyState {
     }
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn resolve_ssa_key_type(&self, st: &VerifyState, key: &str) -> Option<Type> {
         if let Some(ty) = st.var_types.get(key) {
             return Some(ty.clone());

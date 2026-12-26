@@ -370,6 +370,7 @@ struct LoopCtx {
 
 struct Pass<'t, 'a> {
     table: &'t TypeTable<'a>,
+    excluded_instance: Option<&'t Type>,
     crate_name: String,
     copy_params: BTreeSet<String>,
     scopes: Scopes,
@@ -1579,6 +1580,26 @@ impl<'t, 'a> Pass<'t, 'a> {
         }
     }
 
+    fn binding_type(&self, ty: &Type) -> Type {
+        let mut result = ty.clone();
+        if let Some(excluded) = self.excluded_instance {
+            let mut current = &mut result;
+            loop {
+                if current == excluded {
+                    *current = Type::Bool;
+                    break;
+                }
+                match current {
+                    Type::Array(elem, _) | Type::NamedArray(elem, _) | Type::Slice(elem) => {
+                        current = elem
+                    }
+                    _ => break,
+                }
+            }
+        }
+        result
+    }
+
     fn stmt(&mut self, s: &Stmt) -> bool {
         match &s.kind {
             StmtKind::Let {
@@ -1589,16 +1610,13 @@ impl<'t, 'a> Pass<'t, 'a> {
                 ..
             } => {
                 self.check_inout_position(value, false);
-                let borrowing = *ownership == Ownership::View && self.needs_drop(Some(ty));
+                let ty = self.binding_type(ty);
+                let borrowing = *ownership == Ownership::View && self.needs_drop(Some(&ty));
                 let v = self.value(value, if borrowing { Use::Read } else { Use::Move });
                 self.no_escape(&v, &s.span);
                 let inferred =
-                    *ty == Type::Infer || (*ty == Type::I64 && self.move_only(v.ty.as_ref()));
-                let ty = if inferred {
-                    v.ty.clone()
-                } else {
-                    Some(ty.clone())
-                };
+                    ty == Type::Infer || (ty == Type::I64 && self.move_only(v.ty.as_ref()));
+                let ty = if inferred { v.ty.clone() } else { Some(ty) };
                 if *ownership == Ownership::View && self.needs_drop(ty.as_ref()) && is_place(value)
                 {
                     self.diag(
@@ -1630,7 +1648,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     let ty = if *ty == Type::Infer {
                         vty
                     } else {
-                        Some(ty.clone())
+                        Some(self.binding_type(ty))
                     };
                     if let Some(t) = &ty {
                         self.check_supported(t, &s.span);
@@ -1829,6 +1847,24 @@ impl<'t, 'a> Pass<'t, 'a> {
 }
 
 pub fn analyze<'a>(table: &TypeTable<'a>, f: &FnDecl, self_name: Option<&str>) -> OwnReport {
+    analyze_bindings(table, f, self_name, None)
+}
+
+pub fn analyze_without_instance(
+    table: &TypeTable<'_>,
+    f: &FnDecl,
+    self_name: Option<&str>,
+    instance: &Type,
+) -> OwnReport {
+    analyze_bindings(table, f, self_name, Some(instance))
+}
+
+fn analyze_bindings(
+    table: &TypeTable<'_>,
+    f: &FnDecl,
+    self_name: Option<&str>,
+    excluded_instance: Option<&Type>,
+) -> OwnReport {
     let copy_params: BTreeSet<String> = f
         .type_bounds
         .iter()
@@ -1837,6 +1873,7 @@ pub fn analyze<'a>(table: &TypeTable<'a>, f: &FnDecl, self_name: Option<&str>) -
         .collect();
     let mut pass = Pass {
         table,
+        excluded_instance,
         crate_name: f.crate_name.clone(),
         copy_params,
         scopes: vec![Vec::new()],
@@ -1848,8 +1885,9 @@ pub fn analyze<'a>(table: &TypeTable<'a>, f: &FnDecl, self_name: Option<&str>) -
         seen: BTreeSet::new(),
     };
     for p in &f.params {
-        pass.check_supported(&p.ty, &p.span);
-        pass.declare(&p.name, Some(p.ty.clone()), p.ownership, true, false);
+        let ty = pass.binding_type(&p.ty);
+        pass.check_supported(&ty, &p.span);
+        pass.declare(&p.name, Some(ty), p.ownership, true, false);
         if self_name == Some(p.name.as_str()) {
             if let Some(v) = pass.scopes[0].last_mut() {
                 v.live = false;

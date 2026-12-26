@@ -19,7 +19,6 @@ use crate::builtins::reject_builtin_names;
 use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::{PkgError, PkgErrorCode};
 
-#[derive(Clone, Copy)]
 pub(super) struct CrateInput<'a> {
     pub(super) cname: &'a str,
     pub(super) spec: &'a CrateSpec,
@@ -27,7 +26,7 @@ pub(super) struct CrateInput<'a> {
     pub(super) files: &'a [TokenizedFile],
     pub(super) raw_catalogs: &'a BTreeMap<String, RawCatalog>,
     pub(super) exports: &'a BTreeMap<String, ResolvedExports>,
-    pub(super) source_map: &'a SourceMap,
+    pub(super) source_map: &'a mut SourceMap,
 }
 
 pub(super) struct FrontEnd {
@@ -147,6 +146,7 @@ pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
             tf.file_id,
         );
         parser.bind_module_consts(visible_consts[file_idx].clone());
+        parser.track_ranges(tf.ranges.clone());
         let prog = parser.parse_program_raw().map_err(|e| {
             unfoldable_const_error(&e, spec, files, &file_scopes, raw_catalogs, source_map)
                 .unwrap_or_else(|| {
@@ -164,6 +164,7 @@ pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
                 bound_aliases.insert(ta.name.clone(), bound.clone());
             }
         }
+        source_map.set_origins(tf.file_id, parser.into_origins().unwrap());
         parsed_files.push((file_idx, prog));
     }
 

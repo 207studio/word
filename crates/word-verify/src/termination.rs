@@ -30,24 +30,25 @@ impl<'p> Scan<'p> {
 }
 
 impl CallGraph {
-    pub(crate) fn build(program: &Program) -> Self {
+    pub(crate) fn build(items: &word_cap::items::Items<'_>) -> Self {
         let mut fn_sigs: HashMap<String, String> = HashMap::new();
-        for f in &program.functions {
+        for (f, _) in items.functions() {
             let key = fn_canonical_key(f);
             fn_sigs.insert(key.clone(), key.clone());
             fn_sigs.entry(f.name.clone()).or_insert(key);
         }
 
         let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for f in &program.functions {
+        for (f, implicit) in items.functions() {
             let key = fn_canonical_key(f);
             let edges = adj.entry(key).or_default();
             let mut scan = Scan {
                 fn_sigs: &fn_sigs,
-                structs: &program.structs,
+                structs: &items.program.structs,
                 expanded: BTreeSet::new(),
             };
             collect_stmt_calls(&f.crate_name, &f.body, &mut scan, edges);
+            collect_stmt_calls(&f.crate_name, implicit, &mut scan, edges);
         }
 
         let mut index = 0usize;

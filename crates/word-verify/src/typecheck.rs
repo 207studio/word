@@ -1,7 +1,7 @@
 use word_ast::ast::*;
 
 use crate::state::ExprInfo;
-use crate::Verifier;
+use crate::UnitCx;
 
 fn base(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
@@ -17,7 +17,7 @@ fn numeric_literal(e: &Expr) -> bool {
     }
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     /// The type of a value as far as the verifier knows it; string literals are byte slices.
     pub(crate) fn known_type(&self, f: &FnDecl, info: &ExprInfo, expr: &Expr) -> Option<Type> {
         let ours = match &expr.kind {
@@ -28,7 +28,7 @@ impl<'a> Verifier<'a> {
             return ours;
         }
         let typed = self
-            .view
+            .facts
             .expr_ty(expr)
             .filter(|t| !matches!(t, word_hir::HirTy::Resource { .. }));
         self.backend_type(&f.crate_name, ours.as_ref(), typed)

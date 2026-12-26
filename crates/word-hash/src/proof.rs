@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use word_ast::ast::{FnDecl, Program};
 
 use crate::builtins::is_builtin_callee;
-use crate::contract::contract_hash;
+use crate::contract::{contract_hash, contract_hash_with_origin};
 use crate::expand::Closure;
 use crate::hasher::DomainHasher;
 use crate::index::ProgramIndex;
@@ -36,11 +36,15 @@ pub fn target_data_model(target: &str) -> &'static str {
 
 impl<'a> ProgramIndex<'a> {
     pub fn proof_unit_hash(&self, f: &FnDecl) -> String {
+        self.proof_unit_hash_with_origin(f, f.mono_origin.as_deref())
+    }
+
+    fn proof_unit_hash_with_origin(&self, f: &FnDecl, mono_origin: Option<&str>) -> String {
         let mut h = DomainHasher::new(DOMAIN_PROOF_V2);
         h.write_tag("PROOF_UNIT");
         h.write_str(&f.crate_name);
         h.write_bool(f.is_pub);
-        h.write_str(&contract_hash(f));
+        h.write_str(&contract_hash_with_origin(f, mono_origin));
 
         let mut refs = SymbolRefs::default();
         collect_fn_sig_refs(f, &mut refs);
@@ -81,6 +85,23 @@ impl<'a> ProgramIndex<'a> {
         cap_hash: &str,
         dep_abi_hashes: &BTreeMap<String, String>,
     ) -> String {
+        self.proof_unit_hash_v2_with_origin(
+            f,
+            f.mono_origin.as_deref(),
+            target,
+            cap_hash,
+            dep_abi_hashes,
+        )
+    }
+
+    pub fn proof_unit_hash_v2_with_origin(
+        &self,
+        f: &FnDecl,
+        mono_origin: Option<&str>,
+        target: &str,
+        cap_hash: &str,
+        dep_abi_hashes: &BTreeMap<String, String>,
+    ) -> String {
         let mut h = DomainHasher::new(DOMAIN_PROOF_V2);
         h.write_tag("PROOF_UNIT_V2");
         h.write_str(target);
@@ -93,7 +114,7 @@ impl<'a> ProgramIndex<'a> {
             h.write_str(abi_hash);
         }
         h.write_tag("UNIT_DIGEST");
-        h.write_str(&self.proof_unit_hash(f));
+        h.write_str(&self.proof_unit_hash_with_origin(f, mono_origin));
         h.finish_hex()
     }
 }

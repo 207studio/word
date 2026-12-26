@@ -16,7 +16,7 @@ use word_ir_lower::LowerOptions;
 use word_parse::{lexer, parser::Parser};
 
 use crate::link::{link_object, TempDir};
-use crate::pipeline::Lowerable;
+use crate::pipeline::CheckedUnit;
 
 use super::{Captured, Options, Outcome, Report};
 
@@ -122,7 +122,7 @@ impl Suite {
 
     pub fn run(
         self,
-        unit: Lowerable<'_>,
+        unit: &CheckedUnit,
         options: &Options<'_>,
         report: &mut Report,
     ) -> Result<(), String> {
@@ -133,7 +133,7 @@ impl Suite {
             options.opt,
         )?;
         let temp = TempDir::create()?;
-        let exe = build_suite(module, options.target, &temp)?;
+        let exe = build_suite(module, unit.target(), &temp)?;
         for (index, case) in self.cases.into_iter().enumerate() {
             report.tests.push(run_case(
                 &exe,

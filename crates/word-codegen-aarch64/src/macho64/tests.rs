@@ -115,7 +115,7 @@ fn debug_symbols_and_section_relocations() {
             }
             match section.name {
                 "debug_line" => assert_eq!(fields, [main, helper, api]),
-                "debug_info" => assert_eq!(fields, [api]),
+                "debug_info" => assert_eq!(fields, [main, helper, api, api]),
                 "debug_abbrev" => assert!(fields.is_empty()),
                 name => panic!("{name}"),
             }

@@ -942,11 +942,49 @@ pub fn compute_transitive_effects(
     BTreeMap<String, BTreeSet<String>>,
     BTreeMap<String, FnEffects>,
 ) {
+    effects_of(
+        prog,
+        prog.functions.iter().map(|f| (f, &[][..])),
+        sealed,
+        root_crate,
+        generics,
+    )
+}
+
+impl items::Items<'_> {
+    pub fn effects(
+        &self,
+        sealed: &BTreeMap<String, BTreeSet<String>>,
+        root_crate: &str,
+    ) -> (
+        BTreeMap<String, BTreeSet<String>>,
+        BTreeMap<String, FnEffects>,
+    ) {
+        effects_of(
+            self.program,
+            self.functions(),
+            sealed,
+            root_crate,
+            &self.generics,
+        )
+    }
+}
+
+fn effects_of<'p>(
+    prog: &'p Program,
+    functions: impl Iterator<Item = (&'p FnDecl, &'p [Stmt])> + Clone,
+    sealed: &BTreeMap<String, BTreeSet<String>>,
+    root_crate: &str,
+    generics: &Generics,
+) -> (
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, FnEffects>,
+) {
     // Map lookup names (both `crate::name` and unqualified `name`) -> canonical key.
     let mut name_to_key: BTreeMap<String, String> = BTreeMap::new();
     let mut fn_ret_is_slice: BTreeSet<String> = BTreeSet::new();
     let mut fn_ret_struct: BTreeMap<String, String> = BTreeMap::new();
-    for f in &prog.functions {
+    for (f, _) in functions.clone() {
         let key = fn_canonical_key(f);
         name_to_key.insert(key.clone(), key.clone());
         name_to_key
@@ -1012,7 +1050,7 @@ pub fn compute_transitive_effects(
     let mut direct_effs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut direct_callees: BTreeMap<String, BTreeSet<(String, bool)>> = BTreeMap::new();
     let mut instances_of: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for f in &prog.functions {
+    for (f, _) in functions.clone() {
         if let Some(origin) = &f.mono_origin {
             instances_of
                 .entry(origin)
@@ -1021,7 +1059,7 @@ pub fn compute_transitive_effects(
         }
     }
 
-    for f in &prog.functions {
+    for (f, implicit) in functions.clone() {
         let key = fn_canonical_key(f);
         let mut effs: BTreeSet<String> = f.effects.iter().cloned().collect();
         let mut raw_callees = BTreeSet::new();
@@ -1053,7 +1091,7 @@ pub fn compute_transitive_effects(
             shadowed_allocs: BTreeMap::new(),
             breaks: MayFacts::default(),
         };
-        for s in &f.body {
+        for s in f.body.iter().chain(implicit) {
             collect_stmt_direct_calls_and_effects(s, &mut ctx, &mut raw_callees, &mut effs);
         }
         loop {
@@ -1087,10 +1125,8 @@ pub fn compute_transitive_effects(
         direct_callees.insert(key, resolved);
     }
 
-    let crate_of: BTreeMap<String, &str> = prog
-        .functions
-        .iter()
-        .map(|f| {
+    let crate_of: BTreeMap<String, &str> = functions
+        .map(|(f, _)| {
             let name = if f.crate_name.is_empty() {
                 root_crate
             } else {
@@ -1264,8 +1300,7 @@ pub fn audit_program_effects_sealed(
     sealed: &BTreeMap<String, BTreeSet<String>>,
 ) -> EffectAuditReport {
     let (items, _) = crate::items::build(prog);
-    let (fn_direct_effects, fn_effects) =
-        compute_transitive_effects(&items.shadow, sealed, "", &items.generics);
+    let (fn_direct_effects, fn_effects) = items.effects(sealed, "");
     let mut fn_transitive_effects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for key in fn_direct_effects.keys() {
         let charged = charged_effects(key, &fn_effects, &items.generics);
@@ -1289,8 +1324,8 @@ pub fn audit_program_effects_sealed(
         );
     }
 
-    let externs: BTreeSet<String> = items.externs.iter().map(fn_canonical_key).collect();
-    for f in &items.shadow.functions {
+    let externs: BTreeSet<String> = items.externs.iter().map(|f| fn_canonical_key(f)).collect();
+    for (f, _) in items.functions() {
         let key = fn_canonical_key(f);
         if externs.contains(&key) {
             continue;

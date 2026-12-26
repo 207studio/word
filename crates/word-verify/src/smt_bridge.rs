@@ -1,28 +1,16 @@
 use crate::array_ssa::{element_key, source_name, written_marker};
 use crate::cap::fn_canonical_key;
-use crate::confirm::{falsifying_witness, model_satisfies, Candidate, Model};
-use crate::enum_eq::link_payload_equalities;
+use crate::confirm::{model_satisfies, replay, Candidate, Model, WitnessClass};
 use crate::facts::Facts;
 use crate::state::{single_var, ConstVal, VerifyState};
 use crate::summary::{
     field_path, scan_stmts_loop_stack_taint, scan_stmts_loop_uaf_escape, RoSummaryCtx,
 };
-use crate::{Owner, Report, Verifier};
+use crate::{Owner, Report, UnitCx};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr, ProveErr};
-
-pub(crate) fn comparison(op: BinOp, a: LinExpr, b: LinExpr) -> Option<Formula> {
-    match op {
-        BinOp::Eq => Some(Formula::eq(a, b)),
-        BinOp::Ne => Some(Formula::ne(a, b)),
-        BinOp::Lt => Some(Formula::lt(a, b)),
-        BinOp::Le => Some(Formula::le(a, b)),
-        BinOp::Gt => Some(Formula::gt(a, b)),
-        BinOp::Ge => Some(Formula::ge(a, b)),
-        _ => None,
-    }
-}
+pub(crate) use word_verify_logic::prove::{bool_equality, comparison, formula_size};
 
 fn summarize_known_bounds(f: &FnDecl, st: &VerifyState) -> Vec<String> {
     let mut out = Vec::new();
@@ -87,58 +75,7 @@ fn source_model(f: &FnDecl, st: &VerifyState, model: Model) -> Model {
     }
 }
 
-pub(crate) fn formula_size(f: &Formula) -> usize {
-    let mut stack = vec![f];
-    let mut n = 0usize;
-    while let Some(cur) = stack.pop() {
-        n += 1;
-        if n > 128 {
-            return n;
-        }
-        match cur {
-            Formula::And(xs) | Formula::Or(xs) => stack.extend(xs.iter()),
-            Formula::Not(x) => stack.push(x),
-            _ => {}
-        }
-    }
-    n
-}
-
-pub(crate) fn bool_equality(
-    op: BinOp,
-    a: (Formula, Formula),
-    b: (Formula, Formula),
-) -> (Formula, Formula) {
-    let is_true = |(y, n): &(Formula, Formula)| matches!((y, n), (Formula::True, Formula::False));
-    let is_false = |(y, n): &(Formula, Formula)| matches!((y, n), (Formula::False, Formula::True));
-    if is_true(&b) {
-        return if op == BinOp::Eq { a } else { (a.1, a.0) };
-    }
-    if is_false(&b) {
-        return if op == BinOp::Eq { (a.1, a.0) } else { a };
-    }
-    if is_true(&a) {
-        return if op == BinOp::Eq { b } else { (b.1, b.0) };
-    }
-    if is_false(&a) {
-        return if op == BinOp::Eq { (b.1, b.0) } else { b };
-    }
-    let same = Formula::Or(vec![
-        Formula::And(vec![a.0.clone(), b.0.clone()]),
-        Formula::And(vec![a.1.clone(), b.1.clone()]),
-    ]);
-    let differ = Formula::Or(vec![
-        Formula::And(vec![a.0, b.1]),
-        Formula::And(vec![a.1, b.0]),
-    ]);
-    if op == BinOp::Eq {
-        (same, differ)
-    } else {
-        (differ, same)
-    }
-}
-
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn require_effect(&mut self, f: &FnDecl, eff: &str, callee: &str, span: &Span) {
         let declared = f
             .effects
@@ -173,22 +110,29 @@ impl<'a> Verifier<'a> {
             terms: &terms,
             params: &f.params,
             model: &model,
+            facts: &st.path_conds,
+            ranges: &st.ranges,
+            guards: &st.witness_guards,
+            goal,
         };
         if !st.active_loop_invs.is_empty() {
-            let refuted = model_satisfies(candidate, goal);
+            let refuted = model_satisfies(candidate);
             return (
                 crate::DiagCause::InsufficientInvariant,
                 (!refuted).then_some(model),
             );
         }
-        let facts = st.path_conds.to_vec();
-        let facts = link_payload_equalities(&facts, goal).unwrap_or(facts);
-        let witness = (!self.unmodeled_assumption)
-            .then(|| falsifying_witness(candidate, &facts, &st.ranges, &st.witness_guards, goal))
-            .flatten();
+        let witness = if self.unmodeled_assumption {
+            WitnessClass::Unconfirmed
+        } else {
+            replay(candidate)
+        };
         match witness {
-            Some((cause, witness)) => (cause, Some(witness)),
-            None => (crate::DiagCause::UnconfirmedCounterexample, None),
+            WitnessClass::Real(model) => (crate::DiagCause::RealCounterexample, Some(model)),
+            WitnessClass::Contract(model) => {
+                (crate::DiagCause::ContractCounterexample, Some(model))
+            }
+            WitnessClass::Unconfirmed => (crate::DiagCause::UnconfirmedCounterexample, None),
         }
     }
 

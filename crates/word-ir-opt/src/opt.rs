@@ -129,11 +129,12 @@ fn simplify(func: &mut IrFunc, stable: bool) -> bool {
     changed |= fold_and_simplify_func(func);
     let cfg = ControlFlow::new(func);
     changed |= cse::simplify_params(func);
-    let mut pinned = false;
+    let debug = matches!(func.blocks[0].insts.first(), Some(Inst::Debug(_)));
+    let mut pinned = debug;
     if !func.slots.is_empty() {
         changed |= promote::fold_addresses(func, &cfg);
         let slots = analyze_slots(func);
-        pinned = slots.crosses_boundary;
+        pinned |= slots.crosses_boundary;
         if !pinned {
             changed |= promote::run(func, &cfg, slots);
         }
@@ -142,6 +143,9 @@ fn simplify(func: &mut IrFunc, stable: bool) -> bool {
     if !pinned && !func.slots.is_empty() {
         changed |= forward_local_stores(func);
         changed |= eliminate_dead_slot_stores(func);
+    }
+    if debug && !func.slots.is_empty() {
+        changed |= forward_local_stores(func);
     }
     changed |= eliminate_dead_pure_insts(func);
     if !pinned {
@@ -207,7 +211,8 @@ fn rewrite_inst_uses(inst: &mut Inst, alias: &BTreeMap<ValueId, ValueId>) -> boo
 
 fn visit_inst_uses(inst: &mut Inst, mut rw: impl FnMut(&mut ValueId)) {
     match inst {
-        Inst::SourceLine(_)
+        Inst::Debug(_)
+        | Inst::SourceLine(_)
         | Inst::ConstInt { .. }
         | Inst::StrPtr { .. }
         | Inst::SlotAddr { .. }

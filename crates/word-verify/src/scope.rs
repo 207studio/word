@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use word_ast::ast::*;
 
 use crate::own::children;
-use crate::Verifier;
+use crate::UnitCx;
 
 /// Every name a function reads or writes must be bound where it is used.
 struct Scopes<'c> {
@@ -133,7 +133,7 @@ impl Scopes<'_> {
     }
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn report_undefined_names(&mut self, f: &FnDecl) {
         let constants: BTreeSet<&str> = self
             .program

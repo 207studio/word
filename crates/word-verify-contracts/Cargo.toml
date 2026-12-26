@@ -1,0 +1,8 @@
+[package]
+name = "word-verify-contracts"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+word-ast = { path = "../word-ast" }
+word-hir = { path = "../word-hir" }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
@@ -12,11 +13,12 @@ use word_hir::{
 use word_ir::ir::{IrType, ValueId};
 use word_ir::layout::ir_type_of;
 
-use crate::lower::{FnLowerCtx, ModuleLowerCtx};
+use crate::lower::FnLowerCtx;
 
 pub(crate) struct BodyTypes<'p> {
     hir: &'p HirProgram,
     program: &'p Program,
+    callees: &'p Callees<'p>,
     index: HirNodeIndex<'p>,
     unmirrored: Cell<bool>,
 }
@@ -28,9 +30,9 @@ pub(crate) struct HirBodies<'p> {
 }
 
 #[derive(Default)]
-pub(crate) struct Callees {
-    functions: BTreeMap<DefId, FnDecl>,
-    externs: BTreeMap<DefId, ExternFnDecl>,
+pub(crate) struct Callees<'p> {
+    functions: BTreeMap<DefId, Cow<'p, FnDecl>>,
+    externs: BTreeMap<DefId, &'p ExternFnDecl>,
 }
 
 fn mirror_error(e: HirError) -> String {
@@ -60,7 +62,11 @@ fn has_unknown(ty: &HirTy) -> bool {
 }
 
 impl<'p> HirBodies<'p> {
-    pub(crate) fn new(hir: &'p HirProgram, program: &'p Program) -> Result<Self, String> {
+    pub(crate) fn new(
+        hir: &'p HirProgram,
+        program: &'p Program,
+        callees: &'p Callees<'p>,
+    ) -> Result<Self, String> {
         check_count("functions", program.functions.len(), hir.fns.len())?;
         check_count("drops", program.drops.len(), hir.drops.len())?;
         check_count(
@@ -87,6 +93,7 @@ impl<'p> HirBodies<'p> {
             Ok(BodyTypes {
                 hir,
                 program,
+                callees,
                 index,
                 unmirrored: Cell::new(false),
             })
@@ -225,59 +232,55 @@ fn extern_signature(e: &ExternFnDecl) -> FnDecl {
     }
 }
 
-impl Callees {
-    pub(crate) fn new(hir: &HirProgram, program: &Program) -> Self {
+impl<'p> Callees<'p> {
+    pub(crate) fn new(hir: &HirProgram, program: &'p Program) -> Self {
         let mut out = Self::default();
         for (decl, f) in program.functions.iter().zip(&hir.fns) {
-            out.functions.insert(f.def_id, decl.clone());
+            out.functions.insert(f.def_id, Cow::Borrowed(decl));
         }
         for (decl, e) in program.extern_fns.iter().zip(&hir.externs) {
-            out.functions.insert(e.def, extern_signature(decl));
-            out.externs.insert(e.def, decl.clone());
+            out.functions
+                .insert(e.def, Cow::Owned(extern_signature(decl)));
+            out.externs.insert(e.def, decl);
         }
         out
     }
 }
 
-impl ModuleLowerCtx {
-    pub(crate) fn callee(&self, types: &BodyTypes, call: &Expr) -> Option<&FnDecl> {
+impl<'p> BodyTypes<'p> {
+    pub(crate) fn callee(&self, call: &Expr) -> Option<&'p FnDecl> {
         let ExprKind::Call { callee, .. } = &call.kind else {
             return None;
         };
-        let HirCallTarget::Direct(id, _) = types.target(call)? else {
+        let HirCallTarget::Direct(id, _) = self.target(call)? else {
             return None;
         };
-        self.callees.functions.get(id).filter(|f| f.name == *callee)
+        self.function(*id).filter(|f| f.name == *callee)
     }
 
-    pub(crate) fn extern_callee(&self, types: &BodyTypes, call: &Expr) -> Option<&ExternFnDecl> {
-        let HirCallTarget::Direct(id, _) = types.target(call)? else {
+    pub(crate) fn extern_callee(&self, call: &Expr) -> Option<&'p ExternFnDecl> {
+        let HirCallTarget::Direct(id, _) = self.target(call)? else {
             return None;
         };
-        if types.hir.defs.get(*id).kind != DefKind::ExternFn {
+        if self.hir.defs.get(*id).kind != DefKind::ExternFn {
             return None;
         }
-        self.callees.externs.get(id)
+        self.callees.externs.get(id).copied()
     }
 
-    pub(crate) fn thread_target(
-        &self,
-        types: &BodyTypes,
-        arg: &Expr,
-        name: &str,
-    ) -> Option<(DefId, &FnDecl)> {
-        let id = match &types.expr(arg)?.kind {
+    pub(crate) fn thread_target(&self, arg: &Expr, name: &str) -> Option<(DefId, &'p FnDecl)> {
+        let id = match &self.expr(arg)?.kind {
             word_hir::HirExprKind::Var {
                 res: HirVarRef::Const(id),
                 ..
             } if self.callees.functions.contains_key(id) => *id,
-            _ => types.hir.defs.lookup_fn("", name)?,
+            _ => self.hir.defs.lookup_fn("", name)?,
         };
-        let decl = self.callees.functions.get(&id)?;
+        let decl = self.function(id)?;
         (decl.name == name).then_some((id, decl))
     }
 
-    pub(crate) fn function(&self, id: DefId) -> Option<&FnDecl> {
-        self.callees.functions.get(&id)
+    pub(crate) fn function(&self, id: DefId) -> Option<&'p FnDecl> {
+        self.callees.functions.get(&id).map(Cow::as_ref)
     }
 }

@@ -95,6 +95,18 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
+fn shared_hir_preserves_proof_digests_and_reuses_the_summary_store() {
+    let mut program = empty_program();
+    program.functions.push(sample_fn("app", true, "f", vec![]));
+    let hir = word_hir::build_hir(&program);
+    let shared = ProgramIndex::with_hir(&program, &hir);
+    let standalone = ProgramIndex::new(&program);
+    assert!(std::sync::Arc::ptr_eq(&shared.summaries, &hir.summaries));
+    let f = &program.functions[0];
+    assert_eq!(shared.proof_unit_hash(f), standalone.proof_unit_hash(f));
+}
+
+#[test]
 fn reexported_sha256_nist_vectors() {
     assert_eq!(
         sha256_hex(b""),

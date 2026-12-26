@@ -397,3 +397,84 @@ fn dep_extern_c_symbol_never_binds_to_app_prefixed_function() {
         "calling both dep's extern C probe and app__probe must lower cleanly"
     );
 }
+
+#[test]
+fn checked_cli_preserves_shadowed_locals_and_rejects_unproven_ir_without_caching() {
+    let temp = std::env::temp_dir().join(format!("word-shadow-hir-{}", std::process::id()));
+    std::fs::create_dir(&temp).unwrap();
+    let source = temp.join("main.word");
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_wordc"))
+            .current_dir(&temp)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let body = "fn main() -> i64 ens ret == 42 { let x = 42; if x == 42 { let x: u32 = 7; if x != 7 { ret 0; } } ret x; }";
+    std::fs::write(&source, body).unwrap();
+    let output = run(&["run", "main.word", "--interp", "--no-cache"]);
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::write(&source, "fn main() -> i64 { ret 9 / 0; }").unwrap();
+    for args in [vec!["ir", "main.word"], vec!["ir", "main.word", "--no-opt"]] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("E_DIV_BY_ZERO"));
+    }
+    std::fs::write(
+        &source,
+        "pub fn add_pair(a: i64, b: i64) -> i64 { ret a + b; } fn main() -> i64 { ret 0; }",
+    )
+    .unwrap();
+    let output = run(&["ir", "main.word"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("E_INT_OVERFLOW"));
+    assert!(!temp.join(".wordcache").exists());
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn baremetal_clock_guard_distinguishes_hardware_cycles_from_host_time() {
+    let temp = std::env::temp_dir().join(format!("word-clock-hir-{}", std::process::id()));
+    std::fs::create_dir(&temp).unwrap();
+    for (effect, intrinsic, allowed) in [("hw", "hw.rdtsc", true), ("clock", "clock.now_ns", false)]
+    {
+        let source = format!("fn main() -> i64 eff {{ {effect} }} {{ ret {intrinsic}(); }}");
+        std::fs::write(temp.join("main.word"), &source).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_wordc"))
+            .current_dir(&temp)
+            .args([
+                "build",
+                "main.word",
+                "--target=baremetal-x64",
+                "--no-cache",
+                "--format=agent",
+                "-o",
+                effect,
+            ])
+            .output()
+            .unwrap();
+        let json = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.success(), allowed, "{json}");
+        assert_eq!(temp.join(effect).exists(), allowed);
+        let program = parse_source(&source);
+        let hir = build_hir(&program);
+        let module = lower_hir_program(&hir, &program, LowerOptions::default()).unwrap();
+        let bytes = word_codegen::x64::CodegenX64::compile_ir_to_baremetal_bytes_for_program(
+            &module, &program,
+        );
+        if allowed {
+            assert_eq!(std::fs::read(temp.join(effect)).unwrap(), bytes.unwrap());
+        } else {
+            assert!(json.contains("E_TARGET_UNSUPPORTED"), "{json}");
+            assert!(bytes.unwrap_err().contains("clock.now_ns"));
+        }
+    }
+    std::fs::remove_dir_all(temp).unwrap();
+}

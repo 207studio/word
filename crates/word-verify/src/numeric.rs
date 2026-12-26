@@ -12,7 +12,7 @@ use crate::interval::extract_lin_bounds;
 use crate::smt_bridge::{bool_equality, comparison, formula_size};
 use crate::state::{ConstVal, ExprInfo, VerifyState};
 use crate::summary::field_path;
-use crate::Verifier;
+use crate::UnitCx;
 
 pub(crate) fn is_comparison(op: BinOp) -> bool {
     matches!(
@@ -126,7 +126,7 @@ fn element_conflict<'t>(target: &'t Type, value: &'t Type) -> Option<(&'t Type, 
     (differs || discriminant).then_some((a, b))
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn type_mismatch(&mut self, f: &FnDecl, span: &Span, message: String) {
         self.emit_fn_diag(
             f,

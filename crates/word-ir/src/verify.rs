@@ -356,6 +356,13 @@ fn check_use_defined(
 
 fn verify_inst(module: &IrModule, func: &IrFunc, inst: &Inst, ctx: &str, errors: &mut Vec<String>) {
     match inst {
+        Inst::Debug(event) => {
+            if let crate::debug::DebugEvent::Local(local) = event.as_ref() {
+                if local.slot.0 as usize >= func.slots.len() {
+                    errors.push(format!("{ctx}: invalid debug slot {}", local.slot.0));
+                }
+            }
+        }
         Inst::SourceLine(source) => {
             if source.line == 0 {
                 errors.push(format!("{ctx}: invalid source line 0"));

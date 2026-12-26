@@ -7,7 +7,7 @@ use crate::confirm::Term;
 use crate::interval::extract_lin_bounds;
 use crate::state::{ConstVal, VerifyState};
 use crate::summary::field_path;
-use crate::Verifier;
+use crate::UnitCx;
 
 const MAX_PRODUCTS: usize = 64;
 const MAX_CONTRACT_PASSES: usize = 64;
@@ -21,84 +21,13 @@ pub(crate) struct Wanted {
     pub(crate) b: LinExpr,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Sign {
-    pub(crate) direction: i128,
-    pub(crate) strict: bool,
-}
+use word_verify_logic::integer::{bounds_of, isqrt, product_range};
+pub(crate) use word_verify_logic::integer::{product_facts, Sign};
 
 #[derive(Debug, PartialEq)]
 enum OperandTy {
     Literal,
     Typed(Type),
-}
-
-pub(crate) struct ProductFacts {
-    pub(crate) nonneg: bool,
-    pub(crate) facts: Vec<Formula>,
-}
-
-pub(crate) fn product_facts(
-    t: &LinExpr,
-    (a, sa): (&LinExpr, Option<Sign>),
-    (b, sb): (&LinExpr, Option<Sign>),
-) -> ProductFacts {
-    let zero = LinExpr::constant(0);
-    let mut out = ProductFacts {
-        nonneg: a == b,
-        facts: Vec::new(),
-    };
-    if a.checked_scale(-1).as_ref() == Some(b) {
-        out.facts.push(Formula::le(t.clone(), zero.clone()));
-    }
-    let (Some(sa), Some(sb)) = (sa, sb) else {
-        return out;
-    };
-    let direction = sa.direction * sb.direction;
-    let Some(signed) = t.checked_scale(direction) else {
-        return out;
-    };
-    if direction > 0 {
-        out.nonneg = true;
-    } else {
-        out.facts.push(Formula::ge(signed.clone(), zero));
-    }
-    if sa.strict && sb.strict {
-        for (side, sign) in [(a, sa), (b, sb)] {
-            if let Some(magnitude) = side.checked_scale(sign.direction) {
-                out.facts.push(Formula::ge(signed.clone(), magnitude));
-            }
-        }
-    }
-    out
-}
-
-fn isqrt(n: i128) -> i128 {
-    let (mut lo, mut hi) = (0i128, i128::from(u64::MAX));
-    while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
-        if mid.checked_mul(mid).is_some_and(|sq| sq <= n) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
-
-fn bounds_of(ty: &Type) -> (i128, i128) {
-    ty.int_bounds()
-        .unwrap_or((i64::MIN as i128, i64::MAX as i128))
-}
-
-fn product_range(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
-    let corners = [
-        a.0.checked_mul(b.0)?,
-        a.0.checked_mul(b.1)?,
-        a.1.checked_mul(b.0)?,
-        a.1.checked_mul(b.1)?,
-    ];
-    Some((*corners.iter().min()?, *corners.iter().max()?))
 }
 
 pub(crate) fn find_product<'s>(
@@ -112,7 +41,7 @@ pub(crate) fn find_product<'s>(
         .map(|(_, _, tmp)| tmp)
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     fn sign_of(&self, st: &mut VerifyState, e: &LinExpr) -> Option<Sign> {
         let holds = |st: &VerifyState, goal: Formula| self.prove(&st.path_conds, &goal).is_ok();
         if self.is_nonneg(st, e) {

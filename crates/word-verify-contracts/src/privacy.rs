@@ -1,27 +1,72 @@
-use super::{build_field_access_expr, contract_child_exprs, subst_inv_ty};
-use crate::state::VerifyState;
-use crate::summary::field_path;
-use crate::Verifier;
+use crate::{
+    build_field_access_expr, contract_child_exprs, field_path, subst_inv_ty, Bindings,
+    ContractIssue, Contracts, ItemIssue,
+};
 use std::collections::HashMap;
 use word_ast::ast::*;
 
-impl<'a> Verifier<'a> {
-    /// Rejects cross-crate contracts (`req`/`ens`/`inv`) that access private fields of an
-    /// `opaque struct` instead of its public `model` properties.
-    pub(crate) fn check_contract_opaque_privacy(
-        &mut self,
+type Operand<'e> = (Option<&'e Type>, &'e Expr);
+type Comparison<'s> =
+    dyn Fn(BinOp, Operand<'_>, Operand<'_>) -> Option<(String, &'static str)> + 's;
+pub struct Queries<'s> {
+    pub typed: &'s dyn Fn(&Expr) -> Option<Type>,
+    pub comparison: &'s Comparison<'s>,
+}
+pub(crate) struct Privacy<'s, 'p> {
+    contracts: Contracts<'s, 'p>,
+    pub(crate) queries: Queries<'s>,
+    issues: Vec<ContractIssue>,
+}
+
+impl<'s, 'p> std::ops::Deref for Privacy<'s, 'p> {
+    type Target = Contracts<'s, 'p>;
+    fn deref(&self) -> &Self::Target {
+        &self.contracts
+    }
+}
+
+impl Contracts<'_, '_> {
+    pub fn check_privacy(
+        &self,
         f: &FnDecl,
-        st: &VerifyState,
+        vars: &Bindings,
         ret_ty: &Type,
+        v_ty: Option<&Type>,
         expr: &Expr,
+        queries: Queries<'_>,
+    ) -> Vec<ContractIssue> {
+        let mut check = Privacy {
+            contracts: *self,
+            queries,
+            issues: Vec::new(),
+        };
+        check.check_contract_opaque_privacy_with_v(f, vars, ret_ty, v_ty, expr);
+        check.issues
+    }
+}
+
+impl Privacy<'_, '_> {
+    fn issue(
+        &mut self,
+        code: &'static str,
+        span: &Span,
+        message: String,
+        contract: Option<String>,
+        hint: String,
     ) {
-        self.check_contract_opaque_privacy_with_v(f, st, ret_ty, None, expr);
+        self.issues.push(ContractIssue {
+            code,
+            span: *span,
+            message,
+            contract,
+            hint,
+        });
     }
 
-    pub(crate) fn check_contract_opaque_privacy_with_v(
+    fn check_contract_opaque_privacy_with_v(
         &mut self,
         f: &FnDecl,
-        st: &VerifyState,
+        st: &Bindings,
         ret_ty: &Type,
         v_ty: Option<&Type>,
         root_expr: &Expr,
@@ -32,11 +77,11 @@ impl<'a> Verifier<'a> {
                 let mut parts = path.split('.');
                 if let Some(root) = parts.next() {
                     let mut cur_ty = if root == "v" {
-                        v_ty.cloned().or_else(|| st.var_types.get(root).cloned())
+                        v_ty.cloned().or_else(|| st.get(root).cloned())
                     } else if root == "ret" {
                         Some(ret_ty.clone())
                     } else {
-                        st.var_types.get(root).cloned()
+                        st.get(root).cloned()
                     };
                     for seg in parts {
                         let (sname, targs) = match cur_ty.clone() {
@@ -44,7 +89,7 @@ impl<'a> Verifier<'a> {
                             Some(Type::Generic { name, args }) => (name, args),
                             _ => break,
                         };
-                        let Some(decl) = self.types.struct_decl(&f.crate_name, &sname) else {
+                        let Some(decl) = self.struct_decl(&f.crate_name, &sname) else {
                             break;
                         };
                         let map: HashMap<String, Type> =
@@ -59,8 +104,7 @@ impl<'a> Verifier<'a> {
                             && decl.crate_name != f.crate_name
                             && decl.fields.iter().any(|(n, _)| n == seg)
                         {
-                            self.emit_fn_diag(
-                                f,
+                            self.issue(
                                 "E_OPAQUE_FIELD_IN_CONTRACT",
                                 &expr.span,
                                 format!(
@@ -88,7 +132,7 @@ impl<'a> Verifier<'a> {
                         _ => None,
                     };
                     if let Some(sname) = sname {
-                        if let Some(decl) = self.types.struct_decl(&f.crate_name, &sname) {
+                        if let Some(decl) = self.struct_decl(&f.crate_name, &sname) {
                             if !decl.models.iter().any(|m| m.name == *seg)
                                 && decl.is_opaque
                                 && !decl.crate_name.is_empty()
@@ -96,8 +140,7 @@ impl<'a> Verifier<'a> {
                                 && decl.crate_name != f.crate_name
                                 && decl.fields.iter().any(|(n, _)| n == seg)
                             {
-                                self.emit_fn_diag(
-                                    f,
+                                self.issue(
                                     "E_OPAQUE_FIELD_IN_CONTRACT",
                                     &expr.span,
                                     format!(
@@ -121,13 +164,16 @@ impl<'a> Verifier<'a> {
             {
                 let lty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, l);
                 let rty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, r);
-                if let Some((why, hint)) = self.enum_comparison_error(
-                    &f.crate_name,
-                    *op,
-                    (lty.as_ref(), l),
-                    (rty.as_ref(), r),
-                ) {
-                    self.enum_comparison_mismatch(f, expr, &why, hint);
+                if let Some((why, hint)) =
+                    (self.queries.comparison)(*op, (lty.as_ref(), l), (rty.as_ref(), r))
+                {
+                    self.issue(
+                        "E_TYPE_MISMATCH",
+                        &expr.span,
+                        format!("`{}`: {}", expr.to_source(), why),
+                        None,
+                        hint.into(),
+                    );
                 }
             }
             match &expr.kind {
@@ -150,7 +196,7 @@ impl<'a> Verifier<'a> {
                         let mut arm_st = st.clone();
                         self.bind_contract_arm_payload(
                             &f.crate_name,
-                            &mut arm_st.var_types,
+                            &mut arm_st,
                             scr_ty.as_ref(),
                             a,
                         );
@@ -169,7 +215,7 @@ impl<'a> Verifier<'a> {
     pub(super) fn check_contract_stmts_opaque_privacy(
         &mut self,
         f: &FnDecl,
-        st: &VerifyState,
+        st: &Bindings,
         ret_ty: &Type,
         v_ty: Option<&Type>,
         stmts: &[Stmt],
@@ -191,7 +237,7 @@ impl<'a> Verifier<'a> {
                     } else {
                         ty.clone()
                     };
-                    local_st.var_types.insert(name.clone(), eff.clone());
+                    local_st.insert(name.clone(), eff.clone());
                     if let Some(r) = refinement {
                         self.check_contract_opaque_privacy_with_v(
                             f,
@@ -224,7 +270,7 @@ impl<'a> Verifier<'a> {
                         let mut arm_st = local_st.clone();
                         self.bind_contract_arm_payload(
                             &f.crate_name,
-                            &mut arm_st.var_types,
+                            &mut arm_st,
                             scr_ty.as_ref(),
                             a,
                         );
@@ -239,7 +285,7 @@ impl<'a> Verifier<'a> {
                     } else {
                         ty.clone()
                     };
-                    local_st.var_types.insert(name.clone(), eff.clone());
+                    local_st.insert(name.clone(), eff.clone());
                     if let Some(r) = refinement {
                         self.check_contract_opaque_privacy_with_v(
                             f,
@@ -289,7 +335,7 @@ impl<'a> Verifier<'a> {
                         let mut arm_st = local_st.clone();
                         self.bind_contract_arm_payload(
                             &f.crate_name,
-                            &mut arm_st.var_types,
+                            &mut arm_st,
                             scr_ty.as_ref(),
                             a,
                         );
@@ -318,22 +364,24 @@ impl<'a> Verifier<'a> {
             }
         }
     }
+}
 
+impl Contracts<'_, '_> {
     pub(super) fn check_struct_expr_opaque_privacy(
         &self,
         owner: &StructDecl,
         expr: &Expr,
-        errs: &mut Vec<(&'static str, String, String, Span, String)>,
+        errs: &mut Vec<ItemIssue>,
     ) {
         self.check_struct_expr_opaque_privacy_with_locals(owner, &HashMap::new(), expr, errs);
     }
 
-    pub(super) fn check_struct_expr_opaque_privacy_with_locals(
+    fn check_struct_expr_opaque_privacy_with_locals(
         &self,
         owner: &StructDecl,
         locals: &HashMap<String, Type>,
         expr: &Expr,
-        errs: &mut Vec<(&'static str, String, String, Span, String)>,
+        errs: &mut Vec<ItemIssue>,
     ) {
         if let Some(path) = field_path(expr) {
             let mut parts = path.split('.');
@@ -351,7 +399,7 @@ impl<'a> Verifier<'a> {
                         Some(Type::Generic { name, args }) => (name, args),
                         _ => break,
                     };
-                    let Some(decl) = self.types.struct_decl(&owner.crate_name, &sname) else {
+                    let Some(decl) = self.struct_decl(&owner.crate_name, &sname) else {
                         break;
                     };
                     let map: HashMap<String, Type> =
@@ -394,7 +442,7 @@ impl<'a> Verifier<'a> {
                     _ => None,
                 };
                 if let Some(sname) = sname {
-                    if let Some(decl) = self.types.struct_decl(&owner.crate_name, &sname) {
+                    if let Some(decl) = self.struct_decl(&owner.crate_name, &sname) {
                         if !decl.models.iter().any(|m| m.name == *seg)
                             && decl.is_opaque
                             && !decl.crate_name.is_empty()
@@ -461,7 +509,7 @@ impl<'a> Verifier<'a> {
         owner: &StructDecl,
         locals: &HashMap<String, Type>,
         stmts: &[Stmt],
-        errs: &mut Vec<(&'static str, String, String, Span, String)>,
+        errs: &mut Vec<ItemIssue>,
     ) {
         let mut local = locals.clone();
         for s in stmts {

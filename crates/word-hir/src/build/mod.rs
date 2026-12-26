@@ -263,7 +263,7 @@ pub fn build_hir(program: &Program) -> HirProgram {
         fns,
         drops,
         ifaces,
-        summaries,
+        summaries: summaries.into(),
         errors,
         program_enum_count: program.enums.len(),
         program_resource_count: program.resources.len(),

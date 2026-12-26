@@ -15,8 +15,7 @@ use crate::json::{
     diag_to_json, emit_error, emit_human_diag, json_opt_str, json_str, json_str_array,
     wants_agent_format,
 };
-use crate::link::{host_target, take_std_flag};
-use crate::pipeline::Lowerable;
+use crate::link::{check_linked, host_target, take_std_flag, LinkError};
 use crate::trust::Trust;
 use crate::{load, load_program_with_imports, single, ws, LoadError};
 use harness::{Suite, DISPATCH};
@@ -205,8 +204,11 @@ impl Options<'_> {
         };
         report.trust = report.trust.union(checked.trust);
         if let Some(suite) = suite {
-            let unit = Lowerable::verified(&checked.program, &checked.hir);
-            suite.run(unit, self, report)?;
+            suite.run(
+                checked.unit.as_ref().expect("linked test suite"),
+                self,
+                report,
+            )?;
         }
         Ok(())
     }
@@ -286,8 +288,17 @@ impl Options<'_> {
                 .linked_program(&name, self.target)
                 .map_err(|e| e.to_string())?;
             linked.functions.push(suite.dispatch.clone());
-            word_pkg::eliminate_dead_code(&mut linked, &[DISPATCH]);
-            if let Err(e) = suite.run(Lowerable::unshared(&linked), self, report) {
+            let dce = word_pkg::eliminate_dead_code(&mut linked, &[DISPATCH]);
+            let unit = match check_linked(&workspace, linked, &name, self.target) {
+                Ok(unit) => unit.with_contract_only(dce.contract_only),
+                Err(LinkError::Rejected(diagnostics)) => {
+                    report.diagnostics.extend(diagnostics);
+                    continue;
+                }
+                Err(LinkError::Pkg(e)) => return Err(e.to_string()),
+                Err(LinkError::Io(e)) => return Err(e),
+            };
+            if let Err(e) = suite.run(&unit, self, report) {
                 report
                     .errors
                     .push(format!("{}::{name}: {e}", path.display()));

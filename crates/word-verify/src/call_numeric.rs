@@ -2,11 +2,11 @@ use crate::call::CallCx;
 use crate::numeric::fold_builtin;
 use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, VerifyState};
-use crate::Verifier;
+use crate::UnitCx;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn judge_numeric_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
         let CallCx {
             f,

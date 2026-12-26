@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use word_ast::ast::*;
 
@@ -21,11 +22,19 @@ pub struct ProgramIndex<'a> {
     pub(crate) alias_map: BTreeMap<String, Vec<&'a TypeAlias>>,
     pub(crate) iface_map: BTreeMap<String, Vec<&'a IfaceDecl>>,
     pub(crate) iface_impls: Vec<&'a IfaceImplDecl>,
-    pub(crate) summaries: word_hir::SummaryStore,
+    pub(crate) summaries: Arc<word_hir::SummaryStore>,
 }
 
 impl<'a> ProgramIndex<'a> {
     pub fn new(prog: &'a Program) -> Self {
+        Self::with_summaries(prog, word_hir::compute_summaries(prog).into())
+    }
+
+    pub fn with_hir(prog: &'a Program, hir: &word_hir::HirProgram) -> Self {
+        Self::with_summaries(prog, Arc::clone(&hir.summaries))
+    }
+
+    fn with_summaries(prog: &'a Program, summaries: Arc<word_hir::SummaryStore>) -> Self {
         let mut fn_by_name: BTreeMap<String, Vec<(&'a FnDecl, String)>> = BTreeMap::new();
         for func in &prog.functions {
             let ch = contract_hash(func);
@@ -175,7 +184,6 @@ impl<'a> ProgramIndex<'a> {
                 .then_with(|| a.method_fns.cmp(&b.method_fns))
         });
 
-        let summaries = word_hir::compute_summaries(prog);
         Self {
             fn_by_name,
             extern_by_name,

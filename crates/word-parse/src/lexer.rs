@@ -1,4 +1,4 @@
-use word_ast::ast::Span;
+use word_ast::{ByteRange, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
@@ -190,6 +190,19 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
 }
 
 pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String> {
+    lex(src, file_id, |_| {})
+}
+
+pub fn tokenize_with_ranges(
+    src: &str,
+    file_id: u32,
+) -> Result<(Vec<Token>, Vec<ByteRange>), String> {
+    let mut ranges = Vec::new();
+    let tokens = lex(src, file_id, |range| ranges.push(range))?;
+    Ok((tokens, ranges))
+}
+
+fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<Token>, String> {
     let bytes = src.as_bytes();
     let mut i = 0;
     let mut line = 1;
@@ -221,6 +234,15 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
         }
 
         let span = Span::with_file(file_id, line, col);
+        let token_start = i;
+        let mut emit = |tokens: &mut Vec<Token>, kind, end| {
+            tokens.push(Token { kind, span });
+            range(ByteRange {
+                file_id,
+                start: token_start,
+                end,
+            });
+        };
 
         // Multiline string literal `"""..."""`
         if ch == '"' && i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
@@ -274,10 +296,7 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
                     span.line, span.col
                 ));
             }
-            tokens.push(Token {
-                kind: TokenKind::Str(s),
-                span,
-            });
+            emit(&mut tokens, TokenKind::Str(s), i);
             continue;
         }
 
@@ -327,10 +346,7 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
             }
             i += 1;
             col += 1;
-            tokens.push(Token {
-                kind: TokenKind::Str(s),
-                span,
-            });
+            emit(&mut tokens, TokenKind::Str(s), i);
             continue;
         }
 
@@ -397,10 +413,7 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
             }
             i += 1;
             col += 1;
-            tokens.push(Token {
-                kind: TokenKind::Int(val as i64),
-                span,
-            });
+            emit(&mut tokens, TokenKind::Int(val as i64), i);
             continue;
         }
 
@@ -433,7 +446,7 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
                         span.line, span.col, text
                     ));
                 };
-                tokens.push(Token { kind, span });
+                emit(&mut tokens, kind, i);
                 continue;
             }
             let start = i;
@@ -475,10 +488,7 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
                             span.line, span.col, text
                         )
                     })?;
-                tokens.push(Token {
-                    kind: TokenKind::Float(value.to_bits()),
-                    span,
-                });
+                emit(&mut tokens, TokenKind::Float(value.to_bits()), i);
                 continue;
             }
             let text: String = src[start..i].chars().filter(|&c| c != '_').collect();
@@ -498,7 +508,7 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
                     span.line, span.col, text
                 ));
             };
-            tokens.push(Token { kind, span });
+            emit(&mut tokens, kind, i);
             continue;
         }
 
@@ -546,26 +556,20 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
                 "bool" => TokenKind::Bool,
                 _ => TokenKind::Ident(text.to_string()),
             };
-            tokens.push(Token { kind, span });
+            emit(&mut tokens, kind, i);
             continue;
         }
 
         // Three-character operators (`..=`, `<=>`)
         if ch == '.' && i + 2 < bytes.len() && bytes[i + 1] == b'.' && bytes[i + 2] == b'=' {
-            tokens.push(Token {
-                kind: TokenKind::DotDotEq,
-                span,
-            });
             i += 3;
+            emit(&mut tokens, TokenKind::DotDotEq, i);
             col += 3;
             continue;
         }
         if ch == '<' && i + 2 < bytes.len() && bytes[i + 1] == b'=' && bytes[i + 2] == b'>' {
-            tokens.push(Token {
-                kind: TokenKind::Iff,
-                span,
-            });
             i += 3;
+            emit(&mut tokens, TokenKind::Iff, i);
             col += 3;
             continue;
         }
@@ -591,8 +595,8 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
             _ => None,
         };
         if let Some(kind) = two {
-            tokens.push(Token { kind, span });
             i += 2;
+            emit(&mut tokens, kind, i);
             col += 2;
             continue;
         }
@@ -629,11 +633,16 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
                 ))
             }
         };
-        tokens.push(Token { kind: one, span });
         i += 1;
+        emit(&mut tokens, one, i);
         col += 1;
     }
 
+    range(ByteRange {
+        file_id,
+        start: i,
+        end: i,
+    });
     tokens.push(Token {
         kind: TokenKind::Eof,
         span: Span::with_file(file_id, line, col),

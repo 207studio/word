@@ -1,7 +1,7 @@
 use word_ast::ast::*;
 
 use crate::state::ExprInfo;
-use crate::Verifier;
+use crate::UnitCx;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum StorePath {
@@ -9,7 +9,7 @@ pub(crate) enum StorePath {
     Inside,
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn check_caller_store(
         &mut self,
         f: &FnDecl,

@@ -432,13 +432,15 @@ pub(crate) enum Outside {
 pub(crate) type OutSlot = BTreeMap<Outside, bool>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Placement {
+pub struct Placement {
     pub(crate) kills: BTreeMap<(usize, String), BTreeSet<(usize, String)>>,
     pub(crate) uses: BTreeSet<(usize, String)>,
     pub(crate) exits: BTreeMap<(usize, String), OutSlot>,
     pub(crate) rets: BTreeMap<String, OutSlot>,
     pub(crate) cells: BTreeMap<(usize, String, String), OutSlot>,
 }
+
+pub type Placements = BTreeMap<String, Placement>;
 
 impl Placement {
     pub(crate) fn coarsen(&mut self) {

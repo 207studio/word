@@ -135,6 +135,7 @@ impl<'a> FnLowerCtx<'a> {
                     ty.display()
                 )
             })?;
+        self.emit_line();
         self.emit(Inst::Call {
             dst: None,
             dst_len: None,
@@ -536,7 +537,7 @@ impl<'a> FnLowerCtx<'a> {
         if droppable && splits {
             binding.drop = Some(self.register_droppable(Place::Slot(slot), bty));
         }
-        self.vars.insert(bname, binding);
+        self.bind_named(bname, binding, false)?;
         Ok(())
     }
 
@@ -689,8 +690,12 @@ pub(crate) fn lower_drop_fn<'a>(
     if let Some(decl) = decl {
         let epilogue = ctx.new_block();
         ctx.epilogue = Some(epilogue);
-        ctx.vars
-            .insert(self_name, Binding::new(Place::Ptr(ptr), ty.clone(), true));
+        ctx.bind_named(
+            self_name,
+            Binding::new(Place::Ptr(ptr), ty.clone(), true),
+            true,
+        )?;
+        ctx.set_exit_source(decl.span, &decl.body)?;
         ctx.lower_block(&decl.body)?;
         ctx.terminate(Terminator::Jump {
             target: epilogue,

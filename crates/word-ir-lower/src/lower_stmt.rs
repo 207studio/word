@@ -857,20 +857,22 @@ impl<'a> FnLowerCtx<'a> {
             let slot = self.alloc_slot(8, 8);
             let addr = self.emit_slot_addr(slot);
             self.emit_store(addr, 0, v, mem_width_of(&eff_ty));
-            self.vars.insert(
+            self.bind_named(
                 name.to_string(),
                 Binding::new(Place::Slot(slot), eff_ty, false),
-            );
+                false,
+            )?;
             return Ok(());
         }
         let eff_ty = inferred.ok_or_else(|| format!("lower: cannot infer type of '{}'", name))?;
         let droppable = self.mod_ctx.drops.needs_drop(&eff_ty);
         if droppable && ownership == Ownership::View {
             if let Some((addr, _)) = self.lower_place(value)? {
-                self.vars.insert(
+                self.bind_named(
                     name.to_string(),
                     Binding::new(Place::Ptr(addr), eff_ty, true),
-                );
+                    false,
+                )?;
                 return Ok(());
             }
         }
@@ -881,7 +883,7 @@ impl<'a> FnLowerCtx<'a> {
         if droppable {
             binding.drop = Some(self.register_droppable(Place::Slot(slot), eff_ty));
         }
-        self.vars.insert(name.to_string(), binding);
+        self.bind_named(name.to_string(), binding, false)?;
         Ok(())
     }
 
@@ -1166,12 +1168,8 @@ impl<'a> FnLowerCtx<'a> {
             }
         }
         if matches!(expr.kind, ExprKind::Call { .. }) {
-            if let Some(ret) = self
-                .mod_ctx
-                .callee(self.types, expr)
-                .map(|f| f.ret_ty.clone())
-            {
-                if self.mod_ctx.extern_callee(self.types, expr).is_none() {
+            if let Some(ret) = self.types.callee(expr).map(|f| f.ret_ty.clone()) {
+                if self.types.extern_callee(expr).is_none() {
                     if self.mod_ctx.layouts.is_aggregate_type(&ret) {
                         let slot = self.alloc_slot_for_type(&ret)?;
                         let addr = self.emit_slot_addr(slot);
@@ -1258,7 +1256,7 @@ impl<'a> FnLowerCtx<'a> {
                 if !self.cur_terminated && self.mod_ctx.drops.needs_drop(&eff_ty) {
                     binding.drop = Some(self.register_droppable(Place::Slot(target_slot), eff_ty));
                 }
-                self.vars.insert(name.clone(), binding);
+                self.bind_named(name.clone(), binding, false)?;
                 Ok(())
             }
             StmtKind::Assign { name, value } => self.lower_assign(name, value),

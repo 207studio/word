@@ -1955,7 +1955,7 @@ fn test_ir_subcommand_outputs_verified_ssa_ir() {
     write_file(
         &valid,
         r#"pub fn add_pair(a: i64, b: i64) -> i64 {
-  ret a + b
+  ret wrapping_add(a, b)
 }
 
 pub fn main() -> i64 {

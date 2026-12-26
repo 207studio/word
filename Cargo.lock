@@ -232,4 +232,31 @@ dependencies = [
  "word-parse",
  "word-smt",
  "word-surface",
+ "word-verify-borrow",
+ "word-verify-contracts",
+ "word-verify-logic",
+]
+
+[[package]]
+name = "word-verify-borrow"
+version = "2.2.0"
+dependencies = [
+ "word-ast",
+ "word-own",
+]
+
+[[package]]
+name = "word-verify-contracts"
+version = "2.2.0"
+dependencies = [
+ "word-ast",
+ "word-hir",
+]
+
+[[package]]
+name = "word-verify-logic"
+version = "2.2.0"
+dependencies = [
+ "word-ast",
+ "word-smt",
 ]

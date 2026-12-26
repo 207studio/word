@@ -111,6 +111,9 @@ fn fmt_func(out: &mut String, module: &IrModule, func: &IrFunc) {
 
 fn fmt_inst(out: &mut String, module: &IrModule, func: &IrFunc, inst: &Inst) {
     match inst {
+        Inst::Debug(event) => {
+            let _ = write!(out, "debug {event:?}");
+        }
         Inst::SourceLine(source) => {
             let _ = write!(out, "line {}:{}", source.file_id, source.line);
         }

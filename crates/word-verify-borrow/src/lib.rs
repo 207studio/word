@@ -1,4 +1,3 @@
-use crate::own::TypeTable;
 use crate::prov::{
     embed, flatten, index_key, is_exact, is_zero, join_freed, names_in, portable, segments, single,
     write, Freed, Ids, Mask, Origin, Origins, OutSlot, Outside, Paths, Placement, Slot, Source,
@@ -7,8 +6,10 @@ use crate::prov::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use word_ast::ast::*;
+use word_own::TypeTable;
 mod calls;
 mod control;
+pub mod prov;
 
 #[derive(Clone, Default, PartialEq)]
 struct Val {
@@ -161,9 +162,9 @@ fn content(ids: &mut Ids, o: Origin) -> Paths {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct BorrowReport {
-    pub(crate) diags: Vec<(Span, String)>,
-    pub(crate) untracked: HashSet<Span>,
+pub struct BorrowReport {
+    pub diags: Vec<(Span, String)>,
+    pub untracked: HashSet<Span>,
 }
 
 struct Loop {
@@ -172,21 +173,32 @@ struct Loop {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Context<'t, 'a> {
-    pub(crate) table: &'t TypeTable<'a>,
-    pub(crate) frees: &'t BTreeMap<String, BTreeSet<usize>>,
-    pub(crate) returns: &'t BTreeMap<String, BTreeSet<usize>>,
-    pub(crate) placements: &'t BTreeMap<String, Rc<Placement>>,
-    pub(crate) drops: &'t BTreeMap<String, String>,
-    pub(crate) explicit: &'t BTreeMap<String, BTreeSet<usize>>,
-    pub(crate) track: bool,
+pub struct Context<'t, 'a> {
+    pub table: &'t TypeTable<'a>,
+    pub frees: &'t BTreeMap<String, BTreeSet<usize>>,
+    pub returns: &'t BTreeMap<String, BTreeSet<usize>>,
+    pub placements: &'t prov::Placements,
+    pub drops: &'t BTreeMap<String, String>,
+    pub explicit: &'t BTreeMap<String, BTreeSet<usize>>,
+    pub track: bool,
 }
 
 #[derive(Default)]
-pub(crate) struct Placed {
-    pub(crate) placements: BTreeMap<String, Rc<Placement>>,
-    pub(crate) reports: BTreeMap<String, BorrowReport>,
-    pub(crate) asked: BTreeMap<String, BTreeSet<String>>,
+pub struct Placed(PlacementIndex);
+
+impl std::ops::Deref for Placed {
+    type Target = PlacementIndex;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive(Default)]
+pub struct PlacementIndex {
+    pub placements: prov::Placements,
+    pub reports: BTreeMap<String, BorrowReport>,
+    pub asked: BTreeMap<String, BTreeSet<String>>,
 }
 
 struct Exit {
@@ -215,7 +227,7 @@ struct Flow<'t, 'a> {
     seen: HashSet<(Span, String)>,
 }
 
-pub(crate) fn diverges(e: &Expr) -> bool {
+pub fn diverges(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit")
 }
 
@@ -1011,10 +1023,10 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let key = self.cx.table.type_key(&self.crate_name, n);
                 let unit = self.cx.drops.get(&key).cloned();
                 self.asked.extend(unit.clone());
-                let unit = unit.and_then(|k| self.cx.placements.get(&k)).cloned();
+                let unit = unit.and_then(|k| self.cx.placements.get(&k));
                 if let Some(unit) = unit {
                     let at = |i: usize| (i == 0).then(|| (v, rel.to_string()));
-                    self.apply_kills(&unit, &at, span, &|_| {
+                    self.apply_kills(unit, &at, span, &|_| {
                         format!("double free: dropping {what} frees a buffer that was (or may have been) freed already")
                     });
                 }
@@ -1162,8 +1174,8 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
     }
 
-    fn summary(&mut self, callee: &str) -> Option<Rc<Placement>> {
-        let found = self.keyed(self.cx.placements, callee).cloned();
+    fn summary(&mut self, callee: &str) -> Option<&'t Placement> {
+        let found = self.keyed(self.cx.placements, callee);
         if found.is_none() {
             self.asked
                 .insert(format!("{}::{}", self.crate_name, callee));
@@ -1196,7 +1208,7 @@ fn single_slot(slot: Slot) -> Paths {
     Paths::from([(String::new(), slot)])
 }
 
-pub(crate) fn analyze(
+pub fn analyze(
     cx: Context<'_, '_>,
     f: &FnDecl,
     unit: bool,
@@ -1245,8 +1257,8 @@ pub(crate) fn analyze(
 const CYCLE_ROUNDS: usize = 8;
 const CELL_LIMIT: usize = 32;
 
-pub(crate) fn place_all(cx: Context<'_, '_>, bodies: &BTreeMap<String, (&FnDecl, bool)>) -> Placed {
-    let mut out = Placed::default();
+pub fn place_all(cx: Context<'_, '_>, bodies: &BTreeMap<String, (&FnDecl, bool)>) -> Placed {
+    let mut out = PlacementIndex::default();
     let mut open: BTreeSet<&str> = BTreeSet::new();
     let mut again: BTreeSet<String> = BTreeSet::new();
     for start in bodies.keys() {
@@ -1281,7 +1293,7 @@ pub(crate) fn place_all(cx: Context<'_, '_>, bodies: &BTreeMap<String, (&FnDecl,
             }
             stack.pop();
             open.remove(key);
-            out.placements.insert(key.to_string(), Rc::new(placement));
+            out.placements.insert(key.to_string(), placement);
             out.reports.insert(key.to_string(), report);
             out.asked.insert(key.to_string(), asked);
         }
@@ -1303,12 +1315,15 @@ pub(crate) fn place_all(cx: Context<'_, '_>, bodies: &BTreeMap<String, (&FnDecl,
                 f,
                 unit,
             );
-            if *out.placements[&key] != placement {
+            if out.placements[&key] != placement {
                 again.extend(users.get(&key).into_iter().flatten().cloned());
-                out.placements.insert(key.clone(), Rc::new(placement));
+                out.placements.insert(key.clone(), placement);
             }
             out.reports.insert(key, report);
         }
     }
-    out
+    Placed(out)
 }
+
+#[cfg(test)]
+mod tests;

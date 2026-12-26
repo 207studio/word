@@ -1,6 +1,6 @@
 use crate::array_ssa::{element_of, repeated, repeated_element, MAX_TRACKED_LEN};
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
-use crate::{Verifier, MAX_SLICE_LEN};
+use crate::{UnitCx, MAX_SLICE_LEN};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use word_ast::ast::*;
@@ -14,7 +14,7 @@ pub(crate) struct VariantExpr<'a> {
     pub(crate) type_args: &'a [Type],
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     #[inline(never)]
     pub(crate) fn enum_variant(
         &mut self,

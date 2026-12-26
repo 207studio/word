@@ -19,6 +19,7 @@ pub(super) struct TokenizedFile {
     pub(super) file_id: u32,
     pub(super) path: PathBuf,
     pub(super) tokens: Vec<Token>,
+    pub(super) ranges: Vec<word_ast::ByteRange>,
     pub(super) raw_uses: Vec<UseDecl>,
 }
 

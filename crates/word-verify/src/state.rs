@@ -40,16 +40,7 @@ impl ResourceStatus {
     }
 }
 
-pub(crate) fn single_var(value: &LinExpr) -> Option<&str> {
-    match (
-        value.constant,
-        value.coeffs.len(),
-        value.coeffs.iter().next(),
-    ) {
-        (0, 1, Some((name, 1))) => Some(name),
-        _ => None,
-    }
-}
+pub(crate) use word_verify_logic::prove::single_var;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ExprInfo {

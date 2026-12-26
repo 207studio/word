@@ -1,19 +1,16 @@
 use std::path::Path;
-use std::process;
 use std::time::Instant;
 
 use word_ast::ast;
 use word_hash::ProofCache;
-use word_hir::HirProgram;
 use word_pkg::PkgError;
 use word_verify::{Diagnostic, Verifier};
 
-use crate::json::{emit_human_diag, emit_pkg_error};
 use crate::link::CacheDir;
 use crate::link::{linked_target_program, LinkError};
 use crate::load::{self, LoadedWorkspace};
 use crate::trust::Trust;
-use crate::ws::{verify_single_file, VerifiedUnit};
+use crate::ws::{default_jobs, verify_workspace_crates};
 use crate::{load_source_with_imports, pipeline, LoadError};
 
 pub struct Request<'a> {
@@ -36,9 +33,8 @@ pub struct Stats {
 }
 
 pub struct Checked {
-    pub program: ast::Program,
+    pub unit: Option<pipeline::CheckedUnit>,
     pub source_map: word_ast::SourceMap,
-    pub hir: HirProgram,
     pub report: Stats,
     pub unverified: Vec<String>,
     pub std_used: Option<String>,
@@ -130,33 +126,34 @@ pub fn check_plain(
     let mut covered = pipeline::instantiated_templates(&program);
     covered.extend(modular_verified);
     let unverified: Vec<String> = templates.difference(&covered).cloned().collect();
-    let hir = word_hir::build_hir(&program);
-    let mut verifier =
-        Verifier::new_with_hir(&program, &hir, req.target).with_sourcemap(&source_map);
-    let report = verifier.verify_program(&mut cache, req.use_cache);
-    if !report.diagnostics.is_empty() {
-        return Err(rejected(report.diagnostics));
-    }
+    let (unit, report) = pipeline::CheckedUnit::verify(
+        program,
+        req.target,
+        &source_map,
+        word_verify::CrateCapPolicy::unrestricted(),
+        &mut cache,
+        req.use_cache,
+    )
+    .map_err(rejected)?;
     if req.use_cache {
         let _ = cache.save();
     }
     let trust = Trust::of_program(&declared)
-        .union(Trust::of_program(&program))
+        .union(Trust::of_program(unit.program()))
         .with_unverified(&unverified);
     Ok(Checked {
         trust,
         verify_us: t_ver.elapsed().as_micros(),
         report: Stats {
-            hir_fallbacks: verifier.hir_fallbacks(),
+            hir_fallbacks: unit.hir_fallbacks(),
             total_functions: report.total_functions,
             cached_hits: report.cached_hits,
             proven_obligations: report.proven_obligations,
             eliminated_bounds_checks: report.eliminated_bounds_checks,
             eliminated_div_checks: report.eliminated_div_checks,
         },
-        program,
+        unit: Some(unit),
         source_map,
-        hir,
         unverified,
         std_used: None,
         parse_us,
@@ -181,23 +178,39 @@ fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<C
         .with_crate(dep)
         .into());
     }
-    let verified = verify_single_file(&ws, &closure, req.target, req.use_cache);
-    let verify_us = t_ver.elapsed().as_micros();
-    let (
-        results,
-        VerifiedUnit {
-            mut program,
-            mut hir,
-            hir_fallbacks,
-        },
-    ) = verified.map_err(|diagnostics| Failure::Rejected {
+    let rejected = |diagnostics| Failure::Rejected {
         diagnostics,
         parse_us,
-        verify_us,
+        verify_us: t_ver.elapsed().as_micros(),
         std_used: std_used.clone(),
-    })?;
+    };
+    let results =
+        verify_workspace_crates(&ws, &closure, req.target, default_jobs(), req.use_cache).results;
+    if results.iter().any(|result| !result.diagnostics.is_empty()) {
+        return Err(rejected(
+            results.into_iter().flat_map(|r| r.diagnostics).collect(),
+        ));
+    }
+    let unit = if req.link {
+        match linked_target_program(&ws, "root", req.target, req.export_pub) {
+            Ok((unit, _)) => Some(unit),
+            Err(LinkError::Pkg(e)) => return Err(e.into()),
+            Err(LinkError::Rejected(diagnostics)) => return Err(rejected(diagnostics)),
+            Err(LinkError::Io(message)) => {
+                return Err(Failure::Load(LoadError::Io {
+                    file: req.file.into(),
+                    message,
+                }))
+            }
+        }
+    } else {
+        None
+    };
+    let verify_us = t_ver.elapsed().as_micros();
     let mut report = Stats {
-        hir_fallbacks,
+        hir_fallbacks: unit
+            .as_ref()
+            .map_or(0, pipeline::CheckedUnit::hir_fallbacks),
         ..Stats::default()
     };
     for r in &results {
@@ -218,44 +231,15 @@ fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<C
                 .collect()
         })
         .unwrap_or_default();
-    if req.link {
-        crate::link::retain_reachable(&mut program, req.export_pub);
-        hir.retain_declarations(&program);
-    }
     let trust = Trust::of_crates(&ws, &closure).with_unverified(&unverified);
     Ok(Checked {
         trust,
-        program,
+        unit,
         source_map: ws.source_map,
-        hir,
         report,
         unverified,
         std_used,
         parse_us,
         verify_us,
     })
-}
-
-pub fn std_program(
-    file: &str,
-    target: &str,
-    std_dir: Option<&Path>,
-    agent_fmt: bool,
-) -> Option<ast::Program> {
-    let exit_pkg = |e: PkgError| -> ! {
-        emit_pkg_error(&e, agent_fmt);
-        process::exit(2);
-    };
-    let loaded = match load::single_file(file, target, std_dir) {
-        Ok(l) => l?,
-        Err(e) => exit_pkg(e),
-    };
-    match linked_target_program(&loaded.ws, "root", target, false) {
-        Ok((p, _)) => Some(p),
-        Err(LinkError::Pkg(e)) => exit_pkg(e),
-        Err(LinkError::Mono(d)) => {
-            emit_human_diag(&d);
-            process::exit(1);
-        }
-    }
 }

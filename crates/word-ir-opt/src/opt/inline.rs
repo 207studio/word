@@ -224,7 +224,7 @@ impl Body {
         let base = caller.blocks.len() as u32;
         let continuation = BlockId(base + self.func.blocks.len() as u32);
         let block = &mut caller.blocks[b];
-        let tail = block.insts.split_off(pos + 1);
+        let mut tail = block.insts.split_off(pos + 1);
         let Some(Inst::Call {
             args,
             dst,
@@ -243,6 +243,28 @@ impl Body {
             },
         );
 
+        use word_ir::debug::{DebugEvent, InlineSite};
+        let mut scope = Vec::new();
+        if let Some(Inst::SourceLine(call)) = block.insts.last() {
+            scope = block
+                .insts
+                .iter()
+                .rev()
+                .find_map(|inst| match inst {
+                    Inst::Debug(event) => match event.as_ref() {
+                        DebugEvent::Scope(stack) => Some(stack.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or_default();
+            tail.insert(0, Inst::Debug(Box::new(DebugEvent::Scope(scope.clone()))));
+            scope.push(InlineSite {
+                name: self.func.name.clone(),
+                call: *call,
+                instance: base,
+            });
+        }
         let slot_base = caller.slots.len() as u32;
         for mut slot in self.func.slots.iter().copied() {
             slot.id = SlotId(slot.id.0 + slot_base);
@@ -271,8 +293,22 @@ impl Body {
             for inst in &mut cloned.insts {
                 visit_inst_uses(inst, remap);
                 remap_defs(inst, remap);
-                if let Inst::SlotAddr { slot, .. } = inst {
-                    slot.0 += slot_base;
+                match inst {
+                    Inst::SlotAddr { slot, .. } => slot.0 += slot_base,
+                    Inst::Debug(event) => match event.as_mut() {
+                        DebugEvent::Local(local) => local.slot.0 += slot_base,
+                        DebugEvent::Scope(stack) => drop(stack.splice(..0, scope.iter().cloned())),
+                    },
+                    _ => {}
+                }
+            }
+            if !scope.is_empty() && cloned.id.0 == base {
+                if let Some(Inst::SourceLine(first)) = cloned
+                    .insts
+                    .iter()
+                    .find(|i| matches!(i, Inst::SourceLine(_)))
+                {
+                    cloned.insts.insert(0, Inst::SourceLine(*first));
                 }
             }
             visit_term_uses(&mut cloned.term, remap);
@@ -324,7 +360,11 @@ fn remap_defs(inst: &mut Inst, remap: impl Fn(&mut ValueId)) {
         Inst::Call { dst, dst_len, .. } | Inst::Intrinsic { dst, dst_len, .. } => {
             dst.iter_mut().chain(dst_len).for_each(remap);
         }
-        Inst::SourceLine(_) | Inst::Store { .. } | Inst::MemCopy { .. } | Inst::MemZero { .. } => {}
+        Inst::Debug(_)
+        | Inst::SourceLine(_)
+        | Inst::Store { .. }
+        | Inst::MemCopy { .. }
+        | Inst::MemZero { .. } => {}
     }
 }
 
@@ -412,6 +452,14 @@ pub(super) fn run(module: &mut IrModule, stable: bool) {
                 let Some(body) = &bodies[callee.0 as usize] else {
                     continue;
                 };
+                if matches!(caller.blocks[b].insts.first(), Some(Inst::Debug(_)))
+                    && !matches!(
+                        caller.blocks[b].insts[..pos].last(),
+                        Some(Inst::SourceLine(_))
+                    )
+                {
+                    continue;
+                }
                 if body.hot_only && depths[b] == 0 {
                     continue;
                 }

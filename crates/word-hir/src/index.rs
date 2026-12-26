@@ -470,3 +470,242 @@ impl<'a> HirNodeIndex<'a> {
         self.expr(e).map(|h| &h.ty)
     }
 }
+
+impl crate::HirProgram {
+    pub fn validate_structure(&self, program: &word_ast::Program) -> Result<(), HirError> {
+        use crate::DefKind;
+        let invalid = || mismatch("", "<program>", Span::new(0, 0));
+        if self.program_enum_count != program.enums.len()
+            || self.program_resource_count != program.resources.len()
+            || !self
+                .enums
+                .iter()
+                .map(|h| h.def)
+                .eq(self.defs.ids_of_kind(DefKind::Enum))
+            || !self
+                .resources
+                .iter()
+                .map(|h| h.def)
+                .eq(self.defs.ids_of_kind(DefKind::Resource))
+        {
+            return Err(invalid());
+        }
+        let enums = self
+            .enums
+            .get(..self.program_enum_count)
+            .ok_or_else(invalid)?;
+        let resources = self
+            .resources
+            .get(..self.program_resource_count)
+            .ok_or_else(invalid)?;
+        macro_rules! declarations {
+            ($kind:ident, $ast:expr, $hir:expr, $name:ident, $id:ident) => {{
+                let typed = $hir;
+                if $ast.len() != typed.len() {
+                    return Err(invalid());
+                }
+                let mut previous = None;
+                for (d, h) in $ast.iter().zip(typed) {
+                    let id = h.$id;
+                    if d.crate_name != h.crate_name
+                        || d.$name != h.$name
+                        || previous.is_some_and(|last| last >= id)
+                        || id.0 as usize >= self.defs.len()
+                    {
+                        return Err(mismatch(&d.crate_name, &d.$name, d.span));
+                    }
+                    let entry = self.defs.get(id);
+                    if entry.kind != DefKind::$kind
+                        || entry.crate_name != d.crate_name
+                        || entry.name != d.$name
+                        || entry.id != id
+                    {
+                        return Err(mismatch(&d.crate_name, &d.$name, d.span));
+                    }
+                    previous = Some(id);
+                }
+            }};
+        }
+        declarations!(Struct, program.structs, &self.structs, name, def);
+        declarations!(Enum, program.enums, enums, name, def);
+        declarations!(Resource, program.resources, resources, name, def);
+        declarations!(Iface, program.ifaces, &self.ifaces, name, def);
+        declarations!(ExternFn, program.extern_fns, &self.externs, name, def);
+        declarations!(Fn, program.functions, &self.fns, name, def_id);
+        declarations!(Drop, program.drops, &self.drops, type_name, def);
+        for (d, h) in program.functions.iter().zip(&self.fns) {
+            if h.owner_crate != self.defs.get(h.def_id).owner_crate
+                || d.type_params != h.type_params
+                || h.params
+                    .iter()
+                    .any(|p| !has_local(&h.locals, p.local, &p.name))
+            {
+                return Err(mismatch(&d.crate_name, &d.name, d.span));
+            }
+            HirNodeIndex::for_fn(d, h)?.validate_references(
+                self,
+                &d.crate_name,
+                &d.name,
+                &h.locals,
+            )?;
+        }
+        for (d, h) in program.drops.iter().zip(&self.drops) {
+            if !has_local(&h.locals, h.self_local, &d.self_name)
+                || h.target
+                    != self
+                        .defs
+                        .lookup(DefKind::Struct, &d.crate_name, &d.type_name)
+                        .or_else(|| self.defs.lookup(DefKind::Enum, &d.crate_name, &d.type_name))
+            {
+                return Err(mismatch(&d.crate_name, &d.type_name, d.span));
+            }
+            HirNodeIndex::for_drop(d, h)?.validate_references(
+                self,
+                &d.crate_name,
+                &d.type_name,
+                &h.locals,
+            )?;
+        }
+        for (d, h) in program.structs.iter().zip(&self.structs) {
+            let fail = |span| mismatch(&d.crate_name, &d.name, span);
+            if d.type_params != h.type_params
+                || !d
+                    .fields
+                    .iter()
+                    .map(|f| &f.0)
+                    .eq(h.fields.iter().map(|f| &f.0))
+                || !d
+                    .models
+                    .iter()
+                    .map(|m| &m.name)
+                    .eq(h.models.iter().map(|m| &m.name))
+            {
+                return Err(fail(d.span));
+            }
+            let mut walk = Mirror::new();
+            walk.exprs(d.invariants.iter(), h.invariants.iter())
+                .ok_or_else(|| fail(d.span))?;
+            for (model, typed) in d.models.iter().zip(&h.models) {
+                walk.optional(Some(&model.expr), typed.expr.as_ref())
+                    .ok_or_else(|| fail(model.span))?;
+            }
+            let mut index = walk.run().map_err(fail)?;
+            index.include_defaults(d, h)?;
+            index.validate_references(self, &d.crate_name, &d.name, &h.locals)?;
+        }
+        for (d, h) in program.enums.iter().zip(enums) {
+            if d.type_params != h.type_params
+                || !d
+                    .variants
+                    .iter()
+                    .map(|v| (&v.name, v.payload.is_some()))
+                    .eq(h.variants.iter().map(|v| (&v.name, v.payload.is_some())))
+            {
+                return Err(mismatch(&d.crate_name, &d.name, d.span));
+            }
+        }
+        for (d, h) in program.ifaces.iter().zip(&self.ifaces) {
+            if d.type_params != h.type_params
+                || !d
+                    .methods
+                    .iter()
+                    .map(|m| (&m.name, m.params.len()))
+                    .eq(h.methods.iter().map(|m| (&m.name, m.params.len())))
+            {
+                return Err(mismatch(&d.crate_name, &d.name, d.span));
+            }
+        }
+        for (d, h) in program.extern_fns.iter().zip(&self.externs) {
+            if !d
+                .params
+                .iter()
+                .map(|p| &p.name)
+                .eq(h.params.iter().map(|p| &p.name))
+            {
+                return Err(mismatch(&d.crate_name, &d.name, d.span));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn has_local(locals: &[crate::HirLocal], id: crate::LocalId, name: &str) -> bool {
+    locals
+        .get(id.0 as usize)
+        .is_some_and(|l| l.id == id && l.name == name)
+}
+
+impl HirNodeIndex<'_> {
+    fn validate_references(
+        &self,
+        hir: &crate::HirProgram,
+        owner: &str,
+        name: &str,
+        locals: &[crate::HirLocal],
+    ) -> Result<(), HirError> {
+        use crate::HirCallTarget;
+        fn valid(hir: &crate::HirProgram, ty: &HirTy) -> bool {
+            match ty {
+                HirTy::Array(elem, _) | HirTy::Slice(elem) => valid(hir, elem),
+                HirTy::Struct(id, args) => {
+                    hir.struct_by_def(*id).is_some() && args.iter().all(|a| valid(hir, a))
+                }
+                HirTy::Enum(id, args) => {
+                    hir.enum_by_def(*id).is_some() && args.iter().all(|a| valid(hir, a))
+                }
+                HirTy::Resource { def, .. } => hir.resource_by_def(*def).is_some(),
+                _ => true,
+            }
+        }
+        let bindings_valid = |arms: &[HirMatchArm]| {
+            arms.iter()
+                .filter_map(|a| a.binding.as_ref())
+                .all(|(n, id, ty)| has_local(locals, *id, n) && valid(hir, ty))
+        };
+        for e in self.exprs.values() {
+            let ok = match &e.kind {
+                HirExprKind::Call { target, .. } | HirExprKind::MethodCall { target, .. } => {
+                    match target {
+                        HirCallTarget::Direct(id, _) => {
+                            hir.fn_by_def(*id).is_some() || hir.extern_by_def(*id).is_some()
+                        }
+                        HirCallTarget::Iface { iface, .. } => {
+                            hir.ifaces.iter().any(|h| h.def == *iface)
+                        }
+                        _ => true,
+                    }
+                }
+                HirExprKind::Match { arms, .. } => bindings_valid(arms),
+                _ => true,
+            };
+            if !ok || !valid(hir, &e.ty) {
+                return Err(mismatch(owner, name, e.span));
+            }
+        }
+        for s in self.stmts.values() {
+            if let HirStmtKind::Let {
+                ty,
+                local,
+                name: binding,
+                ..
+            }
+            | HirStmtKind::LetMatch {
+                ty,
+                local,
+                name: binding,
+                ..
+            } = &s.kind
+            {
+                if !valid(hir, ty) || !has_local(locals, *local, binding) {
+                    return Err(mismatch(owner, name, s.span));
+                }
+            }
+            if let HirStmtKind::Match { arms, .. } | HirStmtKind::LetMatch { arms, .. } = &s.kind {
+                if !bindings_valid(arms) {
+                    return Err(mismatch(owner, name, s.span));
+                }
+            }
+        }
+        Ok(())
+    }
+}

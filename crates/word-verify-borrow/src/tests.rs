@@ -1,0 +1,114 @@
+use super::*;
+
+#[test]
+fn placement_boundary_is_send_and_sync() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<Context<'_, '_>>();
+    shareable::<Placed>();
+    shareable::<BorrowReport>();
+}
+
+fn call(line: usize, callee: &str, args: Vec<ExprKind>) -> Expr {
+    let span = Span::new(line, 1);
+    Expr {
+        kind: ExprKind::Call {
+            callee: callee.into(),
+            args: args.into_iter().map(|kind| Expr { kind, span }).collect(),
+            type_args: vec![],
+        },
+        span,
+    }
+}
+
+fn function(name: &str, before: Option<Expr>, ret: Expr) -> FnDecl {
+    let span = ret.span;
+    let mut body = Vec::new();
+    if let Some(expr) = before {
+        body.push(Stmt {
+            span: expr.span,
+            kind: StmtKind::Expr(expr),
+        });
+    }
+    body.push(Stmt {
+        span,
+        kind: StmtKind::Return(ret),
+    });
+    FnDecl {
+        is_pub: false,
+        crate_name: String::new(),
+        name: name.into(),
+        params: vec![Param {
+            name: "p".into(),
+            ownership: Ownership::Copy,
+            ty: Type::I64,
+            refinement: None,
+            span,
+        }],
+        ret_ty: Type::I64,
+        ret_ownership: Ownership::Copy,
+        ret_refinement: None,
+        effects: vec!["mem".into(), "raw_mem".into()],
+        requires: vec![],
+        ensures: vec![],
+        decreases: None,
+        body,
+        type_params: vec![],
+        type_bounds: vec![],
+        mono_origin: None,
+        method_of: None,
+        method_name: None,
+        is_extern_c: false,
+        span,
+    }
+}
+
+#[test]
+fn realloc_invalidates_only_the_old_pointer_across_calls() {
+    use ExprKind::{Int, Var};
+    let pointer = || Var("p".into());
+    let grow = |line| call(line, "grow", vec![pointer()]);
+    let load = |line, address| call(line, "mem.load_i64", vec![address, Int(0)]);
+    let program = Program {
+        functions: vec![
+            function("bad", Some(grow(1)), load(2, pointer())),
+            function("good", None, load(3, grow(3).kind)),
+            function(
+                "grow",
+                None,
+                call(4, "mem.realloc", vec![pointer(), Int(8), Int(32)]),
+            ),
+        ],
+        ..Program::default()
+    };
+    let bodies = program
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), (f, false)))
+        .collect();
+    let empty = BTreeMap::new();
+    let placed = place_all(
+        Context {
+            table: &TypeTable::new(&program),
+            frees: &empty,
+            returns: &empty,
+            placements: &prov::Placements::new(),
+            drops: &BTreeMap::new(),
+            explicit: &empty,
+            track: true,
+        },
+        &bodies,
+    );
+    assert_eq!(placed.asked["bad"], BTreeSet::from(["grow".into()]));
+    let growth = &placed.placements["grow"];
+    assert!(growth.kills.contains_key(&(0, String::new())));
+    assert_eq!(growth.rets[""], OutSlot::from([(Outside::Fresh(0), false)]));
+    assert!(placed.reports["grow"].diags.is_empty());
+    assert!(placed.reports["good"].diags.is_empty());
+    assert_eq!(
+        placed.reports["bad"].diags,
+        [(
+            Span::new(2, 1),
+            "use-after-free: `p` points into a buffer that was (or may have been) freed".into()
+        )]
+    );
+}

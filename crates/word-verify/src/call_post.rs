@@ -5,7 +5,7 @@ use crate::state::{ExprInfo, VerifyState};
 use crate::struct_ssa::RetFields;
 use crate::struct_ssa::StructTy;
 use crate::summary::{enum_may_contain_slice, field_path};
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::LinExpr;
@@ -25,7 +25,7 @@ pub(crate) struct PostSubst {
     pub(crate) is_projection: bool,
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn havoc_struct_args(
         &mut self,
         call: &UserCall<'_>,

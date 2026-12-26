@@ -154,6 +154,30 @@ fn the_call_target_in_the_hir_decides_which_contract_is_proven() {
 }
 
 #[test]
+fn retargeting_a_call_never_reuses_or_publishes_the_ast_proof() {
+    let program = parse(
+        "fn lax(x: i64) -> i64 { ret x; }
+         fn strict(x: i64) -> i64 req x > 10 { ret x; }
+         fn caller() -> i64 { ret strict(1); }",
+    );
+    let mut changed = build_hir(&program);
+    retarget_returned_call(&mut changed, "caller", "lax");
+    let mut cache = ProofCache::load("/tmp/word_hir_unused_cache");
+    let edited =
+        Verifier::new_with_hir(&program, &changed, "linux-x64").verify_program(&mut cache, true);
+    assert!(edited.diagnostics.is_empty());
+    let original = Verifier::new(&program).verify_program(&mut cache, true);
+    assert!(original.diagnostics.iter().any(|d| d.function == "caller"));
+    assert!(!cache.is_verified(&original.proof_hashes["caller"]));
+    cache.mark_verified(original.proof_hashes["caller"].clone());
+    let mut changed = build_hir(&program);
+    retarget_returned_call(&mut changed, "caller", "lax");
+    let edited =
+        Verifier::new_with_hir(&program, &changed, "linux-x64").verify_program(&mut cache, true);
+    assert_eq!(edited.cached_hits, 0);
+}
+
+#[test]
 fn the_binding_type_in_the_hir_decides_the_overflow_obligation() {
     let program = parse("fn main(w: i64) -> i64 { let x = w; ret 0; }\n");
     let mut hir = build_hir(&program);
@@ -286,4 +310,81 @@ fn the_corpus_is_verified_without_hir_fallbacks() {
         assert!(report.total_functions > 0, "{name}");
         assert_eq!(verifier.hir_fallbacks(), 0, "{name}");
     }
+}
+
+#[test]
+fn broken_hir_cannot_read_or_populate_the_proof_cache() {
+    let program = parse("opaque struct S { n: i64 } inv n > 0 fn f() { let s = S { n: 0 } }");
+    let baseline = run(&mut Verifier::new(&program));
+    assert!(baseline.diagnostics.iter().any(|d| d.code == "E_TYPE_INV"));
+    let digest = &baseline.proof_hashes["f"];
+    let mut cache = ProofCache::load("/tmp/word_hir_unused_cache");
+    for corrupt in [
+        (|h: &mut HirProgram| h.structs.clear()) as fn(&mut HirProgram),
+        |h| h.structs[0].def = h.fns[0].def_id,
+        |h| h.structs[0].crate_name = "other".into(),
+        |h| h.structs[0].name = "Other".into(),
+        |h| h.structs[0].invariants.clear(),
+        |h| h.fns[0].def_id = word_hir::DefId(u32::MAX),
+        |h| h.fns[0].body.clear(),
+        |h| h.fns[0].locals.clear(),
+        |h| h.program_enum_count = usize::MAX,
+        |h| {
+            let HirStmtKind::Let { ty, .. } = &mut h.fns[0].body[0].kind else {
+                panic!("let")
+            };
+            *ty = HirTy::Struct(word_hir::DefId(u32::MAX), vec![]);
+        },
+    ] {
+        let mut hir = build_hir(&program);
+        corrupt(&mut hir);
+        let report =
+            Verifier::new_with_hir(&program, &hir, "linux-x64").verify_program(&mut cache, true);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E_HIR_DISAGREE"),
+            "{report:?}"
+        );
+        assert_eq!((report.total_functions, report.cached_hits), (0, 0));
+        assert!(report.proof_hashes.is_empty());
+        assert!(!cache.is_verified(digest));
+        cache.mark_verified(digest.clone());
+        let warm =
+            Verifier::new_with_hir(&program, &hir, "linux-x64").verify_program(&mut cache, true);
+        assert_eq!((warm.total_functions, warm.cached_hits), (0, 0));
+        assert_eq!(warm.diagnostics[0].code, "E_HIR_DISAGREE");
+        cache = ProofCache::load("/tmp/word_hir_unused_cache");
+    }
+}
+
+#[test]
+fn opaque_indexed_field_uses_the_resolved_hir_owner() {
+    let mut p = parse("opaque struct Box { raw: i64 } struct Local { raw: i64 } fn f(xs: [Box; 1]) req xs[0].raw >= 0 {}");
+    p.structs[0].crate_name = "a".into();
+    p.structs[1].crate_name = "b".into();
+    p.structs[1].name = "Box".into();
+    p.functions[0].crate_name = "b".into();
+    p.functions[0].params[0].ty = Type::Array(Box::new(Type::Struct("a::Box".into())), 1);
+    assert!(codes(&p).contains(&"E_OPAQUE_FIELD_IN_CONTRACT"));
+}
+
+#[test]
+fn overlapping_array_impls_use_their_own_crates_constants() {
+    let mut p = parse(
+        "const N: i64 = 2; const M: i64 = 5;
+        iface Tag { fn tag(view self) -> i64; }
+        impl Tag for [i64; M] { fn tag(view self) -> i64 { ret 1; } }
+        impl Tag for [i64; 5] { fn tag(view self) -> i64 { ret 2; } }",
+    );
+    p.consts[0].crate_name = "a".into();
+    p.consts[1].crate_name = "b".into();
+    p.consts[1].name = "N".into();
+    p.ifaces[0].crate_name = "b".into();
+    for implementation in &mut p.iface_impls {
+        implementation.crate_name = "b".into();
+    }
+    p.iface_impls[0].target_ty = Type::NamedArray(Box::new(Type::I64), "N".into());
+    assert!(codes(&p).contains(&"E_IFACE_DUPLICATE_IMPL"));
 }

@@ -1,6 +1,6 @@
 # WORD: Witness-Oriented Refined Deterministic Language (v2.2)
 
-WORD is a systems programming language and compiler (`wordc`) built for AI coding agents and systems engineers. It is proof-first: contracts and safety obligations are checked at compile time by a built-in solver, and whatever is not proven is an explicit trusted boundary. The compiler is a Rust workspace of 23 crates with no external dependencies. It emits native code and WebAssembly itself, without LLVM or C transpilation.
+WORD is a systems programming language and compiler (`wordc`) built for AI coding agents and systems engineers. A built-in solver checks contracts and safety obligations at compile time. Anything left unproven is an explicit trusted boundary. The compiler is a Rust workspace of 26 crates with no external dependencies. It emits native code and WebAssembly itself, without LLVM or C transpilation.
 
 ## Verification Scope
 
@@ -48,18 +48,21 @@ The [Phase 7 benchmarks](bench/BENCHMARK_PHASE7.md) compare runtime inputs and c
 
 ### Native debugging
 
-`wordc build --debug` (or `-g`) adds function symbols and DWARF v4 line tables to Linux x64 executables and macOS ARM64 Mach-O objects. On an Apple Silicon Mac, the default macOS executable link also embeds the debug sections. Without these flags the compiler uses the original compact output format.
+`wordc build --debug` (or `-g`) adds function symbols, DWARF v4 line tables, frame-relative variable locations and inline call sites to Linux x64 executables and macOS ARM64 Mach-O objects. On an Apple Silicon Mac, the default macOS executable link also embeds the debug sections. Without these flags the compiler uses the original compact output format.
 
 ```bash
 wordc build -g examples/verified_v1_showcase.word --target=linux-x64 -o /tmp/showcase.elf
 readelf --debug-dump=decodedline /tmp/showcase.elf
+readelf --debug-dump=info /tmp/showcase.elf
 
-wordc build --debug examples/verified_v1_showcase.word --target=macos-arm64 -o /tmp/showcase
+wordc build --release --debug examples/verified_v1_showcase.word --target=macos-arm64 -o /tmp/showcase
 nm -n /tmp/showcase
 dwarfdump --debug-line /tmp/showcase
+dwarfdump --debug-info /tmp/showcase
+dwarfdump --verify /tmp/showcase
 ```
 
-Line tables map each emitted function to its declaration and the instructions for its executable statements. Use a function or source-line breakpoint. Statements that share a machine address can share a row. Optimizations in `--release` can remove or reorder statements and functions. The compiler emits no local-variable descriptions or inline call stacks. Use `--emit=obj` for a relocatable macOS object. Linux x64 debug output requires an executable.
+Line tables map emitted instructions to declarations and executable statements. Statements that share a machine address can share a row. Debug builds retain stack slots for parameters and named locals. Aggregate types report their name and size. Variable locations describe a function or inline frame, so inspect a local after its initialization. With `--release -g`, an inlined call records the callee, caller file, line and address range. Optimization can remove or reorder statements and functions. Use `--emit=obj` for a relocatable macOS object. Linux x64 debug output requires an executable.
 
 ## Self-Hosting
 
@@ -153,11 +156,12 @@ Defined in `.github/workflows/ci.yml`:
 | Area | Crates | Role |
 | :--- | :--- | :--- |
 | Front end | `word-ast`, `word-surface`, `word-parse`, `word-mono`, `word-hir` | AST and source map, surface-syntax handling, lexer and parser, monomorphization of generics, Typed HIR (`word_hir::build_hir`) as the source of truth for resolved definitions, call targets, constants, expression and binding types and function summaries that both `word-verify` and `word-ir-lower` consume |
-| Checking | `word-smt`, `word-verify`, `word-cap`, `word-own` | QF_LIA solver, verifier, effect and capability audit, ownership and borrow analysis |
+| Checking | `word-smt`, `word-verify`, `word-cap`, `word-own` | Solver, verification sessions and diagnostics, effect and capability audit, ownership analysis |
+| Verifier libraries | `word-verify-borrow`, `word-verify-logic`, `word-verify-contracts` | Borrow placement and provenance, logical implication and witness replay, contract preparation |
 | Packages and hashing | `word-manifest`, `word-pkg`, `word-hash` | `Word.toml` manifests and crate graph, workspace resolution and visibility, SHA-256 content hashing and proof cache |
 | IR | `word-ir`, `word-ir-lower`, `word-ir-opt`, `word-ir-interp` | IR, lowering, optimizer, shared register allocation and DWARF encoder, reference interpreter |
 | Backends | `word-codegen`, `word-codegen-x64`, `word-codegen-aarch64`, `word-codegen-pe64`, `word-codegen-wasm`, `word-c-abi` | Backend dispatch, per-target code generators, C header generation |
-| CLI | `word-cli` | `wordc` passes the verified Typed HIR to IR lowering for single-file programs and handles workspace linking |
+| CLI | `word-cli` | `wordc` passes a checked program and its typed HIR together to lowering, including linked workspace programs and test harnesses |
 
 All crates live under `crates/`. Other directories:
 

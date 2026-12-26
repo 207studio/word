@@ -33,7 +33,7 @@ pub fn lower_hir_program(
     program: &Program,
     opts: LowerOptions,
 ) -> Result<IrModule, String> {
-    lower_typed(hir, program, opts, false)
+    lower_typed(hir, program, opts, false, &BTreeSet::new())
 }
 
 pub(crate) fn lower_typed(
@@ -41,6 +41,7 @@ pub(crate) fn lower_typed(
     program: &Program,
     opts: LowerOptions,
     track_lines: bool,
+    contract_only: &BTreeSet<String>,
 ) -> Result<IrModule, String> {
     validate_program_ast(program)?;
     let layouts = TypeLayouts::build(program)?;
@@ -54,11 +55,12 @@ pub(crate) fn lower_typed(
     let scalar_enums = build_scalar_enum_map(program);
     let consts = eval_program_consts(program, &scalar_enums)?;
     let drops = DropInfo::new(program);
-    let bodies = HirBodies::new(hir, program)?;
+    let callees = Callees::new(hir, program);
+    let bodies = HirBodies::new(hir, program, &callees)?;
 
-    let own = collect_reachable_fns(program, &layouts, opts, &[]);
+    let own = collect_reachable_fns(program, &layouts, opts, contract_only, &[]);
     let drop_bodies: Vec<&[Stmt]> = program.drops.iter().map(|d| d.body.as_slice()).collect();
-    let reachable = collect_reachable_fns(program, &layouts, opts, &drop_bodies);
+    let reachable = collect_reachable_fns(program, &layouts, opts, contract_only, &drop_bodies);
 
     let mut fn_index: BTreeMap<String, FuncId> = BTreeMap::new();
     for (idx, f) in reachable.iter().enumerate() {
@@ -96,7 +98,6 @@ pub(crate) fn lower_typed(
         drops,
         drop_fns,
         ir_externs: BTreeMap::new(),
-        callees: Callees::new(hir, program),
     };
 
     for s in &program.structs {
@@ -142,7 +143,10 @@ pub(crate) fn lower_typed(
 
     for (i, target) in mod_ctx.trampolines.clone().iter().enumerate() {
         let id = FuncId(mod_ctx.trampoline_base + i as u32);
-        let name = mod_ctx.function(*target).map(|f| thread_fn_name(&f.name));
+        let name = bodies
+            .glue
+            .function(*target)
+            .map(|f| thread_fn_name(&f.name));
         let name = name.ok_or_else(|| "lower: unknown thread function".to_string())?;
         mod_ctx.fn_index.insert(name, id);
         functions.push(lower_trampoline(id, *target, &bodies.glue, &mut mod_ctx)?);
@@ -249,6 +253,7 @@ fn collect_reachable_fns<'a>(
     program: &'a Program,
     layouts: &TypeLayouts,
     opts: LowerOptions,
+    contract_only: &BTreeSet<String>,
     extra_bodies: &[&[Stmt]],
 ) -> Vec<&'a FnDecl> {
     let fn_map: BTreeMap<&str, &FnDecl> = program
@@ -261,9 +266,17 @@ fn collect_reachable_fns<'a>(
     let mut queue: VecDeque<String> = VecDeque::new();
     let mut visited: BTreeSet<String> = BTreeSet::new();
 
+    let exported = |f: &FnDecl| {
+        f.is_pub
+            && !contract_only.contains(&f.name)
+            && !f
+                .mono_origin
+                .as_ref()
+                .is_some_and(|origin| contract_only.contains(origin))
+    };
     if opts.keep_pub_exports {
         for f in &program.functions {
-            if (f.name == "main" || f.is_pub) && visited.insert(f.name.clone()) {
+            if (f.name == "main" || exported(f)) && visited.insert(f.name.clone()) {
                 queue.push_back(f.name.clone());
             }
         }
@@ -272,7 +285,7 @@ fn collect_reachable_fns<'a>(
         queue.push_back("main".to_string());
     } else {
         for f in &program.functions {
-            if f.is_pub && visited.insert(f.name.clone()) {
+            if exported(f) && visited.insert(f.name.clone()) {
                 queue.push_back(f.name.clone());
             }
         }
@@ -433,7 +446,6 @@ pub(crate) struct ModuleLowerCtx {
     pub(crate) drop_fns: BTreeMap<String, FuncId>,
     pub(crate) ir_externs: BTreeMap<String, IrExtern>,
     trampolines: Vec<DefId>,
-    pub(crate) callees: Callees,
     trampoline_base: u32,
 }
 
@@ -618,6 +630,7 @@ fn lower_function(
     for p in &f.params {
         ctx.lower_param(f, p)?;
     }
+    ctx.set_exit_source(f.span, &f.body)?;
     ctx.lower_block(&f.body)?;
 
     if !ctx.cur_terminated {
@@ -679,13 +692,21 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     pub(crate) fn finish(
-        self,
+        mut self,
         id: FuncId,
         name: String,
         is_pub: bool,
         crate_name: String,
         is_extern_c: bool,
     ) -> IrFunc {
+        if self.mod_ctx.track_lines {
+            for block in &mut self.blocks {
+                block.insts.insert(
+                    0,
+                    Inst::Debug(Box::new(word_ir::debug::DebugEvent::Scope(Vec::new()))),
+                );
+            }
+        }
         IrFunc {
             id,
             export_name: is_extern_c.then(|| c_symbol(&name).to_string()),
@@ -787,7 +808,43 @@ impl<'a> FnLowerCtx<'a> {
         if droppable {
             binding.drop = Some(self.register_droppable(binding.place, p.ty.clone()));
         }
-        self.vars.insert(p.name.clone(), binding);
+        self.bind_named(p.name.clone(), binding, true)?;
+        Ok(())
+    }
+
+    pub(crate) fn bind_named(
+        &mut self,
+        name: String,
+        binding: Binding,
+        parameter: bool,
+    ) -> Result<(), String> {
+        if self.mod_ctx.track_lines && name != "_" {
+            use word_ir::debug::{DebugEvent, DebugLocal, DebugType};
+            let size = self.mod_ctx.layouts.type_size(&binding.ty)?;
+            let indirect = matches!(binding.place, Place::Ptr(_));
+            let slot = match binding.place {
+                Place::Slot(slot) => slot,
+                Place::Ptr(ptr) => {
+                    let slot = self.alloc_slot(8, 8);
+                    let addr = self.emit_slot_addr(slot);
+                    self.emit_store(addr, 0, ptr, MemWidth::I64);
+                    slot
+                }
+            };
+            let ty = DebugType::new(
+                &binding.ty,
+                size as u32,
+                self.mod_ctx.layouts.is_aggregate_type(&binding.ty),
+            );
+            self.emit(Inst::Debug(Box::new(DebugEvent::Local(DebugLocal {
+                slot,
+                name: name.clone(),
+                ty,
+                parameter,
+                indirect,
+            }))));
+        }
+        self.vars.insert(name, binding);
         Ok(())
     }
 
@@ -866,6 +923,23 @@ impl<'a> FnLowerCtx<'a> {
         self.cur_bb = bb;
         self.cur_terminated = false;
         self.emit_line();
+    }
+
+    pub(crate) fn set_exit_source(
+        &mut self,
+        declaration: Span,
+        body: &[Stmt],
+    ) -> Result<(), String> {
+        if self.mod_ctx.track_lines {
+            let span = body.last().map_or(declaration, |stmt| stmt.span);
+            if span.line != 0 {
+                self.source = Some(word_ir::debug::SourceLocation {
+                    file_id: span.file_id,
+                    line: u32::try_from(span.line).map_err(|_| "source line overflow")?,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn emit_line(&mut self) {
@@ -1458,7 +1532,7 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     fn sret_type(&self, call: &Expr) -> Option<Type> {
-        let f = self.mod_ctx.callee(self.types, call)?;
+        let f = self.types.callee(call)?;
         (f.ret_ownership == Ownership::Copy && self.mod_ctx.layouts.is_aggregate_type(&f.ret_ty))
             .then(|| f.ret_ty.clone())
     }
@@ -1661,12 +1735,10 @@ impl<'a> FnLowerCtx<'a> {
                 let idx_val = self.lower_i64(&args[1])?;
                 Ok(self.offset_ptr_scaled(s_ptr, idx_val, esize))
             }
-            ExprKind::Call { callee, .. }
-                if self.mod_ctx.extern_callee(self.types, expr).is_none() =>
-            {
+            ExprKind::Call { callee, .. } if self.types.extern_callee(expr).is_none() => {
                 let ret_ty = self
-                    .mod_ctx
-                    .callee(self.types, expr)
+                    .types
+                    .callee(expr)
                     .map(|f| f.ret_ty.clone())
                     .ok_or_else(|| format!("lower: unknown aggregate callee '{}'", callee))?;
                 let slot = self.alloc_slot_for_type(&ret_ty)?;
@@ -1835,7 +1907,7 @@ impl<'a> FnLowerCtx<'a> {
         callee: &str,
         args: &[Expr],
     ) -> Result<ValueId, String> {
-        if self.mod_ctx.extern_callee(self.types, full_expr).is_some() {
+        if self.types.extern_callee(full_expr).is_some() {
             return self.lower_extern_call(full_expr);
         }
         if let Some(value) = self.lower_ext_call(full_expr, callee, args)? {

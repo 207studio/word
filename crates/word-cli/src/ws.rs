@@ -33,7 +33,7 @@ use crate::link::{
 };
 use crate::load::{self, sealed_sets, LoadedWorkspace};
 use crate::merge;
-use crate::pipeline::{self, Lowerable};
+use crate::pipeline::{self, CheckedUnit};
 use crate::run;
 use crate::stack;
 use crate::trust::Trust;
@@ -54,81 +54,34 @@ pub fn is_apple_object_target(target: &str) -> bool {
     matches!(target, "macos-arm64" | "ios-arm64")
 }
 
-pub fn compile_target_bytes(prog: &ast::Program, target: &str) -> Result<Vec<u8>, String> {
-    compile_target_bytes_with_opt(prog, target, word_ir_lower::OptLevel::Release)
+pub fn lower_unit(
+    unit: &CheckedUnit,
+    opt: word_ir_lower::OptLevel,
+) -> Result<word_ir::IrModule, String> {
+    let target = unit.target();
+    unit.to_ir(
+        word_ir_lower::LowerOptions {
+            keep_pub_exports: target == "wasm32" || is_apple_object_target(target),
+        },
+        opt,
+    )
 }
 
-pub fn compile_target_bytes_with_opt(
-    prog: &ast::Program,
-    target: &str,
-    opt: word_ir_lower::OptLevel,
+pub fn compile_module_bytes(
+    unit: &CheckedUnit,
+    module: &word_ir::IrModule,
 ) -> Result<Vec<u8>, String> {
-    compile_unit_bytes(Lowerable::unshared(prog), target, opt)
-}
-
-pub fn compile_unit_bytes(
-    unit: Lowerable<'_>,
-    target: &str,
-    opt: word_ir_lower::OptLevel,
-) -> Result<Vec<u8>, String> {
+    let target = unit.target();
     match target {
-        "linux-x64" => {
-            let module = unit.to_ir(
-                word_ir_lower::LowerOptions {
-                    keep_pub_exports: false,
-                },
-                opt,
-            )?;
-            CodegenX64::compile_ir_to_elf_bytes(&module)
-        }
+        "linux-x64" => CodegenX64::compile_ir_to_elf_bytes(module),
         "baremetal-x64" => {
-            CodegenX64::compile_to_baremetal_bytes_with_opt(unit.program(), 0x100000, opt)
+            CodegenX64::compile_ir_to_baremetal_bytes_for_program(module, unit.program())
         }
-        "wasm32" => {
-            let module = unit.to_ir(
-                word_ir_lower::LowerOptions {
-                    keep_pub_exports: true,
-                },
-                opt,
-            )?;
-            CodegenWasm::compile_ir_to_wasm_bytes(&module)
-        }
-        "windows-x64" => {
-            let module = unit.to_ir(
-                word_ir_lower::LowerOptions {
-                    keep_pub_exports: false,
-                },
-                opt,
-            )?;
-            pe64::compile_ir_to_pe64_bytes(&module)
-        }
-        "linux-arm64" | "android-arm64" => {
-            let module = unit.to_ir(
-                word_ir_lower::LowerOptions {
-                    keep_pub_exports: false,
-                },
-                opt,
-            )?;
-            aarch64::compile_ir_to_elf_arm64_bytes(&module)
-        }
-        "macos-arm64" => {
-            let module = unit.to_ir(
-                word_ir_lower::LowerOptions {
-                    keep_pub_exports: true,
-                },
-                opt,
-            )?;
-            macho64::compile_ir_to_macho_arm64_bytes(&module, ApplePlatform::MacOS)
-        }
-        "ios-arm64" => {
-            let module = unit.to_ir(
-                word_ir_lower::LowerOptions {
-                    keep_pub_exports: true,
-                },
-                opt,
-            )?;
-            macho64::compile_ir_to_macho_arm64_bytes(&module, ApplePlatform::IOS)
-        }
+        "wasm32" => CodegenWasm::compile_ir_to_wasm_bytes(module),
+        "windows-x64" => pe64::compile_ir_to_pe64_bytes(module),
+        "linux-arm64" | "android-arm64" => aarch64::compile_ir_to_elf_arm64_bytes(module),
+        "macos-arm64" => macho64::compile_ir_to_macho_arm64_bytes(module, ApplePlatform::MacOS),
+        "ios-arm64" => macho64::compile_ir_to_macho_arm64_bytes(module, ApplePlatform::IOS),
         other => Err(format!("unknown target '{}'", other)),
     }
 }
@@ -394,7 +347,7 @@ fn validate_target_or_exit(target: &str, agent_fmt: bool) {
     }
 }
 
-fn collect_all_budgets(ws: &ResolvedWorkspace) -> BTreeMap<String, BTreeSet<String>> {
+pub(crate) fn collect_all_budgets(ws: &ResolvedWorkspace) -> BTreeMap<String, BTreeSet<String>> {
     let mut budgets = BTreeMap::new();
     for (cname, rc) in &ws.crates {
         if let Some(ref allowed) = rc.allowed_effects {
@@ -456,19 +409,13 @@ pub fn build_dag_waves(selected: &[String], ws: &ResolvedWorkspace) -> Vec<Vec<S
     waves
 }
 
-pub struct VerifiedUnit {
-    pub program: ast::Program,
-    pub hir: word_hir::HirProgram,
-    pub hir_fallbacks: usize,
-}
-
 fn verify_single_crate(
     ws: &ResolvedWorkspace,
     cname: &str,
     target: &str,
     all_budgets: &BTreeMap<String, BTreeSet<String>>,
     use_cache: bool,
-) -> Result<(CrateVerifyResult, Option<VerifiedUnit>), String> {
+) -> Result<CrateVerifyResult, String> {
     let t0 = Instant::now();
     let rc = &ws.crates[cname];
     let cache_dir = CacheDir::new(use_cache, &ws.graph.root_dir.join(".wordcache"))?;
@@ -522,22 +469,19 @@ fn verify_single_crate(
                 .with_dep_abi_hashes(proof_context.clone())
                 .verify_modular_generics_with_crate_cache(&cache, use_cache);
             if !mod_report.diagnostics.is_empty() {
-                return Ok((
-                    CrateVerifyResult {
-                        crate_name: rc.name.clone(),
-                        abi_hash: rc.crate_abi_hash.clone(),
-                        functions_verified: mod_report.total_functions,
-                        cache_hits: mod_report.cached_hits,
-                        proven_obligations: mod_report.proven_obligations,
-                        eliminated_bounds_checks: mod_report.eliminated_bounds_checks,
-                        eliminated_div_checks: mod_report.eliminated_div_checks,
-                        verify_us: t0.elapsed().as_micros(),
-                        diagnostics: mod_report.diagnostics,
-                        templates,
-                        instantiated: BTreeSet::new(),
-                    },
-                    None,
-                ));
+                return Ok(CrateVerifyResult {
+                    crate_name: rc.name.clone(),
+                    abi_hash: rc.crate_abi_hash.clone(),
+                    functions_verified: mod_report.total_functions,
+                    cache_hits: mod_report.cached_hits,
+                    proven_obligations: mod_report.proven_obligations,
+                    eliminated_bounds_checks: mod_report.eliminated_bounds_checks,
+                    eliminated_div_checks: mod_report.eliminated_div_checks,
+                    verify_us: t0.elapsed().as_micros(),
+                    diagnostics: mod_report.diagnostics,
+                    templates,
+                    instantiated: BTreeSet::new(),
+                });
             }
             for name in verified_fns {
                 let bare = name.rsplit("::").next().unwrap_or(&name);
@@ -549,22 +493,19 @@ fn verify_single_crate(
     let program = match pipeline::monomorphize(&rc.verify_program, "", &rc.name) {
         Ok(p) => p,
         Err(d) => {
-            return Ok((
-                CrateVerifyResult {
-                    crate_name: rc.name.clone(),
-                    abi_hash: rc.crate_abi_hash.clone(),
-                    functions_verified: 0,
-                    cache_hits: 0,
-                    proven_obligations: 0,
-                    eliminated_bounds_checks: 0,
-                    eliminated_div_checks: 0,
-                    verify_us: t0.elapsed().as_micros(),
-                    diagnostics: vec![*d],
-                    templates: BTreeSet::new(),
-                    instantiated: BTreeSet::new(),
-                },
-                None,
-            ));
+            return Ok(CrateVerifyResult {
+                crate_name: rc.name.clone(),
+                abi_hash: rc.crate_abi_hash.clone(),
+                functions_verified: 0,
+                cache_hits: 0,
+                proven_obligations: 0,
+                eliminated_bounds_checks: 0,
+                eliminated_div_checks: 0,
+                verify_us: t0.elapsed().as_micros(),
+                diagnostics: vec![*d],
+                templates: BTreeSet::new(),
+                instantiated: BTreeSet::new(),
+            });
         }
     };
 
@@ -578,7 +519,7 @@ fn verify_single_crate(
 
     // Filter out diagnostics emitted only for upstream empty-body pub fn stubs (which were
     // already verified in full in their own earlier DAG wave).
-    let own_diags: Vec<Diagnostic> = report
+    let mut own_diags: Vec<Diagnostic> = report
         .diagnostics
         .into_iter()
         .filter(|d| {
@@ -603,6 +544,13 @@ fn verify_single_crate(
                     .any(|x| x.mono_origin.is_some() && d.function.ends_with(&x.type_name))
         })
         .collect();
+    if own_diags.is_empty() {
+        if let Err(error) =
+            pipeline::validate_hir(&program, verifier.hir(), verifier.hir_fallbacks())
+        {
+            own_diags.push(pipeline::hir_diagnostic(error, &ws.source_map));
+        }
+    }
     let mut instantiated = pipeline::instantiated_templates(&program);
     instantiated.extend(modular_verified);
     let result = CrateVerifyResult {
@@ -618,44 +566,12 @@ fn verify_single_crate(
         templates,
         instantiated,
     };
-    let hir_fallbacks = verifier.hir_fallbacks();
-    let hir = verifier.into_hir();
-    Ok((
-        result,
-        Some(VerifiedUnit {
-            program,
-            hir,
-            hir_fallbacks,
-        }),
-    ))
+    Ok(result)
 }
 
 fn verification_io_error<T>(message: String) -> T {
     eprintln!("error: {message}");
     process::exit(4);
-}
-
-pub fn verify_single_file(
-    ws: &ResolvedWorkspace,
-    closure: &[String],
-    target: &str,
-    use_cache: bool,
-) -> Result<(Vec<CrateVerifyResult>, VerifiedUnit), Vec<Diagnostic>> {
-    let (root, dependencies) = closure
-        .split_last()
-        .expect("entry crate in its own closure");
-    let mut results =
-        verify_workspace_crates(ws, dependencies, target, default_jobs(), use_cache).results;
-    let (result, unit) = verify_single_crate(ws, root, target, &collect_all_budgets(ws), use_cache)
-        .unwrap_or_else(verification_io_error);
-    results.push(result);
-    if results.iter().any(|r| !r.diagnostics.is_empty()) {
-        return Err(results.into_iter().flat_map(|r| r.diagnostics).collect());
-    }
-    Ok((
-        results,
-        unit.expect("successful verification produces a typed program"),
-    ))
 }
 
 fn target_source_hashes(
@@ -698,9 +614,7 @@ pub(crate) fn try_verify_workspace_crates(
     let all_budgets = collect_all_budgets(ws);
     let waves = build_dag_waves(selected, ws);
     let mut by_name: BTreeMap<String, CrateVerifyResult> = BTreeMap::new();
-    let verify = |cname: &str| {
-        verify_single_crate(ws, cname, target, &all_budgets, use_cache).map(|(result, _)| result)
-    };
+    let verify = |cname: &str| verify_single_crate(ws, cname, target, &all_budgets, use_cache);
     for wave in &waves {
         if jobs <= 1 || wave.len() <= 1 {
             for cname in wave {
@@ -1499,28 +1413,42 @@ fn cmd_ws_build(args: &[String]) {
     for (bin_crate, target) in &plan {
         let t_cg = Instant::now();
         let ws = &loads[target].ws;
-        let (linked, dce_stats) =
+        let (linked, link_stats) =
             match linked_target_program(ws, bin_crate, target, is_apple_object_target(target)) {
                 Ok(v) => v,
                 Err(LinkError::Pkg(e)) => {
                     emit_pkg_error(&e, agent_fmt);
                     process::exit(2);
                 }
-                Err(LinkError::Mono(d)) => {
-                    if agent_fmt {
-                        println!(
-                            "{{\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}]}}",
-                            diag_to_json(&d)
-                        );
-                    } else {
-                        emit_human_diag(&d);
-                    }
-                    process::exit(1);
+                Err(LinkError::Rejected(diagnostics)) => {
+                    crate::link::reject_link(&diagnostics, agent_fmt)
+                }
+                Err(LinkError::Io(message)) => {
+                    emit_error(
+                        agent_fmt,
+                        "E_IO",
+                        Some(bin_crate),
+                        None,
+                        None,
+                        None,
+                        None,
+                        &message,
+                        None,
+                    );
+                    process::exit(4);
                 }
             };
 
+        let opt = if release {
+            word_ir_lower::OptLevel::Release
+        } else {
+            word_ir_lower::OptLevel::Fast
+        };
+        let module = lower_unit(&linked, opt);
         if linker == Some(Linker::System) {
-            if let Err(msg) = check_system_linker(target, !linked.extern_fns.is_empty()) {
+            if let Err(msg) =
+                check_system_linker(target, module.as_ref().is_ok_and(|m| !m.externs.is_empty()))
+            {
                 emit_error(
                     agent_fmt,
                     "E_LINKER",
@@ -1539,12 +1467,7 @@ fn cmd_ws_build(args: &[String]) {
             && is_apple_object_target(target)
             && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
 
-        let opt = if release {
-            word_ir_lower::OptLevel::Release
-        } else {
-            word_ir_lower::OptLevel::Fast
-        };
-        let bytes = compile_target_bytes_with_opt(&linked, target, opt);
+        let bytes = module.and_then(|m| compile_module_bytes(&linked, &m));
         let bytes = match bytes {
             Ok(b) => b,
             Err(e) => {
@@ -1625,7 +1548,7 @@ fn cmd_ws_build(args: &[String]) {
             }
         };
         if is_apple_object_target(target) {
-            if let Err(e) = write_sibling_c_header(&header_base, &linked, bin_crate) {
+            if let Err(e) = write_sibling_c_header(&header_base, linked.program(), bin_crate) {
                 emit_error(
                     agent_fmt,
                     "E_IO",
@@ -1663,7 +1586,7 @@ fn cmd_ws_build(args: &[String]) {
         }
 
         let sha256 = sha256_hex(&bytes);
-        let codegen_us = t_cg.elapsed().as_micros();
+        let link_and_codegen_us = t_cg.elapsed().as_micros();
 
         // Aggregate verification stats for this binary's dependency closure.
         let closure: BTreeSet<String> = ws
@@ -1672,7 +1595,7 @@ fn cmd_ws_build(args: &[String]) {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let (eliminated_bounds_checks, cache_hits, verify_us) = target_summaries
+        let (eliminated_bounds_checks, cache_hits, crate_verify_us) = target_summaries
             .get(target)
             .map(|s| {
                 let mut b = 0usize;
@@ -1689,13 +1612,14 @@ fn cmd_ws_build(args: &[String]) {
             })
             .unwrap_or((0, 0, 0));
 
+        let (verify_us, codegen_us) = link_stats.timings(crate_verify_us, link_and_codegen_us);
         artifacts.push(BuildArtifactTelemetry {
             crate_name: bin_crate.clone(),
             target: target.clone(),
             output: out_path.display().to_string(),
             bytes: bytes.len(),
             sha256,
-            dce_removed_fns: dce_stats.functions_removed,
+            dce_removed_fns: link_stats.functions_removed,
             eliminated_bounds_checks,
             cache_hits,
             parse_us,

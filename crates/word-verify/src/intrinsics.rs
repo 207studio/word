@@ -5,7 +5,7 @@ use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
 use crate::state::{ExprInfo, VerifyState};
-use crate::{Verifier, MAX_SLICE_LEN};
+use crate::{UnitCx, MAX_SLICE_LEN};
 
 const LINUX: [&str; 3] = ["linux-x64", "linux-arm64", "android-arm64"];
 const APPLE: [&str; 2] = ["macos-arm64", "ios-arm64"];
@@ -76,7 +76,7 @@ struct ArgRule<'a> {
     callee: &'a str,
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn check_target(&mut self, f: &FnDecl, callee: &str, span: &Span) {
         if !target_supports(callee, &self.target) {
             self.emit_fn_diag(

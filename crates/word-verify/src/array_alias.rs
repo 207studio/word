@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::rc::Rc;
 use word_ast::ast::*;
 use word_smt::LinExpr;
 
@@ -10,7 +9,7 @@ use crate::cap::fn_canonical_key;
 use crate::hir_view::Callee;
 use crate::state::VerifyState;
 use crate::summary::{field_path, paths_overlap, place_root_var};
-use crate::Verifier;
+use crate::UnitCx;
 
 #[derive(Debug, Default)]
 pub(crate) struct ParamWrites {
@@ -232,7 +231,7 @@ impl<'s> Scan<'s> {
     }
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     fn writes_position(
         &self,
         table: &WriteTable,
@@ -352,10 +351,7 @@ impl<'a> Verifier<'a> {
         !f.is_extern_c && !stripped
     }
 
-    pub(crate) fn ensure_param_writes(&mut self) {
-        if self.param_writes.is_some() {
-            return;
-        }
+    pub(crate) fn compute_param_writes(&self) -> WriteTable {
         let units: Vec<&FnDecl> = self
             .program
             .functions
@@ -410,13 +406,11 @@ impl<'a> Verifier<'a> {
                 break;
             }
         }
-        self.param_writes = Some(Rc::new(table));
+        table
     }
 
     pub(crate) fn param_writes_digest(&self, f: &FnDecl) -> String {
-        let Some(table) = &self.param_writes else {
-            return String::new();
-        };
+        let table = &self.param_writes;
         let own = fn_canonical_key(f);
         let callees = table
             .get(&own)
@@ -439,11 +433,8 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn array_escapes(&mut self, f: &FnDecl, body: &[Stmt]) -> BTreeSet<String> {
-        self.ensure_param_writes();
-        let Some(table) = self.param_writes.clone() else {
-            return BTreeSet::new();
-        };
-        let scan = self.scan_body(f, body, &table);
+        let table = &self.param_writes;
+        let scan = self.scan_body(f, body, table);
         let mut out: BTreeSet<String> = scan
             .touched
             .iter()
@@ -476,9 +467,7 @@ impl<'a> Verifier<'a> {
         args: &[Expr],
         out: &mut BTreeSet<String>,
     ) {
-        let Some(table) = &self.param_writes else {
-            return;
-        };
+        let table = &self.param_writes;
         for (at, (param, arg)) in sig.params.iter().zip(args).enumerate() {
             let aggregate = flat_array(&param.ty) || matches!(param.ty, Type::TypeParam(_));
             let writes = param.ownership == Ownership::Inout
@@ -524,13 +513,11 @@ impl<'a> Verifier<'a> {
         subst: &mut HashMap<String, LinExpr>,
     ) {
         let CallCx { args, target, .. } = *call.cx;
-        let Some(table) = self.param_writes.clone() else {
-            return;
-        };
+        let table = &self.param_writes;
         for (at, (param, arg)) in call.sig.params.iter().zip(args).enumerate() {
             let inout = param.ownership == Ownership::Inout;
             let writes =
-                inout || (!scalar(&param.ty) && self.writes_position(&table, target, call.sig, at));
+                inout || (!scalar(&param.ty) && self.writes_position(table, target, call.sig, at));
             let Some(root) =
                 place_root_var(arg).filter(|root| writes && st.tracked(root).is_some())
             else {
@@ -582,9 +569,7 @@ impl<'a> Verifier<'a> {
             target,
             ..
         } = *call.cx;
-        let Some(table) = self.param_writes.clone() else {
-            return;
-        };
+        let table = &self.param_writes;
         let sites: Vec<(usize, Place, bool, bool)> = call
             .sig
             .params
@@ -602,7 +587,7 @@ impl<'a> Verifier<'a> {
                     at,
                     place,
                     flat,
-                    self.writes_position(&table, target, call.sig, at),
+                    self.writes_position(table, target, call.sig, at),
                 ))
             })
             .collect();

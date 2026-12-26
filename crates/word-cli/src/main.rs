@@ -103,7 +103,7 @@ fn load_source_with_imports(
         let key = entry_path(path);
         loader.visited.insert(key.clone());
         loader.replacement = Some(key);
-        loader.parse(path, source)?;
+        loader.parse(path, word_ast::SourceSnapshot::new(0, source))?;
     } else {
         loader.file(path)?;
     }
@@ -140,23 +140,27 @@ impl Loader {
         if !self.visited.insert(canon) {
             return Ok(());
         }
-        let src = source::read(path).map_err(|e| LoadError::Io {
+        let src = source::snapshot(path, 0).map_err(|e| LoadError::Io {
             file: path.display().to_string(),
             message: format!("cannot read '{}': {}", path.display(), e),
         })?;
-        self.parse(path, &src)
+        self.parse(path, src)
     }
 
-    fn parse(&mut self, path: &Path, src: &str) -> Result<(), LoadError> {
+    fn parse(&mut self, path: &Path, snapshot: word_ast::SourceSnapshot) -> Result<(), LoadError> {
         let parse_error = |message| LoadError::Parse {
             file: path.display().to_string(),
             message,
         };
-        let file_id = self.source_map.add_file("", path.display().to_string());
+        let src = snapshot.text().clone();
+        let file_id = self
+            .source_map
+            .add_snapshot("", path.display().to_string(), snapshot);
 
-        let tokens = lexer::tokenize_with_file(src, file_id).map_err(parse_error)?;
+        let mut parser = parser::Parser::from_snapshot(self.source_map.snapshot(file_id).unwrap())
+            .map_err(parse_error)?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        for pair in tokens.windows(2) {
+        for pair in parser.tokens().windows(2) {
             if let (lexer::TokenKind::Import, lexer::TokenKind::Str(rel)) =
                 (&pair[0].kind, &pair[1].kind)
             {
@@ -164,18 +168,16 @@ impl Loader {
             }
         }
 
-        let mut parser = parser::Parser::with_known_types_and_file(
-            tokens,
+        parser.bind_known_types(
             self.aliases.clone(),
             self.struct_names.clone(),
             self.enum_names.clone(),
-            file_id,
         );
         parser.bind_module_consts(self.consts.clone());
         let prog = match parser.parse_program_raw() {
             Ok(prog) => prog,
             Err(e) => {
-                let tokens = lexer::tokenize_with_file(src, file_id).map_err(parse_error)?;
+                let tokens = lexer::tokenize_with_file(&src, file_id).map_err(parse_error)?;
                 if let Ok(prog) =
                     parser::Parser::new_with_file(tokens, file_id).parse_program_syntax()
                 {
@@ -205,6 +207,8 @@ impl Loader {
             }
         }
 
+        self.source_map
+            .set_origins(file_id, parser.into_origins().unwrap());
         let merged = &mut self.merged;
         merged.imports.extend(prog.imports);
         merged.uses.extend(prog.uses);
@@ -498,28 +502,28 @@ fn cmd_ir(args: &[String]) {
         }
     };
 
-    let program = match single::std_program(&file, &target, std_dir.as_deref(), false) {
-        Some(p) => p,
-        None => {
-            let (program, _source_map) = match load_program_with_imports(&file) {
-                Ok(p) => p,
-                Err(e) => merge::handle_load_error(e, false),
-            };
-            match pipeline::monomorphize(&program, pipeline::diag_file(&program, &file), "") {
-                Ok(p) => p,
-                Err(d) => {
-                    emit_human_diag(&d);
-                    process::exit(1);
-                }
-            }
-        }
+    let checked = check_single(
+        &single::Request {
+            file: &file,
+            target: &target,
+            std_dir: std_dir.as_deref(),
+            use_cache: false,
+            link: true,
+            export_pub: false,
+        },
+        false,
+    );
+    let unit = checked.unit.expect("linked IR input");
+    let opt = if no_opt {
+        word_ir_lower::OptLevel::Fast
+    } else {
+        word_ir_lower::OptLevel::Release
     };
-
-    let mut module = match word_ir_lower::lower_program(
-        &program,
+    let module = match unit.to_ir(
         word_ir_lower::LowerOptions {
             keep_pub_exports: true,
         },
+        opt,
     ) {
         Ok(m) => m,
         Err(msg) => {
@@ -527,23 +531,6 @@ fn cmd_ir(args: &[String]) {
             process::exit(1);
         }
     };
-
-    if let Err(errs) = word_ir::verify_module(&module) {
-        eprintln!("error: word-ir pre-opt verify failed:\n{}", errs.join("\n"));
-        process::exit(1);
-    }
-
-    if !no_opt {
-        word_ir_opt::optimize_module(&mut module);
-        if let Err(errs) = word_ir::verify_module(&module) {
-            eprintln!(
-                "error: word-ir post-opt verify failed:\n{}",
-                errs.join("\n")
-            );
-            process::exit(1);
-        }
-    }
-
     print!("{}", word_ir::format_module(&module));
 }
 
@@ -1044,6 +1031,31 @@ fn cmd_inspect(args: &[String]) {
     }
 }
 
+fn check_single(request: &single::Request, format_agent: bool) -> single::Checked {
+    match single::check(request) {
+        Ok(c) => c,
+        Err(single::Failure::Load(e)) => merge::handle_load_error(e, format_agent),
+        Err(single::Failure::Rejected {
+            diagnostics,
+            parse_us,
+            verify_us,
+            std_used,
+        }) => {
+            let has_cap = diagnostics
+                .iter()
+                .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
+            report_rejection(
+                &diagnostics,
+                format_agent,
+                parse_us,
+                verify_us,
+                std_used.as_deref(),
+            );
+            process::exit(if has_cap { 3 } else { 1 });
+        }
+    }
+}
+
 fn cmd_single_file(cmd: &str, args: &[String]) {
     let agent_fmt_early = wants_agent_format(args, false);
     let mut file: Option<String> = None;
@@ -1372,32 +1384,10 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         link: cmd != "verify",
         export_pub: emit_obj || (ws::is_apple_object_target(&target) && cmd == "build"),
     };
-    let checked = match single::check(&request) {
-        Ok(c) => c,
-        Err(single::Failure::Load(e)) => merge::handle_load_error(e, format_agent),
-        Err(single::Failure::Rejected {
-            diagnostics,
-            parse_us,
-            verify_us,
-            std_used,
-        }) => {
-            let has_cap = diagnostics
-                .iter()
-                .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
-            report_rejection(
-                &diagnostics,
-                format_agent,
-                parse_us,
-                verify_us,
-                std_used.as_deref(),
-            );
-            process::exit(if has_cap { 3 } else { 1 });
-        }
-    };
+    let checked = check_single(&request, format_agent);
     let single::Checked {
-        program,
+        unit,
         source_map,
-        hir,
         report,
         unverified,
         std_used,
@@ -1443,19 +1433,35 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         return;
     }
 
-    let unit = pipeline::Lowerable::verified(&program, &hir);
+    let unit = unit.expect("linked build or run input");
+    let program = unit.program();
     if interp {
         run::interpret(
-            unit,
+            &unit,
             steps.unwrap_or(run::DEFAULT_STEP_LIMIT),
             leak_check,
             format_agent,
         );
     }
 
+    let t_cg = Instant::now();
+    let opt = if cmd == "run" || release {
+        word_ir_lower::OptLevel::Release
+    } else {
+        word_ir_lower::OptLevel::Fast
+    };
+    let opts = word_ir_lower::LowerOptions {
+        keep_pub_exports: elf_object || target == "wasm32" || ws::is_apple_object_target(&target),
+    };
+    let module = if debug {
+        unit.to_ir_with_lines(opts, opt)
+    } else {
+        unit.to_ir(opts, opt)
+    };
     let has_main = program.functions.iter().any(|f| f.name == "main");
     if linker == Some(Linker::System) {
-        let checked = check_system_linker(&target, !program.extern_fns.is_empty()).and_then(|()| {
+        let has_externs = module.as_ref().is_ok_and(|m| !m.externs.is_empty());
+        let checked = check_system_linker(&target, has_externs).and_then(|()| {
             if can_link_apple(&target) && !has_main {
                 Err(
                     "`--linker=system` needs a `main` function to produce an executable"
@@ -1490,31 +1496,17 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             None => !out_path.ends_with(".o"),
         };
 
-    let t_cg = Instant::now();
-    let opt = if cmd == "run" || release {
-        word_ir_lower::OptLevel::Release
-    } else {
-        word_ir_lower::OptLevel::Fast
-    };
-    let compiled = if debug {
-        let info = word_ir::debug::DebugInfo::new(&program, &source_map);
-        let opts = word_ir_lower::LowerOptions {
-            keep_pub_exports: target == "macos-arm64",
-        };
-        word_ir_lower::compile_hir_with_lines(&hir, &program, opts, opt)
-            .and_then(|module| word_codegen::compile_ir_with_debug(&module, &target, &info))
-    } else if elf_object {
-        unit.to_ir(
-            word_ir_lower::LowerOptions {
-                keep_pub_exports: true,
-            },
-            opt,
-        )
-        .and_then(|m| word_codegen::x64::CodegenX64::compile_ir_to_elf_object_bytes(&m))
-        .map(Artifact::Bytes)
-    } else {
-        ws::compile_unit_bytes(unit, &target, opt).map(Artifact::Bytes)
-    };
+    let compiled = module.and_then(|module| {
+        if debug {
+            let info = word_ir::debug::DebugInfo::new(program, &source_map);
+            word_codegen::compile_ir_with_debug(&module, &target, &info)
+        } else if elf_object {
+            word_codegen::x64::CodegenX64::compile_ir_to_elf_object_bytes(&module)
+                .map(Artifact::Bytes)
+        } else {
+            ws::compile_module_bytes(&unit, &module).map(Artifact::Bytes)
+        }
+    });
     let artifact = match compiled {
         Ok(b) => b,
         Err(e) => {
@@ -1527,7 +1519,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 None,
                 None,
                 &e,
-                Some(codegen_hint(&program)),
+                Some(codegen_hint(program)),
             );
             process::exit(4);
         }
@@ -1637,7 +1629,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("word_module");
-            if let Err(e) = ws::write_sibling_c_header(Path::new(&out_path), &program, stem) {
+            if let Err(e) = ws::write_sibling_c_header(Path::new(&out_path), program, stem) {
                 emit_error(
                     format_agent,
                     "E_IO",

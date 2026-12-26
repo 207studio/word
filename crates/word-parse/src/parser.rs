@@ -3,6 +3,7 @@ use crate::copy::{
 };
 use crate::for_loop::ForLoop;
 use crate::lexer::{Token, TokenKind};
+use crate::origins::{Operand, Tracking};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
@@ -64,6 +65,7 @@ struct FnHead {
 
 struct PendingOp {
     left: Expr,
+    origin: Option<Operand>,
     op: BinOp,
     prec: u8,
     height: ExprHeight,
@@ -243,8 +245,7 @@ fn fold_declarations(units: &mut [Parser], mut pending: Declarations) -> Option<
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
-    #[allow(dead_code)]
-    file_id: u32,
+    tracking: Option<Box<Tracking>>,
     aliases: HashMap<String, (Type, Option<Expr>)>,
     struct_names: HashSet<String>,
     enum_names: HashSet<String>,
@@ -266,39 +267,72 @@ pub struct Parser {
 }
 
 impl Parser {
+    pub fn from_snapshot(source: &word_ast::SourceSnapshot) -> Result<Self, String> {
+        let (tokens, ranges) = crate::lexer::tokenize_with_ranges(source.text(), source.file_id())?;
+        let mut parser = Self::new_with_file(tokens, source.file_id());
+        parser.track_ranges(ranges);
+        Ok(parser)
+    }
+
+    pub fn track_ranges(&mut self, ranges: Vec<word_ast::ByteRange>) {
+        assert_eq!(self.pos, 0);
+        assert_eq!(self.tokens.len(), ranges.len());
+        assert!(self
+            .tokens
+            .iter()
+            .zip(&ranges)
+            .all(|(token, range)| token.span.file_id == range.file_id));
+        self.tracking = Some(Box::new(Tracking::new(ranges)));
+    }
+
+    pub fn origins(&self) -> Option<&word_ast::OriginTable> {
+        self.tracking.as_ref().map(|t| &t.table)
+    }
+
+    pub fn into_origins(self) -> Option<word_ast::OriginTable> {
+        self.tracking.map(|t| t.table)
+    }
+
+    fn start_node(&mut self) {
+        if let Some(t) = &mut self.tracking {
+            t.enter(self.pos);
+        }
+    }
+
+    fn finish_node(&mut self) {
+        if let Some(t) = &mut self.tracking {
+            t.finish(self.pos);
+        }
+    }
+
     #[allow(dead_code)]
     pub fn new(tokens: Vec<Token>) -> Self {
         Self::new_with_file(tokens, 0)
     }
 
-    pub fn new_with_file(mut tokens: Vec<Token>, file_id: u32) -> Self {
-        for t in &mut tokens {
-            t.span.file_id = file_id;
-        }
-        let (generic_types, generic_fns) = scan_generic_decls(&tokens);
-        Self {
+    pub fn new_with_file(tokens: Vec<Token>, file_id: u32) -> Self {
+        Self::with_known_types_and_file(
             tokens,
-            pos: 0,
+            HashMap::new(),
+            HashSet::new(),
+            HashSet::new(),
             file_id,
-            aliases: HashMap::new(),
-            struct_names: HashSet::new(),
-            enum_names: HashSet::new(),
-            generic_types,
-            generic_fns,
-            type_params: Vec::new(),
-            local_consts: BTreeMap::new(),
-            local_const_exprs: BTreeMap::new(),
-            desugar_counter: 0,
-            allow_struct_lit: true,
-            allow_implies: true,
-            in_postcondition: false,
-            self_ty: None,
-            depth: 0,
-            stmt_depth: 0,
-            expr_height: ExprHeight::default(),
-            not_type_lists: HashSet::new(),
-            opaque_names: false,
-        }
+        )
+    }
+
+    pub fn tokens(&self) -> &[Token] {
+        &self.tokens
+    }
+
+    pub fn bind_known_types(
+        &mut self,
+        aliases: HashMap<String, (Type, Option<Expr>)>,
+        struct_names: HashSet<String>,
+        enum_names: HashSet<String>,
+    ) {
+        self.aliases = aliases;
+        self.struct_names = struct_names;
+        self.enum_names = enum_names;
     }
 
     pub fn with_known_types(
@@ -324,7 +358,7 @@ impl Parser {
         Self {
             tokens,
             pos: 0,
-            file_id,
+            tracking: None,
             aliases,
             struct_names,
             enum_names,
@@ -409,6 +443,9 @@ impl Parser {
     }
 
     fn split_token(&mut self, rest: TokenKind) {
+        if let Some(t) = &mut self.tracking {
+            t.split(self.pos);
+        }
         self.tokens[self.pos].kind = TokenKind::Gt;
         let mut span = self.tokens[self.pos].span;
         span.col += 1;
@@ -1116,6 +1153,15 @@ impl Parser {
     }
 
     fn parse_items(&mut self, opaque_names: bool) -> Result<Program, String> {
+        let root = self.tracking.as_deref().and_then(Tracking::root);
+        let result = self.parse_items_inner(opaque_names);
+        if let (Some(t), Some(start)) = (&mut self.tracking, root) {
+            t.complete(start, result.is_ok());
+        }
+        result
+    }
+
+    fn parse_items_inner(&mut self, opaque_names: bool) -> Result<Program, String> {
         let mut imports = Vec::new();
         let mut uses = Vec::new();
         let mut consts = Vec::new();
@@ -1130,7 +1176,9 @@ impl Parser {
         let mut extern_fns = Vec::new();
 
         self.reject_reserved_tokens()?;
+        let tracking = self.tracking.take();
         let (rebound, error) = self.predeclare_types();
+        self.tracking = tracking;
         if let Some(error) = error.filter(|_| !opaque_names) {
             return Err(error);
         }
@@ -1138,6 +1186,9 @@ impl Parser {
         let mut declared = Declared::default();
 
         while self.peek().kind != TokenKind::Eof {
+            if let Some(t) = &mut self.tracking {
+                t.item(self.pos);
+            }
             if self.peek().kind == TokenKind::Import {
                 self.advance();
                 let tok = self.advance();
@@ -1265,6 +1316,7 @@ impl Parser {
             }
         }
 
+        self.finish_node();
         Ok(Program {
             imports,
             uses,
@@ -1775,6 +1827,7 @@ impl Parser {
         self.expect(TokenKind::LParen)?;
         let mut params = Vec::new();
         while self.peek().kind != TokenKind::RParen {
+            self.start_node();
             let p_span = self.peek().span;
             let ownership = match self.peek().kind {
                 TokenKind::Own => {
@@ -1816,6 +1869,7 @@ impl Parser {
             } else {
                 ownership
             };
+            self.finish_node();
             params.push(Param {
                 name: pname,
                 ownership: eff_own,
@@ -2532,7 +2586,12 @@ impl Parser {
             TokenKind::Ident(_) => Self::parse_place_stmt,
             _ => Self::parse_expr_stmt,
         };
-        parse(self, span)
+        self.start_node();
+        let stmts = parse(self, span)?;
+        if let Some(t) = &mut self.tracking {
+            t.finish_statement(self.pos, span);
+        }
+        Ok(stmts)
     }
 
     fn parse_let(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
@@ -2725,18 +2784,21 @@ impl Parser {
         let id = self.desugar_counter;
         self.desugar_counter += 1;
         let body = self.parse_block()?;
-        Ok(crate::for_loop::lower(ForLoop {
-            var: var_name,
-            var_span,
-            lo,
-            hi,
-            inclusive,
-            invariants,
-            body,
-            id,
-            enclosing: self.stmt_depth + 2,
-            span,
-        }))
+        Ok(crate::for_loop::lower(
+            ForLoop {
+                var: var_name,
+                var_span,
+                lo,
+                hi,
+                inclusive,
+                invariants,
+                body,
+                id,
+                enclosing: self.stmt_depth + 2,
+                span,
+            },
+            self.tracking.as_deref_mut(),
+        ))
     }
 
     fn parse_break(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
@@ -2855,6 +2917,7 @@ impl Parser {
 
     #[inline(never)]
     fn parse_index_stmt(&mut self, name: String, span: Span) -> Result<Vec<Stmt>, String> {
+        let origin = self.operand();
         self.advance();
         let siblings = std::mem::take(&mut self.expr_height);
         let bracket = self.advance().span;
@@ -2884,7 +2947,7 @@ impl Parser {
             };
             let place = self.parse_postfix_tail(place, 1)?;
             let left = self.parse_cast_tail(place)?;
-            let left = self.parse_binop_tail(left)?;
+            let left = self.parse_binop_tail(left, origin)?;
             StmtKind::Expr(self.parse_implies_tail(left)?)
         };
         self.expr_height.merge(siblings);
@@ -2892,12 +2955,18 @@ impl Parser {
     }
 
     pub fn parse_expr(&mut self) -> Result<Expr, String> {
+        let root = self.tracking.as_deref().and_then(Tracking::root);
         let siblings = std::mem::take(&mut self.expr_height);
+        self.start_node();
         let result = self.parse_expr_inner();
         if result.is_err() {
             self.expr_height = siblings;
         } else {
             self.expr_height.merge(siblings);
+            self.finish_node();
+        }
+        if let (Some(t), Some(start)) = (&mut self.tracking, root) {
+            t.complete(start, result.is_ok());
         }
         result
     }
@@ -2965,17 +3034,32 @@ impl Parser {
     }
 
     fn parse_binop(&mut self) -> Result<Expr, String> {
+        let origin = self.operand();
         let left = self.parse_cast()?;
-        self.parse_binop_tail(left)
+        self.parse_binop_tail(left, origin)
     }
 
-    fn parse_binop_tail(&mut self, mut right: Expr) -> Result<Expr, String> {
+    fn operand(&self) -> Option<Operand> {
+        self.tracking.as_ref()?.operand(self.pos)
+    }
+
+    fn parse_binop_tail(
+        &mut self,
+        mut right: Expr,
+        mut origin: Option<Operand>,
+    ) -> Result<Expr, String> {
+        if self.peek_binop().is_some() {
+            if let (Some(t), Some(mark)) = (&mut self.tracking, origin) {
+                t.group(mark, self.pos);
+            }
+        }
         let mut pending: Vec<PendingOp> = Vec::new();
         loop {
             let next = self.peek_binop();
             let floor = next.map_or(0, |(_, prec)| prec);
             while let Some(PendingOp {
                 left,
+                origin: start,
                 op,
                 height,
                 span,
@@ -2983,6 +3067,12 @@ impl Parser {
             }) = pending.pop_if(|p| p.prec >= floor)
             {
                 self.expr_height.binary(height, span)?;
+                origin = start;
+                if next.is_some() || !pending.is_empty() {
+                    if let (Some(t), Some(mark)) = (&mut self.tracking, origin) {
+                        t.group(mark, self.pos);
+                    }
+                }
                 right = Expr {
                     kind: ExprKind::BinOp(op, Box::new(left), Box::new(right)),
                     span,
@@ -2995,12 +3085,16 @@ impl Parser {
             let height = std::mem::take(&mut self.expr_height);
             pending.push(PendingOp {
                 left: right,
+                origin,
                 op,
                 prec,
                 height,
                 span,
             });
+            origin = self.operand();
+            self.start_node();
             right = self.parse_cast()?;
+            self.finish_node();
         }
     }
 

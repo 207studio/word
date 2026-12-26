@@ -1,10 +1,10 @@
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::BTreeSet;
 use word_ast::ast::*;
 use word_smt::LinExpr;
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn consume_stored_linear(
         &mut self,
         f: &FnDecl,

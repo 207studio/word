@@ -57,15 +57,15 @@ fn is_mem_place(expr: &Expr) -> bool {
 impl ModuleLowerCtx {
     pub(crate) fn is_projection(&self, types: &BodyTypes, call: &Expr) -> bool {
         is_mem_place(call)
-            || self
-                .callee(types, call)
+            || types
+                .callee(call)
                 .is_some_and(|f| f.ret_ownership != Ownership::Copy)
     }
 
     fn is_inout_projection(&self, types: &BodyTypes, call: &Expr) -> bool {
         is_mem_place(call)
-            || self
-                .callee(types, call)
+            || types
+                .callee(call)
                 .is_some_and(|f| f.ret_ownership == Ownership::Inout)
     }
 
@@ -198,7 +198,7 @@ fn projection_type(ctx: &ModuleLowerCtx, types: &BodyTypes, expr: &Expr) -> Opti
     if callee == "mem.place" {
         ctx.mem_type(callee, type_args).ok()
     } else {
-        ctx.callee(types, expr).map(|f| f.ret_ty.clone())
+        types.callee(expr).map(|f| f.ret_ty.clone())
     }
 }
 
@@ -228,7 +228,7 @@ fn check_expr(
                     return Err(escape(expr));
                 }
             }
-            let params = ctx.callee(types, expr).map(|f| &f.params);
+            let params = types.callee(expr).map(|f| &f.params);
             for (i, arg) in args.iter().enumerate() {
                 let arg_allow = match params.and_then(|p| p.get(i)) {
                     Some(p) if p.ownership == Ownership::View => Allow::View,
@@ -369,7 +369,7 @@ impl<'a> FnLowerCtx<'a> {
         callee: &str,
         args: &[Expr],
     ) -> Result<Option<ValueId>, String> {
-        if callee == "old" && self.mod_ctx.callee(self.types, full_expr).is_none() {
+        if callee == "old" && self.types.callee(full_expr).is_none() {
             return Err("lower: E_OLD_POSITION: `old` is only meaningful in `ens`".to_string());
         }
         if self.is_projection_expr(full_expr) {
@@ -532,8 +532,8 @@ impl<'a> FnLowerCtx<'a> {
             return Ok((self.lower_offset_ptr(p, off)?, ty));
         }
         let ty = self
-            .mod_ctx
-            .callee(self.types, expr)
+            .types
+            .callee(expr)
             .map(|f| f.ret_ty.clone())
             .ok_or_else(|| format!("lower: unknown function '{}'", callee))?;
         match self.lower_user_call(expr, None)? {
@@ -558,7 +558,7 @@ impl<'a> FnLowerCtx<'a> {
         let ExprKind::Call { callee, args, .. } = &expr.kind else {
             return false;
         };
-        let Some(decl) = self.mod_ctx.callee(self.types, expr) else {
+        let Some(decl) = self.types.callee(expr) else {
             return callee == "mem.place";
         };
         decl.params.iter().zip(args).all(|(p, a)| {
@@ -608,8 +608,8 @@ impl<'a> FnLowerCtx<'a> {
             );
         };
         let (target, decl) = self
-            .mod_ctx
-            .thread_target(self.types, f, name)
+            .types
+            .thread_target(f, name)
             .ok_or_else(|| format!("lower: E_THREAD_TARGET: unknown function '{}'", name))?;
         let scalar = |t: &Type| !self.mod_ctx.layouts.is_aggregate_type(t);
         let param = match decl.params.as_slice() {
@@ -681,9 +681,8 @@ pub(crate) fn lower_trampoline<'a>(
     types: &'a BodyTypes<'a>,
     mod_ctx: &'a mut ModuleLowerCtx,
 ) -> Result<IrFunc, String> {
-    let decl = mod_ctx
+    let decl = types
         .function(target)
-        .cloned()
         .ok_or_else(|| "lower: unknown thread function".to_string())?;
     let target = decl.name.as_str();
     let callee = *mod_ctx

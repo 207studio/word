@@ -16,7 +16,6 @@ fn checked_i128_div_floor(a: i128, b: i128) -> Option<i128> {
     }
 }
 
-/// Exact checked ceiling division `ceil(a / b)` for `b > 0`.
 fn checked_i128_div_ceil(a: i128, b: i128) -> Option<i128> {
     if b <= 0 {
         return None;
@@ -34,7 +33,7 @@ fn checked_i128_div_ceil(a: i128, b: i128) -> Option<i128> {
 struct IntervalEnv {
     lo: BTreeMap<String, i128>,
     hi: BTreeMap<String, i128>,
-    /// Direct upper bounds `coeffs <= bound` (from `Formula::Le(coeffs + c)` => `coeffs <= -c`).
+
     direct_le: BTreeMap<BTreeMap<String, i128>, i128>,
     inconsistent: bool,
 }
@@ -165,7 +164,6 @@ impl IntervalEnv {
         }
         let mut changed = false;
         for (v, &c) in &lin.coeffs {
-            // Compute lower bound on `rest = lin - c * v`:
             let mut rest_coeffs = lin.coeffs.clone();
             rest_coeffs.remove(v);
             let rest = LinExpr {
@@ -175,7 +173,6 @@ impl IntervalEnv {
             let (rest_lo_opt, _) = self.eval_lin_bounds(&rest);
             if let Some(rest_lo) = rest_lo_opt {
                 if c > 0 {
-                    // c * v <= -rest_lo => v <= floor(-rest_lo / c)
                     if let Some(ub) = rest_lo
                         .checked_neg()
                         .and_then(|n| checked_i128_div_floor(n, c))
@@ -185,7 +182,6 @@ impl IntervalEnv {
                         }
                     }
                 } else if c < 0 {
-                    // (-c) * v >= rest_lo => v >= ceil(rest_lo / (-c))
                     if let Some(lb) = c
                         .checked_neg()
                         .and_then(|d| checked_i128_div_ceil(rest_lo, d))
@@ -297,9 +293,7 @@ impl IntervalEnv {
     }
 }
 
-/// Soundly extracts finite constant bounds `[lo, hi]` for `expr` implied by `path_conds`
-/// using checked `i128` interval propagation (DX #4).
-pub(crate) fn extract_lin_bounds(path_conds: &Facts, expr: &LinExpr) -> Option<(i128, i128)> {
+pub fn extract_lin_bounds(path_conds: &Facts, expr: &LinExpr) -> Option<(i128, i128)> {
     if let Some(c) = expr.as_const() {
         return Some((c, c));
     }

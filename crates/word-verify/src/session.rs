@@ -1,0 +1,59 @@
+use super::*;
+use std::ops::Deref;
+
+pub(crate) struct UnitCx<'s, 'p> {
+    pub(crate) frozen: &'s Frozen<'p>,
+    pub(crate) facts: hir_view::FnFacts,
+    pub(crate) fallbacks: usize,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) untracked: HashSet<Span>,
+    pub(crate) entry_ssa: HashMap<String, String>,
+    pub(crate) opaque_counter: std::cell::Cell<usize>,
+    pub(crate) named_bools: usize,
+    pub(crate) shapes: shapes::Shapes,
+    pub(crate) defaults: defaults::Defaults,
+    pub(crate) definitions: BTreeMap<String, word_smt::Formula>,
+    pub(crate) unmodeled_assumption: bool,
+    pub(crate) wanted: std::cell::RefCell<Option<Vec<nonlinear::Wanted>>>,
+    pub(crate) instance_drop: Option<&'s str>,
+}
+
+impl<'p> Deref for UnitCx<'_, 'p> {
+    type Target = Frozen<'p>;
+    fn deref(&self) -> &Self::Target {
+        self.frozen
+    }
+}
+
+impl<'s, 'p> UnitCx<'s, 'p> {
+    pub(crate) fn new(frozen: &'s Frozen<'p>) -> Self {
+        Self {
+            frozen,
+            facts: hir_view::FnFacts::default(),
+            fallbacks: 0,
+            diagnostics: Vec::new(),
+            untracked: HashSet::new(),
+            entry_ssa: HashMap::new(),
+            opaque_counter: std::cell::Cell::new(0),
+            named_bools: 0,
+            shapes: shapes::Shapes::default(),
+            defaults: defaults::Defaults::default(),
+            definitions: BTreeMap::new(),
+            unmodeled_assumption: false,
+            wanted: std::cell::RefCell::new(None),
+            instance_drop: None,
+        }
+    }
+}
+
+impl Verifier<'_> {
+    pub(super) fn prepare(&mut self) {
+        if self.prepared {
+            return;
+        }
+        self.preparation_diags = self.frozen.prepare_constants();
+        self.frozen.param_writes = UnitCx::new(&self.frozen).compute_param_writes();
+        self.frozen.placed = UnitCx::new(&self.frozen).place_bodies();
+        self.prepared = true;
+    }
+}

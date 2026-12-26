@@ -123,14 +123,30 @@ impl HirTy {
     }
 
     pub fn to_ast(&self, defs: &DefTable) -> Type {
+        self.to_ast_with_names(&|id| defs.get(id).name.clone())
+    }
+
+    pub fn to_ast_in(&self, defs: &DefTable, owner: &str) -> Type {
+        self.to_ast_with_names(&|id| {
+            let entry = defs.get(id);
+            if entry.crate_name == owner || defs.lookup(entry.kind, owner, &entry.name) == Some(id)
+            {
+                entry.name.clone()
+            } else {
+                crate::canonical_key(&entry.crate_name, &entry.name)
+            }
+        })
+    }
+
+    fn to_ast_with_names(&self, name_of: &impl Fn(DefId) -> String) -> Type {
         let named = |id: &DefId, args: &[HirTy], nominal: fn(String) -> Type| {
-            let name = defs.get(*id).name.clone();
+            let name = name_of(*id);
             if args.is_empty() {
                 nominal(name)
             } else {
                 Type::Generic {
                     name,
-                    args: args.iter().map(|a| a.to_ast(defs)).collect(),
+                    args: args.iter().map(|a| a.to_ast_with_names(name_of)).collect(),
                 }
             }
         };
@@ -148,12 +164,12 @@ impl HirTy {
             HirTy::F64 => Type::F64,
             HirTy::Bool => Type::Bool,
             HirTy::Unit => Type::Unit,
-            HirTy::Array(e, n) => Type::Array(Box::new(e.to_ast(defs)), *n),
-            HirTy::Slice(e) => Type::Slice(Box::new(e.to_ast(defs))),
+            HirTy::Array(e, n) => Type::Array(Box::new(e.to_ast_with_names(name_of)), *n),
+            HirTy::Slice(e) => Type::Slice(Box::new(e.to_ast_with_names(name_of))),
             HirTy::Struct(id, args) => named(id, args, Type::Struct),
             HirTy::Enum(id, args) => named(id, args, Type::Enum),
             HirTy::Resource { def, state } => Type::Resource {
-                name: defs.get(*def).name.clone(),
+                name: name_of(*def),
                 state: state.clone(),
             },
             HirTy::TypeParam(p) => Type::TypeParam(p.clone()),

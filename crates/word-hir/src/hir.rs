@@ -367,7 +367,7 @@ pub struct HirProgram {
     pub fns: Vec<HirFn>,
     pub drops: Vec<HirDrop>,
     pub ifaces: Vec<HirIface>,
-    pub summaries: SummaryStore,
+    pub summaries: std::sync::Arc<SummaryStore>,
     pub errors: Vec<HirError>,
     pub program_enum_count: usize,
     pub program_resource_count: usize,

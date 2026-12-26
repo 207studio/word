@@ -3,7 +3,7 @@ use crate::call_user::UserCall;
 use crate::smt_bridge::Obligation;
 use crate::state::{ResourceStatus, VerifyState};
 use crate::summary::{field_path, field_root, paths_overlap, place_root_var};
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::HashMap;
 use word_ast::ast::*;
 use word_smt::LinExpr;
@@ -29,7 +29,7 @@ struct ArgSite<'a> {
     p_ty: &'a Type,
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn judge_user_args(
         &mut self,
         call: &UserCall<'_>,

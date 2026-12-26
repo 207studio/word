@@ -3,12 +3,12 @@ use crate::smt_bridge::Obligation;
 use crate::state::{ResourceStatus, VerifyState};
 use crate::struct_ssa::StructTy;
 use crate::summary::{field_path, place_root_var};
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::BTreeSet;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     #[inline(never)]
     pub(crate) fn assign(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState) -> bool {
         let StmtKind::Assign { name, value } = &stmt.kind else {

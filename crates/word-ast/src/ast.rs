@@ -461,13 +461,30 @@ pub struct Program {
     pub extern_fns: Vec<ExternFnDecl>,
 }
 
+fn params_have_generics(params: &[Param]) -> bool {
+    params
+        .iter()
+        .any(|p| p.ty.contains_generic() || p.refinement.as_ref().is_some_and(Expr::has_generics))
+}
+
+impl FnDecl {
+    pub fn has_generics(&self) -> bool {
+        !self.type_params.is_empty()
+            || params_have_generics(&self.params)
+            || self.ret_ty.contains_generic()
+            || self.ret_refinement.as_ref().is_some_and(Expr::has_generics)
+            || self.decreases.as_ref().is_some_and(Expr::has_generics)
+            || self
+                .requires
+                .iter()
+                .chain(&self.ensures)
+                .any(Expr::has_generics)
+            || stmts_have_generics(&self.body)
+    }
+}
+
 impl Program {
     pub fn has_generics(&self) -> bool {
-        let params = |ps: &[Param]| {
-            ps.iter().any(|p| {
-                p.ty.contains_generic() || p.refinement.as_ref().is_some_and(Expr::has_generics)
-            })
-        };
         let exprs = |es: &[Expr]| es.iter().any(Expr::has_generics);
         let opt = |e: &Option<Expr>| e.as_ref().is_some_and(Expr::has_generics);
         self.consts
@@ -492,16 +509,7 @@ impl Program {
                         .iter()
                         .any(|v| v.payload.as_ref().is_some_and(Type::contains_generic))
             })
-            || self.functions.iter().any(|f| {
-                !f.type_params.is_empty()
-                    || params(&f.params)
-                    || f.ret_ty.contains_generic()
-                    || opt(&f.ret_refinement)
-                    || opt(&f.decreases)
-                    || exprs(&f.requires)
-                    || exprs(&f.ensures)
-                    || stmts_have_generics(&f.body)
-            })
+            || self.functions.iter().any(FnDecl::has_generics)
             || self
                 .drops
                 .iter()
@@ -509,7 +517,7 @@ impl Program {
             || self
                 .extern_fns
                 .iter()
-                .any(|f| params(&f.params) || f.ret_ty.contains_generic())
+                .any(|f| params_have_generics(&f.params) || f.ret_ty.contains_generic())
     }
 }
 

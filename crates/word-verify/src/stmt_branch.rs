@@ -2,13 +2,13 @@ use crate::array_ssa::is_element;
 use crate::confirm::{Guard, Term};
 use crate::state::{ResourceStatus, VerifyState};
 use crate::struct_ssa::Scrutinee;
-use crate::Verifier;
+use crate::UnitCx;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     #[inline(never)]
     pub(crate) fn if_stmt(
         &mut self,
@@ -386,7 +386,7 @@ impl<'a> Verifier<'a> {
                                     .backend_type(
                                         &f.crate_name,
                                         Some(&pty),
-                                        self.view.payload_ty(arm),
+                                        self.facts.payload_ty(arm),
                                     )
                                     .unwrap_or(pty);
                                 self.bind_match_payload(

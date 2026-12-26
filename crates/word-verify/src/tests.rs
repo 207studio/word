@@ -1415,6 +1415,79 @@ fn test_mythos4_cap_audit_catches_io_slice_index_letmatch_and_raw_mem() {
 // 10. Neon #4: Skip External Dep Empty-Body Stubs in `verify_program_with_crate_cache`
 // =========================================================================
 #[test]
+fn file_and_crate_selection_preserve_foreign_drop_instances() {
+    let mut program = parse_with_file(
+        "struct Boxed { n: i64 } drop Boxed(self) {} fn inst() -> i64 { ret 1 }",
+        0,
+        "dep",
+    );
+    program.drops[0].crate_name = "dep".into();
+    program.drops[0].mono_origin = Some("Boxed".into());
+    program.functions[0].mono_origin = Some("inst".into());
+    let dir = unique_tmp_dir("foreign_drop_instance");
+    let policy = CrateCapPolicy::for_crate("app", BTreeSet::new());
+    let mut file = ProofCache::load(&dir.to_string_lossy());
+    let all = Verifier::new(&program)
+        .with_cap_policy(policy.clone())
+        .verify_program(&mut file, false);
+    assert!(all.diagnostics.is_empty(), "{:?}", all.diagnostics);
+    assert_eq!(all.total_functions, 1);
+    assert!(all.proof_hashes.contains_key("dep::inst"));
+    let cache = CrateProofCache::new(&dir, "app");
+    let verify = || {
+        let mut v = Verifier::new(&program).with_cap_policy(policy.clone());
+        let report = v.verify_program_with_crate_cache(&cache, true);
+        assert_eq!(v.hir_fallbacks(), 0);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        assert_eq!(report.total_functions, 2);
+        assert_eq!(
+            report.proof_hashes["dep::drop$dep$Boxed"],
+            "28a513031341d0db370b312a7cf63d702a1fa154143e1cb2051d6c10c8f6bd4a"
+        );
+        assert_eq!(
+            report.proof_hashes["dep::inst"],
+            all.proof_hashes["dep::inst"]
+        );
+        report
+    };
+    let cold = verify();
+    let warm = verify();
+    assert_eq!((cold.cached_hits, warm.cached_hits), (0, 2));
+    assert_eq!(cold.proof_hashes, warm.proof_hashes);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn modular_selection_keeps_local_templates_and_their_cache_keys() {
+    let mut program = parse_with_file(
+        "pub fn local<T: Copy>(x: T) -> i64 ens ret == 1 { ret 1 }
+         pub fn foreign<T: Copy>(x: T) -> i64 ens ret == 2 { ret 1 }
+         fn concrete() -> i64 { ret 0 }",
+        0,
+        "app",
+    );
+    program.functions[1].crate_name = "dep".into();
+    let dir = unique_tmp_dir("modular_selection");
+    let cache = CrateProofCache::new(&dir, "app");
+    let verify = || {
+        let (names, report) =
+            Verifier::new(&program).verify_modular_generics_with_crate_cache(&cache, true);
+        assert_eq!(names, ["local"]);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        assert_eq!(report.total_functions, 1);
+        assert_eq!(report.proof_hashes.len(), 1);
+        assert!(report.proof_hashes.contains_key("app::local"));
+        report
+    };
+    let cold = verify();
+    let warm = verify();
+    assert!(cold.proven_obligations > 0);
+    assert_eq!((cold.cached_hits, warm.cached_hits), (0, 1));
+    assert_eq!(cold.proof_hashes, warm.proof_hashes);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn test_neon4_crate_cache_skips_external_dep_stubs_with_100pct_hit() {
     let dir = unique_tmp_dir("neon4_ext_stubs");
 

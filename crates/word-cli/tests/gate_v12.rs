@@ -892,53 +892,60 @@ fn linked_debug_rows_match_symbols_and_defining_files() {
 #[test]
 fn inlined_rows_switch_back_to_the_callers_file_even_on_the_same_line_number() {
     let sandbox = Sandbox::new();
-    sandbox.write("app.word", "import \"math.word\";\nfn main() -> i64 eff { os, io } {\n    let n = os.argc()\n    let x = bump(n)\n    io.println(x)\n    ret 0\n}\n");
+    let caller = "import \"math.word\";\nfn main() -> i64 eff { os, io } {\n    let n = os.argc()\n    let x = bump(n)\n    io.println(x)\n    ret 0\n}\n";
     sandbox.write("math.word", "\n\npub fn bump(n: i64) -> i64 {\n    let t = wrapping_mul(n, 37)\n    ret wrapping_add(t, 4)\n}\n");
-    for target in ["--target=macos-arm64", "--target=linux-x64"] {
-        let build = sandbox.run(&[
-            "build",
-            "-g",
-            "--release",
-            target,
-            "app.word",
-            "--no-cache",
-            "-o",
-            "app",
-        ]);
-        expect(&build, 0, "BUILT");
-        let dump = Command::new("dwarfdump")
-            .arg("--debug-line")
-            .arg(sandbox.0.join("app"))
-            .output()
-            .unwrap();
-        assert!(dump.status.success(), "{}", text(&dump));
-        let lines = String::from_utf8(dump.stdout).unwrap();
-        let files: Vec<_> = lines
-            .lines()
-            .filter_map(|line| {
-                let name = line.trim().strip_prefix("name: ")?;
-                Path::new(name.trim_matches('"')).file_name()?.to_str()
-            })
-            .collect();
-        let rows: Vec<_> = lines
-            .lines()
-            .filter(|line| line.starts_with("0x") && !line.contains("end_sequence"))
-            .map(|row| {
-                let fields: Vec<_> = row.split_whitespace().collect();
-                let index = fields[3].parse::<usize>().unwrap();
-                (files[index - 1], fields[1])
-            })
-            .collect();
-        assert!(
-            rows.windows(4).any(|group| group
-                == [
-                    ("app.word", "3"),
-                    ("math.word", "4"),
-                    ("math.word", "5"),
-                    ("app.word", "5"),
-                ]),
-            "{target} {lines}"
-        );
+    for (source, call, after) in [
+        (caller.to_string(), "4", "5"),
+        (caller.replace("    let x", "\n    let x"), "5", "6"),
+    ] {
+        sandbox.write("app.word", &source);
+        for target in ["--target=macos-arm64", "--target=linux-x64"] {
+            let build = sandbox.run(&[
+                "build",
+                "-g",
+                "--release",
+                target,
+                "app.word",
+                "--no-cache",
+                "-o",
+                "app",
+            ]);
+            expect(&build, 0, "BUILT");
+            let dump = Command::new("dwarfdump")
+                .arg("--debug-line")
+                .arg(sandbox.0.join("app"))
+                .output()
+                .unwrap();
+            assert!(dump.status.success(), "{}", text(&dump));
+            let lines = String::from_utf8(dump.stdout).unwrap();
+            let files: Vec<_> = lines
+                .lines()
+                .filter_map(|line| {
+                    let name = line.trim().strip_prefix("name: ")?;
+                    Path::new(name.trim_matches('"')).file_name()?.to_str()
+                })
+                .collect();
+            let rows: Vec<_> = lines
+                .lines()
+                .filter(|line| line.starts_with("0x") && !line.contains("end_sequence"))
+                .map(|row| {
+                    let fields: Vec<_> = row.split_whitespace().collect();
+                    let index = fields[3].parse::<usize>().unwrap();
+                    (files[index - 1], fields[1])
+                })
+                .collect();
+            assert!(
+                rows.windows(5).any(|group| group
+                    == [
+                        ("app.word", "3"),
+                        ("math.word", "4"),
+                        ("math.word", "5"),
+                        ("app.word", call),
+                        ("app.word", after),
+                    ]),
+                "{target} {lines}"
+            );
+        }
     }
 }
 

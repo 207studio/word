@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
-use word_own::{analyze, children, TypeTable};
+use word_own::{analyze_without_instance, children, TypeTable};
 
 use crate::items::{child_blocks, for_each_stmt_expr, type_key};
 
@@ -223,47 +223,8 @@ impl<'t, 'a> DropReach<'t, 'a> {
         instance: &Type,
     ) -> bool {
         let count = |drops: &[(String, Span)]| drops.iter().filter(|(k, _)| k == key).count();
-        let mut without = f.clone();
-        without
-            .params
-            .iter_mut()
-            .for_each(|p| erase(&mut p.ty, instance));
-        erase_lets(&mut without.body, instance);
-        count(&analyze(self.table, &without, self_name).drops) < count(drops)
-    }
-}
-
-fn erase(ty: &mut Type, instance: &Type) {
-    if ty == instance {
-        *ty = Type::Bool;
-    } else if let Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) = ty {
-        erase(e, instance);
-    }
-}
-
-fn erase_lets(stmts: &mut [Stmt], instance: &Type) {
-    for s in stmts {
-        match &mut s.kind {
-            StmtKind::Let { ty, .. } => erase(ty, instance),
-            StmtKind::LetMatch { ty, arms, .. } => {
-                erase(ty, instance);
-                arms.iter_mut()
-                    .for_each(|a| erase_lets(&mut a.body, instance));
-            }
-            StmtKind::Match { arms, .. } => arms
-                .iter_mut()
-                .for_each(|a| erase_lets(&mut a.body, instance)),
-            StmtKind::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                erase_lets(then_body, instance);
-                erase_lets(else_body, instance);
-            }
-            StmtKind::While { body, .. } => erase_lets(body, instance),
-            _ => {}
-        }
+        let without = analyze_without_instance(self.table, f, self_name, instance);
+        count(&without.drops) < count(drops)
     }
 }
 

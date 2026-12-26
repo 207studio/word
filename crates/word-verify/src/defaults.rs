@@ -8,7 +8,7 @@ use crate::prove::formula_vars;
 use crate::shapes::{type_key, EXPANDED_PATH_LIMIT};
 use crate::smt_bridge::formula_size;
 use crate::state::{ExprInfo, VerifyState};
-use crate::Verifier;
+use crate::UnitCx;
 
 const FACT_LIMIT: usize = 512;
 const FACT_SIZE_LIMIT: usize = 4096;
@@ -203,7 +203,7 @@ impl DefaultValue {
     }
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn default_field_value(
         &mut self,
         f: &FnDecl,

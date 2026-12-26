@@ -5,16 +5,17 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use word_ast::ast;
 use word_codegen::macho64::MachODebugObject;
+use word_hash::ProofCache;
 use word_pkg::dce::{eliminate_dead_code, DceStats};
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::PkgError;
-use word_verify::Diagnostic;
+use word_verify::{CrateCapPolicy, Diagnostic};
 
-use crate::json::emit_error;
+use crate::json::{diag_to_json, emit_error, emit_human_diag};
 use crate::pipeline;
 use crate::ws::{is_elf_exec_target, is_valid_target, target_list};
 
@@ -240,7 +241,22 @@ pub fn link_executable(object: &[u8], exe: &Path) -> Result<Vec<u8>, String> {
 
 pub enum LinkError {
     Pkg(PkgError),
-    Mono(Box<Diagnostic>),
+    Rejected(Vec<Diagnostic>),
+    Io(String),
+}
+
+pub struct LinkStats {
+    pub functions_removed: usize,
+    pub verify_us: u128,
+}
+
+impl LinkStats {
+    pub fn timings(&self, crate_verify_us: u128, link_and_codegen_us: u128) -> (u128, u128) {
+        (
+            crate_verify_us + self.verify_us,
+            link_and_codegen_us.saturating_sub(self.verify_us),
+        )
+    }
 }
 
 pub fn linked_target_program(
@@ -248,13 +264,60 @@ pub fn linked_target_program(
     bin_crate: &str,
     target: &str,
     export_pub: bool,
-) -> Result<(ast::Program, DceStats), LinkError> {
+) -> Result<(pipeline::CheckedUnit, LinkStats), LinkError> {
     let mut linked = ws
         .linked_program(bin_crate, target)
         .map_err(LinkError::Pkg)?;
-    let stats = retain_reachable(&mut linked, export_pub);
-    let mono = pipeline::monomorphize(&linked, "", bin_crate).map_err(LinkError::Mono)?;
-    Ok((mono, stats))
+    let dce = retain_reachable(&mut linked, export_pub);
+    let start = Instant::now();
+    let unit = check_linked(ws, linked, bin_crate, target)?.with_contract_only(dce.contract_only);
+    let verify_us = start.elapsed().as_micros();
+    Ok((
+        unit,
+        LinkStats {
+            functions_removed: dce.functions_removed,
+            verify_us,
+        },
+    ))
+}
+
+pub fn check_linked(
+    ws: &ResolvedWorkspace,
+    linked: ast::Program,
+    bin_crate: &str,
+    target: &str,
+) -> Result<pipeline::CheckedUnit, LinkError> {
+    let program = pipeline::monomorphize(&linked, "", bin_crate)
+        .map_err(|d| LinkError::Rejected(vec![*d]))?;
+    let mut policy = CrateCapPolicy::from_budgets(crate::ws::collect_all_budgets(ws));
+    policy.sealed = crate::load::sealed_sets(ws);
+    let scratch = TempDir::create().map_err(LinkError::Io)?;
+    let mut cache = ProofCache::load(&scratch.path.to_string_lossy());
+    pipeline::CheckedUnit::verify(program, target, &ws.source_map, policy, &mut cache, false)
+        .map(|(unit, _)| unit)
+        .map_err(LinkError::Rejected)
+}
+
+pub fn reject_link(diagnostics: &[Diagnostic], agent_fmt: bool) -> ! {
+    if agent_fmt {
+        let json: Vec<_> = diagnostics.iter().map(diag_to_json).collect();
+        println!(
+            r#"{{"ok": false, "status": "rejected", "diagnostics": [{}]}}"#,
+            json.join(", ")
+        );
+    } else {
+        diagnostics.iter().for_each(emit_human_diag);
+    }
+    process::exit(
+        if diagnostics
+            .iter()
+            .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED")
+        {
+            3
+        } else {
+            1
+        },
+    );
 }
 
 pub fn retain_reachable(linked: &mut ast::Program, export_pub: bool) -> DceStats {
@@ -373,4 +436,70 @@ pub fn take_target_flag(args: &[String], agent_fmt: bool) -> (Vec<String>, Strin
         );
     }
     (rest, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_dependency_body_is_rechecked_after_successful_crate_proofs() {
+        let scratch = TempDir::create().unwrap();
+        let root = &scratch.path;
+        for (name, source, manifest) in [
+            (
+                "dep",
+                "pub fn answer() -> i64 ens ret == 42 { ret 42; }",
+                "kind = \"lib\"",
+            ),
+            (
+                "app",
+                "use dep::answer\nfn main() -> i64 { ret answer(); }",
+                "kind = \"bin\"\ndeps = [\"dep\"]",
+            ),
+        ] {
+            let dir = root.join("crates").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("Word.toml"),
+                format!("[package]\nname = \"{name}\"\nentry = \"entry.word\"\n{manifest}\n"),
+            )
+            .unwrap();
+            fs::write(dir.join("entry.word"), source).unwrap();
+        }
+        fs::write(
+            root.join("Word.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        let target = "linux-x64";
+        let mut ws = ResolvedWorkspace::load_for_target(root, target, None).unwrap();
+        let summary =
+            crate::ws::verify_workspace_crates(&ws, &ws.graph.topo_order, target, 1, true);
+        assert!(summary.is_ok());
+        let Ok((_, stats)) = linked_target_program(&ws, "app", target, false) else {
+            panic!("valid linked program rejected");
+        };
+        assert!(stats.verify_us > 0);
+        assert_eq!(
+            stats.timings(17, stats.verify_us + 23),
+            (17 + stats.verify_us, 23)
+        );
+        let dep = &mut ws.crates.get_mut("dep").unwrap().resolved_program;
+        let ast::StmtKind::Return(value) = &mut dep.functions[0].body[0].kind else {
+            panic!()
+        };
+        value.kind = ast::ExprKind::Int(41);
+        let Err(LinkError::Rejected(diagnostics)) =
+            linked_target_program(&ws, "app", target, false)
+        else {
+            panic!("changed body accepted after linking");
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.owner_crate == "dep" && d.function.ends_with("answer")),
+            "{diagnostics:?}"
+        );
+    }
 }

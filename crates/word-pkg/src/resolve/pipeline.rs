@@ -176,7 +176,7 @@ impl<'g> Workspace<'g> {
             files: &files,
             raw_catalogs: &self.raw_catalogs,
             exports: &self.crate_exports,
-            source_map: &self.source_map,
+            source_map: &mut self.source_map,
         })?;
         let (decls, mut local_symbols) =
             collect_declarations(spec, self.graph, &self.source_map, parsed_files)?;

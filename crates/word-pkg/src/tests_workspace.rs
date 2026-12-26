@@ -10,6 +10,34 @@ use crate::test_support::TempDir;
 use crate::{normalize_crate_ident, PkgErrorCode};
 
 #[test]
+fn workspace_keeps_origins_in_the_defining_file() {
+    let dir = TempDir::new("workspace_origins");
+    dir.write("Word.toml", "[workspace]\nmembers = [\"lib\"]\n");
+    dir.write("lib/Word.toml", "[package]\nname = \"lib\"\n");
+    dir.write("lib/src/a.word", "pub fn a() {}");
+    dir.write(
+        "lib/src/b.word",
+        "// 🦀\r\npub fn b() {\tfor n in 0..2 { a() } }",
+    );
+    let ws = ResolvedWorkspace::load(dir.path()).unwrap();
+    let file_id = ws.crates["lib"]
+        .source_files
+        .iter()
+        .find(|(_, path)| path.ends_with("b.word"))
+        .unwrap()
+        .0;
+    let table = ws.source_map.origins(file_id).unwrap();
+    let (key, _) = table
+        .iter()
+        .find(|(key, _)| key.expansion_role == word_ast::ExpansionRole::ForIncrement)
+        .unwrap();
+    let range = table.range(key).unwrap();
+    let source = ws.source_map.snapshot(file_id).unwrap();
+    assert_eq!(source.slice(range), Some("for n in 0..2 { a() }"));
+    assert_eq!(source.span(range.start).unwrap().file_id, file_id);
+}
+
+#[test]
 fn test_manifest_cargo_and_compact_styles() {
     // Cargo style with [package] + [dependencies]
     let cargo_toml = r#"

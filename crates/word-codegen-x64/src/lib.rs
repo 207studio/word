@@ -485,12 +485,19 @@ impl CodegenX64 {
             },
             opt,
         )?;
+        Self::compile_ir_to_baremetal_bytes_for_program(&module, program)
+    }
+
+    pub fn compile_ir_to_baremetal_bytes_for_program(
+        module: &IrModule,
+        program: &Program,
+    ) -> Result<Vec<u8>, String> {
         if module.uses_intrinsic(IntrinsicKind::ClockNowNs)
-            && program_calls_clock_now_ns(program, &module)
+            && program_calls_clock_now_ns(program, module)
         {
             return Err(CLOCK_FORBIDDEN.to_string());
         }
-        Self::emit_baremetal(&module)
+        Self::emit_baremetal(module)
     }
 
     pub fn compile_ir_to_baremetal_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
@@ -803,6 +810,9 @@ impl CodegenX64 {
         inst: &Inst,
     ) -> Result<(), String> {
         match inst {
+            Inst::Debug(event) => self
+                .lines
+                .event(self.code.len(), event, 6, &frame.slot_disps)?,
             Inst::SourceLine(source) => self.lines.record(self.code.len(), *source),
             Inst::ConstInt { dst, val, .. } => {
                 let dst = frame.value(*dst)?;

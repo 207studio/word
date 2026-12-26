@@ -109,7 +109,7 @@ fn escape_json(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct VerifyReport {
     pub total_functions: usize,
     pub cached_hits: usize,

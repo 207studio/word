@@ -2,7 +2,7 @@ use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Shared<T>(Rc<T>);
+pub struct Shared<T>(Rc<T>);
 
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {
@@ -31,7 +31,7 @@ impl<T: Clone> DerefMut for Shared<T> {
 }
 
 impl<T: Clone> Shared<T> {
-    pub(crate) fn into_inner(self) -> T {
+    pub fn into_inner(self) -> T {
         Rc::unwrap_or_clone(self.0)
     }
 }

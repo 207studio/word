@@ -4,7 +4,7 @@ use word_ast::ast::*;
 use word_smt::LinExpr;
 
 use crate::state::VerifyState;
-use crate::Verifier;
+use crate::UnitCx;
 
 pub(crate) const EXPANDED_PATH_LIMIT: u64 = 256;
 pub(crate) const SLICE_PATH_LIMIT: u64 = 4096;
@@ -101,7 +101,7 @@ impl Shapes {
     }
 }
 
-impl<'a> Verifier<'a> {
+impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn struct_shape(&self, name: &str, args: &[Type]) -> Shape {
         let fields = |n: &str, a: &[Type]| {
             self.struct_fields_substituted(n, a)
