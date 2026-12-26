@@ -1,6 +1,5 @@
-use word_ir::{IrBinOp, IrType, MemWidth};
-
-use super::{CodegenX64, Operand, Reg, RAX, RCX, XMM0};
+use super::{Integer, Operand, Reg, RAX, RCX, XMM0};
+use word_ir::{IrBinOp, IrType, IrUnOp};
 
 const F64_TWO_POW_63: u64 = 0x43e0_0000_0000_0000;
 const F64_TWO_POW_64: u64 = 0x43f0_0000_0000_0000;
@@ -17,29 +16,60 @@ fn int_bounds_f64(ty: IrType) -> Option<(f64, f64)> {
     }
 }
 
-impl CodegenX64 {
-    pub(super) fn emit_rbp_operand(&mut self, reg: u8, disp: i32) {
-        self.emit_address(reg, super::RBP, None, disp);
+pub(crate) trait Scalar: Integer {
+    fn emit_binop(
+        &mut self,
+        op: IrBinOp,
+        ty: IrType,
+        dst: Operand,
+        lhs: Operand,
+        rhs: Operand,
+    ) -> Result<(), String> {
+        if ty.is_float() != op.is_float() {
+            return Err(format!(
+                "codegen: BinOp {:?} is invalid on operands of type {:?}",
+                op, ty
+            ));
+        }
+        if ty.is_float() {
+            self.emit_float_binop(op, ty, dst, lhs.float()?, rhs.float()?)
+        } else {
+            self.emit_int_binop(op, ty.is_unsigned64(), dst, lhs, rhs)
+        }
     }
 
-    pub(super) fn emit_xmm_read(&mut self, dst: Reg, src: Operand) {
-        self.emit(&[0xf3]);
-        self.emit_rm(false, &[0x0f, 0x7e], dst, src);
-    }
-
-    pub(super) fn emit_xmm_store(&mut self, base: Reg, disp: i32, xmm: Reg, single: bool) {
-        self.emit(&[if single { 0xf3 } else { 0xf2 }]);
-        self.emit_mem_operand(false, &[0x0f, 0x11], xmm, base, disp);
-    }
-
-    pub(super) fn emit_gpr_to_xmm(&mut self, xmm: Reg, src: Reg) {
-        self.emit(&[0x66]);
-        self.emit_rm(true, &[0x0f, 0x6e], xmm, Operand::Reg(src));
-    }
-
-    pub(super) fn emit_xmm_to_gpr(&mut self, dst: Reg, xmm: Reg, wide: bool) {
-        self.emit(&[0x66]);
-        self.emit_rm(wide, &[0x0f, 0x7e], xmm, Operand::Reg(dst));
+    fn emit_unop(
+        &mut self,
+        op: IrUnOp,
+        ty: IrType,
+        dst: Operand,
+        src: Operand,
+    ) -> Result<(), String> {
+        let out = dst.output();
+        match op {
+            IrUnOp::Neg if !ty.is_float() => {
+                self.emit_read(out, src);
+                self.emit_group(0xf7, 3, out);
+            }
+            IrUnOp::Not if !ty.is_float() => {
+                self.emit_test(src);
+                self.emit_setcc(out, 0x94);
+            }
+            IrUnOp::FNeg if ty.is_float() => {
+                self.emit_read(RAX, src);
+                self.emit_float_neg(ty == IrType::F32);
+                self.emit_write(dst, RAX);
+                return Ok(());
+            }
+            _ => {
+                return Err(format!(
+                    "codegen: UnOp {:?} is invalid on operand of type {:?}",
+                    op, ty
+                ))
+            }
+        }
+        self.emit_write(dst, out);
+        Ok(())
     }
 
     fn emit_xmm_const(&mut self, xmm: u8, bits: u64) {
@@ -47,7 +77,7 @@ impl CodegenX64 {
         self.emit_gpr_to_xmm(Reg::new(xmm), RCX);
     }
 
-    pub(super) fn emit_float_result(&mut self, dst: Operand, src: Reg, ty: IrType) {
+    fn emit_float_result(&mut self, dst: Operand, src: Reg, ty: IrType) {
         if ty == IrType::F32 {
             self.emit_xmm_to_gpr(RAX, src, false);
             self.emit_write(dst, RAX);
@@ -56,7 +86,7 @@ impl CodegenX64 {
         }
     }
 
-    pub(super) fn emit_float_binop(
+    fn emit_float_binop(
         &mut self,
         op: IrBinOp,
         ty: IrType,
@@ -67,7 +97,7 @@ impl CodegenX64 {
         let prefix = match ty {
             IrType::F32 => 0xf3,
             IrType::F64 => 0xf2,
-            _ => return Err(format!("codegen (x64): float op {:?} on {:?}", op, ty)),
+            _ => return Err(format!("codegen: float op {:?} on {:?}", op, ty)),
         };
         let arith = match op {
             IrBinOp::FAdd => Some(0x58),
@@ -100,15 +130,15 @@ impl CodegenX64 {
             IrBinOp::FNe => self.emit(&[0x0f, 0x95, 0xc0, 0x0f, 0x9a, 0xc1, 0x08, 0xc8]),
             IrBinOp::FGt | IrBinOp::FLt => self.emit(&[0x0f, 0x97, 0xc0]),
             IrBinOp::FGe | IrBinOp::FLe => self.emit(&[0x0f, 0x93, 0xc0]),
-            _ => return Err(format!("codegen (x64): {:?} is not a float op", op)),
+            _ => return Err(format!("codegen: {:?} is not a float op", op)),
         }
         self.emit_int_cast(dst, Operand::Reg(RAX), IrType::U8);
         Ok(())
     }
 
-    pub(super) fn emit_float_cast(&mut self, from: IrType, to: IrType, dst: Operand, src: Operand) {
+    fn emit_cast(&mut self, from: IrType, to: IrType, dst: Operand, src: Operand) {
         match (from.is_float(), to.is_float()) {
-            (false, false) => unreachable!("integer cast"),
+            (false, false) => self.emit_int_cast(dst, src, to),
             (false, true) => {
                 self.emit_read(RAX, src);
                 self.emit_int_to_float(from, to);
@@ -135,15 +165,15 @@ impl CodegenX64 {
             let big = self.emit_jcc_placeholder(0x88);
             self.emit(&[prefix, 0x48, 0x0f, 0x2a, 0xc0]);
             let done = self.emit_jmp_placeholder();
-            let big_off = self.code.len();
-            self.patch_rel32(big, big_off);
+            let big_off = self.buffer().len();
+            self.patch_rel32_unchecked(big, big_off);
             self.emit(&[
                 0x48, 0x89, 0xc1, 0x48, 0xd1, 0xe9, 0x83, 0xe0, 0x01, 0x48, 0x09, 0xc1,
             ]);
             self.emit(&[prefix, 0x48, 0x0f, 0x2a, 0xc1]);
             self.emit(&[prefix, 0x0f, 0x58, 0xc0]);
-            let done_off = self.code.len();
-            self.patch_rel32(done, done_off);
+            let done_off = self.buffer().len();
+            self.patch_rel32_unchecked(done, done_off);
         } else {
             self.emit(&[prefix, 0x48, 0x0f, 0x2a, 0xc0]);
         }
@@ -180,8 +210,8 @@ impl CodegenX64 {
             let below_max = self.emit_jcc_placeholder(0x82);
             self.emit(&[0x48, 0x83, 0xc8, 0xff]);
             exits.push(self.emit_jmp_placeholder());
-            let below_max_off = self.code.len();
-            self.patch_rel32(below_max, below_max_off);
+            let below_max_off = self.buffer().len();
+            self.patch_rel32_unchecked(below_max, below_max_off);
             self.emit_xmm_const(1, F64_TWO_POW_63);
             self.emit(&[0x66, 0x0f, 0x2e, 0xc1]);
             let low_half = self.emit_jcc_placeholder(0x82);
@@ -189,8 +219,8 @@ impl CodegenX64 {
             self.emit(&cvttsd);
             self.emit(&[0x48, 0x0f, 0xba, 0xf8, 0x3f]);
             exits.push(self.emit_jmp_placeholder());
-            let low_half_off = self.code.len();
-            self.patch_rel32(low_half, low_half_off);
+            let low_half_off = self.buffer().len();
+            self.patch_rel32_unchecked(low_half, low_half_off);
             self.emit(&cvttsd);
         } else {
             self.emit_xmm_const(1, F64_TWO_POW_63);
@@ -198,107 +228,16 @@ impl CodegenX64 {
             let in_range = self.emit_jcc_placeholder(0x82);
             self.emit_mov_rax_imm64(i64::MAX);
             exits.push(self.emit_jmp_placeholder());
-            let in_range_off = self.code.len();
-            self.patch_rel32(in_range, in_range_off);
+            let in_range_off = self.buffer().len();
+            self.patch_rel32_unchecked(in_range, in_range_off);
             self.emit(&cvttsd);
         }
 
-        let end = self.code.len();
+        let end = self.buffer().len();
         for pos in exits {
-            self.patch_rel32(pos, end);
+            self.patch_rel32_unchecked(pos, end);
         }
-    }
-
-    fn emit_address(&mut self, reg: u8, base: Reg, index: Option<(Reg, u8)>, disp: i32) {
-        let mode = if disp == 0 && base.code != 5 {
-            0
-        } else if i8::try_from(disp).is_ok() {
-            0x40
-        } else {
-            0x80
-        };
-        if let Some((index, shift)) = index {
-            self.emit(&[
-                mode | (reg << 3) | 4,
-                (shift << 6) | (index.code << 3) | base.code,
-            ]);
-        } else {
-            self.emit(&[mode | (reg << 3) | base.code]);
-            if base.code == 4 {
-                self.emit(&[0x24]);
-            }
-        }
-        if mode == 0x40 {
-            self.emit(&[disp as u8]);
-        } else if mode == 0x80 {
-            self.emit_i32(disp);
-        }
-    }
-
-    pub(super) fn emit_mem_operand(
-        &mut self,
-        wide: bool,
-        opcode: &[u8],
-        reg: Reg,
-        base: Reg,
-        disp: i32,
-    ) {
-        self.emit_memory(wide, opcode, reg, base, None, disp);
-    }
-
-    fn emit_memory(
-        &mut self,
-        wide: bool,
-        opcode: &[u8],
-        reg: Reg,
-        base: Reg,
-        index: Option<(Reg, u8)>,
-        disp: i32,
-    ) {
-        let rex_byte = super::rex(wide, reg.ext, index.is_some_and(|(r, _)| r.ext), base.ext);
-        if rex_byte != 0x40 || (opcode == [0x88] && reg.code >= 4) {
-            self.emit(&[rex_byte]);
-        }
-        self.emit(opcode);
-        self.emit_address(reg.code, base, index, disp);
-    }
-
-    pub(super) fn emit_load_reg_disp(&mut self, dst: Reg, base: Reg, disp: i32, width: MemWidth) {
-        self.emit_value_load(Operand::Reg(dst), base, None, disp, width);
-    }
-
-    pub(super) fn emit_value_load(
-        &mut self,
-        dst: Operand,
-        base: Reg,
-        index: Option<(Reg, u8)>,
-        disp: i32,
-        width: MemWidth,
-    ) {
-        if let Operand::Xmm(reg) = dst {
-            self.emit(&[if width == MemWidth::F32 { 0xf3 } else { 0xf2 }]);
-            self.emit_memory(false, &[0x0f, 0x10], reg, base, index, disp);
-            return;
-        }
-        let (wide, opcode): (bool, &[u8]) = match width {
-            MemWidth::I8 => (true, &[0x0f, 0xbe]),
-            MemWidth::U8 => (true, &[0x0f, 0xb6]),
-            MemWidth::I16 => (true, &[0x0f, 0xbf]),
-            MemWidth::U16 => (true, &[0x0f, 0xb7]),
-            MemWidth::I32 => (true, &[0x63]),
-            MemWidth::U32 | MemWidth::F32 => (false, &[0x8b]),
-            MemWidth::I64 | MemWidth::U64 | MemWidth::F64 => (true, &[0x8b]),
-        };
-        self.emit_memory(wide, opcode, dst.output(), base, index, disp);
-        self.emit_write(dst, dst.output());
-    }
-
-    pub(super) fn emit_store_reg_disp(&mut self, base: Reg, disp: i32, src: Reg, width: MemWidth) {
-        let bytes = width.bytes();
-        if bytes == 2 {
-            self.emit(&[0x66]);
-        }
-        let opcode = if bytes == 1 { 0x88 } else { 0x89 };
-        self.emit_mem_operand(bytes == 8, &[opcode], src, base, disp);
     }
 }
+
+impl<T: Integer> Scalar for T {}

@@ -17,7 +17,7 @@ use crate::walk::{Slot, Typed, Walked};
 
 #[derive(Default)]
 pub(crate) struct Closures {
-    plans: HashMap<(String, Span), ClosurePlan>,
+    plans: HashMap<String, HashMap<Vec<u32>, ClosurePlan>>,
     drops: Option<word_ast::DropInfo>,
     bodies: HashMap<String, (StaticArg, Rc<Body>)>,
     pub instances: HashMap<String, Specialization>,
@@ -28,15 +28,18 @@ pub(crate) struct Closures {
 
 impl Closures {
     pub fn new(plans: Elaboration, program: &word_ast::Program) -> Self {
-        Self {
-            drops: (!plans.closures.is_empty()).then(|| word_ast::DropInfo::new(program)),
-            plans: plans
-                .closures
-                .into_values()
-                .map(|p| ((p.key.owner_template.clone(), p.origin), p))
-                .collect(),
-            ..Self::default()
+        let mut result = Self::default();
+        if !plans.closures.is_empty() {
+            result.drops = Some(word_ast::DropInfo::new(program));
         }
+        for (key, plan) in plans.closures {
+            result
+                .plans
+                .entry(key.owner_template)
+                .or_default()
+                .insert(key.lexical_path, plan);
+        }
+        result
     }
 }
 
@@ -235,7 +238,8 @@ impl Mono<'_> {
     fn plan(&self, c: &ClosureExpr) -> Result<ClosurePlan, String> {
         self.closures
             .plans
-            .get(&(self.closures.context.owner.clone(), c.origin))
+            .get(&self.closures.context.owner)
+            .and_then(|plans| plans.get(&c.lexical_path))
             .cloned()
             .ok_or_else(|| Self::error(c.origin, "E_CLOSURE_INFER", "missing typed closure plan"))
     }

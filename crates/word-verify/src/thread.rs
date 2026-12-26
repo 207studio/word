@@ -135,7 +135,12 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         let mut mutated = BTreeSet::new();
-        self.collect_expr_mutated_structs(f, arg, &mut mutated);
+        self.collect_expr_mutated_structs(
+            f,
+            arg,
+            crate::hir_view::child(self.facts.expr, 1),
+            &mut mutated,
+        );
         if !mutated.is_empty() {
             let message = format!(
                 "`thread.spawn` argument `{}` mutates its operands",
@@ -181,16 +186,22 @@ impl<'a> UnitCx<'_, 'a> {
             );
         }
 
-        let call = Expr {
-            kind: ExprKind::Call {
-                callee: name,
-                args: vec![arg.clone()],
-                type_args: Vec::new(),
-            },
-            span: expr.span,
-        };
         let mut probe = st.clone();
-        self.verify_expr_info(f, &call, &mut probe);
+        let info = self.with_child(1, |cx| cx.verify_value(f, arg, &param_ty, &mut probe));
+        let target = self.callee_of(f, None, &name);
+        self.judge_user_call(
+            &crate::call::CallCx {
+                f,
+                expr,
+                callee: &name,
+                args: std::slice::from_ref(arg),
+                type_args: &[],
+                arg_infos: std::slice::from_ref(&info),
+                arg_lins: std::slice::from_ref(&info.lin),
+                target: &target,
+            },
+            &mut probe,
+        );
         st.linear_state = probe.linear_state;
         st.freed_bufs = probe.freed_bufs;
         st.freed_slices = probe.freed_slices;
@@ -241,7 +252,7 @@ impl<'a> UnitCx<'_, 'a> {
                 "join it inside the owner's `drop`",
             );
         }
-        let info = self.verify_expr_info(f, handle, st);
+        let info = self.with_child(0, |cx| cx.verify_expr_info(f, handle, st));
         if info.ty != Some(running()) {
             let message = format!(
                 "`thread.join` expects a `Thread@Running`, got `{}`",

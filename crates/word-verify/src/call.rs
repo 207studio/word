@@ -33,7 +33,7 @@ impl<'a> UnitCx<'_, 'a> {
             "thread.join" => return self.verify_join(f, expr, args, st),
             _ => {}
         }
-        let target = self.callee_of(f, expr, callee);
+        let target = self.callee_of(f, self.facts.expr, callee);
         let mut expected: Vec<Type> = match self.target_sig(f, &target, callee, type_args) {
             Some(sig) => sig
                 .params
@@ -55,10 +55,12 @@ impl<'a> UnitCx<'_, 'a> {
                 }) if callee.starts_with("slice.") => Some((**elem).clone()),
                 _ => None,
             };
-            arg_infos.push(match expected.get(i).or(element.as_ref()) {
-                Some(ty) => self.verify_value(f, a, ty, st),
-                None => self.verify_expr_info(f, a, st),
-            });
+            arg_infos.push(
+                self.with_child(i, |cx| match expected.get(i).or(element.as_ref()) {
+                    Some(ty) => cx.verify_value(f, a, ty, st),
+                    None => cx.verify_expr_info(f, a, st),
+                }),
+            );
         }
         let arg_lins: Vec<Option<LinExpr>> = arg_infos.iter().map(|i| i.lin.clone()).collect();
         let cx = CallCx {

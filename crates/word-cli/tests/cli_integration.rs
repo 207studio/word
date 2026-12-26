@@ -29,7 +29,6 @@ fn write_file(path: &Path, content: &str) {
     fs::write(path, content).expect("write file");
 }
 
-/// Creates a realistic 4-crate WORD v2.2 workspace with pure core, math lib, io-budgeted svc, and universal bin.
 fn create_sample_workspace(root: &Path) {
     write_file(
         &root.join("Word.toml"),
@@ -168,13 +167,19 @@ pub fn main() -> i64
 
 #[test]
 fn test_version_and_unknown_flag_fail_closed_exit_2() {
-    let ver = Command::new(wordc_bin())
-        .arg("--version")
-        .output()
-        .expect("run --version");
-    assert_eq!(ver.status.code(), Some(0));
-    let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.contains("WORD v2.2"), "got: {}", ver_out);
+    for flag in ["--version", "-V"] {
+        let ver = Command::new(wordc_bin())
+            .arg(flag)
+            .output()
+            .expect("run version");
+        assert_eq!(ver.status.code(), Some(0));
+        assert_eq!(ver.stdout, b"wordc 3.0.0-alpha (WORD v3.0.0-alpha)\n");
+        assert!(ver.stderr.is_empty());
+    }
+    let help = Command::new(wordc_bin()).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stderr).unwrap();
+    assert!(help.contains("WORD v3.0.0-alpha Workspace Commands"));
 
     // Unknown flag on single-file verify MUST exit 2 with RFC8259 JSON
     let bad = Command::new(wordc_bin())

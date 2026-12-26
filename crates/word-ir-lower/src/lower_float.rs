@@ -1,6 +1,7 @@
 use crate::hir_types::BodyTypes;
 use crate::lower::{FnLowerCtx, Helper, ModuleLowerCtx};
-use word_ast::ast::{Expr, Type};
+use crate::nodes::Expr;
+use word_ast::ast::Type;
 use word_ir::ir::{
     FuncId, Inst, IntrinsicKind,
     IrBinOp::{self, *},

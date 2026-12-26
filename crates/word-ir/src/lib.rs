@@ -6,6 +6,7 @@ pub mod layout;
 pub mod live;
 pub mod regalloc;
 pub mod reloc;
+pub mod simd;
 pub mod verify;
 
 pub use fmt::format_module;

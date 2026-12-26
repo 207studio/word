@@ -27,7 +27,10 @@ pub use hir::{
     HirIfaceMethod, HirLocal, HirMatchArm, HirModel, HirParam, HirProgram, HirResource, HirStmt,
     HirStmtKind, HirStruct, HirVarRef, HirVariant, IntrinsicKind, TryPlan,
 };
-pub use ids::{canonical_key, CrateId, DefEntry, DefId, DefKind, DefTable, LocalId, Visibility};
+pub use ids::{
+    canonical_key, CrateId, DefEntry, DefId, DefKind, DefTable, HirExprId, HirStmtId, LocalId,
+    Visibility,
+};
 pub use index::HirNodeIndex;
 pub use memory::{MemoryFlow, MemorySource};
 pub use place::{LoopVersion, Place, Projection};

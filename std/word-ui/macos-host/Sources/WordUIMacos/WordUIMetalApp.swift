@@ -227,7 +227,7 @@ private final class WordUIMetalView: MTKView, MTKViewDelegate {
         let vpW = dashboard.width, vpH = dashboard.height
         let root = dashboard.quads[0].rect
         let top = Int64(root.y), bottom = vpH - top - Int64(root.w)
-        let summary = "WORD v2.2 Metal · \(WordUIBridge.platformName(dashboard.platform)) \(vpW)x\(vpH) · SafeArea(top=\(top), bot=\(bottom)) · hit=\(hoveredCard) sel=\(selectedCard) · self-check=\(selfCheckResult) · \(lastShortcutMessage)"
+        let summary = "WORD v3.0.0-alpha Metal · \(WordUIBridge.platformName(dashboard.platform)) \(vpW)x\(vpH) · SafeArea(top=\(top), bot=\(bottom)) · hit=\(hoveredCard) sel=\(selectedCard) · self-check=\(selfCheckResult) · \(lastShortcutMessage)"
         onTelemetryChanged?(summary)
     }
 

@@ -74,16 +74,27 @@ fn sum_recurrence_has_three_parallel_back_edge_values_and_no_stack() {
     assert!(args
         .iter()
         .all(|v| body.insts.iter().any(|i| i.defs().contains(v))));
-    let state = f.blocks[1].params[0].0;
-    assert_eq!(
-        body.insts
-            .iter()
-            .filter(|i| matches!(
-                i, Inst::BinOp { op: WrappingMul, lhs, .. } if *lhs == state
-            ))
-            .count(),
-        2
-    );
+    let mut products = f
+        .blocks
+        .iter()
+        .map(|b| {
+            b.insts
+                .iter()
+                .filter(|i| {
+                    matches!(
+                        i,
+                        Inst::BinOp {
+                            op: WrappingMul,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        })
+        .filter(|&n| n != 0)
+        .collect::<Vec<_>>();
+    products.sort_unstable();
+    assert_eq!(products, [1, 4]);
 }
 
 #[test]
@@ -202,6 +213,21 @@ fn early_return_never_needs_a_synthetic_initializer() {
     assert_eq!(binops(&opt), vec![Div]);
     assert!(run(&opt, &[0, 0]).is_err());
     assert_eq!(run(&opt, &[1, 0]), scalar(1));
+}
+
+#[test]
+fn full_width_byte_locals_promote_without_a_memory_round_trip() {
+    let m = single(
+        &[IrType::U8],
+        WORD,
+        &[8],
+        vec![slot_addr(1), store(1, 0), load(2, 1)],
+        2,
+        vec![IrType::U8, PTR, WORD],
+    );
+    let opt = check(&m, &unary_args(&[0, 1, 127, 128, 255, 385, -1]));
+    assert_eq!((loads(&opt), stores(&opt)), (0, 0));
+    assert_eq!(run(&opt, &[255]), scalar(255));
 }
 
 #[test]

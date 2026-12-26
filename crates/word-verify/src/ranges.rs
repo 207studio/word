@@ -178,7 +178,7 @@ impl UnitCx<'_, '_> {
         self.declared_field_range(decl, i)
     }
 
-    fn place_type(&self, st: &VerifyState, expr: &Expr) -> Option<Type> {
+    pub(crate) fn place_type(&self, st: &VerifyState, expr: &Expr) -> Option<Type> {
         match &expr.kind {
             ExprKind::Var(name) => st.var_types.get(name).cloned(),
             ExprKind::Index(base, _) => match self.place_type(st, base)? {
@@ -187,7 +187,13 @@ impl UnitCx<'_, '_> {
             },
             ExprKind::FieldAccess(base, field) => self
                 .resolve_field_chain_type(&self.place_type(st, base)?, std::slice::from_ref(field)),
-            _ => self.backend_type(&st.crate_name, None, self.facts.expr_ty(expr)),
+            ExprKind::Call { callee, .. } => self
+                .view
+                .sig_named(&st.crate_name, callee)
+                .map(|sig| sig.ret_ty.clone()),
+            ExprKind::Int(_) => Some(Type::I64),
+            ExprKind::Cast(_, ty) => Some(ty.clone()),
+            _ => None,
         }
     }
 
@@ -309,7 +315,7 @@ impl UnitCx<'_, '_> {
         }
         if let Some(stmt) = initializer {
             let mut writes = BTreeSet::new();
-            self.collect_assigned_vars_deep(f, std::slice::from_ref(stmt), &mut writes);
+            self.collect_stmt_mutations(f, stmt, Some(&self.facts.path), &mut writes);
             if let Some(path) = paths
                 .iter()
                 .find(|p| writes.iter().any(|w| paths_overlap(p, w)))

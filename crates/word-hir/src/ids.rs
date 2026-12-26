@@ -374,3 +374,9 @@ pub fn canonical_key(crate_name: &str, name: &str) -> String {
         format!("{}::{}", crate_name, name)
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HirExprId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HirStmtId(pub usize);

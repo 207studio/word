@@ -6,6 +6,7 @@ mod cse;
 mod inline;
 mod loops;
 mod promote;
+mod reassociate;
 mod strength;
 mod thread;
 mod unroll;
@@ -176,8 +177,9 @@ fn simplify(func: &mut IrFunc, stable: bool) -> bool {
         promote::compact_slots(func);
         if !changed {
             changed = thread::run(func, &cfg)
-                || unroll::run(func, &cfg)
-                || (stable && unroll::interleave::run(func, &cfg));
+                || reassociate::run(func)
+                || strength::induction(func, &cfg)
+                || unroll::run(func, &cfg);
         }
     }
     changed

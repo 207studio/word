@@ -70,11 +70,18 @@ impl UnitCx<'_, '_> {
         {
             return None;
         }
-        let (stmt, index) = match origin {
-            "std_alloc__Box" | "Box" => (box_take(&f.body, &receiver.name)?, None),
+        let (stmt, index, path) = match origin {
+            "std_alloc__Box" | "Box" => {
+                let (take, path) = box_take(&f.body, &receiver.name)?;
+                (take, None, path)
+            }
             "std_alloc__RawBuf" | "RawBuf" => {
                 let (take, index) = buffer_take(&f.body, &receiver.name)?;
-                (take, Some(index))
+                (
+                    take,
+                    Some(index),
+                    word_own::HirPath::default().child(1).child(1).child(1),
+                )
             }
             _ => return None,
         };
@@ -107,7 +114,7 @@ impl UnitCx<'_, '_> {
             return None;
         }
         let report = self.items.own.get(key)?;
-        let binding = ExitIndex::new(f).stmt(stmt);
+        let binding = ExitIndex::new(f).at(&path);
         let plan = report.exits.get(&(binding.clone(), ExitKind::Scope))?;
         let [action] = plan.cleanup_lifo.as_slice() else {
             return None;
@@ -126,7 +133,7 @@ fn field(e: &Expr, receiver: &str, field: &str) -> bool {
     matches!(&e.kind, ExprKind::FieldAccess(base, n) if n == field && var(base, receiver))
 }
 
-fn box_take<'a>(body: &'a [Stmt], receiver: &str) -> Option<&'a Stmt> {
+fn box_take<'a>(body: &'a [Stmt], receiver: &str) -> Option<(&'a Stmt, word_own::HirPath)> {
     let StmtKind::If {
         cond, then_body, ..
     } = &body.first()?.kind
@@ -140,11 +147,14 @@ fn box_take<'a>(body: &'a [Stmt], receiver: &str) -> Option<&'a Stmt> {
         return None;
     }
     let first = then_body.first()?;
+    let path = word_own::HirPath::default().child(0).child(0).child(0);
     match &first.kind {
         StmtKind::If {
             cond, then_body, ..
-        } if matches!(cond.kind, ExprKind::Bool(true)) => then_body.first(),
-        _ => Some(first),
+        } if matches!(cond.kind, ExprKind::Bool(true)) => {
+            Some((then_body.first()?, path.child(0).child(0)))
+        }
+        _ => Some((first, path)),
     }
 }
 

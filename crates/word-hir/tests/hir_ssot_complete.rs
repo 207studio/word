@@ -254,8 +254,8 @@ fn anchoring(label: &str, program: &Program, hir: &HirProgram) -> Option<String>
     for (decl, f) in program.functions.iter().zip(&hir.fns) {
         match HirNodeIndex::for_fn(decl, f) {
             Ok(index) => {
-                for e in Ast::function(decl).exprs {
-                    if index.expr(e).is_none() {
+                for (i, e) in Ast::function(decl).exprs.into_iter().enumerate() {
+                    if index.expr(word_hir::HirExprId(i)).map(|h| h.span) != Some(e.span) {
                         problems.push(format!(
                             "  {} {}:{} unanchored",
                             decl.name, e.span.line, e.span.col
@@ -274,7 +274,13 @@ fn anchoring(label: &str, program: &Program, hir: &HirProgram) -> Option<String>
         let mut ast = Ast::default();
         ast.block(&decl.body);
         match index {
-            Ok(index) => assert!(ast.exprs.iter().all(|e| index.expr(e).is_some()), "{label}"),
+            Ok(index) => assert!(
+                ast.exprs
+                    .iter()
+                    .map(|e| e.span)
+                    .eq(index.expressions().map(|(_, h)| h.span)),
+                "{label}"
+            ),
             Err(e) => problems.push(format!("  drop {} {}", decl.type_name, e.code)),
         }
     }
@@ -338,11 +344,7 @@ fn typing(
         let Ok(index) = HirNodeIndex::for_fn(decl, f) else {
             continue;
         };
-        let ast = Ast::function(decl);
-        for e in ast.exprs {
-            let Some(node) = index.expr(e) else {
-                continue;
-            };
+        for (e, node) in index.expressions() {
             let got = node.ty.to_ast(&hir.defs);
             match (&e.kind, &node.kind) {
                 (ExprKind::ArrayLit(elems), HirExprKind::ArrayLit(typed)) => {
@@ -403,13 +405,16 @@ fn typing(
                 _ => {}
             }
         }
-        for (s, declared) in ast.lets {
+        for (s, node) in index.statements() {
+            let (StmtKind::GhostLet { ty: declared, .. }
+            | StmtKind::Let { ty: declared, .. }
+            | StmtKind::LetMatch { ty: declared, .. }) = &s.kind
+            else {
+                continue;
+            };
             if *declared == Type::Infer {
                 continue;
             }
-            let Some(node) = index.stmt(s) else {
-                continue;
-            };
             let (HirStmtKind::GhostLet { ty, name, .. }
             | HirStmtKind::Let { ty, name, .. }
             | HirStmtKind::LetMatch { ty, name, .. }) = &node.kind
@@ -453,12 +458,7 @@ fn round_trip(label: &str, program: &Program, hir: &HirProgram) -> Option<String
         let Ok(index) = HirNodeIndex::for_fn(decl, f) else {
             continue;
         };
-        types.extend(
-            Ast::function(decl)
-                .exprs
-                .into_iter()
-                .filter_map(|e| index.expr_ty(e)),
-        );
+        types.extend(index.expressions().map(|(_, e)| &e.ty));
     }
     types.into_iter().find_map(|ty| {
         let back = HirTy::from_ast(&ty.to_ast(&hir.defs), "", &hir.defs, &consts);

@@ -3,8 +3,8 @@ use std::collections::HashMap;
 
 use word_ast::ast::*;
 use word_hir::{
-    canonical_key, DefId, DefTable, HirCallTarget, HirExprKind, HirMatchArm, HirNodeIndex,
-    HirProgram, HirStmtKind, HirTy,
+    canonical_key, DefId, DefTable, HirCallTarget, HirExpr, HirExprKind, HirNodeIndex, HirProgram,
+    HirStmt, HirStmtKind, HirTy,
 };
 
 use crate::state::ConstVal;
@@ -12,236 +12,124 @@ use crate::unit::UnitId;
 use crate::{Owner, UnitCx};
 
 #[derive(Default, Clone)]
-pub(crate) struct FnFacts {
+pub(crate) struct FnFacts<'s> {
     pub(crate) exits: Option<std::rc::Rc<word_own::ExitIndex>>,
     pub(crate) params: HashMap<String, word_hir::LocalId>,
-    locals: HashMap<usize, word_hir::LocalId>,
-    calls: HashMap<usize, HirCallTarget>,
-    exprs: HashMap<usize, HirTy>,
-    bindings: HashMap<usize, HirTy>,
-    payloads: HashMap<usize, HirTy>,
+    pub(crate) path: word_own::HirPath,
+    body: &'s [HirStmt],
+    pub(crate) expr: Option<&'s HirExpr>,
 }
 
-#[derive(Clone, Copy)]
-enum Node<'n> {
-    Expr(&'n Expr),
-    Stmt(&'n Stmt),
-    Arm(&'n MatchArm),
-}
-
-fn address<T>(node: &T) -> usize {
-    std::ptr::from_ref(node) as usize
-}
-
-fn stmt_nodes(body: &[Stmt]) -> impl Iterator<Item = Node<'_>> {
-    body.iter().map(Node::Stmt)
-}
-
-fn expr_children<'n>(e: &'n Expr, out: &mut Vec<Node<'n>>) {
-    match &e.kind {
-        ExprKind::Quantifier {
-            lower, upper, body, ..
-        } => out.extend([Node::Expr(lower), Node::Expr(upper), Node::Expr(body)]),
-        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
-            out.extend([Node::Expr(l), Node::Expr(r)])
+impl<'s> FnFacts<'s> {
+    pub(crate) fn stmt(&self, path: &word_own::HirPath) -> Option<&'s HirStmtKind> {
+        let mut steps = path.ordinals().iter().copied();
+        let mut body = self.body;
+        loop {
+            let stmt = &body.get(steps.next()? as usize)?.kind;
+            let Some(branch) = steps.next() else {
+                return Some(stmt);
+            };
+            body = match stmt {
+                HirStmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => [then_body, else_body].get(branch as usize)?,
+                HirStmtKind::While {
+                    test_prefix, body, ..
+                } => [test_prefix, body].get(branch as usize)?,
+                HirStmtKind::Match { arms, .. } | HirStmtKind::LetMatch { arms, .. } => {
+                    &arms.get(branch as usize)?.body
+                }
+                _ => return None,
+            };
         }
-        ExprKind::UnOp(_, x)
-        | ExprKind::Cast(x, _)
-        | ExprKind::FieldAccess(x, _)
-        | ExprKind::Try(x)
-        | ExprKind::ArrayRepeat(x, _)
-        | ExprKind::ArrayRepeatConst(x, _) => out.push(Node::Expr(x)),
-        ExprKind::Call { args, .. } => out.extend(args.iter().map(Node::Expr)),
-        ExprKind::MethodCall { receiver, args, .. } => {
-            out.push(Node::Expr(receiver));
-            out.extend(args.iter().map(Node::Expr));
-        }
-        ExprKind::IfExpr {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            out.push(Node::Expr(cond));
-            out.extend(stmt_nodes(then_body));
-            out.extend(stmt_nodes(else_body));
-        }
-        ExprKind::MatchExpr { scrutinee, arms } => {
-            out.push(Node::Expr(scrutinee));
-            out.extend(arms.iter().map(Node::Arm));
-        }
-        ExprKind::ArrayLit(es) => out.extend(es.iter().map(Node::Expr)),
-        ExprKind::StructLit { fields, .. } => out.extend(fields.iter().map(|(_, v)| Node::Expr(v))),
-        ExprKind::EnumVariant { payload, .. } => out.extend(payload.iter().map(|p| Node::Expr(p))),
-        ExprKind::Closure(_)
-        | ExprKind::Int(_)
-        | ExprKind::RefSubject(_)
-        | ExprKind::SpecInt(_)
-        | ExprKind::Float(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Str(_)
-        | ExprKind::Unit
-        | ExprKind::Var(_)
-        | ExprKind::NewResource { .. } => {}
     }
-}
 
-fn stmt_children<'n>(s: &'n Stmt, out: &mut Vec<Node<'n>>) {
-    match &s.kind {
-        StmtKind::GhostLet { value, .. } => out.push(Node::Expr(value)),
-        StmtKind::Let {
-            refinement, value, ..
-        } => {
-            out.extend(refinement.iter().map(Node::Expr));
-            out.push(Node::Expr(value));
-        }
-        StmtKind::LetMatch {
-            refinement,
-            scrutinee,
-            arms,
-            ..
-        } => {
-            out.extend(refinement.iter().map(Node::Expr));
-            out.push(Node::Expr(scrutinee));
-            out.extend(arms.iter().map(Node::Arm));
-        }
-        StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
-            out.push(Node::Expr(value))
-        }
-        StmtKind::IndexAssign { index, value, .. } => {
-            out.extend([Node::Expr(index), Node::Expr(value)])
-        }
-        StmtKind::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            out.push(Node::Expr(cond));
-            out.extend(stmt_nodes(then_body));
-            out.extend(stmt_nodes(else_body));
-        }
-        StmtKind::Match { scrutinee, arms } => {
-            out.push(Node::Expr(scrutinee));
-            out.extend(arms.iter().map(Node::Arm));
-        }
-        StmtKind::While {
-            test_prefix,
-            cond,
-            invariants,
-            decreases,
-            body,
-        } => {
-            out.extend(stmt_nodes(test_prefix));
-            out.push(Node::Expr(cond));
-            out.extend(invariants.iter().chain(decreases.iter()).map(Node::Expr));
-            out.extend(stmt_nodes(body));
-        }
-        StmtKind::Return(e) | StmtKind::Expr(e) => out.push(Node::Expr(e)),
-        StmtKind::Continue
-        | StmtKind::Break
-        | StmtKind::Transition { .. }
-        | StmtKind::Consume { .. } => {}
+    pub(crate) fn root_expr(&self, path: &word_own::HirPath) -> Option<&'s HirExpr> {
+        Some(match self.stmt(path)? {
+            HirStmtKind::GhostLet { value, .. }
+            | HirStmtKind::Let { value, .. }
+            | HirStmtKind::Assign { value, .. }
+            | HirStmtKind::FieldAssign { value, .. }
+            | HirStmtKind::ElemStore { value, .. }
+            | HirStmtKind::Return(value)
+            | HirStmtKind::Expr(value) => value,
+            HirStmtKind::LetMatch { scrutinee, .. } | HirStmtKind::Match { scrutinee, .. } => {
+                scrutinee
+            }
+            HirStmtKind::If { cond, .. } | HirStmtKind::While { cond, .. } => cond,
+            _ => return None,
+        })
     }
-}
 
-fn children<'n>(node: Node<'n>, out: &mut Vec<Node<'n>>) {
-    match node {
-        Node::Expr(e) => expr_children(e, out),
-        Node::Stmt(s) => stmt_children(s, out),
-        Node::Arm(a) => {
-            out.extend(a.pattern.iter().map(Node::Expr));
-            out.extend(stmt_nodes(&a.body));
+    pub(crate) fn binding(&self) -> Option<(word_hir::LocalId, &'s HirTy)> {
+        match self.stmt(&self.path)? {
+            HirStmtKind::GhostLet { local, ty, .. }
+            | HirStmtKind::Let { local, ty, .. }
+            | HirStmtKind::LetMatch { local, ty, .. } => Some((*local, ty)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn payload_ty(&self, i: usize) -> Option<&'s HirTy> {
+        match self.stmt(&self.path)? {
+            HirStmtKind::LetMatch { arms, .. } | HirStmtKind::Match { arms, .. } => {
+                Some(&arms.get(i)?.binding.as_ref()?.2)
+            }
+            _ => None,
         }
     }
 }
 
-fn declared_nodes(f: &FnDecl) -> Vec<Node<'_>> {
-    let refinements = f.params.iter().filter_map(|p| p.refinement.as_ref());
-    let contracts = f
-        .requires
-        .iter()
-        .chain(&f.ensures)
-        .chain(&f.decreases)
-        .chain(&f.ret_refinement);
-    refinements
-        .chain(contracts)
-        .map(Node::Expr)
-        .chain(stmt_nodes(&f.body))
-        .collect()
+pub(crate) fn child(node: Option<&HirExpr>, i: usize) -> Option<&HirExpr> {
+    use HirExprKind::*;
+    match &node?.kind {
+        BinOp(_, l, r)
+        | ElemLoad {
+            container: l,
+            index: r,
+        } => [l.as_ref(), r.as_ref()].get(i).copied(),
+        UnOp(_, e)
+        | Cast(e, _)
+        | FieldAccess(e, _)
+        | ArrayRepeat(e, _)
+        | ArrayRepeatConst { value: e, .. }
+        | Try(e)
+            if i == 0 =>
+        {
+            Some(e)
+        }
+        Call { args, .. } | ArrayLit(args) => args.get(i),
+        MethodCall { receiver, args, .. } => {
+            if i == 0 {
+                Some(receiver)
+            } else {
+                args.get(i - 1)
+            }
+        }
+        If { cond, .. } if i == 0 => Some(cond),
+        Match { scrutinee, .. } if i == 0 => Some(scrutinee),
+        StructLit { fields, .. } => Some(&fields.get(i)?.1),
+        EnumVariant { payload, .. } if i == 0 => payload.as_deref(),
+        _ => None,
+    }
 }
 
-impl FnFacts {
-    fn record<'n>(
+impl<'s> UnitCx<'s, '_> {
+    pub(crate) fn with_expr<R>(
         &mut self,
-        index: &HirNodeIndex<'_>,
-        source: Vec<Node<'n>>,
-        walked: Vec<Node<'n>>,
-    ) {
-        let mut pending: Vec<(Node<'n>, Node<'n>)> = source.into_iter().zip(walked).collect();
-        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
-        while let Some((from, to)) = pending.pop() {
-            match (from, to) {
-                (Node::Expr(e), Node::Expr(w)) => self.record_expr(index, e, w),
-                (Node::Stmt(s), Node::Stmt(w)) => self.record_stmt(index, s, w),
-                _ => {}
-            }
-            children(from, &mut ours);
-            children(to, &mut theirs);
-            pending.extend(ours.drain(..).zip(theirs.drain(..)));
-        }
+        node: Option<&'s HirExpr>,
+        visit: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = std::mem::replace(&mut self.facts.expr, node);
+        let result = visit(self);
+        self.facts.expr = previous;
+        result
     }
 
-    fn record_expr(&mut self, index: &HirNodeIndex<'_>, source: &Expr, walked: &Expr) {
-        let Some(hir) = index.expr(source) else {
-            return;
-        };
-        for key in [address(source), address(walked)] {
-            self.exprs.insert(key, hir.ty.clone());
-            if let HirExprKind::Call { target, .. } | HirExprKind::MethodCall { target, .. } =
-                &hir.kind
-            {
-                self.calls.insert(key, target.clone());
-            }
-        }
-        if let (
-            ExprKind::MatchExpr { arms, .. },
-            ExprKind::MatchExpr { arms: other, .. },
-            HirExprKind::Match { arms: typed, .. },
-        ) = (&source.kind, &walked.kind, &hir.kind)
-        {
-            self.record_payloads(arms, other, typed);
-        }
-    }
-
-    fn record_stmt(&mut self, index: &HirNodeIndex<'_>, source: &Stmt, walked: &Stmt) {
-        let Some(hir) = index.stmt(source) else {
-            return;
-        };
-        if let HirStmtKind::GhostLet { ty, local, .. }
-        | HirStmtKind::Let { ty, local, .. }
-        | HirStmtKind::LetMatch { ty, local, .. } = &hir.kind
-        {
-            for key in [address(source), address(walked)] {
-                self.locals.insert(key, *local);
-                self.bindings.insert(key, ty.clone());
-            }
-        }
-        if let (
-            StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. },
-            StmtKind::Match { arms: other, .. } | StmtKind::LetMatch { arms: other, .. },
-            HirStmtKind::Match { arms: typed, .. } | HirStmtKind::LetMatch { arms: typed, .. },
-        ) = (&source.kind, &walked.kind, &hir.kind)
-        {
-            self.record_payloads(arms, other, typed);
-        }
-    }
-
-    fn record_payloads(&mut self, source: &[MatchArm], walked: &[MatchArm], typed: &[HirMatchArm]) {
-        for ((a, b), hir) in source.iter().zip(walked).zip(typed) {
-            if let Some((_, _, ty)) = &hir.binding {
-                self.payloads.insert(address(a), ty.clone());
-                self.payloads.insert(address(b), ty.clone());
-            }
-        }
+    pub(crate) fn with_child<R>(&mut self, i: usize, visit: impl FnOnce(&mut Self) -> R) -> R {
+        self.with_expr(child(self.facts.expr, i), visit)
     }
 }
 
@@ -283,81 +171,46 @@ impl<'a> HirView<'a> {
         self.contracts.as_ref().ok()?.signature(id)
     }
 
-    fn function_facts(&self, at: usize, f: &FnDecl, walked: &[Stmt]) -> Option<FnFacts> {
-        let index = HirNodeIndex::for_fn(f, self.program.fns.get(at)?).ok()?;
-        let mut facts = FnFacts::default();
-        facts.params.extend(
-            self.program.fns[at]
+    fn function_facts(&self, at: usize, f: &FnDecl) -> Option<FnFacts<'_>> {
+        let typed = self.program.fns.get(at)?;
+        HirNodeIndex::for_fn(f, typed).ok()?;
+        Some(FnFacts {
+            params: typed
                 .params
                 .iter()
-                .map(|p| (p.name.clone(), p.local)),
-        );
-        facts.record(&index, declared_nodes(f), declared_nodes(f));
-        facts.record(
-            &index,
-            stmt_nodes(&f.body).collect(),
-            stmt_nodes(walked).collect(),
-        );
-        Some(facts)
+                .map(|p| (p.name.clone(), p.local))
+                .collect(),
+            body: &typed.body,
+            ..FnFacts::default()
+        })
     }
 
-    fn drop_facts(
-        &self,
-        source: &Program,
-        type_name: &str,
-        unit: &FnDecl,
-        walked: &[Stmt],
-    ) -> Option<FnFacts> {
-        let at = source.drops.iter().position(|d| {
-            d.span == unit.span && d.crate_name == unit.crate_name && d.type_name == type_name
-        });
+    fn drop_facts(&self, source: &Program, type_name: &str, unit: &FnDecl) -> Option<FnFacts<'_>> {
+        let at = source
+            .drops
+            .iter()
+            .position(|d| d.crate_name == unit.crate_name && d.type_name == type_name);
         let Some(at) = at else {
             return unit.body.is_empty().then(FnFacts::default);
         };
-        let decl = source.drops.get(at)?;
-        let index = HirNodeIndex::for_drop(decl, self.program.drops.get(at)?).ok()?;
-        let mut facts = FnFacts::default();
-        if let Some(p) = unit.params.first() {
-            facts
+        let typed = self.program.drops.get(at)?;
+        HirNodeIndex::for_drop(&source.drops[at], typed).ok()?;
+        Some(FnFacts {
+            params: unit
                 .params
-                .insert(p.name.clone(), self.program.drops[at].self_local);
-        }
-        for body in [&unit.body[..], walked] {
-            facts.record(
-                &index,
-                stmt_nodes(&decl.body).collect(),
-                stmt_nodes(body).collect(),
-            );
-        }
-        Some(facts)
+                .first()
+                .map(|p| (p.name.clone(), typed.self_local))
+                .into_iter()
+                .collect(),
+            body: &typed.body,
+            ..FnFacts::default()
+        })
     }
 }
 
 pub(crate) fn summary_key(defs: &DefTable, crate_name: &str, callee: &str) -> Option<String> {
     let entry = defs.get(defs.lookup_fn(crate_name, callee)?);
     Some(canonical_key(&entry.crate_name, &entry.name))
-}
-
-impl FnFacts {
-    pub(crate) fn expr_ty(&self, e: &Expr) -> Option<&HirTy> {
-        self.exprs.get(&address(e))
-    }
-
-    pub(crate) fn binding_id(&self, stmt: &Stmt) -> Option<word_hir::LocalId> {
-        self.locals.get(&address(stmt)).copied()
-    }
-
-    pub(crate) fn binding_ty(&self, s: &Stmt) -> Option<&HirTy> {
-        self.bindings.get(&address(s))
-    }
-
-    pub(crate) fn payload_ty(&self, arm: &MatchArm) -> Option<&HirTy> {
-        self.payloads.get(&address(arm))
-    }
-
-    fn call_target(&self, call: &Expr) -> Option<&HirCallTarget> {
-        self.calls.get(&address(call))
-    }
 }
 
 impl<'a> crate::Verifier<'a> {
@@ -388,12 +241,12 @@ impl<'a> crate::Verifier<'a> {
 impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn enter_hir(&mut self, unit: UnitId, walked: &[Stmt]) {
         let f = unit.declaration(self.frozen);
+        let view = &self.frozen.view;
         let facts = match unit {
             UnitId::Drop { index, .. } => {
-                self.view
-                    .drop_facts(self.program, &self.items.units[index].type_name, f, walked)
+                view.drop_facts(self.program, &self.items.units[index].type_name, f)
             }
-            UnitId::Function(i) | UnitId::Modular(i) => self.view.function_facts(i, f, walked),
+            UnitId::Function(i) | UnitId::Modular(i) => view.function_facts(i, f),
         };
         if facts.is_none() {
             self.fallbacks += 1;
@@ -403,8 +256,14 @@ impl<'a> UnitCx<'_, 'a> {
             (!f.is_lemma).then(|| std::rc::Rc::new(word_own::ExitIndex::for_body(f.span, walked)));
     }
 
-    pub(crate) fn callee_of(&self, f: &FnDecl, call: &Expr, callee: &str) -> Callee {
-        match self.facts.call_target(call) {
+    pub(crate) fn callee_of(&self, f: &FnDecl, node: Option<&HirExpr>, callee: &str) -> Callee {
+        let target = node.and_then(|e| match &e.kind {
+            HirExprKind::Call { target, .. } | HirExprKind::MethodCall { target, .. } => {
+                Some(target)
+            }
+            _ => None,
+        });
+        match target {
             Some(HirCallTarget::Direct(def, _)) => Callee::Direct(*def),
             Some(HirCallTarget::Static(_)) => Callee::Static,
             Some(HirCallTarget::Iface { .. }) => Callee::Iface,
@@ -446,13 +305,22 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn resolve_call_sig(&self, f: &FnDecl, call: &Expr) -> Option<Signature<'a>> {
+        self.signature_at(f, call, None)
+    }
+
+    pub(crate) fn signature_at(
+        &self,
+        f: &FnDecl,
+        call: &Expr,
+        node: Option<&HirExpr>,
+    ) -> Option<Signature<'a>> {
         let ExprKind::Call {
             callee, type_args, ..
         } = &call.kind
         else {
             return None;
         };
-        self.target_sig(f, &self.callee_of(f, call, callee), callee, type_args)
+        self.target_sig(f, &self.callee_of(f, node, callee), callee, type_args)
     }
 }
 
@@ -526,12 +394,13 @@ impl crate::Frozen<'_> {
     ) -> Option<()> {
         let f = unit.declaration(self);
         let hir = &self.view.program;
-        let (index, mut pending) = match unit {
+        match unit {
             UnitId::Function(i) | UnitId::Modular(i) => {
                 let typed = hir.fns.get(i)?;
                 input.locals(&typed.locals);
                 input.ty(&typed.ret_ty);
-                (HirNodeIndex::for_fn(f, typed).ok()?, declared_nodes(f))
+                HirNodeIndex::for_fn(f, typed).ok()?;
+                typed.visit_proof_expressions(|e| input.expression(e));
             }
             UnitId::Drop { index, .. } => {
                 let ty = &self.items.units[index].type_name;
@@ -542,19 +411,9 @@ impl crate::Frozen<'_> {
                 };
                 let typed = hir.drops.get(i)?;
                 input.locals(&typed.locals);
-                (
-                    HirNodeIndex::for_drop(decl, typed).ok()?,
-                    stmt_nodes(&decl.body).collect(),
-                )
+                HirNodeIndex::for_drop(decl, typed).ok()?;
+                typed.visit_proof_expressions(|e| input.expression(e));
             }
-        };
-        while let Some(node) = pending.pop() {
-            if let Node::Expr(e) = node {
-                if let Some(typed) = index.expr(e) {
-                    input.expression(typed);
-                }
-            }
-            children(node, &mut pending);
         }
         Some(())
     }

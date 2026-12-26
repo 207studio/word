@@ -85,6 +85,7 @@ impl Builder<'_, '_> {
         mut callbacks: Vec<Callback<'_>>,
         solver: &mut Solver<'_>,
         values: &mut [Option<HirExpr>],
+        offsets: &[u32],
     ) {
         while !callbacks.is_empty() {
             let ready = callbacks
@@ -105,6 +106,10 @@ impl Builder<'_, '_> {
                 input.ty = expected(pattern);
             }
             sig.result.ty = expected(&callback.result);
+            self.planning
+                .as_mut()
+                .expect("callback sites")
+                .seek(offsets[callback.index]);
             let (value, actual) = self.closure_value(c, Some(&sig), None);
             solver.unify(callback.parameter, &value.ty);
             let result = self.ty(&actual.result.ty, c.origin);

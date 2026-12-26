@@ -154,6 +154,11 @@ fn candidates(
             let scalar = offset == 0 && size <= 8 && size >= width.bytes() as i32;
             let field = size >= 16 && offset % 8 == 0 && width.bytes() == 8;
             let ty = func.value_types[value.0 as usize];
+            let ty = if store && width == MemWidth::I64 && ty == IrType::U8 {
+                IrType::I64
+            } else {
+                ty
+            };
             let local = locals.entry(Field(slot, offset)).or_default();
             if !(scalar || field)
                 || func.value_types[addr.0 as usize] != IrType::Ptr
@@ -389,14 +394,15 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, slots: SlotAnalysis) -> 
                     offset,
                 } if promoted(&addr, offset) => {
                     let slot = Field(addresses[&addr], offset);
-                    if width.bytes() < 8 && width != MemWidth::F32 {
-                        let ty = func.value_types[val.0 as usize];
-                        let dst = fresh(&mut func.value_types, ty);
+                    let ty = func.value_types[val.0 as usize];
+                    let to = locals[&slot].ty.expect("promoted field");
+                    if ty != to || (width.bytes() < 8 && width != MemWidth::F32) {
+                        let dst = fresh(&mut func.value_types, to);
                         block.insts.push(Inst::Cast {
                             dst,
                             val,
                             from: ty,
-                            to: ty,
+                            to,
                         });
                         val = dst;
                     }

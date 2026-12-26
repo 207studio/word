@@ -68,8 +68,8 @@ fn both_updates_use_the_original_state() {
                 )
             })
             .collect::<Vec<_>>();
-        assert_eq!(products.len(), 2);
-        assert!(products.iter().all(|i| i.uses().contains(&ValueId(6))));
+        assert_eq!(products.len(), 4);
+        assert!(products[0].uses().contains(&ValueId(6)));
     }
 }
 
@@ -93,15 +93,20 @@ fn independent_updates_preserve_shared_products_and_both_accumulator_inputs() {
     f.blocks[2].term = jump(1, &[11, 15, 14, 19]);
     let opt = check(&m, &unary_args(&EDGES));
     assert!(run(&opt, &[i64::MIN]).is_ok());
-    for v in [6, 17] {
-        assert_eq!(
-            count(
-                &opt,
-                |i| matches!(i, Inst::BinOp { op: WrappingMul, lhs, .. } if lhs.0 == v)
-            ),
-            2
-        );
+    let mut products = std::collections::BTreeSet::new();
+    for inst in insts(&opt) {
+        if let Inst::BinOp {
+            op: WrappingMul,
+            lhs,
+            rhs,
+            ..
+        } = inst
+        {
+            assert!(products.insert((lhs, rhs)));
+        }
     }
+    assert!(products.contains(&(ValueId(6), ValueId(3))));
+    assert!(products.contains(&(ValueId(17), ValueId(4))));
 }
 
 #[test]
@@ -120,16 +125,14 @@ fn composes_unsigned_words_but_leaves_narrow_state_alone() {
         f.blocks[1].params[0].1 = ty;
         f.blocks[2].insts[2] = bin(12, Shr, 8, 5);
         f.blocks[3].insts = vec![cast(18, 6, ty, WORD), bin(16, BitXor, 18, 8)];
-        if ty == IrType::I32 {
-            unchanged(m);
-        } else {
-            let opt = check(&m, &unary_args(&EDGES));
-            assert!(run(&opt, &[-1]).is_ok());
-            assert!(insts(&opt).iter().any(|i| matches!(
-                i,
-                Inst::ConstInt { val: 529, ty: t, .. } if *t == ty
-            )));
-        }
+        let opt = check(&m, &unary_args(&EDGES));
+        assert!(run(&opt, &[-1]).is_ok());
+        let scaled = insts(&opt).iter().any(|i| {
+            matches!(
+                i, Inst::ConstInt { val, ty: t, .. } if *val == 23_i64.pow(4) && *t == ty
+            )
+        });
+        assert_eq!(scaled, ty.is_unsigned64());
     }
 }
 
@@ -163,7 +166,7 @@ fn refuses_non_unit_steps_and_conditional_back_edges() {
 #[test]
 fn refuses_traps_and_effects() {
     for inst in [
-        bin(12, Add, 11, 8),
+        bin(12, Mod, 11, 8),
         bin(12, Div, 11, 8),
         bin(12, Shl, 11, 2),
         bin(12, Shr, 11, 0),
@@ -189,63 +192,63 @@ fn refuses_traps_and_effects() {
 
 #[test]
 fn runtime_sum_composes_pairs_and_runs_at_most_one_tail_step() {
-    let a = 6364136223846793005_i64;
-    let b = 1442695040888963407_i64;
-    let mut m = counted(0, 0, a, b);
+    let mut m = counted(0, 0, -17, 29);
     let f = &mut m.functions[0];
-    f.value_types.extend([WORD; 4]);
-    f.blocks[0]
-        .insts
-        .extend([constant(17, 12345), constant(18, 33), constant(19, 7)]);
-    f.blocks[0].term = jump(1, &[17, 1, 1]);
+    f.value_types.extend([WORD; 3]);
+    f.blocks[0].term = jump(1, &[4, 1, 1]);
     f.blocks[1].insts[0] = bin(9, Lt, 7, 0);
     f.blocks[2].insts.splice(
-        2..5,
+        4..5,
         [
-            bin(12, Shr, 11, 18),
-            bin(20, Shr, 8, 19),
-            bin(13, BitXor, 12, 20),
-            bin(14, WrappingAdd, 8, 13),
+            bin(17, Shr, 8, 5),
+            bin(18, BitXor, 17, 13),
+            bin(19, BitOr, 18, 5),
+            bin(14, WrappingAdd, 8, 19),
         ],
     );
     f.blocks[3] = block(3, vec![], ret(8));
-    let ns = [i64::MIN, -7, 0, 1, 2, 3, 17, 100];
+    let ns = [i64::MIN, -7, 0, 1, 2, 3, 17, 100, 101];
     let opt = check(&m, &unary_args(&ns));
-    assert!(insts(&opt).iter().any(|i| matches!(
-        i, Inst::ConstInt { val, .. } if *val == a.wrapping_mul(a)
-    )));
-    assert_eq!(
-        binops(&opt).iter().filter(|&&op| op == WrappingMul).count(),
-        3
-    );
+    assert_eq!(binops(&opt).iter().filter(|&&op| op == BitOr).count(), 3);
     for n in ns {
-        let mut state = 12345_u64;
+        let mut state = 29_u64;
         let mut acc = 0_u64;
-        for _ in 0..n {
-            state = state.wrapping_mul(a as u64).wrapping_add(b as u64);
-            acc = acc.wrapping_add((state >> 33) ^ (acc >> 7));
+        for i in 0..n {
+            state = state.wrapping_mul((-17i64) as u64).wrapping_add(29);
+            acc = acc.wrapping_add(((acc >> 1) ^ (state >> 1) ^ i as u64) | 1);
         }
         assert_eq!(run(&opt, &[n]), scalar(acc as i64));
     }
-    let start = 149_999_900;
-    let mut state = 12345_u64;
-    let mut acc = 0_u64;
-    for _ in 0..start {
-        state = state.wrapping_mul(a as u64).wrapping_add(b as u64);
-        acc = acc.wrapping_add((state >> 33) ^ (acc >> 7));
-    }
-    let f = &mut m.functions[0];
-    f.value_types.extend([WORD; 3]);
-    f.blocks[0].insts.extend([
-        constant(21, state as i64),
-        constant(22, start),
-        constant(23, acc as i64),
-    ]);
-    f.blocks[0].term = jump(1, &[21, 22, 23]);
-    let bounds = [150_000_000, 150_000_001];
-    let paired = check(&m, &unary_args(&bounds));
-    assert_eq!(run(&paired, &[bounds[0]]), scalar(379_213_923_212_553_708));
-    assert_eq!(run(&paired, &[bounds[1]]), scalar(382_176_531_893_063_939));
+}
+
+#[test]
+fn runtime_bounds_cover_all_remainders_and_negative_limits() {
+    let mut m = counted(-3, 0, -11, 9);
+    m.functions[0].blocks[1].insts[0] = bin(9, Lt, 7, 0);
+    let args = [
+        i64::MIN,
+        -4,
+        -3,
+        -2,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        8,
+        12,
+        16,
+        17,
+        18,
+        19,
+        55,
+    ];
+    let opt = check(&m, &unary_args(&args));
+    assert_eq!(
+        binops(&opt).iter().filter(|&&op| op == WrappingMul).count(),
+        5
+    );
 }
 
 #[test]
@@ -382,4 +385,32 @@ fn refuses_large_bodies() {
     }
     f.blocks[2].term = jump(1, &[11, 15, acc]);
     unchanged(m);
+}
+
+#[test]
+fn checked_arithmetic_executes_in_order_in_each_lane_and_tail() {
+    for end in [12, 13, 32, 33, 34, 35] {
+        let mut m = counted(0, end, 3, -1);
+        let f = &mut m.functions[0];
+        f.blocks[2].insts[2] = bin(12, Add, 8, 5);
+        f.blocks[2].term = jump(1, &[11, 15, 12]);
+        let mut inputs = vec![i64::MIN, -1, 0, i64::MAX - end];
+        inputs.extend((0..end).map(|i| i64::MAX - i));
+        let optimized = check(&m, &unary_args(&inputs));
+        let lanes = if end < 32 { 2 } else { 4 };
+        assert_eq!(
+            count(&optimized, |inst| matches!(
+                inst,
+                Inst::BinOp { op: Add, .. }
+            )),
+            lanes
+                + if (end as usize).is_multiple_of(lanes) {
+                    0
+                } else {
+                    2
+                }
+        );
+        assert!(run(&optimized, &[i64::MAX - end]).is_ok());
+        assert!(run(&optimized, &[i64::MAX - end + 1]).is_err());
+    }
 }

@@ -1,3 +1,4 @@
+use crate::nodes::{Expr, ExprKind, Origin};
 use word_ast::ast::*;
 
 use crate::lower::FnLowerCtx;
@@ -216,7 +217,11 @@ impl<'a> FnLowerCtx<'a> {
             ),
         };
         if self.mod_ctx.track_lines && call.span.line != 0 {
-            self.emit(Inst::SourceLine(self.mod_ctx.origins.marker(&call.span)?));
+            self.emit(Inst::SourceLine(
+                self.mod_ctx
+                    .origins
+                    .marker(Origin::Expression(call.owner, call.id), &call.span)?,
+            ));
         }
         self.emit(Inst::Call {
             dst,

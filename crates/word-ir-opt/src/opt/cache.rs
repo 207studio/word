@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use word_ir::reloc::{Decision, Fragment, FragmentCache, Optimization, OriginTable, RelocFunc};
 use word_ir::{FuncId, IrFunc, IrModule, StrId};
 
-const OPT: &str = "WORD_OPT_3";
+use word_ir::reloc::OPTIMIZATION_DOMAIN as OPT;
 
 #[derive(Default)]
 pub struct OptReport {
@@ -225,7 +225,7 @@ pub fn optimize_cached_selected(
         let key = lower.get(&f.name).map(|lower| {
             storage.digest(
                 OPT,
-                &[b"release-v3", lower.as_bytes(), &flags, &[f.is_pub as u8]],
+                &[b"release-v4", lower.as_bytes(), &flags, &[f.is_pub as u8]],
             )
         });
         let saved = key.as_ref().and_then(|key| {

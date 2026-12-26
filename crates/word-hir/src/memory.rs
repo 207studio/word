@@ -135,7 +135,7 @@ pub(crate) fn mem_rule(callee: &str) -> Option<MemRule> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Cell {
     Param(usize),
-    Site(usize),
+    Site(crate::provenance::AllocationSiteId),
     Unnamed,
 }
 

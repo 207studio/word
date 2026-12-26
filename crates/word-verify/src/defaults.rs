@@ -232,7 +232,17 @@ impl<'a> UnitCx<'_, 'a> {
             }
             None => {
                 self.defaults.values.insert(key.clone(), None);
-                let value = Rc::new(self.verify_default(f, st, ty, default, span));
+                let typed = self.facts.expr.and_then(|expr| {
+                    let word_hir::HirExprKind::StructLit { def: Some(id), .. } = &expr.kind else {
+                        return None;
+                    };
+                    let decl = self.frozen.view.program.struct_by_def(*id)?;
+                    let index = decl.fields.iter().position(|(name, _)| name == field)?;
+                    decl.defaults.get(index)?.as_ref()
+                });
+                let value = Rc::new(
+                    self.with_expr(typed, |cx| cx.verify_default(f, st, ty, default, span)),
+                );
                 self.defaults.values.insert(key, Some(Rc::clone(&value)));
                 value
             }

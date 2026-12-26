@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use word_ast::{
-    unpack_arity, ExpansionRole, ExprKind, FnDecl, MatchArm, NodeKey, Ownership, Span, Stmt,
-    StmtKind,
+    unpack_arity, ExpansionRole, ExprKind, FnDecl, NodeKey, Ownership, Span, Stmt, StmtKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,11 +35,25 @@ pub struct ExitPlan {
 pub type BodyPlan = BTreeMap<(NodeKey, ExitKind), ExitPlan>;
 pub type ExitPlans = BTreeMap<String, BodyPlan>;
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HirPath(Vec<u32>);
+
+impl HirPath {
+    pub fn child(&self, ordinal: usize) -> Self {
+        let mut path = self.clone();
+        path.0
+            .push(u32::try_from(ordinal).expect("lexical child index"));
+        path
+    }
+
+    pub fn ordinals(&self) -> &[u32] {
+        &self.0
+    }
+}
+
 pub struct ExitIndex {
     root: NodeKey,
-    statements: HashMap<usize, NodeKey>,
-    arms: HashMap<usize, NodeKey>,
-    projections: HashMap<usize, bool>,
+    projections: HashMap<HirPath, bool>,
     incomplete: Vec<Span>,
 }
 
@@ -56,13 +69,11 @@ impl ExitIndex {
             expansion_role: ExpansionRole::Written,
         };
         let mut index = Self {
-            root: root.clone(),
-            statements: HashMap::new(),
-            arms: HashMap::new(),
+            root,
             projections: HashMap::new(),
             incomplete: Vec::new(),
         };
-        index.block(body, &Self::child(&root, 1));
+        index.block(body, &HirPath::default());
         index
     }
 
@@ -74,12 +85,10 @@ impl ExitIndex {
         Self::child(&Self::child(&self.root, 0), i)
     }
 
-    pub fn stmt(&self, stmt: &Stmt) -> NodeKey {
-        self.statements[&std::ptr::from_ref(stmt).addr()].clone()
-    }
-
-    pub fn arm(&self, arm: &MatchArm) -> NodeKey {
-        self.arms[&std::ptr::from_ref(arm).addr()].clone()
+    pub fn at(&self, path: &HirPath) -> NodeKey {
+        let mut key = Self::child(&self.root, 1);
+        key.lexical_child_path.extend_from_slice(path.ordinals());
+        key
     }
 
     fn child(parent: &NodeKey, i: usize) -> NodeKey {
@@ -88,17 +97,15 @@ impl ExitIndex {
         child
     }
 
-    pub(super) fn projection(&self, stmt: &Stmt) -> Option<bool> {
-        self.projections
-            .get(&std::ptr::from_ref(stmt).addr())
-            .copied()
+    pub(super) fn projection(&self, path: &HirPath) -> Option<bool> {
+        self.projections.get(path).copied()
     }
 
     pub(super) fn incomplete(&self) -> &[Span] {
         &self.incomplete
     }
 
-    fn unpack(&mut self, temp: &str, tail: &[Stmt], span: Span) {
+    fn unpack(&mut self, temp: &str, tail: &[Stmt], span: Span, parent: &HirPath, offset: usize) {
         let Some(arity) = unpack_arity(temp) else {
             return;
         };
@@ -124,20 +131,18 @@ impl ExitIndex {
             self.incomplete.push(span);
             return;
         };
-        for (i, stmt) in prefix.iter().enumerate() {
+        for i in 0..prefix.len() {
             self.projections
-                .insert(std::ptr::from_ref(stmt).addr(), i + 1 == arity);
+                .insert(parent.child(offset + i), i + 1 == arity);
         }
     }
 
-    fn block(&mut self, stmts: &[Stmt], parent: &NodeKey) {
+    fn block(&mut self, stmts: &[Stmt], parent: &HirPath) {
         for (i, stmt) in stmts.iter().enumerate() {
-            let key = Self::child(parent, i);
-            self.statements
-                .insert(std::ptr::from_ref(stmt).addr(), key.clone());
+            let key = parent.child(i);
             match &stmt.kind {
                 StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. } => {
-                    self.unpack(name, &stmts[i + 1..], stmt.span)
+                    self.unpack(name, &stmts[i + 1..], stmt.span, parent, i + 1)
                 }
                 _ => {}
             }
@@ -147,22 +152,20 @@ impl ExitIndex {
                     else_body,
                     ..
                 } => {
-                    self.block(then_body, &Self::child(&key, 0));
-                    self.block(else_body, &Self::child(&key, 1));
+                    self.block(then_body, &key.child(0));
+                    self.block(else_body, &key.child(1));
                 }
                 StmtKind::While {
                     test_prefix, body, ..
                 } => {
-                    self.block(test_prefix, &Self::child(&key, 0));
-                    self.block(body, &Self::child(&key, 1));
+                    self.block(test_prefix, &key.child(0));
+                    self.block(body, &key.child(1));
                 }
                 StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
                     for (i, arm) in arms.iter().enumerate() {
-                        let key = Self::child(&key, i);
-                        self.arms
-                            .insert(std::ptr::from_ref(arm).addr(), key.clone());
+                        let key = key.child(i);
                         if let Some(name) = &arm.binding {
-                            self.unpack(name, &arm.body, stmt.span);
+                            self.unpack(name, &arm.body, stmt.span, &key, 0);
                         }
                         self.block(&arm.body, &key);
                     }

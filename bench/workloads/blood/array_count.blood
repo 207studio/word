@@ -1,0 +1,44 @@
+namespace bench_kernels.array_count
+
+fn count_above(s: [i32], threshold: i32) -> i64 {
+    let count: i64 = 0
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s[i] > threshold {
+            count = count.wrapping_add(1)
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+fn run_kernel(s: [i32], passes: i64) -> i64 {
+    let total: i64 = 0
+    let r: i64 = 0
+    while r < passes {
+        let threshold: i32 = (r * 257 - 16384).to_i32()
+        total = total.wrapping_add(count_above(s, threshold))
+        r = r + 1
+    }
+    total
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: i64 = 1048579i64.black_box()
+    let seed: i64 = 1973i64.black_box()
+    let passes: i64 = 128i64.black_box()
+    let data: Vec<i32> = Vec.new<i32>()
+    let i: i64 = 0
+    let state: i64 = seed
+    while i < n {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223)
+        let sample: i64 = ((state.to_u64() >> 16u64) & 65535u64).to_i64() - 32768
+        data.push(sample.to_i32())
+        i = i + 1
+    }
+    let t0: u64 = std.perf.now_ns()
+    let result: i64 = run_kernel(data.view_of(), passes)
+    let t1: u64 = std.perf.now_ns()
+    let dt: u64 = t1.wrapping_sub(t0)
+    std.sys.Stdio.write_out("$result\n$dt\n")?
+}

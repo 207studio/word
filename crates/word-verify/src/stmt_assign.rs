@@ -638,7 +638,11 @@ impl<'a> UnitCx<'_, 'a> {
             return false;
         };
         st.terms.borrow_mut().disturb(array);
-        let idx_info = self.verify_expr_info(f, index, st);
+        let node = match self.facts.stmt(&self.facts.path) {
+            Some(word_hir::HirStmtKind::ElemStore { index, .. }) => Some(index),
+            _ => None,
+        };
+        let idx_info = self.with_expr(node, |cx| cx.verify_expr_info(f, index, st));
         self.require_numeric(f, &idx_info, index);
         let arr_ty = st.var_types.get(array).cloned();
         let mut range = None;

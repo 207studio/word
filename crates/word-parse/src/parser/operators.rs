@@ -1,0 +1,390 @@
+use super::*;
+
+struct PendingOp {
+    left: Expr,
+    origin: Option<Operand>,
+    op: BinOp,
+    prec: u8,
+    height: ExprHeight,
+    span: Span,
+}
+
+impl Parser {
+    pub(super) fn parse_expr_no_struct(&mut self) -> Result<Expr, String> {
+        let prev = self.allow_struct_lit;
+        self.allow_struct_lit = false;
+        let res = self.parse_expr();
+        self.allow_struct_lit = prev;
+        res
+    }
+
+    pub(super) fn parse_expr_allow_struct(&mut self) -> Result<Expr, String> {
+        let prev = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        let res = self.parse_expr();
+        self.allow_struct_lit = prev;
+        res
+    }
+
+    pub fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_expr_with_eof(false)
+    }
+
+    pub fn parse_complete_expr(&mut self) -> Result<Expr, String> {
+        self.reject_reserved_tokens()?;
+        self.parse_expr_with_eof(true)
+    }
+
+    fn parse_expr_with_eof(&mut self, require_eof: bool) -> Result<Expr, String> {
+        let root = self.tracking.as_deref().and_then(Tracking::root);
+        let siblings = std::mem::take(&mut self.expr_height);
+        self.start_node();
+        let result = self.parse_expr_inner().and_then(|expr| {
+            if require_eof {
+                self.expect(TokenKind::Eof)?;
+            }
+            Ok(expr)
+        });
+        if result.is_err() {
+            self.expr_height = siblings;
+        } else {
+            self.expr_height.merge(siblings);
+            self.finish_node();
+        }
+        if let (Some(t), Some(start)) = (&mut self.tracking, root) {
+            t.complete(start, result.is_ok());
+        }
+        result
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, String> {
+        let left = self.parse_binop()?;
+        self.parse_implies_tail(left)
+    }
+
+    pub(super) fn parse_implies_tail(&mut self, mut left: Expr) -> Result<Expr, String> {
+        if self.allow_implies {
+            if self.peek().kind == TokenKind::FatArrow {
+                let span = self.advance().span;
+                self.enter_depth(span)?;
+                let mut height = std::mem::take(&mut self.expr_height);
+                let right = self.parse_expr_inner();
+                self.leave_depth();
+                let right = right?;
+                height.extend(1, 1, span)?;
+                self.expr_height.binary(height, span)?;
+                let not_left = Expr {
+                    kind: ExprKind::UnOp(UnOp::Not, Box::new(left)),
+                    span,
+                };
+                left = Expr {
+                    kind: ExprKind::BinOp(BinOp::Or, Box::new(not_left), Box::new(right)),
+                    span,
+                };
+            } else if self.peek().kind == TokenKind::Iff {
+                let span = self.advance().span;
+                let height = std::mem::take(&mut self.expr_height);
+                let right = self.parse_binop()?;
+                self.expr_height.binary(height, span)?;
+                left = Expr {
+                    kind: ExprKind::BinOp(BinOp::Eq, Box::new(left), Box::new(right)),
+                    span,
+                };
+            }
+        }
+        Ok(left)
+    }
+
+    pub(super) fn peek_binop(&self) -> Option<(BinOp, u8)> {
+        match self.peek().kind {
+            TokenKind::OrOr => Some((BinOp::Or, 1)),
+            TokenKind::AndAnd => Some((BinOp::And, 2)),
+            TokenKind::Pipe => Some((BinOp::BitOr, 3)),
+            TokenKind::Caret => Some((BinOp::BitXor, 4)),
+            TokenKind::Amp => Some((BinOp::BitAnd, 5)),
+            TokenKind::EqEq => Some((BinOp::Eq, 6)),
+            TokenKind::Ne => Some((BinOp::Ne, 6)),
+            TokenKind::Lt => Some((BinOp::Lt, 6)),
+            TokenKind::Le => Some((BinOp::Le, 6)),
+            TokenKind::Gt => Some((BinOp::Gt, 6)),
+            TokenKind::Ge => Some((BinOp::Ge, 6)),
+            TokenKind::Shl => Some((BinOp::Shl, 7)),
+            TokenKind::Shr => Some((BinOp::Shr, 7)),
+            TokenKind::Plus => Some((BinOp::Add, 8)),
+            TokenKind::Minus => Some((BinOp::Sub, 8)),
+            TokenKind::Star => Some((BinOp::Mul, 9)),
+            TokenKind::Slash => Some((BinOp::Div, 9)),
+            TokenKind::Percent => Some((BinOp::Mod, 9)),
+            _ => None,
+        }
+    }
+
+    fn parse_binop(&mut self) -> Result<Expr, String> {
+        let origin = self.operand();
+        let left = self.parse_cast()?;
+        self.parse_binop_tail(left, origin)
+    }
+
+    pub(super) fn operand(&self) -> Option<Operand> {
+        self.tracking.as_ref()?.operand(self.pos)
+    }
+
+    pub(super) fn parse_binop_tail(
+        &mut self,
+        mut right: Expr,
+        mut origin: Option<Operand>,
+    ) -> Result<Expr, String> {
+        if self.peek_binop().is_some() {
+            if let (Some(t), Some(mark)) = (&mut self.tracking, origin) {
+                t.group(mark, self.pos);
+            }
+        }
+        let mut pending: Vec<PendingOp> = Vec::new();
+        loop {
+            let next = self.peek_binop();
+            let floor = next.map_or(0, |(_, prec)| prec);
+            while let Some(PendingOp {
+                left,
+                origin: start,
+                op,
+                height,
+                span,
+                ..
+            }) = pending.pop_if(|p| p.prec >= floor)
+            {
+                self.expr_height.binary(height, span)?;
+                origin = start;
+                if next.is_some() || !pending.is_empty() {
+                    if let (Some(t), Some(mark)) = (&mut self.tracking, origin) {
+                        t.group(mark, self.pos);
+                    }
+                }
+                right = Expr {
+                    kind: ExprKind::BinOp(op, Box::new(left), Box::new(right)),
+                    span,
+                };
+            }
+            let Some((op, prec)) = next else {
+                return Ok(right);
+            };
+            let span = self.advance().span;
+            let height = std::mem::take(&mut self.expr_height);
+            pending.push(PendingOp {
+                left: right,
+                origin,
+                op,
+                prec,
+                height,
+                span,
+            });
+            origin = self.operand();
+            self.start_node();
+            right = self.parse_cast()?;
+            self.finish_node();
+        }
+    }
+
+    fn parse_cast(&mut self) -> Result<Expr, String> {
+        let expr = self.parse_unary()?;
+        self.parse_cast_tail(expr)
+    }
+
+    pub(super) fn parse_cast_tail(&mut self, mut expr: Expr) -> Result<Expr, String> {
+        let mut count = 0usize;
+        while self.peek_contextual("as")
+            && matches!(
+                self.peek_next().map(|t| &t.kind),
+                Some(TokenKind::Ident(_) | TokenKind::I64 | TokenKind::Bool)
+            )
+        {
+            let span = self.advance().span;
+            count += 1;
+            self.check_chain(count, "cast chain", span)?;
+            if matches!(&self.peek().kind, TokenKind::Ident(name) if self.is_opaque_type(name)) {
+                let (first, first_span) = self.expect_ident()?;
+                reject_reserved_ident(&first, first_span)?;
+                let target = self.finish_qualified_ident(first)?;
+                self.expr_height.extend(1, 1, span)?;
+                expr = Expr {
+                    kind: ExprKind::Cast(Box::new(expr), Type::Struct(target)),
+                    span,
+                };
+                continue;
+            }
+            let (ty, refinement) = self.parse_type_with_refinement()?;
+            if refinement.is_some() || !(ty.is_numeric() || matches!(ty, Type::TypeParam(_))) {
+                self.record_failure(span);
+                return Err(format!(
+                    "line {}:{}: cast target must be an unrefined numeric type, found '{}'",
+                    span.line,
+                    span.col,
+                    display_type(&ty)
+                ));
+            }
+            self.expr_height.extend(1, 1, span)?;
+            expr = Expr {
+                kind: ExprKind::Cast(Box::new(expr), ty),
+                span,
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        let mut ops = Vec::new();
+        let min = self.parse_unary_ops(&mut ops)?;
+        let added = ops.len();
+        let expr = match min {
+            Some(span) => {
+                self.expr_height.has_child = true;
+                Expr {
+                    kind: ExprKind::Int(i64::MIN),
+                    span,
+                }
+            }
+            None => {
+                self.depth += added;
+                let res = self.parse_postfix();
+                self.depth -= added;
+                res?
+            }
+        };
+        self.expr_height.extend(added, added, expr.span)?;
+        Ok(apply_unary(ops, expr))
+    }
+
+    fn parse_unary_ops(&mut self, ops: &mut Vec<(UnOp, Span)>) -> Result<Option<Span>, String> {
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Minus => UnOp::Neg,
+                TokenKind::Bang => UnOp::Not,
+                _ => return Ok(None),
+            };
+            let span = self.advance().span;
+            if op == UnOp::Neg && self.peek().kind == TokenKind::IntMinMag {
+                self.advance();
+                return Ok(Some(span));
+            }
+            self.check_chain(ops.len() + 1, "unary operator nesting", span)?;
+            ops.push((op, span));
+        }
+    }
+
+    pub(super) fn has_control_postfix(&self) -> bool {
+        self.peek().kind == TokenKind::Question
+            || (self.peek().kind == TokenKind::Dot
+                && matches!(self.kind_at(self.pos + 1), Some(TokenKind::Int(_))))
+    }
+
+    pub(super) fn parse_control_tail(&mut self, expr: Expr) -> Result<Expr, String> {
+        let value = self.parse_postfix_tail(expr, 0)?;
+        let value = self.parse_cast_tail(value)?;
+        let left = self.parse_binop_tail(value, None)?;
+        self.parse_implies_tail(left)
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let expr = self.parse_primary()?;
+        self.parse_postfix_tail(expr, 0)
+    }
+
+    pub(super) fn parse_postfix_tail(
+        &mut self,
+        mut expr: Expr,
+        mut count: usize,
+    ) -> Result<Expr, String> {
+        loop {
+            if self.peek().kind == TokenKind::LBracket {
+                let span = self.advance().span;
+                count += 1;
+                self.check_chain(count, "postfix expression", span)?;
+                self.enter_depth(span)?;
+                let idx_res = self.parse_expr_allow_struct();
+                self.leave_depth();
+                let idx = idx_res?;
+                self.expect(TokenKind::RBracket)?;
+                expr = Expr {
+                    kind: ExprKind::Index(Box::new(expr), Box::new(idx)),
+                    span,
+                };
+            } else if self.peek().kind == TokenKind::Dot {
+                let span = self.advance().span;
+                count += 1;
+                self.check_chain(count, "postfix expression", span)?;
+                let numeric = matches!(self.peek().kind, TokenKind::Int(_));
+                let (field, _) = self.field_name()?;
+                if numeric && matches!(self.peek().kind, TokenKind::LParen | TokenKind::ColonColon)
+                {
+                    self.record_failure(span);
+                    return Err(format!(
+                        "line {}:{}: tuple index is not a method name",
+                        span.line, span.col
+                    ));
+                }
+                let mut type_args = Vec::new();
+                if self.peek().kind == TokenKind::ColonColon
+                    && self.peek_next().map(|t| &t.kind) == Some(&TokenKind::Lt)
+                {
+                    self.advance();
+                    type_args = self.parse_type_args()?;
+                }
+                if self.peek().kind == TokenKind::LParen {
+                    self.enter_depth(span)?;
+                    let args_res = self.parse_call_args();
+                    self.leave_depth();
+                    let args = args_res?;
+                    expr = Expr {
+                        kind: ExprKind::MethodCall {
+                            receiver: Box::new(expr),
+                            method: field,
+                            args,
+                            type_args,
+                        },
+                        span,
+                    };
+                } else {
+                    expr = Expr {
+                        kind: ExprKind::FieldAccess(Box::new(expr), field),
+                        span,
+                    };
+                }
+            } else if self.peek().kind == TokenKind::Question {
+                self.start_node();
+                let span = self.advance().span;
+                self.finish_node();
+                count += 1;
+                self.check_chain(count, "postfix expression", span)?;
+                expr = Expr {
+                    kind: ExprKind::Try(Box::new(expr)),
+                    span,
+                };
+            } else {
+                break;
+            }
+            self.expr_height.extend(1, 1, expr.span)?;
+        }
+        Ok(expr)
+    }
+
+    pub(super) fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
+        self.expect(TokenKind::LParen)?;
+        let mut args = Vec::new();
+        while self.peek().kind != TokenKind::RParen {
+            args.push(self.parse_expr_allow_struct()?);
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokenKind::RParen)?;
+        Ok(args)
+    }
+}
+
+fn apply_unary(ops: Vec<(UnOp, Span)>, expr: Expr) -> Expr {
+    ops.into_iter().rev().fold(expr, |x, (op, span)| Expr {
+        kind: ExprKind::UnOp(op, Box::new(x)),
+        span,
+    })
+}

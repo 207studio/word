@@ -82,10 +82,19 @@ fn interleaved_searches_preserve_every_remainder_and_uneven_path() {
     samples.push(vec![63, 27, i64::MAX - 4]);
     let m = searches(&data);
     let opt = check(&m, &samples);
-    assert!(opt.functions[0]
-        .blocks
-        .iter()
-        .any(|b| b.params.len() == 2 * super::LANES + 1));
+    for sample in &samples {
+        let [length, queries, seed] = sample[..] else {
+            unreachable!()
+        };
+        let mut key = seed;
+        let mut total = 0i64;
+        for _ in 0..queries {
+            key = key.wrapping_add(1);
+            let index = data[..length as usize].partition_point(|&x| x < key);
+            total = total.wrapping_mul(13).wrapping_add(index as i64);
+        }
+        assert_eq!(run(&opt, sample), scalar(total));
+    }
     let unsorted = searches(&[3, 1, 4, 1, 5, 9, 2, 6, 5]);
     check(&unsorted, &[vec![9, 23, -3], vec![8, 12, 0]]);
 }
@@ -102,6 +111,6 @@ fn an_index_or_key_depending_on_an_earlier_search_prevents_batching() {
         let mut f = m.functions[0].clone();
         f.blocks[b].insts[at] = replacement;
         let cfg = word_ir::cfg::ControlFlow::new(&f);
-        assert!(!super::run(&mut f, &cfg));
+        assert!(!super::super::run(&mut f, &cfg));
     }
 }

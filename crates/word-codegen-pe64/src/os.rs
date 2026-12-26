@@ -86,7 +86,7 @@ impl CodegenPe64 {
             }
             IntrinsicKind::MemMove => {
                 expect_args(kind, args, 3)?;
-                self.emit_memmove(args, layout)?;
+                self.emit_win_memmove(args, layout)?;
             }
             IntrinsicKind::AtomicLoad => {
                 expect_args(kind, args, 1)?;
@@ -102,21 +102,18 @@ impl CodegenPe64 {
                 expect_args(kind, args, 2)?;
                 let base = self.emit_input(args[0], RCX, layout)?;
                 self.emit_load_val(RAX, args[1], layout)?;
-                let prefix = rex(true, false, false, base.ext);
                 if kind == IntrinsicKind::AtomicStore {
-                    self.emit(&[prefix, 0x87]);
+                    self.emit_atomic_store(base);
                 } else {
-                    self.emit(&[0xf0, prefix, 0x0f, 0xc1]);
+                    self.emit_atomic_fetch_add(base);
                 }
-                self.emit_mem_operand(RAX, base, 0);
             }
             IntrinsicKind::AtomicCas => {
                 expect_args(kind, args, 3)?;
                 let base = self.emit_input(args[0], RCX, layout)?;
                 self.emit_load_val(RAX, args[1], layout)?;
                 let new = self.emit_input(args[2], RDX, layout)?;
-                self.emit(&[0xf0, rex(true, new.ext, false, base.ext), 0x0f, 0xb1]);
-                self.emit_mem_operand(new, base, 0);
+                self.emit_atomic_cas(base, new);
             }
             IntrinsicKind::SyncWait => {
                 expect_args(kind, args, 2)?;
@@ -124,7 +121,7 @@ impl CodegenPe64 {
                 let expected = self.emit_input(args[1], RAX, layout)?;
                 let disp = (WAIT_COMPARE_SLOT * 8) as i32;
                 self.emit_store_reg_disp(RSP, disp, expected, MemWidth::U32);
-                self.emit_lea_disp(RDX, RSP, disp);
+                self.emit_lea_reg_disp(RDX, RSP, disp);
                 self.emit_mov_reg_imm64(R8, 4);
                 self.emit_mov_reg_imm64(R9, 0);
                 self.emit_import_call(NTDLL, RTL_WAIT);
@@ -173,7 +170,7 @@ impl CodegenPe64 {
         Ok(())
     }
 
-    fn emit_memmove(&mut self, args: &[ValueId], layout: &FnLayout) -> Result<(), String> {
+    fn emit_win_memmove(&mut self, args: &[ValueId], layout: &FnLayout) -> Result<(), String> {
         self.emit_load_val(RAX, args[0], layout)?;
         self.emit_load_val(RDX, args[1], layout)?;
         self.emit_load_val(RCX, args[2], layout)?;
@@ -181,14 +178,7 @@ impl CodegenPe64 {
         self.emit_mov_reg_reg(R11, RDI);
         self.emit_mov_reg_reg(RDI, RAX);
         self.emit_mov_reg_reg(RSI, RDX);
-        self.emit(&[0x48, 0x39, 0xf7]);
-        let forward = self.emit_jcc_placeholder(JBE);
-        self.emit(&[0x48, 0x8d, 0x74, 0x0e, 0xff, 0x48, 0x8d, 0x7c, 0x0f, 0xff]);
-        self.emit(&[0xfd, 0xf3, 0xa4, 0xfc]);
-        let done = self.emit_jmp_placeholder();
-        self.bind(forward);
-        self.emit(&[0xf3, 0xa4]);
-        self.bind(done);
+        self.emit_memmove();
         self.emit_mov_reg_reg(RDI, R11);
         self.emit_mov_reg_reg(RSI, R10);
         Ok(())
@@ -242,24 +232,12 @@ impl CodegenPe64 {
     }
 
     fn emit_lea_bss(&mut self, dst: Reg, off: u32) {
-        self.emit(&[
-            rex(true, dst.ext, false, false),
-            0x8d,
-            0x05 | (dst.code << 3),
-        ]);
-        let pos = self.code.len();
-        self.emit_i32(0);
+        let pos = self.emit_lea_rip(dst);
         self.bss_fixups.push((pos, off));
     }
 
     pub(super) fn emit_lea_code(&mut self, dst: Reg, target: CallTarget) {
-        self.emit(&[
-            rex(true, dst.ext, false, false),
-            0x8d,
-            0x05 | (dst.code << 3),
-        ]);
-        let pos = self.code.len();
-        self.emit_i32(0);
+        let pos = self.emit_lea_rip(dst);
         self.call_fixups.push((pos, target));
     }
 
@@ -298,7 +276,7 @@ impl CodegenPe64 {
         self.emit_store_reg_disp(RSP, 0x20, RSI, MemWidth::I64);
         self.emit_set_stack(0x28, FILE_ATTRIBUTE_NORMAL);
         self.emit_set_stack(0x30, 0);
-        self.emit_lea_disp(RCX, RSP, 0x40);
+        self.emit_lea_reg_disp(RCX, RSP, 0x40);
         self.emit_mov_reg_reg(RDX, R12);
         self.emit_mov_reg_imm64(R8, FILE_SHARE_ALL);
         self.emit_mov_reg_imm64(R9, 0);
@@ -321,7 +299,7 @@ impl CodegenPe64 {
         self.emit_i32(4095);
         let too_long = self.emit_jcc_placeholder(JG);
         self.emit_mov_reg_reg(RCX, RDX);
-        self.emit_lea_disp(RDI, RSP, 0x40);
+        self.emit_lea_reg_disp(RDI, RSP, 0x40);
         self.emit(&[0xfc, 0xf3, 0xa4, 0xc6, 0x07, 0x00]);
 
         self.emit_mov_reg_reg(RAX, RBX);
@@ -430,7 +408,7 @@ impl CodegenPe64 {
         self.emit_mov_reg_reg(RCX, RDI);
         self.emit_mov_reg_reg(RDX, RSI);
         self.emit_mov_reg_reg(R8, RBX);
-        self.emit_lea_disp(R9, RSP, 0x28);
+        self.emit_lea_reg_disp(R9, RSP, 0x28);
         self.emit_iat_call(symbol);
         self.emit(&[0x85, 0xc0]);
         let failed = self.emit_jz_placeholder();
@@ -494,7 +472,7 @@ impl CodegenPe64 {
         ]);
         let contended = self.emit_jnz_placeholder();
         self.emit_mov_reg_imm64(RCX, 0x0202);
-        self.emit_lea_disp(RDX, RSP, 0x20);
+        self.emit_lea_reg_disp(RDX, RSP, 0x20);
         self.emit_import_call(WS2_32, "WSAStartup");
         self.emit(&[0x85, 0xc0]);
         let failed = self.emit_jnz_placeholder();
@@ -542,7 +520,7 @@ impl CodegenPe64 {
 
     fn emit_address_call(&mut self, symbol: &'static str) -> usize {
         self.emit_mov_reg_reg(RCX, RBX);
-        self.emit_lea_disp(RDX, RSP, 0x30);
+        self.emit_lea_reg_disp(RDX, RSP, 0x30);
         self.emit_mov_reg_imm64(R8, 16);
         self.emit_import_call(WS2_32, symbol);
         self.emit(&[0x85, 0xc0]);
@@ -568,7 +546,7 @@ impl CodegenPe64 {
         self.emit_mov_reg_reg(RCX, RBX);
         self.emit_mov_reg_imm64(RDX, SOL_SOCKET);
         self.emit_mov_reg_imm64(R8, SO_EXCLUSIVEADDRUSE);
-        self.emit_lea_disp(R9, RSP, 0x40);
+        self.emit_lea_reg_disp(R9, RSP, 0x40);
         self.emit_import_call(WS2_32, "setsockopt");
         self.emit(&[0x85, 0xc0]);
         let option_failed = self.emit_jnz_placeholder();
@@ -772,7 +750,7 @@ impl CodegenPe64 {
     }
 
     fn emit_env_query(&mut self) {
-        self.emit_lea_disp(RCX, RSP, 0x20);
+        self.emit_lea_reg_disp(RCX, RSP, 0x20);
         self.emit_iat_call("GetEnvironmentVariableA");
         self.emit(&[0x85, 0xc0]);
     }
@@ -808,9 +786,9 @@ impl CodegenPe64 {
         self.emit(&[0x75, 0x02, 0x0f, 0x0b]);
         self.emit_mov_reg_reg(R12, RAX);
         self.emit_store_reg_disp(R12, 8, RBX, MemWidth::I64);
-        self.emit_lea_disp(RDI, R12, 24);
-        self.emit_lea_disp(RSI, RSP, 0x20);
-        self.emit_lea_disp(RCX, RBX, 1);
+        self.emit_lea_reg_disp(RDI, R12, 24);
+        self.emit_lea_reg_disp(RSI, RSP, 0x20);
+        self.emit_lea_reg_disp(RCX, RBX, 1);
         self.emit(&[0xfc, 0xf3, 0xa4]);
         self.emit_mov_reg_reg(RSI, RDI);
         self.emit_mov_reg_imm64(RDI, 0);

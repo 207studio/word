@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use word_hash::record;
+use word_ir::reloc::OPTIMIZATION_DOMAIN;
 use word_ir_lower::FragmentCache;
 
 #[derive(Debug)]
@@ -29,7 +30,7 @@ impl Fragments {
         let root = self.root.as_ref()?;
         let (domain, index) = match domain {
             "WORD_LOWER_3" => ("WORD_LOWER_3", 0),
-            "WORD_OPT_3" => ("WORD_OPT_3", 1),
+            OPTIMIZATION_DOMAIN => (OPTIMIZATION_DOMAIN, 1),
             _ => return None,
         };
         self.stores[index]

@@ -221,6 +221,7 @@ impl Parser {
         self.move_bound = outer_move;
         Ok(Expr {
             kind: ExprKind::Closure(Box::new(ClosureExpr {
+                lexical_path: Vec::new(),
                 move_kw,
                 params,
                 result_hint,

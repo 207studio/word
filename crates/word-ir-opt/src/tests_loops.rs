@@ -227,3 +227,135 @@ fn a_write_between_equivalent_loads_kills_the_cached_value() {
     assert_eq!(loads(&opt), 2);
     assert_eq!(load_blocks(&opt), vec![2]);
 }
+
+#[test]
+fn invariant_fields_can_move_past_disjoint_writes_only() {
+    for (offset, expected) in [(0, 0), (4, 2), (8, 2)] {
+        let mut m = loop_with(
+            vec![
+                slot_addr(13),
+                load_at(10, 13, 8, MemWidth::I64),
+                store_at(13, offset, 5, MemWidth::I64),
+            ],
+            vec![],
+            10,
+        );
+        let f = &mut m.functions[0];
+        f.slots = word_slot();
+        f.slots[0].size = 16;
+        f.value_types[14] = PTR;
+        f.blocks[0].insts.extend([
+            slot_addr(14),
+            store_at(14, 8, 1, MemWidth::I64),
+            store(3, 14),
+        ]);
+        let opt = check(&m, &binary_args(&[0, 1, 2, 9], &EDGES));
+        assert_eq!(load_blocks(&opt), vec![expected]);
+    }
+}
+
+#[test]
+fn induction_products_become_incremental_without_losing_checked_overflow() {
+    for (op, scale) in [
+        (WrappingMul, -13),
+        (WrappingMul, i64::MAX),
+        (Mul, 17),
+        (Mul, i64::MAX),
+    ] {
+        let mut m = loop_with(
+            vec![
+                constant(10, scale),
+                bin(11, op, 5, 10),
+                bin(12, WrappingAdd, 6, 11),
+            ],
+            vec![],
+            12,
+        );
+        let f = &mut m.functions[0];
+        f.blocks[0].insts.push(constant(14, 37));
+        f.blocks[1].insts[0] = bin(7, Lt, 5, 14);
+        let opt = check(&m, &[vec![0, 1]]);
+        let checked_overflow = op == Mul && scale == i64::MAX;
+        assert_eq!(run(&opt, &[0, 1]).is_err(), checked_overflow);
+        assert_eq!(
+            binops(&opt).iter().any(|&o| matches!(o, Mul | WrappingMul)),
+            checked_overflow
+        );
+    }
+}
+
+#[test]
+fn contiguous_plans_leave_ir_scalar_and_reject_irregular_or_trapping_loops() {
+    use word_ir::{
+        simd::{plans, Element, Kernel, Reduction},
+        StrId, ValueId,
+    };
+    let mut types = vec![WORD; 13];
+    types[1] = PTR;
+    types[7] = IrType::Bool;
+    types[9] = PTR;
+    let mut m = empty_module(vec![func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![
+            block(
+                0,
+                vec![
+                    Inst::StrPtr {
+                        dst: ValueId(1),
+                        str_id: StrId(0),
+                    },
+                    constant(2, 0),
+                    constant(3, 1),
+                    constant(4, 8),
+                ],
+                jump(1, &[2, 2]),
+            ),
+            param_block(
+                1,
+                &[(5, WORD), (6, WORD)],
+                vec![bin(7, Lt, 5, 0)],
+                branch(7, 2, &[], 3, &[]),
+            ),
+            block(
+                2,
+                vec![
+                    bin(8, Mul, 5, 4),
+                    bin(9, Add, 1, 8),
+                    load(10, 9),
+                    bin(11, WrappingAdd, 6, 10),
+                    bin(12, Add, 5, 3),
+                ],
+                jump(1, &[12, 11]),
+            ),
+            block(3, vec![], ret(6)),
+        ],
+        types,
+    )]);
+    m.strings
+        .push(String::from_utf8((0i64..70).flat_map(i64::to_le_bytes).collect()).unwrap());
+    let opt = check(&m, &unary_args(&[-1, 0, 1, 2, 3, 15, 16, 17, 33, 69, 70]));
+    assert_eq!(run(&opt, &[70]), scalar(2415));
+    let plan = plans(&opt.functions[0])[1].unwrap();
+    assert_eq!(plan.element, Element::Long);
+    assert!(matches!(
+        plan.kernel,
+        Kernel::Reduce {
+            kind: Reduction::Sum,
+            ..
+        }
+    ));
+    assert_eq!(loads(&opt), 1);
+    for (pos, inst) in [
+        (0, bin(8, Mul, 5, 3)),
+        (1, bin(9, Add, 6, 8)),
+        (2, load_at(10, 9, 1, MemWidth::I64)),
+        (3, bin(11, Add, 6, 10)),
+        (4, bin(12, Add, 5, 4)),
+    ] {
+        let mut f = m.functions[0].clone();
+        f.blocks[2].insts[pos] = inst;
+        assert!(plans(&f).iter().all(Option::is_none));
+    }
+}

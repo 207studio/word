@@ -1,9 +1,9 @@
-use word_ir::{canonical_int, IrBinOp, IrType};
+use word_ir::{canonical_int, IrBinOp, IrType, MemWidth};
 
-use super::{rex, CodegenX64, Operand, Reg, R10, R11, RAX, RBP, RCX, RDX};
+use super::{load_encoding, rex, Encode, Operand, Reg, R10, R11, RAX, RCX, RDX};
 
 #[derive(Clone, Copy)]
-enum Alu {
+pub(crate) enum Alu {
     Add = 0,
     Or = 1,
     And = 4,
@@ -12,7 +12,7 @@ enum Alu {
     Cmp = 7,
 }
 
-pub(super) fn condition(op: IrBinOp, unsigned: bool) -> Option<u8> {
+pub(crate) fn condition(op: IrBinOp, unsigned: bool) -> Option<u8> {
     use IrBinOp::*;
     Some(match (op, unsigned) {
         (Eq, _) => 0x04,
@@ -29,37 +29,17 @@ pub(super) fn condition(op: IrBinOp, unsigned: bool) -> Option<u8> {
     })
 }
 
-impl CodegenX64 {
-    pub(super) fn emit_cmp(&mut self, lhs: Operand, rhs: Operand) {
+pub(crate) trait Integer: Encode {
+    const REG_DST_IN_RM: bool = false;
+    const BRANCHLESS_SAT_SUB: bool = true;
+
+    fn emit_cmp(&mut self, lhs: Operand, rhs: Operand) {
         let left = self.input_reg(lhs, R10);
         self.emit_alu(Alu::Cmp, left, rhs);
     }
 
-    pub(super) fn emit_cmov(&mut self, dst: Reg, src: Operand, cc: u8) {
+    fn emit_cmov(&mut self, dst: Reg, src: Operand, cc: u8) {
         self.emit_rm(true, &[0x0f, 0x40 | cc], dst, src);
-    }
-
-    pub(super) fn emit_rm(&mut self, wide: bool, opcode: &[u8], dst: Reg, src: Operand) {
-        match src {
-            Operand::Reg(reg) | Operand::Xmm(reg) => {
-                let prefix = rex(wide, dst.ext, false, reg.ext);
-                if prefix != 0x40 || (opcode == [0x0f, 0xb6] && reg.code >= 4) {
-                    self.emit(&[prefix]);
-                }
-                self.emit(opcode);
-                self.emit(&[0xc0 | (dst.code << 3) | reg.code]);
-            }
-            Operand::Stack(disp) => self.emit_mem_operand(wide, opcode, dst, RBP, disp),
-            Operand::Imm(_) => unreachable!("expected register or memory operand"),
-        }
-    }
-
-    pub(super) fn emit_group(&mut self, opcode: u8, digit: u8, reg: Reg) {
-        self.emit(&[
-            rex(true, false, false, reg.ext),
-            opcode,
-            0xc0 | (digit << 3) | reg.code,
-        ]);
     }
 
     fn emit_alu(&mut self, op: Alu, dst: Reg, rhs: Operand) {
@@ -73,11 +53,14 @@ impl CodegenX64 {
                 self.emit_group(0x81, digit, dst);
                 self.emit_i32(v);
             }
+            Operand::Reg(reg) if Self::REG_DST_IN_RM => {
+                self.emit_reg_op(true, &[0x01 | (digit << 3)], reg, dst)
+            }
             _ => self.emit_rm(true, &[0x03 | (digit << 3)], dst, rhs),
         }
     }
 
-    pub(super) fn emit_int_cast(&mut self, dst: Operand, src: Operand, ty: IrType) {
+    fn emit_int_cast(&mut self, dst: Operand, src: Operand, ty: IrType) {
         if ty.bits() == 64 {
             self.emit_copy(dst, src);
             return;
@@ -85,30 +68,30 @@ impl CodegenX64 {
         let out = dst.output();
         if let Operand::Imm(v) = src {
             self.emit_mov_reg_imm64(out, canonical_int(i64::from(v), ty));
+        } else if ty == IrType::Bool {
+            self.emit_read(out, src);
+            self.emit_alu(Alu::And, out, Operand::Imm(1));
         } else {
-            match ty {
-                IrType::I8 => self.emit_rm(true, &[0x0f, 0xbe], out, src),
-                IrType::I16 => self.emit_rm(true, &[0x0f, 0xbf], out, src),
-                IrType::I32 => self.emit_rm(true, &[0x63], out, src),
-                IrType::U8 => self.emit_rm(false, &[0x0f, 0xb6], out, src),
-                IrType::U16 => self.emit_rm(false, &[0x0f, 0xb7], out, src),
-                IrType::U32 => self.emit_rm(false, &[0x8b], out, src),
-                IrType::Bool => {
-                    self.emit_read(out, src);
-                    self.emit_alu(Alu::And, out, Operand::Imm(1));
-                }
+            let width = match ty {
+                IrType::I8 => MemWidth::I8,
+                IrType::I16 => MemWidth::I16,
+                IrType::I32 => MemWidth::I32,
+                IrType::U8 => MemWidth::U8,
+                IrType::U16 => MemWidth::U16,
+                IrType::U32 => MemWidth::U32,
                 _ => unreachable!("expected narrow integer type"),
-            }
+            };
+            self.emit_rm(ty.is_signed(), load_encoding(width).1, out, src);
         }
         self.emit_write(dst, out);
     }
 
-    pub(super) fn emit_test(&mut self, src: Operand) {
+    fn emit_test(&mut self, src: Operand) {
         let reg = self.input_reg(src, R10);
         self.emit_rm(true, &[0x85], reg, Operand::Reg(reg));
     }
 
-    pub(super) fn emit_setcc(&mut self, dst: Reg, cc: u8) {
+    fn emit_setcc(&mut self, dst: Reg, cc: u8) {
         if dst.ext || dst.code >= 4 {
             self.emit(&[rex(false, false, false, dst.ext)]);
         }
@@ -137,19 +120,36 @@ impl CodegenX64 {
         }
     }
 
-    fn emit_sat_sub(&mut self, out: Reg, rhs: Operand, unsigned: bool) {
-        self.emit_mov_reg_imm64(R10, 0);
-        self.emit_alu(Alu::Sub, out, rhs);
-        if unsigned {
-            self.emit_rm(true, &[0x0f, 0x42], out, Operand::Reg(R10));
+    fn emit_sat_sub(&mut self, dst: Operand, lhs: Operand, rhs: Operand, unsigned: bool) {
+        let out = if Self::BRANCHLESS_SAT_SUB {
+            dst.output()
         } else {
-            self.emit_mov_reg_imm64(R11, i64::MAX);
-            self.emit_rm(true, &[0x0f, 0x40], out, Operand::Reg(R11));
-            self.emit_rm(true, &[0x0f, 0x4c], out, Operand::Reg(R10));
+            RAX
+        };
+        self.emit_read(out, lhs);
+        let below = condition(IrBinOp::Lt, unsigned).unwrap();
+        if Self::BRANCHLESS_SAT_SUB {
+            self.emit_mov_reg_imm64(R10, 0);
+            self.emit_alu(Alu::Sub, out, rhs);
+            if !unsigned {
+                self.emit_mov_reg_imm64(R11, i64::MAX);
+                self.emit_cmov(out, Operand::Reg(R11), 0);
+            }
+            self.emit_cmov(out, Operand::Reg(R10), below);
+        } else {
+            self.emit_read(RCX, rhs);
+            self.emit_alu(Alu::Sub, out, Operand::Reg(RCX));
+            self.emit_mov_imm32(RCX, 0);
+            self.emit_cmov(out, Operand::Reg(RCX), below);
+            if !unsigned {
+                self.emit(&[0x71, 0x0c, 0x7c, 0x0a]);
+                self.emit_mov_rax_imm64(i64::MAX);
+            }
         }
+        self.emit_write(dst, out);
     }
 
-    pub(super) fn emit_int_binop(
+    fn emit_int_binop(
         &mut self,
         op: IrBinOp,
         unsigned: bool,
@@ -202,17 +202,12 @@ impl CodegenX64 {
                 self.emit_read(out, lhs);
                 let right = self.input_reg(rhs, R10);
                 self.emit_alu(Alu::Cmp, out, Operand::Reg(right));
-                let cmov = match (op == Min, unsigned) {
-                    (true, true) => 0x47,
-                    (true, false) => 0x4f,
-                    (false, true) => 0x42,
-                    (false, false) => 0x4c,
-                };
-                self.emit_rm(true, &[0x0f, cmov], out, Operand::Reg(right));
+                let cmov = condition(if op == Min { Gt } else { Lt }, unsigned).unwrap();
+                self.emit_cmov(out, Operand::Reg(right), cmov);
             }
             SatSub => {
-                self.emit_read(out, lhs);
-                self.emit_sat_sub(out, rhs, unsigned);
+                self.emit_sat_sub(dst, lhs, rhs, unsigned);
+                return Ok(());
             }
             Add | WrappingAdd | Sub | WrappingSub | BitAnd | BitOr | BitXor => {
                 let alu = match op {
@@ -230,7 +225,7 @@ impl CodegenX64 {
                     self.emit_alu(alu, out, rhs);
                 }
             }
-            _ => return Err(format!("codegen (x64): {:?} is not an integer op", op)),
+            _ => return Err(format!("codegen: {:?} is not an integer op", op)),
         }
         self.emit_write(dst, out);
         Ok(())

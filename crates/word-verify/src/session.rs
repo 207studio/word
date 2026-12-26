@@ -7,7 +7,7 @@ pub(crate) struct UnitCx<'s, 'p> {
     pub(crate) accepted_plans: Vec<String>,
     pub(crate) discovery: crate::loop_plan::Discovery,
     pub(crate) rejected: BTreeSet<usize>,
-    pub(crate) facts: hir_view::FnFacts,
+    pub(crate) facts: hir_view::FnFacts<'s>,
     pub(crate) fallbacks: usize,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) untracked: HashSet<Span>,

@@ -621,6 +621,7 @@ impl<'a> UnitCx<'_, 'a> {
             && (any_freed_arg || ret_buf_origins.iter().any(|b| st.freed_bufs.contains(b)));
 
         ExprInfo {
+            hir_ty: None,
             lin: Some(LinExpr::var(ret_var)),
             alloc_bytes: None,
             ty: Some(callee_ret_ty),

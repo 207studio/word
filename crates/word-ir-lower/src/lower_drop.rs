@@ -1,3 +1,4 @@
+use crate::nodes::{Expr, ExprKind, MatchArm, Stmt, StmtKind};
 use word_ast::ast::*;
 use word_ast::NodeKey;
 use word_hir::HirMatchArm;
@@ -40,7 +41,7 @@ impl<'a> FnLowerCtx<'a> {
         if let Some(last) = body.last() {
             self.emit_exit(
                 self.scopes.len() - 1,
-                self.exits.index.stmt(last),
+                self.exits.index.at(&last.path),
                 ExitKind::Scope,
                 last.span,
             )?;
@@ -342,7 +343,7 @@ impl<'a> FnLowerCtx<'a> {
             self.lower_match_arm_body(body, let_target)?;
             self.emit_exit(
                 self.scopes.len() - 1,
-                self.exits.index.arm(arm),
+                self.exits.index.at(&arm.path),
                 ExitKind::Arm,
                 scrutinee.span,
             )?;
@@ -608,7 +609,7 @@ impl<'a> FnLowerCtx<'a> {
             binding.drop = Some(self.register_owned(
                 Place::Slot(slot),
                 bty,
-                self.exits.index.arm(arm),
+                self.exits.index.at(&arm.path),
                 &bname,
             )?);
         }
@@ -752,8 +753,8 @@ pub(crate) fn lower_drop_fn<'a>(
     let size = mod_ctx.layouts.type_size(ty)?;
     let decl = body.map(|(decl, _)| decl);
     let types = body.map_or(glue, |(_, types)| types);
-    if let Some(decl) = decl {
-        check_projection_positions(mod_ctx, types, &decl.body, false)?;
+    if decl.is_some() {
+        check_projection_positions(mod_ctx, types, &types.body, false)?;
     }
     let mut ctx = FnLowerCtx::new(mod_ctx, types, Type::Unit, IrRetTy::Unit);
     let ptr = ctx.alloc_val(IrType::Ptr);
@@ -773,8 +774,8 @@ pub(crate) fn lower_drop_fn<'a>(
             Binding::new(Place::Ptr(ptr), ty.clone(), true),
             true,
         )?;
-        ctx.set_exit_source(&decl.span, &decl.body)?;
-        ctx.lower_block(&decl.body)?;
+        ctx.set_exit_source(&decl.span, &types.body)?;
+        ctx.lower_block(&types.body)?;
         ctx.emit_exit(0, ctx.exits.index.root(), ExitKind::Fallthrough, decl.span)?;
         ctx.terminate(Terminator::Jump {
             target: epilogue,
@@ -786,7 +787,6 @@ pub(crate) fn lower_drop_fn<'a>(
     }
     ctx.emit_member_drops(ptr, ty)?;
     ctx.emit_return(None, None);
-    types.check_mirrored()?;
     ctx.finish(
         id,
         drop_fn_name(&type_name),

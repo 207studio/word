@@ -1,0 +1,119 @@
+pub extern "C" fn tally(view s: Slice<i32>, k: i32) -> i64 {
+    let i = 0
+    let acc = 0
+    while i < slice.len(s)
+        inv i >= 0
+        dec slice.len(s) - i
+    {
+        if s[i] > k {
+            acc = wrapping_add(acc, 1)
+        }
+        i = i + 1
+    }
+    ret acc
+}
+
+pub extern "C" fn count64(view s: Slice<i64>, k: i64) -> i64 {
+    let i = 0
+    let acc = 0
+    while i < slice.len(s)
+        inv i >= 0
+        dec slice.len(s) - i
+    {
+        if s[i] < k {
+            acc = wrapping_add(acc, 1)
+        }
+        i = i + 1
+    }
+    ret acc
+}
+
+pub extern "C" fn high_bytes(view s: Slice<u8>, k: u8) -> i64 {
+    let i = 0
+    let acc = 0
+    while i < slice.len(s)
+        inv i >= 0
+        dec slice.len(s) - i
+    {
+        let v: u8 = s[i]
+        if v >= k {
+            acc = wrapping_add(acc, v as i64)
+        }
+        i = i + 1
+    }
+    ret acc
+}
+
+pub extern "C" fn ordered(view s: Slice<f64>, initial: f64) -> f64 {
+    let i = 0
+    let acc = initial
+    while i < slice.len(s)
+        inv i >= 0
+        dec slice.len(s) - i
+    {
+        acc = acc + s[i]
+        i = i + 1
+    }
+    ret acc
+}
+
+fn shift(view s: Slice<i64>, out: Slice<i64>, k: i64) -> i64
+    eff { mem }
+{
+    if slice.len(out) < slice.len(s) {ret 0}
+    let i = 0
+    while i < slice.len(s)
+        inv i >= 0
+        dec slice.len(s) - i
+    {
+        out[i] = wrapping_add(s[i], k)
+        i = i + 1
+    }
+    ret i
+}
+
+fn flip_ints(view s: Slice<i32>, out: Slice<i32>, k: i32) -> i64
+    eff { mem }
+{
+    if slice.len(out) < slice.len(s) {
+        ret 0
+    }
+    let i = 0
+    while i < slice.len(s)
+        inv i >= 0
+        dec slice.len(s) - i
+    {
+        out[i] = s[i] ^ k
+        i = i + 1
+    }
+    ret i
+}
+
+fn main() -> i64 eff { mem } {
+    let a: [i32; 9] = [-2147483648, 0, -3, 9, 17, -5, -6, 2147483647, 4]
+    let b: [i64; 7] = [-4294967296, -2147483648, -1, 0, 1, 2147483648, 4294967296]
+    let c: [u8; 19] = [0, 127, 128, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 129]
+    let d: [f64; 5] = [1.0e30, 1.0, -1.0e30, 2.0, 3.0]
+    if tally(slice.from_array(a, 0, 9), 0) != 4 {
+        ret 1
+    }
+    if count64(slice.from_array(b, 0, 7), -1) != 2 {
+        ret 2
+    }
+    if high_bytes(slice.from_array(c, 0, 19), 128) != 512 {
+        ret 3
+    }
+    if ordered(slice.from_array(d, 0, 5), 0.0) != 5.0 {
+        ret 4
+    }
+    let n = shift(slice.from_array(b, 0, 6), slice.from_array(b, 1, 6), 1)
+    if b[6] != -4294967290 || n != 6 {
+        ret 5
+    }
+    let copy: [i32; 9] = [0; 9]
+    let m = flip_ints(slice.from_array(a, 0, 9), slice.from_array(copy, 0, 9), 1)
+    if copy[7] != 2147483646 || copy[8] != 5 || m != 9 {
+        ret 6
+    }
+    ret 42
+}

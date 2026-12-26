@@ -607,78 +607,95 @@ impl<'a> UnitCx<'_, 'a> {
         &self,
         f: &FnDecl,
         stmts: &[Stmt],
+        parent: Option<&word_own::HirPath>,
         out: &mut BTreeSet<String>,
     ) {
-        for s in stmts {
-            match &s.kind {
-                StmtKind::Let { value, .. } => {
-                    self.collect_expr_mutated_structs(f, value, out);
-                }
-                StmtKind::LetMatch {
-                    scrutinee, arms, ..
-                } => {
-                    self.collect_expr_mutated_structs(f, scrutinee, out);
-                    for a in arms {
-                        self.collect_assigned_vars_deep(f, &a.body, out);
-                    }
-                }
-                StmtKind::Assign { name, value } => {
-                    out.insert(name.clone());
-                    self.collect_expr_mutated_structs(f, value, out);
-                }
-                StmtKind::FieldAssign {
-                    target,
-                    fields,
-                    value,
-                } => {
-                    let key = if fields.is_empty() {
-                        target.clone()
-                    } else {
-                        format!("{}.{}", target, fields.join("."))
-                    };
-                    out.insert(key);
-                    self.collect_expr_mutated_structs(f, value, out);
-                }
-                StmtKind::IndexAssign {
-                    array,
-                    index,
-                    value,
-                    ..
-                } => {
-                    out.insert(written_marker(array));
-                    self.collect_expr_mutated_structs(f, index, out);
-                    self.collect_expr_mutated_structs(f, value, out);
-                }
-                StmtKind::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    self.collect_expr_mutated_structs(f, cond, out);
-                    self.collect_assigned_vars_deep(f, then_body, out);
-                    self.collect_assigned_vars_deep(f, else_body, out);
-                }
-                StmtKind::Match { scrutinee, arms } => {
-                    self.collect_expr_mutated_structs(f, scrutinee, out);
-                    for a in arms {
-                        self.collect_assigned_vars_deep(f, &a.body, out);
-                    }
-                }
-                StmtKind::While {
-                    test_prefix,
-                    cond,
-                    body,
-                    ..
-                } => {
-                    self.collect_assigned_vars_deep(f, test_prefix, out);
-                    self.collect_expr_mutated_structs(f, cond, out);
-                    self.collect_assigned_vars_deep(f, body, out);
-                }
-                StmtKind::Return(e) | StmtKind::Expr(e) => {
-                    self.collect_expr_mutated_structs(f, e, out);
-                }
-                _ => {}
+        for (i, s) in stmts.iter().enumerate() {
+            self.collect_stmt_mutations(f, s, parent.map(|p| p.child(i)).as_ref(), out);
+        }
+    }
+
+    pub(crate) fn collect_stmt_mutations(
+        &self,
+        f: &FnDecl,
+        s: &Stmt,
+        path: Option<&word_own::HirPath>,
+        out: &mut BTreeSet<String>,
+    ) {
+        let node = path.and_then(|p| self.facts.root_expr(p));
+        let branch = |i| path.map(|p| p.child(i));
+        match &s.kind {
+            StmtKind::Let { value, .. } => {
+                self.collect_expr_mutated_structs(f, value, node, out);
             }
+            StmtKind::LetMatch {
+                scrutinee, arms, ..
+            } => {
+                self.collect_expr_mutated_structs(f, scrutinee, node, out);
+                for (i, a) in arms.iter().enumerate() {
+                    self.collect_assigned_vars_deep(f, &a.body, branch(i).as_ref(), out);
+                }
+            }
+            StmtKind::Assign { name, value } => {
+                out.insert(name.clone());
+                self.collect_expr_mutated_structs(f, value, node, out);
+            }
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
+                let key = if fields.is_empty() {
+                    target.clone()
+                } else {
+                    format!("{}.{}", target, fields.join("."))
+                };
+                out.insert(key);
+                self.collect_expr_mutated_structs(f, value, node, out);
+            }
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+                ..
+            } => {
+                out.insert(written_marker(array));
+                let typed_index = match path.and_then(|p| self.facts.stmt(p)) {
+                    Some(word_hir::HirStmtKind::ElemStore { index, .. }) => Some(index),
+                    _ => None,
+                };
+                self.collect_expr_mutated_structs(f, index, typed_index, out);
+                self.collect_expr_mutated_structs(f, value, node, out);
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.collect_expr_mutated_structs(f, cond, node, out);
+                self.collect_assigned_vars_deep(f, then_body, branch(0).as_ref(), out);
+                self.collect_assigned_vars_deep(f, else_body, branch(1).as_ref(), out);
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                self.collect_expr_mutated_structs(f, scrutinee, node, out);
+                for (i, a) in arms.iter().enumerate() {
+                    self.collect_assigned_vars_deep(f, &a.body, branch(i).as_ref(), out);
+                }
+            }
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                self.collect_assigned_vars_deep(f, test_prefix, branch(0).as_ref(), out);
+                self.collect_expr_mutated_structs(f, cond, node, out);
+                self.collect_assigned_vars_deep(f, body, branch(1).as_ref(), out);
+            }
+            StmtKind::Return(e) | StmtKind::Expr(e) => {
+                self.collect_expr_mutated_structs(f, e, node, out);
+            }
+            _ => {}
         }
     }
 
@@ -686,71 +703,73 @@ impl<'a> UnitCx<'_, 'a> {
         &self,
         f: &FnDecl,
         e: &Expr,
+        node: Option<&word_hir::HirExpr>,
         out: &mut BTreeSet<String>,
     ) {
+        let child = |i| crate::hir_view::child(node, i);
         match &e.kind {
-            ExprKind::Try(x) => self.collect_expr_mutated_structs(f, x, out),
+            ExprKind::Try(x) => self.collect_expr_mutated_structs(f, x, child(0), out),
             ExprKind::IfExpr {
                 cond,
                 then_body,
                 else_body,
             } => {
-                self.collect_expr_mutated_structs(f, cond, out);
-                self.collect_assigned_vars_deep(f, then_body, out);
-                self.collect_assigned_vars_deep(f, else_body, out);
+                self.collect_expr_mutated_structs(f, cond, child(0), out);
+                self.collect_assigned_vars_deep(f, then_body, None, out);
+                self.collect_assigned_vars_deep(f, else_body, None, out);
             }
             ExprKind::MatchExpr { scrutinee, arms } => {
-                self.collect_expr_mutated_structs(f, scrutinee, out);
+                self.collect_expr_mutated_structs(f, scrutinee, child(0), out);
                 for arm in arms {
-                    self.collect_assigned_vars_deep(f, &arm.body, out);
+                    self.collect_assigned_vars_deep(f, &arm.body, None, out);
                 }
             }
             ExprKind::MethodCall { receiver, args, .. } => {
-                for arg in std::iter::once(receiver.as_ref()).chain(args) {
-                    self.collect_expr_mutated_structs(f, arg, out);
+                for (at, arg) in std::iter::once(receiver.as_ref()).chain(args).enumerate() {
+                    self.collect_expr_mutated_structs(f, arg, child(at), out);
                     if let Some(key) = field_path(arg) {
                         out.insert(key);
                     }
                 }
             }
             ExprKind::BinOp(_, l, r) => {
-                self.collect_expr_mutated_structs(f, l, out);
-                self.collect_expr_mutated_structs(f, r, out);
+                self.collect_expr_mutated_structs(f, l, child(0), out);
+                self.collect_expr_mutated_structs(f, r, child(1), out);
             }
             ExprKind::UnOp(_, x)
             | ExprKind::Cast(x, _)
             | ExprKind::FieldAccess(x, _)
             | ExprKind::ArrayRepeat(x, _)
             | ExprKind::ArrayRepeatConst(x, _) => {
-                self.collect_expr_mutated_structs(f, x, out);
+                self.collect_expr_mutated_structs(f, x, child(0), out);
             }
             ExprKind::Index(a, i) => {
-                self.collect_expr_mutated_structs(f, a, out);
-                self.collect_expr_mutated_structs(f, i, out);
+                self.collect_expr_mutated_structs(f, a, child(0), out);
+                self.collect_expr_mutated_structs(f, i, child(1), out);
             }
             ExprKind::ArrayLit(es) => {
-                for el in es {
-                    self.collect_expr_mutated_structs(f, el, out);
+                for (at, el) in es.iter().enumerate() {
+                    self.collect_expr_mutated_structs(f, el, child(at), out);
                 }
             }
             ExprKind::StructLit { fields, .. } => {
-                for (_, fe) in fields {
-                    self.collect_expr_mutated_structs(f, fe, out);
+                for (at, (_, fe)) in fields.iter().enumerate() {
+                    self.collect_expr_mutated_structs(f, fe, child(at), out);
                 }
             }
             ExprKind::Call {
                 args, type_args, ..
             } => {
-                for a in args {
-                    self.collect_expr_mutated_structs(f, a, out);
+                for (at, a) in args.iter().enumerate() {
+                    self.collect_expr_mutated_structs(f, a, child(at), out);
                 }
                 if matches!(&e.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "slice.store_u8" | "slice.store_i64" | "slice.set" | "mem.put"))
                 {
                     out.insert(written_marker("$memory"));
                 }
-                let sig = self.resolve_call_sig(f, e);
+                let sig = self.signature_at(f, e, node);
                 if let (Some(sig), ExprKind::Call { callee, .. }) = (&sig, &e.kind) {
-                    self.mark_written_arrays(&self.callee_of(f, e, callee), sig, args, out);
+                    self.mark_written_arrays(&self.callee_of(f, node, callee), sig, args, out);
                 }
                 if let Some(sig) = sig {
                     let tp_map: HashMap<String, Type> = sig
@@ -810,7 +829,7 @@ impl<'a> UnitCx<'_, 'a> {
             ExprKind::EnumVariant {
                 payload: Some(p), ..
             } => {
-                self.collect_expr_mutated_structs(f, p, out);
+                self.collect_expr_mutated_structs(f, p, child(0), out);
             }
             _ => {}
         }

@@ -1,12 +1,11 @@
+use crate::nodes::{flatten_field_access, Expr, ExprKind, MatchArm, Origin, Stmt, StmtKind};
 use word_ast::ast::*;
 use word_own::ExitKind;
 
 use crate::lower::{is_array_literal, Binding, FnLowerCtx, LoopTarget, Place};
 use crate::lower_ext::is_diverging_call;
 use word_ir::ir::{Inst, IrBinOp, IrRetTy, IrType, IrUnOp, MemWidth, Terminator, ValueId};
-use word_ir::layout::{
-    checked_binop, flatten_field_access, ir_type_of, is_numeric_literal, mem_width_of,
-};
+use word_ir::layout::{checked_binop, ir_type_of, is_numeric_literal, mem_width_of};
 
 fn is_legacy_class(ty: IrType) -> bool {
     matches!(
@@ -150,7 +149,7 @@ fn literal_value(expr: &Expr) -> Option<Literal> {
     }
 }
 
-fn deciding_tail(arms: &[MatchArm]) -> Option<&Expr> {
+fn deciding_tail<'a, 'b>(arms: &'a [MatchArm<'b>]) -> Option<&'a Expr<'b>> {
     arms.iter()
         .filter_map(|arm| match &arm.body.last()?.kind {
             StmtKind::Expr(tail) => Some(tail),
@@ -489,10 +488,10 @@ impl<'a> FnLowerCtx<'a> {
         }
         match &expr.kind {
             ExprKind::Int(n) => Ok(self.emit_const_int(*n, IrType::I64)),
-            ExprKind::Quantifier { .. } => {
+            ExprKind::Quantifier => {
                 Err("lower: E_PROOF_ESCAPE: quantifier used as a runtime value".to_string())
             }
-            ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
+            ExprKind::Proof => {
                 Err("lower: refinement expression used as a runtime value".to_string())
             }
             ExprKind::Float(bits) => Ok(self.emit_const_float(*bits, IrType::F64)),
@@ -550,11 +549,7 @@ impl<'a> FnLowerCtx<'a> {
                 name
             )),
             ExprKind::Call { callee, args, .. } => self.lower_call_expr(expr, callee, args),
-            ExprKind::Closure(_)
-            | ExprKind::MethodCall { .. }
-            | ExprKind::Try(_)
-            | ExprKind::IfExpr { .. }
-            | ExprKind::MatchExpr { .. } => Err(format!(
+            ExprKind::Closure | ExprKind::Try | ExprKind::Unsupported => Err(format!(
                 "lower: unresolved surface expression at line {}:{}",
                 expr.span.line, expr.span.col
             )),
@@ -837,11 +832,11 @@ impl<'a> FnLowerCtx<'a> {
         Ok(())
     }
 
-    pub(crate) fn lower_unpack<'s>(
+    pub(crate) fn lower_unpack<'s, 'n>(
         &mut self,
         temp: &str,
-        rest: &'s [Stmt],
-    ) -> Result<&'s [Stmt], String> {
+        rest: &'s [Stmt<'n>],
+    ) -> Result<&'s [Stmt<'n>], String> {
         let Some(arity) = unpack_arity(temp) else {
             return Ok(rest);
         };
@@ -897,7 +892,7 @@ impl<'a> FnLowerCtx<'a> {
             let mut binding = Binding::new(place, ty.clone(), tuple.borrowed);
             if !tuple.borrowed {
                 binding.drop =
-                    Some(self.register_owned(place, ty, self.exits.index.stmt(stmt), local)?);
+                    Some(self.register_owned(place, ty, self.exits.index.at(&stmt.path), local)?);
             }
             self.bind_named(local.clone(), binding, false)?;
         }
@@ -968,7 +963,7 @@ impl<'a> FnLowerCtx<'a> {
             binding.drop = Some(self.register_owned(
                 Place::Slot(slot),
                 eff_ty,
-                self.exits.index.stmt(stmt),
+                self.exits.index.at(&stmt.path),
                 name,
             )?);
         }
@@ -1170,7 +1165,7 @@ impl<'a> FnLowerCtx<'a> {
         let cond_bool = self.ensure_bool(cond_raw)?;
         self.emit_exit(
             depth,
-            self.exits.index.stmt(stmt),
+            self.exits.index.at(&stmt.path),
             ExitKind::Test,
             stmt.span,
         )?;
@@ -1197,7 +1192,7 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     fn lower_return(&mut self, stmt: &Stmt, expr: &Expr) -> Result<(), String> {
-        let key = self.exits.index.stmt(stmt);
+        let key = self.exits.index.at(&stmt.path);
         self.exits.begin_transfer();
         if let Some(epilogue) = self.epilogue {
             if !matches!(expr.kind, ExprKind::Unit) {
@@ -1320,7 +1315,11 @@ impl<'a> FnLowerCtx<'a> {
         }
         let saved = self.source;
         if stmt.span.line != 0 {
-            self.source = Some(self.mod_ctx.origins.marker(&stmt.span)?);
+            self.source = Some(
+                self.mod_ctx
+                    .origins
+                    .marker(Origin::Statement(self.types.owner, stmt.id), &stmt.span)?,
+            );
             self.emit_line();
         }
         let result = self.lower_stmt_body(stmt);
@@ -1372,7 +1371,7 @@ impl<'a> FnLowerCtx<'a> {
                     binding.drop = Some(self.register_owned(
                         Place::Slot(target_slot),
                         eff_ty,
-                        self.exits.index.stmt(stmt),
+                        self.exits.index.at(&stmt.path),
                         name,
                     )?);
                 }
@@ -1419,7 +1418,7 @@ impl<'a> FnLowerCtx<'a> {
                     (target.header, ExitKind::Continue)
                 };
                 let depth = target.depth;
-                self.emit_exit(depth, self.exits.index.stmt(stmt), kind, stmt.span)?;
+                self.emit_exit(depth, self.exits.index.at(&stmt.path), kind, stmt.span)?;
                 self.terminate(Terminator::Jump {
                     target: destination,
                     args: Vec::new(),

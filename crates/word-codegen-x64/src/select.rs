@@ -1,6 +1,8 @@
 use word_ir::{BlockId, Inst, IrBinOp, IrFunc, IrType, Terminator, ValueId};
 
-use super::{integer, CodegenX64, FrameLayout, Operand, Reg, R11, RAX, RCX, RDX};
+use super::{
+    encode::integer, CodegenX64, Encode, FrameLayout, Integer, Operand, Reg, R11, RAX, RCX, RDX,
+};
 
 #[derive(Clone, Copy)]
 struct Source {

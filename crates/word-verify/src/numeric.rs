@@ -386,7 +386,7 @@ impl<'a> UnitCx<'_, 'a> {
         let Type::Array(elem, _) = target else { return };
         for leaf in leaves {
             if is_numeric_literal(leaf) {
-                let value = self.verify_expr_info(f, leaf, st);
+                let value = self.with_expr(None, |cx| cx.verify_expr_info(f, leaf, st));
                 self.check_flow(f, st, elem, &value, leaf, &leaf.span);
             } else if element(elem).is_some() {
                 self.check_element(f, st, elem, &ExprInfo::with_ty((**elem).clone()), leaf);
@@ -440,8 +440,8 @@ impl<'a> UnitCx<'_, 'a> {
         let mut any_freed = false;
         let mut buf_origins = std::collections::BTreeSet::new();
         let mut held = Vec::new();
-        for v in values {
-            let mut info = self.verify_value(f, v, elem, st);
+        for (i, v) in values.into_iter().enumerate() {
+            let mut info = self.with_child(i, |cx| cx.verify_value(f, v, elem, st));
             if let (Type::Slice(ref se), ExprKind::Str(lit)) = (elem.as_ref(), &v.kind) {
                 if **se == Type::U8 {
                     info.ty = Some(Type::Slice(Box::new(Type::U8)));
@@ -678,8 +678,8 @@ impl<'a> UnitCx<'_, 'a> {
         l: &Expr,
         r: &Expr,
     ) -> ExprInfo {
-        let li = self.verify_expr_info(f, l, st);
-        let ri = self.verify_expr_info(f, r, st);
+        let li = self.with_child(0, |cx| cx.verify_expr_info(f, l, st));
+        let ri = self.with_child(1, |cx| cx.verify_expr_info(f, r, st));
         self.verify_binop_evaluated(f, st, op, expr, (li, l), (ri, r))
     }
 
@@ -936,7 +936,7 @@ impl<'a> UnitCx<'_, 'a> {
         to: &Type,
         expr: &Expr,
     ) -> ExprInfo {
-        let info = self.verify_expr_info(f, inner, st);
+        let info = self.with_child(0, |cx| cx.verify_expr_info(f, inner, st));
         let from = info.ty.clone();
         let from_int = from.as_ref().is_some_and(Type::is_integer);
         let from_float = from.as_ref().is_some_and(Type::is_float);

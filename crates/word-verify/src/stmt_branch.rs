@@ -37,7 +37,13 @@ impl<'a> UnitCx<'_, 'a> {
         } else {
             self.extract_then_conjuncts(cond, st, &mut then_st.path_conds);
         }
-        let then_ret = self.verify_block(f, then_body, &mut then_st, fn_ret_ty);
+        let then_ret = self.verify_block(
+            f,
+            then_body,
+            &mut then_st,
+            fn_ret_ty,
+            &self.facts.path.child(0),
+        );
         if !then_ret {
             self.check_scoped_leaks(f, &then_st, &outer_linear_keys, &stmt.span);
         }
@@ -48,7 +54,13 @@ impl<'a> UnitCx<'_, 'a> {
         if let Some(ref ef) = else_form {
             else_st.assume_guard(ef.clone());
         }
-        let else_ret = self.verify_block(f, else_body, &mut else_st, fn_ret_ty);
+        let else_ret = self.verify_block(
+            f,
+            else_body,
+            &mut else_st,
+            fn_ret_ty,
+            &self.facts.path.child(1),
+        );
         if !else_ret {
             self.check_scoped_leaks(f, &else_st, &outer_linear_keys, &stmt.span);
         }
@@ -330,7 +342,7 @@ impl<'a> UnitCx<'_, 'a> {
                     ..
                 } => (Some(enum_name.clone()), type_args.clone()),
                 ExprKind::Call { .. } => match self
-                    .resolve_call_sig(f, scrutinee)
+                    .signature_at(f, scrutinee, self.facts.expr)
                     .map(|s| s.ret_ty.clone())
                 {
                     Some(Type::Enum(en)) => (Some(en), Vec::new()),
@@ -353,7 +365,7 @@ impl<'a> UnitCx<'_, 'a> {
         let mut surviving_arms: Vec<VerifyState> = Vec::new();
         let mut new_breaks = Vec::new();
 
-        for arm in arms {
+        for (arm_index, arm) in arms.iter().enumerate() {
             let mut arm_st = st.clone();
             for neg in &neg_pats {
                 arm_st.assume_guard(neg.clone());
@@ -387,7 +399,7 @@ impl<'a> UnitCx<'_, 'a> {
                                     .backend_type(
                                         &f.crate_name,
                                         Some(&pty),
-                                        self.facts.payload_ty(arm),
+                                        self.facts.payload_ty(arm_index),
                                     )
                                     .unwrap_or(pty);
                                 self.bind_match_payload(
@@ -515,7 +527,13 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             let guard_count = arm_st.witness_guards.len();
-            let arm_ret = self.verify_block(f, &arm.body, &mut arm_st, fn_ret_ty);
+            let arm_ret = self.verify_block(
+                f,
+                &arm.body,
+                &mut arm_st,
+                fn_ret_ty,
+                &self.facts.path.child(arm_index),
+            );
             narrowed |= arm_ret || arm_st.witness_guards.len() > guard_count;
             st.proven_obligations += arm_st.proven_obligations - st.proven_obligations;
             st.eliminated_bounds_checks +=

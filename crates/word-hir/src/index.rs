@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use crate::{HirExprId, HirStmtId};
 
 use word_ast::ast::{DropDecl, Expr, ExprKind, FnDecl, MatchArm, Span, Stmt, StmtKind, StructDecl};
 
@@ -11,20 +11,27 @@ use crate::ty::HirTy;
 mod try_exit;
 
 pub struct HirNodeIndex<'a> {
-    refinements: Vec<(Subject, &'a Expr)>,
-    exprs: HashMap<usize, &'a HirExpr>,
-    stmts: HashMap<usize, &'a HirStmt>,
+    refinements: Vec<(Subject, &'a Expr, &'a HirExpr)>,
+    exprs: Vec<(&'a Expr, &'a HirExpr)>,
+    stmts: Vec<(&'a Stmt, &'a HirStmt)>,
+}
+
+#[derive(Clone, Copy)]
+enum Context<'a> {
+    Plain,
+    Predicate(Subject, &'a HirTy),
+    Comparison(Subject, &'a HirTy),
+    Bound(Subject, &'a HirTy),
 }
 
 enum Pair<'a> {
-    Expr(&'a Expr, &'a HirExpr),
+    Expr(&'a Expr, &'a HirExpr, Context<'a>),
     Stmt(&'a Stmt, &'a HirStmt),
 }
 
 struct Mirror<'a> {
     index: HirNodeIndex<'a>,
     locals: &'a [crate::HirLocal],
-    specs: HashMap<usize, (Subject, &'a HirTy)>,
     pending: Vec<Pair<'a>>,
 }
 
@@ -33,13 +40,12 @@ impl<'a> Mirror<'a> {
         Self {
             locals,
             index: HirNodeIndex::empty(),
-            specs: HashMap::new(),
             pending: Vec::new(),
         }
     }
 
     fn expr(&mut self, ast: &'a Expr, hir: &'a HirExpr) -> Option<()> {
-        self.pending.push(Pair::Expr(ast, hir));
+        self.pending.push(Pair::Expr(ast, hir, Context::Plain));
         Some(())
     }
 
@@ -50,7 +56,7 @@ impl<'a> Mirror<'a> {
     ) -> Option<()> {
         (ast.len() == hir.len()).then_some(())?;
         self.pending
-            .extend(ast.zip(hir).map(|(a, h)| Pair::Expr(a, h)));
+            .extend(ast.zip(hir).map(|(a, h)| Pair::Expr(a, h, Context::Plain)));
         Some(())
     }
 
@@ -69,33 +75,14 @@ impl<'a> Mirror<'a> {
         subject: Subject,
         ty: &'a HirTy,
     ) -> Option<()> {
-        if let Some(pred) = ast {
-            self.index.refinements.push((subject, pred));
-            for (term, _) in crate::refinement::conjuncts(pred) {
-                let Some(spec) = term.range_spec() else {
-                    continue;
-                };
-                let ExprKind::BinOp(_, lo, hi) = &term.kind else {
-                    return None;
-                };
-                let (ExprKind::BinOp(_, _, left), ExprKind::BinOp(_, right, _)) =
-                    (&lo.kind, &hi.kind)
-                else {
-                    return None;
-                };
-                for mut node in [left.as_ref(), right.as_ref(), spec.lower, spec.upper] {
-                    loop {
-                        self.specs
-                            .insert(std::ptr::from_ref(node) as usize, (subject, ty));
-                        let ExprKind::FieldAccess(base, _) = &node.kind else {
-                            break;
-                        };
-                        node = base;
-                    }
-                }
-            }
+        if let (Some(a), Some(h)) = (ast, hir) {
+            self.index.refinements.push((subject, a, h));
+            self.pending
+                .push(Pair::Expr(a, h, Context::Predicate(subject, ty)));
+            Some(())
+        } else {
+            self.optional(ast, hir)
         }
-        self.optional(ast, hir)
     }
 
     fn block(&mut self, ast: &'a [Stmt], hir: &'a [HirStmt]) -> Option<()> {
@@ -116,24 +103,31 @@ impl<'a> Mirror<'a> {
     }
 
     fn run(mut self) -> Result<HirNodeIndex<'a>, Span> {
+        self.pending.reverse();
         while let Some(pair) = self.pending.pop() {
+            let start = self.pending.len();
             match pair {
-                Pair::Expr(a, h) => {
+                Pair::Expr(a, h, context) => {
                     (a.span == h.span).then_some(()).ok_or(a.span)?;
-                    self.expr_pair(a, h).ok_or(a.span)?;
-                    self.index.exprs.insert(std::ptr::from_ref(a) as usize, h);
+                    self.expr_pair(a, h, context).ok_or(a.span)?;
+                    self.index.exprs.push((a, h));
                 }
                 Pair::Stmt(a, h) => {
                     (a.span == h.span).then_some(()).ok_or(a.span)?;
                     self.stmt_pair(a, h).ok_or(a.span)?;
-                    self.index.stmts.insert(std::ptr::from_ref(a) as usize, h);
+                    self.index.stmts.push((a, h));
                 }
             }
+            self.pending[start..].reverse();
         }
         Ok(self.index)
     }
 
-    fn expr_pair(&mut self, a: &'a Expr, h: &'a HirExpr) -> Option<()> {
+    fn expr_pair(&mut self, a: &'a Expr, h: &'a HirExpr, context: Context<'a>) -> Option<()> {
+        let bound = match context {
+            Context::Bound(subject, ty) => Some((subject, ty)),
+            _ => None,
+        };
         use ExprKind as A;
         use HirExprKind as H;
         let same = |ok: bool| ok.then_some(());
@@ -144,7 +138,7 @@ impl<'a> Mirror<'a> {
                 same(c.origin == plan.origin && plan.signature.inputs.len() == c.params.len())?;
                 match (&c.body, body) {
                     (ClosureBody::Expr(a), HirClosureBody::Expr(h)) => {
-                        self.pending.push(Pair::Expr(a, h));
+                        self.pending.push(Pair::Expr(a, h, Context::Plain));
                         Some(())
                     }
                     (ClosureBody::Block(a), HirClosureBody::Block(h)) => self.block(a, h),
@@ -185,11 +179,11 @@ impl<'a> Mirror<'a> {
             }
             (A::Int(x), H::Int(y)) => same(x == y),
             (A::SpecInt(x), H::SpecInt(y)) => {
-                let (_, ty) = *self.specs.get(&(std::ptr::from_ref(a) as usize))?;
+                let (_, ty) = bound?;
                 same(x == y && ty == &h.ty)
             }
             (A::RefSubject(site), H::RefSubject(actual)) => {
-                let (expected, ty) = *self.specs.get(&(std::ptr::from_ref(a) as usize))?;
+                let (expected, ty) = bound?;
                 same(
                     *actual == expected
                         && ty == &h.ty
@@ -214,7 +208,7 @@ impl<'a> Mirror<'a> {
                     res: crate::HirVarRef::Const(_),
                 },
             ) => same(
-                self.specs.contains_key(&(std::ptr::from_ref(a) as usize))
+                bound.is_some()
                     && type_args.is_empty()
                     && *name == format!("{enum_name}::{variant}"),
             ),
@@ -224,7 +218,7 @@ impl<'a> Mirror<'a> {
             (A::Unit, H::Unit) => Some(()),
             (A::Var(x), H::Var { name, res }) => {
                 same(x == name)?;
-                if let Some(&(subject, _)) = self.specs.get(&(std::ptr::from_ref(a) as usize)) {
+                if let Some((subject, _)) = bound {
                     match res {
                         crate::HirVarRef::Local(id) => {
                             if let Subject::Param(before) | Subject::Binding(before) = subject {
@@ -247,13 +241,31 @@ impl<'a> Mirror<'a> {
             }
             (A::BinOp(x, l, r), H::BinOp(y, hl, hr)) => {
                 same(x == y)?;
-                self.expr(l, hl)?;
-                self.expr(r, hr)
+                let next = match context {
+                    Context::Predicate(subject, ty) if a.range_spec().is_some() => {
+                        Context::Comparison(subject, ty)
+                    }
+                    Context::Predicate(..) if *x == word_ast::BinOp::And => context,
+                    Context::Comparison(subject, ty) => Context::Bound(subject, ty),
+                    _ => Context::Plain,
+                };
+                self.pending.push(Pair::Expr(l, hl, next));
+                self.pending.push(Pair::Expr(r, hr, next));
+                Some(())
             }
             (A::Cast(v, _), H::Cast(w, _)) | (A::Try(v), H::Try(w)) => self.expr(v, w),
             (A::FieldAccess(v, x), H::FieldAccess(w, y)) => {
                 same(x == y)?;
-                self.expr(v, w)
+                self.pending.push(Pair::Expr(
+                    v,
+                    w,
+                    if bound.is_some() {
+                        context
+                    } else {
+                        Context::Plain
+                    },
+                ));
+                Some(())
             }
             (A::Index(b, i), H::ElemLoad { container, index }) => {
                 self.expr(b, container)?;
@@ -618,8 +630,8 @@ impl<'a> HirNodeIndex<'a> {
     pub fn empty() -> Self {
         Self {
             refinements: Vec::new(),
-            exprs: HashMap::new(),
-            stmts: HashMap::new(),
+            exprs: Vec::new(),
+            stmts: Vec::new(),
         }
     }
 
@@ -657,16 +669,20 @@ impl<'a> HirNodeIndex<'a> {
         Ok(())
     }
 
-    pub fn expr(&self, e: &Expr) -> Option<&'a HirExpr> {
-        self.exprs.get(&(std::ptr::from_ref(e) as usize)).copied()
+    pub fn expr(&self, id: HirExprId) -> Option<&'a HirExpr> {
+        self.exprs.get(id.0).map(|pair| pair.1)
     }
 
-    pub fn stmt(&self, s: &Stmt) -> Option<&'a HirStmt> {
-        self.stmts.get(&(std::ptr::from_ref(s) as usize)).copied()
+    pub fn stmt(&self, id: HirStmtId) -> Option<&'a HirStmt> {
+        self.stmts.get(id.0).map(|pair| pair.1)
     }
 
-    pub fn expr_ty(&self, e: &Expr) -> Option<&'a HirTy> {
-        self.expr(e).map(|h| &h.ty)
+    pub fn expressions(&self) -> impl DoubleEndedIterator<Item = (&'a Expr, &'a HirExpr)> + '_ {
+        self.exprs.iter().copied()
+    }
+
+    pub fn statements(&self) -> impl Iterator<Item = (&'a Stmt, &'a HirStmt)> + '_ {
+        self.stmts.iter().copied()
     }
 }
 
@@ -911,8 +927,8 @@ impl HirNodeIndex<'_> {
         use crate::HirCallTarget;
         let entry = hir.defs.get(def);
         let (owner, name) = (&entry.crate_name, &entry.name);
-        for &(subject, pred) in &self.refinements {
-            if !hir.refinements.matches(def, subject, pred, Some(self)) {
+        for &(subject, pred, typed) in &self.refinements {
+            if !hir.refinements.matches(def, subject, pred, Some(typed)) {
                 return Err(mismatch(owner, name, pred.span));
             }
         }
@@ -934,7 +950,7 @@ impl HirNodeIndex<'_> {
                 .filter_map(|a| a.binding.as_ref())
                 .all(|(n, id, ty)| has_local(locals, *id, n) && valid(hir, ty))
         };
-        for e in self.exprs.values() {
+        for &(_, e) in &self.exprs {
             let ok = match &e.kind {
                 HirExprKind::Try(_) if !program.has_generics() => {
                     return Err(HirError {
@@ -961,7 +977,7 @@ impl HirNodeIndex<'_> {
                 return Err(mismatch(owner, name, e.span));
             }
         }
-        for s in self.stmts.values() {
+        for &(_, s) in &self.stmts {
             if let HirStmtKind::Let {
                 ty,
                 local,

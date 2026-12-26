@@ -87,7 +87,7 @@ struct Context<'a> {
 struct Check<'s, 'a> {
     cx: &'s mut Context<'a>,
     owner: &'a FnDecl,
-    plans: HashMap<Span, &'s ClosurePlan>,
+    plans: std::vec::IntoIter<&'s ClosurePlan>,
     effects: Effects,
     exits: Vec<Flow>,
     breaks: Vec<Flow>,
@@ -133,12 +133,12 @@ pub fn checked_closure_plan_with_policy(
             .get(&fn_canonical_key(decl))
             .map(|sources| visible_effects(policy, caller, sources))
     })?;
-    let mut plans = HashMap::<&str, HashMap<Span, &ClosurePlan>>::new();
+    let mut plans = HashMap::<&str, Vec<&ClosurePlan>>::new();
     for plan in elaboration.closures.values() {
         plans
             .entry(&plan.key.owner_template)
             .or_default()
-            .insert(plan.origin, plan);
+            .push(plan);
     }
     let mut cx = Context {
         policy,
@@ -159,7 +159,8 @@ pub fn checked_closure_plan_with_policy(
             owner: f,
             plans: plans
                 .remove(fn_canonical_key(f).as_str())
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into_iter(),
             effects: Effects::new(),
             exits: Vec::new(),
             breaks: Vec::new(),
@@ -260,7 +261,7 @@ impl Check<'_, '_> {
     }
 
     fn closure(&mut self, state: &mut Flow, closure: &ClosureExpr) -> Result<Callback, String> {
-        let Some(&plan) = self.plans.get(&closure.origin) else {
+        let Some(plan) = self.plans.next() else {
             return Err(error(
                 closure.origin,
                 "E_CLOSURE_INFER: missing typed closure plan",
@@ -427,15 +428,19 @@ impl Check<'_, '_> {
                 if let Some(path) = word_own::place_path(e) {
                     state.place(&path[0], &path[1..], false, e.span)?;
                     let mut base = e;
+                    let mut indices = Vec::new();
                     loop {
                         match &base.kind {
                             ExprKind::Index(b, index) => {
-                                self.expr(state, index)?;
+                                indices.push(index);
                                 base = b;
                             }
                             ExprKind::FieldAccess(b, _) => base = b,
                             _ => break,
                         }
+                    }
+                    for index in indices.into_iter().rev() {
+                        self.expr(state, index)?;
                     }
                     return Ok(());
                 }

@@ -165,3 +165,40 @@ fn stmt_children<'a>(s: &'a HirStmt, out: &mut Vec<Node<'a>>) {
         | HirStmtKind::Consume { .. } => {}
     }
 }
+
+fn proof_expressions<'a>(mut pending: Vec<Node<'a>>, mut visit: impl FnMut(&'a HirExpr)) {
+    while let Some(node) = pending.pop() {
+        match node {
+            Node::Expr(e) => {
+                visit(e);
+                if !matches!(e.kind, HirExprKind::Closure { .. }) {
+                    expr_children(e, &mut pending);
+                }
+            }
+            Node::Stmt(s) => stmt_children(s, &mut pending),
+        }
+    }
+}
+
+impl crate::HirFn {
+    pub fn visit_proof_expressions(&self, visit: impl FnMut(&HirExpr)) {
+        let roots = self
+            .params
+            .iter()
+            .filter_map(|p| p.refinement.as_ref())
+            .chain(&self.requires)
+            .chain(&self.ensures)
+            .chain(&self.decreases)
+            .chain(&self.ret_refinement)
+            .map(Node::Expr)
+            .chain(self.body.iter().map(Node::Stmt))
+            .collect();
+        proof_expressions(roots, visit);
+    }
+}
+
+impl crate::HirDrop {
+    pub fn visit_proof_expressions(&self, visit: impl FnMut(&HirExpr)) {
+        proof_expressions(self.body.iter().map(Node::Stmt).collect(), visit);
+    }
+}

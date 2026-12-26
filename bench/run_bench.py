@@ -21,6 +21,7 @@ INPUTS = {
     "bsearch": (1048576, 12345, 1500000),
     "collections": (200000, 16),
     "hash_churn": (200000, 4),
+    "array_count": (1048579, 1973, 128),
 }
 WORKLOADS = {
     "string": (20000,),
@@ -33,12 +34,13 @@ EXPECTED = {
     "bsearch": "311071555929346233",
     "collections": "-3404350292748359104",
     "hash_churn": "-4012820092227209216",
+    "array_count": "67289811",
     "string": "4923160853789835784",
     "json": "8134553253588636928",
     "sort": "-9079003691396700448",
     "network": "6877379733507418112",
 }
-KERNELS = tuple(INPUTS)
+KERNELS = ("sum", "bsearch", "collections", "hash_churn")
 DEFAULT_VARIANTS = ("word-fast", "word", "cc-O0", "cc-O2")
 SPREAD_LIMIT = 0.20
 
@@ -102,7 +104,7 @@ def input_graph(ir, kernel, expected):
 
 
 def word_source(kernel):
-    return BENCH / ("workloads" if kernel in WORKLOADS else "kernels") / f"{kernel}.word"
+    return BENCH / ("kernels" if kernel in KERNELS else "workloads") / f"{kernel}.word"
 
 
 def check_inputs(wordc, kernel):
@@ -125,7 +127,6 @@ def check_inputs(wordc, kernel):
 def build(wordc, blood, variants, out, baseline=None, kernels=KERNELS):
     binaries = {}
     build_times = {}
-    blood_dir = BENCH / "kernels" / "blood"
     if baseline:
         (out / "old").mkdir()
     for kernel in kernels:
@@ -142,10 +143,10 @@ def build(wordc, blood, variants, out, baseline=None, kernels=KERNELS):
                        "--no-cache", f"--std={ROOT / 'std' / 'word-std'}", "-o", binary]
             elif variant in ("blood-release", "blood-dev"):
                 cmd = [*blood, "build", "--" + variant[6:], f"bench_kernels.{kernel}.main", "-o", binary]
-                cwd = blood_dir
+                cwd = word_source(kernel).parent / "blood"
             else:
                 flags = ["-O2", "-DWORD_BENCH_COMPACT_MAP"] if variant == "cc-compact-O2" else [variant[2:]]
-                cmd = ["cc", *flags, "-Wall", "-Wextra", "-Werror", BENCH / "kernels" / f"{kernel}.c", "-o", binary]
+                cmd = ["cc", *flags, "-Wall", "-Wextra", "-Werror", word_source(kernel).with_suffix(".c"), "-o", binary]
             t0 = time.perf_counter()
             capture(cmd, cwd=cwd)
             build_times[f"{kernel}-{variant}"] = time.perf_counter() - t0
@@ -236,10 +237,14 @@ def main():
     parser.add_argument("--blood", help="prebuilt blood compiler path")
     parser.add_argument("--include-blood", action="store_true", help="include blood-release variant")
     parser.add_argument("--check-inputs", action="store_true", help="check optimized WORD input dependencies without timing")
-    parser.add_argument("--workloads", action="store_true", help="run WORD string, JSON, sort and TCP loopback workloads")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--workloads", action="store_true", help="run WORD string, JSON, sort and TCP loopback workloads")
+    selection.add_argument("--array-count", action="store_true", help="include the signed i32 count benchmark alongside the four kernels")
     parser.add_argument("--variants", help="comma-separated builds, including cc-compact-O2 for the compact collections map")
     args = parser.parse_args()
     selected = tuple(WORKLOADS) if args.workloads else KERNELS
+    if args.array_count:
+        selected = tuple(INPUTS)
     if args.check_inputs:
         wordc = find_wordc(args.wordc)
         for kernel in selected:

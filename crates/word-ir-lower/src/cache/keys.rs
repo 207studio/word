@@ -1,3 +1,4 @@
+use crate::nodes::{Expr, ExprKind, Origin, Stmt, StmtKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use word_ast::*;
@@ -11,7 +12,7 @@ use crate::hir_types::BodyTypes;
 struct Input {
     bytes: Vec<u8>,
     calls: BTreeSet<String>,
-    spans: Vec<*const Span>,
+    spans: Vec<Origin>,
     locations: Vec<Span>,
     edges: BTreeMap<NodeKey, Span>,
     unsupported: bool,
@@ -96,8 +97,8 @@ impl Input {
         self.ty(ret);
     }
 
-    fn span(&mut self, span: &Span) {
-        self.spans.push(span);
+    fn span(&mut self, origin: Origin, span: &Span) {
+        self.spans.push(origin);
         self.locations.push(*span);
     }
 
@@ -151,7 +152,7 @@ impl Input {
                 args,
                 type_args,
             } => {
-                self.span(&e.span);
+                self.span(Origin::Expression(e.owner, e.id), &e.span);
                 self.calls.insert(callee.clone());
                 if let Some(types) = types {
                     match types.target(e) {
@@ -257,8 +258,8 @@ impl Input {
         use StmtKind::*;
         self.len(body.len());
         for stmt in body {
-            self.span(&stmt.span);
-            self.edges.insert(index.stmt(stmt), stmt.span);
+            self.span(Origin::Statement(types.owner, stmt.id), &stmt.span);
+            self.edges.insert(index.at(&stmt.path), stmt.span);
             if types.proof_stmt(stmt) {
                 self.bytes.push(0);
                 continue;
@@ -361,7 +362,7 @@ impl Input {
                     self.len(arms.len());
                     let hir = types.arms(stmt).ok();
                     for (i, arm) in arms.iter().enumerate() {
-                        self.edges.insert(index.arm(arm), scrutinee.span);
+                        self.edges.insert(index.at(&arm.path), scrutinee.span);
                         let binding = hir.and_then(|a| a.get(i)).and_then(|a| types.binding(a));
                         self.bytes.push(binding.is_some() as u8);
                         if let Some((name, ty)) = binding {
@@ -444,7 +445,13 @@ impl Input {
 }
 
 impl Session<'_> {
-    pub(crate) fn prepare(&mut self, program: &Program, consts: &ConstEnv, origins: &mut Origins) {
+    pub(crate) fn prepare(
+        &mut self,
+        program: &Program,
+        consts: &ConstEnv,
+        origins: &mut Origins,
+        types: &BodyTypes,
+    ) {
         let Some(cache) = self.cache else { return };
         for f in &program.functions {
             let mut s = Input::default();
@@ -499,7 +506,7 @@ impl Session<'_> {
                 input.ty(ty);
             }
             input.len(s.defaults.len());
-            for value in &s.defaults {
+            for value in types.defaults(&s.name).expect("validated struct") {
                 input.optional(value.as_ref(), None);
             }
             input.markers(origins, format!("default:{}", s.name));
@@ -554,7 +561,7 @@ impl Session<'_> {
     ) {
         let Some(cache) = self.cache else { return };
         let mut input = Input::default();
-        input.span(decl.0);
+        input.span(Origin::Declaration(types.owner), decl.0);
         input.edges.insert(exits.0.root(), *decl.0);
         input.block(decl.1, types, exits.0);
         input.plan(exits.1, &exits.0.root());

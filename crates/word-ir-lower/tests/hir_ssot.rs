@@ -314,3 +314,36 @@ fn builtin_calls_without_a_result_type_stop_before_lowering() {
         );
     }
 }
+
+#[test]
+fn identical_call_occurrences_use_independent_targets_after_cloning() {
+    let mut program =
+        mono("fn one()->i64 {ret 1} fn two()->i64 {ret 2} fn main()->i64 {ret one()+one()}");
+    let StmtKind::Return(sum) = &mut program.functions[2].body[0].kind else {
+        panic!()
+    };
+    let ExprKind::BinOp(_, left, right) = &mut sum.kind else {
+        panic!()
+    };
+    *right = left.clone();
+    let original = build_hir(&program);
+    let cloned = program.clone();
+    assert_eq!(
+        text(&original, &cloned).unwrap(),
+        text(&original, &program).unwrap()
+    );
+    for i in 0..2 {
+        let mut hir = original.clone();
+        let HirStmtKind::Return(sum) = &mut hir.fns[2].body[0].kind else {
+            panic!()
+        };
+        let HirExprKind::BinOp(_, left, right) = &mut sum.kind else {
+            panic!()
+        };
+        let HirExprKind::Call { target, .. } = &mut [left, right][i].kind else {
+            panic!()
+        };
+        *target = HirCallTarget::Direct(original.fns[1].def_id, Vec::new());
+        assert!(text(&hir, &cloned).is_err());
+    }
+}

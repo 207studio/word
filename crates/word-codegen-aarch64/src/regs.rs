@@ -1,5 +1,7 @@
 use crate::*;
-use word_ir::regalloc::{allocate_with_temporaries, Allocation, CopyOp, Location::*};
+use word_ir::regalloc::{
+    allocate_with_call_scratch, allocate_with_temporaries, Allocation, CopyOp, Location::*,
+};
 
 const GPRS: &[u8] = &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
 const TEMP_GPRS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 17];
@@ -192,7 +194,7 @@ impl FnLayout {
         let frameless =
             leaf.as_ref().is_some_and(|a| a.used_gprs.is_empty()) && func.slots.is_empty();
         let mut allocation = leaf.unwrap_or_else(|| {
-            allocate_with_temporaries(func, GPRS, FPRS, TEMP_GPRS, is_immediate)
+            allocate_with_call_scratch(func, GPRS, FPRS, TEMP_GPRS, &[], &[16, 17], is_immediate)
         });
         let mut fused = fusions(func, &allocation);
         let exits = select::plan(func, &allocation, &fused);

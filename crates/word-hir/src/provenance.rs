@@ -7,6 +7,9 @@ const MAX_PATH_DEPTH: usize = 16;
 const MAX_ATOMS: usize = 256;
 const MAX_KEYS: usize = 256;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct AllocationSiteId(pub usize);
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Atom {
     Param {
@@ -17,7 +20,7 @@ pub(crate) enum Atom {
     },
     Memory(usize),
     Site {
-        id: usize,
+        id: AllocationSiteId,
         exact: bool,
     },
     Saturated,

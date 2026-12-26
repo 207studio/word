@@ -58,7 +58,7 @@ impl<'a> UnitCx<'_, 'a> {
                 };
                 let pty = self.resolve_type(&sub_pty, &f.name, &f.crate_name, &expr.span);
                 if let Some(pexpr) = payload {
-                    let mut pinfo = self.verify_value(f, pexpr, &pty, st);
+                    let mut pinfo = self.with_child(0, |cx| cx.verify_value(f, pexpr, &pty, st));
                     if let (Type::Slice(ref elem), ExprKind::Str(lit)) = (&pty, &pexpr.kind) {
                         if **elem == Type::U8 {
                             pinfo.ty = Some(Type::Slice(Box::new(Type::U8)));
@@ -218,7 +218,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             } else {
                 if let Some(pexpr) = payload {
-                    let _ = self.verify_expr_info(f, pexpr, st);
+                    let _ = self.with_child(0, |cx| cx.verify_expr_info(f, pexpr, st));
                     self.emit_fn_diag(
                         f,
                         "E_TYPE_MISMATCH",
@@ -238,7 +238,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         if let Some(pexpr) = payload {
-            let _ = self.verify_expr_info(f, pexpr, st);
+            let _ = self.with_child(0, |cx| cx.verify_expr_info(f, pexpr, st));
         }
         self.emit_fn_diag(
             f,
@@ -262,9 +262,9 @@ impl<'a> UnitCx<'_, 'a> {
         type_args: &[Type],
     ) -> ExprInfo {
         if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
-            let mut provided_map: HashMap<&str, &Expr> = HashMap::new();
-            for (fname, fexpr) in fields {
-                if provided_map.insert(fname.as_str(), fexpr).is_some() {
+            let mut provided_map: HashMap<&str, (usize, &Expr)> = HashMap::new();
+            for (i, (fname, fexpr)) in fields.iter().enumerate() {
+                if provided_map.insert(fname.as_str(), (i, fexpr)).is_some() {
                     self.emit_fn_diag(
                         f,
                         "E_STRUCT_FIELDS",
@@ -298,8 +298,8 @@ impl<'a> UnitCx<'_, 'a> {
             let infer_tuple = type_args.is_empty() && tuple_arity(sname) == Some(decl_fields.len());
             let mut inferred_map: HashMap<String, Type> = HashMap::new();
             for (dfname, dfty, default_opt) in &decl_fields {
-                let finfo_opt = if let Some(&fexpr) = provided_map.get(dfname.as_str()) {
-                    let mut finfo = self.verify_value(f, fexpr, dfty, st);
+                let finfo_opt = if let Some(&(i, fexpr)) = provided_map.get(dfname.as_str()) {
+                    let mut finfo = self.with_child(i, |cx| cx.verify_value(f, fexpr, dfty, st));
                     if let (Type::Slice(ref elem), ExprKind::Str(lit)) = (dfty, &fexpr.kind) {
                         if **elem == Type::U8 {
                             finfo.ty = Some(Type::Slice(Box::new(Type::U8)));
@@ -358,7 +358,7 @@ impl<'a> UnitCx<'_, 'a> {
                     };
                     let source = provided_map
                         .get(dfname.as_str())
-                        .copied()
+                        .map(|(_, e)| *e)
                         .or(default_opt.as_ref());
                     if let Some(range) = self.field_range(&f.crate_name, sname, dfname) {
                         let at = source.map_or(&expr.span, |e| &e.span);
@@ -500,8 +500,8 @@ impl<'a> UnitCx<'_, 'a> {
                 ..ExprInfo::none()
             }
         } else {
-            for (_, fe) in fields {
-                let _ = self.verify_expr_info(f, fe, st);
+            for (i, (_, fe)) in fields.iter().enumerate() {
+                let _ = self.with_child(i, |cx| cx.verify_expr_info(f, fe, st));
             }
             self.emit_fn_diag(
                 f,
@@ -528,8 +528,8 @@ impl<'a> UnitCx<'_, 'a> {
         let mut any_stack = false;
         let mut any_freed = false;
         let mut buf_origins = BTreeSet::new();
-        for el in elems {
-            let mut info = self.verify_expr_info(f, el, st);
+        for (i, el) in elems.iter().enumerate() {
+            let mut info = self.with_child(i, |cx| cx.verify_expr_info(f, el, st));
             if let ExprKind::Str(lit) = &el.kind {
                 info.ty = Some(Type::Slice(Box::new(Type::U8)));
                 info.slice_len = Some(LinExpr::constant(lit.len() as i128));
@@ -583,7 +583,7 @@ impl<'a> UnitCx<'_, 'a> {
         val: &Expr,
         n: usize,
     ) -> ExprInfo {
-        let mut val_info = self.verify_expr_info(f, val, st);
+        let mut val_info = self.with_child(0, |cx| cx.verify_expr_info(f, val, st));
         if let ExprKind::Str(lit) = &val.kind {
             val_info.ty = Some(Type::Slice(Box::new(Type::U8)));
             val_info.slice_len = Some(LinExpr::constant(lit.len() as i128));
@@ -613,7 +613,7 @@ impl<'a> UnitCx<'_, 'a> {
         val: &Expr,
         const_name: &str,
     ) -> ExprInfo {
-        let mut val_info = self.verify_expr_info(f, val, st);
+        let mut val_info = self.with_child(0, |cx| cx.verify_expr_info(f, val, st));
         if let ExprKind::Str(lit) = &val.kind {
             val_info.ty = Some(Type::Slice(Box::new(Type::U8)));
             val_info.slice_len = Some(LinExpr::constant(lit.len() as i128));

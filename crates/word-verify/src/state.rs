@@ -44,6 +44,7 @@ pub(crate) use word_verify_logic::prove::single_var;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ExprInfo {
+    pub(crate) hir_ty: Option<word_hir::HirTy>,
     pub(crate) lin: Option<LinExpr>,
     pub(crate) alloc_bytes: Option<LinExpr>,
     pub(crate) ty: Option<Type>,
@@ -69,6 +70,7 @@ impl ExprInfo {
     pub(crate) fn none() -> Self {
         Self {
             lin: None,
+            hir_ty: None,
             alloc_bytes: None,
             ty: None,
             slice_len: None,
@@ -87,6 +89,7 @@ impl ExprInfo {
     pub(crate) fn with_lin(lin: LinExpr, ty: Type) -> Self {
         Self {
             lin: Some(lin),
+            hir_ty: None,
             alloc_bytes: None,
             ty: Some(ty),
             slice_len: None,
@@ -105,6 +108,7 @@ impl ExprInfo {
     pub(crate) fn with_ty(ty: Type) -> Self {
         Self {
             lin: None,
+            hir_ty: None,
             alloc_bytes: None,
             ty: Some(ty),
             slice_len: None,

@@ -8,6 +8,7 @@ mod lower_drop;
 mod lower_ext;
 mod lower_float;
 mod lower_stmt;
+mod nodes;
 
 pub use lower::{lower_hir_program, lower_program, LowerOptions};
 

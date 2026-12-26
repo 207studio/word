@@ -1,6 +1,9 @@
 use word_ir::{Inst, IrFunc, IrModule, IrParam, IrRetTy, IrType, ValueId};
 
-use super::{CodegenX64, FrameLayout, Operand, Reg, ABI_ARG_REGS, RAX, XMM0};
+use super::{
+    Alu, CodegenX64, Encode, FrameLayout, Integer, Operand, Reg, Scalar, ABI_ARG_REGS, RAX, RSP,
+    XMM0,
+};
 
 const XMM_ARG_COUNT: u8 = 8;
 
@@ -100,7 +103,7 @@ impl CodegenX64 {
         let (locs, stack_count) = assign_locs(tys);
         let pad_bytes = (stack_count % 2) * 8;
         if pad_bytes > 0 {
-            self.emit(&[0x48, 0x83, 0xec, pad_bytes as u8]);
+            self.emit_alu(Alu::Sub, RSP, Operand::Imm(pad_bytes as i32));
         }
         for (&arg, loc) in args.iter().zip(&locs).rev() {
             if matches!(loc, Loc::Stack(_)) {
@@ -112,7 +115,7 @@ impl CodegenX64 {
                     }
                     Operand::Stack(disp) => {
                         self.emit(&[0xff]);
-                        self.emit_rbp_operand(6, disp);
+                        self.emit_address(6, super::RBP, None, disp);
                     }
                     Operand::Imm(v) if i8::try_from(v).is_ok() => self.emit(&[0x6a, v as u8]),
                     Operand::Imm(v) => {
@@ -137,12 +140,7 @@ impl CodegenX64 {
         if bytes == 0 {
             return;
         }
-        if bytes <= 127 {
-            self.emit(&[0x48, 0x83, 0xc4, bytes as u8]);
-        } else {
-            self.emit(&[0x48, 0x81, 0xc4]);
-            self.emit_u32(bytes);
-        }
+        self.emit_alu(Alu::Add, RSP, Operand::Imm(bytes as i32));
     }
 
     pub(super) fn emit_call(
@@ -205,9 +203,8 @@ impl CodegenX64 {
                     ));
                 }
                 let cleanup = self.emit_arg_setup(frame, args, arg_tys)?;
-                self.emit(&[0xe8]);
-                self.extern_fixups.push((self.code.len(), name.clone()));
-                self.emit_i32(0);
+                let pos = self.emit_call_rel32();
+                self.extern_fixups.push((pos, name.clone()));
                 self.emit_arg_cleanup(cleanup);
                 if let Some(d) = dst {
                     let dst = frame.value(*d)?;

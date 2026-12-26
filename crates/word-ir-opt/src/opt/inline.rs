@@ -343,7 +343,7 @@ impl Body {
     }
 }
 
-fn remap_defs(inst: &mut Inst, remap: impl Fn(&mut ValueId)) {
+pub(super) fn remap_defs(inst: &mut Inst, mut remap: impl FnMut(&mut ValueId)) {
     match inst {
         Inst::ConstInt { dst, .. }
         | Inst::StrPtr { dst, .. }

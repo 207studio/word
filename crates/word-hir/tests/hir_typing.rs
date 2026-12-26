@@ -784,13 +784,10 @@ fn the_node_index_rejects_foreign_trees() {
         .unwrap();
     assert_eq!(error.code, "E_HIR_MIRROR");
     let index = HirNodeIndex::for_fn(&one.functions[0], &hir.fns[0]).unwrap();
-    let StmtKind::Return(foreign) = &two.functions[0].body[1].kind else {
-        panic!()
-    };
-    assert!(index.expr(foreign).is_none());
-    assert!(index.stmt(&two.functions[0].body[1]).is_none());
+    assert!(index.expr(word_hir::HirExprId(1)).is_none());
+    assert!(index.stmt(word_hir::HirStmtId(1)).is_none());
     assert_eq!(
-        index.stmt(&one.functions[0].body[0]).map(|s| s.span),
+        index.stmt(word_hir::HirStmtId(0)).map(|s| s.span),
         Some(one.functions[0].body[0].span)
     );
 }
@@ -911,4 +908,30 @@ fn tuple_locals_infer_field_types_before_and_after_specialization() {
             }
         ));
     }
+}
+
+#[test]
+fn lexical_ids_survive_clones_with_identical_statement_and_expression_spans() {
+    let mut program = parse("fn f(x:i64) -> i64 {if true {let y=x;} else {let y=x;} ret x}");
+    let StmtKind::If {
+        then_body,
+        else_body,
+        ..
+    } = &mut program.functions[0].body[0].kind
+    else {
+        panic!()
+    };
+    *else_body = then_body.clone();
+    let hir = build_hir(&program);
+    let cloned = program.clone();
+    let index = HirNodeIndex::for_fn(&cloned.functions[0], &hir.fns[0]).unwrap();
+    let local = |i| match &index.stmt(word_hir::HirStmtId(i)).unwrap().kind {
+        HirStmtKind::Let { local, .. } => *local,
+        _ => panic!(),
+    };
+    assert_ne!(local(1), local(2));
+    assert_eq!(
+        index.expr(word_hir::HirExprId(1)).unwrap().span,
+        index.expr(word_hir::HirExprId(2)).unwrap().span
+    );
 }

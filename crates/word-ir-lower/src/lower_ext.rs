@@ -1,10 +1,11 @@
+use crate::nodes::{flatten_field_access, Expr, ExprKind, Stmt, StmtKind};
 use word_ast::ast::*;
 use word_hir::DefId;
 
 use word_ir::ir::{
     FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, Terminator, ValueId,
 };
-use word_ir::layout::{flatten_field_access, ir_type_of, mem_width_of, TypeLayouts};
+use word_ir::layout::{ir_type_of, mem_width_of, TypeLayouts};
 
 use crate::hir_types::BodyTypes;
 use crate::lower::{ir_ret_ty, FnLowerCtx, Helper, ModuleLowerCtx, Place};
@@ -237,11 +238,11 @@ fn check_expr(
             "lower: E_PROOF_ESCAPE: proof call used as a runtime value at {}:{}",
             expr.span.line, expr.span.col
         )),
-        ExprKind::Closure(_) => Err(format!(
+        ExprKind::Closure => Err(format!(
             "lower: unelaborated closure at {}:{}",
             expr.span.line, expr.span.col
         )),
-        ExprKind::Try(_) => Err(format!(
+        ExprKind::Try => Err(format!(
             "lower: E_UNEXPANDED_TRY: unexpanded '?' at {}:{}",
             expr.span.line, expr.span.col
         )),

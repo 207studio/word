@@ -361,15 +361,16 @@ fn residual_moves_payload_and_unwinds_only_living_owners() {
     let StmtKind::LetMatch { arms, .. } = &f.body[2].kind else {
         panic!()
     };
-    let err = &arms[0];
-    let early = &report.exits[&(index.stmt(&err.body[0]), ExitKind::Return)];
-    assert_eq!(early.transfer, [index.arm(err)]);
+    assert_eq!(arms[0].body.len(), 1);
+    let err = HirPath::default().child(2).child(0);
+    let early = &report.exits[&(index.at(&err.child(0)), ExitKind::Return)];
+    assert_eq!(early.transfer, [index.at(&err)]);
     assert_eq!(
         early.live_flags,
         [
-            index.arm(err),
-            index.stmt(&f.body[1]),
-            index.stmt(&f.body[0]),
+            index.at(&err),
+            index.at(&HirPath::default().child(1)),
+            index.at(&HirPath::default().child(0)),
             index.param(2),
             index.param(1)
         ]
@@ -383,8 +384,8 @@ fn residual_moves_payload_and_unwinds_only_living_owners() {
         ["arg", "local", "a"]
     );
     assert_eq!(early.writebacks, ["out", "n"]);
-    let success = &report.exits[&(index.stmt(&f.body[4]), ExitKind::Return)];
-    assert_eq!(success.transfer, [index.stmt(&f.body[0])]);
+    let success = &report.exits[&(index.at(&HirPath::default().child(4)), ExitKind::Return)];
+    assert_eq!(success.transfer, [index.at(&HirPath::default().child(0))]);
     assert_eq!(success.cleanup_lifo.len(), 1);
     assert_eq!(success.cleanup_lifo[0].binding, index.param(1));
     assert_eq!(success.writebacks, early.writebacks);
@@ -406,27 +407,44 @@ fn prefix_temporaries_end_before_body_and_break() {
     };
     *test_prefix = prefix;
     let f = program.functions.last().unwrap();
-    let StmtKind::While {
-        test_prefix, body, ..
-    } = &f.body[0].kind
-    else {
+    let StmtKind::While { test_prefix, .. } = &f.body[0].kind else {
         panic!()
     };
-    let StmtKind::If { then_body, .. } = &test_prefix[1].kind else {
+    let StmtKind::If { .. } = &test_prefix[1].kind else {
         panic!()
     };
     let report = analyze(&TypeTable::new(&program), f, None);
     expect(&report, &[], &["Buf", "Buf", "Buf", "Buf", "Buf"]);
     let index = ExitIndex::new(f);
-    let early = &report.exits[&(index.stmt(&then_body[0]), ExitKind::Return)];
-    let test = &report.exits[&(index.stmt(&f.body[0]), ExitKind::Test)];
-    let leave = &report.exits[&(index.stmt(&body[1]), ExitKind::Break)];
+    let early = &report.exits[&(
+        index.at(&HirPath::default()
+            .child(0)
+            .child(0)
+            .child(1)
+            .child(0)
+            .child(0)),
+        ExitKind::Return,
+    )];
+    let test = &report.exits[&(index.at(&HirPath::default().child(0)), ExitKind::Test)];
+    let leave = &report.exits[&(
+        index.at(&HirPath::default().child(0).child(1).child(1)),
+        ExitKind::Break,
+    )];
     assert_eq!(
         early.live_flags,
-        [index.stmt(&test_prefix[0]), index.param(0)]
+        [
+            index.at(&HirPath::default().child(0).child(0).child(0)),
+            index.param(0)
+        ]
     );
-    assert_eq!(test.live_flags, [index.stmt(&test_prefix[0])]);
-    assert_eq!(leave.live_flags, [index.stmt(&body[0])]);
+    assert_eq!(
+        test.live_flags,
+        [index.at(&HirPath::default().child(0).child(0).child(0))]
+    );
+    assert_eq!(
+        leave.live_flags,
+        [index.at(&HirPath::default().child(0).child(1).child(0))]
+    );
     assert_eq!(
         report.exits[&(index.root(), ExitKind::Fallthrough)].live_flags,
         [index.param(0)]
@@ -437,14 +455,23 @@ fn prefix_temporaries_end_before_body_and_break() {
 fn conditional_moves_retain_guarded_cleanup_and_shadow_keys() {
     let program = parse("fn f(a: Buf, c: bool) { if c { take(a) } if c { let a = make(); ret } }");
     let f = program.functions.last().unwrap();
-    let StmtKind::If { then_body, .. } = &f.body[1].kind else {
+    let StmtKind::If { .. } = &f.body[1].kind else {
         panic!()
     };
     let report = analyze(&TypeTable::new(&program), f, None);
     expect(&report, &[], &["Buf", "Buf", "Buf"]);
     let index = ExitIndex::new(f);
-    let plan = &report.exits[&(index.stmt(&then_body[1]), ExitKind::Return)];
-    assert_eq!(plan.live_flags, [index.stmt(&then_body[0]), index.param(0)]);
+    let plan = &report.exits[&(
+        index.at(&HirPath::default().child(1).child(0).child(1)),
+        ExitKind::Return,
+    )];
+    assert_eq!(
+        plan.live_flags,
+        [
+            index.at(&HirPath::default().child(1).child(0).child(0)),
+            index.param(0)
+        ]
+    );
     assert_eq!(
         plan.cleanup_lifo
             .iter()
@@ -473,13 +500,21 @@ fn revived_owner_is_guarded_on_repeated_prefix_returns() {
     let StmtKind::While { test_prefix, .. } = &f.body[1].kind else {
         panic!()
     };
-    let StmtKind::If { then_body, .. } = &test_prefix[0].kind else {
+    let StmtKind::If { .. } = &test_prefix[0].kind else {
         panic!()
     };
     let report = analyze(&TypeTable::new(&program), f, None);
     expect(&report, &[], &["Buf", "Buf", "Buf"]);
     let index = ExitIndex::new(f);
-    let plan = &report.exits[&(index.stmt(&then_body[0]), ExitKind::Return)];
+    let plan = &report.exits[&(
+        index.at(&HirPath::default()
+            .child(1)
+            .child(0)
+            .child(0)
+            .child(0)
+            .child(0)),
+        ExitKind::Return,
+    )];
     assert_eq!(plan.cleanup_lifo.len(), 1);
     assert_eq!(plan.cleanup_lifo[0].binding, index.param(0));
 }

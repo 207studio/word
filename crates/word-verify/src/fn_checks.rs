@@ -325,7 +325,11 @@ impl<'a> UnitCx<'_, 'a> {
             return;
         };
         let (edge, kind, span) = match returned {
-            Some((stmt, _)) => (index.stmt(stmt), word_own::ExitKind::Return, stmt.span),
+            Some((stmt, _)) => (
+                index.at(&self.facts.path),
+                word_own::ExitKind::Return,
+                stmt.span,
+            ),
             None => (index.root(), word_own::ExitKind::Fallthrough, f.span),
         };
         let Some(plan) = self

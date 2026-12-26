@@ -212,7 +212,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
-        let returned = self.verify_block(f, &body, &mut st, &fn_ret_ty);
+        let returned = self.verify_block(f, &body, &mut st, &fn_ret_ty, &Default::default());
 
         if !returned {
             if fn_ret_ty != Type::Unit {
@@ -302,9 +302,10 @@ impl<'a> UnitCx<'_, 'a> {
         stmts: &[Stmt],
         st: &mut VerifyState,
         fn_ret_ty: &Type,
+        parent: &word_own::HirPath,
     ) -> bool {
-        for stmt in stmts {
-            if self.verify_stmt(f, stmt, st, fn_ret_ty) {
+        for (i, stmt) in stmts.iter().enumerate() {
+            if self.verify_stmt(f, stmt, st, fn_ret_ty, parent.child(i)) {
                 return true;
             }
         }
@@ -335,6 +336,21 @@ impl<'a> UnitCx<'_, 'a> {
         stmt: &Stmt,
         st: &mut VerifyState,
         fn_ret_ty: &Type,
+        path: word_own::HirPath,
+    ) -> bool {
+        let expr = self.facts.root_expr(&path);
+        let old = std::mem::replace(&mut self.facts.path, path);
+        let result = self.with_expr(expr, |cx| cx.verify_stmt_inner(f, stmt, st, fn_ret_ty));
+        self.facts.path = old;
+        result
+    }
+
+    fn verify_stmt_inner(
+        &mut self,
+        f: &FnDecl,
+        stmt: &Stmt,
+        st: &mut VerifyState,
+        fn_ret_ty: &Type,
     ) -> bool {
         match &stmt.kind {
             StmtKind::GhostLet { name, ty, value } => {
@@ -343,7 +359,7 @@ impl<'a> UnitCx<'_, 'a> {
                     name,
                     Ownership::Copy,
                     ty,
-                    self.facts.binding_ty(stmt).cloned().as_ref(),
+                    self.facts.binding().map(|(_, ty)| ty).cloned().as_ref(),
                     (None, None),
                     value,
                     &stmt.span,
@@ -355,7 +371,9 @@ impl<'a> UnitCx<'_, 'a> {
                 kind: ExprKind::Call { callee, args, .. },
                 ..
             }) if callee == "assert" => {
-                self.prove_assertion(f, st, fn_ret_ty, args, &stmt.span);
+                self.with_child(0, |cx| {
+                    cx.prove_assertion(f, st, fn_ret_ty, args, &stmt.span)
+                });
                 false
             }
             StmtKind::Let {
@@ -366,8 +384,8 @@ impl<'a> UnitCx<'_, 'a> {
                 value,
             } => {
                 let resolved_ty = self.resolve_type(ty, &f.name, &f.crate_name, &stmt.span);
-                let typed = self.facts.binding_ty(stmt).cloned();
-                if let Some(id) = self.facts.binding_id(stmt) {
+                let typed = self.facts.binding().map(|(_, ty)| ty).cloned();
+                if let Some(id) = self.facts.binding().map(|(id, _)| id) {
                     st.locals.insert(name.clone(), id);
                 }
                 let range =
@@ -386,7 +404,7 @@ impl<'a> UnitCx<'_, 'a> {
                 false
             }
             StmtKind::LetMatch { name, .. } => {
-                if let Some(id) = self.facts.binding_id(stmt) {
+                if let Some(id) = self.facts.binding().map(|(id, _)| id) {
                     st.locals.insert(name.clone(), id);
                 }
                 self.let_match(f, stmt, st, fn_ret_ty)

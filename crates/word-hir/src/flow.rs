@@ -1,3 +1,4 @@
+use crate::provenance::AllocationSiteId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use word_ast::ast::{
@@ -140,6 +141,42 @@ struct Loop {
     continues: Vec<State>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LoopSiteId(usize);
+
+#[derive(Default)]
+struct Sites {
+    path: Vec<usize>,
+    next: usize,
+    loops: HashMap<Vec<usize>, LoopSiteId>,
+    calls: HashMap<(Vec<usize>, usize), AllocationSiteId>,
+}
+
+impl Sites {
+    fn enter(&mut self) {
+        self.path.push(std::mem::take(&mut self.next));
+    }
+
+    fn leave(&mut self) {
+        self.next = self.path.pop().expect("active lexical scope") + 1;
+    }
+
+    fn loop_id(&mut self) -> LoopSiteId {
+        let next = LoopSiteId(self.loops.len());
+        *self.loops.entry(self.path.clone()).or_insert(next)
+    }
+
+    fn call(&mut self) -> AllocationSiteId {
+        let next = AllocationSiteId(self.calls.len());
+        let ordinal = self.next;
+        self.next += 1;
+        *self
+            .calls
+            .entry((self.path.clone(), ordinal))
+            .or_insert(next)
+    }
+}
+
 struct Scan<'a> {
     types: &'a TypeTables,
     sigs: &'a Signatures<'a>,
@@ -148,10 +185,10 @@ struct Scan<'a> {
     state: State,
     live: bool,
     loops: Vec<Loop>,
-    loop_cache: HashMap<*const Stmt, (usize, State, State, Vec<State>)>,
+    loop_cache: HashMap<LoopSiteId, (usize, State, State, Vec<State>)>,
     aliases: SliceAliases,
-    sites: HashMap<*const Expr, usize>,
-    looped_sites: BTreeSet<usize>,
+    sites: Sites,
+    looped_sites: BTreeSet<AllocationSiteId>,
     looping: usize,
     inout: Params,
     drop_memory: HashMap<Type, bool>,
@@ -215,7 +252,7 @@ fn scan_body<'a>(
         loops: Vec::new(),
         loop_cache: HashMap::new(),
         aliases: SliceAliases::default(),
-        sites: HashMap::new(),
+        sites: Sites::default(),
         looped_sites: BTreeSet::new(),
         looping: 0,
         inout: Params::new(),
@@ -363,9 +400,8 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn site(&mut self, e: &Expr) -> Atom {
-        let next = self.sites.len();
-        let id = *self.sites.entry(e as *const Expr).or_insert(next);
+    fn site(&mut self) -> Atom {
+        let id = self.sites.call();
         if self.looping > 0 {
             self.looped_sites.insert(id);
         }
@@ -853,11 +889,14 @@ impl<'a> Scan<'a> {
             if !self.live {
                 return;
             }
+            self.sites.enter();
             self.stmt(s);
+            self.sites.leave();
         }
     }
 
     fn block(&mut self, stmts: &'a [Stmt]) -> Val {
+        self.sites.enter();
         self.state.scopes.push(Scope::default());
         let val = match stmts.split_last() {
             Some((
@@ -882,6 +921,7 @@ impl<'a> Scan<'a> {
             }
         };
         self.pop_scope();
+        self.sites.leave();
         val
     }
 
@@ -1011,7 +1051,7 @@ impl<'a> Scan<'a> {
                 cond,
                 body,
                 ..
-            } => self.looping(s, test_prefix, cond, body),
+            } => self.looping(test_prefix, cond, body),
             StmtKind::Break | StmtKind::Continue => {
                 if let Some(depth) = self.loops.last().map(|l| l.depth) {
                     while self.state.scopes.len() > depth {
@@ -1164,14 +1204,8 @@ impl<'a> Scan<'a> {
         self.merge(base, outs)
     }
 
-    fn looping(
-        &mut self,
-        key: &'a Stmt,
-        test_prefix: &'a [Stmt],
-        cond: &'a Expr,
-        body: &'a [Stmt],
-    ) {
-        let key = key as *const Stmt;
+    fn looping(&mut self, test_prefix: &'a [Stmt], cond: &'a Expr, body: &'a [Stmt]) {
+        let key = self.sites.loop_id();
         let mut entry = self.state.clone();
         if let Some((links, cached, exit, breaks)) = self.loop_cache.get(&key) {
             let mut grown = cached.clone();
@@ -1185,6 +1219,7 @@ impl<'a> Scan<'a> {
         }
         self.looping += 1;
         loop {
+            self.sites.next = 0;
             let links = self.aliases.len();
             self.state = entry.clone();
             self.live = true;
@@ -1452,20 +1487,19 @@ impl<'a> Scan<'a> {
                 callee,
                 args,
                 type_args,
-            } => self.call(e, callee, args, type_args),
+            } => self.call(callee, args, type_args),
             ExprKind::NewResource { .. } => Val::default(),
             ExprKind::MethodCall {
                 receiver,
                 method,
                 args,
                 type_args,
-            } => self.method(e, receiver, method, args, type_args),
+            } => self.method(receiver, method, args, type_args),
         }
     }
 
     fn method(
         &mut self,
-        site: &Expr,
         receiver: &'a Expr,
         method: &str,
         args: &'a [Expr],
@@ -1489,7 +1523,7 @@ impl<'a> Scan<'a> {
         };
         let all: Vec<&'a Expr> = std::iter::once(receiver).chain(args).collect();
         match target {
-            Some(key) => self.user_call(site, &key, &all, type_args),
+            Some(key) => self.user_call(&key, &all, type_args),
             None => {
                 let mut out = Val {
                     temp: true,
@@ -1505,12 +1539,12 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn call(&mut self, site: &Expr, callee: &str, args: &'a [Expr], type_args: &'a [Type]) -> Val {
+    fn call(&mut self, callee: &str, args: &'a [Expr], type_args: &'a [Type]) -> Val {
         if let Some(rule) = mem_rule(callee) {
-            return self.intrinsic(site, callee, rule, args, type_args);
+            return self.intrinsic(callee, rule, args, type_args);
         }
         match callee {
-            "fmt.float_byte" => self.intrinsic(site, callee, MemRule::Pure, args, type_args),
+            "fmt.float_byte" => self.intrinsic(callee, MemRule::Pure, args, type_args),
             "slice.set" | "slice.store_i64" => {
                 let vals: Vec<Val> = args
                     .iter()
@@ -1571,7 +1605,7 @@ impl<'a> Scan<'a> {
                 let passed: Vec<&'a Expr> = args.iter().skip(1).collect();
                 match target {
                     Some(key) => {
-                        self.user_call(site, &key, &passed, &[]);
+                        self.user_call(&key, &passed, &[]);
                     }
                     None => {
                         for a in passed {
@@ -1588,7 +1622,7 @@ impl<'a> Scan<'a> {
             _ => match self.resolve(callee) {
                 Some(key) if self.summaries.contains_key(&key) => {
                     let all: Vec<&'a Expr> = args.iter().collect();
-                    self.user_call(site, &key, &all, type_args)
+                    self.user_call(&key, &all, type_args)
                 }
                 resolved => {
                     let mut set = Atoms::new();
@@ -1612,7 +1646,6 @@ impl<'a> Scan<'a> {
 
     fn intrinsic(
         &mut self,
-        site: &Expr,
         callee: &str,
         rule: MemRule,
         args: &'a [Expr],
@@ -1641,12 +1674,12 @@ impl<'a> Scan<'a> {
         let out = match rule {
             MemRule::Pure => Val::scalar(Type::I64),
             MemRule::Synchronize => Val::scalar(Type::Unit),
-            MemRule::Alloc => Val::holding(&Atoms::from([self.site(site)]), Some(Type::I64)),
+            MemRule::Alloc => Val::holding(&Atoms::from([self.site()]), Some(Type::I64)),
             MemRule::Realloc => {
                 let old = atoms(0);
                 let held = self.mem_load(&old, None);
                 self.explicit_free(&old);
-                let fresh = Atoms::from([self.site(site)]);
+                let fresh = Atoms::from([self.site()]);
                 self.mem_store(&fresh, None, &blur(&held));
                 Val::holding(&fresh, Some(Type::I64))
             }
@@ -1784,7 +1817,7 @@ impl<'a> Scan<'a> {
         Some(ty)
     }
 
-    fn user_call(&mut self, site: &Expr, key: &str, args: &[&'a Expr], type_args: &[Type]) -> Val {
+    fn user_call(&mut self, key: &str, args: &[&'a Expr], type_args: &[Type]) -> Val {
         let vals: Vec<Val> = args.iter().map(|a| self.eval(a)).collect();
         if !self.live {
             return Val::default();
@@ -1910,7 +1943,7 @@ impl<'a> Scan<'a> {
         let mut set = blur(&set);
         let cell = if borrowed { set.clone() } else { Atoms::new() };
         if csum.transitive_effects.contains("mem") || csum.transitive_effects.contains("raw_mem") {
-            let fresh = self.site(site);
+            let fresh = self.site();
             self.mem_store(
                 &blur(&Atoms::from([fresh.clone()])),
                 None,

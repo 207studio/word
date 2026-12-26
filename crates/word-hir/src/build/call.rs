@@ -100,6 +100,7 @@ impl Builder<'_, '_> {
         if let Some(want) = want.filter(|_| nominal) {
             solver.unify(sig.ret, want);
         }
+        let offsets = self.planning.as_ref().map(|p| p.argument_offsets(args));
         let callbacks = self.callback_arguments(sig.decl, sig.params, args, &mut solver);
         let mut values: Vec<Option<HirExpr>> = args.iter().map(|_| None).collect();
         for deferred in [false, true] {
@@ -114,6 +115,9 @@ impl Builder<'_, '_> {
                 }
                 let pattern = sig.params.get(i);
                 let expected = pattern.and_then(|p| solver.expectation(p));
+                if let (Some(planning), Some(offsets)) = (&mut self.planning, &offsets) {
+                    planning.seek(offsets[i]);
+                }
                 let value = self.expr(arg, expected.as_ref());
                 if let Some(p) = pattern {
                     solver.unify(p, &value.ty);
@@ -132,7 +136,15 @@ impl Builder<'_, '_> {
                     }
                 }
             }
-            self.solve_callbacks(callbacks, &mut solver, &mut values);
+            self.solve_callbacks(
+                callbacks,
+                &mut solver,
+                &mut values,
+                offsets.as_deref().expect("callback sites"),
+            );
+        }
+        if let (Some(planning), Some(offsets)) = (&mut self.planning, offsets) {
+            planning.seek(offsets[args.len()]);
         }
         let type_args = solver.args();
         let subst = zip_subst(sig.type_params, &type_args);

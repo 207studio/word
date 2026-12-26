@@ -1,6 +1,8 @@
-# WORD: Witness-Oriented Refined Deterministic Language (v2.2)
+# WORD: Witness-Oriented Refined Deterministic Language (v3.0.0-alpha)
 
 WORD is a systems programming language and compiler (`wordc`) built for AI coding agents and systems engineers. A built-in solver checks contracts and safety obligations at compile time. Anything left unproven is an explicit trusted boundary. The compiler is a Rust workspace of 26 crates with no external dependencies. It emits native code and WebAssembly itself, without LLVM or C transpilation.
+
+`wordc --version` and `wordc -V` print `wordc 3.0.0-alpha (WORD v3.0.0-alpha)`.
 
 ## Verification Scope
 
@@ -182,6 +184,8 @@ The release pipeline includes mem2reg and inlining, with a linear scan register 
 
 The [Phase 7 benchmarks](bench/BENCHMARK_PHASE7.md) compare runtime inputs and checksums for WORD, Blood and C on four kernels, including repeated map deletion and reinsertion.
 
+The [Stage 9.5 measurements](bench/BENCHMARK_STAGE95.md) add a signed i32 array count to those four kernels and compare two WORD compilers, Apple clang and Blood. The release optimizer hoists loop invariants, reduces induction products and selects two or four iterations per batch from the trip count and body cost. Eligible contiguous loops use 128-bit NEON on AArch64 or SSE2 on hosted x86-64. The scalar loop handles the remainder and cases where the address, overlap or accumulator checks fail. Floating-point sums keep their original addition order.
+
 ### Reachability and size reports
 
 `wordc build` checks the full verification scope before selecting code for the output. An executable keeps `main`, C ABI definitions and their dependencies. A public WORD declaration alone does not make a function an executable export. Object builds retain the public ABI, including the types and constants used by their C header. WASM host modules keep their public wrappers and required memory. A test harness starts from the selected tests and its dispatcher.
@@ -344,7 +348,9 @@ Defined in `.github/workflows/ci.yml`:
 | Backends | `word-codegen`, `word-codegen-x64`, `word-codegen-aarch64`, `word-codegen-pe64`, `word-codegen-wasm`, `word-c-abi` | Backend dispatch, per-target code generators, C header generation |
 | CLI | `word-cli` | `wordc` passes a checked program and its typed HIR together to lowering, including linked workspace programs and test harnesses |
 
-All crates live under `crates/`. Other directories:
+All crates live under `crates/`. Verification and lowering refer to typed expressions and statements by their position within the owning definition. Ownership exits and closure specializations use lexical paths so repeated source spans stay distinct. Both x86-64 backends compile the encoder in `word-codegen-x64/src/encode/`. PE64 includes that module by path, keeping platform calling conventions and image layout separate and preserving the 26-crate dependency graph.
+
+The remaining directories contain the following resources.
 
 | Directory | Contents |
 | :--- | :--- |

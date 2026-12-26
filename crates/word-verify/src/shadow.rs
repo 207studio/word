@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use word_ast::ast::*;
+use word_own::HirPath;
 
 /// Gives every binding that shadows one from an enclosing block its own name, so that
 /// facts about the inner value can never be merged into the outer one.
 struct Renamer<'a> {
     scopes: Vec<HashMap<String, String>>,
     fresh: usize,
-    replay: Option<(Span, &'a mut [Expr])>,
+    replay: Option<(&'a HirPath, &'a mut [Expr])>,
 }
 
 impl Renamer<'_> {
@@ -98,19 +99,21 @@ impl Renamer<'_> {
         }
     }
 
-    fn block(&mut self, stmts: &mut [Stmt]) {
+    fn block(&mut self, stmts: &mut [Stmt], parent: Option<&HirPath>) {
         self.scopes.push(HashMap::new());
-        stmts.iter_mut().for_each(|s| self.stmt(s));
+        for (i, s) in stmts.iter_mut().enumerate() {
+            self.stmt(s, parent.map(|p| p.child(i)));
+        }
         self.scopes.pop();
     }
 
-    fn arms(&mut self, arms: &mut [MatchArm]) {
-        for arm in arms {
+    fn arms(&mut self, arms: &mut [MatchArm], parent: Option<&HirPath>) {
+        for (i, arm) in arms.iter_mut().enumerate() {
             self.scopes.push(HashMap::new());
             if let Some(b) = arm.binding.as_mut() {
                 self.declare(b);
             }
-            self.block(&mut arm.body);
+            self.block(&mut arm.body, parent.map(|p| p.child(i)).as_ref());
             self.scopes.pop();
         }
     }
@@ -148,7 +151,7 @@ impl Renamer<'_> {
         }
     }
 
-    fn stmt(&mut self, s: &mut Stmt) {
+    fn stmt(&mut self, s: &mut Stmt, path: Option<HirPath>) {
         match &mut s.kind {
             StmtKind::GhostLet { name, value, .. } => {
                 self.expr(value);
@@ -171,12 +174,12 @@ impl Renamer<'_> {
                 ..
             } => {
                 self.expr(scrutinee);
-                self.arms(arms);
+                self.arms(arms, path.as_ref());
                 self.declare_refined(name, refinement.as_mut());
             }
             StmtKind::Match { scrutinee, arms } => {
                 self.expr(scrutinee);
-                self.arms(arms);
+                self.arms(arms, path.as_ref());
             }
             StmtKind::Assign { name, value } => {
                 self.expr(value);
@@ -202,8 +205,8 @@ impl Renamer<'_> {
                 else_body,
             } => {
                 self.expr(cond);
-                self.block(then_body);
-                self.block(else_body);
+                self.block(then_body, path.as_ref().map(|p| p.child(0)).as_ref());
+                self.block(else_body, path.as_ref().map(|p| p.child(1)).as_ref());
             }
             StmtKind::While {
                 test_prefix,
@@ -215,7 +218,7 @@ impl Renamer<'_> {
                 if self
                     .replay
                     .as_ref()
-                    .is_some_and(|(span, _)| *span == s.span)
+                    .is_some_and(|(target, _)| Some(*target) == path.as_ref())
                 {
                     if let Some((_, properties)) = self.replay.take() {
                         properties.iter_mut().for_each(|e| self.expr(e));
@@ -226,10 +229,12 @@ impl Renamer<'_> {
                     .chain(decreases.iter_mut())
                     .for_each(|e| self.expr(e));
                 self.scopes.push(HashMap::new());
-                test_prefix.iter_mut().for_each(|s| self.stmt(s));
+                for (i, s) in test_prefix.iter_mut().enumerate() {
+                    self.stmt(s, path.as_ref().map(|p| p.child(0).child(i)));
+                }
                 self.expr(cond);
                 self.scopes.pop();
-                self.block(body);
+                self.block(body, path.as_ref().map(|p| p.child(1)).as_ref());
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => self.expr(e),
             StmtKind::Transition { var, .. } | StmtKind::Consume { var } => self.resolve(var),
@@ -240,13 +245,13 @@ impl Renamer<'_> {
 
 pub(crate) fn rename_shadowed(f: &FnDecl) -> Vec<Stmt> {
     let mut body = f.body.clone();
-    Renamer::new(f).block(&mut body);
+    Renamer::new(f).block(&mut body, None);
     body
 }
 
-pub(crate) fn bind_loop_properties(f: &FnDecl, span: Span, properties: &mut [Expr]) -> bool {
+pub(crate) fn bind_loop_properties(f: &FnDecl, path: &HirPath, properties: &mut [Expr]) -> bool {
     let mut renamer = Renamer::new(f);
-    renamer.replay = Some((span, properties));
-    renamer.block(&mut f.body.clone());
+    renamer.replay = Some((path, properties));
+    renamer.block(&mut f.body.clone(), Some(&HirPath::default()));
     renamer.replay.is_none()
 }

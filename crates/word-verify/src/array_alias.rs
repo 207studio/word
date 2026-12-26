@@ -288,7 +288,7 @@ impl<'a> UnitCx<'_, 'a> {
         else {
             return;
         };
-        let target = self.callee_of(f, call, callee);
+        let target = self.callee_of(f, None, callee);
         let Some(sig) = self.target_sig(f, &target, callee, type_args) else {
             let reads = callee == "slice.len" || callee.starts_with("slice.load");
             let skipped = usize::from(callee == "thread.spawn");

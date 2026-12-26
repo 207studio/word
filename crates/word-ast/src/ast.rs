@@ -495,6 +495,7 @@ pub enum ClosureBody {
 
 #[derive(Debug, Clone)]
 pub struct ClosureExpr {
+    pub lexical_path: Vec<u32>,
     pub move_kw: bool,
     pub params: Vec<ClosureParam>,
     pub result_hint: Option<CallableResult>,

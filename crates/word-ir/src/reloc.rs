@@ -3,6 +3,8 @@ use crate::{FuncId, Inst, IrExtern, IrFunc, IrParam, StrId};
 
 mod codec;
 
+pub const OPTIMIZATION_DOMAIN: &str = "WORD_OPT_3";
+
 pub trait FragmentCache {
     fn enabled(&self) -> bool {
         true

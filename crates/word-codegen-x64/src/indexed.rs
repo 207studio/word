@@ -1,6 +1,6 @@
 use word_ir::{Inst, IrBinOp, IrFunc, IrType, MemWidth, ValueId};
 
-use super::{CodegenX64, FrameLayout, Operand, R10, R11};
+use super::{CodegenX64, Encode, FrameLayout, Operand, R10, R11};
 
 pub(super) struct IndexedLoad {
     base: Operand,

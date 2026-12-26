@@ -294,3 +294,24 @@ fn a_reborrow_lasts_until_the_last_transitive_receiver_finishes() {
 fn fn_once_cannot_be_consumed_before_continue() {
     reject("fn run<F: FnOnce()->i64>(f:F,b:bool) -> i64 eff {diverge} { while b { f(); continue } ret 1 }", "E_CLOSURE_ONCE");
 }
+
+#[test]
+fn equal_closure_origins_keep_independent_signatures() {
+    let mut program = parse("fn both<F:Fn()->i64,G:Fn()->bool>(a:F,b:G)->i64 {if b() {ret a()} ret 0} fn run()->i64 {ret both(|| 1,|| true)}");
+    let StmtKind::Return(e) = &mut program.functions[1].body[0].kind else {
+        panic!()
+    };
+    let ExprKind::Call { args, .. } = &mut e.kind else {
+        panic!()
+    };
+    let [first, second] = args.as_mut_slice() else {
+        panic!()
+    };
+    second.span = first.span;
+    let (ExprKind::Closure(a), ExprKind::Closure(b)) = (&first.kind, &mut second.kind) else {
+        panic!()
+    };
+    b.origin = a.origin;
+    check_closures(&program).unwrap();
+    word_mono::elaborate_program_with(&program, checked_closure_plan).unwrap();
+}

@@ -1,3 +1,4 @@
+use crate::nodes::Origin;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::{Program, Span};
 use word_hir::HirProgram;
@@ -33,15 +34,15 @@ pub struct CompileOptions<'a> {
 pub(crate) struct Origins {
     pub(crate) enabled: bool,
     pub(crate) table: OriginTable,
-    pub(crate) markers: HashMap<usize, SourceLocation>,
+    pub(crate) markers: HashMap<Origin, SourceLocation>,
 }
 
 impl Origins {
-    fn add(&mut self, name: String, spans: Vec<*const Span>, positions: Vec<Span>) {
+    fn add(&mut self, name: String, spans: Vec<Origin>, positions: Vec<Span>) {
         let file_id = self.table.names.len() as u32;
         for (ordinal, span) in spans.into_iter().enumerate() {
             self.markers.insert(
-                span.addr(),
+                span,
                 SourceLocation {
                     file_id,
                     line: ordinal as u32 + 1,
@@ -51,11 +52,11 @@ impl Origins {
         self.table.insert(name, positions);
     }
 
-    pub(crate) fn marker(&self, span: &Span) -> Result<SourceLocation, String> {
+    pub(crate) fn marker(&self, id: Origin, span: &Span) -> Result<SourceLocation, String> {
         if self.enabled {
             return self
                 .markers
-                .get(&std::ptr::from_ref(span).addr())
+                .get(&id)
                 .copied()
                 .ok_or_else(|| "lower: missing debug origin".into());
         }
@@ -301,7 +302,7 @@ pub fn compile_selected(
         cache.store(LOWER, &key, &bytes);
     }
     for (key, bytes) in optimized {
-        cache.store("WORD_OPT_3", &key, &bytes);
+        cache.store(word_ir::reloc::OPTIMIZATION_DOMAIN, &key, &bytes);
     }
     Ok((module, session.stats))
 }

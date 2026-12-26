@@ -52,6 +52,15 @@ def reference_network(count):
 
 
 class WorkloadTests(unittest.TestCase):
+    def test_signed_array_count(self):
+        length, state, passes = run_bench.INPUTS["array_count"]
+        histogram = [0] * 65536
+        for _ in range(length):
+            state = (state * 1664525 + 1013904223) % (1 << 32)
+            histogram[state >> 16] += 1
+        total = sum(sum(histogram[16385 + 257 * step:]) for step in range(passes))
+        self.assertEqual(str(total), run_bench.EXPECTED["array_count"])
+
     def test_reference_checksums(self):
         references = {"string": reference_string, "json": reference_json,
                       "sort": reference_sort, "network": reference_network}

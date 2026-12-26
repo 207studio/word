@@ -188,7 +188,7 @@ impl<'a> UnitCx<'_, 'a> {
             v_ty,
             expr,
             word_verify_contracts::privacy::Queries {
-                typed: &|e| self.backend_type(&f.crate_name, None, self.facts.expr_ty(e)),
+                typed: &|e| self.place_type(st, e),
                 comparison: &|op, l, r| self.enum_comparison_error(&f.crate_name, op, l, r),
             },
         );

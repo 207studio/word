@@ -27,7 +27,7 @@ pub(super) struct Planning<'a> {
     summaries: &'a std::cell::OnceCell<crate::SummaryStore>,
     callee_effects: &'a CalleeEffects<'a>,
     frames: Vec<Frame>,
-    paths: sites::Paths,
+    next: u32,
 }
 
 struct Frame {
@@ -47,8 +47,7 @@ impl<'a> Planning<'a> {
         summaries: &'a std::cell::OnceCell<crate::SummaryStore>,
         program: &Program,
     ) -> Option<Box<Self>> {
-        let paths = sites::paths(&f.body);
-        if paths.is_empty()
+        if !sites::present(&f.body)
             && !f
                 .type_bounds
                 .iter()
@@ -63,12 +62,25 @@ impl<'a> Planning<'a> {
             summaries,
             callee_effects: &|_, _| None,
             frames: Vec::new(),
-            paths,
+            next: 0,
         }))
     }
 
+    pub(super) fn argument_offsets(&self, args: &[&Expr]) -> Vec<u32> {
+        sites::arguments(args, self.next)
+    }
+
+    pub(super) fn seek(&mut self, ordinal: u32) {
+        self.next = ordinal;
+    }
+
     fn enter(&mut self, first_local: LocalId, c: &ClosureExpr, params: &[String]) {
-        let path = self.paths[&std::ptr::from_ref(c)].clone();
+        let mut path = self
+            .frames
+            .last()
+            .map(|f| f.key.lexical_path.clone())
+            .unwrap_or_default();
+        path.push(std::mem::take(&mut self.next));
         self.frames.push(Frame {
             key: ClosureKey {
                 owner_template: self.owner.clone(),
@@ -102,10 +114,7 @@ pub fn plan_closures_with_effects(
         .functions
         .iter()
         .enumerate()
-        .filter_map(|(i, f)| {
-            let paths = sites::paths(&f.body);
-            (!paths.is_empty()).then_some((i, paths))
-        })
+        .filter_map(|(i, f)| sites::present(&f.body).then_some(i))
         .collect::<Vec<_>>();
     if sites.is_empty() {
         return Ok(out);
@@ -121,7 +130,7 @@ pub fn plan_closures_with_effects(
     let drops = DropInfo::new(program);
     let summaries = std::cell::OnceCell::new();
     let defs = env.defs.ids_of_kind(DefKind::Fn);
-    for (index, paths) in sites {
+    for index in sites {
         let f = &program.functions[index];
         let def = defs[index];
         let mut builder = Builder::new(&env, Owner::function(f, def));
@@ -135,7 +144,7 @@ pub fn plan_closures_with_effects(
             summaries: &summaries,
             callee_effects,
             frames: Vec::new(),
-            paths,
+            next: 0,
         }));
         builder.block(&f.body, None);
         if let Some(err) = builder
@@ -338,6 +347,7 @@ impl Builder<'_, '_> {
         };
         let state = self.planning.as_mut().unwrap();
         let mut frame = state.frames.pop().unwrap();
+        state.next = frame.key.lexical_path.last().expect("closure path") + 1;
         frame.normalize();
         if let Some(parent) = state.frames.last_mut() {
             for capture in &frame.captures {

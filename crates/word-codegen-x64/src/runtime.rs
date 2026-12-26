@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use word_ir::{Inst, IntrinsicKind, IrModule, ValueId};
 
-use super::{CodegenX64, FrameLayout, Reg, PAGE_SIZE, R10, RSI};
+use super::{Alu, CodegenX64, Encode, FrameLayout, Integer, Reg, PAGE_SIZE, R10, R8, RSI, RSP};
 
 const GUARD_SIZE: u32 = 64 * 1024;
 const STACK_SIZE: u32 = 8 * 1024 * 1024;
@@ -104,20 +104,14 @@ impl CodegenX64 {
         if size > PAGE_SIZE {
             self.emit(&[0xb8]);
             self.emit_u32(size / PAGE_SIZE);
-            self.emit(&[0x48, 0x81, 0xec]);
-            self.emit_u32(PAGE_SIZE);
+            self.emit_alu(Alu::Sub, RSP, super::Operand::Imm(PAGE_SIZE as i32));
             self.emit(&[0x85, 0x04, 0x24, 0xff, 0xc8, 0x75, 0xf2]);
             rest = size % PAGE_SIZE;
         }
         if rest == 0 {
             return;
         }
-        if rest <= 127 {
-            self.emit(&[0x48, 0x83, 0xec, rest as u8]);
-        } else {
-            self.emit(&[0x48, 0x81, 0xec]);
-            self.emit_u32(rest);
-        }
+        self.emit_alu(Alu::Sub, RSP, super::Operand::Imm(rest as i32));
     }
 
     pub(super) fn emit_nonzero_rsi(&mut self) {
@@ -141,22 +135,7 @@ impl CodegenX64 {
         self.emit_u32(PAGE_SIZE);
         self.emit(&[0x48, 0x39, 0xd1, 0x48, 0x0f, 0x47, 0xca]);
         self.emit(&[0x31, 0xc0, 0xf3, 0xaa, 0x4c, 0x89, 0xc0]);
-        self.patch_rel32(no_growth, self.code.len());
-    }
-
-    pub(super) fn emit_memmove(&mut self) {
-        self.emit(&[0x48, 0x39, 0xf7]);
-        let je_done = self.emit_jz_placeholder();
-        let jb_forward = self.emit_jcc_placeholder(0x82);
-        self.emit(&[0x48, 0x8d, 0x74, 0x0e, 0xff, 0x48, 0x8d, 0x7c, 0x0f, 0xff]);
-        self.emit(&[0xfd, 0xf3, 0xa4, 0xfc]);
-        let jmp_done = self.emit_jmp_placeholder();
-        let forward = self.code.len();
-        self.patch_rel32(jb_forward, forward);
-        self.emit(&[0xfc, 0xf3, 0xa4]);
-        let done = self.code.len();
-        self.patch_rel32(je_done, done);
-        self.patch_rel32(jmp_done, done);
+        self.patch_rel32_unchecked(no_growth, self.code.len());
     }
 
     pub(super) fn emit_runtime_thread_spawn(&mut self) {
@@ -188,7 +167,7 @@ impl CodegenX64 {
         self.emit(&[0x4c, 0x89, 0xc8, 0xc3]);
 
         let child = self.code.len();
-        self.patch_rel32(jz_child, child);
+        self.patch_rel32_unchecked(jz_child, child);
         self.emit(&[0x31, 0xed, 0x41, 0x51, 0x41, 0x51]);
         self.emit(&[0x49, 0x8b, 0x79, 0x18, 0x41, 0xff, 0x51, 0x10]);
         self.emit(&[0x59, 0x48, 0x89, 0x41, 0x08]);
@@ -208,10 +187,10 @@ impl CodegenX64 {
         self.emit(&[0x89, 0xc2]);
         self.emit_futex(0);
         let jmp_wait = self.emit_jmp_placeholder();
-        self.patch_rel32(jmp_wait, wait);
+        self.patch_rel32_unchecked(jmp_wait, wait);
 
         let done = self.code.len();
-        self.patch_rel32(jz_done, done);
+        self.patch_rel32_unchecked(jz_done, done);
         self.emit(&[0x48, 0x8b, 0x47, 0x08, 0x50, 0x48, 0x8d, 0xbf]);
         self.emit_u32(CONTROL_SIZE.wrapping_sub(THREAD_MAP_SIZE));
         self.emit(&[0xbe]);
@@ -222,9 +201,7 @@ impl CodegenX64 {
     }
 
     pub(super) fn emit_runtime_env(&mut self) {
-        self.emit(&[0x4c, 0x8d, 0x05]);
-        let pos = self.code.len();
-        self.emit_i32(0);
+        let pos = self.emit_lea_rip(R8);
         self.bss_fixups.push(pos);
         self.emit(&[
             0x4d, 0x8b, 0x00, 0x49, 0x8b, 0x00, 0x4d, 0x8d, 0x44, 0xc0, 0x10,
@@ -244,35 +221,35 @@ impl CodegenX64 {
         let je_bad_key = self.emit_jz_placeholder();
         self.emit(&[0x41, 0x80, 0x3c, 0x09, 0x00]);
         let je_short = self.emit_jz_placeholder();
-        self.patch_rel32(je_short, next);
+        self.patch_rel32_unchecked(je_short, next);
         self.emit(&[0x41, 0x38, 0x04, 0x09]);
         let jne_differs = self.emit_jnz_placeholder();
-        self.patch_rel32(jne_differs, next);
+        self.patch_rel32_unchecked(jne_differs, next);
         self.emit(&[0x48, 0xff, 0xc1]);
         let jmp_compare = self.emit_jmp_placeholder();
-        self.patch_rel32(jmp_compare, compare);
+        self.patch_rel32_unchecked(jmp_compare, compare);
 
         let key_done = self.code.len();
-        self.patch_rel32(jae_key_done, key_done);
+        self.patch_rel32_unchecked(jae_key_done, key_done);
         self.emit(&[0x41, 0x80, 0x3c, 0x09, b'=']);
         let jne_longer = self.emit_jnz_placeholder();
-        self.patch_rel32(jne_longer, next);
+        self.patch_rel32_unchecked(jne_longer, next);
         self.emit(&[0x49, 0x8d, 0x44, 0x09, 0x01, 0x31, 0xd2]);
         let measure = self.code.len();
         self.emit(&[0x80, 0x3c, 0x10, 0x00]);
         let je_measured = self.emit_jz_placeholder();
         self.emit(&[0x48, 0xff, 0xc2]);
         let jmp_measure = self.emit_jmp_placeholder();
-        self.patch_rel32(jmp_measure, measure);
+        self.patch_rel32_unchecked(jmp_measure, measure);
 
         let missing = self.code.len();
-        self.patch_rel32(jle_empty, missing);
-        self.patch_rel32(jz_end, missing);
-        self.patch_rel32(je_bad_key, missing);
+        self.patch_rel32_unchecked(jle_empty, missing);
+        self.patch_rel32_unchecked(jz_end, missing);
+        self.patch_rel32_unchecked(je_bad_key, missing);
         self.emit(&[0x31, 0xc0, 0x48, 0xc7, 0xc2, 0xff, 0xff, 0xff, 0xff]);
 
         let done = self.code.len();
-        self.patch_rel32(je_measured, done);
+        self.patch_rel32_unchecked(je_measured, done);
         self.emit(&[0xc3]);
     }
 }

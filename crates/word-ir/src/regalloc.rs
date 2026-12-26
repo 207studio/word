@@ -75,11 +75,17 @@ struct Point {
     pos: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Barrier {
+    pos: usize,
+    intrinsic: bool,
+}
+
 fn intervals(
     func: &IrFunc,
     locations: &mut [Option<Location>],
     encodable: impl Fn(i64) -> bool,
-    barriers: &mut Vec<usize>,
+    barriers: &mut Vec<Barrier>,
     mut calls: Option<&mut Vec<usize>>,
 ) -> Vec<Interval> {
     let (cfg, loop_depth) = Traversal::for_allocation(func);
@@ -111,7 +117,10 @@ fn intervals(
                 inst,
                 Inst::Call { .. } | Inst::ExternCall { .. } | Inst::Intrinsic { .. }
             ) {
-                barriers.push(pos);
+                barriers.push(Barrier {
+                    pos,
+                    intrinsic: matches!(inst, Inst::Intrinsic { .. }),
+                });
                 if let Some(calls) = calls.as_deref_mut() {
                     calls.push(pos);
                 }
@@ -131,7 +140,10 @@ fn intervals(
         }
         pos += 1;
         if matches!(bb.term, Terminator::Return { .. }) {
-            barriers.push(pos);
+            barriers.push(Barrier {
+                pos,
+                intrinsic: false,
+            });
         }
         let exit = Point { block, pos };
         exits[block] = Some(exit);
@@ -259,8 +271,31 @@ pub fn allocate_with_caller_saved(
     caller_saved_fprs: &[u8],
     encodable: impl Fn(i64) -> bool,
 ) -> Allocation {
+    allocate_with_call_scratch(
+        func,
+        callee_saved_gprs,
+        callee_saved_fprs,
+        caller_saved_gprs,
+        caller_saved_fprs,
+        &[],
+        encodable,
+    )
+}
+
+pub fn allocate_with_call_scratch(
+    func: &IrFunc,
+    callee_saved_gprs: &[u8],
+    callee_saved_fprs: &[u8],
+    caller_saved_gprs: &[u8],
+    caller_saved_fprs: &[u8],
+    non_argument_gprs: &[u8],
+    encodable: impl Fn(i64) -> bool,
+) -> Allocation {
     let mut locations = vec![None; func.value_types.len()];
-    let mut barriers = vec![0];
+    let mut barriers = vec![Barrier {
+        pos: 0,
+        intrinsic: false,
+    }];
     let mut calls = Vec::new();
     let ranges = intervals(
         func,
@@ -284,11 +319,19 @@ pub fn allocate_with_caller_saved(
             })
             .map(Location::FReg)
         } else {
-            let barrier = barriers.partition_point(|&p| p < range.start);
+            let first = barriers.partition_point(|b| b.pos < range.start);
+            let touched = &barriers[first..];
             let must_save = !caller_saved_gprs.is_empty()
-                && barriers.get(barrier).is_some_and(|&p| p <= range.end);
+                && touched.first().is_some_and(|b| b.pos <= range.end);
+            let endpoints_only = !non_argument_gprs.is_empty()
+                && touched
+                    .iter()
+                    .take_while(|b| b.pos <= range.end)
+                    .all(|b| !b.intrinsic && (b.pos == range.start || b.pos == range.end));
             gprs.assign(range, &mut locations, |r| {
-                !must_save || callee_saved_gprs.contains(&r)
+                !must_save
+                    || callee_saved_gprs.contains(&r)
+                    || (endpoints_only && non_argument_gprs.contains(&r))
             })
             .map(Location::Reg)
         };

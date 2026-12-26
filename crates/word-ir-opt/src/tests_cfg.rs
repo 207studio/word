@@ -268,13 +268,12 @@ fn merges_a_loop_latch_and_swaps_only_on_the_odd_tail() {
     ];
     let slices: Vec<&[i64]> = args.iter().map(|a| &a[..]).collect();
     let opt = assert_same_behaviour(&swapping_loop(), &slices);
-    let edges = jumps(&opt);
-    assert!(
-        matches!(edges.as_slice(), [(1, start), (1, pair), (_, tail)]
-        if start == &[3] && pair.len() == 1 && tail.ends_with(&[2, 1]))
-    );
-    assert_eq!(run(&opt, &[1, 1, 2]), scalar(21));
-    assert_eq!(run(&opt, &[2, 1, 2]), scalar(12));
+    for n in 0..=19 {
+        assert_eq!(
+            run(&opt, &[n, 1, 2]),
+            scalar(if n.min(5) % 2 == 0 { 12 } else { 21 })
+        );
+    }
 }
 
 #[test]

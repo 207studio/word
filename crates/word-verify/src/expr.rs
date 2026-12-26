@@ -72,6 +72,7 @@ impl<'a> UnitCx<'_, 'a> {
         st: &mut VerifyState,
     ) -> ExprInfo {
         let mut info = self.verify_expr_kind(f, expr, st);
+        info.hir_ty = self.facts.expr.map(|e| e.ty.clone());
         if info.ty.as_ref().is_some_and(Type::is_float) {
             info.lin = None;
             if info.float_value.is_none()
@@ -162,7 +163,7 @@ impl<'a> UnitCx<'_, 'a> {
             ExprKind::FieldAccess(base, field) => self.field_access(f, expr, st, base, field),
             ExprKind::Var(name) => self.var_read(f, expr, st, name),
             ExprKind::UnOp(UnOp::Neg, inner) => {
-                let info = self.verify_expr_info(f, inner, st);
+                let info = self.with_child(0, |cx| cx.verify_expr_info(f, inner, st));
                 if info.ty.as_ref().is_some_and(Type::is_float) {
                     let float_value = info.float_value.as_ref().and_then(FloatValue::negated);
                     return ExprInfo {
@@ -188,7 +189,9 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             ExprKind::UnOp(UnOp::Not, inner) => {
-                let meaning = self.eval_condition(f, inner, st).map(|(yes, no)| (no, yes));
+                let meaning = self
+                    .with_child(0, |cx| cx.eval_condition(f, inner, st))
+                    .map(|(yes, no)| (no, yes));
                 let lin = self.fresh_bool(st, meaning);
                 ExprInfo::with_lin(lin, Type::Bool)
             }
@@ -208,7 +211,7 @@ impl<'a> UnitCx<'_, 'a> {
                 type_args,
             } => {
                 if matches!(
-                    self.callee_of(f, expr, callee),
+                    self.callee_of(f, self.facts.expr, callee),
                     crate::hir_view::Callee::Builtin
                 ) {
                     let subst = HashMap::new();
@@ -221,7 +224,7 @@ impl<'a> UnitCx<'_, 'a> {
                             return self.proof_bool(f, st, expr);
                         }
                         if let Some(ty) =
-                            self.backend_type(&f.crate_name, None, self.facts.expr_ty(expr))
+                            self.backend_type(&f.crate_name, None, self.facts.expr.map(|e| &e.ty))
                         {
                             return ExprInfo::with_lin(read, ty);
                         }
@@ -416,7 +419,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
-        let base_info = self.verify_expr_info(f, base, st);
+        let base_info = self.with_child(0, |cx| cx.verify_expr_info(f, base, st));
         if field == "len" {
             if let Some(Type::Slice(_)) = base_info.ty {
                 if let Some(slen) = base_info.slice_len {
@@ -696,19 +699,26 @@ impl<'a> UnitCx<'_, 'a> {
     #[inline(never)]
     fn logical_chain(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState) -> ExprInfo {
         let mut cur = expr;
-        let mut steps: Vec<(bool, Span, &Expr)> = Vec::new();
+        let mut steps = Vec::new();
+        let mut node = self.facts.expr;
         while let ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), l, r) = &cur.kind {
-            steps.push((*op == BinOp::And, cur.span, r.as_ref()));
+            steps.push((
+                *op == BinOp::And,
+                cur.span,
+                r.as_ref(),
+                crate::hir_view::child(node, 1),
+            ));
+            node = crate::hir_view::child(node, 0);
             cur = l;
         }
-        let mut left = self.eval_condition(f, cur, st);
-        for (is_and, step_span, r) in steps.into_iter().rev() {
+        let mut left = self.with_expr(node, |cx| cx.eval_condition(f, cur, st));
+        for (is_and, step_span, r, rhs) in steps.into_iter().rev() {
             let mut rhs_st = st.clone();
             if let Some((yes, no)) = &left {
                 rhs_st.assume_guard(if is_and { yes.clone() } else { no.clone() });
             }
             let mark = rhs_st.path_conds.len();
-            let right = self.eval_condition(f, r, &mut rhs_st);
+            let right = self.with_expr(rhs, |cx| cx.eval_condition(f, r, &mut rhs_st));
             if let (Some((ly, ln)), true) = (
                 &left,
                 crate::stmt::has_call(r) || !self.theory.borrow().is_empty(),
@@ -785,8 +795,8 @@ impl<'a> UnitCx<'_, 'a> {
         arr_expr: &Expr,
         idx_expr: &Expr,
     ) -> ExprInfo {
-        let arr_info = self.verify_expr_info(f, arr_expr, st);
-        let idx_info = self.verify_expr_info(f, idx_expr, st);
+        let arr_info = self.with_child(0, |cx| cx.verify_expr_info(f, arr_expr, st));
+        let idx_info = self.with_child(1, |cx| cx.verify_expr_info(f, idx_expr, st));
         self.require_numeric(f, &idx_info, idx_expr);
         match arr_info.ty.clone() {
             Some(Type::Array(elem_ty, n)) => {
@@ -955,23 +965,28 @@ impl<'a> UnitCx<'_, 'a> {
         top_l: &Expr,
         top_r: &Expr,
     ) -> ExprInfo {
-        let mut steps: Vec<(BinOp, &Expr, &Expr, &Expr)> = Vec::new();
-        steps.push((top_op, top_expr, top_l, top_r));
+        let mut steps = Vec::new();
+        let mut typed = crate::hir_view::child(self.facts.expr, 0);
+        steps.push((top_op, top_expr, top_l, top_r, self.facts.expr));
         let mut cur = top_l;
         while let ExprKind::BinOp(op, l, r) = &cur.kind {
             if matches!(op, BinOp::And | BinOp::Or) {
                 break;
             }
-            steps.push((*op, cur, l, r));
+            steps.push((*op, cur, l, r, typed));
+            typed = crate::hir_view::child(typed, 0);
             cur = l;
         }
         if steps.len() == 1 {
             return self.verify_binop(f, st, top_op, top_expr, top_l, top_r);
         }
-        let mut acc = self.verify_expr_info(f, cur, st);
-        for (op, node, l_expr, r_expr) in steps.into_iter().rev() {
-            let ri = self.verify_expr_info(f, r_expr, st);
+        let mut acc = self.with_expr(typed, |cx| cx.verify_expr_info(f, cur, st));
+        for (op, node, l_expr, r_expr, parent) in steps.into_iter().rev() {
+            let ri = self.with_expr(crate::hir_view::child(parent, 1), |cx| {
+                cx.verify_expr_info(f, r_expr, st)
+            });
             acc = self.verify_binop_evaluated(f, st, op, node, (acc, l_expr), (ri, r_expr));
+            acc.hir_ty = parent.map(|e| e.ty.clone());
         }
         acc
     }

@@ -93,6 +93,23 @@ fn run_elf(exe: &[u8]) -> Option<(i32, Vec<u8>)> {
 }
 
 #[test]
+fn packed_slice_loops_match_scalar_ir() {
+    let module = module_of(include_str!("fixtures/packed.word"));
+    let plans = module
+        .functions
+        .iter()
+        .flat_map(word_ir::simd::plans)
+        .flatten();
+    assert_eq!(plans.count(), 6);
+    assert_eq!(interpret_entry(&module).unwrap().ret, InterpVal::Scalar(42));
+    let elf = CodegenX64::compile_ir_to_elf_bytes(&module).unwrap();
+    assert!(elf.windows(4).any(|w| w == [0x66, 0x0f, 0x66, 0xd1]));
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert_eq!(run_elf(&elf), Some((42, Vec::new())));
+    }
+}
+
+#[test]
 fn sync_wait_and_wake_use_private_futexes() {
     let prog = parse(
         r#"

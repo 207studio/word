@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use word_ast::{BinOp, ExpansionRole, Expr, ExprKind, NodeKey, Span};
 
 use crate::hir::{RefinementOrigin, Subject};
-use crate::{DefId, HirExpr, HirExprKind, HirNodeIndex, HirTy, HirVarRef};
+use crate::{DefId, HirExpr, HirExprKind, HirTy, HirVarRef};
 
 pub(crate) fn conjuncts(mut expr: &Expr) -> impl Iterator<Item = (&Expr, Span)> {
     let mut rest = Vec::new();
@@ -72,13 +72,25 @@ impl RefinementIndex {
         owner: DefId,
         subject: Subject,
         pred: &Expr,
-        nodes: Option<&HirNodeIndex<'_>>,
+        typed: Option<&HirExpr>,
     ) -> bool {
         let Some(origins) = self.key(owner, subject).and_then(|key| self.get(key)) else {
             return false;
         };
+        let mut paired = Vec::new();
+        if let Some(mut node) = typed {
+            for _ in 1..origins.len() {
+                let HirExprKind::BinOp(BinOp::And, left, right) = &node.kind else {
+                    return false;
+                };
+                paired.push(right.as_ref());
+                node = left;
+            }
+            paired.push(node);
+        }
         let mut terms = conjuncts(pred);
         for origin in origins {
+            let term = paired.pop();
             let Some((expr, _)) = terms.next() else {
                 return false;
             };
@@ -86,15 +98,17 @@ impl RefinementIndex {
                 if *origin != RefinementOrigin::range(subject, &spec.origin) {
                     return false;
                 }
-                let Some(nodes) = nodes else { continue };
-                let Some(lower) = nodes.expr(spec.lower) else {
+                let Some(term) = term else { continue };
+                let HirExprKind::BinOp(BinOp::And, lo, hi) = &term.kind else {
                     return false;
                 };
-                let Some(upper) = nodes.expr(spec.upper) else {
+                let (HirExprKind::BinOp(_, lower, _), HirExprKind::BinOp(_, _, upper)) =
+                    (&lo.kind, &hi.kind)
+                else {
                     return false;
                 };
                 if self.bounds.get(&(owner, subject, spec.origin))
-                    != Some(&[lower.into(), upper.into()])
+                    != Some(&[lower.as_ref().into(), upper.as_ref().into()])
                 {
                     return false;
                 }

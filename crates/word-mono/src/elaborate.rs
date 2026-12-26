@@ -68,6 +68,7 @@ pub fn plan_with(
     } else {
         Default::default()
     };
+    plans.bind_closure_paths(&mut resolved)?;
     let builtins = builtin_os_result_enums();
     let (mut result, origins) = Mono::new(&resolved, &builtins, plans).run(seeds, mode, rewrite)?;
     if word_surface::program_has_control_exprs(&result.program) {

@@ -1,10 +1,10 @@
 # WORD — 완전히 AI 에이전트를 위해 설계된 증명 기반 시스템 프로그래밍 언어
 
-> **W**itness-**O**riented **R**efined **D**eterministic Language (`WORD v0.1`)
+> **W**itness-**O**riented **R**efined **D**eterministic Language (`WORD v3.0.0-alpha`)
 >
 > *"안전성 의무와 계약은 컴파일 시점에 증명하고, 증명하지 않는 것은 신뢰 경계로 명시한다."*
 >
-> 이 문서는 설계 로그다. 버전별 측정값과 에이전트 감사 기록은 당시의 자체 보고이며 외부 인증이 아니다. 현재의 검증 범위와 신뢰 경계는 `README.md`를 따른다.
+> 현재 `wordc --version` 출력은 `wordc 3.0.0-alpha (WORD v3.0.0-alpha)`이다. v0.1부터의 설계 기록은 당시 버전 기준이다. 버전별 측정값과 에이전트 감사 기록은 당시의 자체 보고이며 외부 인증이 아니다. 현재의 검증 범위와 신뢰 경계는 `README.md`를 따른다.
 
 ---
 

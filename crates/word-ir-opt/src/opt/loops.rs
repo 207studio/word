@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use word_ir::cfg::ControlFlow;
-use word_ir::{Inst, IrBinOp, IrFunc, Terminator, ValueId};
+use word_ir::{Inst, IrBinOp, IrFunc, SlotId, Terminator, ValueId};
 
 use super::{analyze_slots, collect_consts, is_removable, SlotAnalysis};
 
@@ -34,22 +34,70 @@ fn safe_pure(inst: &Inst, constants: &BTreeMap<ValueId, i64>) -> bool {
     } if constants.get(rhs).is_some_and(|k| (0..64).contains(k)))
 }
 
-fn stack_load(func: &IrFunc, slots: &SlotAnalysis, stable: bool, inst: &Inst) -> bool {
-    let Inst::Load {
-        addr,
-        offset,
-        width,
-        ..
-    } = *inst
-    else {
-        return false;
-    };
-    let Some(&slot) = slots.val_to_slot.get(&addr) else {
-        return false;
-    };
-    (stable || !slots.escaped.contains(&slot))
-        && offset >= 0
-        && i64::from(offset) + width.bytes() as i64 <= i64::from(func.slots[slot.0 as usize].size)
+#[derive(Default)]
+struct Writes {
+    unknown: bool,
+    fields: Vec<(SlotId, i64, i64)>,
+}
+
+impl Writes {
+    fn record(&mut self, slots: &SlotAnalysis, inst: &Inst) {
+        match *inst {
+            Inst::Store {
+                addr,
+                offset,
+                width,
+                ..
+            } => {
+                if let Some(&slot) = slots.val_to_slot.get(&addr) {
+                    self.fields.push((
+                        slot,
+                        i64::from(offset),
+                        i64::from(offset) + width.bytes() as i64,
+                    ));
+                } else {
+                    self.unknown = true;
+                }
+            }
+            Inst::Load { .. } => (),
+            _ if inst.is_pure() => (),
+            _ => self.unknown = true,
+        }
+    }
+
+    fn safe_load(
+        &self,
+        func: &IrFunc,
+        slots: &SlotAnalysis,
+        stable: bool,
+        guaranteed: bool,
+        inst: &Inst,
+    ) -> bool {
+        let Inst::Load {
+            addr,
+            offset,
+            width,
+            ..
+        } = *inst
+        else {
+            return false;
+        };
+        if guaranteed && stable && !self.unknown && self.fields.is_empty() {
+            return true;
+        }
+        let Some(&slot) = slots.val_to_slot.get(&addr) else {
+            return false;
+        };
+        let start = i64::from(offset);
+        let end = start + width.bytes() as i64;
+        ((!self.unknown && stable) || !slots.escaped.contains(&slot))
+            && offset >= 0
+            && end <= i64::from(func.slots[slot.0 as usize].size)
+            && self
+                .fields
+                .iter()
+                .all(|&(other, lo, hi)| slot != other || lo >= end || hi <= start)
+    }
 }
 
 pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, stable: bool) -> bool {
@@ -69,13 +117,13 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, stable: bool) -> bool {
         let (slots, constants) =
             analysis.get_or_insert_with(|| (analyze_slots(func), collect_consts(func)));
         let mut variant = BTreeSet::new();
-        let mut read_only = true;
+        let mut writes = Writes::default();
         for &b in &members {
             let block = &func.blocks[b];
             variant.extend(block.params.iter().map(|p| p.0));
             for inst in &block.insts {
                 variant.extend(inst.defs());
-                read_only &= inst.is_pure() || matches!(inst, Inst::Load { .. });
+                writes.record(slots, inst);
             }
         }
         let mut moved = Vec::new();
@@ -86,10 +134,11 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, stable: bool) -> bool {
             for inst in old {
                 let safe = safe_pure(&inst, constants);
                 let invariant = inst.uses().iter().all(|v| !variant.contains(v));
-                let load = read_only
-                    && matches!(inst, Inst::Load { .. })
-                    && ((guaranteed && stable) || stack_load(func, slots, stable, &inst));
-                if invariant && (safe || load) {
+                let address = guaranteed
+                    && matches!(inst, Inst::BinOp{dst,op:IrBinOp::Add,..} if func.value_types[dst.0 as usize]==word_ir::IrType::Ptr);
+                if invariant
+                    && (safe || address || writes.safe_load(func, slots, stable, guaranteed, &inst))
+                {
                     for dst in inst.defs() {
                         variant.remove(&dst);
                     }

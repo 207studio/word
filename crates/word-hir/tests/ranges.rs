@@ -427,7 +427,7 @@ fn field_range_binds_to_its_field_and_indexes_earlier_bounds() {
     let mut index = HirNodeIndex::empty();
     index.include_defaults(d, s).unwrap();
     assert_eq!(
-        index.expr_ty(d.field_ranges[1].as_ref().unwrap()),
+        index.expr(word_hir::HirExprId(0)).map(|e| &e.ty),
         Some(&HirTy::Bool)
     );
     h.structs[0].field_ranges.swap(0, 1);

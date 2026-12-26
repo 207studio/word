@@ -5,14 +5,16 @@ use word_ir::{BasicBlock, BlockId, Inst, IrBinOp, IrFunc, IrType, Terminator, Va
 
 use super::{collect_consts, value_type};
 
-pub(super) mod interleave;
-
+#[cfg(test)]
+mod interleave {
+    mod tests;
+}
 #[cfg(test)]
 mod tests;
 
-const MAX_BODY: usize = 12;
-const MAX_PARAMS: usize = 4;
-const MIN_TRIPS: i128 = 32;
+const MAX_BODY: usize = 18;
+const MAX_PARAMS: usize = 6;
+const MIN_TRIPS: i128 = 12;
 
 type Constants = BTreeMap<ValueId, i64>;
 
@@ -36,34 +38,23 @@ fn split(
     })
 }
 
-struct Affine {
-    state: ValueId,
-    factor: i64,
-    offset: i64,
-}
-
-fn compose(body: &[Inst], constants: &Constants, state: ValueId, next: ValueId) -> Option<Affine> {
-    let (product, b) = split(body, constants, next, IrBinOp::WrappingAdd).unwrap_or((next, 0));
-    let (input, a) = split(body, constants, product, IrBinOp::WrappingMul)?;
-    (input == state).then(|| Affine {
-        state,
-        factor: a.wrapping_mul(a),
-        offset: a.wrapping_add(1).wrapping_mul(b),
-    })
-}
-
-struct Pair {
+struct Batch {
     pre: usize,
     header: usize,
     body: BasicBlock,
-    index: ValueId,
+    slot: usize,
     step: ValueId,
-    tail: Option<ValueId>,
-    second: BTreeMap<ValueId, ValueId>,
-    composed: BTreeMap<ValueId, Affine>,
+    limit: ValueId,
+    lanes: usize,
+    tail: bool,
 }
 
-fn analyze(func: &IrFunc, cfg: &ControlFlow, header: usize, constants: &Constants) -> Option<Pair> {
+fn analyze(
+    func: &IrFunc,
+    cfg: &ControlFlow,
+    header: usize,
+    constants: &Constants,
+) -> Option<Batch> {
     use IrBinOp::*;
 
     let head = &func.blocks[header];
@@ -104,7 +95,12 @@ fn analyze(func: &IrFunc, cfg: &ControlFlow, header: usize, constants: &Constant
             else_bb,
             else_args,
             ..
-        } if *else_bb == head.id && then_bb != else_bb => else_args,
+        } if *else_bb == head.id
+            && then_bb != else_bb
+            && !matches!(func.blocks[pre].insts.as_slice(), [Inst::BinOp { op: Lt, lhs, .. }] if else_args.contains(lhs)) =>
+        {
+            else_args
+        }
         _ => return None,
     };
     let block = &func.blocks[body];
@@ -128,16 +124,13 @@ fn analyze(func: &IrFunc, cfg: &ControlFlow, header: usize, constants: &Constant
         return None;
     }
     let slot = head.params.iter().position(|p| p.0 == *index)?;
-    let tail = match (constants.get(&initial[slot]), constants.get(limit)) {
-        (Some(&start), Some(&end)) => {
-            let trips = i128::from(end) - i128::from(start);
-            if trips < MIN_TRIPS {
-                return None;
-            }
-            (trips % 2 != 0).then_some(*limit)
-        }
-        _ => Some(*limit),
-    };
+    let trips = constants
+        .get(&initial[slot])
+        .zip(constants.get(limit))
+        .map(|(&start, &end)| i128::from(end) - i128::from(start));
+    if trips.is_some_and(|n| n < MIN_TRIPS) {
+        return None;
+    }
     let step = args[slot];
     if head.params.iter().any(|p| p.0 == *limit)
         || value_type(func, *index)? != IrType::I64
@@ -149,42 +142,44 @@ fn analyze(func: &IrFunc, cfg: &ControlFlow, header: usize, constants: &Constant
         return None;
     }
 
+    let mut cost = 0;
     for inst in &block.insts {
-        let Inst::BinOp { dst, op, lhs, rhs } = *inst else {
-            return None;
-        };
-        let ty = value_type(func, dst)?;
-        if !matches!(ty, IrType::I64 | IrType::U64 | IrType::Usize)
-            || value_type(func, lhs)? != ty
-            || value_type(func, rhs)? != ty
-        {
-            return None;
-        }
-        match op {
-            Add if dst == step => {}
-            WrappingMul | WrappingAdd | WrappingSub | BitAnd | BitOr | BitXor | Min | Max => {}
-            Shl | Shr if (0..64).contains(constants.get(&rhs)?) => {}
+        cost += match *inst {
+            Inst::BinOp { op: Add | Sub, .. } => 1,
+            Inst::BinOp {
+                op: Shl | Shr, rhs, ..
+            } if (0..64).contains(constants.get(&rhs)?) => 1,
+            Inst::BinOp {
+                op: WrappingMul | Mul | FMul,
+                ..
+            } => 2,
+            Inst::BinOp { op: FDiv, .. } => 6,
+            Inst::Load { addr, .. } | Inst::Store { addr, .. }
+                if block.insts.iter().any(|i| i.defs().contains(&addr)) =>
+            {
+                3
+            }
+            _ if super::is_removable(inst) => 1,
             _ => return None,
-        }
+        };
     }
-
-    let mut second = BTreeMap::new();
-    let mut composed = BTreeMap::new();
-    for (&(state, _), &next) in head.params.iter().zip(args) {
-        second.insert(state, next);
-        if let Some(pair) = compose(&block.insts, constants, state, next) {
-            composed.insert(next, pair);
-        }
+    if (head.params.len() == 1 && cost == 1) || cost > 22 {
+        return None;
     }
-    Some(Pair {
+    let lanes = if cost <= 8 && head.params.len() <= 3 && trips.is_none_or(|n| n >= 32) {
+        4
+    } else {
+        2
+    };
+    Some(Batch {
         pre,
         header,
         body: block,
-        index: *index,
+        slot,
         step,
-        tail,
-        second,
-        composed,
+        limit: *limit,
+        lanes,
+        tail: trips.is_none_or(|n| n % lanes as i128 != 0),
     })
 }
 
@@ -234,161 +229,123 @@ fn rename_uses(block: &mut BasicBlock, rename: &BTreeMap<ValueId, ValueId>) {
     super::rewrite_term_uses(&mut block.term, rename);
 }
 
-fn add_tail(func: &mut IrFunc, pair: &mut Pair, limit: ValueId, mut cleanup: BasicBlock) {
-    let check = BlockId(func.blocks.len() as u32);
-    let once = BlockId(check.0 + 1);
-    let exit = BlockId(check.0 + 2);
-    let bound = batch_bound(func, pair.pre, limit, 2);
-    let types = &mut func.value_types;
-    let head = &mut func.blocks[pair.header];
+fn apply(func: &mut IrFunc, batch: Batch) {
+    let Batch {
+        pre,
+        header,
+        body,
+        slot,
+        step,
+        lanes,
+        limit,
+        tail,
+    } = batch;
+    let mut head = func.blocks[header].clone();
     let Terminator::Branch {
         cond,
+        then_bb,
+        then_args,
         else_bb,
         else_args,
-        ..
     } = &mut head.term
     else {
         unreachable!()
     };
     let mut rename = BTreeMap::new();
-    let params = head.params.clone();
-    for (v, ty) in &mut head.params {
-        let old = *v;
-        *v = fresh(types, *ty);
-        rename.insert(old, *v);
-    }
-    let index = rename[&pair.index];
-    let guard = fresh(types, IrType::Bool);
-    let more = fresh(types, IrType::Bool);
-    let original = std::mem::replace(cond, guard);
-    let finish = BasicBlock {
-        id: exit,
-        params,
-        insts: std::mem::take(&mut head.insts),
-        term: Terminator::Jump {
-            target: std::mem::replace(else_bb, check),
-            args: std::mem::take(else_args),
-        },
-    };
-    head.insts.push(Inst::BinOp {
-        dst: guard,
-        op: IrBinOp::Lt,
-        lhs: index,
-        rhs: bound,
-    });
-    let test = BasicBlock {
-        id: check,
-        params: vec![],
-        insts: vec![Inst::BinOp {
-            dst: more,
+    let mut expanded = body.clone();
+    expanded.insts.clear();
+    if tail {
+        let bound = batch_bound(func, pre, limit, lanes as i64);
+        head.id = BlockId(func.blocks.len() as u32);
+        expanded.id = BlockId(head.id.0 + 1);
+        *then_bb = expanded.id;
+        *else_bb = func.blocks[header].id;
+        *else_args = head
+            .params
+            .iter_mut()
+            .map(|(id, ty)| {
+                *id = fresh(&mut func.value_types, *ty);
+                *id
+            })
+            .collect();
+        let guard = fresh(&mut func.value_types, IrType::Bool);
+        rename.insert(*cond, guard);
+        *cond = guard;
+        head.insts = vec![Inst::BinOp {
+            dst: guard,
             op: IrBinOp::Lt,
-            lhs: index,
-            rhs: limit,
-        }],
-        term: Terminator::Branch {
-            cond: more,
-            then_bb: once,
-            then_args: vec![],
-            else_bb: exit,
-            else_args: head.params.iter().map(|p| p.0).collect(),
-        },
-    };
-    rename.insert(original, guard);
-    rename_uses(&mut pair.body, &rename);
-    rename.insert(original, more);
-    cleanup.id = once;
-    for inst in &mut cleanup.insts {
-        let Inst::BinOp { dst, .. } = inst else {
-            unreachable!()
-        };
-        let old = *dst;
-        let ty = types[old.0 as usize];
-        *dst = fresh(types, ty);
-        rename.insert(old, *dst);
-    }
-    super::for_edges(&mut cleanup.term, |target, _| *target = exit);
-    rename_uses(&mut cleanup, &rename);
-    func.blocks.extend([test, cleanup, finish]);
-}
-
-fn apply(func: &mut IrFunc, mut pair: Pair) {
-    use IrBinOp::*;
-
-    let types = &mut func.value_types;
-    let mut hoisted = Vec::new();
-    let mut constant = |types: &mut Vec<IrType>, ty, val| {
-        let dst = fresh(types, ty);
-        hoisted.push(Inst::ConstInt { dst, val, ty });
-        dst
-    };
-    let two = constant(types, IrType::I64, 2);
-    let block = &mut pair.body;
-    let mut copy = Vec::with_capacity(block.insts.len() + pair.composed.len());
-    for inst in &mut block.insts {
-        let Inst::BinOp { dst, op, lhs, rhs } = inst else {
-            unreachable!()
-        };
-        let ty = types[dst.0 as usize];
-        let (kind, left, right) = if *dst == pair.step {
-            *op = WrappingAdd;
-            (WrappingAdd, pair.index, two)
-        } else if let Some(affine) = pair.composed.get(dst) {
-            let factor = constant(types, ty, affine.factor);
-            if affine.offset == 0 {
-                (WrappingMul, affine.state, factor)
-            } else {
-                let offset = constant(types, ty, affine.offset);
-                let product = fresh(types, ty);
-                copy.push(Inst::BinOp {
-                    dst: product,
-                    op: WrappingMul,
-                    lhs: affine.state,
-                    rhs: factor,
-                });
-                (WrappingAdd, product, offset)
+            lhs: head.params[slot].0,
+            rhs: bound,
+        }];
+        super::for_edges(&mut func.blocks[pre].term, |target, _| {
+            if target.0 as usize == header {
+                *target = head.id;
             }
-        } else {
-            (
-                *op,
-                *pair.second.get(lhs).unwrap_or(lhs),
-                *pair.second.get(rhs).unwrap_or(rhs),
-            )
-        };
-        let result = fresh(types, ty);
-        copy.push(Inst::BinOp {
-            dst: result,
-            op: kind,
-            lhs: left,
-            rhs: right,
         });
-        pair.second.insert(*dst, result);
     }
-    let tail = pair.tail.map(|limit| (limit, block.clone()));
-    block.insts.extend(copy);
-    super::visit_term_uses(&mut block.term, |v| *v = *pair.second.get(v).unwrap_or(v));
-    func.blocks[pair.pre].insts.extend(hoisted);
-    let Terminator::Branch { then_args, .. } = &mut func.blocks[pair.header].term else {
+    then_args.clear();
+    let mut state: Vec<_> = head.params.iter().map(|p| p.0).collect();
+    let Terminator::Jump { args, .. } = &body.term else {
         unreachable!()
     };
-    then_args.clear();
-    if let Some((limit, cleanup)) = tail {
-        add_tail(func, &mut pair, limit, cleanup);
+    for lane in 1..=lanes {
+        for (&(old, _), &current) in func.blocks[header].params.iter().zip(&state) {
+            rename.insert(old, current);
+        }
+        let stride = fresh(&mut func.value_types, IrType::I64);
+        func.blocks[pre].insts.push(Inst::ConstInt {
+            dst: stride,
+            val: lane as i64,
+            ty: IrType::I64,
+        });
+        for src in &body.insts {
+            let mut copy = src.clone();
+            super::visit_inst_uses(&mut copy, |v| *v = *rename.get(v).unwrap_or(v));
+            super::inline::remap_defs(&mut copy, |dst| {
+                let old = *dst;
+                let ty = func.value_types[old.0 as usize];
+                *dst = fresh(&mut func.value_types, ty);
+                rename.insert(old, *dst);
+            });
+            if matches!(src, Inst::BinOp {dst,..} if *dst == step) {
+                copy = Inst::BinOp {
+                    dst: rename[&step],
+                    op: IrBinOp::WrappingAdd,
+                    lhs: head.params[slot].0,
+                    rhs: stride,
+                };
+            }
+            expanded.insts.push(copy);
+        }
+        state = args.iter().map(|v| *rename.get(v).unwrap_or(v)).collect();
     }
-    let body = pair.body.id.0 as usize;
-    func.blocks[body] = pair.body;
+    expanded.term = Terminator::Jump {
+        target: head.id,
+        args: state,
+    };
+    if tail {
+        func.blocks.extend([head, expanded]);
+    } else {
+        func.blocks[header] = head;
+        func.blocks[body.id.0 as usize] = expanded;
+    }
 }
 
 pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
     let mut constants = None;
+    let mut vectors = None;
     let mut changed = false;
     for &header in &cfg.rpo {
         if header != 0
             && cfg.preds[header].len() == 2
-            && (2..=MAX_PARAMS).contains(&func.blocks[header].params.len())
+            && (1..=MAX_PARAMS).contains(&func.blocks[header].params.len())
         {
+            if vectors.get_or_insert_with(|| word_ir::simd::plans(func))[header].is_some() {
+                continue;
+            }
             let values = constants.get_or_insert_with(|| collect_consts(func));
-            if let Some(pair) = analyze(func, cfg, header, values) {
-                apply(func, pair);
+            if let Some(batch) = analyze(func, cfg, header, values) {
+                apply(func, batch);
                 changed = true;
             }
         }

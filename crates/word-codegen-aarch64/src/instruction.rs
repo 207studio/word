@@ -1,0 +1,615 @@
+use super::*;
+
+impl CodegenAArch64 {
+    pub(super) fn compile_inst(
+        &mut self,
+        inst: &Inst,
+        func: &IrFunc,
+        layout: &FnLayout,
+        module: &IrModule,
+        is_object: bool,
+    ) -> Result<(), String> {
+        match inst {
+            Inst::Debug(event) => {
+                self.lines
+                    .event(self.code.len(), event, 29, &layout.slot_disps)?
+            }
+            Inst::SourceLine(source) => self.lines.record(self.code.len(), *source),
+            Inst::ConstInt { dst, val, .. } => {
+                if !matches!(layout.loc(*dst)?, Location::Immediate(_)) {
+                    let reg = layout.output(*dst, X9)?;
+                    self.emit_mov_imm64(reg, *val as u64);
+                    self.emit_store_val(*dst, reg, layout)?;
+                }
+            }
+            Inst::StrPtr { dst, str_id } => {
+                let roff = self.intern_str_id(str_id.0, module)?;
+                let reg = layout.output(*dst, X9)?;
+                self.emit_load_rodata_addr(reg, roff);
+                self.emit_store_val(*dst, reg, layout)?;
+            }
+            Inst::BinOp { dst, op, lhs, rhs } => {
+                let ty = value_ty(func, *lhs)?;
+                let result_ty = value_ty(func, *dst)?;
+                let reg = layout.output(*dst, if result_ty.is_float() { num::FT0 } else { X9 })?;
+                let left = self.left_operand(*lhs, ty, layout)?;
+                if !ty.is_float() && self.try_immediate(*op, ty, reg, left, layout.loc(*rhs)?) {
+                    return self.emit_store_val(*dst, reg, layout);
+                }
+                let right = self.right_operand(*rhs, ty, layout)?;
+                self.emit_ir_binop(*op, ty, reg, left, right)?;
+                self.emit_result(*dst, reg, result_ty, layout)?;
+            }
+            Inst::UnOp { dst, op, val } => {
+                let ty = value_ty(func, *val)?;
+                let src = self.left_operand(*val, ty, layout)?;
+                let reg = layout.output(*dst, if ty.is_float() { num::FT0 } else { X9 })?;
+                self.emit_unop(*op, ty, reg, src)?;
+                self.emit_result(*dst, reg, ty, layout)?;
+            }
+            Inst::ConstFloat { dst, bits, ty } => {
+                let bits = match ty {
+                    IrType::F32 => *bits & 0xFFFF_FFFF,
+                    IrType::F64 => *bits,
+                    other => {
+                        return Err(format!(
+                            "codegen (aarch64): float constant of type {:?}",
+                            other
+                        ))
+                    }
+                };
+                self.emit_mov_imm64(X9, bits);
+                self.emit_store_val(*dst, X9, layout)?;
+            }
+            Inst::Cast { dst, val, from, to } => {
+                let src = self.left_operand(*val, *from, layout)?;
+                let reg = layout.output(*dst, if to.is_float() { num::FT0 } else { X9 })?;
+                self.emit_cast(reg, src, *from, *to)?;
+                self.emit_result(*dst, reg, *to, layout)?;
+            }
+            Inst::ExternCall {
+                dst,
+                name,
+                args,
+                arg_tys,
+                ret_ty,
+            } => {
+                if !is_object {
+                    return Err(format!(
+                        "codegen (elf-arm64): unresolved extern symbol(s): {}",
+                        name
+                    ));
+                }
+                if args.len() != arg_tys.len() {
+                    return Err(format!(
+                        "codegen (aarch64): extern '{}' argument/type count mismatch",
+                        name
+                    ));
+                }
+                let mut abi = AbiAssigner::new(self.apple_abi, false);
+                let moves: Vec<AbiArg> = args
+                    .iter()
+                    .zip(arg_tys)
+                    .map(|(&val, &ty)| AbiArg {
+                        val,
+                        ty,
+                        loc: abi.scalar(ty),
+                    })
+                    .collect();
+                let stack = abi.stack_bytes();
+                self.emit_args(&moves, stack, layout)?;
+                self.extern_relocs.push(Arm64ExternReloc {
+                    code_offset: self.code.len(),
+                    symbol: name.clone(),
+                });
+                self.emit_u32(enc_bl(0));
+                self.emit_sp_add(stack);
+                if let Some(d) = dst {
+                    if ret_ty.is_float() {
+                        self.emit_fp_result(*d, 0, *ret_ty, layout)?;
+                    } else {
+                        self.emit_canonical(X0, *ret_ty);
+                        self.emit_store_val(*d, X0, layout)?;
+                    }
+                }
+            }
+            Inst::FuncAddr { dst, func: target } => {
+                let name = &module
+                    .functions
+                    .get(target.0 as usize)
+                    .ok_or_else(|| format!("codegen (aarch64): invalid FuncId({})", target.0))?
+                    .name;
+                let reg = layout.output(*dst, X9)?;
+                self.emit_func_addr(reg, name);
+                self.emit_store_val(*dst, reg, layout)?;
+            }
+            Inst::MaskU8 { dst, val } => {
+                let src = self.gpr(*val, X9, layout)?;
+                let reg = layout.output(*dst, X9)?;
+                self.emit_u32(enc_and_u8(reg, src));
+                self.emit_store_val(*dst, reg, layout)?;
+            }
+            Inst::SlotAddr { dst, slot } => {
+                let disp = *layout
+                    .slot_disps
+                    .get(slot.0 as usize)
+                    .ok_or_else(|| format!("codegen (aarch64): invalid SlotId({})", slot.0))?;
+                let reg = layout.output(*dst, X9)?;
+                self.emit_add_disp(reg, FP, disp);
+                self.emit_store_val(*dst, reg, layout)?;
+            }
+            Inst::SRetAddr { dst } => {
+                let disp = layout.sret_disp.ok_or_else(|| {
+                    format!(
+                        "codegen (aarch64): SRetAddr in non-SRet function '{}'",
+                        func.name
+                    )
+                })?;
+                let reg = layout.output(*dst, X9)?;
+                self.emit_load_fp(reg, disp, MemWidth::I64);
+                self.emit_store_val(*dst, reg, layout)?;
+            }
+            Inst::Load {
+                dst,
+                addr,
+                offset,
+                width,
+            } => {
+                let (base, disp) = self.memory_operand(*addr, *offset, layout)?;
+                let ty = value_ty(func, *dst)?;
+                let reg = layout.output(*dst, if ty.is_float() { num::FT0 } else { X10 })?;
+                self.emit_load_reg_disp(reg, base, disp, *width);
+                self.emit_result(*dst, reg, ty, layout)?;
+            }
+            Inst::Store {
+                addr,
+                offset,
+                val,
+                width,
+            } => {
+                let (base, disp) = self.memory_operand(*addr, *offset, layout)?;
+                let src = if matches!(width, MemWidth::F32 | MemWidth::F64) {
+                    self.fpr(*val, num::FT0, layout)?
+                } else {
+                    self.gpr(*val, X10, layout)?
+                };
+                self.emit_store_reg_disp(base, disp, src, *width);
+            }
+            Inst::MemCopy { dst, src, size } => {
+                if *size > 0 {
+                    let dest = self.gpr(*dst, X12, layout)?;
+                    let source = self.gpr(*src, X11, layout)?;
+                    self.emit_u32(enc_cmp_reg(dest, source));
+                    let bhi_bwd = self.emit_b_cond_placeholder(COND_HI);
+
+                    self.emit_u32(enc_movz(X13, 0, 0));
+                    self.emit_mov_imm64(X10, *size as u64);
+                    let fwd_loop = self.code.len();
+                    self.emit_u32(enc_ldrb_reg(X14, source, X13));
+                    self.emit_u32(enc_strb_reg(X14, dest, X13));
+                    self.emit_u32(enc_add_imm(X13, X13, 1, false));
+                    self.emit_u32(enc_cmp_reg(X13, X10));
+                    let fwd_back = ((fwd_loop as isize - self.code.len() as isize) / 4) as i32;
+                    self.emit_u32(enc_b_cond(COND_CC, fwd_back));
+                    let b_done = self.emit_b_placeholder();
+
+                    let bwd_off = self.code.len();
+                    self.patch_b_cond(bhi_bwd, COND_HI, bwd_off)?;
+                    self.emit_mov_imm64(X13, *size as u64);
+                    let bwd_loop = self.code.len();
+                    self.emit_u32(enc_sub_imm(X13, X13, 1, false));
+                    self.emit_u32(enc_ldrb_reg(X14, source, X13));
+                    self.emit_u32(enc_strb_reg(X14, dest, X13));
+                    let bwd_back = ((bwd_loop as isize - self.code.len() as isize) / 4) as i32;
+                    self.emit_u32(enc_cbnz(X13, bwd_back));
+
+                    let done_off = self.code.len();
+                    self.patch_b(b_done, done_off)?;
+                }
+            }
+            Inst::MemZero { dst, size } => {
+                if *size > 0 {
+                    let dest = self.gpr(*dst, X12, layout)?;
+                    if *size <= 64 && *size % 8 == 0 {
+                        for off in (0..*size).step_by(8) {
+                            self.emit_u32(enc_str_uimm(XZR, dest, (off / 8) as u32));
+                        }
+                    } else if *size == 1 {
+                        self.emit_u32(enc_strb_uimm(XZR, dest, 0));
+                    } else {
+                        self.emit_mov_imm64(X13, *size as u64);
+                        let loop_pos = self.code.len();
+                        self.emit_u32(enc_sub_imm(X13, X13, 1, false));
+                        self.emit_u32(enc_strb_reg(XZR, dest, X13));
+                        let back = ((loop_pos as isize - self.code.len() as isize) / 4) as i32;
+                        self.emit_u32(enc_cbnz(X13, back));
+                    }
+                }
+            }
+            Inst::Call {
+                dst,
+                dst_len,
+                callee,
+                args,
+                sret,
+            } => {
+                let call = CallOperands {
+                    dst: *dst,
+                    dst_len: *dst_len,
+                    callee: *callee,
+                    args,
+                    sret: *sret,
+                };
+                self.compile_call(call, layout, module)?;
+            }
+            Inst::Intrinsic {
+                dst,
+                dst_len,
+                kind,
+                args,
+            } => {
+                let (min, max) = rt::intrinsic_arity(*kind);
+                if args.len() < min || args.len() > max {
+                    return Err(format!(
+                        "codegen (aarch64): intrinsic '{:?}' expects {}..={} args, got {}",
+                        kind,
+                        min,
+                        max,
+                        args.len()
+                    ));
+                }
+                if self.compile_shared_intrinsic(*dst, *kind, args, layout)? {
+                } else if is_object {
+                    self.compile_darwin_intrinsic(*dst, *dst_len, *kind, args, layout)?;
+                } else {
+                    self.compile_intrinsic(*dst, *dst_len, *kind, args, layout)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_call(
+        &mut self,
+        call: CallOperands<'_>,
+        layout: &FnLayout,
+        module: &IrModule,
+    ) -> Result<(), String> {
+        let CallOperands {
+            dst,
+            dst_len,
+            callee,
+            args,
+            sret,
+        } = call;
+        let callee_fn = module
+            .functions
+            .get(callee.0 as usize)
+            .ok_or_else(|| format!("codegen (aarch64): invalid FuncId({})", callee.0))?;
+
+        let mut abi = AbiAssigner::new(self.apple_abi, sret.is_some());
+        let mut moves = abi.params(&callee_fn.params, callee_fn.is_extern_c);
+        if moves.len() != args.len() {
+            return Err(format!(
+                "codegen (aarch64): call to '{}' has a mismatched argument count",
+                callee_fn.name
+            ));
+        }
+        for (slot, &arg) in moves.iter_mut().zip(args) {
+            slot.val = arg;
+        }
+        if let Some(sv) = sret {
+            moves.push(AbiArg {
+                val: sv,
+                ty: IrType::Ptr,
+                loc: ArgLoc::Gpr(X0),
+            });
+        }
+
+        let stack = abi.stack_bytes();
+        self.emit_args(&moves, stack, layout)?;
+        self.emit_bl_placeholder(&callee_fn.name);
+        self.emit_sp_add(stack);
+
+        if let Some(d) = dst {
+            match callee_fn.ret_ty {
+                IrRetTy::Scalar(ty) if ty.is_float() => self.emit_fp_result(d, 0, ty, layout)?,
+                _ => self.emit_store_val(d, X0, layout)?,
+            }
+        }
+        if let Some(dl) = dst_len {
+            self.emit_store_val(dl, X1, layout)?;
+        }
+
+        Ok(())
+    }
+
+    fn emit_args(&mut self, moves: &[AbiArg], stack: u32, layout: &FnLayout) -> Result<(), String> {
+        if self
+            .frame_limit
+            .is_some_and(|max| stack > max.saturating_sub(layout.frame_size))
+        {
+            return Err("codegen (aarch64): argument area can skip the thread stack guard".into());
+        }
+        self.emit_sp_sub(stack);
+        for m in moves {
+            match m.loc {
+                ArgLoc::Gpr(reg) => self.emit_load_val(reg, m.val, layout)?,
+                ArgLoc::Fpr(reg) => self.emit_fp_arg(reg, m.val, m.ty, layout)?,
+                ArgLoc::Stack { off, width } => {
+                    let off = i32::try_from(off)
+                        .map_err(|_| "codegen (aarch64): argument area overflow".to_string())?;
+                    let (reg, width) = if m.ty.is_float() {
+                        (self.fpr(m.val, num::FT0, layout)?, width)
+                    } else {
+                        let width = if self.apple_abi { width } else { MemWidth::I64 };
+                        (self.gpr(m.val, X9, layout)?, width)
+                    };
+                    self.emit_store_reg_disp(SP, off, reg, width);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_intrinsic(
+        &mut self,
+        dst: Option<ValueId>,
+        dst_len: Option<ValueId>,
+        kind: IntrinsicKind,
+        args: &[ValueId],
+        layout: &FnLayout,
+    ) -> Result<(), String> {
+        match kind {
+            IntrinsicKind::IoWriteStr | IntrinsicKind::IoWriteFloat => {
+                self.emit_u32(enc_movz(X0, 1, 0));
+                self.emit_load_val(X1, args[0], layout)?;
+                self.emit_load_val(X2, args[1], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::IoWrite => match args.len() {
+                1 => {
+                    self.emit_load_val(X0, args[0], layout)?;
+                    self.emit_u32(enc_movz(X1, 0, 0));
+                    self.emit_runtime_call("$rt_print_i64");
+                }
+                2 => {
+                    self.emit_u32(enc_movz(X0, 1, 0));
+                    self.emit_load_val(X1, args[0], layout)?;
+                    self.emit_load_val(X2, args[1], layout)?;
+                    self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+                    self.emit_u32(enc_svc0());
+                }
+                3 => {
+                    self.emit_load_val(X0, args[0], layout)?;
+                    self.emit_load_val(X1, args[1], layout)?;
+                    self.emit_load_val(X2, args[2], layout)?;
+                    self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+                    self.emit_u32(enc_svc0());
+                }
+                n => {
+                    return Err(format!(
+                        "codegen (aarch64): IoWrite expects 1..=3 args, got {}",
+                        n
+                    ));
+                }
+            },
+            IntrinsicKind::IoPrintI64 => {
+                self.emit_load_val(X0, args[0], layout)?;
+                if args.len() >= 2 {
+                    self.emit_load_val(X1, args[1], layout)?;
+                } else {
+                    self.emit_u32(enc_movz(X1, 0, 0));
+                }
+                self.emit_runtime_call("$rt_print_i64");
+            }
+            IntrinsicKind::IoPrintln => {
+                if args.len() == 1 {
+                    self.emit_load_val(X0, args[0], layout)?;
+                    self.emit_u32(enc_movz(X1, 1, 0));
+                    self.emit_runtime_call("$rt_print_i64");
+                } else {
+                    self.emit_load_val(X0, args[0], layout)?;
+                    self.emit_load_val(X1, args[1], layout)?;
+                    self.emit_runtime_call("$rt_println_str");
+                }
+            }
+            IntrinsicKind::ClockNowNs => {
+                self.emit_u32(enc_sub_imm(SP, SP, 16, false));
+                self.emit_u32(enc_movz(X0, 1, 0));
+                self.emit_u32(enc_mov_sp(X1, SP));
+                self.emit_u32(enc_movz(X8, SYS_CLOCK_GETTIME as u16, 0));
+                self.emit_u32(enc_svc0());
+                self.emit_u32(enc_ldr_uimm(X0, SP, 0));
+                self.emit_u32(enc_ldr_uimm(X9, SP, 1));
+                self.emit_mov_imm64(X10, 1_000_000_000);
+                self.emit_u32(enc_mul(X0, X0, X10));
+                self.emit_u32(enc_add_reg(X0, X0, X9));
+                self.emit_u32(enc_add_imm(SP, SP, 16, false));
+            }
+            IntrinsicKind::MemAlloc => {
+                self.emit_load_val(X1, args[0], layout)?;
+                self.emit_u32(enc_movz(X0, 0, 0));
+                self.emit_u32(enc_movz(X2, 3, 0));
+                self.emit_u32(enc_movz(X3, 0x22, 0));
+                self.emit_u32(enc_movn(X4, 0, 0));
+                self.emit_u32(enc_movz(X5, 0, 0));
+                self.emit_u32(enc_movz(X8, SYS_MMAP as u16, 0));
+                self.emit_u32(enc_svc0());
+                self.emit_u32(enc_adds_imm(XZR, X0, 4095, false));
+                self.emit_u32(enc_b_cond(COND_CC, 2));
+                self.emit_u32(enc_brk(1));
+            }
+            IntrinsicKind::MemRealloc => {
+                for (reg, &arg) in [X0, X1, X2].into_iter().zip(args) {
+                    self.emit_load_val(reg, arg, layout)?;
+                    self.require_positive(reg);
+                }
+                self.emit_u32(enc_movz(X3, 1, 0));
+                self.emit_u32(enc_movz(X8, SYS_MREMAP as u16, 0));
+                self.emit_u32(enc_svc0());
+                self.require_positive(X0);
+                self.emit_u32(enc_subs_reg(X9, X2, X1));
+                let no_growth = self.emit_b_cond_placeholder(COND_LE);
+                self.emit_u32(enc_add_reg(X10, X0, X1));
+                self.emit_u32(enc_movz(X11, 1, 1));
+                self.emit_u32(enc_cmp_reg(X9, X11));
+                self.emit_u32(enc_csel(X9, X9, X11, COND_LS));
+                let start = self.code.len();
+                self.emit_u32(enc_sub_imm(X9, X9, 1, false));
+                self.emit_u32(enc_strb_reg(XZR, X10, X9));
+                let back = self.here_branch_back(start);
+                self.emit_u32(enc_cbnz(X9, back));
+                self.patch_b_cond(no_growth, COND_LE, self.code.len())?;
+            }
+            IntrinsicKind::MemFree => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_MUNMAP as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::OsArgc => {
+                self.emit_load_bss_addr(X9);
+                self.emit_u32(enc_ldr_uimm(X9, X9, 0));
+                self.emit_u32(enc_ldr_uimm(X0, X9, 0));
+            }
+            IntrinsicKind::OsArgv => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_runtime_call("$rt_os_argv");
+            }
+            IntrinsicKind::OsExecSh => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_runtime_call("$rt_os_exec_sh");
+            }
+            IntrinsicKind::FsOpen => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_load_val(X2, args[2], layout)?;
+                self.emit_load_val(X3, args[3], layout)?;
+                self.emit_runtime_call("$rt_fs_open");
+            }
+            IntrinsicKind::FsRead => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_load_val(X2, args[2], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_READ as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::FsWrite => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_load_val(X2, args[2], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_WRITE as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::FsClose | IntrinsicKind::NetClose => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_CLOSE as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::NetTcpListen => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_runtime_call("$rt_net_tcp_listen");
+            }
+            IntrinsicKind::NetTcpAccept => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_u32(enc_movz(X1, 0, 0));
+                self.emit_u32(enc_movz(X2, 0, 0));
+                self.emit_u32(enc_movz(X8, SYS_ACCEPT as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::NetTcpConnect => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_runtime_call("$rt_net_tcp_connect");
+            }
+            IntrinsicKind::NetSend => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_load_val(X2, args[2], layout)?;
+                self.emit_u32(enc_movz(X3, MSG_NOSIGNAL, 0));
+                self.emit_u32(enc_movz(X4, 0, 0));
+                self.emit_u32(enc_movz(X5, 0, 0));
+                self.emit_u32(enc_movz(X8, SYS_SENDTO as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::NetRecv => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_load_val(X2, args[2], layout)?;
+                self.emit_u32(enc_movz(X3, 0, 0));
+                self.emit_u32(enc_movz(X4, 0, 0));
+                self.emit_u32(enc_movz(X5, 0, 0));
+                self.emit_u32(enc_movz(X8, SYS_RECVFROM as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::MemMove => {
+                self.emit_load_val(X9, args[0], layout)?;
+                self.emit_load_val(X10, args[1], layout)?;
+                self.emit_load_val(X11, args[2], layout)?;
+                self.emit_memmove_loop();
+            }
+            IntrinsicKind::OsExit => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_u32(enc_movz(X8, SYS_EXIT_GROUP as u16, 0));
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::OsEnvLen | IntrinsicKind::OsEnv => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X1, args[1], layout)?;
+                self.emit_runtime_call("$rt_env");
+                if kind == IntrinsicKind::OsEnvLen {
+                    self.emit_u32(enc_mov_reg(X0, X1));
+                } else {
+                    self.emit_u32(enc_cmp_imm(X1, 0));
+                    self.emit_u32(enc_csel(X1, XZR, X1, COND_LT));
+                }
+            }
+            IntrinsicKind::SyncWait => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X2, args[1], layout)?;
+                self.emit_canonical(X2, IrType::U32);
+                self.emit_linux_futex(FUTEX_WAIT_PRIVATE);
+            }
+            IntrinsicKind::SyncWakeOne => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_u32(enc_movz(X2, 1, 0));
+                self.emit_linux_futex(FUTEX_WAKE_PRIVATE);
+            }
+            IntrinsicKind::OsSyscall6 => {
+                for (reg, &arg) in [X8, X0, X1, X2, X3, X4, X5].iter().zip(args) {
+                    self.emit_load_val(*reg, arg, layout)?;
+                }
+                self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::Trap
+            | IntrinsicKind::AtomicLoad
+            | IntrinsicKind::AtomicStore
+            | IntrinsicKind::AtomicCas
+            | IntrinsicKind::AtomicFetchAdd
+            | IntrinsicKind::ThreadSpawn
+            | IntrinsicKind::ThreadJoin => {
+                return Err(format!(
+                    "codegen (elf-arm64): intrinsic '{:?}' reached the syscall path",
+                    kind
+                ));
+            }
+            IntrinsicKind::HwOut | IntrinsicKind::HwIn => {
+                return Err(format!(
+                    "codegen (elf-arm64): bare-metal hardware intrinsic '{:?}' is forbidden in Linux ELF executables",
+                    kind
+                ));
+            }
+        }
+
+        if let Some(d) = dst {
+            self.emit_store_val(d, X0, layout)?;
+        }
+        if let Some(dl) = dst_len {
+            self.emit_store_val(dl, X1, layout)?;
+        }
+        Ok(())
+    }
+}

@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use word_ast::ast::*;
-use word_hir::{LoopVersion, Place, Projection};
+use word_hir::{HirExpr, LoopVersion, Place, Projection};
 use word_smt::{Formula, LinExpr};
 use word_verify_logic::affine::Affine;
 
@@ -22,7 +22,7 @@ pub(crate) const FUNCTION_QUERIES: usize = 1024;
 pub(crate) struct Discovery {
     used: Rc<Cell<usize>>,
     limit: Option<usize>,
-    selected: BTreeMap<usize, Plan>,
+    selected: BTreeMap<word_own::HirPath, Plan>,
 }
 
 impl Discovery {
@@ -30,25 +30,21 @@ impl Discovery {
         self.limit.is_some()
     }
 
-    pub(crate) fn selected(&self, stmt: &Stmt, st: &VerifyState) -> Option<Plan> {
-        let mut plan = self
-            .selected
-            .get(&(std::ptr::from_ref(stmt) as usize))?
-            .clone();
+    pub(crate) fn selected(&self, path: &word_own::HirPath, st: &VerifyState) -> Option<Plan> {
+        let mut plan = self.selected.get(path)?.clone();
         for (key, entry) in plan.bindings.values_mut() {
             *entry = st.current_ssa(key);
         }
         Some(plan)
     }
 
-    pub(crate) fn remember(&mut self, stmt: &Stmt, plan: &Plan) {
+    pub(crate) fn remember(&mut self, path: &word_own::HirPath, plan: &Plan) {
         if self.in_trial() {
             let mut recipe = plan.clone();
             for (_, entry) in recipe.bindings.values_mut() {
                 entry.clear();
             }
-            self.selected
-                .insert(std::ptr::from_ref(stmt) as usize, recipe);
+            self.selected.insert(path.clone(), recipe);
         }
     }
 
@@ -312,43 +308,57 @@ fn literal(e: &Expr) -> Option<i128> {
     }
 }
 
-fn step(name: &str, expr: &Expr, value: impl Fn(&Expr) -> Option<i128>) -> Option<i128> {
+fn step(name: &str, expr: &Expr, value: impl Fn(&Expr, usize) -> Option<i128>) -> Option<i128> {
     let ExprKind::BinOp(op, a, b) = &expr.kind else {
         return None;
     };
     if field_path(a).as_deref() == Some(name) {
         match op {
-            BinOp::Add => value(b),
-            BinOp::Sub => value(b)?.checked_neg(),
+            BinOp::Add => value(b, 1),
+            BinOp::Sub => value(b, 1)?.checked_neg(),
             _ => None,
         }
     } else if *op == BinOp::Add && field_path(b).as_deref() == Some(name) {
-        value(a)
+        value(a, 0)
     } else {
         None
     }
 }
 
-fn updates<'a>(body: &'a [Stmt], out: &mut Vec<(String, &'a Expr)>) {
-    for stmt in body {
+type Update<'a> = (String, &'a Expr, Option<&'a HirExpr>);
+
+fn updates<'a>(
+    facts: &crate::hir_view::FnFacts<'a>,
+    parent: &word_own::HirPath,
+    body: &'a [Stmt],
+    out: &mut Vec<Update<'a>>,
+) {
+    for (i, stmt) in body.iter().enumerate() {
+        let path = parent.child(i);
         match &stmt.kind {
-            StmtKind::Assign { name, value } => out.push((name.clone(), value)),
+            StmtKind::Assign { name, value } => {
+                out.push((name.clone(), value, facts.root_expr(&path)))
+            }
             StmtKind::FieldAssign {
                 target,
                 fields,
                 value,
-            } => out.push((format!("{}.{}", target, fields.join(".")), value)),
+            } => out.push((
+                format!("{}.{}", target, fields.join(".")),
+                value,
+                facts.root_expr(&path),
+            )),
             StmtKind::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                updates(then_body, out);
-                updates(else_body, out);
+                updates(facts, &path.child(0), then_body, out);
+                updates(facts, &path.child(1), else_body, out);
             }
             StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
-                for arm in arms {
-                    updates(&arm.body, out);
+                for (j, arm) in arms.iter().enumerate() {
+                    updates(facts, &path.child(j), &arm.body, out);
                 }
             }
             _ => {}
@@ -480,7 +490,7 @@ impl Generator<'_, '_, '_> {
                 .any(|(i, _)| self.writes.contains(&key[..i]))
     }
 
-    fn bounds(&self, e: &Expr) -> Option<(i128, i128)> {
+    fn bounds(&self, e: &Expr, node: Option<&HirExpr>) -> Option<(i128, i128)> {
         if let Some(key) = field_path(e) {
             if !self.is_written(&key) && self.st.var_types.contains_key(key.split('.').next()?) {
                 if let Some(range) = extract_lin_bounds(
@@ -493,13 +503,13 @@ impl Generator<'_, '_, '_> {
         }
         let ty = self
             .cx
-            .backend_type(&self.st.crate_name, None, self.cx.facts.expr_ty(e))?;
+            .backend_type(&self.st.crate_name, None, node.map(|n| &n.ty))?;
         ty.int_bounds()
     }
 
-    fn constant(&self, e: &Expr) -> Option<i128> {
+    fn constant(&self, e: &Expr, node: Option<&HirExpr>) -> Option<i128> {
         literal(e).or_else(|| {
-            let (low, high) = self.bounds(e)?;
+            let (low, high) = self.bounds(e, node)?;
             (low == high).then_some(low)
         })
     }
@@ -508,6 +518,7 @@ impl Generator<'_, '_, '_> {
         &mut self,
         name: &str,
         x: &Expr,
+        node: Option<&HirExpr>,
         delta: &Value,
         counter: &Value,
         upper: &Value,
@@ -517,10 +528,10 @@ impl Generator<'_, '_, '_> {
         let ExprKind::BinOp(op @ (BinOp::Add | BinOp::Sub), a, b) = &x.kind else {
             return None;
         };
-        let term = if field_path(a).as_deref() == Some(name) {
-            b
+        let (term, side) = if field_path(a).as_deref() == Some(name) {
+            (b, 1)
         } else if *op == BinOp::Add && field_path(b).as_deref() == Some(name) {
-            a
+            (a, 0)
         } else {
             return None;
         };
@@ -534,7 +545,7 @@ impl Generator<'_, '_, '_> {
                 extract_lin_bounds(&self.st.path_conds, &high)?.1,
             )
         } else {
-            self.bounds(term)?
+            self.bounds(term, crate::hir_view::child(node, side))?
         };
         if *op == BinOp::Sub {
             (lo, hi) = (hi.checked_neg()?, lo.checked_neg()?);
@@ -670,7 +681,7 @@ impl Generator<'_, '_, '_> {
         op: BinOp,
         left: &Expr,
         right: &Expr,
-        assignments: &[(String, &Expr)],
+        assignments: &[Update<'_>],
     ) -> Option<()> {
         let (lo, hi) = match op {
             BinOp::Lt | BinOp::Le => (left, right),
@@ -700,8 +711,10 @@ impl Generator<'_, '_, '_> {
         };
         let zero = Value::constant(0);
         let mut stride = 1;
-        for (key, x) in assignments {
-            if let Some(k) = step(key, x, |term| self.constant(term)) {
+        for (key, x, node) in assignments {
+            if let Some(k) = step(key, x, |term, side| {
+                self.constant(term, crate::hir_view::child(*node, side))
+            }) {
                 if field_path(lo).as_ref() == Some(key) {
                     stride = stride.max(k);
                 }
@@ -744,13 +757,13 @@ impl Generator<'_, '_, '_> {
         } else {
             lower.checked_sub(&lo0)?
         };
-        for (name, x) in assignments {
+        for (name, x, node) in assignments {
             if field_path(lo).as_ref() == Some(name) || field_path(hi).as_ref() == Some(name) {
                 continue;
             }
             let Some(v) = self.place(name) else { continue };
             let init = entry(&v)?;
-            self.accumulator(name, x, &delta, &lower, &limit);
+            self.accumulator(name, x, *node, &delta, &lower, &limit);
             if let ExprKind::BinOp(BinOp::BitAnd, left, right) = &x.kind {
                 for operand in [right, left] {
                     if let Some(mask) = self.value(operand) {
@@ -769,7 +782,7 @@ impl Generator<'_, '_, '_> {
         Some(())
     }
 
-    fn guard(&mut self, e: &Expr, assignments: &[(String, &Expr)]) {
+    fn guard(&mut self, e: &Expr, assignments: &[Update<'_>]) {
         if let ExprKind::BinOp(op, l, r) = &e.kind {
             if *op == BinOp::And {
                 self.guard(l, assignments);
@@ -779,9 +792,13 @@ impl Generator<'_, '_, '_> {
                     let Some(path) = field_path(counter) else {
                         continue;
                     };
-                    if let Some(stride) = assignments.iter().find_map(|(key, value)| {
+                    if let Some(stride) = assignments.iter().find_map(|(key, value, node)| {
                         (key == &path)
-                            .then(|| step(key, value, |term| self.constant(term)))
+                            .then(|| {
+                                step(key, value, |term, side| {
+                                    self.constant(term, crate::hir_view::child(*node, side))
+                                })
+                            })
                             .flatten()
                     }) {
                         let direction = if stride > 0 { BinOp::Lt } else { BinOp::Gt };
@@ -838,7 +855,7 @@ pub(crate) fn generate(
         plan: Plan::default(),
     };
     let mut assignments = Vec::new();
-    updates(body, &mut assignments);
+    updates(&cx.facts, &cx.facts.path.child(1), body, &mut assignments);
     generator.guard(cond, &assignments);
     generator.relations();
     generator.plan

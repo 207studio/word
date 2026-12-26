@@ -265,3 +265,24 @@ fn try_requires_the_closures_own_result_context() {
         }
     );
 }
+
+#[test]
+fn cloned_callbacks_have_independent_lexical_owners() {
+    let mut program = parse("fn both<F:Fn()->i64,G:Fn()->i64>(f:F,g:G)->i64 {ret f()+g()} fn run()->i64 {ret both(|| 1,|| 1)}");
+    let StmtKind::Return(call) = &mut program.functions[1].body[0].kind else {
+        panic!()
+    };
+    let ExprKind::Call { args, .. } = &mut call.kind else {
+        panic!()
+    };
+    args[1] = args[0].clone();
+    let plans = plan_closures(&program.clone()).unwrap();
+    assert_eq!(
+        plans
+            .closures
+            .keys()
+            .map(|key| key.lexical_path.clone())
+            .collect::<Vec<_>>(),
+        [vec![0], vec![1]]
+    );
+}

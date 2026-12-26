@@ -119,7 +119,7 @@ impl UnitCx<'_, '_> {
                 Property::Invariant(e) | Property::Measure(e) => e.clone(),
             })
             .collect();
-        if !crate::shadow::bind_loop_properties(f, span, &mut expressions) {
+        if !crate::shadow::bind_loop_properties(f, &self.facts.path, &mut expressions) {
             self.replay_error(f, &span, "loop binding");
             return None;
         }

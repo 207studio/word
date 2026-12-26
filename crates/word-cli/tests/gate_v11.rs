@@ -36,6 +36,7 @@ impl Sandbox {
         command
             .args(args)
             .current_dir(&self.0)
+            .env("WORD_CACHE_DIR", self.0.join("user-cache"))
             .env_remove("WORD_STD");
         command
     }
@@ -141,8 +142,13 @@ fn no_cache_neither_creates_nor_reads_a_cache() {
     for args in commands {
         expect(&sandbox.run(&args), 0, "");
         assert!(!contains_cache(&sandbox.0), "{:?} wrote a cache", args);
+        assert!(
+            !sandbox.0.join("user-cache").exists(),
+            "{args:?} wrote a user cache"
+        );
     }
     expect(&sandbox.run(&["verify", "f.word"]), 0, "cached=0");
+    expect(&sandbox.run(&["verify", "f.word"]), 0, "cached=2");
     expect(
         &sandbox.run(&["verify", "f.word", "--no-cache"]),
         0,

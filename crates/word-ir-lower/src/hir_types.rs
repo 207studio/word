@@ -1,13 +1,11 @@
+use crate::nodes::{Expr, ExprKind, Nodes, Stmt, StmtKind};
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use word_ast::ast::{
-    Expr, ExprKind, ExternFnDecl, FnDecl, Ownership, Program, Stmt, StmtKind, StructDecl, Type,
-};
+use word_ast::ast::{ExternFnDecl, FnDecl, Ownership, Program, StructDecl, Type};
 use word_hir::{
-    DefId, DefKind, HirCallTarget, HirError, HirExpr, HirMatchArm, HirNodeIndex, HirProgram,
-    HirStmtKind, HirTy, HirVarRef,
+    DefId, DefKind, HirCallTarget, HirError, HirMatchArm, HirNodeIndex, HirProgram, HirStmtKind,
+    HirTy, HirVarRef,
 };
 
 use word_ir::ir::{IrType, ValueId};
@@ -19,8 +17,14 @@ pub(crate) struct BodyTypes<'p> {
     hir: &'p HirProgram,
     program: &'p Program,
     callees: &'p Callees<'p>,
-    index: HirNodeIndex<'p>,
-    unmirrored: Cell<bool>,
+    pub(crate) owner: DefId,
+    pub(crate) body: Vec<Stmt<'p>>,
+    defaults: std::rc::Rc<Defaults<'p>>,
+}
+
+#[derive(Default)]
+struct Defaults<'p> {
+    values: BTreeMap<String, Vec<Option<Expr<'p>>>>,
 }
 
 pub(crate) struct HirBodies<'p> {
@@ -89,68 +93,66 @@ impl<'p> HirBodies<'p> {
                 ));
             }
         }
-        let body = |mut index: HirNodeIndex<'p>| -> Result<BodyTypes<'p>, String> {
-            for (decl, s) in program.structs.iter().zip(&hir.structs) {
-                index.include_defaults(decl, s).map_err(mirror_error)?;
-            }
-            Ok(BodyTypes {
-                hir,
-                program,
-                callees,
-                index,
-                unmirrored: Cell::new(false),
-            })
+        let mut defaults = Defaults::default();
+        for (decl, s) in program.structs.iter().zip(&hir.structs) {
+            let mut index = HirNodeIndex::empty();
+            index.include_defaults(decl, s).map_err(mirror_error)?;
+            let nodes = Nodes::new(s.def, index.expressions(), index.statements());
+            defaults
+                .values
+                .insert(decl.name.clone(), nodes.defaults(s)?);
+        }
+        let defaults = std::rc::Rc::new(defaults);
+        let body = |owner, body| BodyTypes {
+            hir,
+            program,
+            callees,
+            owner,
+            body,
+            defaults: defaults.clone(),
         };
         let functions = program
             .functions
             .iter()
             .zip(&hir.fns)
-            .map(|(decl, f)| body(HirNodeIndex::for_fn(decl, f).map_err(mirror_error)?))
-            .collect::<Result<_, _>>()?;
+            .map(|(decl, f)| {
+                let index = HirNodeIndex::for_fn(decl, f).map_err(mirror_error)?;
+                let nodes = Nodes::new(f.def_id, index.expressions(), index.statements());
+                Ok(body(f.def_id, nodes.function(f)?))
+            })
+            .collect::<Result<_, String>>()?;
         let drops = program
             .drops
             .iter()
             .zip(&hir.drops)
-            .map(|(decl, d)| body(HirNodeIndex::for_drop(decl, d).map_err(mirror_error)?))
-            .collect::<Result<_, _>>()?;
+            .map(|(decl, d)| {
+                let index = HirNodeIndex::for_drop(decl, d).map_err(mirror_error)?;
+                let nodes = Nodes::new(d.def, index.expressions(), index.statements());
+                Ok(body(d.def, nodes.body(&d.body)?))
+            })
+            .collect::<Result<_, String>>()?;
         Ok(Self {
             functions,
             drops,
-            glue: body(HirNodeIndex::empty())?,
+            glue: body(DefId(u32::MAX), Vec::new()),
         })
     }
 }
 
 impl<'p> BodyTypes<'p> {
-    pub(crate) fn expr(&self, e: &Expr) -> Option<&'p HirExpr> {
-        let found = self.index.expr(e);
-        if found.is_none() {
-            self.unmirrored.set(true);
-        }
-        found
-    }
-
     pub(crate) fn known(&self, ty: &HirTy) -> Option<Type> {
         (!has_unknown(ty)).then(|| ty.to_ast(&self.hir.defs))
     }
 
     pub(crate) fn ty(&self, e: &Expr) -> Option<Type> {
-        self.known(&self.expr(e)?.ty)
+        self.known(&e.hir.ty)
     }
 
-    pub(crate) fn target(&self, call: &Expr) -> Option<&'p HirCallTarget> {
-        match &self.expr(call)?.kind {
+    pub(crate) fn target<'a>(&self, call: &Expr<'a>) -> Option<&'a HirCallTarget> {
+        match &call.hir.kind {
             word_hir::HirExprKind::Call { target, .. } => Some(target),
             _ => None,
         }
-    }
-
-    fn stmt(&self, s: &Stmt) -> Option<&'p HirStmtKind> {
-        let found = self.index.stmt(s).map(|h| &h.kind);
-        if found.is_none() {
-            self.unmirrored.set(true);
-        }
-        found
     }
 
     pub(crate) fn proof_call(&self, expr: &Expr) -> bool {
@@ -179,15 +181,15 @@ impl<'p> BodyTypes<'p> {
     }
 
     pub(crate) fn local_ty(&self, s: &Stmt) -> Option<Type> {
-        match self.stmt(s)? {
+        match &s.hir.kind {
             HirStmtKind::Let { ty, .. } | HirStmtKind::LetMatch { ty, .. } => self.known(ty),
             _ => None,
         }
     }
 
-    pub(crate) fn arms(&self, s: &Stmt) -> Result<&'p [HirMatchArm], String> {
-        match self.stmt(s) {
-            Some(HirStmtKind::Match { arms, .. } | HirStmtKind::LetMatch { arms, .. }) => Ok(arms),
+    pub(crate) fn arms<'a>(&self, s: &Stmt<'a>) -> Result<&'a [HirMatchArm], String> {
+        match &s.hir.kind {
+            HirStmtKind::Match { arms, .. } | HirStmtKind::LetMatch { arms, .. } => Ok(arms),
             _ => Err("lower: E_HIR_MIRROR: a `match` has no HIR arms".to_string()),
         }
     }
@@ -197,15 +199,12 @@ impl<'p> BodyTypes<'p> {
         Some((name.clone(), self.known(ty)?))
     }
 
-    pub(crate) fn struct_decl(&self, name: &str) -> Option<&'p StructDecl> {
-        self.program.structs.iter().rfind(|s| s.name == name)
+    pub(crate) fn defaults(&self, name: &str) -> Option<&[Option<Expr<'p>>]> {
+        self.defaults.values.get(name).map(Vec::as_slice)
     }
 
-    pub(crate) fn check_mirrored(&self) -> Result<(), String> {
-        if self.unmirrored.get() {
-            return Err("lower: E_HIR_MIRROR: a lowered node has no HIR node".to_string());
-        }
-        Ok(())
+    pub(crate) fn struct_decl(&self, name: &str) -> Option<&'p StructDecl> {
+        self.program.structs.iter().rfind(|s| s.name == name)
     }
 }
 
@@ -298,7 +297,7 @@ impl<'p> BodyTypes<'p> {
     }
 
     pub(crate) fn thread_target(&self, arg: &Expr, name: &str) -> Option<(DefId, &'p FnDecl)> {
-        let id = match &self.expr(arg)?.kind {
+        let id = match &arg.hir.kind {
             word_hir::HirExprKind::Var {
                 res: HirVarRef::Const(id),
                 ..

@@ -37,10 +37,15 @@ impl<'a> UnitCx<'_, 'a> {
             return false;
         };
         let mut assigned = BTreeSet::new();
-        self.collect_assigned_vars_deep(f, test_prefix, &mut assigned);
-        self.collect_expr_mutated_structs(f, cond, &mut assigned);
+        self.collect_assigned_vars_deep(
+            f,
+            test_prefix,
+            Some(&self.facts.path.child(0)),
+            &mut assigned,
+        );
+        self.collect_expr_mutated_structs(f, cond, self.facts.expr, &mut assigned);
         let guard_writes = !assigned.is_empty();
-        self.collect_assigned_vars_deep(f, body, &mut assigned);
+        self.collect_assigned_vars_deep(f, body, Some(&self.facts.path.child(1)), &mut assigned);
         let mut pending: Vec<_> = assigned
             .iter()
             .map(|k| marked_array(k).unwrap_or(k).to_string())
@@ -67,7 +72,7 @@ impl<'a> UnitCx<'_, 'a> {
             guard_writes,
         };
         let diverges = f.effects.iter().any(|e| e == "diverge");
-        let plan = if let Some(selected) = self.discovery.selected(stmt, st) {
+        let plan = if let Some(selected) = self.discovery.selected(&self.facts.path, st) {
             selected
         } else if crate::loop_replay::written_only()
             || guard_writes
@@ -77,7 +82,7 @@ impl<'a> UnitCx<'_, 'a> {
             Plan::default()
         } else {
             let plan = self.discover(&context, st, cond, body, decreases.is_some());
-            self.discovery.remember(stmt, &plan);
+            self.discovery.remember(&self.facts.path, &plan);
             plan
         };
         if !self.discovery.in_trial() {
@@ -367,7 +372,13 @@ impl<'a> UnitCx<'_, 'a> {
         frame.audit = audit.clone();
         frame.measure = decreases.cloned().zip(dec_before.clone());
         let header = body_st.clone();
-        if self.verify_block(f, test_prefix, &mut body_st, fn_ret_ty) {
+        if self.verify_block(
+            f,
+            test_prefix,
+            &mut body_st,
+            fn_ret_ty,
+            &self.facts.path.child(0),
+        ) {
             self.loop_audit_end(f, &audit);
             body_st.active_loop_invs.pop();
             body_st.drop_scoped_locals(&pre_loop_roots);
@@ -408,16 +419,32 @@ impl<'a> UnitCx<'_, 'a> {
 
         let bottom = crate::loops::bottom_exit(cond, body);
         let iteration = bottom.as_ref().map_or(body.as_slice(), |b| b.prefix);
-        let body_returns = self.verify_block(f, iteration, &mut body_st, fn_ret_ty);
+        let body_returns = self.verify_block(
+            f,
+            iteration,
+            &mut body_st,
+            fn_ret_ty,
+            &self.facts.path.child(1),
+        );
         let mut exit_st = None;
         if let (Some(bottom), false) = (&bottom, body_returns) {
-            let meaning = self.eval_condition(f, bottom.exit, &mut body_st);
+            let node = self
+                .facts
+                .root_expr(&self.facts.path.child(1).child(iteration.len()));
+            let meaning =
+                self.with_expr(node, |cx| cx.eval_condition(f, bottom.exit, &mut body_st));
             let mut out = body_st.clone();
             if let Some((leaves, stays)) = meaning {
                 out.assume_guard(leaves);
                 body_st.assume_guard(stays);
             }
-            self.verify_stmt(f, bottom.step, &mut body_st, fn_ret_ty);
+            self.verify_stmt(
+                f,
+                bottom.step,
+                &mut body_st,
+                fn_ret_ty,
+                self.facts.path.child(1).child(iteration.len() + 1),
+            );
             exit_st = Some(out);
         }
 

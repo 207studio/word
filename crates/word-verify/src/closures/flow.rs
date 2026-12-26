@@ -216,6 +216,12 @@ impl Check<'_, '_> {
         let uses = last_uses(stmts);
         for (i, s) in stmts.iter().enumerate() {
             if !self.stmt(state, s)? {
+                visit(&stmts[i + 1..], None, |e| {
+                    if matches!(e.kind, ExprKind::Closure(_)) {
+                        self.plans.next();
+                    }
+                    false
+                });
                 return Ok(false);
             }
             let mut borrowed = BTreeSet::new();

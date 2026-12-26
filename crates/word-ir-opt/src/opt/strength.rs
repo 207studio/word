@@ -196,3 +196,208 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
     }
     changed
 }
+
+struct ScaledIndex {
+    pre: usize,
+    body: usize,
+    product: usize,
+    start: ValueId,
+    factor: ValueId,
+    delta: i64,
+}
+
+fn scaled_index(
+    func: &IrFunc,
+    cfg: &ControlFlow,
+    header: usize,
+    constants: &std::collections::BTreeMap<ValueId, i64>,
+) -> Option<ScaledIndex> {
+    use IrBinOp::*;
+    let head = &func.blocks[header];
+    if !(1..=4).contains(&head.params.len()) || cfg.preds[header].len() != 2 {
+        return None;
+    }
+    let Terminator::Branch {
+        then_bb,
+        else_bb,
+        cond,
+        ..
+    } = head.term
+    else {
+        return None;
+    };
+    let body = then_bb.0 as usize;
+    if then_bb == else_bb || cfg.preds[body] != [header] || !func.blocks[body].params.is_empty() {
+        return None;
+    }
+    let block = &func.blocks[body];
+    let Terminator::Jump { target, ref args } = block.term else {
+        return None;
+    };
+    if target != head.id {
+        return None;
+    }
+    let pre = *cfg.preds[header].iter().find(|&&p| p != body)?;
+    let Terminator::Jump {
+        args: ref initial, ..
+    } = func.blocks[pre].term
+    else {
+        return None;
+    };
+    for (slot, &(iv, ty)) in head.params.iter().enumerate() {
+        if ty != IrType::I64 {
+            continue;
+        }
+        let Some(step) = block.insts.iter().find_map(|inst| match *inst {
+            Inst::BinOp {
+                dst,
+                op: Add | WrappingAdd,
+                lhs,
+                rhs,
+            } if dst == args[slot] && lhs == iv => constants.get(&rhs).copied(),
+            Inst::BinOp {
+                dst,
+                op: Sub | WrappingSub,
+                lhs,
+                rhs,
+            } if dst == args[slot] && lhs == iv => constants.get(&rhs).map(|n| n.wrapping_neg()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let start = initial[slot];
+        for (product, inst) in block.insts.iter().enumerate() {
+            let Inst::BinOp {
+                dst,
+                op: op @ (WrappingMul | Mul),
+                lhs,
+                rhs,
+            } = *inst
+            else {
+                continue;
+            };
+            let factor = if lhs == iv {
+                rhs
+            } else if rhs == iv {
+                lhs
+            } else {
+                continue;
+            };
+            let Some(&scale) = constants.get(&factor) else {
+                continue;
+            };
+            if func.value_types[dst.0 as usize] != IrType::I64
+                || func.value_types[factor.0 as usize] != IrType::I64
+                || scale.unsigned_abs().is_power_of_two()
+                || scale == 0
+                || step == 0
+            {
+                continue;
+            }
+            if op == Mul {
+                let [Inst::BinOp {
+                    op: Lt,
+                    dst: test,
+                    lhs: index,
+                    rhs: limit,
+                }] = head.insts.as_slice()
+                else {
+                    continue;
+                };
+                let Some((&lo, &end)) = constants.get(&start).zip(constants.get(limit)) else {
+                    continue;
+                };
+                if *test != cond
+                    || *index != iv
+                    || step != 1
+                    || end <= lo
+                    || lo.checked_mul(scale).is_none()
+                    || (end - 1).checked_mul(scale).is_none()
+                {
+                    continue;
+                }
+            }
+            if block.insts.iter().any(|i| i.defs().contains(&factor))
+                || head.insts.iter().any(|i| i.defs().contains(&factor))
+            {
+                continue;
+            }
+            return Some(ScaledIndex {
+                pre,
+                body,
+                product,
+                start,
+                factor,
+                delta: step.wrapping_mul(scale),
+            });
+        }
+    }
+    None
+}
+
+pub(super) fn induction(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
+    if !func.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(
+                i,
+                Inst::BinOp {
+                    op: IrBinOp::Mul | IrBinOp::WrappingMul,
+                    ..
+                }
+            )
+        })
+    }) {
+        return false;
+    }
+    let constants = collect_consts(func);
+    let mut changed = false;
+    for &header in cfg.rpo.iter().rev() {
+        let Some(ScaledIndex {
+            pre,
+            body,
+            product,
+            start,
+            factor,
+            delta,
+        }) = scaled_index(func, cfg, header, &constants)
+        else {
+            continue;
+        };
+        let Inst::BinOp { dst, .. } = func.blocks[body].insts.remove(product) else {
+            unreachable!()
+        };
+        let [first, stride, next] = std::array::from_fn(|_| {
+            let id = ValueId(func.value_types.len() as u32);
+            func.value_types.push(IrType::I64);
+            id
+        });
+        func.blocks[pre].insts.extend([
+            Inst::BinOp {
+                dst: first,
+                op: IrBinOp::WrappingMul,
+                lhs: start,
+                rhs: factor,
+            },
+            Inst::ConstInt {
+                dst: stride,
+                val: delta,
+                ty: IrType::I64,
+            },
+        ]);
+        func.blocks[header].params.push((dst, IrType::I64));
+        func.blocks[body].insts.push(Inst::BinOp {
+            dst: next,
+            op: IrBinOp::WrappingAdd,
+            lhs: dst,
+            rhs: stride,
+        });
+        for (block, value) in [(pre, first), (body, next)] {
+            let Terminator::Jump { args, .. } = &mut func.blocks[block].term else {
+                unreachable!()
+            };
+            args.push(value);
+        }
+        changed = true;
+    }
+    changed
+}

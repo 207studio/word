@@ -1,0 +1,790 @@
+use super::*;
+
+impl Parser {
+    pub(super) fn with_move_binding<T>(
+        &mut self,
+        bound: bool,
+        parse: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let previous = self.move_bound;
+        self.move_bound |= bound;
+        let result = parse(self);
+        self.move_bound = previous;
+        result
+    }
+
+    pub(super) fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+        let lbrace = self.expect(TokenKind::LBrace)?;
+        let body_start = self.pos;
+        self.enter_stmt_depth(lbrace.span)?;
+        let outer_move = self.move_bound;
+        let res = (|| {
+            let mut stmts = Vec::new();
+            while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+                let parsed = self.parse_stmts()?;
+                self.move_bound |= parsed.iter().any(|s| {
+                    matches!(&s.kind, StmtKind::GhostLet { name, .. } | StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. } if name == "move")
+                });
+                stmts.extend(parsed);
+                while self.peek().kind == TokenKind::Semi {
+                    self.advance();
+                }
+            }
+            let flat_eof = self.peek().kind == TokenKind::Eof
+                && !self.tokens[body_start..self.pos]
+                    .iter()
+                    .any(|token| token.kind == TokenKind::LBrace);
+            self.expect_close(TokenKind::RBrace, flat_eof)?;
+            Ok(stmts)
+        })();
+        self.move_bound = outer_move;
+        self.leave_stmt_depth();
+        res
+    }
+
+    fn infer_expr_type(&self, value: &Expr) -> Type {
+        let is_int_literal = |e: &Expr| match &e.kind {
+            ExprKind::Int(_) => true,
+            ExprKind::UnOp(UnOp::Neg, inner) => matches!(inner.kind, ExprKind::Int(_)),
+            _ => false,
+        };
+        let nominal = |name: &str, type_args: &[Type], ty: fn(String) -> Type| {
+            let last = name.rsplit("::").next().unwrap_or(name);
+            if !type_args.is_empty() {
+                Type::Generic {
+                    name: name.to_string(),
+                    args: copy_types(type_args),
+                }
+            } else if self.generic_types.contains(last)
+                || tuple_arity(name).is_some()
+                || name.is_empty()
+            {
+                Type::Infer
+            } else {
+                ty(name.to_string())
+            }
+        };
+        let int = || Box::new(Type::I64);
+        match &value.kind {
+            ExprKind::Bool(_) => Type::Bool,
+            ExprKind::Unit => Type::Unit,
+            ExprKind::ArrayLit(elems) if elems.iter().all(is_int_literal) => {
+                Type::Array(int(), elems.len())
+            }
+            ExprKind::ArrayRepeat(elem, n) if is_int_literal(elem) => Type::Array(int(), *n),
+            ExprKind::ArrayRepeatConst(elem, name) if is_int_literal(elem) => {
+                Type::NamedArray(int(), name.clone())
+            }
+            ExprKind::StructLit {
+                name, type_args, ..
+            } => nominal(name, type_args, Type::Struct),
+            ExprKind::EnumVariant {
+                enum_name,
+                type_args,
+                ..
+            } => nominal(enum_name, type_args, Type::Enum),
+            ExprKind::NewResource { name, state } => Type::Resource {
+                name: name.clone(),
+                state: state.clone(),
+            },
+            ExprKind::Call { callee, .. } => match callee.as_str() {
+                "fs.open" => Type::Enum("FileResult".to_string()),
+                "net.tcp_listen" => Type::Enum("TcpListenerResult".to_string()),
+                "net.tcp_accept" | "net.tcp_connect" => Type::Enum("TcpStreamResult".to_string()),
+                "thread.spawn" => Type::Resource {
+                    name: "Thread".to_string(),
+                    state: "Running".to_string(),
+                },
+                "os.env" => Type::Slice(Box::new(Type::U8)),
+                _ => Type::Infer,
+            },
+            _ => Type::Infer,
+        }
+    }
+
+    pub(super) fn parse_match_pattern(&mut self) -> Result<Option<Expr>, String> {
+        if self.peek().kind == TokenKind::Dot {
+            let start_span = self.advance().span;
+            let (variant, _) = self.expect_ident()?;
+            return Ok(Some(Expr {
+                kind: ExprKind::EnumVariant {
+                    enum_name: String::new(),
+                    variant,
+                    payload: None,
+                    type_args: Vec::new(),
+                },
+                span: start_span,
+            }));
+        }
+        if let TokenKind::Ident(ref s) = self.peek().kind {
+            if s == "_" {
+                self.advance();
+                return Ok(None);
+            }
+            let generic_path = matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Lt))
+                && self
+                    .generic_args_end(self.pos + 1)
+                    .is_some_and(|(end, ..)| self.kind_at(end) == Some(&TokenKind::ColonColon));
+            if generic_path
+                || matches!(
+                    self.peek_next().map(|t| &t.kind),
+                    Some(TokenKind::ColonColon)
+                )
+            {
+                let start_span = self.peek().span;
+                let (first, _) = self.expect_ident()?;
+                let mut segments = vec![first];
+                let mut type_args = Vec::new();
+                let mut generic_at = 0;
+                loop {
+                    let turbofish = self.peek().kind == TokenKind::ColonColon
+                        && self.peek_next().map(|t| &t.kind) == Some(&TokenKind::Lt);
+                    if turbofish {
+                        self.advance();
+                    }
+                    if type_args.is_empty() && self.peek().kind == TokenKind::Lt {
+                        type_args = self.parse_type_args()?;
+                        generic_at = segments.len();
+                    } else if self.peek().kind == TokenKind::ColonColon {
+                        self.advance();
+                        let (seg, _) = self.expect_ident()?;
+                        segments.push(seg);
+                    } else {
+                        break;
+                    }
+                }
+                if !type_args.is_empty() && segments.len() != generic_at + 1 {
+                    self.record_failure(start_span);
+                    return Err(format!(
+                        "line {}:{}: expected one variant name after generic arguments in pattern",
+                        start_span.line, start_span.col
+                    ));
+                }
+                let variant = segments.pop().unwrap();
+                let enum_name = segments.join("::");
+                return Ok(Some(Expr {
+                    kind: ExprKind::EnumVariant {
+                        enum_name,
+                        variant,
+                        payload: None,
+                        type_args,
+                    },
+                    span: start_span,
+                }));
+            }
+        }
+        let saved_implies = self.allow_implies;
+        self.allow_implies = false;
+        let expr_res = self.parse_expr_no_struct();
+        self.allow_implies = saved_implies;
+        let expr = expr_res?;
+        Ok(Some(expr))
+    }
+
+    pub(super) fn parse_match_expr_arms(
+        &mut self,
+    ) -> Result<(Expr, Vec<MatchArm>, Option<Type>), String> {
+        let keyword = self.expect(TokenKind::Match)?;
+        let scrutinee = self.parse_value_subject(keyword)?;
+        self.expect(TokenKind::LBrace)?;
+        let mut arms = Vec::new();
+        let mut first_ty = None;
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            let pattern = self.match_pattern()?;
+            self.expect(TokenKind::FatArrow)?;
+            let body = self.with_move_binding(pattern.binds_move(), |parser| {
+                parser.parse_value_arm(&mut first_ty)
+            })?;
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            }
+            arms.push(pattern.arm(body));
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok((scrutinee, arms, first_ty))
+    }
+
+    fn parse_value_arm(&mut self, first_ty: &mut Option<Type>) -> Result<Vec<Stmt>, String> {
+        let mut block = if self.peek().kind == TokenKind::LBrace {
+            self.parse_block()?
+        } else {
+            let e = self.parse_expr_allow_struct()?;
+            vec![Stmt {
+                span: e.span,
+                kind: StmtKind::Expr(e),
+            }]
+        };
+        promote_tail_value_stmt(&mut block);
+        if let Some(Stmt {
+            kind: StmtKind::Expr(e),
+            span,
+        }) = block.last_mut()
+        {
+            *span = e.span;
+            first_ty.get_or_insert_with(|| self.infer_expr_type(e));
+        }
+        Ok(block)
+    }
+
+    fn parse_stmts(&mut self) -> Result<Vec<Stmt>, String> {
+        let span = self.peek().span;
+        let parse: fn(&mut Self, Span) -> Result<Vec<Stmt>, String> = match self.peek().kind {
+            TokenKind::Ident(ref name)
+                if name == "ghost"
+                    && self.peek_next().is_some_and(|t| t.kind == TokenKind::Let) =>
+            {
+                Self::parse_ghost
+            }
+            TokenKind::Let => Self::parse_let,
+            TokenKind::If => Self::parse_if_stmt,
+            TokenKind::Match => Self::parse_match_stmt,
+            TokenKind::While => Self::parse_while,
+            TokenKind::For => Self::parse_for,
+            TokenKind::Break | TokenKind::Continue => Self::parse_loop_exit,
+            TokenKind::Ret if !self.in_postcondition => Self::parse_return,
+            TokenKind::Transition => Self::parse_transition,
+            TokenKind::Consume => Self::parse_consume,
+            TokenKind::Ident(_) => Self::parse_place_stmt,
+            _ => Self::parse_expr_stmt,
+        };
+        self.start_node();
+        let mut stmts = parse(self, span)?;
+        if self.has_control_postfix()
+            && matches!(
+                stmts.as_slice(),
+                [Stmt {
+                    kind: StmtKind::If { .. } | StmtKind::Match { .. },
+                    ..
+                }]
+            )
+        {
+            promote_tail_value_stmt(&mut stmts);
+            if let StmtKind::Expr(value) = &mut stmts[0].kind {
+                let expr = std::mem::replace(
+                    value,
+                    Expr {
+                        kind: ExprKind::Unit,
+                        span,
+                    },
+                );
+                *value = self.parse_control_tail(expr)?;
+            }
+        }
+        if let Some(t) = &mut self.tracking {
+            t.finish_statement(self.pos, span);
+        }
+        Ok(stmts)
+    }
+
+    fn parse_ghost(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        self.expect(TokenKind::Let)?;
+        let (name, nspan) = self.expect_ident()?;
+        reject_reserved_ident(&name, nspan)?;
+        self.expect(TokenKind::Colon)?;
+        let ty = self.parse_unrefined_type("ghost binding")?;
+        self.expect(TokenKind::Eq)?;
+        let value = self.parse_expr()?;
+        Ok(vec![Stmt {
+            kind: StmtKind::GhostLet { name, ty, value },
+            span,
+        }])
+    }
+
+    fn parse_let(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let ownership = match self.peek().kind {
+            TokenKind::Own => {
+                self.advance();
+                Ownership::Own
+            }
+            TokenKind::View => {
+                self.advance();
+                Ownership::View
+            }
+            _ => Ownership::Copy,
+        };
+        if self.peek().kind == TokenKind::LParen {
+            return self.unpack_let(span, ownership);
+        }
+        let (name, nspan) = self.expect_ident()?;
+        reject_reserved_ident(&name, nspan)?;
+        let (explicit_ty, refinement) = if self.peek().kind == TokenKind::Colon {
+            self.advance();
+            let (t, r) = self.parse_type_with_opt_refinement(Subject::Binding(()))?;
+            (Some(t), r)
+        } else {
+            (None, None)
+        };
+        self.expect(TokenKind::Eq)?;
+
+        let value = if self.peek().kind == TokenKind::Match {
+            let start = self.peek().span;
+            let (scrutinee, arms, first_ty) = self.parse_match_expr_arms()?;
+            if !self.has_control_postfix() {
+                let ty = explicit_ty.unwrap_or_else(|| first_ty.unwrap_or(Type::Infer));
+                let ownership = if ty.is_linear() && ownership == Ownership::Copy {
+                    Ownership::Own
+                } else {
+                    ownership
+                };
+                return Ok(vec![Stmt {
+                    kind: StmtKind::LetMatch {
+                        name,
+                        ownership,
+                        ty,
+                        refinement,
+                        scrutinee,
+                        arms,
+                    },
+                    span,
+                }]);
+            }
+            self.parse_control_tail(Expr {
+                kind: ExprKind::MatchExpr {
+                    scrutinee: Box::new(scrutinee),
+                    arms,
+                },
+                span: start,
+            })?
+        } else {
+            self.parse_expr()?
+        };
+        let ty = explicit_ty.unwrap_or_else(|| self.infer_expr_type(&value));
+        let eff_own = if ty.is_linear() && ownership == Ownership::Copy {
+            Ownership::Own
+        } else {
+            ownership
+        };
+        Ok(vec![Stmt {
+            kind: StmtKind::Let {
+                name,
+                ownership: eff_own,
+                ty,
+                refinement,
+                value,
+            },
+            span,
+        }])
+    }
+
+    fn parse_if_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let cond = self.parse_expr_no_struct()?;
+        let then_body = self.parse_block()?;
+        let else_body = if self.peek().kind == TokenKind::Else {
+            self.advance();
+            if self.peek().kind == TokenKind::If {
+                let if_span = self.peek().span;
+                self.enter_depth(if_span)?;
+                let r = self.parse_stmts();
+                self.leave_depth();
+                r?
+            } else {
+                self.parse_block()?
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(vec![Stmt {
+            kind: StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            },
+            span,
+        }])
+    }
+
+    fn parse_match_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let scrutinee = self.parse_expr_no_struct()?;
+        self.expect(TokenKind::LBrace)?;
+        let mut arms = Vec::new();
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            let pattern = self.match_pattern()?;
+            self.expect(TokenKind::FatArrow)?;
+            let outer_move = self.move_bound;
+            self.move_bound |= pattern.binds_move();
+            let body = if self.peek().kind == TokenKind::LBrace {
+                self.parse_block()?
+            } else {
+                self.enter_stmt_depth(span)?;
+                let res = self.parse_stmts();
+                self.leave_stmt_depth();
+                let stmts = res?;
+                self.eat_optional_semi();
+                stmts
+            };
+            self.move_bound = outer_move;
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            }
+            arms.push(pattern.arm(body));
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(vec![Stmt {
+            kind: StmtKind::Match { scrutinee, arms },
+            span,
+        }])
+    }
+
+    fn parse_while(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let cond = self.parse_expr_no_struct()?;
+        let mut invariants = Vec::new();
+        let mut decreases = None;
+        loop {
+            match self.peek().kind {
+                TokenKind::Inv => {
+                    self.advance();
+                    invariants.push(self.parse_expr_no_struct()?);
+                }
+                TokenKind::Dec => {
+                    let dec = self.advance().span;
+                    if decreases.is_some() {
+                        self.record_failure(dec);
+                        return Err(format!(
+                            "line {}:{}: E_DUPLICATE_DEC: duplicate `dec` clause on `while` loop",
+                            dec.line, dec.col
+                        ));
+                    }
+                    decreases = Some(self.parse_expr_no_struct()?);
+                }
+                _ => break,
+            }
+        }
+        let body = self.parse_block()?;
+        Ok(vec![Stmt {
+            kind: StmtKind::While {
+                test_prefix: Vec::new(),
+                cond,
+                invariants,
+                decreases,
+                body,
+            },
+            span,
+        }])
+    }
+
+    fn parse_for(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let (var_name, var_span) = self.expect_ident()?;
+        reject_reserved_ident(&var_name, var_span)?;
+        self.expect(TokenKind::In)?;
+        let lo = self.parse_expr_no_struct()?;
+        let inclusive = match self.peek().kind {
+            TokenKind::DotDot => {
+                self.advance();
+                false
+            }
+            TokenKind::DotDotEq => {
+                self.advance();
+                true
+            }
+            _ => {
+                let t = self.peek();
+                return Err(format!(
+                    "line {}:{}: expected '..' or '..=' in for loop range, found {}",
+                    t.span.line, t.span.col, t.kind
+                ));
+            }
+        };
+        let hi = self.parse_expr_no_struct()?;
+        let mut invariants = Vec::new();
+        while self.peek().kind == TokenKind::Inv {
+            self.advance();
+            invariants.push(self.parse_expr_no_struct()?);
+        }
+
+        let id = self.desugar_counter;
+        self.desugar_counter += 1;
+        let body = self.with_move_binding(var_name == "move", Self::parse_block)?;
+        Ok(crate::for_loop::lower(
+            ForLoop {
+                var: var_name,
+                var_span,
+                lo,
+                hi,
+                inclusive,
+                invariants,
+                body,
+                id,
+                enclosing: self.stmt_depth + 2,
+                span,
+            },
+            self.tracking.as_deref_mut(),
+        ))
+    }
+
+    fn parse_loop_exit(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        let kind = if self.advance().kind == TokenKind::Break {
+            StmtKind::Break
+        } else {
+            StmtKind::Continue
+        };
+        Ok(vec![Stmt { kind, span }])
+    }
+
+    fn parse_return(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let val = if self.peek().kind == TokenKind::Match {
+            let start = self.peek().span;
+            let (scrutinee, mut arms, _) = self.parse_match_expr_arms()?;
+            if !self.has_control_postfix() {
+                for arm in &mut arms {
+                    if let Some(Stmt {
+                        kind: StmtKind::Expr(e),
+                        span,
+                    }) = arm.body.pop_if(|s| matches!(s.kind, StmtKind::Expr(_)))
+                    {
+                        arm.body.push(Stmt {
+                            kind: StmtKind::Return(e),
+                            span,
+                        });
+                    }
+                }
+                return Ok(vec![Stmt {
+                    kind: StmtKind::Match { scrutinee, arms },
+                    span,
+                }]);
+            }
+            self.parse_control_tail(Expr {
+                kind: ExprKind::MatchExpr {
+                    scrutinee: Box::new(scrutinee),
+                    arms,
+                },
+                span: start,
+            })?
+        } else if self.peek().kind == TokenKind::RBrace
+            || self.peek().kind == TokenKind::Comma
+            || self.peek().kind == TokenKind::Semi
+        {
+            Expr {
+                kind: ExprKind::Unit,
+                span,
+            }
+        } else {
+            self.parse_expr()?
+        };
+        Ok(vec![Stmt {
+            kind: StmtKind::Return(val),
+            span,
+        }])
+    }
+
+    fn parse_transition(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let (var, _) = self.expect_ident()?;
+        self.expect(TokenKind::Arrow)?;
+        let (new_state, _) = self.expect_ident()?;
+        Ok(vec![Stmt {
+            kind: StmtKind::Transition { var, new_state },
+            span,
+        }])
+    }
+
+    fn parse_consume(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        let (var, _) = self.expect_ident()?;
+        Ok(vec![Stmt {
+            kind: StmtKind::Consume { var },
+            span,
+        }])
+    }
+
+    fn assignment_fields(&mut self, prefix: usize) -> Result<Option<Vec<String>>, String> {
+        let saved = self.pos;
+        let mut fields = Vec::new();
+        while self.peek().kind == TokenKind::Dot {
+            let at = self.advance().span;
+            self.check_chain(prefix + fields.len() + 1, "postfix expression", at)?;
+            fields.push(self.field_name()?.0);
+        }
+        if self.peek().kind == TokenKind::Eq {
+            self.advance();
+            Ok(Some(fields))
+        } else {
+            self.pos = saved;
+            Ok(None)
+        }
+    }
+
+    fn parse_place_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        let TokenKind::Ident(name) = self.peek().kind.clone() else {
+            return self.parse_expr_stmt(span);
+        };
+        reject_reserved_ident(&name, span)?;
+        match self.peek_next().map(|t| &t.kind) {
+            Some(TokenKind::Eq | TokenKind::Dot) => {
+                let saved = self.pos;
+                self.advance();
+                if let Some(fields) = self.assignment_fields(0)? {
+                    let value = self.parse_expr()?;
+                    let kind = if fields.is_empty() {
+                        StmtKind::Assign { name, value }
+                    } else {
+                        StmtKind::FieldAssign {
+                            target: name,
+                            fields,
+                            value,
+                        }
+                    };
+                    return Ok(vec![Stmt { kind, span }]);
+                }
+                self.pos = saved;
+            }
+            Some(TokenKind::LBracket) => return self.parse_index_stmt(name, span),
+            _ => {}
+        }
+        self.parse_expr_stmt(span)
+    }
+
+    fn parse_expr_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        let e = self.parse_expr()?;
+        Ok(vec![Stmt {
+            kind: StmtKind::Expr(e),
+            span,
+        }])
+    }
+
+    #[inline(never)]
+    fn parse_index_stmt(&mut self, name: String, span: Span) -> Result<Vec<Stmt>, String> {
+        let origin = self.operand();
+        self.advance();
+        let siblings = std::mem::take(&mut self.expr_height);
+        let bracket = self.advance().span;
+        let index = self.parse_expr_allow_struct()?;
+        self.expect(TokenKind::RBracket)?;
+        let kind = if let Some(fields) = self.assignment_fields(1)? {
+            let value = self.parse_expr()?;
+            StmtKind::IndexAssign {
+                fields,
+                array: name,
+                index,
+                value,
+            }
+        } else {
+            if matches!(name.as_str(), "iface" | "impl" | "drop" | "extern") {
+                self.record_failure(span);
+                return Err(expected_expression(span, TokenKind::Ident(name)));
+            }
+            self.expr_height.has_child = true;
+            self.expr_height.extend(1, 1, bracket)?;
+            let base = Expr {
+                kind: ExprKind::Var(name),
+                span,
+            };
+            let place = Expr {
+                kind: ExprKind::Index(Box::new(base), Box::new(index)),
+                span: bracket,
+            };
+            let place = self.parse_postfix_tail(place, 1)?;
+            let left = self.parse_cast_tail(place)?;
+            let left = self.parse_binop_tail(left, origin)?;
+            StmtKind::Expr(self.parse_implies_tail(left)?)
+        };
+        self.expr_height.merge(siblings);
+        Ok(vec![Stmt { kind, span }])
+    }
+}
+
+fn block_always_diverges(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return true,
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } if !else_body.is_empty() => {
+                if block_always_diverges(then_body) && block_always_diverges(else_body) {
+                    return true;
+                }
+            }
+            StmtKind::Match { arms, .. }
+                if !arms.is_empty() && arms.iter().all(|a| block_always_diverges(&a.body)) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn block_produces_value_or_diverges(stmts: &[Stmt]) -> bool {
+    if block_always_diverges(stmts) {
+        return true;
+    }
+    matches!(stmts.last().map(|s| &s.kind), Some(StmtKind::Expr(_)))
+}
+
+pub(super) fn promote_tail_value_stmt(stmts: &mut [Stmt]) {
+    let Some(last) = stmts.last_mut() else {
+        return;
+    };
+    let span = last.span;
+    match &mut last.kind {
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } if !else_body.is_empty() => {
+            promote_tail_value_stmt(then_body);
+            promote_tail_value_stmt(else_body);
+            let has_val = |b: &[Stmt]| matches!(b.last().map(|s| &s.kind), Some(StmtKind::Expr(_)));
+            if block_produces_value_or_diverges(then_body)
+                && block_produces_value_or_diverges(else_body)
+                && (has_val(then_body) || has_val(else_body))
+            {
+                let c = std::mem::replace(
+                    cond,
+                    Expr {
+                        kind: ExprKind::Unit,
+                        span,
+                    },
+                );
+                let t = std::mem::take(then_body);
+                let e = std::mem::take(else_body);
+                last.kind = StmtKind::Expr(Expr {
+                    kind: ExprKind::IfExpr {
+                        cond: Box::new(c),
+                        then_body: t,
+                        else_body: e,
+                    },
+                    span,
+                });
+            }
+        }
+        StmtKind::Match { scrutinee, arms } => {
+            for a in arms.iter_mut() {
+                promote_tail_value_stmt(&mut a.body);
+            }
+            let has_val = |b: &[Stmt]| matches!(b.last().map(|s| &s.kind), Some(StmtKind::Expr(_)));
+            if !arms.is_empty()
+                && arms
+                    .iter()
+                    .all(|a| block_produces_value_or_diverges(&a.body))
+                && arms.iter().any(|a| has_val(&a.body))
+            {
+                let s = std::mem::replace(
+                    scrutinee,
+                    Expr {
+                        kind: ExprKind::Unit,
+                        span,
+                    },
+                );
+                let a = std::mem::take(arms);
+                last.kind = StmtKind::Expr(Expr {
+                    kind: ExprKind::MatchExpr {
+                        scrutinee: Box::new(s),
+                        arms: a,
+                    },
+                    span,
+                });
+            }
+        }
+        _ => {}
+    }
+}

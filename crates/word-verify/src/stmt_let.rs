@@ -396,7 +396,7 @@ impl<'a> UnitCx<'_, 'a> {
                     ns.clone()
                 }
                 ExprKind::Call { .. } => {
-                    if let Some(sig) = self.resolve_call_sig(f, value) {
+                    if let Some(sig) = self.signature_at(f, value, self.facts.expr) {
                         if let Type::Resource { state: rs, .. } = &sig.ret_ty {
                             rs.clone()
                         } else {
@@ -572,7 +572,7 @@ impl<'a> UnitCx<'_, 'a> {
                     ..
                 } => (Some(enum_name.clone()), type_args.clone()),
                 ExprKind::Call { .. } => match self
-                    .resolve_call_sig(f, scrutinee)
+                    .signature_at(f, scrutinee, self.facts.expr)
                     .map(|s| s.ret_ty.clone())
                 {
                     Some(Type::Enum(en)) => (Some(en), Vec::new()),
@@ -594,11 +594,13 @@ impl<'a> UnitCx<'_, 'a> {
         let mut surviving_arms: Vec<VerifyState> = Vec::new();
         let mut new_breaks = Vec::new();
         let mut inferred_ty: Option<Type> = match resolved_ty {
-            Type::Infer => self.backend_type(&f.crate_name, None, self.facts.binding_ty(stmt)),
+            Type::Infer => {
+                self.backend_type(&f.crate_name, None, self.facts.binding().map(|(_, ty)| ty))
+            }
             _ => None,
         };
 
-        for arm in arms {
+        for (arm_index, arm) in arms.iter().enumerate() {
             let mut arm_st = st.clone();
             for neg in &neg_pats {
                 arm_st.assume_guard(neg.clone());
@@ -632,7 +634,7 @@ impl<'a> UnitCx<'_, 'a> {
                                     .backend_type(
                                         &f.crate_name,
                                         Some(&pty),
-                                        self.facts.payload_ty(arm),
+                                        self.facts.payload_ty(arm_index),
                                     )
                                     .unwrap_or(pty);
                                 self.bind_match_payload(
@@ -778,33 +780,50 @@ impl<'a> UnitCx<'_, 'a> {
             } else {
                 let (prefix, last_slice) = arm.body.split_at(arm.body.len() - 1);
                 let last = &last_slice[0];
-                let prefix_div = self.verify_block(f, prefix, &mut arm_st, fn_ret_ty);
+                let prefix_div = self.verify_block(
+                    f,
+                    prefix,
+                    &mut arm_st,
+                    fn_ret_ty,
+                    &self.facts.path.child(arm_index),
+                );
                 if prefix_div {
                     true
                 } else if let Some(val_expr) = match &last.kind {
                     StmtKind::Expr(e) if !borrow::diverges(e) => Some(e),
                     _ => None,
                 } {
-                    let arm_ty = self.bind_let_value(
-                        f,
-                        name,
-                        *ownership,
-                        match (&resolved_ty, &inferred_ty) {
-                            (Type::Infer, Some(first)) => first,
-                            _ => &resolved_ty,
-                        },
-                        None,
-                        (refinement.as_ref(), range.as_ref()),
-                        val_expr,
-                        &last.span,
-                        &mut arm_st,
-                    );
+                    let node = self
+                        .facts
+                        .root_expr(&self.facts.path.child(arm_index).child(prefix.len()));
+                    let arm_ty = self.with_expr(node, |cx| {
+                        cx.bind_let_value(
+                            f,
+                            name,
+                            *ownership,
+                            match (&resolved_ty, &inferred_ty) {
+                                (Type::Infer, Some(first)) => first,
+                                _ => &resolved_ty,
+                            },
+                            None,
+                            (refinement.as_ref(), range.as_ref()),
+                            val_expr,
+                            &last.span,
+                            &mut arm_st,
+                        )
+                    });
                     if inferred_ty.is_none() {
                         inferred_ty = Some(arm_ty);
                     }
                     false
                 } else {
-                    let last_div = self.verify_stmt(f, last, &mut arm_st, fn_ret_ty);
+                    let last_div = self.verify_stmt(
+                        f,
+                        last,
+                        &mut arm_st,
+                        fn_ret_ty,
+                        self.facts.path.child(arm_index).child(prefix.len()),
+                    );
                     if !last_div {
                         self.emit_fn_diag(
                             f,

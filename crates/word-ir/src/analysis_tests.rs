@@ -119,6 +119,50 @@ fn temporaries_do_not_cross_call_boundaries_or_clobber_arguments() {
 }
 
 #[test]
+fn non_argument_temporaries_reduce_spills_only_at_normal_call_endpoints() {
+    let mut f = function(&[I64; 5], vec![ret()]);
+    f.blocks[0].insts = vec![
+        constant(0, I64),
+        constant(1, I64),
+        Inst::Call {
+            dst: Some(V(2)),
+            dst_len: None,
+            callee: FuncId(1),
+            args: vec![V(1)],
+            sret: None,
+        },
+        add(3, 0, 2),
+        Inst::Intrinsic {
+            dst: Some(V(4)),
+            dst_len: None,
+            kind: IntrinsicKind::IoPrintI64,
+            args: vec![V(3)],
+        },
+    ];
+    let allocate = |scratch: &[u8]| {
+        crate::regalloc::allocate_with_call_scratch(
+            &f,
+            &[19],
+            &[],
+            &[0, 1, 16, 17],
+            &[],
+            scratch,
+            |_| false,
+        )
+    };
+    let a = allocate(&[16, 17]);
+    assert!(a.spills < allocate(&[]).spills);
+    assert_eq!(a.location(V(0)), Some(Reg(19)));
+    for i in [1, 2] {
+        assert!(matches!(a.location(V(i)), Some(Reg(16 | 17))));
+    }
+    distinct(&a, &[0, 1, 2]);
+    for i in [3, 4] {
+        assert!(matches!(a.location(V(i)), Some(Reg(19) | Stack(_))));
+    }
+}
+
+#[test]
 fn volatile_fprs_accept_call_endpoints_but_spill_values_live_across_calls() {
     let mut f = function(
         &[F64; 4],

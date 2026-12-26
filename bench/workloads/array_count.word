@@ -1,0 +1,64 @@
+use std_collections::*;
+
+pub extern "C" fn bench_input(value: i64) -> i64
+    ens ret == value
+{
+    ret value
+}
+
+fn count_above(view s: Slice<i32>, threshold: i32) -> i64 {
+    let count: i64 = 0
+    let i: i64 = 0
+    while i < slice.len(s)
+        inv i >= 0 && i <= slice.len(s)
+        dec slice.len(s) - i
+    {
+        if s[i] > threshold {
+            count = wrapping_add(count, 1)
+        }
+        i = i + 1
+    }
+    ret count
+}
+
+fn kernel(view s: Slice<i32>, passes: i64) -> i64
+    req passes >= 0 && passes <= 256
+{
+    let total = 0
+    let r = 0
+    while r < passes
+        inv r >= 0 && r <= passes
+        dec passes - r
+    {
+        let threshold = (r * 257 - 16384) as i32
+        total = wrapping_add(total, count_above(s, threshold))
+        r = r + 1
+    }
+    ret total
+}
+
+fn main() -> i64
+    eff { io, clock, mem }
+{
+    let n = bench_input(1048579)
+    let seed = bench_input(1973)
+    let passes = bench_input(128)
+    let data: Vec<i32> = vec_new()
+    let i = 0
+    let state = seed
+    while i < n
+        inv i >= 0 && i <= n
+        dec n - i
+    {
+        state = wrapping_add(wrapping_mul(state, 1664525), 1013904223)
+        let sample = ((state >> 16) & 65535) - 32768
+        vec_push(data, sample as i32)
+        i = i + 1
+    }
+    let t0 = clock.now_ns()
+    let result = kernel(vec_as_slice(data), passes)
+    let t1 = clock.now_ns()
+    io.println(result)
+    io.println(wrapping_sub(t1, t0))
+    ret 0
+}

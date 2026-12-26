@@ -6,7 +6,7 @@ use word_ast::NodeKey;
 mod environment;
 pub use environment::{Environment, Loan};
 mod exits;
-pub use exits::{BodyPlan, DropAction, ExitIndex, ExitKind, ExitPlan, ExitPlans};
+pub use exits::{BodyPlan, DropAction, ExitIndex, ExitKind, ExitPlan, ExitPlans, HirPath};
 
 const DEPTH_LIMIT: usize = 24;
 const TYPE_NODE_LIMIT: usize = 4096;
@@ -1487,12 +1487,12 @@ impl<'t, 'a> Pass<'t, 'a> {
         }
     }
 
-    fn block(&mut self, stmts: &[Stmt]) -> bool {
+    fn block(&mut self, stmts: &[Stmt], parent: &HirPath) -> bool {
         self.scopes.push(Vec::new());
-        let diverged = stmts.iter().any(|s| self.stmt(s));
+        let diverged = self.stmts(stmts, parent);
         if let Some(last) = stmts.last().filter(|_| !diverged) {
             self.exit(
-                self.index.stmt(last),
+                self.index.at(&parent.child(stmts.len() - 1)),
                 ExitKind::Scope,
                 self.scopes.len() - 1,
                 last.span,
@@ -1514,11 +1514,18 @@ impl<'t, 'a> Pass<'t, 'a> {
         false
     }
 
-    fn yielding_body(&mut self, body: &[Stmt], ty: &mut Option<Type>, derived: &mut bool) -> bool {
+    fn yielding_body(
+        &mut self,
+        body: &[Stmt],
+        parent: &HirPath,
+        ty: &mut Option<Type>,
+        derived: &mut bool,
+    ) -> bool {
         let Some((last, prefix)) = body.split_last() else {
             return false;
         };
-        if prefix.iter().any(|s| self.stmt(s)) {
+        let path = parent.child(prefix.len());
+        if self.stmts(prefix, parent) {
             return true;
         }
         match &last.kind {
@@ -1543,13 +1550,14 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.value(cond, Use::Read);
                 let before = self.scopes.clone();
                 let mut survivors = Vec::new();
-                for branch in [then_body, else_body] {
+                for (i, branch) in [then_body, else_body].into_iter().enumerate() {
+                    let branch_path = path.child(i);
                     self.scopes = before.clone();
                     self.scopes.push(Vec::new());
-                    let diverged = self.yielding_body(branch, ty, derived);
+                    let diverged = self.yielding_body(branch, &branch_path, ty, derived);
                     if let Some(tail) = branch.last().filter(|_| !diverged) {
                         self.exit(
-                            self.index.stmt(tail),
+                            self.index.at(&branch_path.child(branch.len() - 1)),
                             ExitKind::Scope,
                             before.len(),
                             tail.span,
@@ -1563,7 +1571,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.scopes = before;
                 self.join(survivors)
             }
-            _ => self.stmt(last),
+            _ => self.stmt(last, &path),
         }
     }
 
@@ -1572,6 +1580,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         scrutinee: &Expr,
         arms: &[MatchArm],
         bind_value: bool,
+        parent: &HirPath,
     ) -> (bool, Option<Type>, bool) {
         self.check_inout_position(scrutinee, false);
         let on_self = matches!(&scrutinee.kind, ExprKind::Var(n) if self.self_name.as_deref() == Some(n.as_str()));
@@ -1691,7 +1700,8 @@ impl<'t, 'a> Pass<'t, 'a> {
         let mut survivors = Vec::new();
         let mut value_ty = None;
         let mut value_derived = false;
-        for arm in arms {
+        for (i, arm) in arms.iter().enumerate() {
+            let arm_path = parent.child(i);
             self.scopes = before.clone();
             self.scopes.push(Vec::new());
             let variant = arm.pattern.as_ref().and_then(|p| match &p.kind {
@@ -1722,7 +1732,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                         .as_ref()
                         .is_some_and(|t| self.contains_slice(Some(t)));
                 self.check_unpack(b, payload.as_ref(), &scrutinee.span);
-                self.declare(self.index.arm(arm), b, payload, own, false, derived);
+                self.declare(self.index.at(&arm_path), b, payload, own, false, derived);
                 if borrowed_payload && !on_self && !match_view {
                     let v = self.scopes.last_mut().unwrap().last_mut().unwrap();
                     v.binding = None;
@@ -1753,13 +1763,13 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
             }
             let diverged = if bind_value {
-                self.yielding_body(&arm.body, &mut value_ty, &mut value_derived)
+                self.yielding_body(&arm.body, &arm_path, &mut value_ty, &mut value_derived)
             } else {
-                arm.body.iter().any(|s| self.stmt(s))
+                self.stmts(&arm.body, &arm_path)
             };
             if !diverged {
                 self.exit(
-                    self.index.arm(arm),
+                    self.index.at(&arm_path),
                     ExitKind::Arm,
                     self.scopes.len() - 1,
                     scrutinee.span,
@@ -1801,7 +1811,14 @@ impl<'t, 'a> Pass<'t, 'a> {
         (diverged, value_ty, value_derived)
     }
 
-    fn while_stmt(&mut self, stmt: &Stmt, prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> bool {
+    fn while_stmt(
+        &mut self,
+        stmt: &Stmt,
+        path: &HirPath,
+        prefix: &[Stmt],
+        cond: &Expr,
+        body: &[Stmt],
+    ) -> bool {
         let depth = self.scopes.len();
         let mut header = self.scopes.clone();
         let drops = self.report.drop_sites.len();
@@ -1813,15 +1830,15 @@ impl<'t, 'a> Pass<'t, 'a> {
                 continues: Vec::new(),
             });
             self.scopes.push(Vec::new());
-            let prefix_exits = prefix.iter().any(|s| self.stmt(s));
+            let prefix_exits = self.stmts(prefix, &path.child(0));
             if !prefix_exits {
                 self.check_inout_position(cond, true);
                 self.value(cond, Use::Read);
-                self.exit(self.index.stmt(stmt), ExitKind::Test, depth, stmt.span);
+                self.exit(self.index.at(path), ExitKind::Test, depth, stmt.span);
             }
             self.scopes.pop();
             let exit = self.scopes.clone();
-            let diverged = prefix_exits || self.block(body);
+            let diverged = prefix_exits || self.block(body, &path.child(1));
             let mut ctx = self.loops.pop().unwrap();
             let after = std::mem::replace(&mut self.scopes, exit);
             if !diverged {
@@ -1897,7 +1914,14 @@ impl<'t, 'a> Pass<'t, 'a> {
         result
     }
 
-    fn stmt(&mut self, s: &Stmt) -> bool {
+    fn stmts(&mut self, stmts: &[Stmt], parent: &HirPath) -> bool {
+        stmts
+            .iter()
+            .enumerate()
+            .any(|(i, s)| self.stmt(s, &parent.child(i)))
+    }
+
+    fn stmt(&mut self, s: &Stmt, path: &HirPath) -> bool {
         match &s.kind {
             StmtKind::GhostLet { .. } => false,
             StmtKind::Expr(e) if self.table.proofs.contains(&self.crate_name, e) => false,
@@ -1913,7 +1937,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 let borrowing = *ownership == Ownership::View && self.needs_drop(Some(&ty));
                 let mut own = *ownership;
                 let v = if let (Some(last), ExprKind::FieldAccess(base, _)) =
-                    (self.index.projection(s), &value.kind)
+                    (self.index.projection(path), &value.kind)
                 {
                     let ExprKind::Var(temp) = &base.kind else {
                         unreachable!()
@@ -1956,7 +1980,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     self.check_supported(t, &s.span);
                 }
                 self.check_unpack(name, ty.as_ref(), &s.span);
-                self.declare(self.index.stmt(s), name, ty, own, false, v.derived);
+                self.declare(self.index.at(path), name, ty, own, false, v.derived);
                 false
             }
             StmtKind::LetMatch {
@@ -1967,7 +1991,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 arms,
                 ..
             } => {
-                let (diverged, vty, derived) = self.match_common(scrutinee, arms, true);
+                let (diverged, vty, derived) = self.match_common(scrutinee, arms, true, path);
                 if !diverged {
                     let ty = if *ty == Type::Infer {
                         vty
@@ -1978,7 +2002,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                         self.check_supported(t, &s.span);
                     }
                     self.check_unpack(name, ty.as_ref(), &s.span);
-                    self.declare(self.index.stmt(s), name, ty, *ownership, false, derived);
+                    self.declare(self.index.at(path), name, ty, *ownership, false, derived);
                 }
                 diverged
             }
@@ -2123,23 +2147,25 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.value(cond, Use::Read);
                 let before = self.scopes.clone();
                 let mut survivors = Vec::new();
-                if !self.block(then_body) {
+                if !self.block(then_body, &path.child(0)) {
                     survivors.push(self.scopes.clone());
                 }
                 self.scopes = before.clone();
-                if !self.block(else_body) {
+                if !self.block(else_body, &path.child(1)) {
                     survivors.push(self.scopes.clone());
                 }
                 self.scopes = before;
                 self.join(survivors)
             }
-            StmtKind::Match { scrutinee, arms } => self.match_common(scrutinee, arms, false).0,
+            StmtKind::Match { scrutinee, arms } => {
+                self.match_common(scrutinee, arms, false, path).0
+            }
             StmtKind::While {
                 test_prefix,
                 cond,
                 body,
                 ..
-            } => self.while_stmt(s, test_prefix, cond, body),
+            } => self.while_stmt(s, path, test_prefix, cond, body),
             StmtKind::Break | StmtKind::Continue => {
                 if let Some(depth) = self.loops.last().map(|l| l.depth) {
                     let kind = if matches!(s.kind, StmtKind::Continue) {
@@ -2147,7 +2173,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     } else {
                         ExitKind::Break
                     };
-                    self.exit(self.index.stmt(s), kind, depth, s.span);
+                    self.exit(self.index.at(path), kind, depth, s.span);
                     let snapshot = self.scopes[..depth].to_vec();
                     let frame = self.loops.last_mut().unwrap();
                     if kind == ExitKind::Continue {
@@ -2169,7 +2195,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     self.no_escape(&v, &s.span);
                     self.returning_borrow = false;
                 }
-                self.exit(self.index.stmt(s), ExitKind::Return, 0, s.span);
+                self.exit(self.index.at(path), ExitKind::Return, 0, s.span);
                 true
             }
             StmtKind::Expr(e) => {
@@ -2256,7 +2282,7 @@ fn analyze_bindings(
         }
     }
     pass.check_supported(&f.ret_ty, &f.span);
-    if !pass.block(&f.body) {
+    if !pass.block(&f.body, &HirPath::default()) {
         pass.exit(pass.index.root(), ExitKind::Fallthrough, 0, f.span);
     }
     pass.report

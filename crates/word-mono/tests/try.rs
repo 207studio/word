@@ -147,17 +147,23 @@ fn nested_try_in_loop_is_typed_indexed_and_scoped_to_the_test() {
     );
     let hir = build_hir(&program);
     let f = &hir.fns[0];
-    let index = HirNodeIndex::for_fn(&program.functions[0], f).unwrap();
-    let StmtKind::While {
-        test_prefix, cond, ..
-    } = &program.functions[0].body[0].kind
-    else {
+    HirNodeIndex::for_fn(&program.functions[0], f).unwrap();
+    let StmtKind::While { test_prefix, .. } = &program.functions[0].body[0].kind else {
         panic!()
     };
     assert_eq!(test_prefix.len(), 2);
     assert_ne!(test_prefix[0].span, test_prefix[1].span);
-    assert_eq!(index.expr_ty(cond), Some(&HirTy::Bool));
-    let HirStmtKind::LetMatch { ty, arms, .. } = &index.stmt(&test_prefix[1]).unwrap().kind else {
+    let HirStmtKind::While {
+        test_prefix: typed_prefix,
+        cond,
+        ..
+    } = &f.body[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(typed_prefix.len(), test_prefix.len());
+    assert_eq!(cond.ty, HirTy::Bool);
+    let HirStmtKind::LetMatch { ty, arms, .. } = &typed_prefix[1].kind else {
         panic!()
     };
     assert_eq!(*ty, HirTy::I64);

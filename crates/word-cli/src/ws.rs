@@ -252,7 +252,7 @@ pub fn dispatch_ws(args: &[String]) {
 }
 
 pub fn ws_usage() {
-    eprintln!("WORD v2.0 Workspace Commands:");
+    eprintln!("WORD v{} Workspace Commands", env!("CARGO_PKG_VERSION"));
     eprintln!("  wordc ws verify         [dir] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc ws build          [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--linker=system|none] [--size-report] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc ws run            [dir] --crate=<bin> [--std=DIR] [--jobs=N] [--no-cache] [-- args]");

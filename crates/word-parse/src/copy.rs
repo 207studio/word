@@ -131,6 +131,7 @@ fn copy_operand(kind: &ExprKind) -> ExprKind {
 fn copy_wide(kind: &ExprKind) -> ExprKind {
     match kind {
         ExprKind::Closure(c) => ExprKind::Closure(Box::new(ClosureExpr {
+            lexical_path: c.lexical_path.clone(),
             move_kw: c.move_kw,
             params: c.params.clone(),
             result_hint: c.result_hint.clone(),

@@ -67,7 +67,10 @@ impl LoadError {
 }
 
 fn usage() {
-    eprintln!("WORD v2.2 — Universal 6-Platform & Bare-Metal Proof-Carrying Language");
+    eprintln!(
+        "WORD v{} — Universal 6-Platform & Bare-Metal Proof-Carrying Language",
+        env!("CARGO_PKG_VERSION")
+    );
     eprintln!("Usage:");
     eprintln!("  wordc verify         <file.word> [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
@@ -458,7 +461,7 @@ fn compiler_main() {
             process::exit(0);
         }
         "-V" | "--version" => {
-            println!("wordc {} (WORD v2.2)", env!("CARGO_PKG_VERSION"));
+            println!("wordc {0} (WORD v{0})", env!("CARGO_PKG_VERSION"));
             process::exit(0);
         }
         "ws" => {

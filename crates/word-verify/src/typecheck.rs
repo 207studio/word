@@ -27,9 +27,9 @@ impl<'a> UnitCx<'_, 'a> {
         if numeric_literal(expr) {
             return ours;
         }
-        let typed = self
-            .facts
-            .expr_ty(expr)
+        let typed = info
+            .hir_ty
+            .as_ref()
             .filter(|t| !matches!(t, word_hir::HirTy::Resource { .. }));
         self.backend_type(&f.crate_name, ours.as_ref(), typed)
             .or(ours)

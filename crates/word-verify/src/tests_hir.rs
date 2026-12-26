@@ -388,3 +388,120 @@ fn overlapping_array_impls_use_their_own_crates_constants() {
     p.iface_impls[0].target_ty = Type::NamedArray(Box::new(Type::I64), "N".into());
     assert!(codes(&p).contains(&"E_IFACE_DUPLICATE_IMPL"));
 }
+
+#[test]
+fn nested_spawn_argument_uses_its_own_hir_contract() {
+    let program = parse(
+        "fn lax(x:i64)->i64 {ret x}
+         fn strict(x:i64)->i64 req x > 10 {ret x}
+         fn work(x:i64)->i64 {ret x}
+         fn f()->i64 eff {thread, mem} {let t = thread.spawn(work, lax(1)); ret thread.join(t)}",
+    );
+    let mut hir = build_hir(&program);
+    assert!(codes_with(&program, &hir).is_empty());
+    let strict = hir.fns[fn_index(&hir, "strict")].def_id;
+    let at = fn_index(&hir, "f");
+    let HirStmtKind::Let { value, .. } = &mut hir.fns[at].body[0].kind else {
+        panic!()
+    };
+    let HirExprKind::Call { args, .. } = &mut value.kind else {
+        panic!()
+    };
+    let HirExprKind::Call { target, .. } = &mut args[1].kind else {
+        panic!()
+    };
+    *target = HirCallTarget::Direct(strict, Vec::new());
+    assert_eq!(codes_with(&program, &hir), ["E_PRECOND_FAIL"]);
+}
+
+#[test]
+fn omitted_field_uses_its_own_hir_contract() {
+    let program = parse(
+        "fn lax(x:i64)->i64 {ret x}
+         fn strict(x:i64)->i64 req x > 10 {ret x}
+         struct Pair {a:i64, b:i64 = lax(1)}
+         fn f()->i64 {let pair = Pair {a:1}; ret pair.b}",
+    );
+    let mut hir = build_hir(&program);
+    assert!(codes_with(&program, &hir).is_empty());
+    let strict = hir.fns[fn_index(&hir, "strict")].def_id;
+    let default = hir.structs[0].defaults[1].as_mut().unwrap();
+    let HirExprKind::Call { target, .. } = &mut default.kind else {
+        panic!()
+    };
+    *target = HirCallTarget::Direct(strict, Vec::new());
+    assert_eq!(codes_with(&program, &hir), ["E_PRECOND_FAIL"]);
+}
+
+#[test]
+fn cloned_sibling_calls_keep_distinct_contracts_after_shadow_renaming() {
+    let mut program = parse(
+        "fn lax(x:i64)->i64 {ret x}
+         fn strict(x:i64)->i64 req x > 10 {ret x}
+         fn test(x:i64)->bool {if true {let x = 1; ret lax(x) == lax(x)} ret false}",
+    );
+    let StmtKind::If { then_body, .. } = &mut program.functions[2].body[0].kind else {
+        panic!()
+    };
+    let StmtKind::Return(sum) = &mut then_body[1].kind else {
+        panic!()
+    };
+    let ExprKind::BinOp(_, left, right) = &mut sum.kind else {
+        panic!()
+    };
+    *right = left.clone();
+    let original = build_hir(&program);
+    assert_eq!(codes_with(&program, &original), Vec::<&str>::new());
+    let strict = original.fns[1].def_id;
+    for i in 0..2 {
+        let mut hir = original.clone();
+        let HirStmtKind::If { then_body, .. } = &mut hir.fns[2].body[0].kind else {
+            panic!()
+        };
+        let HirStmtKind::Return(sum) = &mut then_body[1].kind else {
+            panic!()
+        };
+        let HirExprKind::BinOp(_, left, right) = &mut sum.kind else {
+            panic!()
+        };
+        let HirExprKind::Call { target, .. } = &mut [left, right][i].kind else {
+            panic!()
+        };
+        *target = HirCallTarget::Direct(strict, Vec::new());
+        assert_eq!(codes_with(&program.clone(), &hir), ["E_PRECOND_FAIL"]);
+    }
+}
+
+#[test]
+fn replay_binds_a_cloned_loop_to_its_own_shadow_scope() {
+    let mut program=parse("fn f(x:bool) { if x {let x = true; while x {break}} else {let x = false; while x {break}} }");
+    let f = &mut program.functions[0];
+    let StmtKind::If {
+        then_body,
+        else_body,
+        ..
+    } = &mut f.body[0].kind
+    else {
+        panic!()
+    };
+    else_body[1] = then_body[1].clone();
+    let StmtKind::While { cond, .. } = &then_body[1].kind else {
+        panic!()
+    };
+    let property = cond.clone();
+    let mut names = Vec::new();
+    for i in 0..2 {
+        let mut properties = [property.clone()];
+        let path = word_own::HirPath::default().child(0).child(i).child(1);
+        assert!(crate::shadow::bind_loop_properties(
+            f,
+            &path,
+            &mut properties
+        ));
+        let ExprKind::Var(name) = &properties[0].kind else {
+            panic!()
+        };
+        names.push(name.clone());
+    }
+    assert_ne!(names[0], names[1]);
+}

@@ -199,9 +199,9 @@ fn loop_reinitialization_survives_until_next_test() {
     let binding = run
         .body
         .iter()
-        .find(|s| matches!(&s.kind, StmtKind::Let { name, .. } if name == "b"))
+        .position(|s| matches!(&s.kind, StmtKind::Let { name, .. } if name == "b"))
         .unwrap();
-    let b = ExitIndex::new(run).stmt(binding);
+    let b = ExitIndex::new(run).at(&word_own::HirPath::default().child(binding));
     let (edge, prefix) = plans["run"]
         .iter()
         .find(|(_, p)| p.kind == ExitKind::Return && !p.transfer.is_empty())
