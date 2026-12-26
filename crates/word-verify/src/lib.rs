@@ -1,4 +1,7 @@
 pub use word_cap as cap;
+mod array_alias;
+mod array_ssa;
+mod bitwise;
 mod borrow;
 mod call;
 mod call_args;
@@ -13,6 +16,7 @@ mod construct;
 mod consts;
 mod defaults;
 mod facts;
+mod float_order;
 mod enum_eq;
 mod escape;
 pub mod diag;
@@ -33,6 +37,7 @@ mod thread;
 mod typecheck;
 mod confirm;
 pub(crate) use word_cap::items;
+mod nonlinear;
 mod numeric;
 mod old;
 mod prove;
@@ -75,7 +80,7 @@ use crate::termination::CallGraph;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m2b-hir-v11";
+const RULES_VERSION: &str = "m2b-hir-v12";
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,
@@ -147,8 +152,10 @@ pub struct Verifier<'a> {
     shapes: shapes::Shapes,
     defaults: defaults::Defaults,
     placed: Option<borrow::Placed>,
+    param_writes: Option<std::rc::Rc<array_alias::WriteTable>>,
     definitions: BTreeMap<String, word_smt::Formula>,
     unmodeled_assumption: bool,
+    wanted: std::cell::RefCell<Option<Vec<nonlinear::Wanted>>>,
 }
 
 fn contract_digest(program: &Program) -> String {
@@ -446,8 +453,10 @@ impl<'a> Verifier<'a> {
             shapes,
             defaults: defaults::Defaults::default(),
             placed: None,
+            param_writes: None,
             definitions: BTreeMap::new(),
             unmodeled_assumption: false,
+            wanted: std::cell::RefCell::new(None),
         }
     }
 
@@ -592,6 +601,7 @@ impl<'a> Verifier<'a> {
                 cap_hash.push_str(&format!("|{key}={:?}", placed.placements.get(key)));
             }
         }
+        cap_hash.push_str(&self.param_writes_digest(f));
         self.program_index.proof_unit_hash_v2(
             f,
             &self.target,
@@ -922,3 +932,9 @@ mod tests_witness;
 mod tests_m2;
 #[cfg(test)]
 mod tests_hir;
+#[cfg(test)]
+mod tests_p4_int;
+#[cfg(test)]
+mod tests_p4_arr;
+#[cfg(test)]
+mod tests_p4_float;

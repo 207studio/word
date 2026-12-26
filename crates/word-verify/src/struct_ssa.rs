@@ -148,9 +148,7 @@ impl<'a> Verifier<'a> {
                         .push(Formula::le(LinExpr::var(ssa), LinExpr::constant(hi)));
                 }
             }
-            Type::F32 | Type::F64 => {
-                st.float_ssas.insert(ssa.to_string());
-            }
+            Type::F32 | Type::F64 => st.declare_float(ssa, ty),
             Type::Enum(ename) => self.assume_enum_range(st, ssa, ename),
             Type::Bool => st.assume_bool_range(ssa),
             _ => {}
@@ -845,7 +843,7 @@ impl<'a> Verifier<'a> {
                 Some(value) => bind(st, field.to_string(), value, out),
                 None => {
                     let ssa = st.fresh("lit");
-                    self.assume_range_for_type(st, ty, &ssa);
+                    self.declare_value(st, ty, &ssa, info);
                     out.insert(field.to_string(), ssa);
                 }
             },
@@ -1120,19 +1118,6 @@ impl<'a> Verifier<'a> {
             }
         }
         Some(cur)
-    }
-
-    pub(crate) fn resolve_ssa_key_type(&self, st: &VerifyState, key: &str) -> Option<Type> {
-        if let Some(ty) = st.var_types.get(key) {
-            return Some(ty.clone());
-        }
-        if let Some((root, rest)) = key.split_once('.') {
-            let root_ty = st.var_types.get(root)?;
-            let fields: Vec<String> = rest.split('.').map(String::from).collect();
-            self.resolve_field_chain_type(root_ty, &fields)
-        } else {
-            None
-        }
     }
 }
 

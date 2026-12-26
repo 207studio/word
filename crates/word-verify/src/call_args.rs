@@ -20,7 +20,6 @@ pub(crate) struct ArgEffects {
     pub(crate) any_view_tp_arg: bool,
     pub(crate) subst: HashMap<String, LinExpr>,
     pub(crate) inout_args: Vec<(usize, Type)>,
-    pub(crate) float_args: Vec<(String, String)>,
 }
 
 struct ArgSite<'a> {
@@ -52,8 +51,9 @@ impl<'a> Verifier<'a> {
         let CallCx { f, callee, arg_infos, arg_lins, .. } = *call.cx;
         let ArgSite { i, param, arg, p_ty } = *site;
         if p_ty.is_float() {
-            if let Some(key) = self.float_term(arg, st, &HashMap::new()) {
-                fx.float_args.push((param.name.clone(), key));
+            let value = arg_infos[i].float_value.as_ref();
+            if let Some(bound) = value.and_then(|v| st.float_input(&param.name, p_ty, v)) {
+                fx.subst.insert(param.name.clone(), bound);
             }
         } else if let Some(ref le) = arg_lins[i] {
             fx.subst.insert(param.name.clone(), le.clone());
@@ -186,6 +186,7 @@ impl<'a> Verifier<'a> {
             } else if let ExprKind::StructLit { name: lit_name, fields: lit_fields, type_args: lit_targs } = &arg.kind {
                 let eff_args = if lit_targs.is_empty() { sargs.as_slice() } else { lit_targs.as_slice() };
                 self.bind_struct_lit_subst_generic(st, &param.name, lit_name, eff_args, lit_fields, &mut fx.subst);
+                st.bind_float_fields(&param.name, &arg_infos[i].struct_field_ssas, &mut fx.subst);
                 if is_mut_param {
                     fx.mutated_container_args.push((None, i, p_ty.clone(), arg.span, false));
                 }
@@ -280,13 +281,7 @@ impl<'a> Verifier<'a> {
         let sig = call.sig;
         let ArgSite { i, param, arg, p_ty } = *site;
         if let Some(ref p_ref) = param.refinement {
-            let float_value = fx.float_args
-                .iter()
-                .find(|(n, _)| *n == param.name)
-                .map(|(_, key)| LinExpr::var(key));
-            if let Some(ref key) = float_value {
-                st.float_ssas.extend(key.coeffs.keys().cloned());
-            }
+            let float_value = fx.subst.get(&param.name).filter(|_| p_ty.is_float()).cloned();
             if let Some(le) = float_value.or_else(|| arg_lins[i].clone()) {
                 let mut p_subst = fx.subst.clone();
                 p_subst.insert(param.name.clone(), le.clone());
@@ -305,7 +300,7 @@ impl<'a> Verifier<'a> {
                     })
                     .collect();
                 pref_st_view.var_types.insert("v".to_string(), p_ty.clone());
-                match self.expr_to_formula(p_ref, &pref_st_view, &p_subst) {
+                match self.contract_formula_in(p_ref, st, &mut pref_st_view, &p_subst) {
                     Some(goal) => {
                         self.check_obligation(
                             f,

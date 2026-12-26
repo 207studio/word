@@ -1,3 +1,4 @@
+use crate::array_ssa::is_element;
 use crate::struct_ssa::Scrutinee;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
@@ -132,20 +133,20 @@ impl<'a> Verifier<'a> {
 
             let mut modified = BTreeSet::new();
             for (k, v) in &then_st.ssa_map {
-                if st.ssa_map.get(k) != Some(v) && (st.var_types.contains_key(k) || k.contains('.')) {
+                if st.ssa_map.get(k) != Some(v) && (st.var_types.contains_key(k) || k.contains('.')) && !st.stale_element(k) {
                     modified.insert(k.clone());
                 }
             }
             for (k, v) in &else_st.ssa_map {
-                if st.ssa_map.get(k) != Some(v) && (st.var_types.contains_key(k) || k.contains('.')) {
+                if st.ssa_map.get(k) != Some(v) && (st.var_types.contains_key(k) || k.contains('.')) && !st.stale_element(k) {
                     modified.insert(k.clone());
                 }
             }
             st.ssa_counter = then_st.ssa_counter.max(else_st.ssa_counter);
             let pre_path_len = st.path_conds.len();
-            let then_new = then_st.path_conds.len().saturating_sub(pre_path_len);
-            let else_new = else_st.path_conds.len().saturating_sub(pre_path_len);
-            let or_count = st.path_conds.iter().filter(|f| matches!(f, Formula::Or(_))).count();
+            let then_new = then_st.join_weight(pre_path_len);
+            let else_new = else_st.join_weight(pre_path_len);
+            let or_count = st.scalar_or_count();
 
             let mut merged_pairs: Vec<(String, String, String)> = Vec::with_capacity(modified.len());
             for var in modified.clone() {
@@ -164,7 +165,11 @@ impl<'a> Verifier<'a> {
                 }
                 merged_pairs.push((merged, t_ssa, e_ssa));
             }
-            let joined = or_count < 8 && then_new <= 64 && else_new <= 64;
+            let element_only = merged_pairs.iter().all(|(merged, ..)| is_element(merged));
+            let joined = (element_only || or_count < 8)
+                && then_new <= 64
+                && else_new <= 64
+                && st.admit_join(merged_pairs.iter().map(|p| p.0.as_str()));
             let inner_or = |branch: &VerifyState| {
                 branch.path_conds.iter().skip(pre_path_len).any(|f| matches!(f, Formula::Or(_)))
             };
@@ -528,7 +533,7 @@ impl<'a> Verifier<'a> {
             for arm_st in &surviving_arms {
                 for (k, v) in &arm_st.ssa_map {
                     let root = k.split('.').next().unwrap_or(k);
-                    if st.ssa_map.get(k) != Some(v) && st.var_types.contains_key(root) {
+                    if st.ssa_map.get(k) != Some(v) && st.var_types.contains_key(root) && !st.stale_element(k) {
                         modified.insert(k.clone());
                     }
                 }
@@ -543,7 +548,7 @@ impl<'a> Verifier<'a> {
                 st.define(&merged, joined_value(&guards, &surviving_arms, &var));
                 merged_pairs.push((var, merged));
             }
-            if surviving_arms.len() <= 8 && !merged_pairs.is_empty() {
+            if surviving_arms.len() <= 8 && st.admit_join(merged_pairs.iter().map(|p| p.0.as_str())) {
                 let mut disj = Vec::new();
                 for arm_st in &surviving_arms {
                     let mut branch = Vec::new();

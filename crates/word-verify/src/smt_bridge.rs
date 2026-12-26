@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr, ProveErr};
+use crate::array_ssa::{element_key, source_name, written_marker};
 use crate::cap::fn_canonical_key;
 use crate::confirm::{falsifying_witness, model_satisfies, Candidate, Model};
 use crate::enum_eq::link_payload_equalities;
@@ -69,7 +70,7 @@ fn source_model(f: &FnDecl, st: &VerifyState, model: Model) -> Model {
     }
     for (src_name, ssa_name) in &st.ssa_map {
         if let Some(&v) = model.get(ssa_name) {
-            clean.insert(src_name.clone(), v);
+            clean.insert(source_name(src_name), v);
         }
     }
     if clean.is_empty() {
@@ -177,7 +178,7 @@ impl<'a> Verifier<'a> {
         let Obligation { code, msg, violated, span, hint } = obligation;
         let outcome = match self.prove(&st.path_conds, goal) {
             Err(ProveErr::Counterexample(_)) if self.mentions_float_atom(&st.path_conds, goal) => {
-                Err(ProveErr::Unknown("float comparisons are only provable from identical assumptions".to_string()))
+                Err(ProveErr::Unknown("counterexamples over floats cannot be confirmed by exact evaluation".to_string()))
             }
             other => other,
         };
@@ -301,6 +302,10 @@ impl<'a> Verifier<'a> {
                         self.resolve_ssa_key_type(st, &key)?
                     }
                     ExprKind::Cast(_, t) => t.clone(),
+                    ExprKind::Index(base, _) => match &base.kind {
+                        ExprKind::Var(name) if !subst.contains_key(name) => st.element_type(&element_key(name, 0))?,
+                        _ => return None,
+                    },
                     _ => return None,
                 };
                 if from.can_widen_to(to) {
@@ -332,6 +337,10 @@ impl<'a> Verifier<'a> {
                     return self.expr_to_lin_depth(&definition, st, subst, depth + 1);
                 }
                 None
+            }
+            ExprKind::Index(base, index) => {
+                let at = self.expr_to_lin_depth(index, st, subst, depth + 1)?.as_const()?;
+                st.contract_element(base, at, subst)
             }
             ExprKind::Var(name) => {
                 if self.is_float_expr(e, st, subst) {
@@ -380,11 +389,17 @@ impl<'a> Verifier<'a> {
                 } else if let Some(c) = b.as_const() {
                     a.checked_scale(c)
                 } else {
-                    st.mul_terms
-                        .iter()
-                        .find(|(a2, b2, _)| (*a2 == a && *b2 == b) || (*a2 == b && *b2 == a))
-                        .map(|(_, _, tmp)| LinExpr::var(tmp))
+                    self.contract_mul_lin((l, r), st, subst, (a, b))
                 }
+            }
+            ExprKind::BinOp(
+                op @ (BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::Div | BinOp::Mod),
+                l,
+                r,
+            ) => {
+                let a = self.expr_to_lin_depth(l, st, subst, depth + 1)?;
+                let b = self.expr_to_lin_depth(r, st, subst, depth + 1)?;
+                self.contract_bit_lin(*op, (l, r), st, subst, (a, b))
             }
             _ => None,
         }
@@ -402,7 +417,7 @@ impl<'a> Verifier<'a> {
                     || st.bool_ssas.contains(&st.current_ssa(name))
             }
             ExprKind::Var(name) if !subst.contains_key(name) => st.var_types.get(name) == Some(&Type::Bool),
-            ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Call { .. } => self
+            ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Index(..) | ExprKind::Call { .. } => self
                 .expr_to_lin(e, st, subst)
                 .is_some_and(|l| single_var(&l).is_some_and(|v| st.bool_ssas.contains(v))),
             _ => false,
@@ -420,7 +435,7 @@ impl<'a> Verifier<'a> {
         match &e.kind {
             ExprKind::Bool(true) => Some((Formula::True, Formula::False)),
             ExprKind::Bool(false) => Some((Formula::False, Formula::True)),
-            ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Call { .. } => {
+            ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Index(..) | ExprKind::Call { .. } => {
                 if !self.is_bool_expr(e, st, subst) {
                     return None;
                 }
@@ -537,7 +552,8 @@ impl<'a> Verifier<'a> {
                     out.insert(key);
                     self.collect_expr_mutated_structs(f, value, out);
                 }
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::IndexAssign { array, index, value } => {
+                    out.insert(written_marker(array));
                     self.collect_expr_mutated_structs(f, index, out);
                     self.collect_expr_mutated_structs(f, value, out);
                 }
@@ -596,6 +612,9 @@ impl<'a> Verifier<'a> {
                     self.collect_expr_mutated_structs(f, a, out);
                 }
                 let sig = self.resolve_call_sig(f, e);
+                if let (Some(sig), ExprKind::Call { callee, .. }) = (&sig, &e.kind) {
+                    self.mark_written_arrays(&self.callee_of(f, e, callee), sig, args, out);
+                }
                 if let Some(sig) = sig.filter(|s| s.ret_ownership == Ownership::Copy) {
                     let tp_map: HashMap<String, Type> = sig
                         .type_params

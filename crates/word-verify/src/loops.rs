@@ -80,6 +80,7 @@ impl VerifyState {
             self.var_ownership.remove(name);
             self.linear_state.remove(name);
             self.buf_caps.remove(name);
+            self.arrays.remove(name);
         }
         self.ssa_map.retain(|k, _| !locals.iter().any(|n| k.split('.').next() == Some(n.as_str())));
     }

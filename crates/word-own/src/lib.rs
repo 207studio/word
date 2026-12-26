@@ -563,6 +563,19 @@ impl<'t, 'a> Pass<'t, 'a> {
         }
     }
 
+    fn lend(&self, e: &Expr, lent: &mut Vec<(String, Span)>) {
+        let mut names = Vec::new();
+        roots(e, &mut names);
+        let held = names.into_iter().filter(|n| !self.var(n).is_some_and(|v| v.moved));
+        lent.extend(held.map(|n| (n.to_string(), e.span)));
+    }
+
+    fn check_lent(&mut self, lent: &[(String, Span)]) {
+        for (name, span) in lent {
+            self.check_moved(name, span);
+        }
+    }
+
     fn move_var(&mut self, name: &str, span: &Span) {
         let Some((i, j)) = self.find(name) else { return };
         let ty = self.scopes[i][j].ty.as_ref();
@@ -692,7 +705,12 @@ impl<'t, 'a> Pass<'t, 'a> {
             }
             ExprKind::Index(a, i) => {
                 let av = self.value(a, Use::Read);
+                let mut lent = Vec::new();
+                if av.from_drop {
+                    self.lend(a, &mut lent);
+                }
                 self.value(i, Use::Read);
+                self.check_lent(&lent);
                 let ty = match av.ty {
                     Some(Type::Slice(t))
                     | Some(Type::Array(t, _))
@@ -864,6 +882,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         let mut places: Vec<(Vec<String>, bool, Span)> = Vec::new();
         let mut any_from_drop = false;
         let mut any_derived = false;
+        let mut lent = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             let Some(p) = sig.params.get(i) else {
                 self.value(arg, Use::Read);
@@ -915,6 +934,14 @@ impl<'t, 'a> Pass<'t, 'a> {
                 any_from_drop |= v.from_drop;
             }
             any_derived |= v.derived;
+            if mode == Use::Read
+                && matches!(p.ownership, Ownership::Own | Ownership::Copy)
+                && is_place(arg)
+                && self.needs_drop(v.ty.as_ref())
+            {
+                self.value(arg, Use::Move);
+            }
+            self.check_lent(&lent);
             match p.ownership {
                 Ownership::Inout => self.check_inout_arg(arg),
                 Ownership::View => {}
@@ -936,6 +963,9 @@ impl<'t, 'a> Pass<'t, 'a> {
             let scalar = eff_param_ty.is_numeric() || eff_param_ty == Type::Bool;
             let mut_tp = p.ownership != Ownership::View && matches!(eff_param_ty, Type::TypeParam(_));
             let mutates = p.ownership == Ownership::Inout || mode == Use::Move || mut_tp;
+            if mode == Use::Read && (v.derived || is_place(arg)) && (mutates || !scalar) {
+                self.lend(arg, &mut lent);
+            }
             if mutates || !scalar {
                 if let Some(path) = place_path(arg) {
                     places.push((path, mutates, arg.span));
@@ -1011,6 +1041,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         let consumes = matches!(callee, "fs.close" | "net.close");
         let typed = type_args.first().cloned();
         let mut vals = Vec::with_capacity(args.len());
+        let mut lent = Vec::new();
         for (i, a) in args.iter().enumerate() {
             if callee == "thread.spawn" && i == 0 {
                 continue;
@@ -1019,6 +1050,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                 || callee == "thread.spawn"
                 || callee == "thread.join";
             let v = self.value(a, if stored { Use::Move } else { Use::Read });
+            self.check_lent(&lent);
+            if v.derived && !stored {
+                self.lend(a, &mut lent);
+            }
             if stored {
                 self.no_escape(&v, &a.span);
             }
@@ -1497,11 +1532,12 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.check_inout_position(cond, true);
                 let pre = self.scopes.clone();
                 self.value(cond, Use::Read);
+                let exit = self.scopes.clone();
                 self.loops.push(LoopCtx { depth: self.scopes.len(), breaks: Vec::new() });
                 let diverged = self.block(body);
                 let ctx = self.loops.pop();
                 let after = self.scopes.clone();
-                self.scopes = pre.clone();
+                self.scopes = exit;
                 if !diverged {
                     self.check_loop_moves(&pre, &after, &s.span);
                     merge_scopes(&mut self.scopes, &after);
@@ -1588,3 +1624,9 @@ fn diverges(e: &Expr) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_analyze;
+#[cfg(test)]
+mod tests_borrows;
+#[cfg(test)]
+mod tests_flow;

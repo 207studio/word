@@ -37,7 +37,7 @@ fn square_is_never_reported_with_an_impossible_model() {
     let src = r#"
         fn sq_nonneg(x: i64) -> i64
             req x >= -1000 && x <= 1000
-            ens ret >= 0
+            ens ret >= x
         {
             ret x * x;
         }
@@ -59,7 +59,7 @@ fn sign_restricted_product_is_unconfirmed() {
         r#"
         fn prod_pos(x: i64, y: i64) -> i64
             req x >= 1 && x <= 1000 && y >= 1 && y <= 1000
-            ens ret >= x
+            ens ret >= x + y - 1
         {
             ret x * y;
         }
@@ -319,7 +319,7 @@ fn loop_model_that_satisfies_the_condition_is_dropped() {
                 dec n - i
             {
                 let p: i64 = x * x;
-                let q: i64 = 10 / (p + 1);
+                let q: i64 = 10 / (p - x + 1);
                 i = i + 1;
             }
             ret i;

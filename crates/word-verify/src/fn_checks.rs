@@ -199,6 +199,7 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn ensure_placed(&mut self) {
+        self.ensure_param_writes();
         if self.placed.is_some() {
             return;
         }
@@ -285,10 +286,10 @@ impl<'a> Verifier<'a> {
     ) {
                 let mut subst = HashMap::new();
                 if fn_ret_ty.is_float() {
-                    if let Some(key) = self.float_term(expr, st, &HashMap::new()) {
-                        st.float_ssas.insert(key.clone());
-                        subst.insert("ret".to_string(), LinExpr::var(&key));
-                        subst.insert("v".to_string(), LinExpr::var(key));
+                    let value = ret_info.float_value.as_ref();
+                    if let Some(bound) = value.and_then(|v| st.float_input("ret", fn_ret_ty, v)) {
+                        subst.insert("ret".to_string(), bound.clone());
+                        subst.insert("v".to_string(), bound);
                     }
                 } else if let Some(ref ret_e) = ret_info.lin {
                     subst.insert("ret".to_string(), ret_e.clone());
@@ -334,6 +335,9 @@ impl<'a> Verifier<'a> {
                     }
                 }
 
+                if !f.params.iter().any(|p| p.name == "v") {
+                    st.arrays.remove("v");
+                }
                 let has_verifiable_ret = !subst.is_empty() || *fn_ret_ty == Type::Unit;
                 for p in &f.params {
                     if p.ownership != Ownership::Inout
@@ -341,6 +345,7 @@ impl<'a> Verifier<'a> {
                     {
                         let len_key = format!("{}.len", p.name);
                         subst.entry(p.name.clone()).or_insert_with(|| LinExpr::var(&p.name));
+                        st.entry_elements(&p.name, &self.entry_ssa, &mut subst);
                         if matches!(p.ty, Type::Slice(_)) {
                             subst.entry(len_key.clone()).or_insert_with(|| LinExpr::var(len_key));
                         }
@@ -355,7 +360,7 @@ impl<'a> Verifier<'a> {
                     post_st.var_types.insert("ret".to_string(), fn_ret_ty.clone());
 
                     if let Some(ref_expr) = &f.ret_refinement {
-                        match self.expr_to_formula(ref_expr, &post_st, &subst) {
+                        match self.contract_formula_in(ref_expr, st, &mut post_st, &subst) {
                             Some(goal) => {
                                 self.check_obligation(
                                     f,
@@ -411,7 +416,7 @@ impl<'a> Verifier<'a> {
                             };
                             bind_old(&mut ens_subst, path, val);
                         }
-                        match self.expr_to_formula(&rewritten, &post_st, &ens_subst) {
+                        match self.contract_formula_in(&rewritten, st, &mut post_st, &ens_subst) {
                             Some(goal) => {
                                 self.check_obligation(
                                     f,

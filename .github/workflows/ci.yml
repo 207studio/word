@@ -31,6 +31,19 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: hstn cargo build --release --bin wordc
 
+      - name: Install Z3
+        run: |
+          sudo apt-get update && sudo apt-get install -y z3
+          z3 --version
+
+      - name: Build SMT Oracle (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: hstn cargo build --release --bin smt_oracle -p word-smt
+
+      - name: SMT Soundness Cross-Check (word-smt vs Z3)
+        run: python3 tools/smt_z3_check.py --oracle ./target/release/smt_oracle --queries=1000 --seed=2026 --require-z3
+
       - name: Verify Soundness Regressions, Std, UI & Selfhost
         run: |
           ./target/release/wordc verify examples/v2_1_showcase.word --no-cache

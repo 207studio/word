@@ -5,3 +5,6 @@ edition.workspace = true
 
 [dependencies]
 word-ast = { path = "../word-ast" }
+
+[dev-dependencies]
+word-parse = { path = "../word-parse" }

@@ -29,6 +29,7 @@ impl<'a> Verifier<'a> {
         }
         let body = crate::shadow::rename_shadowed(f);
         self.enter_hir(f, &body);
+        st.array_escapes = Some(Rc::new(self.array_escapes(f, &body)));
         self.report_undefined_names(f);
         self.report_seal_purity(f);
         self.report_ownership(f);
@@ -57,6 +58,7 @@ impl<'a> Verifier<'a> {
                         st.assume_slice_len_range(&len_key);
                     }
                 }
+                Type::Array(..) => self.track_array_param(&mut st, &p.name, &p_ty),
                 Type::Enum(ename) => {
                     self.assume_enum_range(&mut st, &p.name, ename);
                     if is_builtin_os_result_enum(ename) {
@@ -105,7 +107,7 @@ impl<'a> Verifier<'a> {
                 let mut subst = HashMap::new();
                 subst.insert("v".to_string(), LinExpr::var(&p.name));
                 subst.insert(p.name.clone(), LinExpr::var(&p.name));
-                match self.expr_to_formula(ref_expr, &st, &subst) {
+                match self.contract_formula(ref_expr, &mut st, &subst) {
                     Some(form) => st.path_conds.push(form),
                     None => self.push_undecidable(f, ref_expr),
                 }
@@ -126,7 +128,7 @@ impl<'a> Verifier<'a> {
         }
         for req in &f.requires {
             self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, req);
-            match self.expr_to_formula(req, &st, &empty_subst) {
+            match self.contract_formula(req, &mut st, &empty_subst) {
                 Some(form) => st.path_conds.push(form),
                 None => self.push_undecidable(f, req),
             }
@@ -241,6 +243,16 @@ impl<'a> Verifier<'a> {
         );
     }
 
+    pub(crate) fn push_undecidable_once(&mut self, f: &FnDecl, e: &Expr) {
+        let reported = self
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_CONTRACT_UNDECIDABLE" && d.function == f.name && d.span == e.span);
+        if !reported {
+            self.push_undecidable(f, e);
+        }
+    }
+
     pub(crate) fn verify_block(&mut self, f: &FnDecl, stmts: &[Stmt], st: &mut VerifyState, fn_ret_ty: &Type) -> bool {
         for stmt in stmts {
             if self.verify_stmt(f, stmt, st, fn_ret_ty) {
@@ -301,9 +313,9 @@ impl<'a> Verifier<'a> {
             StmtKind::While { .. } => self.while_stmt(f, stmt, st, fn_ret_ty),
             StmtKind::Break => {
                 if let Some((invs, pre_loop_roots)) = st.active_loop_invs.last().cloned() {
-                    let loop_scope_st = st.scoped_for_contract(&pre_loop_roots);
+                    let mut loop_scope_st = st.scoped_for_contract(&pre_loop_roots);
                     for inv in &invs {
-                        if let Some(inv_form) = self.expr_to_formula(inv, &loop_scope_st, &HashMap::new()) {
+                        if let Some(inv_form) = self.contract_formula_in(inv, st, &mut loop_scope_st, &HashMap::new()) {
                             self.check_obligation(
                                 f,
                                 st,
@@ -316,6 +328,8 @@ impl<'a> Verifier<'a> {
                                     hint: "restore loop invariant before `break` or weaken `inv` to hold on break exits",
                                 },
                             );
+                        } else {
+                            self.push_undecidable_once(f, inv);
                         }
                     }
                 }

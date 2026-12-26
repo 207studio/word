@@ -139,7 +139,7 @@ impl<'a> Verifier<'a> {
         if let Some(ref lin) = val_info.lin {
             st.bind_value(&ssa, lin);
         }
-        self.assume_range_for_type(st, &eff_ty, &ssa);
+        self.declare_value(st, &eff_ty, &ssa, &val_info);
 
         let mut bound_len_ssa: Option<String> = None;
         if matches!(eff_ty, Type::Slice(_)) {
@@ -248,7 +248,7 @@ impl<'a> Verifier<'a> {
             Type::Generic { name: sname, args } if self.structs.contains_key(sname) => {
                 self.bind_struct_value_ssa_generic(f, st, name, StructTy { name: sname, args }, value, &val_info);
             }
-            _ => {}
+            _ => self.bind_array_value(st, name, &eff_ty, &val_info),
         }
 
         if let Some(ref_expr) = refinement {
@@ -260,7 +260,7 @@ impl<'a> Verifier<'a> {
                 subst.insert("v.len".to_string(), LinExpr::var(lssa));
                 subst.insert(format!("{}.len", name), LinExpr::var(lssa));
             }
-            match self.expr_to_formula(ref_expr, st, &subst) {
+            match self.contract_formula(ref_expr, st, &subst) {
                 Some(goal) => {
                     self.check_obligation(
                         f,
@@ -870,7 +870,7 @@ impl<'a> Verifier<'a> {
                     let root = k.split('.').next().unwrap_or(k);
                     if k == name
                         || k.starts_with(&name_dot)
-                        || (st.ssa_map.get(k) != Some(v) && st.var_types.contains_key(root))
+                        || (st.ssa_map.get(k) != Some(v) && st.var_types.contains_key(root) && !st.stale_element(k))
                     {
                         to_merge.insert(k.clone());
                     }

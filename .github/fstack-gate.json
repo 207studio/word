@@ -1,6 +1,7 @@
 {
   "checks": [
     {"name": "Workspace and lockfile", "run": ["cargo", "metadata", "--format-version", "1", "--frozen"]},
-    {"name": "Fuzzer syntax", "run": ["python3", "-I", "-B", "-m", "ast", "tools/diff_fuzz.py"]}
+    {"name": "Fuzzer syntax", "run": ["python3", "-I", "-B", "-m", "ast", "tools/diff_fuzz.py"]},
+    {"name": "SMT cross-check syntax", "run": ["python3", "-I", "-B", "-m", "ast", "tools/smt_z3_check.py"]}
   ]
 }

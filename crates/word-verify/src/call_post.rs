@@ -308,7 +308,7 @@ impl<'a> Verifier<'a> {
         if let Some(rref) = sig.ret_refinement.as_ref().filter(|_| !is_projection) {
             let mut rr_st_view = callee_st_view.clone();
             rr_st_view.var_types = rr_param_tys.into();
-            match self.expr_to_formula(rref, &rr_st_view, &rr_subst) {
+            match self.contract_formula_in(rref, st, &mut rr_st_view, &rr_subst) {
                 Some(fact) => st.path_conds.push(fact),
                 None => self.unmodeled_assumption = true,
             }
@@ -332,7 +332,7 @@ impl<'a> Verifier<'a> {
                     .unwrap_or_else(|| LinExpr::var(st.fresh("old")));
                 bind_old(&mut ens_subst, path, before);
             }
-            match self.expr_to_formula(&rewritten, &callee_st_view, &ens_subst) {
+            match self.contract_formula_in(&rewritten, st, &mut callee_st_view, &ens_subst) {
                 Some(fact) => st.path_conds.push(fact),
                 None => self.unmodeled_assumption = true,
             }
@@ -471,6 +471,8 @@ impl<'a> Verifier<'a> {
             is_freed_slice: ret_is_freed,
             is_stack_slice: ret_is_stack_slice,
             stack_struct_fields: ret_stack_struct_fields,
+            elements: None,
+            float_value: None,
         }
     }
 

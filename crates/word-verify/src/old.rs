@@ -48,6 +48,10 @@ fn replace(root: &mut Expr, paths: &mut Vec<String>) {
     }
 }
 
+pub(crate) fn old_path(name: &str) -> Option<&str> {
+    name.strip_prefix(PREFIX)
+}
+
 pub(crate) fn bind_old(
     subst: &mut HashMap<String, LinExpr>,
     path: &str,

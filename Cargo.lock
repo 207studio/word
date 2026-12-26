@@ -162,6 +162,7 @@ name = "word-ir-opt"
 version = "2.2.0"
 dependencies = [
  "word-ir",
+ "word-ir-interp",
 ]
 
 [[package]]
@@ -183,6 +184,7 @@ name = "word-own"
 version = "2.2.0"
 dependencies = [
  "word-ast",
+ "word-parse",
 ]
 
 [[package]]

@@ -5,3 +5,6 @@ edition.workspace = true
 
 [dependencies]
 word-ir = { path = "../word-ir" }
+
+[dev-dependencies]
+word-ir-interp = { path = "../word-ir-interp" }

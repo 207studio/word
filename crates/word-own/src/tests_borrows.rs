@@ -1,0 +1,272 @@
+use super::tests_analyze::{diags, expect, parse, run, run_as};
+use super::*;
+
+const MUTATORS: &str = "fn two(inout a: Buf, inout b: Buf) {} fn mix(inout a: Buf, view b: Buf) {} \
+fn both(view a: Buf, view b: Buf) {} fn lend(view a: Buf, own b: Buf) {} fn give(own a: Buf, view b: Buf) {} \
+fn whole(inout a: Pair, inout b: Buf) {} fn bump(inout p: Pair, n: i64) {} fn nums(inout a: i64, inout b: i64) {} \
+fn inc(inout a: i64) -> i64 { ret 0 }";
+
+fn with_mutators(body: &str) -> OwnReport {
+    run(&format!("{MUTATORS} {body}"))
+}
+
+fn exprs(body: &str) -> Vec<Expr> {
+    let program = parse(body);
+    let f = program.functions.iter().find(|f| f.name == "f").expect("function");
+    f.body
+        .iter()
+        .filter_map(|s| match &s.kind {
+            StmtKind::Let { value, .. } => Some(value.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn place_paths_follow_fields_and_indexes_only() {
+    let got: Vec<Option<Vec<String>>> =
+        exprs("fn f() { let a = x let b = x.y.z let c = x[0].y let d = g(x).y let e = x.y + 1 }")
+            .iter()
+            .map(place_path)
+            .collect();
+    let path = |p: &[&str]| Some(p.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(got, [path(&["x"]), path(&["x", "y", "z"]), path(&["x", "[]", "y"]), None, None]);
+}
+
+#[test]
+fn places_overlap_exactly_when_one_is_a_prefix_of_the_other() {
+    let p = |s: &str| s.split('.').map(str::to_string).collect::<Vec<_>>();
+    for (a, b, want) in [
+        ("a.b", "a", true),
+        ("a.b", "a.b", true),
+        ("a.b", "a.b.c", true),
+        ("a.b", "a.c", false),
+        ("a.b.c", "a.c.c", false),
+        ("a", "b", false),
+    ] {
+        assert_eq!(overlaps(&p(a), &p(b)), want, "{a} vs {b}");
+        assert_eq!(overlaps(&p(b), &p(a)), want, "{b} vs {a}");
+    }
+}
+
+#[test]
+fn one_place_cannot_be_two_inout_arguments() {
+    expect(
+        &with_mutators("fn f(inout x: Buf, inout y: Buf) {\n two(x, y)\n}"),
+        &[],
+        &[],
+    );
+    expect(
+        &with_mutators("fn f(inout x: Buf) {\n two(x, x)\n}"),
+        &[("E_ALIAS_CONFLICT", 3, "x")],
+        &[],
+    );
+}
+
+#[test]
+fn inout_excludes_a_view_of_the_same_place_but_views_may_share() {
+    expect(&with_mutators("fn f(inout x: Buf) {\n both(x, x)\n}"), &[], &[]);
+    expect(
+        &with_mutators("fn f(inout x: Buf) {\n mix(x, x)\n}"),
+        &[("E_ALIAS_CONFLICT", 3, "x")],
+        &[],
+    );
+}
+
+#[test]
+fn a_moved_argument_cannot_also_be_borrowed_in_the_same_call() {
+    expect(
+        &with_mutators("fn f() {\n let x = make()\n lend(x, x)\n}"),
+        &[("E_USE_AFTER_MOVE", 4, "x"), ("E_ALIAS_CONFLICT", 4, "x")],
+        &[],
+    );
+    expect(
+        &with_mutators("fn f() {\n let x = make()\n give(x, x)\n}"),
+        &[("E_USE_AFTER_MOVE", 4, "x"), ("E_ALIAS_CONFLICT", 4, "x")],
+        &[],
+    );
+}
+
+#[test]
+fn field_paths_alias_their_owner_and_not_their_siblings() {
+    expect(
+        &with_mutators("fn f(inout s: Pair, inout w: Wrap) {\n two(s.left, s.right)\n two(w.inner.left, w.inner.right)\n two(s.left, w.inner.left)\n}"),
+        &[],
+        &[],
+    );
+    expect(
+        &with_mutators("fn f(inout s: Pair) {\n whole(s, s.left)\n}"),
+        &[("E_ALIAS_CONFLICT", 3, "s.left")],
+        &[],
+    );
+    expect(
+        &with_mutators("fn f(inout w: Wrap) {\n two(w.inner.left, w.inner.left)\n}"),
+        &[("E_ALIAS_CONFLICT", 3, "w.inner.left")],
+        &[],
+    );
+}
+
+#[test]
+fn indexed_places_are_assumed_to_alias() {
+    expect(&with_mutators("fn f(inout p: Pair, inout q: Pair) {\n nums(p.n, q.n)\n}"), &[], &[]);
+    expect(
+        &with_mutators("fn f(inout xs: Slice<i64>) {\n nums(xs[0], xs[1])\n}"),
+        &[("E_ALIAS_CONFLICT", 3, "xs.[]")],
+        &[],
+    );
+}
+
+#[test]
+fn a_scalar_passed_by_value_is_copied_before_the_inout_borrow() {
+    expect(&with_mutators("fn f(inout s: Pair) {\n bump(s, s.n)\n}"), &[], &[]);
+}
+
+#[test]
+fn inout_needs_a_mutable_place() {
+    expect(&with_mutators("fn f(inout n: i64) {\n inc(n)\n}"), &[], &[]);
+    expect(
+        &with_mutators("const K: i64 = 1 fn f() {\n inc(K)\n inc(1 + 2)\n}"),
+        &[("E_TYPE_MISMATCH", 3, "inout"), ("E_TYPE_MISMATCH", 4, "inout")],
+        &[],
+    );
+    let report = with_mutators("fn f(view n: i64, view s: Pair) {\n inc(n)\n inc(s.n)\n}");
+    expect(&report, &[("E_VIEW_MUTATE", 3, "view"), ("E_VIEW_MUTATE", 4, "view")], &[]);
+    assert!(report.diags[1].message.contains("`s`"));
+}
+
+#[test]
+fn an_inout_call_cannot_share_an_expression_with_its_target() {
+    expect(&with_mutators("fn f(inout n: i64) {\n let r = inc(n)\n let s = r + n\n}"), &[], &[]);
+    expect(
+        &with_mutators("fn f(inout n: i64) {\n let r = inc(n) + n\n}"),
+        &[("E_ALIAS_CONFLICT", 3, "inout n")],
+        &[],
+    );
+    expect(
+        &with_mutators("fn f(inout n: i64) {\n while inc(n) > 0 {}\n}"),
+        &[("E_ALIAS_CONFLICT", 3, "inout n")],
+        &[],
+    );
+}
+
+#[test]
+fn assignment_through_a_view_is_rejected_and_through_inout_drops_the_old_value() {
+    expect(&run("fn f(inout b: Buf) {\n b = make()\n}"), &[], &["Buf"]);
+    expect(
+        &run("fn f(view b: Buf) {\n b = make()\n}"),
+        &[("E_VIEW_MUTATE", 3, "view")],
+        &[],
+    );
+}
+
+#[test]
+fn a_view_local_cannot_hold_a_droppable_place() {
+    expect(&run("fn f(p: Pair) {\n let view n = p.n\n}"), &[], &["Pair"]);
+    expect(
+        &run("fn f() {\n let a = make()\n let view v: Buf = a\n peek(a)\n}"),
+        &[("E_STACK_ESCAPE", 4, "view")],
+        &["Buf"],
+    );
+}
+
+const TEXT: &str = "struct Text { data: Slice<u8> } drop Text(self) eff { mem } {} \
+fn mk() -> Text { ret Text { data: slice.from_str(\"x\") } }";
+
+#[test]
+fn a_slice_of_a_local_owner_cannot_escape() {
+    expect(
+        &run(&format!("{TEXT} fn f() -> i64 {{\n let t = mk()\n ret slice.len(t.data)\n}}")),
+        &[],
+        &["Text"],
+    );
+    expect(
+        &run(&format!("{TEXT} fn f() -> Slice<u8> {{\n let t = mk()\n ret t.data\n}}")),
+        &[("E_STACK_ESCAPE", 4, "")],
+        &["Text"],
+    );
+    expect(
+        &run(&format!("{TEXT} fn f() {{\n let t = mk()\n let s = slice.sub(t.data, 0, 1)\n}}")),
+        &[("E_STACK_ESCAPE", 4, "")],
+        &["Text"],
+    );
+}
+
+#[test]
+fn a_slice_of_a_borrowed_parameter_may_be_returned() {
+    for mode in ["view", "inout"] {
+        expect(
+            &run(&format!("{TEXT} fn f({mode} t: Text) -> Slice<u8> {{\n ret slice.sub(t.data, 0, 1)\n}}")),
+            &[],
+            &[],
+        );
+    }
+    expect(
+        &run(&format!("{TEXT} fn f(t: Text) -> Slice<u8> {{\n ret t.data\n}}")),
+        &[("E_STACK_ESCAPE", 3, "")],
+        &["Text"],
+    );
+}
+
+#[test]
+fn a_projection_return_borrows_without_moving() {
+    expect(&run("fn f(view p: Pair) -> view Buf {\n ret p.left\n}"), &[], &[]);
+    expect(
+        &run("fn f(view p: Pair) -> Buf {\n ret p.left\n}"),
+        &[("E_PARTIAL_MOVE", 3, "p.left")],
+        &[],
+    );
+}
+
+#[test]
+fn a_drop_body_cannot_move_or_replace_its_receiver() {
+    let unit = |body: &str| {
+        run_as(&format!("{MUTATORS} fn unit(own me: Pair) {{\n {body}\n}}"), "unit", Some("me"))
+    };
+    expect(&unit("two(me.left, me.right)"), &[], &[]);
+    expect(&unit("keep(me)"), &[("E_UNSUPPORTED_DROP", 3, "me")], &[]);
+    let reassigned = unit("me = Pair { left: make(), right: make(), n: 0 }");
+    assert_eq!(diags(&reassigned), [("E_UNSUPPORTED_DROP", 3, "self".to_string())]);
+    expect(&unit("whole(me, me.left)"), &[("E_ALIAS_CONFLICT", 3, "me.left")], &[]);
+}
+
+#[test]
+fn a_drop_body_cannot_hand_off_a_receiver_that_owns_linear_fields() {
+    let decl = "resource Handle [Open] struct Guard { h: Handle@Open } struct Plain { n: i64 } \
+fn look(view g: Guard) {} fn see(view p: Plain) {}";
+    expect(
+        &run_as(&format!("{decl} fn unit(own me: Plain) {{\n see(me)\n}}"), "unit", Some("me")),
+        &[],
+        &[],
+    );
+    expect(
+        &run_as(&format!("{decl} fn unit(own me: Guard) {{\n look(me)\n}}"), "unit", Some("me")),
+        &[("E_UNSUPPORTED_DROP", 3, "self")],
+        &[],
+    );
+}
+
+#[test]
+fn a_later_argument_cannot_consume_what_an_earlier_one_borrows() {
+    let decl = "fn zap(b: Buf) -> i64 { ret 0 } fn vb(view a: Buf, n: i64) {} fn ib(inout a: Buf, n: i64) {} fn after(n: i64, view a: Buf) {}";
+    expect(&run(&format!("{decl} fn f() {{\n let x = make()\n vb(x, 1)\n vb(x, x.ptr)\n take(x)\n}}")), &[], &[]);
+    for call in ["vb(x, zap(x))", "ib(x, zap(x))", "after(zap(x), x)"] {
+        expect(
+            &run(&format!("{decl} fn f() {{\n let x = make()\n {call}\n}}")),
+            &[("E_USE_AFTER_MOVE", 4, "x")],
+            &[],
+        );
+    }
+}
+
+#[test]
+fn a_borrowed_slice_stays_owned_while_indexes_and_offsets_are_evaluated() {
+    let decl = format!("{TEXT} fn gulp(t: Text) -> i64 {{ ret 0 }}");
+    let uses = ["let x = t.data[IDX]", "let x = slice.get(t.data, IDX)", "slice.set(t.data, IDX, 1)"];
+    for template in uses {
+        let body = |index: &str| {
+            format!("{decl} fn f() {{\n let t = mk()\n {}\n}}", template.replace("IDX", index))
+        };
+        expect(&run(&body("slice.len(t.data)")), &[], &["Text"]);
+        expect(&run(&body("gulp(t)")), &[("E_USE_AFTER_MOVE", 4, "t")], &[]);
+    }
+}

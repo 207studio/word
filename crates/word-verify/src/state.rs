@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use word_ast::ast::{Expr, Ownership, Type};
+use word_ast::ast::{BinOp, Expr, Ownership, Type};
 use word_smt::{Formula, LinExpr};
+use crate::array_ssa::{is_element, ArrayState, Element};
 use crate::confirm::{Range, Term, TermTable};
 use crate::facts::{Facts, Meaning};
+use crate::float_order::FloatValue;
 use crate::shared::Shared;
 use crate::MAX_SLICE_LEN;
 
@@ -63,6 +65,8 @@ pub(crate) struct ExprInfo {
     pub(crate) is_stack_slice: bool,
     /// Relative field paths within a struct expression holding a stack-backed slice.
     pub(crate) stack_struct_fields: BTreeSet<String>,
+    pub(crate) elements: Option<Rc<Vec<Element>>>,
+    pub(crate) float_value: Option<FloatValue>,
 }
 
 impl ExprInfo {
@@ -78,6 +82,8 @@ impl ExprInfo {
             is_freed_slice: false,
             is_stack_slice: false,
             stack_struct_fields: BTreeSet::new(),
+            elements: None,
+            float_value: None,
         }
     }
 
@@ -93,6 +99,8 @@ impl ExprInfo {
             is_freed_slice: false,
             is_stack_slice: false,
             stack_struct_fields: BTreeSet::new(),
+            elements: None,
+            float_value: None,
         }
     }
 
@@ -108,14 +116,24 @@ impl ExprInfo {
             is_freed_slice: false,
             is_stack_slice: false,
             stack_struct_fields: BTreeSet::new(),
+            elements: None,
+            float_value: None,
         }
     }
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct OpTerm {
+    pub(crate) op: BinOp,
+    pub(crate) ty: Type,
+    pub(crate) operands: Vec<LinExpr>,
+    pub(crate) value: LinExpr,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct VerifyState {
     pub(crate) crate_name: String,
-    pub(crate) float_ssas: Shared<BTreeSet<String>>,
+    pub(crate) floats: Shared<BTreeMap<String, FloatValue>>,
     /// SSA names holding a `bool` (0 or 1).
     pub(crate) bool_ssas: Shared<BTreeSet<String>>,
     /// What a `bool` SSA means: (holds when it is true, holds when it is false).
@@ -136,6 +154,9 @@ pub(crate) struct VerifyState {
     pub(crate) buf_caps: Shared<HashMap<String, LinExpr>>,
     /// Maps slice variables / field paths to the backing buffer variable(s) they derive from.
     pub(crate) slice_buf_origin: Shared<BTreeMap<String, BTreeSet<String>>>,
+    pub(crate) arrays: Shared<BTreeMap<String, ArrayState>>,
+    pub(crate) array_escapes: Option<Rc<BTreeSet<String>>>,
+    pub(crate) element_joins: usize,
     /// Buffer variables that have been freed (or possibly freed along a branch/loop).
     pub(crate) freed_bufs: Shared<BTreeSet<String>>,
     /// Slice variables / field paths invalidated because a backing buffer was freed.
@@ -152,6 +173,7 @@ pub(crate) struct VerifyState {
     pub(crate) ranges: Shared<Vec<Range>>,
     pub(crate) nonneg: Shared<BTreeSet<String>>,
     pub(crate) mul_terms: Shared<Vec<(LinExpr, LinExpr, String)>>,
+    pub(crate) op_terms: Shared<Vec<OpTerm>>,
     pub(crate) break_states: Vec<Rc<BreakExitState>>,
     pub(crate) active_loop_invs: Shared<Vec<(Vec<Expr>, HashSet<String>)>>,
     pub(crate) ssa_counter: usize,
@@ -177,7 +199,7 @@ impl VerifyState {
     pub(crate) fn new() -> Self {
         Self {
             crate_name: String::new(),
-            float_ssas: Shared::default(),
+            floats: Shared::default(),
             bool_ssas: Shared::default(),
             bool_defs: Shared::default(),
             ssa_map: Shared::default(),
@@ -189,6 +211,9 @@ impl VerifyState {
             ro_enum_vars: Shared::default(),
             buf_caps: Shared::default(),
             slice_buf_origin: Shared::default(),
+            arrays: Shared::default(),
+            array_escapes: None,
+            element_joins: 0,
             freed_bufs: Shared::default(),
             freed_slices: Shared::default(),
             stack_slices: Shared::default(),
@@ -201,6 +226,7 @@ impl VerifyState {
             ranges: Shared::default(),
             nonneg: Shared::default(),
             mul_terms: Shared::default(),
+            op_terms: Shared::default(),
             break_states: Vec::new(),
             active_loop_invs: Shared::default(),
             ssa_counter: 0,
@@ -225,6 +251,7 @@ impl VerifyState {
     }
 
     pub(crate) fn equate(&mut self, ssa: &str, value: LinExpr) {
+        self.copy_float(ssa, &value);
         self.define(ssa, Term::Linear(value.clone()));
         self.path_conds.push(Formula::eq(LinExpr::var(ssa), value));
     }
@@ -277,7 +304,7 @@ impl VerifyState {
     pub(crate) fn bind_ssa(&mut self, key: String, ssa: String) {
         if self.derived_paths {
             let below = format!("{}.", key);
-            self.ssa_map.retain(|k, _| !k.starts_with(&below));
+            self.ssa_map.retain(|k, _| !k.starts_with(&below) || is_element(k));
         }
         self.ssa_map.insert(key, ssa);
     }
@@ -473,6 +500,10 @@ impl VerifyState {
             if k == bname || k.starts_with(&dot) {
                 self.ssa_map.insert(k.clone(), v.clone());
             }
+        }
+        self.arrays.remove(bname);
+        if let Some(a) = outer.arrays.get(bname) {
+            self.arrays.insert(bname.to_string(), a.clone());
         }
         self.var_types.remove(bname);
         if let Some(t) = outer.var_types.get(bname) {

@@ -296,7 +296,7 @@ impl<'a> Verifier<'a> {
                 let mut ref_map = param_rename.clone();
                 ref_map.insert("v".to_string(), fp.name.clone());
                 let renamed = rename_vars_in_expr(pref, &ref_map);
-                match self.expr_to_formula(&renamed, st, &HashMap::new()) {
+                match self.contract_formula(&renamed, st, &HashMap::new()) {
                     Some(f) => st.path_conds.push(f),
                     None => self.unmodeled_assumption = true,
                 }
@@ -305,7 +305,7 @@ impl<'a> Verifier<'a> {
 
         for req in &im.requires {
             let renamed = rename_vars_in_expr(req, param_rename);
-            match self.expr_to_formula(&renamed, st, &HashMap::new()) {
+            match self.contract_formula(&renamed, st, &HashMap::new()) {
                 Some(f) => st.path_conds.push(f),
                 None => self.unmodeled_assumption = true,
             }
@@ -316,7 +316,7 @@ impl<'a> Verifier<'a> {
                 let mut vmap = HashMap::new();
                 vmap.insert("v".to_string(), fp.name.clone());
                 let renamed = rename_vars_in_expr(pref, &vmap);
-                match self.expr_to_formula(&renamed, st, &HashMap::new()) {
+                match self.contract_formula(&renamed, st, &HashMap::new()) {
                     Some(goal) => {
                         self.check_obligation(
                             impl_fn,
@@ -345,7 +345,7 @@ impl<'a> Verifier<'a> {
         }
 
         for impl_req in &impl_fn.requires {
-            match self.expr_to_formula(impl_req, st, &HashMap::new()) {
+            match self.contract_formula(impl_req, st, &HashMap::new()) {
                 Some(goal) => {
                     self.check_obligation(
                         impl_fn,
@@ -427,7 +427,7 @@ impl<'a> Verifier<'a> {
             let mut vmap = HashMap::new();
             vmap.insert("v".to_string(), "ret".to_string());
             let renamed = rename_vars_in_expr(rref, &vmap);
-            match self.expr_to_formula(&renamed, st, &HashMap::new()) {
+            match self.contract_formula(&renamed, st, &HashMap::new()) {
                 Some(f) => st.path_conds.push(f),
                 None => self.unmodeled_assumption = true,
             }
@@ -443,7 +443,7 @@ impl<'a> Verifier<'a> {
                     bind_old(&mut ens_subst, path, b);
                 }
             }
-            match self.expr_to_formula(&rewritten, st, &ens_subst) {
+            match self.contract_formula(&rewritten, st, &ens_subst) {
                 Some(f) => st.path_conds.push(f),
                 None => self.unmodeled_assumption = true,
             }
@@ -453,7 +453,7 @@ impl<'a> Verifier<'a> {
             let mut ref_map = param_rename.clone();
             ref_map.insert("v".to_string(), "ret".to_string());
             let renamed = rename_vars_in_expr(rref, &ref_map);
-            match self.expr_to_formula(&renamed, st, &HashMap::new()) {
+            match self.contract_formula(&renamed, st, &HashMap::new()) {
                 Some(goal) => {
                     self.check_obligation(
                         impl_fn,
@@ -490,7 +490,7 @@ impl<'a> Verifier<'a> {
                     bind_old(&mut ens_subst, path, b);
                 }
             }
-            match self.expr_to_formula(&rewritten, st, &ens_subst) {
+            match self.contract_formula(&rewritten, st, &ens_subst) {
                 Some(goal) => {
                     self.check_obligation(
                         impl_fn,

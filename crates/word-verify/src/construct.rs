@@ -1,7 +1,9 @@
+use std::rc::Rc;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::LinExpr;
 use word_ir::layout::join_element_types;
+use crate::array_ssa::{element_of, repeated, repeated_element, MAX_TRACKED_LEN};
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::{Verifier, MAX_SLICE_LEN};
 
@@ -451,7 +453,9 @@ impl<'a> Verifier<'a> {
         for (el, info) in elems.iter().zip(&infos).filter(|_| !disjoint) {
             self.check_element(f, st, &elem_ty, info, el);
         }
+        let held = (elems.len() <= MAX_TRACKED_LEN).then(|| infos.iter().map(element_of).collect());
         ExprInfo {
+            elements: held.map(Rc::new),
             ty: Some(Type::Array(Box::new(elem_ty), elems.len())),
             is_view: any_view,
             buf_origins,
@@ -471,8 +475,10 @@ impl<'a> Verifier<'a> {
         }
         let is_view = val_info.is_view || !val_info.ro_struct_fields.is_empty();
         let is_stack_slice = val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty();
+        let elements = repeated(&val_info, n);
         let elem_ty = val_info.ty.unwrap_or(Type::I64);
         ExprInfo {
+            elements,
             ty: Some(Type::Array(Box::new(elem_ty), n)),
             is_view,
             buf_origins: val_info.buf_origins,
@@ -492,9 +498,11 @@ impl<'a> Verifier<'a> {
         }
         let is_view = val_info.is_view || !val_info.ro_struct_fields.is_empty();
         let is_stack_slice = val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty();
+        let held = element_of(&val_info);
         let elem_ty = val_info.ty.unwrap_or(Type::I64);
         match self.const_value(&f.crate_name, const_name) {
             Some(ConstVal::Int(n)) if (0..=MAX_SLICE_LEN).contains(&n) => ExprInfo {
+                elements: repeated_element(held, n as usize),
                 ty: Some(Type::Array(Box::new(elem_ty), n as usize)),
                 is_view,
                 buf_origins: val_info.buf_origins,

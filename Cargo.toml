@@ -25,7 +25,7 @@ members = [
     "crates/word-codegen",
     "crates/word-cli",
 ]
-default-members = ["crates/word-cli"]
+default-members = ["crates/word-cli", "crates/word-smt"]
 
 [workspace.package]
 version = "2.2.0"

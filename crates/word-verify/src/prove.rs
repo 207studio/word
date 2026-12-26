@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use crate::float_order::{settle_ordered, without_float_constraints, FLOAT_ATOM};
 use crate::confirm::Term;
 use word_smt::{prove_implication, Formula, LinExpr, ProveErr, SolverConfig};
 
@@ -99,7 +100,13 @@ impl<'a> Verifier<'a> {
             Cone { facts, omitted: false }
         };
         let linked = link_payload_equalities(&facts, goal);
-        match prove_implication(linked.as_deref().unwrap_or(&facts), goal) {
+        let facts = linked.as_deref().unwrap_or(&facts);
+        let settled = settle_ordered(facts, goal);
+        let facts = settled.as_deref().unwrap_or(facts);
+        if without_float_constraints(facts, goal).is_some_and(|weaker| prove_implication(&weaker, goal).is_ok()) {
+            return Ok(());
+        }
+        match prove_implication(facts, goal) {
             Err(ProveErr::Counterexample(_)) if omitted => {
                 Err(ProveErr::Unknown("COI discarded assumptions exceed dead-branch limit".to_string()))
             }
@@ -110,6 +117,6 @@ impl<'a> Verifier<'a> {
     pub(crate) fn mentions_float_atom(&self, conds: &Facts, goal: &Formula) -> bool {
         std::iter::once(goal.clone())
             .chain(self.referenced_definitions(conds, goal))
-            .any(|f| format!("{:?}", f).contains(crate::numeric::FLOAT_ATOM))
+            .any(|f| format!("{:?}", f).contains(FLOAT_ATOM))
     }
 }

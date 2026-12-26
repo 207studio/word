@@ -1064,6 +1064,29 @@ fn merge_single_pred_blocks(func: &mut IrFunc) -> bool {
     merged_any
 }
 
+fn may_trap(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::BinOp {
+            op: IrBinOp::Add
+                | IrBinOp::Sub
+                | IrBinOp::Mul
+                | IrBinOp::Div
+                | IrBinOp::Mod
+                | IrBinOp::Shl
+                | IrBinOp::Shr,
+            ..
+        } | Inst::UnOp {
+            op: IrUnOp::Neg,
+            ..
+        }
+    )
+}
+
+fn is_removable(inst: &Inst) -> bool {
+    inst.is_pure() && !may_trap(inst)
+}
+
 fn eliminate_dead_pure_insts(func: &mut IrFunc) -> bool {
     let mut any_removed = false;
 
@@ -1085,7 +1108,7 @@ fn eliminate_dead_pure_insts(func: &mut IrFunc) -> bool {
             let orig_len = block.insts.len();
             block
                 .insts
-                .retain(|inst| !inst.is_pure() || inst.defs().iter().any(|d| used.contains(d)));
+                .retain(|inst| !is_removable(inst) || inst.defs().iter().any(|d| used.contains(d)));
             if block.insts.len() != orig_len {
                 iter_removed = true;
             }
@@ -1109,7 +1132,7 @@ fn detect_leaf_const_ret(func: &IrFunc) -> Option<i64> {
     }
 
     let bb0 = &func.blocks[0];
-    if !bb0.params.is_empty() || !bb0.insts.iter().all(Inst::is_pure) {
+    if !bb0.params.is_empty() || !bb0.insts.iter().all(is_removable) {
         return None;
     }
 
@@ -1159,65 +1182,8 @@ fn recompute_used_intrinsics(module: &mut IrModule) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::*;
     use word_ir::ir::{BasicBlock, FuncId, IrParam, StackSlot};
-    use word_ir::layout::{ConstEnv, TypeLayouts};
-    use word_ir::verify::verify_module;
-
-    fn empty_module(funcs: Vec<IrFunc>) -> IrModule {
-        let mut fn_index = BTreeMap::new();
-        for f in &funcs {
-            fn_index.insert(f.name.clone(), f.id);
-        }
-        let mut used_intrinsics = BTreeSet::new();
-        for f in &funcs {
-            for b in &f.blocks {
-                for inst in &b.insts {
-                    if let Inst::Intrinsic { kind, .. } = *inst {
-                        used_intrinsics.insert(kind);
-                    }
-                }
-            }
-        }
-        IrModule {
-            functions: funcs,
-            fn_index,
-            entry: Some(FuncId(0)),
-            strings: Vec::new(),
-            layouts: TypeLayouts::default(),
-            consts: ConstEnv::default(),
-            used_intrinsics,
-            externs: Vec::new(),
-        }
-    }
-
-    fn make_func(
-        params: Vec<IrParam>,
-        ret_ty: IrRetTy,
-        slots: Vec<StackSlot>,
-        blocks: Vec<BasicBlock>,
-        value_types: Vec<IrType>,
-    ) -> IrFunc {
-        IrFunc {
-            id: FuncId(0),
-            name: "test".to_string(),
-            is_pub: true,
-            crate_name: "main".to_string(),
-            params,
-            ret_ty,
-            slots,
-            blocks,
-            value_types,
-            leaf_const_ret: None,
-            is_extern_c: false,
-            export_name: None,
-        }
-    }
-
-    fn optimize_and_verify(m: &mut IrModule) {
-        verify_module(m).expect("IR must be valid before optimization");
-        optimize_module(m);
-        verify_module(m).expect("IR must be valid after optimization");
-    }
 
     #[test]
     fn folds_arithmetic_and_sets_leaf_const_ret() {
@@ -2035,84 +2001,6 @@ mod tests {
                 len: None,
             }
         );
-    }
-
-    const WORD: IrType = IrType::I64;
-
-    fn intrinsic(kind: IntrinsicKind, dst: Option<u32>, args: &[u32]) -> Inst {
-        Inst::Intrinsic {
-            dst: dst.map(ValueId),
-            dst_len: None,
-            kind,
-            args: args.iter().map(|&a| ValueId(a)).collect(),
-        }
-    }
-
-    fn constant(dst: u32, val: i64) -> Inst {
-        Inst::ConstInt {
-            dst: ValueId(dst),
-            val,
-            ty: WORD,
-        }
-    }
-
-    fn slot_addr(dst: u32) -> Inst {
-        Inst::SlotAddr {
-            dst: ValueId(dst),
-            slot: SlotId(0),
-        }
-    }
-
-    fn store(addr: u32, val: u32) -> Inst {
-        Inst::Store {
-            addr: ValueId(addr),
-            offset: 0,
-            val: ValueId(val),
-            width: MemWidth::I64,
-        }
-    }
-
-    fn load(dst: u32, addr: u32) -> Inst {
-        Inst::Load {
-            dst: ValueId(dst),
-            addr: ValueId(addr),
-            offset: 0,
-            width: MemWidth::I64,
-        }
-    }
-
-    fn block(id: u32, insts: Vec<Inst>, term: Terminator) -> BasicBlock {
-        BasicBlock {
-            id: BlockId(id),
-            params: vec![],
-            insts,
-            term,
-        }
-    }
-
-    fn ret(v: u32) -> Terminator {
-        Terminator::Return {
-            val: Some(ValueId(v)),
-            len: None,
-        }
-    }
-
-    fn word_slot() -> Vec<StackSlot> {
-        vec![StackSlot {
-            id: SlotId(0),
-            size: 8,
-            align: 8,
-        }]
-    }
-
-    fn one_block(insts: Vec<Inst>, result: u32, value_types: Vec<IrType>) -> IrModule {
-        empty_module(vec![make_func(
-            vec![],
-            IrRetTy::Scalar(WORD),
-            word_slot(),
-            vec![block(0, insts, ret(result))],
-            value_types,
-        )])
     }
 
     fn thread_target(id: u32) -> IrFunc {

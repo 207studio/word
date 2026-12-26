@@ -1,3 +1,4 @@
+use crate::float_order::FloatValue;
 use crate::smt_bridge::Obligation;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
@@ -45,6 +46,12 @@ impl<'a> Verifier<'a> {
         let mut info = self.verify_expr_kind(f, expr, st);
         if info.ty.as_ref().is_some_and(Type::is_float) {
             info.lin = None;
+            if info.float_value.is_none() && !matches!(expr.kind, ExprKind::BinOp(..) | ExprKind::UnOp(..)) {
+                info.float_value = self.float_value(expr, st, &HashMap::new());
+            }
+        }
+        if let ExprKind::Var(name) = &expr.kind {
+            info.elements = st.array_elements(name);
         }
         // Every `bool` value is a named 0/1 variable, so contracts can tell it from an integer.
         if info.ty == Some(Type::Bool) && info.lin.as_ref().is_none_or(|l| l.as_const().is_some()) {
@@ -96,7 +103,8 @@ impl<'a> Verifier<'a> {
             ExprKind::UnOp(UnOp::Neg, inner) => {
                 let info = self.verify_expr_info(f, inner, st);
                 if info.ty.as_ref().is_some_and(Type::is_float) {
-                    return ExprInfo { lin: None, ..info };
+                    let float_value = info.float_value.as_ref().and_then(FloatValue::negated);
+                    return ExprInfo { lin: None, float_value, ..info };
                 }
                 self.require_numeric(f, &info, inner);
                 let ty = info.ty.filter(|t| t.is_integer() && *t != Type::U8).unwrap_or(Type::I64);
@@ -599,6 +607,7 @@ impl<'a> Verifier<'a> {
                     mutated_keys.push(k.clone());
                 }
             }
+            mutated_keys.sort();
             st.ssa_counter = st.ssa_counter.max(rhs_st.ssa_counter);
             for k in mutated_keys {
                 let hv = st.fresh(&k);
@@ -626,6 +635,7 @@ impl<'a> Verifier<'a> {
         match arr_info.ty.clone() {
             Some(Type::Array(elem_ty, n)) => {
                 let index = idx_info.lin.clone();
+                let mut in_bounds = false;
                 if let Some(idx_e) = idx_info.lin {
                     let bounds_goal = Formula::And(vec![
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
@@ -644,6 +654,7 @@ impl<'a> Verifier<'a> {
                         },
                     ) {
                         st.eliminated_bounds_checks += 1;
+                        in_bounds = true;
                     }
                 } else {
                     self.emit_fn_diag(
@@ -655,7 +666,17 @@ impl<'a> Verifier<'a> {
                         "mask or guard index with a decidable linear bound".to_string(),
                     );
                 }
+                let tracked = match (&arr_expr.kind, &index) {
+                    (ExprKind::Var(name), Some(at)) if in_bounds && st.tracked(name).is_some() => Some((name, at)),
+                    _ => None,
+                };
+                if let Some(held) = tracked.and_then(|(name, at)| self.read_element(st, name, at)) {
+                    return ExprInfo::with_lin(held, *elem_ty);
+                }
                 let loaded = self.load_element_info(&arr_info, *elem_ty, st, "elem");
+                if let (Some((name, _)), Some(lin)) = (tracked, &loaded.lin) {
+                    self.bound_by_elements(st, name, lin);
+                }
                 record_element(f, st, arr_expr, index, LinExpr::constant(n as i128), &loaded);
                 loaded
             }

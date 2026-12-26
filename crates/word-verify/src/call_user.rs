@@ -112,11 +112,9 @@ impl<'a> Verifier<'a> {
 
         let mut fx = self.judge_user_args(call, st);
 
-        for (name, key) in fx.float_args {
-            st.float_ssas.insert(key.clone());
-            fx.subst.insert(name, LinExpr::var(key));
-        }
         self.bind_unbound_params(f, st, sig, &mut fx.subst);
+        self.pass_array_args(call, st, &mut fx.subst);
+        self.check_array_aliases(call, st);
 
         self.check_call_preconditions(call, st, &fx.subst);
 
@@ -159,6 +157,7 @@ impl<'a> Verifier<'a> {
         self.havoc_container_args(call, st, mutated_container_args, &prov);
 
         self.havoc_inout_args(call, st, inout_args, &mut ens_subst, &mut mutated_paths);
+        self.havoc_written_arrays(call, st, &mut ens_subst);
 
         let (ret, rr_subst) = self.bind_call_result(call, st, &mut ens_subst);
 
@@ -197,7 +196,7 @@ impl<'a> Verifier<'a> {
             })
             .collect();
         for req in &sig.requires {
-            match self.expr_to_formula(req, &req_st_view, subst) {
+            match self.contract_formula_in(req, st, &mut req_st_view, subst) {
                 Some(goal) => {
                     self.check_obligation(
                         f,

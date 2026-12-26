@@ -146,13 +146,13 @@ fn floats_stay_out_of_integer_arithmetic() {
 }
 
 #[test]
-fn float_contracts_need_identical_assumptions() {
+fn float_contracts_follow_ieee_ordering() {
     ok("fn g(x: f64) req x < 1.0 {} fn f(y: f64) req y < 1.0 { g(y) }");
-    rejects("fn g(x: f64) req x < 1.0 {} fn f(y: f64) req y < 0.5 { g(y) }", "E_PROOF_UNKNOWN");
+    ok("fn g(x: f64) req x < 1.0 {} fn f(y: f64) req y < 0.5 { g(y) }");
     rejects("fn f(x: f64) -> f64 ens ret == x { ret x }", "E_PROOF_UNKNOWN");
     ok("fn g(x: f64) req x < 2.0 {} fn f(x: f64) { if x < 2.0 { g(x) } }");
     rejects("fn g(x: f64) req x < 2.0 {} fn f(x: f64) { if x > 2.0 {} else { g(x) } }", "E_PROOF_UNKNOWN");
-    rejects("fn f(x: f64) -> i64 req x < 2.0 ens x < 3.0 { ret 0 }", "E_PROOF_UNKNOWN");
+    ok("fn f(x: f64) -> i64 req x < 2.0 ens x < 3.0 { ret 0 }");
 }
 
 #[test]

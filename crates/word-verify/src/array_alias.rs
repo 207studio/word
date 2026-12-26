@@ -1,0 +1,491 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
+use word_ast::ast::*;
+use word_smt::LinExpr;
+
+use crate::array_ssa::{element_key, flat_element, written_marker};
+use crate::call::CallCx;
+use crate::call_user::UserCall;
+use crate::cap::fn_canonical_key;
+use crate::hir_view::Callee;
+use crate::state::VerifyState;
+use crate::summary::{field_path, paths_overlap, place_root_var};
+use crate::Verifier;
+
+#[derive(Debug, Default)]
+pub(crate) struct ParamWrites {
+    bits: Vec<bool>,
+    callees: BTreeSet<String>,
+}
+
+pub(crate) type WriteTable = BTreeMap<String, ParamWrites>;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Touch {
+    written: bool,
+    bare: bool,
+    copied: bool,
+    part: bool,
+}
+
+#[derive(Default)]
+struct Scan<'s> {
+    touched: BTreeMap<&'s str, Touch>,
+    rebound: BTreeSet<&'s str>,
+    callees: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Read,
+    Value,
+}
+
+enum Item<'s> {
+    Stmt(&'s Stmt),
+    Expr(&'s Expr, Mode),
+}
+
+#[derive(Clone, PartialEq)]
+enum Place {
+    Path(String),
+    Within(String),
+    Anywhere,
+}
+
+impl Place {
+    fn overlaps(&self, other: &Place) -> bool {
+        let root = |path: &str| path.split('.').next().unwrap_or(path).to_string();
+        match (self, other) {
+            (Place::Anywhere, _) | (_, Place::Anywhere) => true,
+            (Place::Path(a), Place::Path(b)) => paths_overlap(a, b),
+            (Place::Within(a), Place::Within(b)) => a == b,
+            (Place::Within(a), Place::Path(b)) | (Place::Path(b), Place::Within(a)) => *a == root(b),
+        }
+    }
+}
+
+fn scalar(ty: &Type) -> bool {
+    ty.is_numeric() || *ty == Type::Bool
+}
+
+fn flat_array(ty: &Type) -> bool {
+    matches!(ty, Type::Array(elem, _) | Type::NamedArray(elem, _) if flat_element(elem))
+}
+
+fn scalar_slice(ty: &Type) -> bool {
+    matches!(ty, Type::Slice(elem) if scalar(elem))
+}
+
+impl<'s> Scan<'s> {
+    fn touch(&mut self, name: &'s str) -> &mut Touch {
+        self.touched.entry(name).or_default()
+    }
+
+    fn of(&self, name: &str) -> Touch {
+        self.touched.get(name).copied().unwrap_or_default()
+    }
+
+    fn place(&mut self, e: &'s Expr, mode: Mode, stack: &mut Vec<Item<'s>>) {
+        let mut cur = e;
+        loop {
+            match &cur.kind {
+                ExprKind::Index(base, index) => {
+                    stack.push(Item::Expr(index, Mode::Read));
+                    cur = base;
+                }
+                ExprKind::FieldAccess(base, _) => cur = base,
+                ExprKind::Var(name) => {
+                    if mode == Mode::Value {
+                        self.touch(name).part = true;
+                    }
+                    return;
+                }
+                _ => {
+                    stack.push(Item::Expr(cur, Mode::Read));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &'s Expr, mode: Mode, stack: &mut Vec<Item<'s>>) {
+        match &e.kind {
+            ExprKind::Var(name) => {
+                if mode == Mode::Value {
+                    self.touch(name).copied = true;
+                }
+            }
+            ExprKind::Index(..) | ExprKind::FieldAccess(..) => self.place(e, mode, stack),
+            ExprKind::BinOp(_, l, r) => stack.extend([Item::Expr(l, Mode::Read), Item::Expr(r, Mode::Read)]),
+            ExprKind::UnOp(_, x) | ExprKind::Cast(x, _) => stack.push(Item::Expr(x, Mode::Read)),
+            ExprKind::ArrayRepeat(x, _) | ExprKind::ArrayRepeatConst(x, _) | ExprKind::Try(x) => {
+                stack.push(Item::Expr(x, Mode::Value))
+            }
+            ExprKind::ArrayLit(es) => stack.extend(es.iter().map(|x| Item::Expr(x, Mode::Value))),
+            ExprKind::StructLit { fields, .. } => stack.extend(fields.iter().map(|(_, x)| Item::Expr(x, Mode::Value))),
+            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(Item::Expr(p, Mode::Value)),
+            ExprKind::MethodCall { receiver, args, .. } => {
+                for x in std::iter::once(receiver.as_ref()).chain(args) {
+                    self.escape(x, stack);
+                }
+            }
+            ExprKind::IfExpr { cond, then_body, else_body } => {
+                stack.push(Item::Expr(cond, Mode::Read));
+                stack.extend(then_body.iter().chain(else_body).map(Item::Stmt));
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                stack.push(Item::Expr(scrutinee, Mode::Value));
+                self.arms(arms, stack);
+            }
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit
+            | ExprKind::EnumVariant { payload: None, .. }
+            | ExprKind::Call { .. }
+            | ExprKind::NewResource { .. } => {}
+        }
+    }
+
+    fn escape(&mut self, e: &'s Expr, stack: &mut Vec<Item<'s>>) {
+        match &e.kind {
+            ExprKind::Var(name) => self.touch(name).bare = true,
+            _ => stack.push(Item::Expr(e, Mode::Value)),
+        }
+    }
+
+    fn arms(&mut self, arms: &'s [MatchArm], stack: &mut Vec<Item<'s>>) {
+        for arm in arms {
+            if let Some(binding) = &arm.binding {
+                self.rebound.insert(binding);
+            }
+            stack.extend(arm.body.iter().map(Item::Stmt));
+        }
+    }
+
+    fn stmt(&mut self, s: &'s Stmt, stack: &mut Vec<Item<'s>>) {
+        match &s.kind {
+            StmtKind::Let { value, .. } | StmtKind::Return(value) | StmtKind::Expr(value) => {
+                stack.push(Item::Expr(value, Mode::Value))
+            }
+            StmtKind::LetMatch { name, scrutinee, arms, .. } => {
+                self.rebound.insert(name);
+                stack.push(Item::Expr(scrutinee, Mode::Value));
+                self.arms(arms, stack);
+            }
+            StmtKind::Assign { name, value } => {
+                self.touch(name).written = true;
+                stack.push(Item::Expr(value, Mode::Value));
+            }
+            StmtKind::FieldAssign { target, value, .. } => {
+                self.touch(target).written = true;
+                stack.push(Item::Expr(value, Mode::Value));
+            }
+            StmtKind::IndexAssign { array, index, value } => {
+                self.touch(array).written = true;
+                stack.extend([Item::Expr(index, Mode::Read), Item::Expr(value, Mode::Value)]);
+            }
+            StmtKind::If { cond, then_body, else_body } => {
+                stack.push(Item::Expr(cond, Mode::Read));
+                stack.extend(then_body.iter().chain(else_body).map(Item::Stmt));
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                stack.push(Item::Expr(scrutinee, Mode::Value));
+                self.arms(arms, stack);
+            }
+            StmtKind::While { cond, body, .. } => {
+                stack.push(Item::Expr(cond, Mode::Read));
+                stack.extend(body.iter().map(Item::Stmt));
+            }
+            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        }
+    }
+}
+
+impl<'a> Verifier<'a> {
+    fn writes_position(&self, table: &WriteTable, target: &Callee, sig: &FnDecl, at: usize) -> bool {
+        if sig.params.get(at).is_some_and(|p| p.ownership == Ownership::View) {
+            return false;
+        }
+        if !matches!(target, Callee::Direct(_)) {
+            return true;
+        }
+        table.get(&fn_canonical_key(sig)).and_then(|w| w.bits.get(at).copied()).unwrap_or(true)
+    }
+
+    fn scan_call<'s>(&self, f: &FnDecl, table: &WriteTable, call: &'s Expr, scan: &mut Scan<'s>, stack: &mut Vec<Item<'s>>) {
+        let ExprKind::Call { callee, args, type_args } = &call.kind else { return };
+        let target = self.callee_of(f, call, callee);
+        let Some(sig) = self.target_sig(f, &target, callee, type_args) else {
+            let reads = callee == "slice.len" || callee.starts_with("slice.load");
+            let skipped = usize::from(callee == "thread.spawn");
+            for arg in args.iter().skip(skipped) {
+                if reads {
+                    stack.push(Item::Expr(arg, Mode::Read));
+                } else {
+                    scan.escape(arg, stack);
+                }
+            }
+            return;
+        };
+        scan.callees.insert(fn_canonical_key(&sig));
+        for (at, arg) in args.iter().enumerate() {
+            let Some(param) = sig.params.get(at) else {
+                scan.escape(arg, stack);
+                continue;
+            };
+            let root = place_root_var(arg);
+            if sig.ret_ownership != Ownership::Copy {
+                match root {
+                    Some(root) => scan.touch(root).bare = true,
+                    None => stack.push(Item::Expr(arg, Mode::Value)),
+                }
+            } else if param.ownership == Ownership::Inout {
+                if let Some(root) = root {
+                    scan.touch(root).written = true;
+                }
+                stack.push(Item::Expr(arg, Mode::Read));
+            } else if param.ownership == Ownership::View || scalar(&param.ty) {
+                stack.push(Item::Expr(arg, Mode::Read));
+            } else if let Some(root) = root {
+                if self.writes_position(table, &target, &sig, at) {
+                    scan.touch(root).written = true;
+                }
+                stack.push(Item::Expr(arg, Mode::Read));
+            } else {
+                stack.push(Item::Expr(arg, Mode::Value));
+            }
+        }
+    }
+
+    fn scan_body<'s>(&self, f: &FnDecl, body: &'s [Stmt], table: &WriteTable) -> Scan<'s> {
+        let mut scan = Scan::default();
+        let mut stack: Vec<Item<'s>> = body.iter().map(Item::Stmt).collect();
+        while let Some(item) = stack.pop() {
+            match item {
+                Item::Stmt(s) => scan.stmt(s, &mut stack),
+                Item::Expr(e, _) if matches!(e.kind, ExprKind::Call { .. }) => {
+                    self.scan_call(f, table, e, &mut scan, &mut stack)
+                }
+                Item::Expr(e, mode) => scan.expr(e, mode, &mut stack),
+            }
+        }
+        scan
+    }
+
+    fn may_carry_slice(&self, f: &FnDecl, ty: &Type) -> bool {
+        match ty {
+            Type::Slice(_) | Type::TypeParam(_) | Type::Generic { .. } => true,
+            Type::Struct(name) => !self.structs.contains_key(name) || self.types.contains_slice_or_tp(&f.crate_name, ty, 0),
+            Type::Enum(_) => self.types.contains_slice_or_tp(&f.crate_name, ty, 0),
+            Type::Array(elem, _) | Type::NamedArray(elem, _) => self.may_carry_slice(f, elem),
+            _ => false,
+        }
+    }
+
+    fn has_visible_body(&self, f: &FnDecl) -> bool {
+        let root = &self.cap_policy.crate_name;
+        let stripped = f.body.is_empty() && !root.is_empty() && !f.crate_name.is_empty() && f.crate_name != *root;
+        !f.is_extern_c && !stripped
+    }
+
+    pub(crate) fn ensure_param_writes(&mut self) {
+        if self.param_writes.is_some() {
+            return;
+        }
+        let units: Vec<&FnDecl> = self
+            .program
+            .functions
+            .iter()
+            .chain(self.items.units.iter().map(|u| &u.function))
+            .filter(|f| self.has_visible_body(f))
+            .collect();
+        let mut table = WriteTable::new();
+        for f in &units {
+            let bits = f.params.iter().map(|p| p.ownership == Ownership::Inout).collect();
+            table.insert(fn_canonical_key(f), ParamWrites { bits, callees: BTreeSet::new() });
+        }
+        let mut first = true;
+        loop {
+            let mut changed = false;
+            for f in &units {
+                let borrowable = f.params.iter().any(|p| !scalar(&p.ty) && p.ownership != Ownership::View);
+                if !first && !borrowable {
+                    continue;
+                }
+                let scan = self.scan_body(f, &f.body, &table);
+                let Some(entry) = table.get_mut(&fn_canonical_key(f)) else { continue };
+                for (bit, p) in entry.bits.iter_mut().zip(&f.params) {
+                    if *bit || p.ownership == Ownership::View || scalar(&p.ty) {
+                        continue;
+                    }
+                    let t = scan.of(&p.name);
+                    if t.written || t.bare || (!flat_array(&p.ty) && (t.copied || t.part)) {
+                        *bit = true;
+                        changed = true;
+                    }
+                }
+                entry.callees = scan.callees;
+            }
+            first = false;
+            if !changed {
+                break;
+            }
+        }
+        self.param_writes = Some(Rc::new(table));
+    }
+
+    pub(crate) fn param_writes_digest(&self, f: &FnDecl) -> String {
+        let Some(table) = &self.param_writes else { return String::new() };
+        let own = fn_canonical_key(f);
+        let callees = table.get(&own).map(|w| w.callees.iter()).into_iter().flatten();
+        let mut out = String::new();
+        for key in std::iter::once(&own).chain(callees) {
+            let Some(writes) = table.get(key).filter(|w| w.bits.contains(&true)) else { continue };
+            let bits: String = writes.bits.iter().map(|b| if *b { '1' } else { '0' }).collect();
+            out.push_str(&format!("|w:{key}={bits}"));
+        }
+        out
+    }
+
+    pub(crate) fn array_escapes(&mut self, f: &FnDecl, body: &[Stmt]) -> BTreeSet<String> {
+        self.ensure_param_writes();
+        let Some(table) = self.param_writes.clone() else { return BTreeSet::new() };
+        let scan = self.scan_body(f, body, &table);
+        let mut out: BTreeSet<String> = scan
+            .touched
+            .iter()
+            .filter(|(_, t)| t.bare)
+            .map(|(name, _)| name.to_string())
+            .chain(scan.rebound.iter().map(|name| name.to_string()))
+            .collect();
+        let aliasing: Vec<&str> = f
+            .params
+            .iter()
+            .filter(|q| q.ownership != Ownership::View && self.may_carry_slice(f, &q.ty))
+            .filter(|q| {
+                let t = scan.of(&q.name);
+                t.written || t.bare || t.copied || (t.part && !scalar_slice(&q.ty))
+            })
+            .map(|q| q.name.as_str())
+            .collect();
+        for p in &f.params {
+            if aliasing.iter().any(|q| *q != p.name) {
+                out.insert(p.name.clone());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn mark_written_arrays(&self, target: &Callee, sig: &FnDecl, args: &[Expr], out: &mut BTreeSet<String>) {
+        let Some(table) = &self.param_writes else { return };
+        for (at, (param, arg)) in sig.params.iter().zip(args).enumerate() {
+            let aggregate = flat_array(&param.ty) || matches!(param.ty, Type::TypeParam(_));
+            let writes = param.ownership == Ownership::Inout || (aggregate && self.writes_position(table, target, sig, at));
+            if let Some(root) = place_root_var(arg).filter(|_| writes) {
+                out.insert(written_marker(root));
+            }
+        }
+    }
+
+    pub(crate) fn pass_array_args(&self, call: &UserCall<'_>, st: &VerifyState, subst: &mut HashMap<String, LinExpr>) {
+        let CallCx { args, arg_infos, .. } = *call.cx;
+        for (at, (param, arg)) in call.sig.params.iter().zip(args).enumerate() {
+            let elements = match &arg.kind {
+                ExprKind::Var(name) => st.array_elements(name),
+                ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..) | ExprKind::ArrayRepeatConst(..) => {
+                    arg_infos.get(at).and_then(|info| info.elements.clone())
+                }
+                _ => None,
+            };
+            let Some(elements) = elements else { continue };
+            for (k, (lin, _)) in elements.iter().enumerate() {
+                if let Some(lin) = lin {
+                    subst.insert(element_key(&param.name, k), lin.clone());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn havoc_written_arrays(&self, call: &UserCall<'_>, st: &mut VerifyState, subst: &mut HashMap<String, LinExpr>) {
+        let CallCx { args, target, .. } = *call.cx;
+        let Some(table) = self.param_writes.clone() else { return };
+        for (at, (param, arg)) in call.sig.params.iter().zip(args).enumerate() {
+            let inout = param.ownership == Ownership::Inout;
+            let writes = inout || (!scalar(&param.ty) && self.writes_position(&table, target, call.sig, at));
+            let Some(root) = place_root_var(arg).filter(|root| writes && st.tracked(root).is_some()) else { continue };
+            self.havoc_array(st, root);
+            if !inout || !matches!(arg.kind, ExprKind::Var(_)) {
+                continue;
+            }
+            for (k, (lin, _)) in st.array_elements(root).iter().flat_map(|e| e.iter()).enumerate() {
+                if let Some(lin) = lin {
+                    subst.insert(element_key(&param.name, k), lin.clone());
+                }
+            }
+        }
+    }
+
+    fn argument_place(&self, f: &FnDecl, st: &VerifyState, arg: &Expr) -> Option<Place> {
+        if let Some(path) = field_path(arg) {
+            return Some(Place::Path(path));
+        }
+        match &arg.kind {
+            ExprKind::Index(..) | ExprKind::FieldAccess(..) => Some(match place_root_var(arg) {
+                Some(root) if !matches!(st.var_types.get(root), Some(Type::Slice(_))) => Place::Within(root.to_string()),
+                _ => Place::Anywhere,
+            }),
+            ExprKind::Call { .. } => self
+                .resolve_call_sig(f, arg)
+                .filter(|sig| sig.ret_ownership != Ownership::Copy)
+                .map(|_| Place::Anywhere),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn check_array_aliases(&mut self, call: &UserCall<'_>, st: &VerifyState) {
+        let CallCx { f, expr, callee, args, arg_infos, target, .. } = *call.cx;
+        let Some(table) = self.param_writes.clone() else { return };
+        let sites: Vec<(usize, Place, bool, bool)> = call
+            .sig
+            .params
+            .iter()
+            .zip(args)
+            .enumerate()
+            .filter(|(_, (param, _))| !scalar(&param.ty))
+            .filter_map(|(at, (_, arg))| {
+                let place = self.argument_place(f, st, arg)?;
+                let flat = arg_infos.get(at).and_then(|i| i.ty.as_ref()).is_some_and(flat_array);
+                Some((at, place, flat, self.writes_position(&table, target, call.sig, at)))
+            })
+            .collect();
+        for (n, (first, a, a_flat, a_writes)) in sites.iter().enumerate() {
+            for (second, b, b_flat, b_writes) in sites.iter().skip(n + 1) {
+                if !(*a_flat || *b_flat) || !(*a_writes || *b_writes) || !a.overlaps(b) {
+                    continue;
+                }
+                let reported = self.diagnostics.iter().any(|d| {
+                    d.code == "E_ALIAS_CONFLICT" && d.function == f.name && d.span.line == expr.span.line
+                });
+                if reported {
+                    continue;
+                }
+                self.emit_fn_diag(
+                    f,
+                    "E_ALIAS_CONFLICT",
+                    &args[*second].span,
+                    format!(
+                        "array alias conflict: `{}` and `{}` share storage passed to `{}`, which writes through it",
+                        args[*first].to_source(),
+                        args[*second].to_source(),
+                        callee
+                    ),
+                    Some(format!("no writable aliasing of {}", args[*first].to_source())),
+                    "copy the array into a separate variable with `let` before the call".to_string(),
+                );
+            }
+        }
+    }
+}

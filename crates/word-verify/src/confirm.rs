@@ -70,6 +70,20 @@ impl Terms {
         self.slots.insert(name.to_string(), Slot::Unusable);
     }
 
+    pub(crate) fn alias_of(&self, name: &str) -> Option<LinExpr> {
+        match self.slots.get(name) {
+            Some(Slot::Known(Term::Linear(value))) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn binary_of(&self, name: &str) -> Option<(BinOp, LinExpr, LinExpr, Type)> {
+        match self.slots.get(name) {
+            Some(Slot::Known(Term::Binary { op, lhs, rhs, ty })) => Some((*op, lhs.clone(), rhs.clone(), ty.clone())),
+            _ => None,
+        }
+    }
+
     pub(crate) fn lose_assumption(&mut self) {
         self.lost_assumption = true;
     }

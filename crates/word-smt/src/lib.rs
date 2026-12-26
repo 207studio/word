@@ -1,5 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+pub mod fuzz;
+pub mod smtlib2;
+
+#[cfg(test)]
+mod tests_arith;
+#[cfg(test)]
+mod tests_formula;
+#[cfg(test)]
+mod tests_fuzz;
+#[cfg(test)]
+mod tests_model;
+#[cfg(test)]
+mod tests_smtlib2;
+#[cfg(test)]
+mod tests_soundness;
+#[cfg(test)]
+mod tests_support;
+
 /// Linear integer expression: sum(coeffs[var] * var) + constant
 /// All arithmetic uses checked i128 operations (ZERO saturating arithmetic) so coefficient
 /// overflow can NEVER silently corrupt an inequality into a false UNSAT proof!
@@ -247,6 +265,24 @@ impl Formula {
         Formula::Not(Box::new(f))
     }
 
+    pub fn eval(&self, model: &BTreeMap<String, i128>) -> Option<bool> {
+        match self {
+            Formula::True => Some(true),
+            Formula::False => Some(false),
+            Formula::Unknown(_) => None,
+            Formula::Le(e) => Some(e.checked_eval(model)? <= 0),
+            Formula::Not(inner) => inner.eval(model).map(|b| !b),
+            Formula::And(fs) => eval_junction(fs, model, false),
+            Formula::Or(fs) => eval_junction(fs, model, true),
+        }
+    }
+
+    pub fn vars(&self) -> BTreeSet<String> {
+        let mut out = Vec::new();
+        collect_formula_vars(self, &mut out);
+        out.into_iter().map(str::to_string).collect()
+    }
+
     /// Push negations to leaves (NNF) in O(AST size); preserves Unknown soundly.
     pub fn to_nnf(&self) -> Formula {
         self.to_nnf_inner(false)
@@ -303,6 +339,22 @@ impl Formula {
             }
             Formula::Not(inner) => inner.to_nnf_inner(!negated),
         }
+    }
+}
+
+fn eval_junction(fs: &[Formula], model: &BTreeMap<String, i128>, decisive: bool) -> Option<bool> {
+    let mut undetermined = false;
+    for sub in fs {
+        match sub.eval(model) {
+            Some(b) if b == decisive => return Some(decisive),
+            Some(_) => {}
+            None => undetermined = true,
+        }
+    }
+    if undetermined {
+        None
+    } else {
+        Some(!decisive)
     }
 }
 
@@ -533,7 +585,12 @@ impl Solver {
         match flatten_conj(&nnf, &mut clauses, &mut pending_ors) {
             FlattenRes::Contradiction => SatResult::Unsat,
             FlattenRes::Unknown(r) => SatResult::Unknown(r),
-            FlattenRes::Ok => solve_with_splits(clauses, pending_ors, 0, &mut budget),
+            FlattenRes::Ok => match solve_with_splits(clauses, pending_ors, 0, &mut budget) {
+                SatResult::Sat(m) if formula.eval(&m).is_none() => SatResult::Unknown(
+                    "i128 overflow verifying satisfying model".to_string(),
+                ),
+                other => other,
+            },
         }
     }
 
@@ -638,9 +695,12 @@ fn eval_var_free(f: &Formula) -> Result<bool, &str> {
     }
 }
 
+const RETAINED_INEQS_PER_FM_UNIT: usize = 128;
+
 struct SolveBudget {
     dpll_remaining: usize,
     fm_remaining: usize,
+    retained_ineqs: usize,
     config: SolverConfig,
 }
 
@@ -649,6 +709,7 @@ impl SolveBudget {
         Self {
             dpll_remaining: config.dpll_budget,
             fm_remaining: config.fm_work_budget,
+            retained_ineqs: 0,
             config,
         }
     }
@@ -1015,8 +1076,55 @@ fn reconstruct_model(
 /// Fourier-Motzkin elimination with O(N) dedup/equality substitution, exact checked integer
 /// tightening, isolated box-variable pruning, and sound Unknown fallback on budget/overflow.
 fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudget) -> SatResult {
+    let mut pending: Vec<Elimination> = Vec::new();
+    let mut step = eliminate_one(ineqs, budget);
+    let retained_cap = budget
+        .config
+        .fm_work_budget
+        .saturating_mul(RETAINED_INEQS_PER_FM_UNIT);
+    let mut result = loop {
+        match step {
+            Step::Done(result) => break result,
+            Step::Project(frame, projected) => {
+                budget.retained_ineqs = budget.retained_ineqs.saturating_add(frame.active.len());
+                pending.push(frame);
+                if budget.retained_ineqs > retained_cap {
+                    break SatResult::Unknown(
+                        "Fourier-Motzkin retained constraint cap exceeded".to_string(),
+                    );
+                }
+                step = eliminate_one(&projected, budget);
+            }
+        }
+    };
+    while let Some(frame) = pending.pop() {
+        let retained = frame.active.len();
+        if let SatResult::Sat(model) = result {
+            result = back_substitute(frame, model, bb_depth, budget);
+        }
+        budget.retained_ineqs = budget.retained_ineqs.saturating_sub(retained);
+    }
+    result
+}
+
+struct Elimination {
+    var: String,
+    active: Vec<LinIneq>,
+    lowers: Vec<(i128, LinExpr)>,
+    uppers: Vec<(i128, LinExpr)>,
+    pruned_before: Vec<String>,
+    pruned_after: Vec<String>,
+    substitutions: Vec<(String, LinExpr)>,
+}
+
+enum Step {
+    Done(SatResult),
+    Project(Elimination, Vec<LinIneq>),
+}
+
+fn eliminate_one(ineqs: &[LinIneq], budget: &mut SolveBudget) -> Step {
     if let Err(reason) = budget.consume_fm(1) {
-        return SatResult::Unknown(reason);
+        return Step::Done(SatResult::Unknown(reason));
     }
 
     let mut active: Vec<LinIneq> = Vec::with_capacity(ineqs.len());
@@ -1025,10 +1133,10 @@ fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudge
     for c in ineqs {
         let n = match c.checked_normalize() {
             Some(n) => n,
-            None => return SatResult::Unknown("i128 overflow normalizing constraint".to_string()),
+            None => return Step::Done(SatResult::Unknown("i128 overflow normalizing constraint".to_string())),
         };
         if n.is_trivially_false() {
-            return SatResult::Unsat;
+            return Step::Done(SatResult::Unsat);
         }
         if n.is_trivially_true() {
             continue;
@@ -1042,7 +1150,7 @@ fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudge
     }
 
     if vars.is_empty() {
-        return SatResult::Sat(BTreeMap::new());
+        return Step::Done(SatResult::Sat(BTreeMap::new()));
     }
 
     // Pass 1: exact equisatisfiable isolated-box-variable pruning in O(N).
@@ -1052,13 +1160,13 @@ fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudge
         for v in pruned_before {
             m.insert(v, 0);
         }
-        return SatResult::Sat(m);
+        return Step::Done(SatResult::Sat(m));
     }
 
     // Pass 2: O(N) indexed exact unit-equality discovery & elimination.
     let (mut active, mut vars, substitutions) = match eliminate_exact_equalities(active, budget) {
-        EqElimRes::Unsat => return SatResult::Unsat,
-        EqElimRes::Unknown(r) => return SatResult::Unknown(r),
+        EqElimRes::Unsat => return Step::Done(SatResult::Unsat),
+        EqElimRes::Unknown(r) => return Step::Done(SatResult::Unknown(r)),
         EqElimRes::Ok {
             active,
             vars,
@@ -1067,10 +1175,10 @@ fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudge
     };
 
     if vars.is_empty() {
-        return match reconstruct_model(BTreeMap::new(), &[], &substitutions, &pruned_before) {
+        return Step::Done(match reconstruct_model(BTreeMap::new(), &[], &substitutions, &pruned_before) {
             Ok(m) => SatResult::Sat(m),
             Err(r) => SatResult::Unknown(r),
-        };
+        });
     }
 
     // Pass 3: if equalities were eliminated, re-prune any newly isolated box variables.
@@ -1081,7 +1189,7 @@ fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudge
     };
 
     if vars.is_empty() {
-        return match reconstruct_model(
+        return Step::Done(match reconstruct_model(
             BTreeMap::new(),
             &pruned_after,
             &substitutions,
@@ -1089,7 +1197,7 @@ fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudge
         ) {
             Ok(m) => SatResult::Sat(m),
             Err(r) => SatResult::Unknown(r),
-        };
+        });
     }
 
     let var = pick_elimination_var(&active, &vars);
@@ -1107,7 +1215,7 @@ fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudge
                 let neg_rem = match rem.checked_scale(-1) {
                     Some(r) => r,
                     None => {
-                        return SatResult::Unknown("i128 overflow negating upper bound".to_string())
+                        return Step::Done(SatResult::Unknown("i128 overflow negating upper bound".to_string()))
                     }
                 };
                 uppers.push((coeff, neg_rem));
@@ -1115,7 +1223,7 @@ fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudge
                 let neg_c = match coeff.checked_neg() {
                     Some(nc) => nc,
                     None => {
-                        return SatResult::Unknown("i128 overflow negating lower coeff".to_string())
+                        return Step::Done(SatResult::Unknown("i128 overflow negating lower coeff".to_string()))
                     }
                 };
                 lowers.push((neg_c, rem));
@@ -1128,7 +1236,7 @@ fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudge
     for (a, r_expr) in &lowers {
         for (b, u_expr) in &uppers {
             if let Err(reason) = budget.consume_fm(1) {
-                return SatResult::Unknown(reason);
+                return Step::Done(SatResult::Unknown(reason));
             }
             let combined = match r_expr
                 .checked_scale(*b)
@@ -1136,23 +1244,23 @@ fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudge
             {
                 Some(e) => e,
                 None => {
-                    return SatResult::Unknown(
+                    return Step::Done(SatResult::Unknown(
                         "i128 overflow in Fourier-Motzkin combination".to_string(),
-                    )
+                    ))
                 }
             };
             let n = match (LinIneq { expr: combined }).checked_normalize() {
                 Some(n) => n,
                 None => {
-                    return SatResult::Unknown("i128 overflow normalizing FM constraint".to_string())
+                    return Step::Done(SatResult::Unknown("i128 overflow normalizing FM constraint".to_string()))
                 }
             };
             if n.is_trivially_false() {
-                return SatResult::Unsat;
+                return Step::Done(SatResult::Unsat);
             }
             if !n.is_trivially_true() && !next_seen.contains(&n) {
                 if next_ineqs.len() >= budget.config.max_fm_ineqs {
-                    return SatResult::Unknown("Fourier-Motzkin inequality cap exceeded".to_string());
+                    return Step::Done(SatResult::Unknown("Fourier-Motzkin inequality cap exceeded".to_string()));
                 }
                 next_seen.insert(n.clone());
                 next_ineqs.push(n);
@@ -1160,157 +1268,180 @@ fn solve_conjunction(ineqs: &[LinIneq], bb_depth: usize, budget: &mut SolveBudge
         }
     }
 
-    match solve_conjunction(&next_ineqs, bb_depth, budget) {
-        SatResult::Unsat => SatResult::Unsat,
-        SatResult::Unknown(r) => SatResult::Unknown(r),
-        SatResult::Sat(mut model) => {
-            let mut lb: Option<i128> = None;
-            let mut ub: Option<i128> = None;
-            for (a, r_expr) in &lowers {
-                let rv = match r_expr.checked_eval(&model) {
-                    Some(v) => v,
-                    None => {
-                        return SatResult::Unknown(
-                            "i128 overflow evaluating lower bound".to_string(),
-                        )
-                    }
-                };
-                let bound = match checked_div_ceil(rv, *a) {
-                    Some(v) => v,
-                    None => return SatResult::Unknown("i128 overflow in div_ceil".to_string()),
-                };
-                lb = Some(lb.map_or(bound, |cur| cur.max(bound)));
-            }
-            for (b, u_expr) in &uppers {
-                let uv = match u_expr.checked_eval(&model) {
-                    Some(v) => v,
-                    None => {
-                        return SatResult::Unknown(
-                            "i128 overflow evaluating upper bound".to_string(),
-                        )
-                    }
-                };
-                let bound = match checked_div_floor(uv, *b) {
-                    Some(v) => v,
-                    None => return SatResult::Unknown("i128 overflow in div_floor".to_string()),
-                };
-                ub = Some(ub.map_or(bound, |cur| cur.min(bound)));
-            }
+    Step::Project(
+        Elimination {
+            var,
+            active,
+            lowers,
+            uppers,
+            pruned_before,
+            pruned_after,
+            substitutions,
+        },
+        next_ineqs,
+    )
+}
 
-            let chosen = match (lb, ub) {
-                (Some(l), Some(u)) => {
-                    if l <= u {
-                        if l <= 0 && 0 <= u {
-                            Some(0)
-                        } else if l > 0 {
-                            Some(l)
-                        } else {
-                            Some(u)
-                        }
-                    } else {
-                        None
-                    }
+fn back_substitute(
+    frame: Elimination,
+    mut model: BTreeMap<String, i128>,
+    bb_depth: usize,
+    budget: &mut SolveBudget,
+) -> SatResult {
+    let Elimination {
+        var,
+        active,
+        lowers,
+        uppers,
+        pruned_before,
+        pruned_after,
+        substitutions,
+    } = frame;
+    let mut lb: Option<i128> = None;
+    let mut ub: Option<i128> = None;
+    for (a, r_expr) in &lowers {
+        let rv = match r_expr.checked_eval(&model) {
+            Some(v) => v,
+            None => {
+                return SatResult::Unknown(
+                    "i128 overflow evaluating lower bound".to_string(),
+                )
+            }
+        };
+        let bound = match checked_div_ceil(rv, *a) {
+            Some(v) => v,
+            None => return SatResult::Unknown("i128 overflow in div_ceil".to_string()),
+        };
+        lb = Some(lb.map_or(bound, |cur| cur.max(bound)));
+    }
+    for (b, u_expr) in &uppers {
+        let uv = match u_expr.checked_eval(&model) {
+            Some(v) => v,
+            None => {
+                return SatResult::Unknown(
+                    "i128 overflow evaluating upper bound".to_string(),
+                )
+            }
+        };
+        let bound = match checked_div_floor(uv, *b) {
+            Some(v) => v,
+            None => return SatResult::Unknown("i128 overflow in div_floor".to_string()),
+        };
+        ub = Some(ub.map_or(bound, |cur| cur.min(bound)));
+    }
+
+    let chosen = match (lb, ub) {
+        (Some(l), Some(u)) => {
+            if l <= u {
+                if l <= 0 && 0 <= u {
+                    Some(0)
+                } else if l > 0 {
+                    Some(l)
+                } else {
+                    Some(u)
                 }
-                (Some(l), None) => Some(if l <= 0 { 0 } else { l }),
-                (None, Some(u)) => Some(if u >= 0 { 0 } else { u }),
-                (None, None) => Some(0),
+            } else {
+                None
+            }
+        }
+        (Some(l), None) => Some(if l <= 0 { 0 } else { l }),
+        (None, Some(u)) => Some(if u >= 0 { 0 } else { u }),
+        (None, None) => Some(0),
+    };
+
+    if let Some(v) = chosen {
+        model.insert(var.clone(), v);
+        let mut all_ok = true;
+        for c in &active {
+            match c.checked_satisfied_by(&model) {
+                Some(true) => {}
+                Some(false) => {
+                    all_ok = false;
+                    break;
+                }
+                None => {
+                    return SatResult::Unknown(
+                        "i128 overflow checking candidate model".to_string(),
+                    )
+                }
+            }
+        }
+        if all_ok {
+            return match reconstruct_model(
+                model,
+                &pruned_after,
+                &substitutions,
+                &pruned_before,
+            ) {
+                Ok(m) => SatResult::Sat(m),
+                Err(r) => SatResult::Unknown(r),
             };
+        }
+    }
 
-            if let Some(v) = chosen {
-                model.insert(var.clone(), v);
-                let mut all_ok = true;
-                for c in &active {
-                    match c.checked_satisfied_by(&model) {
-                        Some(true) => {}
-                        Some(false) => {
-                            all_ok = false;
-                            break;
-                        }
-                        None => {
-                            return SatResult::Unknown(
-                                "i128 overflow checking candidate model".to_string(),
-                            )
-                        }
-                    }
+    if bb_depth < budget.config.max_bb_depth {
+        if let (Some(_l), Some(u)) = (lb, ub) {
+            // Split on the unconditional integer tautology: (var <= u) ∨ (var >= u + 1).
+            let u_plus_1 = match u.checked_add(1) {
+                Some(v) => v,
+                None => {
+                    return SatResult::Unknown("i128 overflow in B&B split bound".to_string())
                 }
-                if all_ok {
-                    return match reconstruct_model(
-                        model,
+            };
+            let left_expr = match LinExpr::var(&var).checked_sub(&LinExpr::constant(u)) {
+                Some(e) => e,
+                None => {
+                    return SatResult::Unknown("i128 overflow in B&B left split".to_string())
+                }
+            };
+            let mut left = active.clone();
+            left.push(LinIneq { expr: left_expr });
+            let left_res = solve_conjunction(&left, bb_depth + 1, budget);
+            if let SatResult::Sat(m) = left_res {
+                return match reconstruct_model(
+                    m,
+                    &pruned_after,
+                    &substitutions,
+                    &pruned_before,
+                ) {
+                    Ok(full) => SatResult::Sat(full),
+                    Err(r) => SatResult::Unknown(r),
+                };
+            }
+            let right_expr =
+                match LinExpr::constant(u_plus_1).checked_sub(&LinExpr::var(&var)) {
+                    Some(e) => e,
+                    None => {
+                        return SatResult::Unknown(
+                            "i128 overflow in B&B right split".to_string(),
+                        )
+                    }
+                };
+            let mut right = active;
+            right.push(LinIneq { expr: right_expr });
+            let right_res = solve_conjunction(&right, bb_depth + 1, budget);
+            return match (left_res, right_res) {
+                (_, SatResult::Sat(m)) => {
+                    match reconstruct_model(
+                        m,
                         &pruned_after,
                         &substitutions,
                         &pruned_before,
                     ) {
-                        Ok(m) => SatResult::Sat(m),
+                        Ok(full) => SatResult::Sat(full),
                         Err(r) => SatResult::Unknown(r),
-                    };
-                }
-            }
-
-            if bb_depth < budget.config.max_bb_depth {
-                if let (Some(_l), Some(u)) = (lb, ub) {
-                    // Split on the unconditional integer tautology: (var <= u) ∨ (var >= u + 1).
-                    let u_plus_1 = match u.checked_add(1) {
-                        Some(v) => v,
-                        None => {
-                            return SatResult::Unknown("i128 overflow in B&B split bound".to_string())
-                        }
-                    };
-                    let left_expr = match LinExpr::var(&var).checked_sub(&LinExpr::constant(u)) {
-                        Some(e) => e,
-                        None => {
-                            return SatResult::Unknown("i128 overflow in B&B left split".to_string())
-                        }
-                    };
-                    let mut left = active.clone();
-                    left.push(LinIneq { expr: left_expr });
-                    let left_res = solve_conjunction(&left, bb_depth + 1, budget);
-                    if let SatResult::Sat(m) = left_res {
-                        return match reconstruct_model(
-                            m,
-                            &pruned_after,
-                            &substitutions,
-                            &pruned_before,
-                        ) {
-                            Ok(full) => SatResult::Sat(full),
-                            Err(r) => SatResult::Unknown(r),
-                        };
                     }
-                    let right_expr =
-                        match LinExpr::constant(u_plus_1).checked_sub(&LinExpr::var(&var)) {
-                            Some(e) => e,
-                            None => {
-                                return SatResult::Unknown(
-                                    "i128 overflow in B&B right split".to_string(),
-                                )
-                            }
-                        };
-                    let mut right = active;
-                    right.push(LinIneq { expr: right_expr });
-                    let right_res = solve_conjunction(&right, bb_depth + 1, budget);
-                    return match (left_res, right_res) {
-                        (_, SatResult::Sat(m)) => {
-                            match reconstruct_model(
-                                m,
-                                &pruned_after,
-                                &substitutions,
-                                &pruned_before,
-                            ) {
-                                Ok(full) => SatResult::Sat(full),
-                                Err(r) => SatResult::Unknown(r),
-                            }
-                        }
-                        (SatResult::Unsat, SatResult::Unsat) => SatResult::Unsat,
-                        (SatResult::Unknown(r), _) | (_, SatResult::Unknown(r)) => {
-                            SatResult::Unknown(r)
-                        }
-                        _ => unreachable!(),
-                    };
                 }
-            }
-            // Soundness guarantee: NEVER return Unsat without complete proof!
-            SatResult::Unknown("integer branch-and-bound depth exceeded".to_string())
+                (SatResult::Unsat, SatResult::Unsat) => SatResult::Unsat,
+                (SatResult::Unknown(r), _) | (_, SatResult::Unknown(r)) => {
+                    SatResult::Unknown(r)
+                }
+                _ => unreachable!(),
+            };
         }
     }
+    // Soundness guarantee: NEVER return Unsat without complete proof!
+    SatResult::Unknown("integer branch-and-bound depth exceeded".to_string())
 }
 
 fn checked_substitute_var(target: &LinExpr, var: &str, replacement: &LinExpr) -> Option<LinExpr> {
@@ -1376,46 +1507,6 @@ mod tests {
         LinExpr::constant(val)
     }
 
-    fn eval_formula(f: &Formula, model: &BTreeMap<String, i128>) -> Option<bool> {
-        match f {
-            Formula::True => Some(true),
-            Formula::False => Some(false),
-            Formula::Unknown(_) => None,
-            Formula::Le(e) => Some(e.checked_eval(model)? <= 0),
-            Formula::Not(inner) => eval_formula(inner, model).map(|b| !b),
-            Formula::And(fs) => {
-                let mut all_true = true;
-                for sub in fs {
-                    match eval_formula(sub, model) {
-                        Some(false) => return Some(false),
-                        Some(true) => {}
-                        None => all_true = false,
-                    }
-                }
-                if all_true {
-                    Some(true)
-                } else {
-                    None
-                }
-            }
-            Formula::Or(fs) => {
-                let mut any_unknown = false;
-                for sub in fs {
-                    match eval_formula(sub, model) {
-                        Some(true) => return Some(true),
-                        Some(false) => {}
-                        None => any_unknown = true,
-                    }
-                }
-                if any_unknown {
-                    None
-                } else {
-                    Some(false)
-                }
-            }
-        }
-    }
-
     #[test]
     fn test_basic_implication_and_counterexample() {
         let assumptions = vec![Formula::ge(var("x"), c(5))];
@@ -1425,8 +1516,8 @@ mod tests {
         let bad_goal = Formula::ge(var("x"), c(10));
         match prove_implication(&assumptions, &bad_goal) {
             Err(ProveErr::Counterexample(model)) => {
-                assert_eq!(eval_formula(&assumptions[0], &model), Some(true));
-                assert_eq!(eval_formula(&bad_goal, &model), Some(false));
+                assert_eq!(assumptions[0].eval(&model), Some(true));
+                assert_eq!(bad_goal.eval(&model), Some(false));
             }
             other => panic!("expected counterexample, got {other:?}"),
         }
@@ -1474,7 +1565,7 @@ mod tests {
         ]);
         match check_sat(&sat_formula) {
             SatResult::Sat(model) => {
-                assert_eq!(eval_formula(&sat_formula, &model), Some(true));
+                assert_eq!(sat_formula.eval(&model), Some(true));
                 assert_eq!(model.get("x"), Some(&1));
                 assert_eq!(model.get("y"), Some(&1));
             }
@@ -1507,8 +1598,8 @@ mod tests {
         let bad_goal = Formula::le(var("x"), c(2));
         match prove_implication(std::slice::from_ref(&disj), &bad_goal) {
             Err(ProveErr::Counterexample(m)) => {
-                assert_eq!(eval_formula(&disj, &m), Some(true));
-                assert_eq!(eval_formula(&bad_goal, &m), Some(false));
+                assert_eq!(disj.eval(&m), Some(true));
+                assert_eq!(bad_goal.eval(&m), Some(false));
                 assert_eq!(m.get("x"), Some(&5));
             }
             other => panic!("expected counterexample x=5, got {other:?}"),

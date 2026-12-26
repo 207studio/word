@@ -261,9 +261,12 @@ impl<'a> Verifier<'a> {
                     &val_info.buf_origins,
                     val_info.is_freed_slice,
                 );
+                if let Some(ty) = &var_ty {
+                    self.bind_array_value(st, name, ty, &val_info);
+                }
             }
             Some(ty) => {
-                self.assume_range_for_type(st, ty, &ssa);
+                self.declare_value(st, ty, &ssa, &val_info);
                 if !val_info.buf_origins.is_empty() {
                     st.slice_buf_origin
                         .insert(name.clone(), val_info.buf_origins.clone());
@@ -523,7 +526,7 @@ impl<'a> Verifier<'a> {
                     val_info.is_freed_slice,
                 );
             }
-            Some(fty) => self.assume_range_for_type(st, fty, &ssa),
+            Some(fty) => self.declare_value(st, fty, &ssa, &val_info),
             None => st.assume_i64_range(&ssa),
         }
         let what = format!("assigning `{}`", full_path);
@@ -556,6 +559,7 @@ impl<'a> Verifier<'a> {
         }
         match arr_ty {
             Some(Type::Array(elem_ty, n)) => {
+                let written_at = idx_info.lin.clone();
                 if let Some(idx_e) = idx_info.lin {
                     let bounds_goal = Formula::And(vec![
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
@@ -611,6 +615,7 @@ impl<'a> Verifier<'a> {
                     &val_info.buf_origins,
                     val_info.is_freed_slice,
                 );
+                self.write_element(st, array, written_at.as_ref(), &val_info);
             }
             Some(Type::Slice(elem_ty)) => {
                 if st.is_slice_freed(array) {

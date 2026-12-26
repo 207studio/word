@@ -1,3 +1,4 @@
+use crate::array_ssa::marked_array;
 use crate::smt_bridge::Obligation;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
@@ -62,7 +63,7 @@ impl<'a> Verifier<'a> {
 
         for inv in invariants {
             self.check_contract_opaque_privacy(f, st, fn_ret_ty, inv);
-            match self.expr_to_formula(inv, st, &HashMap::new()) {
+            match self.contract_formula(inv, st, &HashMap::new()) {
                 Some(inv_form) => {
                     self.check_obligation(
                         f,
@@ -128,7 +129,7 @@ impl<'a> Verifier<'a> {
         }
 
         for inv in invariants {
-            if let Some(inv_form) = self.expr_to_formula(inv, &body_st, &HashMap::new()) {
+            if let Some(inv_form) = self.contract_formula(inv, &mut body_st, &HashMap::new()) {
                 body_st.path_conds.push(inv_form);
             }
         }
@@ -137,7 +138,7 @@ impl<'a> Verifier<'a> {
         }
 
         let dec_before = decreases.as_ref().and_then(|d| {
-            let e = self.expr_to_lin(d, &body_st, &HashMap::new());
+            let e = self.contract_measure_on(d, &mut body_st, &HashMap::new());
             if let Some(ref le) = e {
                 let non_neg = Formula::ge(le.clone(), LinExpr::constant(0));
                 self.check_obligation(
@@ -195,44 +196,8 @@ impl<'a> Verifier<'a> {
                 }
             }
 
-            let loop_scope_st = body_st.scoped_for_contract(&pre_loop_roots);
-            for inv in invariants {
-                if let Some(inv_form) = self.expr_to_formula(inv, &loop_scope_st, &HashMap::new()) {
-                    self.check_obligation(
-                        f,
-                        &mut body_st,
-                        &inv_form,
-                        Obligation {
-                            code: "E_LOOP_INV_PRESERVE",
-                            msg: &format!("loop invariant `{}` not preserved by loop body", inv.to_source()),
-                            violated: Some(inv.to_source()),
-                            span: &inv.span,
-                            hint: "adjust loop body updates or strengthen `inv`",
-                        },
-                    );
-                }
-            }
-
-            if let (Some(d_expr), Some(d_before)) = (decreases, dec_before) {
-                if let Some(d_after) = self.expr_to_lin(d_expr, &loop_scope_st, &HashMap::new()) {
-                    let dec_goal = Formula::And(vec![
-                        Formula::lt(d_after.clone(), d_before),
-                        Formula::ge(d_after, LinExpr::constant(0)),
-                    ]);
-                    self.check_obligation(
-                        f,
-                        &mut body_st,
-                        &dec_goal,
-                        Obligation {
-                            code: "E_LOOP_NO_PROGRESS",
-                            msg: &format!("termination measure `{}` does not strictly decrease (risk of infinite loop)", d_expr.to_source()),
-                            violated: Some(format!("{0}' < {0} && {0}' >= 0", d_expr.to_source())),
-                            span: &d_expr.span,
-                            hint: "ensure loop body makes strict progress toward exit condition",
-                        },
-                    );
-                }
-            }
+            let measure = decreases.as_ref().zip(dec_before);
+            self.check_loop_preservation(f, &mut body_st, (invariants, measure), &pre_loop_roots);
         }
 
         for br in &body_st.break_states {
@@ -385,7 +350,7 @@ impl<'a> Verifier<'a> {
 
         self.havoc_assigned_set(st, &assigned);
         for inv in invariants {
-            if let Some(inv_form) = self.expr_to_formula(inv, st, &HashMap::new()) {
+            if let Some(inv_form) = self.contract_formula(inv, st, &HashMap::new()) {
                 st.path_conds.push(inv_form);
             }
         }
@@ -397,8 +362,64 @@ impl<'a> Verifier<'a> {
         false
     }
 
+    fn check_loop_preservation(
+        &mut self,
+        f: &FnDecl,
+        body_st: &mut VerifyState,
+        (invariants, measure): (&[Expr], Option<(&Expr, LinExpr)>),
+        pre_loop_roots: &HashSet<String>,
+    ) {
+        let mut loop_scope_st = body_st.scoped_for_contract(pre_loop_roots);
+        for inv in invariants {
+            if let Some(inv_form) = self.contract_formula_in(inv, body_st, &mut loop_scope_st, &HashMap::new()) {
+                self.check_obligation(
+                    f,
+                    body_st,
+                    &inv_form,
+                    Obligation {
+                        code: "E_LOOP_INV_PRESERVE",
+                        msg: &format!("loop invariant `{}` not preserved by loop body", inv.to_source()),
+                        violated: Some(inv.to_source()),
+                        span: &inv.span,
+                        hint: "adjust loop body updates or strengthen `inv`",
+                    },
+                );
+            } else {
+                self.push_undecidable_once(f, inv);
+            }
+        }
+
+        if let Some((d_expr, d_before)) = measure {
+            if let Some(d_after) = self.contract_measure(d_expr, body_st, &mut loop_scope_st, &HashMap::new()) {
+                let dec_goal = Formula::And(vec![
+                    Formula::lt(d_after.clone(), d_before),
+                    Formula::ge(d_after, LinExpr::constant(0)),
+                ]);
+                self.check_obligation(
+                    f,
+                    body_st,
+                    &dec_goal,
+                    Obligation {
+                        code: "E_LOOP_NO_PROGRESS",
+                        msg: &format!("termination measure `{}` does not strictly decrease (risk of infinite loop)", d_expr.to_source()),
+                        violated: Some(format!("{0}' < {0} && {0}' >= 0", d_expr.to_source())),
+                        span: &d_expr.span,
+                        hint: "ensure loop body makes strict progress toward exit condition",
+                    },
+                );
+            } else {
+                self.push_undecidable_once(f, d_expr);
+            }
+        }
+    }
+
     pub(crate) fn havoc_assigned_set(&self, st: &mut VerifyState, assigned: &BTreeSet<String>) {
         for v in assigned {
+            if let Some(root) = marked_array(v) {
+                self.havoc_array(st, root);
+                continue;
+            }
+            self.havoc_array(st, v);
             let hv = st.fresh(v);
             st.bind_ssa(v.clone(), hv.clone());
             st.buf_caps.remove(v);
