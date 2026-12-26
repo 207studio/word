@@ -65,7 +65,8 @@ impl Renamer<'_> {
                     self.expr(p);
                 }
             }
-            ExprKind::Int(_)
+            ExprKind::Closure(_)
+            | ExprKind::Int(_)
             | ExprKind::RefSubject(_)
             | ExprKind::SpecInt(_)
             | ExprKind::Float(_)

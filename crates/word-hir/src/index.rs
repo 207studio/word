@@ -138,6 +138,10 @@ impl<'a> Mirror<'a> {
         use HirExprKind as H;
         let same = |ok: bool| ok.then_some(());
         match (&a.kind, &h.kind) {
+            (A::Closure(c), H::Opaque) => same(
+                c.origin == a.span
+                    && matches!(&h.ty, HirTy::Unknown(reason) if reason == "static closure"),
+            ),
             (A::Int(x), H::Int(y)) => same(x == y),
             (A::SpecInt(x), H::SpecInt(y)) => {
                 let (_, ty) = *self.specs.get(&(std::ptr::from_ref(a) as usize))?;

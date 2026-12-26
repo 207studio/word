@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use word_ast::ast::*;
 
@@ -15,7 +15,7 @@ impl<'a> ControlDesugar<'a> {
         item_names: &'a HashSet<String>,
         used_names: HashSet<String>,
         copy_tps: HashSet<String>,
-        var_tys: HashMap<String, Type>,
+        var_tys: super::LocalTypes,
     ) -> Self {
         Self {
             next_id: 0,

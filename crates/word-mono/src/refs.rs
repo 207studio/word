@@ -6,6 +6,7 @@ use word_ast::ast::{
 pub(crate) struct Refs {
     pub types: Vec<String>,
     pub fns: Vec<String>,
+    pub closure: Option<word_ast::Span>,
 }
 
 impl Refs {
@@ -19,6 +20,7 @@ impl Refs {
 
     pub(crate) fn expr(&mut self, e: &Expr) {
         match &e.kind {
+            ExprKind::Closure(c) => self.closure = Some(c.origin),
             ExprKind::Int(_)
             | ExprKind::SpecInt(_)
             | ExprKind::RefSubject(_)

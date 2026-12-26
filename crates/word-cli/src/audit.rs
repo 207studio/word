@@ -129,10 +129,11 @@ fn instantiation(
             span: template.span,
         });
     }
-    let bounds = template
-        .type_bounds
-        .iter()
-        .flat_map(|(param, bs)| bs.iter().map(move |b| (param, b)));
+    let bounds = template.type_bounds.iter().flat_map(|(param, bs)| {
+        bs.iter()
+            .filter_map(ast::Bound::interface)
+            .map(move |b| (param, b))
+    });
     for (at, (param, bound)) in bounds.filter(|(_, b)| b.iface != "Copy").enumerate() {
         let mangled = bound.iface.replace("::", "__");
         let iface = declared
@@ -232,7 +233,7 @@ fn add_missing<T>(
 }
 
 fn audited(declared: &ast::Program) -> Result<ast::Program, String> {
-    let mut program = word_mono::elaborate_program(declared)?;
+    let mut program = crate::pipeline::elaborate_checked(declared)?;
     let calls: Vec<ast::Program> = declared
         .functions
         .iter()

@@ -16,6 +16,29 @@ class MetricsTests(unittest.TestCase):
         return subprocess.run([sys.executable, metrics.__file__, *args, "--out", out],
                               capture_output=True, text=True, timeout=60)
 
+    def test_closure_ir_requires_one_dump_and_measurement_per_form(self):
+        records = [f"word3-ir {label}\nentry @main\nword3-end\nword3-cost {label} 4 8 0 0 0 300\n"
+                   for label in metrics.closure_labels()]
+        output = "".join(records)
+        rows, modules = metrics.closure_ir(output)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(modules["empty.closure"], "entry @main\n")
+        for bad in (output + records[0], "".join(records[1:]), output.replace("word3-end", "", 1),
+                    output.replace("4 8", "4 0", 1), output.replace("word3-cost", "lost", 1)):
+            with self.assertRaises(metrics.Gate):
+                metrics.closure_ir(bad)
+
+    def test_closure_wasm_counts_code_and_stack_and_rejects_tables(self):
+        header = b"\0asm\1\0\0\0"
+        body = bytes.fromhex("00 23 00 41 80 01 6b 24 00 0b")
+        section = bytes([10, len(body) + 2, 1, len(body)]) + body
+        self.assertEqual(metrics.wasm_cost(header + section),
+                         {"code_bytes": 12, "frame_bytes": [128], "body_bytes": [10]})
+        for invalid in (b"", section[:-1], section + section, b"\x04\x01\x00" + section,
+                        section.replace(b"\x6b", b"\x6a")):
+            with self.assertRaises(metrics.Gate):
+                metrics.wasm_cost(header + invalid)
+
     def test_range_rejection_requires_the_expected_diagnostic(self):
         case = next(c for c in metrics.ranges.writebacks() if c.name == "direct")
         metrics.range_result(case, {"status": "rejected", "diagnostics": [{"code": "E_RANGE_WRITE"}]})

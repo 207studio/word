@@ -140,6 +140,24 @@ impl<'a> ResolveCtx<'a> {
                 }
                 Ok(())
             }
+            ExprKind::Closure(c) => {
+                let mut locals = bound_locals.clone();
+                for p in &mut c.params {
+                    if let Some(ty) = &mut p.ty {
+                        self.resolve_type(ty, p.origin)?;
+                    }
+                    locals.insert(p.name.clone());
+                }
+                if let Some(result) = &mut c.result_hint {
+                    self.resolve_type(&mut result.ty, c.origin)?;
+                }
+                match &mut c.body {
+                    word_ast::ClosureBody::Expr(e) => {
+                        self.resolve_expr_inner(e, &locals, allow_expanded_mangled)
+                    }
+                    word_ast::ClosureBody::Block(body) => self.resolve_stmts(body, &mut locals),
+                }
+            }
             ExprKind::Try(x) => self.resolve_expr_inner(x, bound_locals, allow_expanded_mangled),
             ExprKind::IfExpr {
                 cond,
@@ -269,7 +287,9 @@ impl<'a> ResolveCtx<'a> {
         let mut skip = 0;
         if callee == "thread.spawn" {
             if let Some(first) = args.first_mut() {
-                if let Some(mut name) = spawn_target_name(first) {
+                if let Some(mut name) =
+                    spawn_target_name(first).filter(|n| !bound_locals.contains(n))
+                {
                     self.resolve_callee(&mut name, first.span, allow_expanded_mangled)?;
                     first.kind = ExprKind::Var(name);
                     skip = 1;
@@ -279,7 +299,7 @@ impl<'a> ResolveCtx<'a> {
         for a in args.iter_mut().skip(skip) {
             self.resolve_expr_inner(a, bound_locals, allow_expanded_mangled)?;
         }
-        if word_hash::is_builtin_callee(callee) {
+        if bound_locals.contains(callee.as_str()) || word_hash::is_builtin_callee(callee) {
             return Ok(());
         }
         self.resolve_callee(callee, span, allow_expanded_mangled)

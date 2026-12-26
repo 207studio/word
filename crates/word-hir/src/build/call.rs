@@ -28,6 +28,7 @@ impl<'a> Goal<'a> {
 }
 
 struct Signature<'s> {
+    decl: Option<&'s word_ast::FnDecl>,
     type_params: &'s [String],
     params: &'s [HirTy],
     ret: &'s HirTy,
@@ -84,6 +85,14 @@ impl Builder<'_, '_> {
             .type_params
             .iter()
             .filter(|p| !solver.found.contains_key(*p))
+            .filter(|p| {
+                self.planning.is_none()
+                    || !sig.decl.is_some_and(|f| {
+                        f.type_bounds.iter().any(|(name, bounds)| {
+                            name == *p && bounds.iter().any(|b| b.callable().is_some())
+                        })
+                    })
+            })
             .cloned()
             .collect::<Vec<_>>();
         solver.found.extend(zip_subst(&open, &seed.explicit));
@@ -91,6 +100,7 @@ impl Builder<'_, '_> {
         if let Some(want) = want.filter(|_| nominal) {
             solver.unify(sig.ret, want);
         }
+        let callbacks = self.callback_arguments(sig.decl, sig.params, args, &mut solver);
         let mut values: Vec<Option<HirExpr>> = args.iter().map(|_| None).collect();
         for deferred in [false, true] {
             if deferred && !solver.solved(sig.ret) {
@@ -99,7 +109,7 @@ impl Builder<'_, '_> {
                 }
             }
             for (i, arg) in args.iter().enumerate() {
-                if self.needs_context(arg) != deferred {
+                if callbacks.iter().any(|c| c.index == i) || self.needs_context(arg) != deferred {
                     continue;
                 }
                 let pattern = sig.params.get(i);
@@ -113,6 +123,16 @@ impl Builder<'_, '_> {
         }
         if let Some(want) = want {
             solver.unify(sig.ret, want);
+        }
+        if !callbacks.is_empty() {
+            for (pattern, value) in sig.params.iter().zip(&values) {
+                if let (Some(ty), Some(value)) = (solver.expectation(pattern), value) {
+                    if !typeck::is_unknown(&value.ty) && !typeck::flows_into(value, &ty) {
+                        self.infer_error(value.span, "conflicting argument types for callback");
+                    }
+                }
+            }
+            self.solve_callbacks(callbacks, &mut solver, &mut values);
         }
         let type_args = solver.args();
         let subst = zip_subst(sig.type_params, &type_args);
@@ -193,6 +213,7 @@ impl Builder<'_, '_> {
         };
         let args: Vec<&Expr> = fields.iter().map(|(_, v)| v).collect();
         let sig = Signature {
+            decl: None,
             type_params,
             params: &params,
             ret: &ret,
@@ -256,6 +277,7 @@ impl Builder<'_, '_> {
         };
         let args: Vec<&Expr> = payload.into_iter().collect();
         let sig = Signature {
+            decl: None,
             type_params,
             params: &params,
             ret: &ret,
@@ -291,6 +313,9 @@ impl Builder<'_, '_> {
         callee: &str,
         args: &[&Expr],
     ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
+        if self.locals.lookup(callee).is_some() {
+            return self.local_call(callee, args, goal.span);
+        }
         if let Some(rest) = callee.strip_prefix("__iface::") {
             if let Some((iface, method)) = rest.rsplit_once("::") {
                 if let Some(id) = self.env.defs.lookup(DefKind::Iface, self.crate_name, iface) {
@@ -359,6 +384,7 @@ impl Builder<'_, '_> {
             );
         };
         let sig = Signature {
+            decl: sig.decl,
             type_params: &sig.type_params,
             params: &sig.params,
             ret: &sig.ret,
@@ -435,12 +461,15 @@ impl Builder<'_, '_> {
             types.extend(iface_args.iter().map(|t| self.ty(t, goal.span)));
             return Some(self.iface_call(iface, method, types, args));
         }
-        let id = env
+        let mut candidates = env
             .methods
             .get(method)?
             .iter()
-            .find(|m| base_name(&m.owner) == base_name(owner))?
-            .def;
+            .filter(|m| base_name(&m.owner) == base_name(owner));
+        let id = candidates.next()?.def;
+        if self.planning.is_some() && candidates.next().is_some() {
+            return None;
+        }
         let explicit = self.explicit_types(&goal);
         Some(self.direct_call(
             id,
@@ -530,10 +559,16 @@ impl Builder<'_, '_> {
             solver.unify(first, receiver);
             (&substitute(first, &solver.found) == receiver).then_some((id, solver.found))
         };
-        let found = env
+        let mut candidates = env
             .methods
             .get(method)
-            .and_then(|list| list.iter().find_map(|m| unify(m.def)));
+            .into_iter()
+            .flatten()
+            .filter_map(|m| unify(m.def));
+        let found = candidates.next();
+        if self.planning.is_some() && candidates.next().is_some() {
+            return None;
+        }
         found.or_else(|| unify(env.defs.lookup_fn(self.crate_name, method)?))
     }
 
@@ -550,6 +585,7 @@ impl Builder<'_, '_> {
             return self.direct_call(id, args, goal.want, Seed { bound, explicit });
         };
         let rest = Signature {
+            decl: sig.decl,
             type_params: &sig.type_params,
             params: sig.params.get(1..).unwrap_or(&[]),
             ret: &sig.ret,

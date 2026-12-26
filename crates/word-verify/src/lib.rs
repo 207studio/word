@@ -12,6 +12,8 @@ mod call_os;
 mod call_post;
 mod call_user;
 mod carry;
+mod closures;
+pub use closures::{check_closures, checked_closure_plan};
 mod construct;
 mod consts;
 mod defaults;
@@ -158,6 +160,19 @@ pub(crate) struct Frozen<'a> {
     param_writes: array_alias::WriteTable,
 }
 
+fn bound_text(bound: &Bound) -> String {
+    match bound {
+        Bound::Interface(b) => {
+            let args: Vec<_> = b.args.iter().map(Type::display).collect();
+            format!("{}<{}>", b.iface, args.join(","))
+        }
+        Bound::Callable(b) => format!(
+            "{:?}({:?})->{:?} eff{:?}",
+            b.kind, b.inputs, b.result, b.allowed_effects
+        ),
+    }
+}
+
 fn contract_digest(program: &Program) -> String {
     let mut text = String::new();
     for s in program.structs.iter().filter(|s| s.is_opaque) {
@@ -227,13 +242,7 @@ fn contract_digest(program: &Program) -> String {
             .type_bounds
             .iter()
             .map(|(tp, list)| {
-                let names: Vec<String> = list
-                    .iter()
-                    .map(|b| {
-                        let ba: Vec<String> = b.args.iter().map(Type::display).collect();
-                        format!("{}<{}>", b.iface, ba.join(","))
-                    })
-                    .collect();
+                let names: Vec<String> = list.iter().map(bound_text).collect();
                 format!("{}:{}", tp, names.join("+"))
             })
             .collect();
@@ -254,13 +263,7 @@ fn contract_digest(program: &Program) -> String {
                 .type_bounds
                 .iter()
                 .map(|(tp, list)| {
-                    let names: Vec<String> = list
-                        .iter()
-                        .map(|b| {
-                            let ba: Vec<String> = b.args.iter().map(Type::display).collect();
-                            format!("{}<{}>", b.iface, ba.join(","))
-                        })
-                        .collect();
+                    let names: Vec<String> = list.iter().map(bound_text).collect();
                     format!("{}:{}", tp, names.join("+"))
                 })
                 .collect();

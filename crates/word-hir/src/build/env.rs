@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use word_ast::ast::{IfaceDecl, Program, Type, TypeBound};
+use word_ast::ast::{Bound, IfaceDecl, Program, Type};
 
 use crate::const_eval::{ConstTable, ConstVal};
 use crate::hir::{HirEnum, HirResource, HirStruct};
@@ -8,7 +8,10 @@ use crate::ids::{DefId, DefKind, DefTable};
 use crate::ty::HirTy;
 use crate::typeck::{self, substitute, zip_subst};
 
-pub(crate) struct Sig {
+pub(crate) struct Sig<'p> {
+    pub decl: Option<&'p word_ast::FnDecl>,
+    pub source_params: &'p [word_ast::Param],
+    pub effects: &'p [String],
     pub type_params: Vec<String>,
     pub params: Vec<HirTy>,
     pub ret: HirTy,
@@ -28,7 +31,7 @@ pub(crate) struct Env<'p> {
     pub structs: Vec<HirStruct>,
     pub enums: Vec<HirEnum>,
     pub resources: Vec<HirResource>,
-    pub sigs: HashMap<DefId, Sig>,
+    pub sigs: HashMap<DefId, Sig<'p>>,
     pub const_types: HashMap<DefId, HirTy>,
     pub methods: HashMap<&'p str, Vec<Method>>,
     pub ifaces: HashMap<DefId, &'p IfaceDecl>,
@@ -149,12 +152,12 @@ impl Env<'_> {
     pub(crate) fn bound_method<'a>(
         &self,
         context: &str,
-        bounds: &'a [(String, Vec<TypeBound>)],
+        bounds: &'a [(String, Vec<Bound>)],
         param: &str,
         method: &str,
     ) -> Option<(DefId, &'a [Type])> {
         let (_, list) = bounds.iter().find(|(name, _)| name == param)?;
-        list.iter().find_map(|bound| {
+        list.iter().filter_map(Bound::interface).find_map(|bound| {
             let id = self.defs.lookup(DefKind::Iface, context, &bound.iface)?;
             let decl = self.ifaces.get(&id)?;
             decl.methods

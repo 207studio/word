@@ -8,8 +8,8 @@ impl SurfaceResolver {
     pub(super) fn resolve_stmts(
         &self,
         stmts: &mut [Stmt],
-        env: &mut HashMap<String, Type>,
-        bounds: &HashMap<String, Vec<TypeBound>>,
+        env: &mut super::LocalTypes,
+        bounds: &HashMap<String, Vec<Bound>>,
         ret_ty: &Type,
         crate_name: &str,
     ) -> Result<(), String> {
@@ -22,8 +22,8 @@ impl SurfaceResolver {
     fn resolve_stmt(
         &self,
         stmt: &mut Stmt,
-        env: &mut HashMap<String, Type>,
-        bounds: &HashMap<String, Vec<TypeBound>>,
+        env: &mut super::LocalTypes,
+        bounds: &HashMap<String, Vec<Bound>>,
         ret_ty: &Type,
         crate_name: &str,
     ) -> Result<(), String> {
@@ -42,7 +42,7 @@ impl SurfaceResolver {
                 } else {
                     Some(ty.clone())
                 };
-                bind_ty(env, name, resolved_ty.clone());
+                self.bind_initializer(env, name, value, resolved_ty.clone());
                 if let Some(ref mut r) = refinement {
                     let mut r_env = env.clone();
                     bind_ty(&mut r_env, "v", resolved_ty);
@@ -115,7 +115,7 @@ impl SurfaceResolver {
                 fields,
                 value,
             } => {
-                let expected = self.lookup_field_chain_ty(env.get(target), fields);
+                let expected = self.lookup_field_chain_ty(known_ty(env, target), fields);
                 self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
             }
             StmtKind::IndexAssign {
@@ -124,7 +124,7 @@ impl SurfaceResolver {
                 value,
             } => {
                 self.resolve_expr(index, None, ret_ty, env, bounds, crate_name)?;
-                let expected = env.get(array).and_then(elem_ty);
+                let expected = known_ty(env, array).and_then(elem_ty);
                 self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
             }
             StmtKind::If {
@@ -197,8 +197,8 @@ impl SurfaceResolver {
     pub(super) fn resolve_match_arm_body(
         &self,
         body: &mut [Stmt],
-        env: &mut HashMap<String, Type>,
-        bounds: &HashMap<String, Vec<TypeBound>>,
+        env: &mut super::LocalTypes,
+        bounds: &HashMap<String, Vec<Bound>>,
         expected_val: Option<&Type>,
         ret_ty: &Type,
         crate_name: &str,

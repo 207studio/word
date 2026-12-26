@@ -226,6 +226,10 @@ fn check_expr(
 ) -> Result<(), String> {
     let none = |e: &Expr| check_expr(ctx, types, e, Allow::No);
     match &expr.kind {
+        ExprKind::Closure(_) => Err(format!(
+            "lower: unelaborated closure at {}:{}",
+            expr.span.line, expr.span.col
+        )),
         ExprKind::Try(_) => Err(format!(
             "lower: E_UNEXPANDED_TRY: unexpanded '?' at {}:{}",
             expr.span.line, expr.span.col

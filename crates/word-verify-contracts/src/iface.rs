@@ -33,6 +33,18 @@ pub fn rename_vars_in_expr(expr: &Expr, map: &HashMap<String, String>) -> Expr {
     }
     let span = expr.span;
     let kind = match &expr.kind {
+        ExprKind::Closure(closure) => {
+            let mut closure = closure.clone();
+            let mut outer = map.clone();
+            for param in &closure.params {
+                outer.remove(&param.name);
+            }
+            closure.body = match &closure.body {
+                ClosureBody::Expr(body) => ClosureBody::Expr(rename_vars_in_expr(body, &outer)),
+                ClosureBody::Block(body) => ClosureBody::Block(rename_vars_in_stmts(body, &outer)),
+            };
+            ExprKind::Closure(closure)
+        }
         ExprKind::Var(v) => ExprKind::Var(map.get(v).cloned().unwrap_or_else(|| v.clone())),
         ExprKind::BinOp(op, l, r) => ExprKind::BinOp(
             *op,
@@ -512,7 +524,7 @@ impl<'a> Contracts<'_, 'a> {
         };
         let has_bound = caller.type_bounds.iter().any(|(tp, bs)| {
             tp == tp_name
-                && bs.iter().any(|b| {
+                && bs.iter().filter_map(Bound::interface).any(|b| {
                     let iface_match = if b.iface.contains("::")
                         || b.iface.contains("__")
                         || iface_name.contains("::")

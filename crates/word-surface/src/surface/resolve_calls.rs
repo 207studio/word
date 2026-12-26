@@ -2,9 +2,101 @@ use std::collections::HashMap;
 
 use word_ast::ast::*;
 
-use super::{substitute_type, CallSite, SurfaceResolver};
+use super::{substitute_type, unify_type_params, CallSite, FnSigInfo, SurfaceResolver};
+
+pub(super) fn unique_callable(bounds: &[Bound]) -> Option<&CallableBound> {
+    let mut callbacks = bounds.iter().filter_map(Bound::callable);
+    let callback = callbacks.next()?;
+    callbacks.next().is_none().then_some(callback)
+}
+
+impl FnSigInfo {
+    fn callback(&self, ty: &Type) -> Option<&CallableBound> {
+        let Type::TypeParam(tp) = ty else { return None };
+        let (_, bounds) = self.type_bounds.iter().find(|(name, _)| name == tp)?;
+        unique_callable(bounds)
+    }
+}
 
 impl SurfaceResolver {
+    fn infer_callback_args(
+        &self,
+        sig: &FnSigInfo,
+        args: &[Expr],
+        env: &super::LocalTypes,
+        subst: &mut HashMap<String, Type>,
+    ) {
+        loop {
+            let before = subst.len();
+            for (param, arg) in sig.param_tys.iter().zip(args) {
+                let Some(bound) = sig.callback(param) else {
+                    continue;
+                };
+                let result = match &arg.kind {
+                    ExprKind::Closure(c) => {
+                        for (p, input) in c.params.iter().zip(&bound.inputs) {
+                            if let Some(hint) = &p.ty {
+                                unify_type_params(&input.ty, hint, subst);
+                            }
+                        }
+                        let inputs = bound.inputs.iter().map(|i| {
+                            self.sanitize_expected_for_callee(
+                                substitute_type(&i.ty, subst),
+                                &sig.type_params,
+                                subst,
+                            )
+                        });
+                        self.closure_result(c, env, inputs)
+                    }
+                    ExprKind::Var(name) => match env.get(name) {
+                        Some(super::LocalType::Callback { result, .. }) => result.clone(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(actual) = result {
+                    unify_type_params(&bound.result.ty, &actual, subst);
+                }
+            }
+            if subst.len() == before {
+                break;
+            }
+        }
+    }
+
+    fn resolve_argument(
+        &self,
+        arg: &mut Expr,
+        sig: Option<&FnSigInfo>,
+        index: usize,
+        subst: &HashMap<String, Type>,
+        site: &CallSite,
+    ) -> Result<(), String> {
+        let param = sig.and_then(|s| s.param_tys.get(index));
+        let project = |ty: &Type| {
+            self.sanitize_expected_for_callee(
+                substitute_type(ty, subst),
+                sig.map_or(&[][..], |s| &s.type_params),
+                subst,
+            )
+        };
+        if let (ExprKind::Closure(c), Some(param), Some(sig)) = (&mut arg.kind, param, sig) {
+            if let Some(callback) = sig.callback(param) {
+                let inputs = callback.inputs.iter().map(|p| project(&p.ty));
+                return self.resolve_closure(c, site, inputs, project(&callback.result.ty));
+            }
+        }
+        let expected = param.and_then(project);
+        self.resolve_expr(
+            arg,
+            expected.as_ref(),
+            site.fn_ret_ty,
+            site.env,
+            site.bounds,
+            site.crate_name,
+        )
+    }
+
     pub(super) fn resolve_method_call(
         &self,
         receiver: &mut Box<Expr>,
@@ -114,17 +206,9 @@ impl SurfaceResolver {
                 )
             })?;
         let subst = self.callee_param_subst(&callee, recv_ty.as_ref(), type_args);
-        let sig = self.fn_sigs.get(&callee).cloned();
+        let sig = self.fn_sigs.get(&callee);
         for (i, a) in args.iter_mut().enumerate() {
-            let exp = sig
-                .as_ref()
-                .and_then(|s| s.param_tys.get(i + 1))
-                .map(|t| substitute_type(t, &subst))
-                .and_then(|t| {
-                    let tps = sig.as_ref().map_or(&[][..], |s| s.type_params.as_slice());
-                    self.sanitize_expected_for_callee(t, tps, &subst)
-                });
-            self.resolve_expr(a, exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+            self.resolve_argument(a, sig, i + 1, &subst, site)?;
         }
         let r = std::mem::replace(
             receiver.as_mut(),
@@ -181,6 +265,18 @@ impl SurfaceResolver {
             crate_name,
             span,
         } = site;
+        if let Some(local) = env.get(callee) {
+            for (i, arg) in args.iter_mut().enumerate() {
+                let ty = match local {
+                    super::LocalType::Callback { inputs, .. } => {
+                        inputs.get(i).and_then(Option::as_ref)
+                    }
+                    super::LocalType::Value(_) => None,
+                };
+                self.resolve_expr(arg, ty, fn_ret_ty, env, bounds, crate_name)?;
+            }
+            return Ok(());
+        }
         let mut settled = vec![false; args.len()];
         if let Some((type_part, method_part)) = callee.rsplit_once("::") {
             if bounds.contains_key(type_part) {
@@ -234,30 +330,25 @@ impl SurfaceResolver {
         let sig = self.fn_sigs.get(callee);
         let mut subst = HashMap::new();
         if let Some(s) = sig {
-            if !type_args.is_empty() && !s.type_params.is_empty() {
-                for (tp, ta) in s.type_params.iter().zip(type_args.iter()) {
-                    subst.insert(tp.clone(), ta.clone());
+            subst.extend(s.type_params.iter().cloned().zip(type_args.iter().cloned()));
+            if !s.type_bounds.is_empty()
+                && args.iter().any(|a| matches!(a.kind, ExprKind::Closure(_)))
+            {
+                if let Some(expected) = expected {
+                    unify_type_params(&s.ret_ty, expected, &mut subst);
                 }
+                for (ty, arg) in s.param_tys.iter().zip(args.iter()) {
+                    if let Some(actual) = self.infer_expr_ty(arg, env) {
+                        unify_type_params(ty, &actual, &mut subst);
+                    }
+                }
+                self.infer_callback_args(s, args, env, &mut subst);
             }
         }
         for (i, a) in args.iter_mut().enumerate() {
-            if settled[i] {
-                continue;
+            if !settled[i] {
+                self.resolve_argument(a, sig, i, &subst, site)?;
             }
-            let exp = sig
-                .and_then(|s| s.param_tys.get(i))
-                .map(|t| {
-                    if subst.is_empty() {
-                        t.clone()
-                    } else {
-                        substitute_type(t, &subst)
-                    }
-                })
-                .and_then(|t| {
-                    let tps = sig.map_or(&[][..], |s| s.type_params.as_slice());
-                    self.sanitize_expected_for_callee(t, tps, &subst)
-                });
-            self.resolve_expr(a, exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
         }
         Ok(())
     }

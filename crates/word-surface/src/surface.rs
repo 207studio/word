@@ -66,7 +66,7 @@ struct ControlDesugar<'a> {
     item_names: &'a HashSet<String>,
     used_names: HashSet<String>,
     copy_tps: HashSet<String>,
-    var_tys: HashMap<String, Type>,
+    var_tys: LocalTypes,
 }
 
 type BoundMethod<'a> = (&'a IfaceDecl, Vec<Type>, &'a IfaceMethodDecl);
@@ -78,13 +78,14 @@ struct SurfaceResolver {
     fn_sigs: HashMap<String, FnSigInfo>,
     methods: HashMap<String, Vec<MethodImpl>>,
     free_fns: HashMap<String, Vec<String>>,
-    consts: HashMap<String, Type>,
+    consts: LocalTypes,
 }
 
 #[derive(Clone)]
 struct FnSigInfo {
     type_params: Vec<String>,
     param_tys: Vec<Type>,
+    type_bounds: Vec<(String, Vec<Bound>)>,
     param_modes: Vec<Ownership>,
     ret_mode: Ownership,
     ret_ty: Type,
@@ -99,8 +100,8 @@ struct MethodImpl {
 
 struct CallSite<'a> {
     fn_ret_ty: &'a Type,
-    env: &'a HashMap<String, Type>,
-    bounds: &'a HashMap<String, Vec<TypeBound>>,
+    env: &'a LocalTypes,
+    bounds: &'a HashMap<String, Vec<Bound>>,
     crate_name: &'a str,
     span: Span,
 }
@@ -177,7 +178,11 @@ fn desugar(program: &mut Program, expansions: &[Expansions]) -> Result<(), Strin
             let copy_tps: HashSet<String> = f
                 .type_bounds
                 .iter()
-                .filter(|(_, bs)| bs.iter().any(|b| b.iface == "Copy"))
+                .filter(|(_, bs)| {
+                    bs.iter()
+                        .filter_map(Bound::interface)
+                        .any(|b| b.iface == "Copy")
+                })
                 .map(|(tp, _)| tp.clone())
                 .collect();
             let mut d = ControlDesugar::new(
@@ -205,12 +210,29 @@ fn desugar(program: &mut Program, expansions: &[Expansions]) -> Result<(), Strin
     Ok(())
 }
 
-fn bind_ty(env: &mut HashMap<String, Type>, name: &str, ty: Option<Type>) {
-    env.insert(name.to_string(), ty.unwrap_or(Type::Infer));
+type LocalTypes = HashMap<String, LocalType>;
+
+#[derive(Clone)]
+enum LocalType {
+    Value(Type),
+    Callback {
+        inputs: Vec<Option<Type>>,
+        result: Option<Type>,
+    },
 }
 
-fn known_ty<'e>(env: &'e HashMap<String, Type>, name: &str) -> Option<&'e Type> {
-    env.get(name).filter(|ty| **ty != Type::Infer)
+fn bind_ty(env: &mut LocalTypes, name: &str, ty: Option<Type>) {
+    env.insert(
+        name.to_string(),
+        LocalType::Value(ty.unwrap_or(Type::Infer)),
+    );
+}
+
+fn known_ty<'e>(env: &'e LocalTypes, name: &str) -> Option<&'e Type> {
+    match env.get(name)? {
+        LocalType::Value(ty) if *ty != Type::Infer => Some(ty),
+        _ => None,
+    }
 }
 
 fn drop_self_ty(d: &DropDecl) -> Type {

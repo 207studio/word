@@ -440,6 +440,7 @@ fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>, layouts: &TypeL
         | ExprKind::Var(_)
         | ExprKind::EnumVariant { payload: None, .. }
         | ExprKind::NewResource { .. }
+        | ExprKind::Closure(_)
         | ExprKind::MethodCall { .. }
         | ExprKind::Try(_)
         | ExprKind::IfExpr { .. }

@@ -149,7 +149,8 @@ impl<'s> Scan<'s> {
                 stack.push(Item::Expr(scrutinee, Mode::Value));
                 self.arms(arms, stack);
             }
-            ExprKind::Int(_)
+            ExprKind::Closure(_)
+            | ExprKind::Int(_)
             | ExprKind::RefSubject(_)
             | ExprKind::SpecInt(_)
             | ExprKind::Float(_)

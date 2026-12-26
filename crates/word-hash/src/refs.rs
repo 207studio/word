@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use word_ast::ast::{Expr, ExternFnDecl, FnDecl, IfaceDecl, Param, Subject, Type, TypeBound};
+use word_ast::ast::{Bound, Expr, ExternFnDecl, FnDecl, IfaceDecl, Param, Subject, Type};
 
 use crate::expr::{walk_expr, walk_refinement};
 use crate::hasher::DomainHasher;
@@ -53,14 +53,24 @@ pub(crate) fn collect_iface_refs(iface: &IfaceDecl, refs: &mut SymbolRefs) {
     }
 }
 
-pub(crate) fn collect_type_bound_refs(bounds: &[(String, Vec<TypeBound>)], refs: &mut SymbolRefs) {
+pub(crate) fn collect_type_bound_refs(bounds: &[(String, Vec<Bound>)], refs: &mut SymbolRefs) {
     for (_, bs) in bounds {
         for b in bs {
-            if b.iface != "Copy" {
-                refs.ifaces.insert(b.iface.clone());
-            }
-            for a in &b.args {
-                collect_type_refs(a, refs);
+            match b {
+                Bound::Interface(b) => {
+                    if b.iface != "Copy" {
+                        refs.ifaces.insert(b.iface.clone());
+                    }
+                    for a in &b.args {
+                        collect_type_refs(a, refs);
+                    }
+                }
+                Bound::Callable(sig) => {
+                    for input in &sig.inputs {
+                        collect_type_refs(&input.ty, refs);
+                    }
+                    collect_type_refs(&sig.result.ty, refs);
+                }
             }
         }
     }
@@ -69,6 +79,7 @@ pub(crate) fn collect_type_bound_refs(bounds: &[(String, Vec<TypeBound>)], refs:
 /// Collected references from a function's signature, contracts, and body.
 #[derive(Default)]
 pub(crate) struct SymbolRefs {
+    pub(crate) has_closure: bool,
     pub(crate) callees: BTreeSet<String>,
     pub(crate) types: BTreeSet<String>,
     pub(crate) resources: BTreeSet<String>,

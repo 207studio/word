@@ -21,6 +21,16 @@ pub(crate) struct ArgProv {
     pub(crate) any_freed_arg: bool,
 }
 
+fn generated_callback_edge(caller: &FnDecl, callee: &FnDecl) -> bool {
+    fn specialization(f: &FnDecl) -> bool {
+        f.mono_origin.is_some() && is_static_instance_name(&f.name)
+    }
+    fn body(f: &FnDecl) -> bool {
+        f.mono_origin.as_ref() == Some(&f.name) && is_closure_body_name(&f.name)
+    }
+    specialization(callee) || body(callee) && (specialization(caller) || body(caller))
+}
+
 impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn judge_user_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
         let CallCx {
@@ -78,6 +88,7 @@ impl<'a> UnitCx<'_, 'a> {
             && f.crate_name != sig.crate_name
             && !sig.is_pub
             && !is_mono_pub_iface_dispatch
+            && !generated_callback_edge(f, sig)
         {
             self.emit_fn_diag(
                 f,

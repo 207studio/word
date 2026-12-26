@@ -1212,7 +1212,7 @@ impl<'a> Scan<'a> {
         }
         match &e.kind {
             ExprKind::Int(_) => Val::scalar(Type::I64),
-            ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => Val::default(),
+            ExprKind::Closure(_) | ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => Val::default(),
             ExprKind::Float(_) => Val::scalar(Type::F64),
             ExprKind::Bool(_) => Val::scalar(Type::Bool),
             ExprKind::Unit => Val::scalar(Type::Unit),

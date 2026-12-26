@@ -22,7 +22,7 @@ impl Span {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Type {
     I64,
     U8,
@@ -361,6 +361,121 @@ pub struct TypeBound {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bound {
+    Interface(TypeBound),
+    Callable(CallableBound),
+}
+
+impl Bound {
+    pub fn interface(&self) -> Option<&TypeBound> {
+        match self {
+            Self::Interface(bound) => Some(bound),
+            Self::Callable(_) => None,
+        }
+    }
+
+    pub fn callable(&self) -> Option<&CallableBound> {
+        match self {
+            Self::Callable(bound) => Some(bound),
+            Self::Interface(_) => None,
+        }
+    }
+
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Interface(bound) => bound.span,
+            Self::Callable(bound) => bound.span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CallableKind {
+    Fn,
+    FnMut,
+    FnOnce,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CallableRange {
+    pub lower: i128,
+    pub upper: i128,
+    pub upper_closed: bool,
+}
+
+impl CallableRange {
+    pub fn predicate(self, subject: Subject, span: Span) -> Expr {
+        let literal = |value: i128| Expr {
+            span,
+            kind: match i64::try_from(value) {
+                Ok(n) => ExprKind::Int(n),
+                Err(_) => ExprKind::SpecInt(BoundLit(value)),
+            },
+        };
+        RangeSpec {
+            lower: literal(self.lower),
+            upper: literal(self.upper),
+            upper_closed: self.upper_closed,
+            subject,
+            origin: crate::NodeKey {
+                source_item: (span.file_id, u32::MAX - 2),
+                lexical_child_path: vec![span.line as u32, span.col as u32],
+                expansion_role: crate::ExpansionRole::Written,
+            },
+        }
+        .into_predicate(span)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CallableParam {
+    pub ownership: Ownership,
+    pub ty: Type,
+    pub refinement: Option<CallableRange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CallableResult {
+    pub ty: Type,
+    pub refinement: Option<CallableRange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CallableBound {
+    pub kind: CallableKind,
+    pub inputs: Vec<CallableParam>,
+    pub result: CallableResult,
+    pub allowed_effects: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClosureParam {
+    pub name: String,
+    pub ty: Option<Type>,
+    pub ownership: Ownership,
+    pub refinement: Option<CallableRange>,
+    pub origin: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClosureBody {
+    Expr(Expr),
+    Block(Vec<Stmt>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ClosureExpr {
+    pub move_kw: bool,
+    pub params: Vec<ClosureParam>,
+    pub result_hint: Option<CallableResult>,
+    pub body: ClosureBody,
+    pub origin: Span,
+}
+
+mod source;
+
 #[derive(Debug, Clone)]
 pub struct IfaceMethodDecl {
     pub name: String,
@@ -389,7 +504,7 @@ pub struct IfaceDecl {
 pub struct IfaceImplDecl {
     pub crate_name: String,
     pub type_params: Vec<String>,
-    pub type_bounds: Vec<(String, Vec<TypeBound>)>,
+    pub type_bounds: Vec<(String, Vec<Bound>)>,
     pub iface_name: String,
     pub iface_args: Vec<Type>,
     pub target_ty: Type,
@@ -413,7 +528,7 @@ pub struct FnDecl {
     pub decreases: Option<Expr>,
     pub body: Vec<Stmt>,
     pub type_params: Vec<String>,
-    pub type_bounds: Vec<(String, Vec<TypeBound>)>,
+    pub type_bounds: Vec<(String, Vec<Bound>)>,
     pub mono_origin: Option<String>,
     pub method_of: Option<String>,
     pub method_name: Option<String>,
@@ -465,6 +580,20 @@ fn params_have_generics(params: &[Param]) -> bool {
     params
         .iter()
         .any(|p| p.ty.contains_generic() || p.refinement.as_ref().is_some_and(Expr::has_generics))
+}
+
+pub fn is_static_instance_name(name: &str) -> bool {
+    name.rsplit_once("__g_")
+        .is_some_and(|(_, suffix)| is_closure_digest(suffix))
+}
+
+pub fn is_closure_body_name(name: &str) -> bool {
+    name.strip_prefix("__closure_")
+        .is_some_and(is_closure_digest)
+}
+
+fn is_closure_digest(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl FnDecl {
@@ -743,6 +872,7 @@ pub struct Expr {
 
 #[derive(Debug, Clone)]
 pub enum ExprKind {
+    Closure(Box<ClosureExpr>),
     Int(i64),
     SpecInt(BoundLit),
     RefSubject(Arc<RangeSite>),
@@ -946,6 +1076,7 @@ impl Expr {
 
     fn has_generics(&self) -> bool {
         match &self.kind {
+            ExprKind::Closure(_) => true,
             ExprKind::Int(_)
             | ExprKind::SpecInt(_)
             | ExprKind::RefSubject(_)
@@ -1022,11 +1153,12 @@ impl Expr {
             );
         }
         match &self.kind {
+            ExprKind::Closure(closure) => closure.to_source(),
             ExprKind::Int(n) => n.to_string(),
             ExprKind::SpecInt(n) => n.0.to_string(),
             ExprKind::RefSubject(_) => "<subject>".to_string(),
             ExprKind::Bool(b) => b.to_string(),
-            ExprKind::Str(s) => format!("\"{}\"", s),
+            ExprKind::Str(s) => source::string(s),
             ExprKind::Unit => "()".to_string(),
             ExprKind::Var(s) => s.clone(),
             ExprKind::BinOp(_, _, _) => {
@@ -1073,12 +1205,12 @@ impl Expr {
                 )
             }
             ExprKind::Try(inner) => format!("{}?", inner.to_source()),
-            ExprKind::IfExpr { cond, .. } => {
-                format!("if {} {{ ... }} else {{ ... }}", cond.to_source())
-            }
-            ExprKind::MatchExpr { scrutinee, .. } => {
-                format!("match {} {{ ... }}", scrutinee.to_source())
-            }
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => source::conditional(cond, then_body, Some(else_body)),
+            ExprKind::MatchExpr { scrutinee, arms } => source::matching(scrutinee, arms),
             ExprKind::ArrayLit(elems) => {
                 let a: Vec<String> = elems.iter().map(|x| x.to_source()).collect();
                 format!("[{}]", a.join(", "))

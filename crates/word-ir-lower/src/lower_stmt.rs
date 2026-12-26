@@ -548,7 +548,8 @@ impl<'a> FnLowerCtx<'a> {
                 name
             )),
             ExprKind::Call { callee, args, .. } => self.lower_call_expr(expr, callee, args),
-            ExprKind::MethodCall { .. }
+            ExprKind::Closure(_)
+            | ExprKind::MethodCall { .. }
             | ExprKind::Try(_)
             | ExprKind::IfExpr { .. }
             | ExprKind::MatchExpr { .. } => Err(format!(

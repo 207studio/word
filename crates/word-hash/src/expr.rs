@@ -145,8 +145,19 @@ fn walk_scoped(
                 args,
                 type_args,
             } => {
-                h.write_tag("expr:call");
-                h.write_str(callee);
+                if let Some(local) = env.get(callee) {
+                    h.write_tag("expr:static_apply");
+                    h.write_str(local);
+                } else {
+                    h.write_tag("expr:call");
+                    h.write_str(callee);
+                    refs.callees.insert(callee.clone());
+                    refs.callees.extend(
+                        spawn_target(callee, args)
+                            .into_iter()
+                            .filter(|n| !env.contains_key(n)),
+                    );
+                }
                 hash_types(h, type_args);
                 h.write_u64(args.len() as u64);
                 if let Some((iname, _)) = callee
@@ -155,8 +166,6 @@ fn walk_scoped(
                 {
                     refs.ifaces.insert(iname.to_string());
                 }
-                refs.callees.insert(callee.clone());
-                refs.callees.extend(spawn_target(callee, args));
                 for ty in type_args {
                     collect_type_refs(ty, refs);
                 }
@@ -246,6 +255,44 @@ fn walk_scoped(
                 pending.extend(args.iter().rev());
                 pending.push(receiver);
             }
+            ExprKind::Closure(c) => {
+                refs.has_closure = true;
+                h.write_tag("expr:closure");
+                h.write_bool(c.move_kw);
+                h.write_u64(c.params.len() as u64);
+                let mut inner = env.clone();
+                let mut next = next_fresh_local_id(env);
+                for p in &c.params {
+                    crate::canon::hash_ownership(h, p.ownership);
+                    h.write_bool(p.ty.is_some());
+                    if let Some(ty) = &p.ty {
+                        hash_type(h, ty);
+                        collect_type_refs(ty, refs);
+                    }
+                    crate::contract::hash_range(h, p.refinement);
+                    inner.insert(p.name.clone(), format!("$l{next}"));
+                    next += 1;
+                }
+                h.write_bool(c.result_hint.is_some());
+                if let Some(r) = &c.result_hint {
+                    hash_type(h, &r.ty);
+                    collect_type_refs(&r.ty, refs);
+                    crate::contract::hash_range(h, r.refinement);
+                }
+                match &c.body {
+                    word_ast::ClosureBody::Expr(e) => {
+                        h.write_tag("closure:expr");
+                        walk_expr(h, e, &inner, refs);
+                    }
+                    word_ast::ClosureBody::Block(body) => {
+                        h.write_tag("closure:block");
+                        h.write_u64(body.len() as u64);
+                        for s in body {
+                            hash_stmt(h, s, &mut inner, &mut next, refs);
+                        }
+                    }
+                }
+            }
             ExprKind::Try(x) => {
                 h.write_tag("expr:try");
                 pending.push(x);
@@ -315,7 +362,12 @@ fn next_fresh_local_id(env: &HashMap<String, String>) -> usize {
 /// Returns the sorted, deduplicated list of callees invoked in `f`'s body.
 pub fn collect_fn_callees(f: &FnDecl) -> Vec<String> {
     let mut h = DomainHasher::new("DUMMY");
-    let mut env = HashMap::new();
+    let mut env = f
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.clone(), format!("$p{i}")))
+        .collect();
     let mut next_local = 0usize;
     let mut refs = SymbolRefs::default();
     for s in &f.body {

@@ -22,6 +22,8 @@ pub struct ProgramIndex<'a> {
     pub(crate) alias_map: BTreeMap<String, Vec<&'a TypeAlias>>,
     pub(crate) iface_map: BTreeMap<String, Vec<&'a IfaceDecl>>,
     pub(crate) iface_impls: Vec<&'a IfaceImplDecl>,
+    pub(crate) program: &'a Program,
+    pub(crate) plans: std::sync::OnceLock<BTreeMap<String, Vec<word_hir::ClosurePlan>>>,
     pub(crate) summaries: Arc<word_hir::SummaryStore>,
 }
 
@@ -195,6 +197,8 @@ impl<'a> ProgramIndex<'a> {
             alias_map,
             iface_map,
             iface_impls,
+            program: prog,
+            plans: Default::default(),
             summaries,
         }
     }

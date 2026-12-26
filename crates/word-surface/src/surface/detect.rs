@@ -211,6 +211,7 @@ impl Sites {
         let mut pending = vec![expr];
         while let Some(e) = pending.pop() {
             match &e.kind {
+                ExprKind::Closure(_) => self.needs_surface = true,
                 ExprKind::Try(inner) => {
                     match ctx {
                         Context::Forbidden(site) => return Err(format!(

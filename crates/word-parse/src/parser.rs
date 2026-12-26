@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 
+mod closures;
 mod ranges;
 
 pub const MAX_PARSE_DEPTH: usize = 48;
@@ -53,7 +54,7 @@ impl ExprHeight {
     }
 }
 
-type BoundedTypeParams = (Vec<String>, Vec<(String, Vec<TypeBound>)>);
+type BoundedTypeParams = (Vec<String>, Vec<(String, Vec<Bound>)>);
 
 struct FnHead {
     is_pub: bool,
@@ -261,6 +262,7 @@ pub struct Parser {
     allow_struct_lit: bool,
     allow_implies: bool,
     in_postcondition: bool,
+    move_bound: bool,
     self_ty: Option<Type>,
     depth: usize,
     stmt_depth: usize,
@@ -375,6 +377,7 @@ impl Parser {
             allow_struct_lit: true,
             allow_implies: true,
             in_postcondition: false,
+            move_bound: false,
             self_ty: None,
             depth: 0,
             stmt_depth: 0,
@@ -669,7 +672,7 @@ impl Parser {
     fn parse_type_params(&mut self) -> Result<Vec<String>, String> {
         let (params, bounds) = self.parse_type_params_with_bounds()?;
         if let Some((tp, bs)) = bounds.first() {
-            let sp = bs.first().map_or(self.peek().span, |b| b.span);
+            let sp = bs.first().map_or(self.peek().span, Bound::span);
             return Err(format!(
                 "line {}:{}: interface bounds on type parameter '{}' are only supported on `fn` and `impl` declarations",
                 sp.line, sp.col, tp
@@ -680,7 +683,7 @@ impl Parser {
 
     fn parse_type_params_with_bounds(&mut self) -> Result<BoundedTypeParams, String> {
         let mut params: Vec<String> = Vec::new();
-        let mut bounds: Vec<(String, Vec<TypeBound>)> = Vec::new();
+        let mut bounds = Vec::new();
         if self.peek().kind != TokenKind::Lt {
             return Ok((params, bounds));
         }
@@ -705,22 +708,11 @@ impl Parser {
                 self.advance();
                 let mut param_bounds = Vec::new();
                 loop {
-                    let bspan = self.peek().span;
-                    let (first, _) = self.expect_ident()?;
-                    let iface = self.finish_qualified_ident(first)?;
-                    let args = if self.peek().kind == TokenKind::Lt {
-                        let saved = std::mem::replace(&mut self.type_params, params.clone());
-                        let res = self.parse_type_args();
-                        self.type_params = saved;
-                        res?
-                    } else {
-                        Vec::new()
-                    };
-                    param_bounds.push(TypeBound {
-                        iface,
-                        args,
-                        span: bspan,
-                    });
+                    let saved = self.type_params.len();
+                    self.type_params.extend(params.iter().cloned());
+                    let bound = self.parse_bound();
+                    self.type_params.truncate(saved);
+                    param_bounds.push(bound?);
                     if self.peek().kind == TokenKind::Plus {
                         self.advance();
                     } else {
@@ -1845,27 +1837,7 @@ impl Parser {
         while self.peek().kind != TokenKind::RParen {
             self.start_node();
             let p_span = self.peek().span;
-            let ownership = match self.peek().kind {
-                TokenKind::Own => {
-                    self.advance();
-                    Ownership::Own
-                }
-                TokenKind::View => {
-                    self.advance();
-                    Ownership::View
-                }
-                TokenKind::Ident(ref s)
-                    if s == "inout"
-                        && matches!(
-                            self.peek_next().map(|t| &t.kind),
-                            Some(TokenKind::Ident(_))
-                        ) =>
-                {
-                    self.advance();
-                    Ownership::Inout
-                }
-                _ => Ownership::Copy,
-            };
+            let ownership = self.parameter_mode(false);
             let (pname, p_id_span) = self.expect_ident()?;
             reject_reserved_ident(&pname, p_id_span)?;
             let (ty, refinement) = if pname == "self" && self.peek().kind != TokenKind::Colon {
@@ -1952,6 +1924,8 @@ impl Parser {
             ret_ty,
             ret_refinement,
         } = head;
+        let outer_move = self.move_bound;
+        self.move_bound |= params.iter().any(|p| p.name == "move");
         let mut effects = Vec::new();
         let mut requires = Vec::new();
         let mut ensures = Vec::new();
@@ -1982,6 +1956,7 @@ impl Parser {
         }
 
         let body = self.parse_block()?;
+        self.move_bound = outer_move;
         self.type_params.clear();
         Ok(FnDecl {
             is_pub,
@@ -2197,7 +2172,7 @@ impl Parser {
         while self.peek().kind == TokenKind::Eff {
             self.parse_effect_clause(&mut effects)?;
         }
-        let body = self.parse_block()?;
+        let body = self.with_move_binding(self_name == "move", Self::parse_block)?;
         self.type_params.clear();
         Ok(DropDecl {
             crate_name: String::new(),
@@ -2341,13 +2316,30 @@ impl Parser {
         false
     }
 
+    fn with_move_binding<T>(
+        &mut self,
+        bound: bool,
+        parse: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let previous = self.move_bound;
+        self.move_bound |= bound;
+        let result = parse(self);
+        self.move_bound = previous;
+        result
+    }
+
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
         let lbrace = self.expect(TokenKind::LBrace)?;
         self.enter_stmt_depth(lbrace.span)?;
+        let outer_move = self.move_bound;
         let res = (|| {
             let mut stmts = Vec::new();
             while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
-                stmts.extend(self.parse_stmts()?);
+                let parsed = self.parse_stmts()?;
+                self.move_bound |= parsed.iter().any(|s| {
+                    matches!(&s.kind, StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. } if name == "move")
+                });
+                stmts.extend(parsed);
                 while self.peek().kind == TokenKind::Semi {
                     self.advance();
                 }
@@ -2355,6 +2347,7 @@ impl Parser {
             self.expect(TokenKind::RBrace)?;
             Ok(stmts)
         })();
+        self.move_bound = outer_move;
         self.leave_stmt_depth();
         res
     }
@@ -2535,7 +2528,9 @@ impl Parser {
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
             let (pattern, binding) = self.parse_match_pattern()?;
             self.expect(TokenKind::FatArrow)?;
-            let body = self.parse_value_arm(&mut first_ty)?;
+            let body = self.with_move_binding(binding.as_deref() == Some("move"), |parser| {
+                parser.parse_value_arm(&mut first_ty)
+            })?;
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
             }
@@ -2725,6 +2720,8 @@ impl Parser {
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
             let (pattern, binding) = self.parse_match_pattern()?;
             self.expect(TokenKind::FatArrow)?;
+            let outer_move = self.move_bound;
+            self.move_bound |= binding.as_deref() == Some("move");
             let body = if self.peek().kind == TokenKind::LBrace {
                 self.parse_block()?
             } else {
@@ -2735,6 +2732,7 @@ impl Parser {
                 self.eat_optional_semi();
                 stmts
             };
+            self.move_bound = outer_move;
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
             }
@@ -2820,7 +2818,7 @@ impl Parser {
 
         let id = self.desugar_counter;
         self.desugar_counter += 1;
-        let body = self.parse_block()?;
+        let body = self.with_move_binding(var_name == "move", Self::parse_block)?;
         Ok(crate::for_loop::lower(
             ForLoop {
                 var: var_name,
@@ -3369,6 +3367,11 @@ impl Parser {
             TokenKind::If => self.parse_if_expr(tok),
             TokenKind::Match => self.parse_match_expr(tok.span),
             TokenKind::New => self.parse_new_resource(tok.span),
+            TokenKind::Pipe | TokenKind::OrOr => self.parse_closure(tok.span, false, tok.kind),
+            TokenKind::Ident(name) if name == "move" && self.closure_ahead() => {
+                let open = self.advance();
+                self.parse_closure(tok.span, true, open.kind)
+            }
             TokenKind::Ident(name) => self.parse_path(name, tok.span),
             TokenKind::Ret if self.in_postcondition => Ok(Expr {
                 kind: ExprKind::Var("ret".to_string()),
@@ -4270,7 +4273,8 @@ fn check_refinement(
                         cur.span.line, cur.span.col, n
                     ));
                 }
-                ExprKind::IfExpr { .. }
+                ExprKind::Closure(_)
+                | ExprKind::IfExpr { .. }
                 | ExprKind::MatchExpr { .. }
                 | ExprKind::ArrayRepeatConst(_, _) => {
                     return Err(format!(

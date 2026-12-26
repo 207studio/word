@@ -288,6 +288,14 @@ mod tests {
     use super::format_source;
 
     #[test]
+    fn closures_preserve_operators_effects_and_block_layout() {
+        let src = "fn run<F: FnMut(i64 { -3 .. 4 }) -> i64 { -4 ..= 7 } eff { io.read }>(f: F) {\nlet g = move |x: i64 { -3 .. 4 }| -> i64 { -4 ..= 7 } {\nret f(x | 1)\n}\nlet h = || true || false\n}\n";
+        let formatted = format_source(src).unwrap();
+        assert_eq!(formatted, "fn run<F: FnMut(i64{-3..4}) -> i64{-4..=7} eff { io.read }>(f: F) {\n    let g = move |x: i64{-3..4}| -> i64{-4..=7} {\n        ret f(x | 1)\n    }\n    let h = || true || false\n}\n");
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
     fn ranges_keep_spelling_and_format_idempotently() {
         let src = "type Full = u64 { 0 ..= 18_446_744_073_709_551_615 }\nfn f(v: i64, x: i64 { -1 .. v }) -> i64{0 ..= v} {\nlet n: Full = 0\nfor i in 0 ..= v {}\nret x\n}\n";
         let formatted = format_source(src).unwrap();

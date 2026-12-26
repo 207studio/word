@@ -279,6 +279,10 @@ fn contract_stmt_exprs<'b>(stmts: &'b [Stmt], out: &mut Vec<&'b Expr>) {
 
 fn contract_child_exprs<'b>(expr: &'b Expr, out: &mut Vec<&'b Expr>) {
     match &expr.kind {
+        ExprKind::Closure(closure) => match &closure.body {
+            ClosureBody::Expr(body) => out.push(body),
+            ClosureBody::Block(body) => contract_stmt_exprs(body, out),
+        },
         ExprKind::IfExpr {
             cond,
             then_body,

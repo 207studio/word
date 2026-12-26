@@ -115,6 +115,16 @@ fn copy_operand(kind: &ExprKind) -> ExprKind {
 
 fn copy_wide(kind: &ExprKind) -> ExprKind {
     match kind {
+        ExprKind::Closure(c) => ExprKind::Closure(Box::new(ClosureExpr {
+            move_kw: c.move_kw,
+            params: c.params.clone(),
+            result_hint: c.result_hint.clone(),
+            body: match &c.body {
+                ClosureBody::Expr(e) => ClosureBody::Expr(copy_expr(e)),
+                ClosureBody::Block(body) => ClosureBody::Block(copy_block(body)),
+            },
+            origin: c.origin,
+        })),
         ExprKind::ArrayLit(es) => ExprKind::ArrayLit(copy_all(es)),
         ExprKind::Call {
             callee,

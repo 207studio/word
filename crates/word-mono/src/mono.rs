@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use word_ast::ast::{
-    DropDecl, EnumDecl, ExternFnDecl, FnDecl, IfaceImplDecl, Param, Program, Span, StructDecl,
-    Type, TypeBound,
+    Bound, DropDecl, EnumDecl, ExternFnDecl, FnDecl, IfaceImplDecl, Param, Program, Span,
+    StructDecl, Type,
 };
 use word_hir::ConstTable;
 
-use crate::mangle::mangle_instance;
+use crate::closure::{Closures, Specialization};
+use crate::mangle::{mangle_instance, mangle_static};
 use crate::refs::Refs;
 use crate::subst::{parametric, zip_subst, Subst};
 use crate::walk::{Probes, Slot};
@@ -90,7 +91,7 @@ impl<T> Index<T> {
         }
     }
 
-    fn declares(&self, name: &str) -> bool {
+    pub(crate) fn declares(&self, name: &str) -> bool {
         self.by_name.contains_key(name) || self.canonical_names.contains(name)
     }
 }
@@ -112,6 +113,7 @@ enum Work {
 
 pub(crate) struct Mono<'a> {
     pub program: &'a Program,
+    pub closures: Closures,
     pub types: Index<TypeDecl<'a>>,
     pub fns: Index<FnRef<'a>>,
     pub consts: HashMap<String, Type>,
@@ -131,8 +133,8 @@ pub(crate) struct Mono<'a> {
     pub scopes: Vec<HashMap<String, Slot>>,
     pub subst: Subst,
     pub crate_name: String,
-    rec_depth: usize,
-    ancestors: Vec<(bool, usize)>,
+    pub(crate) rec_depth: usize,
+    pub(crate) ancestors: Vec<(bool, usize)>,
     pub ret_ty: Type,
     pub span: Span,
 }
@@ -142,7 +144,11 @@ pub fn monomorphize_program(program: &Program) -> Result<Program, String> {
 }
 
 impl<'a> Mono<'a> {
-    pub(crate) fn new(program: &'a Program, builtins: &'a [EnumDecl]) -> Self {
+    pub(crate) fn new(
+        program: &'a Program,
+        builtins: &'a [EnumDecl],
+        plans: word_hir::Elaboration,
+    ) -> Self {
         let mut types = Index::new();
         for s in &program.structs {
             types.add(&s.crate_name, &s.name, TypeDecl::Struct(s));
@@ -166,6 +172,7 @@ impl<'a> Mono<'a> {
         let const_ints = const_table.as_i64_map();
         Self {
             program,
+            closures: Closures::new(plans, program),
             types,
             fns,
             consts: HashMap::new(),
@@ -335,7 +342,7 @@ impl<'a> Mono<'a> {
         })
     }
 
-    fn collision<T>(&self, name: &str) -> Result<T, String> {
+    pub(crate) fn collision<T>(&self, name: &str) -> Result<T, String> {
         self.fail(
             "E_MONO_COLLISION",
             &format!("instantiation name '{}' collides with another symbol", name),
@@ -391,11 +398,28 @@ impl<'a> Mono<'a> {
         Ok(name)
     }
 
-    pub(crate) fn fn_instance(&mut self, i: usize, args: Vec<Type>) -> Result<String, String> {
+    pub(crate) fn fn_instance(
+        &mut self,
+        i: usize,
+        args: Vec<Type>,
+        callbacks: Specialization,
+    ) -> Result<String, String> {
         let args: Vec<Type> = args.iter().map(|a| self.normalize(a)).collect();
-        let name = mangle_instance(&self.fns.canonical(i), &args, &self.const_ints);
+        let base = self.fns.canonical(i);
+        let name = if callbacks.is_empty() {
+            mangle_instance(&base, &args, &self.const_ints)
+        } else {
+            mangle_static(&base, &args, &callbacks)
+        };
         if let Some(prev) = self.fn_instances.get(&name) {
-            if prev.template != i || prev.args != args {
+            if prev.template != i
+                || prev.args != args
+                || self
+                    .closures
+                    .instances
+                    .get(&name)
+                    .is_some_and(|s| s != &callbacks)
+            {
                 return self.collision(&name);
             }
             return Ok(name);
@@ -404,21 +428,34 @@ impl<'a> Mono<'a> {
             return self.collision(&name);
         }
         let inst = self.register(&name, true, i, &args)?;
+        if !callbacks.is_empty() {
+            self.closures.instances.insert(name.clone(), callbacks);
+        }
         self.fn_instances.insert(name.clone(), inst);
         Ok(name)
     }
 
-    fn commit(&mut self, refs: Refs) {
+    fn commit(&mut self, refs: Refs) -> Result<(), String> {
+        if let Some(span) = refs.closure {
+            return Self::escape(span);
+        }
         for name in refs.types {
             if self.instances.contains_key(&name) && self.queued_types.insert(name.clone()) {
                 self.queue.push_back(Work::Type(name));
             }
         }
         for name in refs.fns {
+            let name = self
+                .closures
+                .owners
+                .get(&name)
+                .map(|(target, _)| target.clone())
+                .unwrap_or(name);
             if self.fn_instances.contains_key(&name) && self.queued_fns.insert(name.clone()) {
                 self.queue.push_back(Work::Fn(name));
             }
         }
+        Ok(())
     }
 
     fn enter(
@@ -429,6 +466,7 @@ impl<'a> Mono<'a> {
         ancestors: Vec<(bool, usize)>,
         subst: Subst,
     ) {
+        self.closures.context = Default::default();
         self.subst = subst;
         self.crate_name = crate_name.to_string();
         self.span = span;
@@ -447,6 +485,7 @@ impl<'a> Mono<'a> {
             self.bind(
                 &p2.name,
                 Slot {
+                    local: crate::closure::Local::parameter(p2.ownership),
                     ty: Some(p2.ty.clone()),
                     template: self.template_here(&p.ty),
                 },
@@ -462,6 +501,14 @@ impl<'a> Mono<'a> {
     }
 
     fn function(&mut self, f: &FnDecl) -> Result<FnDecl, String> {
+        if self.closures.context.owner.is_empty() {
+            self.closures.context.owner = word_hir::canonical_key(&f.crate_name, &f.name);
+            self.closures.context.outer = f
+                .type_params
+                .iter()
+                .filter_map(|p| self.subst.get(p).cloned())
+                .collect();
+        }
         let mut out = f.clone();
         out.params = self.params(&f.params)?;
         self.span = f.span;
@@ -551,7 +598,7 @@ impl<'a> Mono<'a> {
                 out.mono_origin = Some(origin.clone());
                 let mut refs = Refs::default();
                 refs.struct_decl(&out);
-                self.commit(refs);
+                self.commit(refs)?;
                 self.out_structs
                     .entry(i)
                     .or_default()
@@ -579,7 +626,7 @@ impl<'a> Mono<'a> {
                     .iter()
                     .filter_map(|v| v.payload.as_ref())
                     .for_each(|t| refs.ty(t));
-                self.commit(refs);
+                self.commit(refs)?;
                 self.out_enums
                     .entry(i)
                     .or_default()
@@ -608,6 +655,7 @@ impl<'a> Mono<'a> {
                 );
             }
             let self_slot = Slot {
+                local: Default::default(),
                 ty: Some(self.nominal(i, name.to_string())),
                 template: parametric(self.template_pattern(i)),
             };
@@ -616,7 +664,7 @@ impl<'a> Mono<'a> {
             out.mono_origin = Some(origin.clone());
             let mut refs = Refs::default();
             refs.drop_decl(&out);
-            self.commit(refs);
+            self.commit(refs)?;
             self.out_drops
                 .entry(slot)
                 .or_default()
@@ -632,7 +680,7 @@ impl<'a> Mono<'a> {
         let FnRef::Fn(f) = self.fns.items[inst.template].decl else {
             return Ok(());
         };
-        let subst = zip_subst(&f.type_params, &inst.args);
+        let subst = zip_subst(&crate::closure::ordinary_params(f), &inst.args);
         self.enter(
             &f.crate_name,
             f.span,
@@ -640,14 +688,26 @@ impl<'a> Mono<'a> {
             inst.ancestors,
             subst.clone(),
         );
-        self.check_type_bounds(&f.type_bounds, &subst, &f.crate_name, f.span)?;
-        let mut out = self.function(f)?;
+        let callbacks = self.closures.instances.get(name).cloned();
+        self.check_type_bounds(
+            &f.type_bounds,
+            &subst,
+            &f.crate_name,
+            f.span,
+            callbacks.as_ref().map(|s| (f.params.as_slice(), s)),
+        )?;
+        let mut out = if let Some(callbacks) = callbacks {
+            let specialized = self.specialize_callbacks(f, callbacks)?;
+            self.function(&specialized)?
+        } else {
+            self.function(f)?
+        };
         out.name = name.to_string();
         out.type_bounds.clear();
         out.mono_origin = Some(f.name.clone());
         let mut refs = Refs::default();
         refs.function(&out);
-        self.commit(refs);
+        self.commit(refs)?;
         self.out_fns
             .entry(inst.template)
             .or_default()
@@ -860,11 +920,38 @@ impl<'a> Mono<'a> {
 
     pub(crate) fn check_type_bounds(
         &mut self,
-        bounds: &[(String, Vec<TypeBound>)],
+        bounds: &[(String, Vec<Bound>)],
         subst: &Subst,
         context_crate: &str,
         span: Span,
+        callbacks: Option<(&[Param], &Specialization)>,
     ) -> Result<(), String> {
+        for (name, constraints) in bounds {
+            for bound in constraints.iter().filter_map(Bound::callable) {
+                let Some((params, args)) = callbacks else {
+                    return Err(Self::error(
+                        span,
+                        "E_CLOSURE_BOUND",
+                        "missing static callback argument",
+                    ));
+                };
+                let expected = self.concrete_signature(bound, subst, context_crate)?;
+                let mut matched = false;
+                for (i, callback) in args {
+                    if matches!(&params[*i].ty, Type::TypeParam(t) if t == name) {
+                        crate::closure::validate_signature(callback, &expected, params[*i].span)?;
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    return Err(Self::error(
+                        span,
+                        "E_CLOSURE_BOUND",
+                        "unconstrained static callback argument",
+                    ));
+                }
+            }
+        }
         self.bound_levels(bounds, subst, context_crate, span, 0)
             .map(|_| ())
     }
@@ -879,7 +966,7 @@ impl<'a> Mono<'a> {
 
     fn bound_levels(
         &mut self,
-        bounds: &[(String, Vec<TypeBound>)],
+        bounds: &[(String, Vec<Bound>)],
         subst: &Subst,
         context_crate: &str,
         span: Span,
@@ -893,6 +980,16 @@ impl<'a> Mono<'a> {
         }
         let mut nested = 0;
         for (tp, bs) in bounds {
+            if bs.iter().any(|b| b.callable().is_some()) {
+                if depth != 0 || bs.len() != 1 || subst.contains_key(tp) {
+                    return Err(Self::error(
+                        span,
+                        "E_CLOSURE_BOUND",
+                        "a callable must be a static function argument",
+                    ));
+                }
+                continue;
+            }
             let Some(concrete) = subst.get(tp) else {
                 return Err(Self::error(
                     span,
@@ -903,7 +1000,7 @@ impl<'a> Mono<'a> {
                     ),
                 ));
             };
-            for b in bs {
+            for b in bs.iter().filter_map(Bound::interface) {
                 if b.iface == "Copy" {
                     let mut visiting = HashSet::new();
                     let mut memo = HashMap::new();
@@ -995,7 +1092,7 @@ impl<'a> Mono<'a> {
         }
     }
 
-    fn is_concrete_copy(
+    pub(crate) fn is_concrete_copy(
         &self,
         root_ty: &Type,
         root_crate: &str,
@@ -1224,6 +1321,7 @@ impl<'a> Mono<'a> {
                 None => Type::Struct(d.type_name.clone()),
             };
             let self_slot = Slot {
+                local: Default::default(),
                 ty: Some(self_ty),
                 template: None,
             };
@@ -1266,10 +1364,30 @@ impl<'a> Mono<'a> {
                 refs.drop_decl(d);
             }
         }
-        self.commit(refs);
+        self.commit(refs)?;
 
-        while let Some(work) = self.queue.pop_front() {
-            match work {
+        let mut bodies = Vec::new();
+        while !self.queue.is_empty() || !self.closures.pending.is_empty() {
+            if let Some(body) = self.closures.pending.pop_front() {
+                self.enter(
+                    &body.decl.crate_name,
+                    body.decl.span,
+                    body.depth,
+                    body.ancestors.clone(),
+                    body.subst.clone(),
+                );
+                self.closures.context = body.context.clone();
+                for (name, binding) in &body.context.forwarded {
+                    self.bind(name, Slot::callback(binding.clone()));
+                }
+                let f = self.function(&body.decl)?;
+                let mut refs = Refs::default();
+                refs.function(&f);
+                self.commit(refs)?;
+                bodies.push(f);
+                continue;
+            }
+            match self.queue.pop_front().unwrap() {
                 Work::Type(name) => self.expand_type(&name)?,
                 Work::Fn(name) => self.expand_fn(&name)?,
             }
@@ -1308,6 +1426,8 @@ impl<'a> Mono<'a> {
                     .extend(self.out_fns.remove(&i).unwrap_or_default().into_values()),
             }
         }
+        out.functions.extend(bodies);
+        self.emit_owners(&mut out.functions);
         for slot in 0..program.drops.len() {
             if generic_drops.contains(&slot) {
                 out.drops.extend(

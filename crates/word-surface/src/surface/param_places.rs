@@ -44,10 +44,14 @@ impl ParamPlaceMap {
         };
         let is_scalar =
             |p: &Param| p.ownership == Ownership::Copy && (p.ty.is_numeric() || p.ty == Type::Bool);
-        let has_copy_bound = |bounds: &[(String, Vec<TypeBound>)], tp: &str| {
-            bounds
-                .iter()
-                .any(|(t, bs)| t == tp && bs.iter().any(|b| b.iface == "Copy"))
+        let has_copy_bound = |bounds: &[(String, Vec<Bound>)], tp: &str| {
+            bounds.iter().any(|(t, bs)| {
+                t == tp
+                    && bs
+                        .iter()
+                        .filter_map(Bound::interface)
+                        .any(|b| b.iface == "Copy")
+            })
         };
         for f in &program.functions {
             let muts = mutated_params.get(&f.name);

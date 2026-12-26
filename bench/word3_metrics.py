@@ -1246,7 +1246,17 @@ def dag(run, reference):
     run.counters.update(nodes=len(graph), edges=sum(map(len, graph.values())), external=0)
 
 
+CLOSURE_PROBES = {
+    "empty": ([77], 13, []),
+    "scalar": ([85, 51], 17, []),
+    "shared": ([85, 51], 17, [58]),
+    "unique": ([2, 9], 11, []),
+    "moved": ([85, 51, 1], 17, [58, 59]),
+    "nested": ([85, 51], 54, []),
+}
+
 STAGE_TESTS = {
+    ("word-ir-lower", "closure_cost"): tuple(CLOSURE_PROBES),
     ("word-cli", "try_traces"): (
         "arguments", "owned", "nested", "boolean", "loop_condition", "writeback", "aggregate",
         "semantic_rejections",
@@ -1936,8 +1946,164 @@ def try_exits(run, reference):
     print("try-exits", json.dumps(run.counters, sort_keys=True), flush=True)
 
 
+def closure_ir(stdout):
+    fields = ("functions", "ops", "calls", "copy_bytes", "slot_bytes", "ir_bytes")
+    rows = {}
+    for line in stdout.splitlines():
+        if not line.startswith("word3-cost "):
+            continue
+        _, label, *values = line.split()
+        require(label not in rows and len(values) == len(fields) and all(v.isdecimal() for v in values),
+                "closure measurement", line)
+        row = dict(zip(fields, map(int, values)))
+        require(row["ops"] >= row["functions"] > 0 and row["ir_bytes"] > 0, "empty release IR", label)
+        rows[label] = row
+    same(sorted(closure_labels()), sorted(rows), "closure IR cases")
+    modules = re.findall(r"^word3-ir (\S+)\n(.+?)^word3-end$", stdout, re.M | re.S)
+    same(sorted(rows), sorted(label for label, _ in modules), "release IR modules")
+    return rows, dict(modules)
+
+
+def closure_labels():
+    return [f"{case}.{form}" for case in CLOSURE_PROBES for form in ("explicit", "closure")]
+
+
+def wasm_cost(binary):
+    def take(stream, size):
+        data = stream.read(size)
+        require(len(data) == size, "truncated wasm", size)
+        return data
+
+    def size(stream):
+        value = 0
+        for shift in range(0, 35, 7):
+            byte = take(stream, 1)[0]
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise Gate("invalid wasm", "oversize integer")
+
+    stream = io.BytesIO(binary)
+    same(b"\0asm\1\0\0\0", take(stream, 8), "wasm header")
+    code = None
+    while section := stream.read(1):
+        payload = take(stream, size(stream))
+        require(section[0] not in (4, 9), "unexpected wasm table", section[0])
+        if section[0] == 10:
+            require(code is None, "duplicate wasm section", "code")
+            code = payload
+    require(code, "missing wasm section", "code")
+    stream = io.BytesIO(code)
+    frames, bodies = [], []
+    for _ in range(size(stream)):
+        bodies.append(size(stream))
+        body = io.BytesIO(take(stream, bodies[-1]))
+        for _ in range(size(body)):
+            size(body)
+            take(body, 1)
+        frame = 0
+        if take(body, 1) == b"\x23":
+            size(body)
+            same(b"\x41", take(body, 1), "wasm frame constant")
+            frame = size(body)
+            same(b"\x6b\x24", take(body, 2), "wasm stack subtraction")
+            require(frame > 0 and frame % 16 == 0, "invalid wasm frame", frame)
+        frames.append(frame)
+    require(frames and not stream.read(), "invalid wasm bodies", len(frames))
+    return {"code_bytes": len(code), "body_bytes": sorted(bodies), "frame_bytes": sorted(frames)}
+
+
+CLOSURE_NODE = """
+const moduleBytes = require("fs").readFileSync(process.argv[1]);
+const wasm = new WebAssembly.Module(moduleBytes);
+const drops = [];
+const env = { trace: id => drops.push(Number(id)) };
+const api = new WebAssembly.Instance(wasm, {env}).exports;
+const result = Number(api.main());
+const trace = drops.splice(0);
+const probe = Number(api.probe(...JSON.parse(process.argv[2]).map(BigInt)));
+console.log(JSON.stringify({result, trace, probe, drops,
+    exports: Object.keys(api).filter(k => k !== "memory").sort(),
+    imports: WebAssembly.Module.imports(wasm).map(i => i.module + "." + i.name)}));
+"""
+
+
+def closure_program(run, case, form, release_ir):
+    args, expected, drops = CLOSURE_PROBES[case]
+    label = f"{case}.{form}"
+    source = (CORPUS / "closures" / f"{label}.word.tpl").read_text(encoding="utf-8")
+    project = run.root / label
+    (project / "src").mkdir(parents=True)
+    path = project / "src/main.word"
+    path.write_text(source, encoding="utf-8")
+    _, actual, _ = run.command(label + "-ir", run.wordc, "ir", path, "--target=linux-x64")
+    same(release_ir, actual, label + " compiler release IR")
+    if label == "moved.closure":
+        effect = "FnOnce(i64) -> i64 eff { io }"
+        same(1, source.count(effect), "moved callback budget")
+        pure = run.root / "pure-callback.word"
+        pure.write_text(source.replace(effect, "FnOnce(i64) -> i64"), encoding="utf-8")
+        denied = run.agent("pure-callback", "verify", pure, "--target=linux-x64", "--no-cache", exits=(1,))
+        same(["E_CLOSURE_EFFECT"], semantic(denied, {"E_CLOSURE_EFFECT"}), "pure callback")
+    effects = ["io"] if drops else []
+    manifest = '[package]\nname = "cost"\nkind = "bin"\nallowed_effects = '
+    (project / "Word.toml").write_text(manifest + json.dumps(effects) + "\n", encoding="utf-8")
+    audit = run.agent(label + "-audit", "ws", "audit", project, "--target=linux-x64")
+    same("audit_ok", audit["status"], label)
+    same(1, len(audit["crates"]), label)
+    crate = audit["crates"][0]
+    for key in ("allowed_effects", "direct_effects", "transitive_effects"):
+        same(effects, crate[key], f"{label} {key}")
+    same([], audit["violations"], label)
+    if drops:
+        (project / "Word.toml").write_text(manifest + "[]\n", encoding="utf-8")
+        denied = run.agent(label + "-denied", "ws", "audit", project, "--target=linux-x64", exits=(3,))
+        same("E_CAP_BUDGET_EXCEEDED", denied["code"], label)
+        same({"io"}, {v["effect"] for v in denied["violations"]}, label)
+        path = run.root / f"{label}.word"
+        trace = 'extern "C" fn trace(n: i64) eff { ffi };\n'
+        path.write_text(trace + source.replace("io.println", "trace").replace("{ io }", "{ ffi }"),
+                        encoding="utf-8")
+    binary = artifact(run, label, path, "wasm32", "--release")
+    build = run.observed[label]["result"]
+    same([True, "wasm32", 0, ["ffi"] if drops else []],
+         [build["release"], build["target"], build["hir_fallbacks"], build["trust_assumptions"]], label)
+    cost = wasm_cost((run.root / binary).read_bytes())
+    same(build["functions"], len(cost["frame_bytes"]), label)
+    _, stdout, _ = run.command(label + "-execute", "node", "-e", CLOSURE_NODE, binary, json.dumps(args))
+    output = json.loads(stdout)
+    same({"result": 42, "trace": drops, "probe": expected, "drops": [85] if drops else [],
+          "exports": ["main", "probe"], "imports": ["env.trace"] if drops else []}, output, label)
+    return cost | {"output": output, "effects": crate["transitive_effects"]}
+
+
+def closures(run, reference):
+    cargo_environment(run)
+    run.inputs["closures"] = hashes(CORPUS / "closures")
+    same(sorted(f"{label}.word.tpl" for label in closure_labels()), sorted(run.inputs["closures"]), "closure fixtures")
+    path = "crates/word-ir-lower/tests/closure_cost.rs"
+    run.report["harness"][path] = digest((ROOT / path).read_bytes())
+    run.report["flags"].update(closure_target="wasm32", closure_ir_target="linux-x64", closure_release=True, cache=False)
+    run.report["expected"]["closures"] = CLOSURE_PROBES
+    rows, modules = closure_ir(stage_tests(run, "word-ir-lower", "closure_cost"))
+    (run.root / "artifacts").mkdir(exist_ok=True)
+    for case in CLOSURE_PROBES:
+        pair = {}
+        for form in ("explicit", "closure"):
+            label = f"{case}.{form}"
+            cost = closure_program(run, case, form, modules[label])
+            row = rows[label]
+            same(row["functions"], len(cost["frame_bytes"]), case)
+            same(bool(row["slot_bytes"]), any(cost["frame_bytes"]), label + " stack usage")
+            pair[form] = row | cost
+        run.record(f"closures-{case}", pair)
+        same(pair["explicit"], pair["closure"], f"release costs {case}")
+        run.counters[f"closures-{case}"] = pair["closure"]
+        print("closures", case, json.dumps(pair["closure"], sort_keys=True), flush=True)
+
+
 STANDALONE = {"detector-controls": detector_controls, "dag": dag, "shared-hir": shared_hir, "origins": origins,
-              "try-exits": try_exits,
+              "try-exits": try_exits, "closures": closures,
               **{name: partial(stage_three, name) for name in RANGE_SUITES},
               **{name: partial(stage_two, suite) for name, suite in LOOP_SUITES.items()}}
 SUITES = {"baseline": baseline, **STANDALONE}
@@ -1962,7 +2128,7 @@ def arguments():
     for key in ("wordc", "baseline_wordc", "reference", "out"):
         if path := getattr(args, key, None):
             setattr(args, key, path.expanduser().resolve())
-    if (args.suite in LOOP_SUITES or args.suite in RANGE_SUITES) and not args.wordc:
+    if (args.suite in LOOP_SUITES or args.suite in RANGE_SUITES or args.suite == "closures") and not args.wordc:
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
         args.wordc = (target / "release" / ("wordc.exe" if os.name == "nt" else "wordc")).resolve()
     if args.suite not in STANDALONE:

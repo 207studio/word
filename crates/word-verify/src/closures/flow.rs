@@ -1,0 +1,381 @@
+use super::{error, escape, Callback, Check};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use word_ast::*;
+use word_cap::items::{child_blocks, for_each_stmt_expr};
+use word_own::{children, overlaps, Loan};
+
+#[derive(Clone)]
+pub(super) struct Local {
+    name: String,
+    pub(super) ownership: Ownership,
+    pub(super) ty: Type,
+    pub(super) moved: bool,
+    pub(super) callback: Option<Callback>,
+}
+
+impl Local {
+    pub(super) fn new(name: &str, ownership: Ownership, ty: &Type) -> Self {
+        Self {
+            name: name.to_owned(),
+            ownership,
+            ty: ty.clone(),
+            moved: false,
+            callback: None,
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub(super) struct Flow {
+    pub(super) locals: Vec<Local>,
+    pub(super) arguments: Vec<Loan>,
+}
+
+impl Flow {
+    pub(super) fn find(&self, name: &str) -> Option<usize> {
+        self.locals.iter().rposition(|l| l.name == name)
+    }
+
+    pub(super) fn callbacks(&self) -> impl Iterator<Item = &Callback> {
+        self.locals.iter().filter_map(|l| l.callback.as_ref())
+    }
+
+    pub(super) fn push_callback(&mut self, name: &str, cb: Callback) -> usize {
+        let i = self.locals.len();
+        let mut local = Local::new(name, Ownership::Own, &Type::Infer);
+        local.callback = Some(cb);
+        self.locals.push(local);
+        i
+    }
+
+    pub(super) fn check_linear(&self, mark: usize, span: Span) -> Result<(), String> {
+        for local in &self.locals[mark..] {
+            if local
+                .callback
+                .as_ref()
+                .is_some_and(|cb| cb.env.needs_consumption())
+            {
+                return Err(error(
+                    span,
+                    "E_RESOURCE_LEAK: linear capture is not consumed on every path",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn truncate(&mut self, mark: usize, span: Span) -> Result<(), String> {
+        self.check_linear(mark, span)?;
+        self.locals.truncate(mark);
+        Ok(())
+    }
+
+    pub(super) fn place(
+        &self,
+        name: &str,
+        fields: &[String],
+        write: bool,
+        span: Span,
+    ) -> Result<(), String> {
+        if let Some(root) = self.find(name) {
+            self.access(root, fields, write, span)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn access(
+        &self,
+        root: usize,
+        fields: &[String],
+        write: bool,
+        span: Span,
+    ) -> Result<(), String> {
+        self.check_loans(root, fields, write, span, &BTreeMap::new())
+    }
+
+    pub(super) fn check_loans(
+        &self,
+        root: usize,
+        fields: &[String],
+        write: bool,
+        span: Span,
+        reborrowed: &BTreeMap<usize, CallableKind>,
+    ) -> Result<(), String> {
+        let local = &self.locals[root];
+        if local.callback.is_some() {
+            return Err(escape(span));
+        }
+        if local.moved {
+            return Err(error(span, "E_USE_AFTER_MOVE: value moved into a closure"));
+        }
+        if self.arguments.iter().any(|loan| {
+            loan.root == root && (write || loan.exclusive) && overlaps(&loan.fields, fields)
+        }) {
+            return Err(error(
+                span,
+                "E_CLOSURE_ALIAS: argument aliases an active borrow",
+            ));
+        }
+        for (i, slot) in self.locals.iter().enumerate() {
+            let Some(cb) = &slot.callback else { continue };
+            if reborrowed.contains_key(&i) {
+                continue;
+            }
+            cb.env
+                .access(root, fields, write)
+                .map_err(|msg| error(span, msg))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn join(&mut self, other: &Self) {
+        for (l, r) in self.locals.iter_mut().zip(&other.locals) {
+            l.moved |= r.moved;
+            if let (Some(a), Some(b)) = (&mut l.callback, &r.callback) {
+                a.env.join(&b.env);
+            }
+        }
+    }
+
+    fn back_edge(&self, before: &Self, span: Span) -> Result<(), String> {
+        for (l, r) in self.locals.iter().zip(&before.locals) {
+            if l.moved && !r.moved {
+                return Err(error(
+                    span,
+                    "E_USE_AFTER_MOVE: capture may move on a later iteration",
+                ));
+            }
+            if let (Some(a), Some(b)) = (&l.callback, &r.callback) {
+                a.env
+                    .check_back_edge(&b.env)
+                    .map_err(|msg| error(span, msg))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn visit<'a>(
+    stmts: &'a [Stmt],
+    expr: Option<&'a Expr>,
+    mut visitor: impl FnMut(&'a Expr) -> bool,
+) -> Option<Span> {
+    let mut pending = stmts.iter().collect::<Vec<_>>();
+    let mut exprs = expr.into_iter().collect::<Vec<_>>();
+    loop {
+        while let Some(e) = exprs.pop() {
+            if visitor(e) {
+                return Some(e.span);
+            }
+            match &e.kind {
+                ExprKind::Closure(c) => match &c.body {
+                    ClosureBody::Block(body) => pending.extend(body),
+                    ClosureBody::Expr(e) => exprs.push(e),
+                },
+                ExprKind::IfExpr {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    exprs.push(cond);
+                    pending.extend(then_body.iter().chain(else_body));
+                }
+                ExprKind::MatchExpr { scrutinee, arms } => {
+                    exprs.push(scrutinee);
+                    pending.extend(arms.iter().flat_map(|a| &a.body));
+                }
+                _ => exprs.extend(children(e)),
+            }
+        }
+        let s = pending.pop()?;
+        pending.extend(child_blocks(s).into_iter().flatten());
+        for_each_stmt_expr(s, &mut |e| exprs.push(e));
+    }
+}
+
+pub(super) fn closure_site(stmts: &[Stmt], expr: Option<&Expr>) -> Option<Span> {
+    visit(stmts, expr, |e| matches!(e.kind, ExprKind::Closure(_)))
+}
+
+fn last_uses(stmts: &[Stmt]) -> HashMap<&str, usize> {
+    let mut uses = HashMap::new();
+    for (i, stmt) in stmts.iter().enumerate() {
+        visit(std::slice::from_ref(stmt), None, |e| {
+            if let ExprKind::Var(n) | ExprKind::Call { callee: n, .. } = &e.kind {
+                uses.insert(n.as_str(), i);
+            }
+            false
+        });
+    }
+    uses
+}
+
+impl Check<'_, '_> {
+    pub(super) fn block(&mut self, state: &mut Flow, stmts: &[Stmt]) -> Result<bool, String> {
+        let mark = state.locals.len();
+        let uses = last_uses(stmts);
+        for (i, s) in stmts.iter().enumerate() {
+            if !self.stmt(state, s)? {
+                return Ok(false);
+            }
+            let mut borrowed = BTreeSet::new();
+            for (slot, local) in state.locals.iter_mut().enumerate().skip(mark).rev() {
+                let Some(cb) = &mut local.callback else {
+                    continue;
+                };
+                if borrowed.contains(&slot)
+                    || uses.get(local.name.as_str()).is_some_and(|last| *last > i)
+                {
+                    borrowed.extend(cb.env.borrowed_roots());
+                } else {
+                    cb.env.end_loans();
+                }
+            }
+        }
+        state.truncate(mark, stmts.last().map_or(self.owner.span, |s| s.span))?;
+        Ok(true)
+    }
+
+    pub(super) fn branches<'b>(
+        &mut self,
+        state: &mut Flow,
+        branches: impl IntoIterator<Item = (Option<&'b str>, &'b [Stmt])>,
+    ) -> Result<bool, String> {
+        let mut survivor: Option<Flow> = None;
+        for (binding, body) in branches {
+            let mut branch = state.clone();
+            if let Some(name) = binding {
+                branch
+                    .locals
+                    .push(Local::new(name, Ownership::Own, &Type::Infer));
+            }
+            if self.block(&mut branch, body)? {
+                branch.locals.truncate(state.locals.len());
+                if let Some(prev) = &mut survivor {
+                    prev.join(&branch)
+                } else {
+                    survivor = Some(branch)
+                }
+            }
+        }
+        if let Some(flow) = survivor {
+            *state = flow;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn stmt(&mut self, state: &mut Flow, stmt: &Stmt) -> Result<bool, String> {
+        let span = stmt.span;
+        match &stmt.kind {
+            StmtKind::Let {
+                name,
+                ownership,
+                ty,
+                value,
+                ..
+            } => {
+                if let ExprKind::Closure(c) = &value.kind {
+                    let cb = self.closure(state, c)?;
+                    state.push_callback(name, cb);
+                } else {
+                    self.expr(state, value)?;
+                    state.locals.push(Local::new(name, *ownership, ty));
+                }
+            }
+            StmtKind::Assign { name, value } => {
+                self.expr(state, value)?;
+                if let Some(root) = state.find(name) {
+                    state.locals[root].moved = false;
+                }
+                state.place(name, &[], true, span)?;
+            }
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
+                self.expr(state, value)?;
+                state.place(target, fields, true, span)?;
+            }
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
+                self.expr(state, index)?;
+                self.expr(state, value)?;
+                state.place(array, &[], true, span)?;
+            }
+            StmtKind::Transition { var, .. } | StmtKind::Consume { var } => {
+                state.place(var, &[], true, span)?
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.expr(state, cond)?;
+                return self.branches(
+                    state,
+                    [(None, then_body.as_slice()), (None, else_body.as_slice())],
+                );
+            }
+            StmtKind::LetMatch {
+                scrutinee, arms, ..
+            }
+            | StmtKind::Match { scrutinee, arms } => {
+                self.expr(state, scrutinee)?;
+                if !self.branches(
+                    state,
+                    arms.iter()
+                        .map(|a| (a.binding.as_deref(), a.body.as_slice())),
+                )? {
+                    return Ok(false);
+                }
+                if let StmtKind::LetMatch {
+                    name,
+                    ownership,
+                    ty,
+                    ..
+                } = &stmt.kind
+                {
+                    state.locals.push(Local::new(name, *ownership, ty));
+                }
+            }
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                let outer = std::mem::take(&mut self.breaks);
+                let before = state.clone();
+                self.block(state, test_prefix)?;
+                self.expr(state, cond)?;
+                let mut iteration = state.clone();
+                if self.block(&mut iteration, body)? {
+                    iteration.back_edge(&before, span)?;
+                    state.join(&iteration);
+                }
+                for mut branch in std::mem::replace(&mut self.breaks, outer) {
+                    branch.truncate(state.locals.len(), span)?;
+                    state.join(&branch);
+                }
+            }
+            StmtKind::Break => {
+                self.breaks.push(state.clone());
+                return Ok(false);
+            }
+            StmtKind::Return(value) => {
+                self.expr(state, value)?;
+                state.check_linear(0, span)?;
+                self.exits.push(state.clone());
+                return Ok(false);
+            }
+            StmtKind::Expr(e) => self.expr(state, e)?,
+        }
+        Ok(true)
+    }
+}

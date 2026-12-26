@@ -13,8 +13,62 @@ pub const UNVERIFIED_GENERIC_CODE: &str = "W_UNVERIFIED_GENERIC";
 const UNVERIFIED_GENERIC_MESSAGE: &str =
     "generic template(s) are never instantiated and therefore NOT verified";
 
-fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) {
+pub(crate) fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) {
     const CODES: &[(&str, &str)] = &[
+        (
+            "E_CLOSURE_INFER",
+            "annotate the closure parameter or result type, or supply a callable bound",
+        ),
+        (
+            "E_CLOSURE_ESCAPE",
+            "invoke the closure locally or pass it to a statically bound callable parameter",
+        ),
+        (
+            "E_CLOSURE_ALIAS",
+            "finish the current borrow or callback before accessing its captured place",
+        ),
+        (
+            "E_CLOSURE_ARITY",
+            "match the number of callback arguments to the callable signature",
+        ),
+        (
+            "E_CLOSURE_BOUND",
+            "declare one callable bound for the static callback parameter",
+        ),
+        (
+            "E_CLOSURE_EFFECT",
+            "check the effects of the callback, arguments and captured values against their budgets",
+        ),
+        (
+            "E_CLOSURE_KIND",
+            "use FnMut for mutation or FnOnce when consuming a captured value",
+        ),
+        (
+            "E_CLOSURE_MODE",
+            "use the parameter ownership mode declared by the callable bound",
+        ),
+        (
+            "E_CLOSURE_MOVE",
+            "use a move closure to transfer ownership of a captured value",
+        ),
+        (
+            "E_CLOSURE_ONCE",
+            "consume this callback at most once on each path",
+        ),
+        (
+            "E_CLOSURE_RANGE",
+            "prove every call satisfies its input range and every return satisfies its result range",
+        ),
+        ("E_PARTIAL_MOVE", "move the entire owner into the closure"),
+        ("E_RESOURCE_LEAK", "consume the linear resource on every path"),
+        ("E_STACK_ESCAPE", "keep borrowed values within their original lifetime"),
+        ("E_USE_AFTER_MOVE", "use the value before transferring ownership"),
+        ("E_INT_OVERFLOW", "bound the callback input or use explicit wrapping arithmetic"),
+        ("E_PRECOND_FAIL", "prove the argument lies within the callback's input range"),
+        ("E_POSTCOND_FAIL", "prove the callback result satisfies its declared range"),
+        ("E_POSTCOND_UNPROVEN", "strengthen the callback's result guarantee"),
+        ("E_RANGE_WRITE", "preserve the declared range after mutation"),
+        ("E_RANGE_BOUND", "use an integer range within the declared type's limits"),
         (
             "E_TYPE_MISMATCH",
             "check the operand and return types, including the exact Result error type for `?`",
@@ -283,7 +337,7 @@ pub fn monomorphize(
     crate_name: &str,
     sources: &word_ast::SourceMap,
 ) -> Result<ast::Program, Box<Diagnostic>> {
-    word_mono::elaborate_program(program).map_err(|message| {
+    elaborate_checked(program).map_err(|message| {
         let location = message.rsplit_once(" [file_id=").and_then(|(text, id)| {
             let id = id.strip_suffix(']')?.parse::<u32>().ok()?;
             Some((text, id))
@@ -314,6 +368,10 @@ pub fn monomorphize(
             fix_hint: Some(hint.to_string()),
         })
     })
+}
+
+pub fn elaborate_checked(program: &ast::Program) -> Result<ast::Program, String> {
+    word_mono::elaborate_program_with(program, word_verify::checked_closure_plan)
 }
 
 fn bare(name: &str) -> &str {

@@ -354,6 +354,9 @@ impl<'a> Env<'a> {
                 args,
                 type_args,
             } => {
+                if locals.contains_key(callee) {
+                    return Type::Infer;
+                }
                 if matches!(callee.as_str(), "mem.take" | "mem.copy" | "mem.place") {
                     return type_args.first().cloned().unwrap_or(Type::Infer);
                 }
@@ -617,7 +620,10 @@ impl<'a> Env<'a> {
                 self.expr(index, Mode::Read, locals)
             }
             ExprKind::Call { callee, args, .. } => {
-                let sig = self.fns.get(callee.as_str());
+                let sig = self
+                    .fns
+                    .get(callee.as_str())
+                    .filter(|_| !locals.contains_key(callee));
                 let skip = usize::from(callee == "thread.spawn");
                 for (i, arg) in args.iter().enumerate().skip(skip) {
                     let arg_mode = match sig.and_then(|s| s.params.get(i)) {
@@ -719,6 +725,16 @@ impl<'a> Env<'a> {
                     self.expr(a, Mode::Inout, locals)?;
                 }
                 Ok(())
+            }
+            ExprKind::Closure(c) => {
+                let mut inner = locals.clone();
+                for p in &c.params {
+                    inner.insert(p.name.clone(), p.ty.clone().unwrap_or(Type::Infer));
+                }
+                match &c.body {
+                    ClosureBody::Expr(e) => self.expr(e, Mode::Move, &inner),
+                    ClosureBody::Block(body) => self.stmts(body, Mode::Move, &mut inner),
+                }
             }
             ExprKind::Try(x) => self.expr(x, Mode::Move, locals),
             ExprKind::IfExpr {

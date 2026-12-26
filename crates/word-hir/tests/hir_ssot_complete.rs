@@ -179,6 +179,10 @@ impl<'a> Ast<'a> {
             | ExprKind::Unit
             | ExprKind::Var(_)
             | ExprKind::NewResource { .. } => {}
+            ExprKind::Closure(c) => match &c.body {
+                word_ast::ClosureBody::Expr(e) => self.expr(e),
+                word_ast::ClosureBody::Block(body) => self.block(body),
+            },
             ExprKind::UnOp(_, x)
             | ExprKind::Cast(x, _)
             | ExprKind::FieldAccess(x, _)

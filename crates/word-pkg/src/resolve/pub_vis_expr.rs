@@ -88,6 +88,24 @@ impl PubItem<'_> {
                 }
                 Ok(())
             }
+            ExprKind::Closure(c) => {
+                let mut locals = bound_locals.clone();
+                for p in &c.params {
+                    if let Some(ty) = &p.ty {
+                        self.check_type(ty, p.origin)?;
+                    }
+                    locals.insert(p.name.clone());
+                }
+                if let Some(result) = &c.result_hint {
+                    self.check_type(&result.ty, c.origin)?;
+                }
+                match &c.body {
+                    word_ast::ClosureBody::Expr(e) => self.check_expr(e, &locals, err_span),
+                    word_ast::ClosureBody::Block(body) => {
+                        self.check_stmts(body, &mut locals, err_span)
+                    }
+                }
+            }
             ExprKind::Try(x) => self.check_expr(x, bound_locals, err_span),
             ExprKind::IfExpr {
                 cond,
@@ -173,6 +191,9 @@ impl PubItem<'_> {
         } = *self;
         for a in args {
             self.check_expr(a, bound_locals, err_span)?;
+        }
+        if bound_locals.contains(callee) {
+            return Ok(());
         }
         if local.raw_fns.contains(callee) && local.fns.get(callee) == Some(&false) {
             return Err(span_error(

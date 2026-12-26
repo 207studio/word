@@ -27,3 +27,30 @@ pub(crate) fn mangle_instance(base: &str, args: &[Type], consts: &HashMap<String
     }
     out
 }
+
+pub(crate) fn fingerprint(key: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut state = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut state);
+    state.finish()
+}
+
+pub(crate) fn mangle_body(argument: &word_hir::StaticArg, definition: u64) -> String {
+    format!("__closure_{:016x}", fingerprint(&(argument, definition)))
+}
+
+pub(crate) fn mangle_static(
+    base: &str,
+    args: &[Type],
+    callbacks: &crate::closure::Specialization,
+) -> String {
+    let key = word_hir::InstanceKey {
+        definition: base.to_owned(),
+        concrete_type_args: args.to_vec(),
+        ordered_static_args: callbacks
+            .iter()
+            .map(|(_, callback)| callback.argument.clone())
+            .collect(),
+    };
+    format!("{base}__g_{:016x}", fingerprint(&(key, callbacks)))
+}

@@ -755,3 +755,58 @@ fn main() -> i64
     let err_state = ResolvedWorkspace::load(td_bad.path()).unwrap_err();
     assert_eq!(err_state.code, PkgErrorCode::UnresolvedSymbol);
 }
+
+#[test]
+fn closure_resolution_preserves_local_calls_and_package_dependencies() {
+    let td = TempDir::new("closure_dependencies");
+    crate::test_support::two_crate_ws(
+        &td,
+        r#"
+        pub struct Point { value: i64 }
+        pub const MASK: i64 = 7;
+        pub fn read(p: Point) -> i64 {ret p.value}
+        pub fn apply<F: Fn(Point) -> i64>(f: F) -> i64 {ret f(Point { value: 5 })}
+        "#,
+        r#"
+        fn f(v: i64) -> i64 {ret v}
+        fn main() -> i64 {
+            let f = |v: i64| v & dep::MASK;
+            let m = f(4);
+            ret dep::apply(|p: dep::Point| { ret dep::read(p) & m })
+        }
+        "#,
+    );
+    let workspace = ResolvedWorkspace::load(td.path()).unwrap();
+    let mut linked = workspace.linked_program("app", "linux-x64").unwrap();
+    eliminate_dead_code(&mut linked, &["main"]);
+    let names = crate::test_support::fn_names(&linked);
+    assert!(
+        names.contains(&"dep__apply") && names.contains(&"dep__read"),
+        "{names:?}"
+    );
+    assert_eq!(names.len(), 3);
+    assert_eq!(linked.consts[0].name, "dep__MASK");
+    let plans = word_hir::plan_closures(&linked).unwrap();
+    let callback = plans.closures.values().last().unwrap();
+    assert_eq!(
+        callback.signature.inputs[0].ty,
+        Type::Struct("dep__Point".into())
+    );
+    assert_eq!(callback.captures.len(), 1);
+    assert_eq!(callback.captures[0].name, "m");
+    assert_eq!(plans.applies.len(), 1);
+}
+
+#[test]
+fn private_types_in_public_callable_signatures_are_rejected() {
+    for bound in ["Fn(Hidden) -> i64", "Fn(i64) -> Hidden"] {
+        let td = TempDir::new("closure_private_type");
+        crate::test_support::two_crate_ws(
+            &td,
+            &format!("struct Hidden {{v: i64}} pub fn apply<F: {bound}>(f: F) -> i64 {{ret 0}}"),
+            "fn main() -> i64 {ret 0}",
+        );
+        let err = ResolvedWorkspace::load(td.path()).unwrap_err();
+        assert_eq!(err.code, PkgErrorCode::PrivateInPublic, "{err:?}");
+    }
+}

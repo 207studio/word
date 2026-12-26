@@ -55,7 +55,7 @@ impl<'a> ControlDesugar<'a> {
                 let plan = self.expansion(span)?;
                 let arms = self.build_try_arms(plan, true);
                 let tmp = self.fresh("try");
-                self.var_tys.insert(tmp.clone(), plan.payload_ty.clone());
+                super::bind_ty(&mut self.var_tys, &tmp, Some(plan.payload_ty.clone()));
                 out.push(Stmt {
                     kind: StmtKind::LetMatch {
                         name: tmp.clone(),

@@ -16,7 +16,10 @@ impl<'a> ControlDesugar<'a> {
         span: Span,
         out: &mut Vec<Stmt>,
     ) -> Result<Expr, String> {
-        let last_ctrl = args.iter().rposition(expr_has_control);
+        let last_ctrl = args
+            .iter()
+            .rposition(expr_has_control)
+            .max(super::control_exprs::snapshot_boundary(&callee, &args));
         let mut new_args = Vec::with_capacity(args.len());
         let sig = self.places.types.fn_sigs.get(&callee);
         let mut remaining = args.into_iter();

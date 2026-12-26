@@ -56,6 +56,14 @@ impl Locals {
         self.list.get(id.0 as usize)
     }
 
+    pub(super) fn next_id(&self) -> LocalId {
+        LocalId(self.list.len() as u32)
+    }
+
+    pub(super) fn get(&self, id: LocalId) -> &HirLocal {
+        &self.list[id.0 as usize]
+    }
+
     pub(crate) fn mark(&self) -> usize {
         self.stack.len()
     }

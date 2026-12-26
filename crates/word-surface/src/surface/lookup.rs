@@ -13,14 +13,14 @@ impl SurfaceResolver {
         &self,
         tp_name: &str,
         method: &str,
-        bounds: &HashMap<String, Vec<TypeBound>>,
+        bounds: &HashMap<String, Vec<Bound>>,
         span: Span,
     ) -> Result<Option<BoundMethod<'_>>, String> {
         let Some(bs) = bounds.get(tp_name) else {
             return Ok(None);
         };
         let mut found: Vec<BoundMethod<'_>> = Vec::new();
-        for b in bs {
+        for b in bs.iter().filter_map(Bound::interface) {
             if b.iface == "Copy" {
                 continue;
             }
@@ -435,7 +435,7 @@ impl SurfaceResolver {
 
     pub(super) fn bind_arm(
         &self,
-        env: &mut HashMap<String, Type>,
+        env: &mut super::LocalTypes,
         arm: &MatchArm,
         scr_ty: Option<&Type>,
     ) {

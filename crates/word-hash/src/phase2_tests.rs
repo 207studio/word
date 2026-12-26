@@ -823,3 +823,44 @@ fn exit_checks_invalidate_old_proofs_without_changing_plain_loop_abi() {
         "dfacb1cd127e7b66d2e07f01612257c3f55ce8c6afbdd6870b089df0251aa8e5"
     );
 }
+
+#[test]
+fn closure_contracts_include_ownership_ranges_kind_and_effects() {
+    let digest = |bound: &str| {
+        let p = parse(&format!("fn apply<F: {bound}>(f: F) -> i64 {{ ret f(1) }}"));
+        contract_hash(&p.functions[0])
+    };
+    let original = digest("Fn(i64{0..10}) -> i64 eff { io, mem }");
+    assert_eq!(original, digest("Fn(i64{0..10}) -> i64 eff { mem, io }"));
+    for different in [
+        "FnMut(i64{0..10}) -> i64 eff { io, mem }",
+        "Fn(view i64{0..10}) -> i64 eff { io, mem }",
+        "Fn(i64{0..=10}) -> i64 eff { io, mem }",
+        "Fn(i64{0..10}) -> i64{0..10} eff { io, mem }",
+        "Fn(i64{0..10}) -> i64 eff { io }",
+    ] {
+        assert_ne!(original, digest(different));
+    }
+}
+
+#[test]
+fn closure_hashes_are_lexical_and_span_independent() {
+    let digest = |body: &str| {
+        let p = parse(&format!(
+            "fn id(a: i64) -> i64 {{ret a}} fn main(a: i64, b: i64) -> i64 {{ {body} }}"
+        ));
+        assert_eq!(collect_fn_callees(&p.functions[1]), ["id"]);
+        proof_unit_hash(&p.functions[1], &p)
+    };
+    let original = digest("let f = |x: i64| id(x & a); ret f(1)");
+    assert_eq!(original, digest("\nlet g = |y: i64| id(y & a); ret g(1)"));
+    assert_ne!(original, digest("let f = |x: i64| id(x & b); ret f(1)"));
+    assert_ne!(
+        original,
+        digest("let f = move |x: i64| id(x & a); ret f(1)")
+    );
+    assert_ne!(
+        original,
+        digest("let f = |x: i64| {ret id(x & a)}; ret f(1)")
+    );
+}

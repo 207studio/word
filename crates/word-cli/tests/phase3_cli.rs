@@ -116,6 +116,222 @@ fn fake_std(t: &Temp) {
 }
 
 #[test]
+fn closure_inference_identifies_the_imported_parameter_before_any_application() {
+    let t = Temp::new("closure_infer");
+    t.write(
+        "main.word",
+        "import \"lib.word\";\nfn main() -> i64 { ret test(); }\n",
+    );
+    for argument in ["3", "true"] {
+        t.write(
+            "lib.word",
+            &format!(
+                "fn test() -> i64 {{\n    let f = |x| x;\n    f({argument});\n    ret 0;\n}}\n"
+            ),
+        );
+        wordc(
+            &t.0,
+            &["verify", "main.word", "--format=agent", "--no-cache"],
+        )
+        .assert(1)
+        .has(r#""code": "E_CLOSURE_INFER""#)
+        .has("lib.word")
+        .has(r#""line": 2, "col": 14"#);
+    }
+}
+
+#[test]
+fn closure_return_and_try_keep_the_inner_owner_across_formatting() {
+    let t = Temp::new("closure_inner_exit");
+    t.write(
+        "main.word",
+        r#"
+enum Option<T> { None, Some(T) }
+fn find(x: i64) -> Option<i64> {
+    if x == 0 { ret .None; }
+    ret .Some(x);
+}
+fn main() -> i64 eff { io } {
+    let mask = 3;
+    let f = |x: i64| -> Option<i64> {
+        let found = find(x)?;
+        ret .Some(found & mask);
+    };
+    mask = 0;
+    match f(0) { .Some(v) => { ret 1; }, .None => { io.println(10); }, }
+    match f(6) { .Some(v) => { io.println(v); }, .None => { ret 2; }, }
+    io.println(mask);
+    ret 0;
+}
+"#,
+    );
+    for format in [false, true] {
+        if format {
+            wordc(&t.0, &["fmt", "main.word"]).assert(0);
+            wordc(&t.0, &["fmt", "--check", "main.word"]).assert(0);
+        }
+        let result = wordc(&t.0, &["run", "main.word", "--interp", "--no-cache"]);
+        result.assert(0);
+        assert_eq!(result.out.lines().collect::<Vec<_>>(), ["10", "2", "0"]);
+    }
+}
+
+#[test]
+fn callback_dependencies_are_resolved_before_method_and_variant_lookup() {
+    let t = Temp::new("closure_dependencies");
+    t.write(
+        "main.word",
+        r#"
+enum Answer { Yes, No }
+fn chain<T, F: Fn(T) -> bool, G: Fn() -> T>(f: F, g: G) -> bool { ret f(g()); }
+fn apply<F: Fn(i64) -> i64>(v: i64, f: F) -> i64 { ret f(v); }
+fn run(move: i64, mask: i64, bytes: Slice<u8>) -> i64 {
+    let outer = || {
+        let inner = || { ret Answer::Yes };
+        ret match inner() { .Yes => true, .No => false }
+    };
+    if !outer() { ret 1; }
+    if !chain(|x| x.is_empty(), || bytes) { ret 2; }
+    ret apply(move | mask, |x| x);
+}
+fn main() -> i64 {
+    let bytes: [u8; 1] = [0];
+    ret run(40, 2, slice.from_array(bytes, 0, 0));
+}
+"#,
+    );
+    wordc(&t.0, &["run", "--interp", "main.word", "--no-cache"]).assert(42);
+}
+
+#[test]
+fn nested_fn_once_drops_the_owner_at_the_uninvoked_callback_exit() {
+    let t = Temp::new("closure_drop");
+    t.write(
+        "main.word",
+        r#"
+struct Tag { n: i64 }
+drop Tag(self) eff { io } { io.println(self.n); }
+fn read(view t: Tag) -> i64 { ret t.n; }
+fn maybe<G: FnOnce() -> i64 eff { io }>(g: G, run: bool) -> i64 eff { io } {
+    if run { ret g(); }
+    ret 0;
+}
+fn relay<F: FnOnce() -> i64 eff { io }>(f: F, run: bool) -> i64 eff { io } {
+    let v = maybe(move || f(), run);
+    io.println(9);
+    ret v;
+}
+fn main() -> i64 eff { io } {
+    let a = Tag { n: 7 };
+    let b = Tag { n: 8 };
+    let x = relay(move || read(a), false);
+    let y = relay(move || read(b), true);
+    ret x ^ y;
+}
+"#,
+    );
+    let output = wordc(
+        &t.0,
+        &["run", "--interp", "--leak-check", "main.word", "--no-cache"],
+    );
+    output.assert(8).has("live_heap_blocks=0");
+    assert_eq!(output.out.lines().collect::<Vec<_>>(), ["7", "9", "8", "9"]);
+}
+
+#[test]
+fn inline_callback_snapshots_before_a_mutating_sibling_argument() {
+    let t = Temp::new("closure_order");
+    t.write(
+        "main.word",
+        "fn reset(inout n: i64) -> i64 { n = 0; ret 63; }\n\
+         fn apply<F: Fn(i64) -> i64>(f: F, n: i64) -> i64 { ret f(n); }\n\
+         fn main() -> i64 { let n = 42; ret apply(|v| v & n, reset(n)); }\n",
+    );
+    wordc(&t.0, &["run", "--interp", "main.word", "--no-cache"]).assert(42);
+}
+
+#[test]
+fn imported_callable_template_links_its_private_callback_without_exporting_it() {
+    let t = Temp::new("closure_link");
+    t.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    t.crate_files(
+        "",
+        "dep",
+        "kind = \"lib\"\nallowed_effects = []\n",
+        "pub fn apply<F: Fn(i64) -> i64>(callback: F, n: i64) -> i64 { ret callback(n); }\n",
+    );
+    t.crate_files(
+        "",
+        "app",
+        "kind = \"bin\"\nentry = \"src/lib.word\"\nallowed_effects = []\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "use dep::apply;\nfn helper(x: i64) -> i64 { ret x ^ 1; }\n\
+         fn main() -> i64 { let mask = 63; ret apply(|v| helper(v & mask), 43); }\n",
+    );
+    wordc(
+        &t.0,
+        &["ws", "verify", ".", "--target=wasm32", "--no-cache"],
+    )
+    .assert(0);
+    wordc(&t.0, &["ws", "audit", ".", "--target=wasm32"]).assert(0);
+    wordc(
+        &t.0,
+        &[
+            "ws",
+            "build",
+            ".",
+            "--target=wasm32",
+            "--release",
+            "--no-cache",
+            "-o",
+            "app.wasm",
+        ],
+    )
+    .assert(0);
+    let probe = Command::new("node")
+        .current_dir(&t.0)
+        .args([
+            "-e",
+            r#"
+const moduleBytes = require('fs').readFileSync('app.wasm')
+const wasm = new WebAssembly.Module(moduleBytes)
+const functions = WebAssembly.Module.exports(wasm).filter(item => item.kind === 'function')
+if (functions.length !== 1 || functions[0].name !== 'main') throw Error(JSON.stringify(functions))
+if (new WebAssembly.Instance(wasm).exports.main() !== 42n) throw Error('unexpected callback result')
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{probe:?}");
+}
+
+#[test]
+fn callback_ranges_apply_to_the_body_and_each_call_even_with_a_warm_cache() {
+    let t = Temp::new("closure_ranges");
+    let source = |input: &str, value: i64, body: &str| {
+        format!(
+            "fn apply<F: Fn(i64{input}) -> i64{{1..=100}}>(f: F) -> i64 {{ ret f({value}); }}\n\
+         fn main() -> i64 {{ ret apply({body}); }}\n"
+        )
+    };
+    let verify = |text: String| {
+        t.write("main.word", &text);
+        wordc(&t.0, &["verify", "main.word", "--format=agent"])
+    };
+    verify(source("{0..100}", 99, "|x| x + 1")).assert(0);
+    verify(source("{0..100}", 99, "|x| x + 1")).assert(0);
+    for rejected in [
+        source("{0..100}", 100, "|x| x + 1"),
+        source("{0..100}", 99, "|x| x"),
+        source("{0..100}", 99, "|x: i64{1..100}| x + 1"),
+        source("", 99, "|x| x + 1"),
+    ] {
+        let outcome = verify(rejected);
+        outcome.assert(1);
+        assert!(!outcome.out.contains("E_PARSE"), "{}", outcome.out);
+    }
+}
+
+#[test]
 fn distinguishes_weak_contracts_from_direct_input_counterexamples() {
     let t = Temp::new("causes");
     t.write("callee.word",

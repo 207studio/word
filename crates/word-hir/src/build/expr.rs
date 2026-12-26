@@ -25,6 +25,10 @@ fn is_contextual_variant(e: &Expr) -> bool {
 impl Builder<'_, '_> {
     pub(crate) fn expr(&mut self, e: &Expr, want: Option<&HirTy>) -> HirExpr {
         let (kind, ty) = match &e.kind {
+            ExprKind::Closure(c) if self.planning.is_some() => {
+                return self.closure_value(c, None, None).0;
+            }
+            ExprKind::Closure(_) => (HirExprKind::Opaque, typeck::unknown("static closure")),
             ExprKind::Int(n) => (HirExprKind::Int(*n), typeck::int_literal(*n, want)),
             ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
                 self.error(

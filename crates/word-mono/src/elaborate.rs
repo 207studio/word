@@ -7,13 +7,21 @@ use word_ast::{
 use crate::mono::Mono;
 
 pub fn elaborate_program(program: &Program) -> Result<Program, String> {
+    elaborate_program_with(program, word_hir::plan_closures)
+}
+
+pub fn elaborate_program_with(
+    program: &Program,
+    plan: impl FnOnce(&Program) -> Result<word_hir::Elaboration, String>,
+) -> Result<Program, String> {
     let mut resolved = program.clone();
     word_surface::resolve_names_and_defaults(&mut resolved)?;
     if !resolved.has_generics() {
         return expand_identity(resolved);
     }
+    let plans = plan(&resolved)?;
     let builtins = builtin_os_result_enums();
-    let (mut concrete, origins) = Mono::new(&resolved, &builtins).run()?;
+    let (mut concrete, origins) = Mono::new(&resolved, &builtins, plans).run()?;
     if word_surface::program_has_control_exprs(&concrete) {
         let expansions = expansions(&resolved, &concrete, &origins)?;
         expand(&mut concrete, expansions)?;

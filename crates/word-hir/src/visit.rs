@@ -7,10 +7,22 @@ pub(crate) enum Node<'a> {
 }
 
 pub(crate) fn walk<'a>(roots: impl IntoIterator<Item = Node<'a>>, mut visit: impl FnMut(Node<'a>)) {
+    walk_pruned(roots, |node| {
+        visit(node);
+        true
+    });
+}
+
+pub(crate) fn walk_pruned<'a>(
+    roots: impl IntoIterator<Item = Node<'a>>,
+    mut visit: impl FnMut(Node<'a>) -> bool,
+) {
     let mut pending: Vec<Node<'a>> = roots.into_iter().collect();
     pending.reverse();
     while let Some(node) = pending.pop() {
-        visit(node);
+        if !visit(node) {
+            continue;
+        }
         let start = pending.len();
         match node {
             Node::Expr(e) => expr_children(e, &mut pending),

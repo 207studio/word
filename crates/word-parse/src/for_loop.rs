@@ -92,6 +92,7 @@ fn when(cond: Expr, then_body: Vec<Stmt>, span: Span) -> Stmt {
 
 fn push_operands<'a>(e: &'a Expr, out: &mut Vec<Node<'a>>) {
     match &e.kind {
+        ExprKind::Closure(_) => {}
         ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
             out.extend([Node::Expr(l), Node::Expr(r)])
         }
@@ -226,6 +227,10 @@ fn height(body: &[Stmt]) -> usize {
 
 fn push_operands_mut<'a>(e: &'a mut Expr, out: &mut Vec<NodeMut<'a>>) {
     match &mut e.kind {
+        ExprKind::Closure(closure) => match &mut closure.body {
+            ClosureBody::Expr(body) => out.push(NodeMut::Expr(body)),
+            ClosureBody::Block(body) => out.push(NodeMut::Block(body)),
+        },
         ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
             out.extend([NodeMut::Expr(l), NodeMut::Expr(r)])
         }
@@ -290,6 +295,13 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                     .is_some_and(|r| r.subject == Subject::AliasParam)
                 {
                     continue;
+                }
+                if matches!(&e.kind, ExprKind::Closure(c) if c.params.iter().any(|p| p.name == name))
+                {
+                    continue;
+                }
+                if let ExprKind::Call { callee, .. } = &mut e.kind {
+                    retarget(callee, name, to);
                 }
                 if matches!(&e.kind, ExprKind::Var(v) if v == name) {
                     e.kind = to.kind.clone();

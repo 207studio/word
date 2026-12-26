@@ -67,6 +67,21 @@ fn collect_ident_names_arms(arms: &[MatchArm], out: &mut HashSet<String>) {
 
 pub(super) fn collect_ident_names_expr(e: &Expr, out: &mut HashSet<String>) {
     match &e.kind {
+        ExprKind::Closure(closure) => {
+            for param in &closure.params {
+                out.insert(param.name.clone());
+                if let Some(ty) = &param.ty {
+                    collect_ident_names_type(ty, out);
+                }
+            }
+            if let Some(result) = &closure.result_hint {
+                collect_ident_names_type(&result.ty, out);
+            }
+            match &closure.body {
+                ClosureBody::Expr(body) => collect_ident_names_expr(body, out),
+                ClosureBody::Block(body) => collect_ident_names_stmts(body, out),
+            }
+        }
         ExprKind::Var(n) => {
             out.insert(n.clone());
         }
@@ -254,17 +269,22 @@ fn collect_ident_names_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
     }
 }
 
-fn collect_ident_names_bounds(bounds: &[(String, Vec<TypeBound>)], out: &mut HashSet<String>) {
+fn collect_ident_names_bounds(bounds: &[(String, Vec<Bound>)], out: &mut HashSet<String>) {
     for (param, list) in bounds {
         out.insert(param.clone());
-        for TypeBound {
-            iface,
-            args,
-            span: _,
-        } in list
-        {
-            out.insert(iface.clone());
-            collect_ident_names_types(args, out);
+        for bound in list {
+            match bound {
+                Bound::Interface(b) => {
+                    out.insert(b.iface.clone());
+                    collect_ident_names_types(&b.args, out);
+                }
+                Bound::Callable(b) => {
+                    for param in &b.inputs {
+                        collect_ident_names_type(&param.ty, out);
+                    }
+                    collect_ident_names_type(&b.result.ty, out);
+                }
+            }
         }
     }
 }

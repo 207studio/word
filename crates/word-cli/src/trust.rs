@@ -190,6 +190,10 @@ fn stmts_trap(stmts: &[Stmt]) -> bool {
 
 fn expr_traps(expr: &Expr) -> bool {
     match &expr.kind {
+        ExprKind::Closure(closure) => match &closure.body {
+            ast::ClosureBody::Expr(body) => expr_traps(body),
+            ast::ClosureBody::Block(body) => stmts_trap(body),
+        },
         ExprKind::Int(_)
         | ExprKind::SpecInt(_)
         | ExprKind::RefSubject(_)

@@ -661,12 +661,14 @@ impl<'a> DceState<'a> {
                     if let Some((iname, _)) = rest.rsplit_once("::") {
                         self.mark_iface(iname);
                     }
-                } else if !is_builtin_callee(callee) {
+                } else if !locals.contains(callee) && !is_builtin_callee(callee) {
                     self.mark_fn(callee);
                 }
                 if callee == "thread.spawn" {
                     if let Some(ExprKind::Var(spawned)) = args.first().map(|a| &a.kind) {
-                        self.mark_fn(spawned);
+                        if !locals.contains(spawned) {
+                            self.mark_fn(spawned);
+                        }
                     }
                 }
                 for a in args {
@@ -742,6 +744,22 @@ impl<'a> DceState<'a> {
                     }
                 }
             }
+            ExprKind::Closure(c) => {
+                let mut inner = locals.clone();
+                for p in &c.params {
+                    if let Some(ty) = &p.ty {
+                        self.visit_type(ty);
+                    }
+                    inner.insert(p.name.clone());
+                }
+                if let Some(result) = &c.result_hint {
+                    self.visit_type(&result.ty);
+                }
+                match &c.body {
+                    ClosureBody::Expr(e) => self.visit_expr(e, &inner),
+                    ClosureBody::Block(body) => self.visit_stmts(body, &mut inner),
+                }
+            }
             ExprKind::Try(x) => self.visit_expr(x, locals),
             ExprKind::IfExpr {
                 cond,
@@ -787,16 +805,7 @@ impl<'a> DceState<'a> {
             for &idx in indices {
                 let f = &prog.functions[idx];
                 self.current_crate = f.crate_name.clone();
-                for (_, bs) in &f.type_bounds {
-                    for b in bs {
-                        if b.iface != "Copy" {
-                            self.mark_iface(&b.iface);
-                        }
-                        for a in &b.args {
-                            self.visit_type(a);
-                        }
-                    }
-                }
+                self.visit_bounds(&f.type_bounds);
                 let mut locals = BTreeSet::new();
                 for p in &f.params {
                     self.visit_type(&p.ty);
@@ -864,22 +873,36 @@ impl<'a> DceState<'a> {
         }
     }
 
+    fn visit_bounds(&mut self, bounds: &[(String, Vec<Bound>)]) {
+        for (_, list) in bounds {
+            for bound in list {
+                match bound {
+                    Bound::Interface(b) => {
+                        if b.iface != "Copy" {
+                            self.mark_iface(&b.iface);
+                        }
+                        for ty in &b.args {
+                            self.visit_type(ty);
+                        }
+                    }
+                    Bound::Callable(sig) => {
+                        for input in &sig.inputs {
+                            self.visit_type(&input.ty);
+                        }
+                        self.visit_type(&sig.result.ty);
+                    }
+                }
+            }
+        }
+    }
+
     fn visit_impl(&mut self, imp: &IfaceImplDecl) {
         self.current_crate = imp.crate_name.clone();
         self.visit_type(&imp.target_ty);
         for arg in &imp.iface_args {
             self.visit_type(arg);
         }
-        for (_, bounds) in &imp.type_bounds {
-            for bound in bounds {
-                if bound.iface != "Copy" {
-                    self.mark_iface(&bound.iface);
-                }
-                for arg in &bound.args {
-                    self.visit_type(arg);
-                }
-            }
-        }
+        self.visit_bounds(&imp.type_bounds);
         for (_, method) in &imp.method_fns {
             self.mark_fn(method);
         }

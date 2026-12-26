@@ -4,7 +4,9 @@ mod complete;
 pub mod const_eval;
 mod flow;
 pub mod hir;
+pub mod identity;
 pub mod ids;
+pub use identity::*;
 mod index;
 mod intrinsics;
 pub mod memory;
@@ -17,7 +19,7 @@ mod typeck;
 mod types;
 mod visit;
 
-pub use build::{build_hir, plan_tries, TryPlans};
+pub use build::{build_hir, plan_closures, plan_tries, TryPlans};
 pub use complete::{HirCompleteness, HirIssue, HirIssueKind};
 pub use const_eval::{eval_program_consts, ConstTable, ConstVal};
 pub use hir::{

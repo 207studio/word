@@ -70,7 +70,9 @@
 
 검증기와 IR 변환기는 Typed HIR(`word_hir::build_hir`)을 정의, 호출 대상, 타입, 함수 요약의 단일 기준으로 사용한다. 일반 단일 파일 경로에서는 `word-cli`가 검증에 사용한 HIR을 `word-ir-lower`에 전달한다. [CI](.github/workflows/ci.yml)는 시드 2026으로 생성한 쿼리 1,000개를 Z3와 교차 검증한다. 이 검사는 솔버의 건전성을 증명하지 않는다.
 
-[검증 예제](examples/verified_v1_showcase.word)는 입력 범위를 제한해 `i64` 오버플로를 막고 `x * x >= 0`과 좌표 범위에서 `0 <= y * w + x < w * h`를 증명한다. McCarthy 배열의 쓰기 후 읽기와 `inout` 사후 조건, XOR 상쇄, 비트 마스크 범위, IEEE-754 비교(`y < 0.5`이면 `y < 1.0`)도 다룬다. 비선형 산술과 부동소수점 추론은 일부 형태만 지원하며 증명할 수 없는 의무는 거부하거나 미확인으로 처리한다. 클로저, `async`, `dyn` 동적 디스패치는 지원하지 않는다.
+[검증 예제](examples/verified_v1_showcase.word)는 입력 범위를 제한해 `i64` 오버플로를 막고 `x * x >= 0`과 좌표 범위에서 `0 <= y * w + x < w * h`를 증명한다. McCarthy 배열의 쓰기 후 읽기와 `inout` 사후 조건, XOR 상쇄, 비트 마스크 범위, IEEE-754 비교(`y < 0.5`이면 `y < 1.0`)도 다룬다. 비선형 산술과 부동소수점 추론은 일부 형태만 지원하며 증명할 수 없는 의무는 거부하거나 미확인으로 처리한다. `async`와 `dyn` 동적 디스패치는 지원하지 않는다.
+
+[정적 클로저](README.md#static-closures)는 지역에서 호출하거나 `Fn`, `FnMut`, `FnOnce` 제약을 둔 매개변수로 전달한다. 컴파일러는 지역 변수와 필드의 선언 순서에 따라 캡처를 일반 인자로 펼치고 비공개 함수를 직접 호출한다. 호출 전에 대여와 소비 여부를 검사하며, 구체화된 본문에도 일반 함수와 같은 범위·효과·종료 검사를 적용한다. [Stage 5 비용 검사](bench/word3/README.md#stage-5-checks)는 여섯 가지 환경을 같은 인자를 명시한 수기 함수와 비교한다.
 
 릴리스 최적화에는 mem2reg와 인라이닝이 포함되며 네이티브 코드 생성에는 선형 스캔 레지스터 할당기(linear scan register allocator)를 사용한다. [Phase 4 벤치마크](bench/BENCHMARK_PHASE4.md)에서 Apple M4의 WORD 릴리스 실행 시간 중앙값을 Apple clang `-O2`의 중앙값으로 나눈 비율은 `sum` 1.03x, `bsearch` 1.10x, `collections` 1.89x였다. 각 변형을 5회 측정했으며 1보다 크면 WORD의 실행 시간이 더 길다.
 

@@ -886,7 +886,8 @@ fn collect_expr_direct_calls_and_effects(
         } => {
             collect_expr_direct_calls_and_effects(p, ctx, callees, intrinsic_effs);
         }
-        ExprKind::Int(_)
+        ExprKind::Closure(_)
+        | ExprKind::Int(_)
         | ExprKind::RefSubject(_)
         | ExprKind::SpecInt(_)
         | ExprKind::Float(_)
@@ -901,6 +902,18 @@ fn collect_expr_direct_calls_and_effects(
         | ExprKind::IfExpr { .. }
         | ExprKind::MatchExpr { .. } => {}
     }
+}
+
+pub fn callable_bound<'a>(f: &'a FnDecl, ty: &Type) -> Option<&'a CallableBound> {
+    let Type::TypeParam(param) = ty else {
+        return None;
+    };
+    f.type_bounds
+        .iter()
+        .find(|(name, _)| name == param)?
+        .1
+        .iter()
+        .find_map(Bound::callable)
 }
 
 const IFACE_CALL: &str = "__iface::";
@@ -1115,6 +1128,15 @@ fn effects_of<'p>(
         }
         let mut resolved: BTreeSet<(String, bool)> = BTreeSet::new();
         for c in raw_callees {
+            if let Some(bound) = f
+                .params
+                .iter()
+                .find(|p| p.name == c)
+                .and_then(|p| callable_bound(f, &p.ty))
+            {
+                effs.extend(bound.allowed_effects.iter().cloned());
+                continue;
+            }
             let same_crate = format!("{}::{}", f.crate_name, c);
             if !f.crate_name.is_empty()
                 && !c.contains("::")

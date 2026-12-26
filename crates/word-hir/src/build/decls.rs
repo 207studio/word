@@ -201,6 +201,9 @@ impl<'p> Env<'p> {
                 span: f.span,
             };
             let sig = Sig {
+                source_params: &f.params,
+                effects: &f.effects,
+                decl: Some(f),
                 type_params: f.type_params.clone(),
                 params: f
                     .params
@@ -237,6 +240,9 @@ impl<'p> Env<'p> {
             let ret_ty = b.ty(&f.ret_ty, f.span);
             errors.append(&mut b.errors);
             let sig = Sig {
+                source_params: &f.params,
+                effects: &f.effects,
+                decl: None,
                 type_params: Vec::new(),
                 params: params.iter().map(|p| p.ty.clone()).collect(),
                 ret: ret_ty.clone(),

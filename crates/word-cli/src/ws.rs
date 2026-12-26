@@ -2409,13 +2409,14 @@ fn cmd_ws_audit(args: &[String]) {
     let report = match audit::report(&ws, &budgets) {
         Ok(report) => report,
         Err(e) => {
+            let (code, _) = pipeline::mono_code_and_hint(&e);
             if agent_fmt {
                 println!(
-                    "{{\"command\": \"ws audit\", \"ok\": false, \"diagnostics\": [{{\"code\": \"E_MONO\", \"message\": {}}}]}}",
+                    "{{\"command\": \"ws audit\", \"ok\": false, \"diagnostics\": [{{\"code\": \"{code}\", \"message\": {}}}]}}",
                     json_str(&e)
                 );
             } else {
-                eprintln!("[E_MONO] {}", e);
+                eprintln!("[{code}] {e}");
             }
             process::exit(2);
         }

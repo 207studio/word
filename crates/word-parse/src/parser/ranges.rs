@@ -201,7 +201,7 @@ impl Parser {
     }
 }
 
-fn literal_value(expr: &Expr) -> Option<i128> {
+pub(super) fn literal_value(expr: &Expr) -> Option<i128> {
     match expr.kind {
         ExprKind::Int(n) => Some(i128::from(n)),
         ExprKind::SpecInt(BoundLit(n)) => Some(n),

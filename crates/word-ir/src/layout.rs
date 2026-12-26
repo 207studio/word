@@ -374,12 +374,13 @@ fn validate_expr(expr: &Expr) -> Result<(), String> {
             "codegen: unexpanded Try (`?`) at line {}:{}",
             expr.span.line, expr.span.col
         )),
-        ExprKind::MethodCall { .. } | ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. } => {
-            Err(format!(
-                "codegen: unresolved surface expression at line {}:{}",
-                expr.span.line, expr.span.col
-            ))
-        }
+        ExprKind::Closure(_)
+        | ExprKind::MethodCall { .. }
+        | ExprKind::IfExpr { .. }
+        | ExprKind::MatchExpr { .. } => Err(format!(
+            "codegen: unresolved surface expression at line {}:{}",
+            expr.span.line, expr.span.col
+        )),
         ExprKind::ArrayRepeatConst(_, name) => Err(format!(
             "codegen: unresolved ArrayRepeatConst length constant '{}'",
             name

@@ -8,7 +8,46 @@ use super::{
 };
 
 impl SurfaceResolver {
-    pub(super) fn infer_expr_ty(&self, expr: &Expr, env: &HashMap<String, Type>) -> Option<Type> {
+    pub(super) fn bind_initializer(
+        &self,
+        env: &mut super::LocalTypes,
+        name: &str,
+        value: &Expr,
+        ty: Option<Type>,
+    ) {
+        let ExprKind::Closure(closure) = &value.kind else {
+            bind_ty(env, name, ty);
+            return;
+        };
+        let result = self.closure_result(closure, env, std::iter::empty());
+        let inputs = closure.params.iter().map(|p| p.ty.clone()).collect();
+        env.insert(name.into(), super::LocalType::Callback { inputs, result });
+    }
+
+    pub(super) fn closure_result(
+        &self,
+        closure: &ClosureExpr,
+        env: &super::LocalTypes,
+        mut inputs: impl Iterator<Item = Option<Type>>,
+    ) -> Option<Type> {
+        closure
+            .result_hint
+            .as_ref()
+            .map(|r| r.ty.clone())
+            .or_else(|| {
+                let mut inner = env.clone();
+                for param in &closure.params {
+                    let expected = inputs.next().flatten();
+                    bind_ty(&mut inner, &param.name, param.ty.clone().or(expected));
+                }
+                match &closure.body {
+                    ClosureBody::Expr(body) => self.infer_expr_ty(body, &inner),
+                    ClosureBody::Block(body) => self.infer_block_result(body, &inner, true),
+                }
+            })
+    }
+
+    pub(super) fn infer_expr_ty(&self, expr: &Expr, env: &super::LocalTypes) -> Option<Type> {
         match &expr.kind {
             ExprKind::Int(_) => Some(Type::I64),
             ExprKind::Float(_) => Some(Type::F64),
@@ -186,6 +225,12 @@ impl SurfaceResolver {
                 args,
                 type_args,
             } => {
+                if let Some(local) = env.get(callee) {
+                    return match local {
+                        super::LocalType::Callback { result, .. } => result.clone(),
+                        super::LocalType::Value(_) => None,
+                    };
+                }
                 if callee == "slice.from_str" {
                     return Some(Type::Slice(Box::new(Type::U8)));
                 }
@@ -270,7 +315,7 @@ impl SurfaceResolver {
         &self,
         scr_ty: Option<&Type>,
         arms: &[MatchArm],
-        env: &HashMap<String, Type>,
+        env: &super::LocalTypes,
     ) -> Option<Type> {
         arms.iter().find_map(|arm| {
             let mut arm_env = env.clone();
@@ -279,17 +324,28 @@ impl SurfaceResolver {
         })
     }
 
-    fn infer_block_tail_ty(&self, body: &[Stmt], env: &HashMap<String, Type>) -> Option<Type> {
+    fn infer_block_tail_ty(&self, body: &[Stmt], env: &super::LocalTypes) -> Option<Type> {
+        self.infer_block_result(body, env, false)
+    }
+
+    fn infer_block_result(
+        &self,
+        body: &[Stmt],
+        env: &super::LocalTypes,
+        closure: bool,
+    ) -> Option<Type> {
         let mut local_env = env.clone();
         let len = body.len();
         for (idx, stmt) in body.iter().enumerate() {
             if idx + 1 == len {
-                if let StmtKind::Expr(e) = &stmt.kind {
-                    return self
-                        .infer_expr_ty(e, &local_env)
-                        .filter(|ty| *ty != Type::Infer);
-                }
-                return None;
+                let e = match &stmt.kind {
+                    StmtKind::Expr(e) => e,
+                    StmtKind::Return(e) if closure => e,
+                    _ => return None,
+                };
+                return self
+                    .infer_expr_ty(e, &local_env)
+                    .filter(|ty| *ty != Type::Infer);
             }
             match &stmt.kind {
                 StmtKind::Let {
@@ -300,7 +356,7 @@ impl SurfaceResolver {
                     } else {
                         Some(ty.clone())
                     };
-                    bind_ty(&mut local_env, name, t);
+                    self.bind_initializer(&mut local_env, name, value, t);
                 }
                 StmtKind::LetMatch {
                     name,

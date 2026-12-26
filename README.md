@@ -4,7 +4,7 @@ WORD is a systems programming language and compiler (`wordc`) built for AI codin
 
 ## Verification Scope
 
-The verifier uses a built-in linear integer (QF_LIA) solver with checked `i128` arithmetic. It also handles selected nonlinear products, array reads after writes, bitwise identities and IEEE-754 comparisons. Unsupported obligations can fail verification or return unknown. The language does not support closures, async functions or `dyn` dispatch.
+The verifier uses a built-in linear integer (QF_LIA) solver with checked `i128` arithmetic. It also handles selected nonlinear products, array reads after writes, bitwise identities and IEEE-754 comparisons. Unsupported obligations can fail verification or return unknown. Async functions and `dyn` dispatch remain unsupported.
 
 Proven statically:
 
@@ -35,6 +35,30 @@ The diagnostic field `cause` distinguishes a replayed input witness (`real_count
 To cross-check the solver, build `smt_oracle` and `wordc` in the same directory and run `python3 tools/smt_z3_check.py --oracle /path/to/smt_oracle --queries 1000 --require-z3`. Linear queries exercise the solver directly. For nonlinear integer arithmetic, array reads after writes and bitwise operations, the driver also checks each generated WORD obligation with the verifier. The corpus covers selected identities and counterexamples in these theories.
 
 For an incomplete expression such as `let y = x +` followed by `ret 0`, the parser reports `E_PARSE` at the `ret` token. A postcondition such as `ens ret >= 0` can still refer to the result. Both `if` and `match` can produce values.
+
+### Static closures
+
+Pass a closure to a parameter with a callable bound, or bind it to a local and call it in the same scope.
+
+```word
+fn apply<F: Fn(i64) -> i64>(f: F, x: i64) -> i64 {
+    ret f(x)
+}
+
+fn main() -> i64 {
+    let mask = 63
+    let adjust = |x: i64| x ^ 1
+    ret apply(|v| adjust(v & mask), 43)
+}
+```
+
+Here `apply` supplies the type of `v`. A standalone local such as `adjust` needs enough information at its declaration. Use `||` for zero arguments and `|x: i64| -> i64 { ret x }` for an explicit result. Both `ret` and `?` return from the innermost closure.
+
+`Fn` permits repeated reads. `FnMut` permits sequential writes through an exclusive borrow. `FnOnce` permits at most one call. Copyable reads take a snapshot when the closure is created. Reading a non-copyable owner borrows it. Use `move` to transfer ownership into the closure. Unconsumed values are dropped when their owner leaves scope, even if the closure is never called.
+
+Callable bounds default to pure. Include permitted effects after the result, as in `FnOnce(i64) -> i64 eff { io }`. For `Fn(i64{0..100}) -> i64{1..=100}`, each call must prove its input range and the body can safely compute `|x| x + 1`. An unrestricted `i64` input needs an overflow proof or an explicit operation such as `wrapping_add(x, 1)`.
+
+The compiler specializes calls and passes captures as ordinary arguments. Closures cannot be returned, stored in containers or globals, sent to threads, or passed as FFI callbacks. See the [release IR and WASM comparisons](bench/word3/README.md#stage-5-checks).
 
 ### Propagating an early return
 

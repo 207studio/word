@@ -224,6 +224,17 @@ impl<'a> UnitCx<'_, 'a> {
                 );
                 ExprInfo::none()
             }
+            ExprKind::Closure(_) => {
+                self.emit_fn_diag(
+                    f,
+                    "E_CLOSURE_ESCAPE",
+                    &expr.span,
+                    "unlowered closure reached executable verification".into(),
+                    None,
+                    "monomorphize static closures before verification".into(),
+                );
+                ExprInfo::none()
+            }
             ExprKind::Try(_) | ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. } => {
                 self.emit_fn_diag(
                     f,

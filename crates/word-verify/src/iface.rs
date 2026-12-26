@@ -85,7 +85,7 @@ impl<'a> UnitCx<'_, 'a> {
         });
         for f in fn_bounds {
             for (tp, bs) in &f.type_bounds {
-                for b in bs {
+                for b in bs.iter().filter_map(Bound::interface) {
                     if b.iface != "Copy" && self.contracts().find_iface_decl(&b.iface).is_none() {
                         self.emit_diag(
                             "E_IFACE_UNKNOWN",
@@ -337,7 +337,7 @@ fn stmts_call_other_generic_or_container(stmts: &[Stmt], v: &UnitCx<'_, '_>) -> 
 
 fn expr_calls_generic_or_container(e: &Expr, v: &UnitCx<'_, '_>) -> bool {
     match &e.kind {
-        ExprKind::Try(_) => true,
+        ExprKind::Closure(_) | ExprKind::Try(_) => true,
         ExprKind::IfExpr {
             cond,
             then_body,

@@ -1,4 +1,5 @@
 mod call;
+mod closure;
 mod decls;
 mod env;
 mod expr;
@@ -7,9 +8,10 @@ mod scope;
 mod stmt;
 mod try_plan;
 
+pub use closure::plan_closures;
 pub use try_plan::{plan_tries, TryPlans};
 
-use word_ast::ast::{DropDecl, FnDecl, Program, Span, Type, TypeBound};
+use word_ast::ast::{Bound, DropDecl, FnDecl, Program, Span, Type};
 
 use crate::const_eval::eval_checked;
 use crate::hir::{HirDrop, HirError, HirExpr, HirFn, HirParam, HirProgram, HirVarRef, Subject};
@@ -33,7 +35,7 @@ pub(crate) struct Owner<'e> {
     pub crate_name: &'e str,
     pub function: &'e str,
     pub type_params: &'e [String],
-    pub bounds: &'e [(String, Vec<TypeBound>)],
+    pub bounds: &'e [(String, Vec<Bound>)],
 }
 
 pub(crate) struct Builder<'e, 'p> {
@@ -41,12 +43,13 @@ pub(crate) struct Builder<'e, 'p> {
     crate_name: &'e str,
     function: &'e str,
     type_params: &'e [String],
-    bounds: &'e [(String, Vec<TypeBound>)],
+    bounds: &'e [(String, Vec<Bound>)],
     ret_ty: HirTy,
     ret_visible: bool,
     def: DefId,
     subject: Option<PredicateSubject>,
     locals: Locals,
+    planning: Option<Box<closure::Planning<'e>>>,
     errors: Vec<HirError>,
     try_plans: Vec<crate::TryPlan>,
 }
@@ -64,6 +67,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             def: owner.def,
             subject: None,
             locals: Locals::default(),
+            planning: None,
             errors: Vec::new(),
             try_plans: Vec::new(),
         }

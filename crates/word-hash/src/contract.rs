@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use word_ast::ast::{DropDecl, ExternFnDecl, FnDecl, Param, Subject, TypeBound};
+use word_ast::ast::{Bound, DropDecl, ExternFnDecl, FnDecl, Param, Subject};
 
 use crate::canon::{hash_effects, hash_opt_str, hash_ownership, hash_strs, hash_type, hash_types};
 use crate::expr::{hash_expr, walk_refinement};
@@ -12,17 +12,45 @@ use crate::DOMAIN_ABI_V2;
 /// Computes the domain-separated SHA-256 contract-only Merkle hash of a function
 /// (visibility + crate + signature + req + ens + eff; excludes implementation body).
 /// Callers depend ONLY on the callee's contract hash, NOT its implementation body.
-pub(crate) fn hash_type_bounds(h: &mut DomainHasher, bounds: &[(String, Vec<TypeBound>)]) {
+pub(crate) fn hash_type_bounds(h: &mut DomainHasher, bounds: &[(String, Vec<Bound>)]) {
     h.write_tag("TYPE_BOUNDS");
     h.write_u64(bounds.len() as u64);
     for (tp, bs) in bounds {
         h.write_str(tp);
         h.write_u64(bs.len() as u64);
         for b in bs {
-            h.write_str(&b.iface);
-            hash_types(h, &b.args);
+            match b {
+                Bound::Interface(bound) => {
+                    h.write_str(&bound.iface);
+                    hash_types(h, &bound.args);
+                }
+                Bound::Callable(sig) => hash_callable(h, sig),
+            }
         }
     }
+}
+
+pub(crate) fn hash_range(h: &mut DomainHasher, range: Option<word_ast::CallableRange>) {
+    h.write_bool(range.is_some());
+    if let Some(r) = range {
+        h.write_bytes(&r.lower.to_le_bytes());
+        h.write_bytes(&r.upper.to_le_bytes());
+        h.write_bool(r.upper_closed);
+    }
+}
+
+pub(crate) fn hash_callable(h: &mut DomainHasher, sig: &word_ast::CallableBound) {
+    h.write_tag("bound:callable");
+    h.write_u64(sig.kind as u64);
+    h.write_u64(sig.inputs.len() as u64);
+    for input in &sig.inputs {
+        hash_ownership(h, input.ownership);
+        hash_type(h, &input.ty);
+        hash_range(h, input.refinement);
+    }
+    hash_type(h, &sig.result.ty);
+    hash_range(h, sig.result.refinement);
+    hash_effects(h, &sig.allowed_effects);
 }
 
 pub fn contract_hash(f: &FnDecl) -> String {

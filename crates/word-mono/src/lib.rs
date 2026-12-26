@@ -1,3 +1,4 @@
+mod closure;
 mod elaborate;
 mod infer;
 mod mangle;
@@ -9,5 +10,5 @@ mod walk;
 #[cfg(test)]
 mod tests;
 
-pub use elaborate::{elaborate_program, elaborate_templates};
+pub use elaborate::{elaborate_program, elaborate_program_with, elaborate_templates};
 pub use mono::monomorphize_program;

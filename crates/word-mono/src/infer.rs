@@ -216,6 +216,15 @@ impl Mono<'_> {
     }
 
     pub(crate) fn solve(&mut self, goal: &Goal, expected: Option<&Type>) -> Result<Solved, String> {
+        self.solve_with_callbacks(goal, expected, &[])
+    }
+
+    pub(crate) fn solve_with_callbacks(
+        &mut self,
+        goal: &Goal,
+        expected: Option<&Type>,
+        constraints: &[(Type, Type)],
+    ) -> Result<Solved, String> {
         let mut firm = !goal.explicit.is_empty() || goal.args.is_empty();
         let mut b = Bindings::default();
         if !goal.explicit.is_empty() {
@@ -268,6 +277,13 @@ impl Mono<'_> {
         let unsettled = widened.contains(&true) || goal.params.iter().any(|p| !b.is_bound(p));
         if !nominal && unsettled {
             firm |= self.unify_expected(goal, expected, &mut b);
+        }
+
+        for (pattern, actual) in constraints {
+            if !all_bound(pattern, &|p| b.is_bound(p)) {
+                self.unify_arg(goal, pattern, actual, goal.span, &mut b)?;
+                firm = true;
+            }
         }
 
         for (i, (pattern, arg)) in goal.args.iter().enumerate() {

@@ -1027,3 +1027,50 @@ fn loop_prefix_contributes_effects_before_the_condition() {
     })];
     assert_eq!(direct_effects(body), set(&["mem"]));
 }
+
+#[test]
+fn callback_invocation_charges_the_bound_and_arguments_instead_of_a_shadowed_global() {
+    let mut apply = function(
+        "app",
+        "apply",
+        vec![("f", Ownership::Copy, param())],
+        Type::I64,
+        vec![ret(call(
+            "f",
+            vec![call("clock.now_ns", vec![], vec![])],
+            vec![],
+        ))],
+    );
+    apply.type_bounds.push((
+        "T".into(),
+        vec![Bound::Callable(CallableBound {
+            kind: CallableKind::Fn,
+            inputs: vec![CallableParam {
+                ty: Type::I64,
+                ownership: Ownership::Copy,
+                refinement: None,
+            }],
+            result: CallableResult {
+                ty: Type::I64,
+                refinement: None,
+            },
+            allowed_effects: strings(&["io"]),
+            span: at(),
+        })],
+    ));
+    let mut shadowed = function("app", "f", vec![], Type::I64, vec![ret(int(0))]);
+    shadowed.effects.push("fs".into());
+    let program = Program {
+        functions: vec![apply, shadowed],
+        ..Program::default()
+    };
+    let (items, _) = items::build(&program);
+    let (_, effects) = items.effects(&BTreeMap::new(), "");
+    assert_eq!(
+        effects["app::apply"]
+            .keys()
+            .map(|s| s.effect.clone())
+            .collect::<BTreeSet<_>>(),
+        set(&["io", "clock"])
+    );
+}

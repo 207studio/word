@@ -127,7 +127,8 @@ fn rewrite_expr(e: &mut Expr, self_name: &str, linear: &BTreeSet<String>) {
                 rewrite_expr(p, self_name, linear);
             }
         }
-        ExprKind::Int(_)
+        ExprKind::Closure(_)
+        | ExprKind::Int(_)
         | ExprKind::RefSubject(_)
         | ExprKind::SpecInt(_)
         | ExprKind::Float(_)

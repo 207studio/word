@@ -69,7 +69,8 @@ fn expr_children<'n>(e: &'n Expr, out: &mut Vec<Node<'n>>) {
         ExprKind::ArrayLit(es) => out.extend(es.iter().map(Node::Expr)),
         ExprKind::StructLit { fields, .. } => out.extend(fields.iter().map(|(_, v)| Node::Expr(v))),
         ExprKind::EnumVariant { payload, .. } => out.extend(payload.iter().map(|p| Node::Expr(p))),
-        ExprKind::Int(_)
+        ExprKind::Closure(_)
+        | ExprKind::Int(_)
         | ExprKind::RefSubject(_)
         | ExprKind::SpecInt(_)
         | ExprKind::Float(_)
@@ -416,6 +417,11 @@ impl<'a> UnitCx<'_, 'a> {
         callee: &str,
         type_args: &[Type],
     ) -> Option<Signature<'a>> {
+        if !f.type_bounds.is_empty() {
+            if let Some(callback) = crate::closures::parameter_signature(f, callee) {
+                return Some(Signature::Generated(std::sync::Arc::new(callback)));
+            }
+        }
         match target {
             Callee::Direct(def) => self.view.contracts.as_ref().ok()?.signature(*def),
             Callee::Iface | Callee::Builtin | Callee::Unresolved => self

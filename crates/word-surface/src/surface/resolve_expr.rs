@@ -5,13 +5,46 @@ use word_ast::ast::*;
 use super::{elem_ty, enum_name_and_args, substitute_type, CallSite, SurfaceResolver};
 
 impl SurfaceResolver {
+    pub(super) fn resolve_closure(
+        &self,
+        closure: &mut ClosureExpr,
+        site: &CallSite,
+        mut inputs: impl Iterator<Item = Option<Type>>,
+        output: Option<Type>,
+    ) -> Result<(), String> {
+        let mut local = site.env.clone();
+        for param in &closure.params {
+            let input = inputs.next().flatten();
+            super::bind_ty(&mut local, &param.name, param.ty.clone().or(input));
+        }
+        let result = closure
+            .result_hint
+            .as_ref()
+            .map(|hint| &hint.ty)
+            .or(output.as_ref());
+        let ret_ty = result.unwrap_or(&Type::Infer);
+        match &mut closure.body {
+            ClosureBody::Expr(body) => {
+                self.resolve_expr(body, result, ret_ty, &local, site.bounds, site.crate_name)
+            }
+            ClosureBody::Block(body) => self.resolve_match_arm_body(
+                body,
+                &mut local,
+                site.bounds,
+                result,
+                ret_ty,
+                site.crate_name,
+            ),
+        }
+    }
+
     pub(super) fn resolve_expr(
         &self,
         expr: &mut Expr,
         expected: Option<&Type>,
         fn_ret_ty: &Type,
-        env: &HashMap<String, Type>,
-        bounds: &HashMap<String, Vec<TypeBound>>,
+        env: &super::LocalTypes,
+        bounds: &HashMap<String, Vec<Bound>>,
         crate_name: &str,
     ) -> Result<(), String> {
         let span = expr.span;
@@ -23,6 +56,9 @@ impl SurfaceResolver {
             span,
         };
         match &mut expr.kind {
+            ExprKind::Closure(closure) => {
+                self.resolve_closure(closure, &site, std::iter::empty(), None)?
+            }
             ExprKind::MethodCall {
                 receiver,
                 method,

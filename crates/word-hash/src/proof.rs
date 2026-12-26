@@ -63,6 +63,26 @@ impl<'a> ProgramIndex<'a> {
 
         h.write_tag("SELF_SCC");
         let self_key = word_hir::canonical_key(&f.crate_name, &f.name);
+        if refs.has_closure {
+            let plans = self.plans.get_or_init(|| {
+                let mut by_owner = BTreeMap::<String, Vec<_>>::new();
+                if let Ok(elaboration) = word_hir::plan_closures(self.program) {
+                    for (key, plan) in elaboration.closures {
+                        by_owner.entry(key.owner_template).or_default().push(plan);
+                    }
+                }
+                by_owner
+            });
+            if let Some(sites) = plans.get(&self_key) {
+                h.write_tag("CLOSURE_PLANS");
+                h.write_u64(sites.len() as u64);
+                for site in sites {
+                    hash_plan(&mut h, site, &mut refs);
+                }
+            } else {
+                h.write_tag("UNRESOLVED_CLOSURES");
+            }
+        }
         if let Some(sum) = self.summaries.by_key.get(&self_key) {
             h.write_bool(sum.in_recursive_scc);
             h.write_u64(sum.scc_members.len() as u64);
@@ -116,6 +136,37 @@ impl<'a> ProgramIndex<'a> {
         h.write_tag("UNIT_DIGEST");
         h.write_str(&self.proof_unit_hash_with_origin(f, mono_origin));
         h.finish_hex()
+    }
+}
+
+fn hash_plan(h: &mut DomainHasher, plan: &word_hir::ClosurePlan, refs: &mut SymbolRefs) {
+    use crate::canon::{hash_effects, hash_strs, hash_type, hash_types};
+    use crate::refs::collect_type_refs;
+    h.write_str(&plan.key.owner_template);
+    h.write_u64(plan.key.lexical_path.len() as u64);
+    for component in &plan.key.lexical_path {
+        h.write_u64(u64::from(*component));
+    }
+    hash_types(h, &plan.key.outer_substitution);
+    crate::contract::hash_callable(h, &plan.signature);
+    for input in &plan.signature.inputs {
+        collect_type_refs(&input.ty, refs);
+    }
+    collect_type_refs(&plan.signature.result.ty, refs);
+    h.write_u64(plan.call_kind as u64);
+    hash_effects(h, &plan.effects);
+    h.write_str(&plan.body_definition);
+    h.write_u64(plan.captures.len() as u64);
+    for capture in &plan.captures {
+        h.write_u64(u64::from(capture.source.root.0));
+        h.write_u64(capture.source.fields.len() as u64);
+        for index in &capture.source.fields {
+            h.write_u64(*index as u64);
+        }
+        hash_strs(h, &capture.fields);
+        h.write_u64(capture.mode as u64);
+        hash_type(h, &capture.ty);
+        collect_type_refs(&capture.ty, refs);
     }
 }
 

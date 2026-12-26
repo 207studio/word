@@ -245,7 +245,12 @@ impl Builder<'_, '_> {
     ) -> HirStmtKind {
         let declared = self.declared(&parts, s);
         let local = self.locals.reserve(parts.name, s.span);
-        let value = self.expr(value, declared.as_ref());
+        let value = match &value.kind {
+            ExprKind::Closure(c) if self.planning.is_some() => {
+                self.closure_value(c, None, Some(local)).0
+            }
+            _ => self.expr(value, declared.as_ref()),
+        };
         let ty = declared.unwrap_or_else(|| typeck::local_type(&value));
         self.locals.bind(local, ty.clone());
         let refinement = parts

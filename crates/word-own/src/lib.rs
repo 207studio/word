@@ -3,6 +3,8 @@ use std::sync::Mutex;
 use word_ast::ast::*;
 use word_ast::NodeKey;
 
+mod environment;
+pub use environment::{Environment, Loan};
 mod exits;
 pub use exits::{BodyPlan, DropAction, ExitIndex, ExitKind, ExitPlan, ExitPlans};
 
@@ -466,7 +468,8 @@ pub fn children(e: &Expr) -> Vec<&Expr> {
         ExprKind::ArrayLit(es) => es.iter().collect(),
         ExprKind::StructLit { fields, .. } => fields.iter().map(|(_, v)| v).collect(),
         ExprKind::EnumVariant { payload, .. } => payload.iter().map(|p| &**p).collect(),
-        ExprKind::Int(_)
+        ExprKind::Closure(_)
+        | ExprKind::Int(_)
         | ExprKind::SpecInt(_)
         | ExprKind::RefSubject(_)
         | ExprKind::Float(_)
@@ -995,7 +998,8 @@ impl<'t, 'a> Pass<'t, 'a> {
                 args,
                 type_args,
             } => self.call(e, callee, type_args, args),
-            ExprKind::MethodCall { .. }
+            ExprKind::Closure(_)
+            | ExprKind::MethodCall { .. }
             | ExprKind::Try(_)
             | ExprKind::IfExpr { .. }
             | ExprKind::MatchExpr { .. } => Val::of(None),
@@ -1986,7 +1990,11 @@ fn analyze_bindings(
     let copy_params: BTreeSet<String> = f
         .type_bounds
         .iter()
-        .filter(|(_, bs)| bs.iter().any(|b| b.iface == "Copy"))
+        .filter(|(_, bs)| {
+            bs.iter()
+                .filter_map(Bound::interface)
+                .any(|b| b.iface == "Copy")
+        })
         .map(|(tp, _)| tp.clone())
         .collect();
     let mut pass = Pass {

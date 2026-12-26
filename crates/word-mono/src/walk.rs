@@ -4,6 +4,7 @@ use word_ast::ast::{
     BinOp, Expr, ExprKind, MatchArm, RefinementKind, Span, Stmt, StmtKind, Type, UnOp,
 };
 
+use crate::closure::{self, Local};
 use crate::infer::{is_literal, Goal};
 use crate::mono::{FnRef, Instance, Mono, TypeDecl};
 use crate::subst::{mentions_params, parametric, zip_subst, Subst};
@@ -18,6 +19,7 @@ pub(crate) struct Typed<T = Expr> {
 
 #[derive(Clone, Default)]
 pub(crate) struct Slot {
+    pub local: Local,
     pub ty: Option<Type>,
     pub template: Option<Type>,
 }
@@ -25,6 +27,7 @@ pub(crate) struct Slot {
 impl Slot {
     pub(crate) fn concrete(ty: &Type) -> Self {
         Self {
+            local: Local::Plain,
             ty: Some(ty.clone()),
             template: None,
         }
@@ -35,6 +38,7 @@ impl Slot {
             return self;
         }
         Self {
+            local: self.local,
             ty: legacy_let(self.ty),
             template: self.template,
         }
@@ -44,6 +48,7 @@ impl Slot {
 impl<T> Typed<T> {
     fn slot(&self) -> Slot {
         Slot {
+            local: Local::Plain,
             ty: self.ty.clone(),
             template: self.template.clone(),
         }
@@ -64,7 +69,7 @@ impl<T> Typed<T> {
 }
 
 pub(crate) type Info = Typed<()>;
-type Walked = Typed<Option<ExprKind>>;
+pub(crate) type Walked = Typed<Option<ExprKind>>;
 
 #[derive(Default)]
 pub(crate) struct Probes {
@@ -253,7 +258,14 @@ fn next_hint(first: &Info, fallback: &Option<Type>) -> Option<Type> {
 
 impl Mono<'_> {
     pub(crate) fn declare(&mut self, name: &str, ty: Option<Type>) {
-        self.bind(name, Slot { ty, template: None });
+        self.bind(
+            name,
+            Slot {
+                ty,
+                template: None,
+                local: Local::Plain,
+            },
+        );
     }
 
     pub(crate) fn bind(&mut self, name: &str, slot: Slot) {
@@ -269,6 +281,7 @@ impl Mono<'_> {
             }
         }
         Slot {
+            local: Local::Plain,
             ty: self.consts.get(name).cloned(),
             template: None,
         }
@@ -401,6 +414,7 @@ impl Mono<'_> {
 
     fn expr_kind(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Walked, String> {
         Ok(match &e.kind {
+            ExprKind::Closure(c) => return Self::escape(c.origin),
             ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
                 return self.fail("E_MONO_UNKNOWN", "range operand outside a range refinement");
             }
@@ -430,8 +444,16 @@ impl Mono<'_> {
             ExprKind::Str(_) => strong(e.kind.clone(), Some(bytes())),
             ExprKind::Unit => strong(ExprKind::Unit, Some(Type::Unit)),
             ExprKind::Var(name) => {
-                let slot = self.slot(name);
-                strong(ExprKind::Var(name.clone()), slot.ty).templated(slot.template)
+                if matches!(self.lookup_local(name), Some(Local::Callback(_))) {
+                    return Self::escape(e.span);
+                }
+                let (alias, _) = self.projected(name, &[]);
+                let slot = self.slot(if self.lookup_local(name).is_some() {
+                    name
+                } else {
+                    alias
+                });
+                strong(ExprKind::Var(alias.to_owned()), slot.ty).templated(slot.template)
             }
             ExprKind::BinOp(_, _, _) => self.binop_chain(e, expected)?,
             ExprKind::UnOp(op, inner) => {
@@ -511,6 +533,9 @@ impl Mono<'_> {
                 }
             }
             ExprKind::FieldAccess(base, field) => {
+                if let Some(alias) = self.captured_field(e) {
+                    return Ok(strong(ExprKind::Var(alias.to_owned()), self.lookup(alias)));
+                }
                 let b = self.scan(base, None)?;
                 self.span = e.span;
                 let ty = match &b.ty {
@@ -1106,6 +1131,9 @@ impl Mono<'_> {
         expected: Option<&Type>,
         span: Span,
     ) -> Result<Walked, String> {
+        if self.lookup_local(callee).is_some() {
+            return self.invoke_callback(callee, args, type_args, span);
+        }
         if let Some(rest) = callee.strip_prefix("__iface::") {
             if let Some((iface_name, method_name)) = rest.rsplit_once("::") {
                 let Some(self_ty_raw) = type_args.first() else {
@@ -1155,7 +1183,7 @@ impl Mono<'_> {
                 let imp_bounds = imp.type_bounds.clone();
                 let imp_crate = imp.crate_name.clone();
                 let imp_tps = imp.type_params.clone();
-                self.check_type_bounds(&imp_bounds, &imp_subst, &imp_crate, span)?;
+                self.check_type_bounds(&imp_bounds, &imp_subst, &imp_crate, span, None)?;
                 let mut explicit_targs = Vec::new();
                 if !imp_tps.is_empty() {
                     if let Some(fi) = self.fns.find(&impl_fn, &imp_crate) {
@@ -1288,6 +1316,9 @@ impl Mono<'_> {
                 ),
             ));
         }
+        if matches!(self.fns.items[i].decl, FnRef::Fn(f) if closure::has_callbacks(f)) {
+            return self.static_call(i, args, type_args, expected, span);
+        }
         let goal = Goal {
             what: format!("function '{}'", callee),
             params: type_params.to_vec(),
@@ -1303,7 +1334,10 @@ impl Mono<'_> {
         let expr = if self.probes.active {
             None
         } else {
-            Some(build(self.fn_instance(i, solved.type_args)?, solved.values))
+            Some(build(
+                self.fn_instance(i, solved.type_args, Vec::new())?,
+                solved.values,
+            ))
         };
         let weak = solved.flexible && mentions_params(ret);
         let ret = self.concretize(ret, &subst, crate_name)?;
@@ -1432,7 +1466,14 @@ impl Mono<'_> {
             }
             _ => Some(Type::I64),
         };
-        Ok((values, Slot { ty, template }))
+        Ok((
+            values,
+            Slot {
+                ty,
+                template,
+                local: Local::Plain,
+            },
+        ))
     }
 
     fn is_bare_template(&self, ty: &Type) -> bool {
@@ -1459,6 +1500,7 @@ impl Mono<'_> {
             return Ok((
                 t.clone(),
                 Slot {
+                    local: Local::Plain,
                     ty: Some(t),
                     template,
                 },
@@ -1517,10 +1559,22 @@ impl Mono<'_> {
         let mut out = Vec::with_capacity(stmts.len());
         for (i, s) in stmts.iter().enumerate() {
             let tail = tail.filter(|_| i + 1 == stmts.len());
-            out.push(self.stmt(s, tail)?);
+            self.emit_statement(s, tail, &mut out)?;
         }
         self.scopes.pop();
         Ok(out)
+    }
+
+    fn emit_statement(
+        &mut self,
+        s: &Stmt,
+        tail: Option<&Type>,
+        out: &mut Vec<Stmt>,
+    ) -> Result<(), String> {
+        if !self.bind_closure(s, out)? {
+            out.push(self.stmt(s, tail)?);
+        }
+        Ok(())
     }
 
     fn stmt(&mut self, s: &Stmt, tail: Option<&Type>) -> Result<Stmt, String> {
@@ -1536,14 +1590,15 @@ impl Mono<'_> {
                 let declared = self.annotation(ty)?;
                 let value = self.expr(value, declared.as_ref())?;
                 self.span = s.span;
-                let (ty, var) = self.let_types(ty, declared, value.slot())?;
-                self.bind(name, var.clone());
+                let (ty, mut var) = self.let_types(ty, declared, value.slot())?;
+                var.local = Local::parameter(*ownership);
+                let name = self.bind_value(name, var.clone());
                 let mut refinement = refinement.clone();
                 if let Some(r) = &mut refinement {
                     self.refinement(r, var)?;
                 }
                 StmtKind::Let {
-                    name: name.clone(),
+                    name,
                     ownership: *ownership,
                     ty,
                     refinement,
@@ -1563,14 +1618,15 @@ impl Mono<'_> {
                 let (arms, inferred) =
                     self.rewrite_let_match_arms(arms, &scrutinee.slot(), declared.as_ref())?;
                 self.span = s.span;
-                let (ty, var) = self.let_types(ty, declared, inferred)?;
-                self.bind(name, var.clone());
+                let (ty, mut var) = self.let_types(ty, declared, inferred)?;
+                var.local = Local::parameter(*ownership);
+                let name = self.bind_value(name, var.clone());
                 let mut refinement = refinement.clone();
                 if let Some(r) = &mut refinement {
                     self.refinement(r, var)?;
                 }
                 StmtKind::LetMatch {
-                    name: name.clone(),
+                    name,
                     ownership: *ownership,
                     ty,
                     refinement,
@@ -1579,9 +1635,13 @@ impl Mono<'_> {
                 }
             }
             StmtKind::Assign { name, value } => {
-                let want = self.lookup(name);
+                if matches!(self.lookup_local(name), Some(Local::Callback(_))) {
+                    return Self::escape(s.span);
+                }
+                let alias = self.projected(name, &[]).0.to_owned();
+                let want = self.lookup(name).or_else(|| self.lookup(&alias));
                 StmtKind::Assign {
-                    name: name.clone(),
+                    name: alias,
                     value: self.rewrite(value, want.as_ref())?,
                 }
             }
@@ -1590,17 +1650,28 @@ impl Mono<'_> {
                 fields,
                 value,
             } => {
-                let mut want = self.lookup(target);
-                for f in fields {
+                let (alias, fields) = self.projected(target, fields);
+                let mut want = self.lookup(target).or_else(|| self.lookup(alias));
+                let target = alias.to_owned();
+                let fields = fields.to_vec();
+                for f in &fields {
                     want = match &want {
                         Some(t) => self.field_type(t, f)?,
                         None => None,
                     };
                 }
-                StmtKind::FieldAssign {
-                    target: target.clone(),
-                    fields: fields.clone(),
-                    value: self.rewrite(value, want.as_ref())?,
+                let value = self.rewrite(value, want.as_ref())?;
+                if fields.is_empty() {
+                    StmtKind::Assign {
+                        name: target,
+                        value,
+                    }
+                } else {
+                    StmtKind::FieldAssign {
+                        target,
+                        fields,
+                        value,
+                    }
                 }
             }
             StmtKind::IndexAssign {
@@ -1608,9 +1679,10 @@ impl Mono<'_> {
                 index,
                 value,
             } => {
-                let want = element(self.lookup(array).as_ref());
+                let alias = self.projected(array, &[]).0.to_owned();
+                let want = element(self.lookup(array).or_else(|| self.lookup(&alias)).as_ref());
                 StmtKind::IndexAssign {
-                    array: array.clone(),
+                    array: alias,
                     index: self.rewrite(index, Some(&Type::I64))?,
                     value: self.rewrite(value, want.as_ref())?,
                 }
@@ -1632,7 +1704,11 @@ impl Mono<'_> {
                 self.scopes = match (then_term, else_term) {
                     (false, true) => then_scopes,
                     (true, false) => else_scopes,
-                    (false, false) => then_scopes,
+                    (false, false) => {
+                        let mut scopes = then_scopes;
+                        closure::merge_spent(&mut scopes, &else_scopes);
+                        scopes
+                    }
                     (true, true) => saved,
                 };
                 StmtKind::If {
@@ -1655,11 +1731,13 @@ impl Mono<'_> {
                 decreases,
                 body,
             } => {
+                let entry = self.scopes.clone();
                 self.scopes.push(HashMap::new());
-                let test_prefix = test_prefix
-                    .iter()
-                    .map(|s| self.stmt(s, None))
-                    .collect::<Result<_, _>>()?;
+                let mut prefix = Vec::new();
+                for stmt in test_prefix {
+                    self.emit_statement(stmt, None, &mut prefix)?;
+                }
+                let test_prefix = prefix;
                 let cond = self.contract(cond)?;
                 self.scopes.pop();
                 let mut invs = Vec::with_capacity(invariants.len());
@@ -1672,6 +1750,7 @@ impl Mono<'_> {
                 };
                 let saved = self.scopes.clone();
                 let body = self.block(body, None)?;
+                closure::check_loop(&entry, &self.scopes, s.span)?;
                 self.scopes = saved;
                 StmtKind::While {
                     test_prefix,
@@ -1687,10 +1766,29 @@ impl Mono<'_> {
             }
             StmtKind::Expr(value) => StmtKind::Expr(self.rewrite(value, tail)?),
             StmtKind::Transition { var, new_state } => {
-                self.transition(var, new_state);
-                s.kind.clone()
+                let alias = self.projected(var, &[]).0.to_owned();
+                self.transition(
+                    if self.lookup_local(var).is_some() {
+                        var
+                    } else {
+                        &alias
+                    },
+                    new_state,
+                );
+                StmtKind::Transition {
+                    var: alias,
+                    new_state: new_state.clone(),
+                }
             }
-            StmtKind::Break | StmtKind::Consume { .. } => s.kind.clone(),
+            StmtKind::Consume { var } => {
+                if matches!(self.lookup_local(var), Some(Local::Callback(_))) {
+                    return Self::escape(s.span);
+                }
+                StmtKind::Consume {
+                    var: self.projected(var, &[]).0.to_owned(),
+                }
+            }
+            StmtKind::Break => s.kind.clone(),
         };
         Ok(Stmt { kind, span: s.span })
     }
@@ -1717,8 +1815,11 @@ impl Mono<'_> {
         for arm in arms {
             self.scopes = saved.clone();
             let rewritten = self.arm(arm, scrutinee, tail)?;
-            if !stmts_terminate(&rewritten.body) && surviving.is_none() {
-                surviving = Some(self.scopes.clone());
+            if !stmts_terminate(&rewritten.body) {
+                closure::merge_spent(
+                    surviving.get_or_insert_with(|| self.scopes.clone()),
+                    &self.scopes,
+                );
             }
             out.push(rewritten);
         }
@@ -1737,6 +1838,7 @@ impl Mono<'_> {
             return Ok((
                 out,
                 Slot {
+                    local: Local::Plain,
                     ty: Some(exp.clone()),
                     template: None,
                 },
@@ -1765,9 +1867,13 @@ impl Mono<'_> {
                 Some(StmtKind::Expr(_)) => arm.body.len() - 1,
                 _ => arm.body.len(),
             };
+            let binding = arm
+                .binding
+                .as_ref()
+                .map(|n| self.projected(n, &[]).0.to_owned());
             let mut prefix = Vec::with_capacity(prefix_len);
             for s in &arm.body[..prefix_len] {
-                prefix.push(self.stmt(s, None)?);
+                self.emit_statement(s, None, &mut prefix)?;
             }
             let after_prefix_scopes = self.scopes.clone();
             let tail_done = if prefix_len < arm.body.len() {
@@ -1825,7 +1931,7 @@ impl Mono<'_> {
             };
             passes.push(ArmPass {
                 pattern,
-                binding: arm.binding.clone(),
+                binding,
                 prefix,
                 after_prefix_scopes,
                 tail_done,
@@ -1845,8 +1951,11 @@ impl Mono<'_> {
                     .tail_done
                     .map(|(_, _, sc)| sc)
                     .unwrap_or_else(|| saved.clone());
-                if !stmts_terminate(&pass.prefix) && surviving.is_none() {
-                    surviving = Some(end_scopes);
+                if !stmts_terminate(&pass.prefix) {
+                    closure::merge_spent(
+                        surviving.get_or_insert_with(|| end_scopes.clone()),
+                        &end_scopes,
+                    );
                 }
                 out.push(MatchArm {
                     pattern: pass.pattern,
@@ -1864,8 +1973,11 @@ impl Mono<'_> {
                 let (tail_stmt, _, end_scopes) = pass.tail_done.unwrap();
                 let mut body = pass.prefix;
                 body.push(tail_stmt);
-                if !stmts_terminate(&body) && surviving.is_none() {
-                    surviving = Some(end_scopes);
+                if !stmts_terminate(&body) {
+                    closure::merge_spent(
+                        surviving.get_or_insert_with(|| end_scopes.clone()),
+                        &end_scopes,
+                    );
                 }
                 out.push(MatchArm {
                     pattern: pass.pattern,
@@ -1886,8 +1998,11 @@ impl Mono<'_> {
                     kind: StmtKind::Expr(t.expr),
                     span: last.span,
                 });
-                if !stmts_terminate(&body) && surviving.is_none() {
-                    surviving = Some(self.scopes.clone());
+                if !stmts_terminate(&body) {
+                    closure::merge_spent(
+                        surviving.get_or_insert_with(|| self.scopes.clone()),
+                        &self.scopes,
+                    );
                 }
                 out.push(MatchArm {
                     pattern: pass.pattern,
@@ -1911,15 +2026,19 @@ impl Mono<'_> {
             Some(p) => Some(self.pattern(p, arm.binding.as_deref(), scrutinee)?),
             None => None,
         };
+        let binding = arm
+            .binding
+            .as_ref()
+            .map(|n| self.projected(n, &[]).0.to_owned());
         let mut body = Vec::with_capacity(arm.body.len());
         for (i, s) in arm.body.iter().enumerate() {
             let hint = tail.filter(|_| i + 1 == arm.body.len());
-            body.push(self.stmt(s, hint)?);
+            self.emit_statement(s, hint, &mut body)?;
         }
         self.scopes.pop();
         Ok(MatchArm {
             pattern,
-            binding: arm.binding.clone(),
+            binding,
             body,
         })
     }
@@ -2009,7 +2128,14 @@ impl Mono<'_> {
                 None => None,
             };
             let template = self.payload_template(owner.as_ref(), variant);
-            self.bind(bound, Slot { ty, template });
+            self.bind_value(
+                bound,
+                Slot {
+                    ty,
+                    template,
+                    local: Local::Plain,
+                },
+            );
         }
         Ok(Expr {
             kind: ExprKind::EnumVariant {

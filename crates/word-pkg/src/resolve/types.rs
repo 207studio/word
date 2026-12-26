@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use word_ast::ast::{is_builtin_os_resource, is_builtin_os_result_enum, Span, Type, TypeBound};
+use word_ast::ast::{is_builtin_os_resource, is_builtin_os_result_enum, Bound, Span, Type};
 use word_ast::sourcemap::SourceMap;
 
 use super::errors::span_error;
@@ -580,14 +580,39 @@ impl<'a> ResolveCtx<'a> {
 
     pub(super) fn resolve_type_bounds(
         &self,
-        bounds: &mut [(String, Vec<TypeBound>)],
+        bounds: &mut [(String, Vec<Bound>)],
         span: Span,
         owner_is_pub: bool,
         owner_name: &str,
         owner_kind: &str,
     ) -> Result<(), PkgError> {
         for (_, bs) in bounds {
-            for b in bs {
+            for bound in bs {
+                let resolve = |ty: &mut Type| {
+                    self.resolve_type(ty, span)?;
+                    if owner_is_pub {
+                        check_type_visibility_for_pub(
+                            ty,
+                            owner_name,
+                            owner_kind,
+                            span,
+                            self.spec,
+                            self.type_vis,
+                            self.source_map,
+                        )?;
+                    }
+                    Ok::<_, PkgError>(())
+                };
+                let b = match bound {
+                    Bound::Callable(sig) => {
+                        for input in &mut sig.inputs {
+                            resolve(&mut input.ty)?;
+                        }
+                        resolve(&mut sig.result.ty)?;
+                        continue;
+                    }
+                    Bound::Interface(b) => b,
+                };
                 if b.iface != "Copy" {
                     b.iface = self.resolve_iface_name(&b.iface, b.span)?;
                     if owner_is_pub {
@@ -611,18 +636,7 @@ impl<'a> ResolveCtx<'a> {
                     }
                 }
                 for a in &mut b.args {
-                    self.resolve_type(a, span)?;
-                    if owner_is_pub {
-                        check_type_visibility_for_pub(
-                            a,
-                            owner_name,
-                            owner_kind,
-                            span,
-                            self.spec,
-                            self.type_vis,
-                            self.source_map,
-                        )?;
-                    }
+                    resolve(a)?;
                 }
             }
         }

@@ -1,0 +1,279 @@
+use super::*;
+use crate::{CrateCapPolicy, Diagnostic, ProofCache, Verifier};
+use word_parse::{lexer::tokenize, parser::Parser};
+
+fn parse(src: &str) -> Program {
+    let mut program = Parser::new(tokenize(src).unwrap())
+        .parse_program_raw()
+        .unwrap();
+    word_surface::resolve_names_and_defaults(&mut program).unwrap();
+    program
+}
+
+fn ok(src: &str) {
+    check_closures(&parse(src)).unwrap_or_else(|e| panic!("{e}\n{src}"));
+}
+
+fn reject(src: &str, code: &str) {
+    let program = parse(src);
+    let err = check_closures(&program).expect_err(src);
+    assert!(err.contains(code), "expected {code}, got {err}\n{src}");
+}
+
+fn verified(src: &str, policy: CrateCapPolicy) -> Vec<Diagnostic> {
+    let concrete = word_mono::elaborate_program(&parse(src)).unwrap();
+    let mut cache = ProofCache::load(
+        &std::env::temp_dir()
+            .join("word_verify_closures_unused")
+            .to_string_lossy(),
+    );
+    Verifier::new(&concrete)
+        .with_cap_policy(policy)
+        .verify_program(&mut cache, false)
+        .diagnostics
+}
+
+const TAG: &str = "
+struct Tag { n: i64 }
+drop Tag(self) eff { io } { io.println(self.n); }
+fn take(own t: Tag) -> i64 eff { io } { ret t.n; }
+fn read(view t: Tag) -> i64 { ret t.n; }
+";
+
+fn tag(body: &str) -> String {
+    format!("{TAG} fn test(b: bool) -> i64 eff {{ io }} {{ let t = Tag {{ n: 4 }}; {body} }}")
+}
+
+#[test]
+fn immutable_snapshots_and_unique_loans_follow_the_lexical_place() {
+    ok("fn test(n:i64)->i64 {let f = || n; n = 3; ret f();}");
+    ok("fn test(n:i64)->i64 {let f = || {n = 1; ret n;}; f(); f(); ret n;}");
+    ok("struct P { a:i64, b:i64 } fn test(p:P)->i64 {let f = || {p.a = 1; ret p.a;}; p.b = 5; ret f();}");
+    ok("fn test(n:i64,b:bool)->i64 {let f = || {n = 1; ret n;}; if b {let n = 2; ret n;} ret f();}");
+    reject(
+        "fn test(n:i64)->i64 {let f = || {n = 1; ret n;}; n = 2; ret f();}",
+        "E_CLOSURE_ALIAS",
+    );
+    reject(
+        &tag("let f = || read(t); t.n = 2; ret f();"),
+        "E_CLOSURE_ALIAS",
+    );
+    reject(
+        &tag("let f = || read(t); take(t); ret f();"),
+        "E_CLOSURE_ALIAS",
+    );
+}
+
+#[test]
+fn moved_captures_and_consumption_are_path_sensitive() {
+    ok(&tag("let f = move || read(t); f(); ret f();"));
+    ok(&tag("let f = move || take(t); ret 0;"));
+    ok(&tag("let f = move || take(t); if b {ret f();} ret f();"));
+    reject(
+        &tag("let f = move || take(t); if b {f();} ret f();"),
+        "E_CLOSURE_ONCE",
+    );
+    reject(
+        &tag("let f = move || read(t); ret read(t);"),
+        "E_USE_AFTER_MOVE",
+    );
+    reject(&tag("let f = || take(t); ret f();"), "E_CLOSURE_MOVE");
+    reject(
+        &format!("{TAG} fn test(view t: Tag)->i64 {{let f = move || read(t); ret f();}}"),
+        "E_STACK_ESCAPE",
+    );
+    reject(&format!("{TAG} struct Pair {{a: Tag, b: Tag}} fn test(p: Pair)->i64 eff {{io}} {{let f = move || take(p.a); ret f();}}"), "E_PARTIAL_MOVE");
+}
+
+#[test]
+fn once_receiver_is_consumed_by_forwarding_even_when_the_actual_is_pure() {
+    let once = "fn run<F: FnOnce()->i64>(f:F)->i64 {ret f();}";
+    reject(
+        &format!("{once} fn test()->i64 {{let f = || 1; run(f); ret f();}}"),
+        "E_CLOSURE_ONCE",
+    );
+    reject(
+        "fn run<F: FnOnce()->i64>(f:F)->i64 { f(); ret f(); }",
+        "E_CLOSURE_ONCE",
+    );
+    reject(
+        "fn run<F: FnOnce()->i64>(f:F,b:bool)->i64 {while b {f();} ret 0;}",
+        "E_CLOSURE_ONCE",
+    );
+    ok("fn run<F: FnOnce()->i64>(f:F,b:bool)->i64 {if b {ret f();} ret f();}");
+}
+
+#[test]
+fn linear_environments_must_be_consumed_on_all_exits() {
+    let res = "resource Handle [Open]";
+    let open = "let h: Handle@Open = new Handle@Open; let close = move || {consume h; ret 0;};";
+    ok(&format!("{res} fn test()->i64 {{ {open} ret close(); }}"));
+    reject(
+        &format!("{res} fn test(b:bool)->i64 {{ {open} if b {{ret 1;}} ret close(); }}"),
+        "E_RESOURCE_LEAK",
+    );
+    reject(&format!("{res} fn maybe<F: FnOnce()->i64>(f:F,b:bool)->i64 {{if b {{ret f();}} ret 0;}} fn test()->i64 {{ {open} ret maybe(close, true); }}"), "E_RESOURCE_LEAK");
+}
+
+#[test]
+fn fnmut_reentry_and_argument_aliases_are_rejected_in_both_orders() {
+    reject(
+        "fn test(n:i64)->i64 {let f = |v:i64| {n = v; ret v;}; ret f(f(2));}",
+        "E_CLOSURE_ALIAS",
+    );
+    reject(
+        "fn run<F: FnMut(i64)->i64>(f:F)->i64 {ret f(f(2));}",
+        "E_CLOSURE_ALIAS",
+    );
+    reject("fn run<F: FnMut()->i64>(inout n:i64,f:F)->i64 {ret f();} fn test(n:i64)->i64 {ret run(n,|| {n = 1; ret n;});}", "E_CLOSURE_ALIAS");
+    reject("fn run<F: FnMut()->i64>(f:F,inout n:i64)->i64 {ret f();} fn test(n:i64)->i64 {ret run(|| {n = 1; ret n;},n);}", "E_CLOSURE_ALIAS");
+    reject("fn run<F: Fn()->i64>(f:F)->i64 {ret f();} fn test(n:i64)->i64 {ret run(|| {n = 1; ret n;});}", "E_CLOSURE_KIND");
+}
+
+#[test]
+fn effects_include_argument_evaluation_transitive_calls_and_environment_cleanup() {
+    let emit = "fn emit()->i64 eff {io} {io.println(1); ret 1;}";
+    let pure = "fn run<F: Fn()->i64>(f:F)->i64 {ret f();}";
+    reject(
+        &format!("{emit} {pure} fn test()->i64 eff {{io}} {{ret run(|| emit());}}"),
+        "E_CLOSURE_EFFECT",
+    );
+    reject(
+        &format!("{emit} fn run<F: Fn(i64)->i64>(f:F)->i64 eff {{io}} {{ret f(emit());}}"),
+        "E_CLOSURE_EFFECT",
+    );
+    reject(
+        &format!("{TAG} fn test()->i64 {{let t = Tag {{n:1}}; let f = move || read(t); ret 0;}}"),
+        "E_CLOSURE_EFFECT",
+    );
+    reject(&format!("{TAG} {pure} fn test()->i64 eff {{io}} {{let t = Tag {{n:1}}; ret run(move || read(t));}}"), "E_CLOSURE_EFFECT");
+    let valid = format!("{emit} fn run<F: Fn()->i64 eff {{io}}>(f:F)->i64 eff {{io}} {{ret f();}} fn test()->i64 eff {{io}} {{ret run(|| emit());}}");
+    ok(&valid);
+    assert!(
+        verified(&valid, CrateCapPolicy::for_crate("root", Effects::new()))
+            .iter()
+            .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED")
+    );
+}
+
+#[test]
+fn range_variance_and_checked_arithmetic_do_not_depend_on_the_first_call() {
+    let apply = "fn run<F: Fn(i64{0..100})->i64{1..=100}>(f:F)->i64 {ret f(42);}";
+    let valid = format!("{apply} fn test()->i64 {{ret run(|x| x + 1);}}");
+    ok(&valid);
+    let diags = verified(&valid, CrateCapPolicy::unrestricted());
+    assert!(diags.is_empty(), "{diags:?}");
+    reject(
+        &format!("{apply} fn test()->i64 {{ret run(|x:i64{{1..100}}| x + 1);}}"),
+        "E_CLOSURE_RANGE",
+    );
+    reject(
+        &format!("{apply} fn test()->i64 {{ret run(|x| -> i64{{0..=100}} {{ret x;}});}}"),
+        "E_CLOSURE_RANGE",
+    );
+    reject(
+        &format!("{apply} fn test()->i64 {{ret run(|x| x);}}"),
+        "E_POSTCOND_FAIL",
+    );
+    reject(
+        "fn run<F: Fn(i64{0..100})->i64>(f:F)->i64 {ret f(100);}",
+        "E_CLOSURE_RANGE",
+    );
+    reject(
+        "fn run<F: Fn(i64{0..100})->i64>(f:F,n:i64)->i64 {ret f(n);}",
+        "E_PRECOND_FAIL",
+    );
+    ok("fn run<F: Fn(i64{0..100})->i64>(f:F,n:i64{0..100})->i64 {ret f(n);}");
+    let overflow = "fn test()->i64 {let f = |x:i64| x + 1; ret f(1);}";
+    reject(overflow, "E_INT_OVERFLOW");
+    assert!(verified(overflow, CrateCapPolicy::unrestricted())
+        .iter()
+        .any(|d| d.code == "E_INT_OVERFLOW"));
+    ok("fn test()->i64 {let f = |x:i64| wrapping_add(x, 1); ret f(1);}");
+}
+
+#[test]
+fn imported_callable_preserves_the_private_body_and_caller_scope() {
+    let mut p = parse("pub fn apply<F: Fn(i64)->i64>(callback:F,n:i64)->i64 {ret callback(n);} fn helper(n:i64)->i64 {ret n ^ 1;} fn main()->i64 {ret apply(|n| helper(n),43);}");
+    p.functions[0].crate_name = "dep".into();
+    p.functions[1].crate_name = "app".into();
+    p.functions[2].crate_name = "app".into();
+    check_closures(&p).unwrap();
+    let concrete = word_mono::elaborate_program(&p).unwrap();
+    let mut cache = ProofCache::load("/tmp/word_verify_closures_unused");
+    let diags = Verifier::new(&concrete)
+        .verify_program(&mut cache, false)
+        .diagnostics;
+    assert!(diags.is_empty(), "{diags:?}");
+}
+
+#[test]
+fn nested_receivers_keep_their_kind_and_are_reborrowed_sequentially() {
+    ok("fn test(n:i64)->i64 {let f = || {n = 1; ret n;}; let g = || f(); g(); ret f();}");
+    reject(
+        "fn test(n:i64)->i64 {let f = || {n = 1; ret n;}; let g = || f(); f(); ret g();}",
+        "E_CLOSURE_ALIAS",
+    );
+    reject(
+        "fn test<F:FnOnce()->i64>(f:F)->i64 {let g = || f(); g(); ret g();}",
+        "E_CLOSURE_ONCE",
+    );
+    reject(
+        "fn test<F:FnMut()->i64>(f:F)->i64 {let g = || f(); f(); ret g();}",
+        "E_CLOSURE_ALIAS",
+    );
+}
+
+#[test]
+fn each_callback_has_its_own_effect_budget() {
+    ok("fn pair<A:Fn()->i64, B:Fn()->i64 eff {io}>(a:A,b:B)->i64 eff {io} {a(); ret b();} fn test()->i64 eff {io} {ret pair(|| 0, || {io.println(1); ret 2;});}");
+}
+
+#[test]
+fn generated_definitions_reject_stack_escape_and_check_uninvoked_drop_effects() {
+    let stack = "fn test()->Slice<u8> { let make = || -> Slice<u8> { let a: [u8; 4] = [1,2,3,4]; ret slice.from_array(a,0,4); }; ret make(); }";
+    reject(stack, "E_STACK_ESCAPE");
+    assert!(verified(stack, CrateCapPolicy::unrestricted())
+        .iter()
+        .any(|d| d.code == "E_STACK_ESCAPE"));
+    let never =
+        format!("{TAG} fn test()->i64 {{let t = Tag {{n: 1}}; let f = move || read(t); ret 0;}}");
+    assert!(verified(&never, CrateCapPolicy::unrestricted())
+        .iter()
+        .any(|d| d.code == "E_EFFECT_DENIED"));
+    let hidden = format!("{TAG} fn run<F: Fn()->i64>(f:F)->i64 {{ret f();}} fn test()->i64 eff {{io}} {{ret run(|| {{let t = Tag {{n:1}}; ret 0;}});}}");
+    reject(&hidden, "E_CLOSURE_EFFECT");
+}
+
+#[test]
+fn a_similarly_named_private_function_is_not_a_generated_edge() {
+    let mut p = parse("fn hidden()->i64 {ret 0;} fn test()->i64 {ret hidden();}");
+    let name = "hidden__g_123456789abcdef0";
+    p.functions[0].name = name.into();
+    let StmtKind::Return(Expr {
+        kind: ExprKind::Call { callee, .. },
+        ..
+    }) = &mut p.functions[1].body[0].kind
+    else {
+        panic!()
+    };
+    *callee = name.into();
+    p.functions[0].crate_name = "dep".into();
+    p.functions[1].crate_name = "app".into();
+    let mut cache = ProofCache::load("/tmp/word_verify_closures_unused");
+    let diags = Verifier::new(&p)
+        .verify_program(&mut cache, false)
+        .diagnostics;
+    assert!(
+        diags.iter().any(|d| d.code == "E_PRIVATE_ACCESS"),
+        "{diags:?}"
+    );
+}
+
+#[test]
+fn a_reborrow_lasts_until_the_last_transitive_receiver_finishes() {
+    let wrap = "fn test<F:FnMut()->i64>(f:F)->i64 {let g = || f(); let h = || g(); let k = || h();";
+    reject(&format!("{wrap} f(); ret k();}}"), "E_CLOSURE_ALIAS");
+    reject(&format!("{wrap} g(); ret k();}}"), "E_CLOSURE_ALIAS");
+    ok(&format!("{wrap} k(); ret f();}}"));
+}

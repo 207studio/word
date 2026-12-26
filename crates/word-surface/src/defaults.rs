@@ -285,7 +285,8 @@ impl<'a> Defaults<'a> {
                 total.branch(2);
                 total
             }
-            ExprKind::Var(_)
+            ExprKind::Closure(_)
+            | ExprKind::Var(_)
             | ExprKind::Int(_)
             | ExprKind::SpecInt(_)
             | ExprKind::RefSubject(_)
@@ -439,6 +440,16 @@ impl<'a> Defaults<'a> {
                 });
             }
             match &mut e.kind {
+                ExprKind::Closure(closure) => {
+                    let mut scope = locals.cloned();
+                    if let Some(scope) = &mut scope {
+                        scope.extend(closure.params.iter().map(|p| p.name.clone()));
+                    }
+                    match &mut closure.body {
+                        ClosureBody::Expr(body) => self.expr(body, scope.as_ref())?,
+                        ClosureBody::Block(body) => self.stmts(body, scope.as_ref())?,
+                    }
+                }
                 ExprKind::Var(name) => {
                     if locals.is_some_and(|scope| !scope.contains(name)) {
                         self.bind(name, e.span)?;

@@ -727,7 +727,8 @@ impl<'t, 'a> Flow<'t, 'a> {
                 args,
                 type_args,
             } => self.call(e, callee, args, type_args),
-            ExprKind::MethodCall { .. }
+            ExprKind::Closure(_)
+            | ExprKind::MethodCall { .. }
             | ExprKind::Try(_)
             | ExprKind::IfExpr { .. }
             | ExprKind::MatchExpr { .. } => Val::default(),

@@ -132,6 +132,9 @@ pub(super) fn rename_fn_in_program(prog: &mut Program, old_name: &str, new_name:
         if f.name == old_name {
             f.name = new_name.to_string();
         }
+        if f.params.iter().any(|p| p.name == old_name) {
+            continue;
+        }
         for p in &mut f.params {
             if let Some(ref mut r) = p.refinement {
                 rename_callee_in_expr(r, old_name, new_name);
@@ -178,7 +181,9 @@ pub(super) fn rename_callee_in_stmts(stmts: &mut [Stmt], old_name: &str, new_nam
                     if let Some(ref mut p) = arm.pattern {
                         rename_callee_in_expr(p, old_name, new_name);
                     }
-                    rename_callee_in_stmts(&mut arm.body, old_name, new_name);
+                    if arm.binding.as_deref() != Some(old_name) {
+                        rename_callee_in_stmts(&mut arm.body, old_name, new_name);
+                    }
                 }
                 if let Some(ref mut r) = refinement {
                     rename_callee_in_expr(r, old_name, new_name);
@@ -206,7 +211,9 @@ pub(super) fn rename_callee_in_stmts(stmts: &mut [Stmt], old_name: &str, new_nam
                     if let Some(ref mut p) = arm.pattern {
                         rename_callee_in_expr(p, old_name, new_name);
                     }
-                    rename_callee_in_stmts(&mut arm.body, old_name, new_name);
+                    if arm.binding.as_deref() != Some(old_name) {
+                        rename_callee_in_stmts(&mut arm.body, old_name, new_name);
+                    }
                 }
             }
             StmtKind::While {
@@ -230,6 +237,10 @@ pub(super) fn rename_callee_in_stmts(stmts: &mut [Stmt], old_name: &str, new_nam
                 rename_callee_in_expr(e, old_name, new_name);
             }
             StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        }
+        if matches!(&stmt.kind,StmtKind::Let{name,..} | StmtKind::LetMatch{name,..} if name == old_name)
+        {
+            break;
         }
     }
 }
@@ -304,6 +315,17 @@ pub(super) fn rename_callee_in_expr(expr: &mut Expr, old_name: &str, new_name: &
                 rename_callee_in_expr(a, old_name, new_name);
             }
         }
+        ExprKind::Closure(c) => {
+            if c.params.iter().any(|p| p.name == old_name) {
+                return;
+            }
+            match &mut c.body {
+                word_ast::ClosureBody::Expr(e) => rename_callee_in_expr(e, old_name, new_name),
+                word_ast::ClosureBody::Block(body) => {
+                    rename_callee_in_stmts(body, old_name, new_name)
+                }
+            }
+        }
         ExprKind::Try(x) => rename_callee_in_expr(x, old_name, new_name),
         ExprKind::IfExpr {
             cond,
@@ -320,7 +342,9 @@ pub(super) fn rename_callee_in_expr(expr: &mut Expr, old_name: &str, new_name: &
                 if let Some(ref mut p) = arm.pattern {
                     rename_callee_in_expr(p, old_name, new_name);
                 }
-                rename_callee_in_stmts(&mut arm.body, old_name, new_name);
+                if arm.binding.as_deref() != Some(old_name) {
+                    rename_callee_in_stmts(&mut arm.body, old_name, new_name);
+                }
             }
         }
     }

@@ -31,6 +31,7 @@ impl SurfaceResolver {
         for f in &program.functions {
             let sig = FnSigInfo {
                 type_params: f.type_params.clone(),
+                type_bounds: f.type_bounds.clone(),
                 param_tys: f.params.iter().map(|p| p.ty.clone()).collect(),
                 param_modes: f.params.iter().map(|p| p.ownership).collect(),
                 ret_mode: f.ret_ownership,
@@ -63,6 +64,7 @@ impl SurfaceResolver {
                 e.name.clone(),
                 FnSigInfo {
                     type_params: Vec::new(),
+                    type_bounds: Vec::new(),
                     param_tys: e.params.iter().map(|p| p.ty.clone()).collect(),
                     param_modes: e.params.iter().map(|p| p.ownership).collect(),
                     ret_mode: Ownership::Copy,
@@ -92,7 +94,7 @@ impl SurfaceResolver {
     }
 
     pub(super) fn resolve_program(&self, program: &mut Program) -> Result<(), String> {
-        let no_bounds: HashMap<String, Vec<TypeBound>> = HashMap::new();
+        let no_bounds: HashMap<String, Vec<Bound>> = HashMap::new();
         for c in &mut program.consts {
             self.resolve_expr(
                 &mut c.value,
@@ -218,7 +220,7 @@ impl SurfaceResolver {
                 }
                 bind_ty(&mut env, &p.name, Some(p.ty.clone()));
             }
-            let mut bounds_map: HashMap<String, Vec<TypeBound>> = HashMap::new();
+            let mut bounds_map: HashMap<String, Vec<Bound>> = HashMap::new();
             for tp in &f.type_params {
                 bounds_map.entry(tp.clone()).or_default();
             }
@@ -226,6 +228,20 @@ impl SurfaceResolver {
                 bounds_map.entry(tp.clone()).or_default().extend(bs.clone());
             }
             for p in &mut f.params {
+                if let Type::TypeParam(tp) = &p.ty {
+                    if let Some(sig) = bounds_map
+                        .get(tp)
+                        .and_then(|bs| super::resolve_calls::unique_callable(bs))
+                    {
+                        env.insert(
+                            p.name.clone(),
+                            super::LocalType::Callback {
+                                inputs: sig.inputs.iter().map(|p| Some(p.ty.clone())).collect(),
+                                result: Some(sig.result.ty.clone()),
+                            },
+                        );
+                    }
+                }
                 if let Some(ref mut pref) = p.refinement {
                     let mut p_env = env.clone();
                     bind_ty(&mut p_env, "v", Some(p.ty.clone()));

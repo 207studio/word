@@ -96,6 +96,19 @@ The gate expands each template in `try-exits/` twice, using `?` and explicit con
 
 The gate also checks diagnostic codes against passing controls and runs the IR tests for transfers, scope cleanup, writeback and plan consistency. The report counts backend traces separately from Rust tests. Omitting `--wordc` uses the CLI built by the integration test.
 
+## Stage 5 checks
+
+```bash
+hstn cargo test -p word-ir-lower --test closure_cost
+python3 bench/word3_metrics.py check closures --wordc "$W" --out "$OUT"
+```
+
+Each pair in `closures/` passes the same arguments through a closure or explicit functions. The Rust tests check the capture modes, direct HIR calls, parameter ownership, exports and interpreted results. They compare the entire optimized IR after numbering functions in call order and removing parameter names. Operation counts include terminators. Slot bytes sum the declared IR slots across the module. Copy bytes count explicit IR memory copies.
+
+The metrics gate matches the supplied compiler's release IR to each original Rust dump. It audits the original programs with exactly their expected crate budgets and checks that removing `io` rejects the two owners with destructors. The moved case drops 58 after invocation and 59 on the unused path. Removing `io` from its callback bound must produce `E_CLOSURE_EFFECT`. WASM32 replaces only the trace output and its effect with an imported `env.trace` and `ffi`. Node runs both `main` and a second input through the exported `probe`.
+
+Code bytes measure the release WASM code section payload including its vector and size prefixes. Body sizes and stack allocations are measured separately for each function and compared as sorted lists. Frame bytes come from the stack pointer subtraction in the emitted prologue. They exclude VM locals and do not estimate peak call stack depth. Missing observations, extra exports, tables, allocations, mismatched results or any cost difference fail the gate.
+
 ## Frozen inputs
 
 - `loops/positive.tsv` holds 118 clauses on 56 explicit loops. The example, kernel and standard library counts are 14/30, 13/26 and 29/62 respectively. The only unranked loop is the diverging spin in `std-alloc`. `loops/negative.tsv` isolates 12 clauses on six loops. The Rust collector uses the compiler lexer and syntax declarations before lowering. Offsets are half-open UTF-8 byte ranges. `ordinal` counts loops within their original owner, `path` includes enclosing loops, and `from` and `to` delimit each written clause including its keyword. The hash covers those exact bytes.
