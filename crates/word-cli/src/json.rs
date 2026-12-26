@@ -3,6 +3,18 @@ use word_hash::{collect_fn_callees, contract_hash};
 use word_pkg::PkgError;
 use word_verify::Diagnostic;
 
+pub fn diagnostic_code<'a>(code: &'a str, message: &str) -> &'a str {
+    if matches!(code, "E_PARSE" | "E_PARSE_ERROR")
+        && message
+            .split_once(": ")
+            .is_some_and(|(_, text)| text.starts_with("E_DUPLICATE_DEC: "))
+    {
+        "E_DUPLICATE_DEC"
+    } else {
+        code
+    }
+}
+
 /// Extracts `(Some(line), Some(col))` from lexer/parser diagnostics containing `"line <L>:<C>:"`
 /// (or `"line <L>:<C>"`).
 pub fn extract_line_col(msg: &str) -> (Option<usize>, Option<usize>) {
@@ -194,6 +206,7 @@ pub fn emit_error(
     message: &str,
     fix_hint: Option<&str>,
 ) {
+    let code = diagnostic_code(code, message);
     if agent_fmt {
         println!(
             "{}",

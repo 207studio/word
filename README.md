@@ -36,6 +36,27 @@ To cross-check the solver, build `smt_oracle` and `wordc` in the same directory 
 
 For an incomplete expression such as `let y = x +` followed by `ret 0`, the parser reports `E_PARSE` at the `ret` token. A postcondition such as `ens ret >= 0` can still refer to the result. Both `if` and `match` can produce values.
 
+### Loop contracts
+
+For a counting loop, the verifier can infer inductive bounds and a decreasing integer measure. For example, the following function checks both the zero-iteration case and the countdown to zero.
+
+```word
+fn count_down(n: i64) -> i64
+    req n >= 0
+    ens ret == 0
+{
+    let remaining = n
+    while remaining > 0 {
+        remaining = remaining - 1
+    }
+    ret remaining
+}
+```
+
+The verifier checks each proposed bound at entry, on every ordinary back-edge and at a `break`. It checks that the measure is nonnegative when the body runs and that it decreases to another nonnegative value on every back-edge. A `break` can exit while the guard is still true.
+
+If inference cannot prove the loop, supply `inv` clauses and a `dec` expression. Every written clause remains mandatory. A second `dec` on the same loop gives `E_DUPLICATE_DEC`. The `diverge` effect explicitly permits a loop without a termination proof. See the [loop replay checks](bench/word3/README.md#stage-2-checks) for the deletion experiment.
+
 ## Targets
 
 `linux-x64`, `linux-arm64`, `android-arm64`, `macos-arm64`, `ios-arm64`, `windows-x64`, `wasm32`, `baremetal-x64`. Not every library or intrinsic is available on every target; each `Word.toml` under `std/` lists what its crate supports.

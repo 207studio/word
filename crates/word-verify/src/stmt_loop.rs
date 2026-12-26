@@ -1,12 +1,21 @@
-use crate::array_ssa::marked_array;
+use crate::array_ssa::{marked_array, written_marker};
+use crate::loop_plan::{Frame, Plan};
 use crate::smt_bridge::Obligation;
 use crate::state::{ResourceStatus, VerifyState};
-use crate::stmt::has_call;
 use crate::summary::stmts_contain_break;
 use crate::UnitCx;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
+
+struct Loop<'a> {
+    f: &'a FnDecl,
+    stmt: &'a Stmt,
+    fn_ret_ty: &'a Type,
+    assigned: BTreeSet<String>,
+    guard_writes: bool,
+}
 
 impl<'a> UnitCx<'_, 'a> {
     #[inline(never)]
@@ -19,6 +28,129 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> bool {
         let StmtKind::While {
             cond,
+            body,
+            invariants,
+            decreases,
+        } = &stmt.kind
+        else {
+            return false;
+        };
+        let mut assigned = BTreeSet::new();
+        self.collect_expr_mutated_structs(f, cond, &mut assigned);
+        let guard_writes = !assigned.is_empty();
+        self.collect_assigned_vars_deep(f, body, &mut assigned);
+        let mut pending: Vec<_> = assigned
+            .iter()
+            .map(|k| marked_array(k).unwrap_or(k).to_string())
+            .collect();
+        let mut visited = BTreeSet::new();
+        while let Some(key) = pending.pop() {
+            if !visited.insert(key.clone()) {
+                continue;
+            }
+            if let Some(peers) = st.array_slice_aliases.get(&key) {
+                for peer in peers {
+                    if st.arrays.contains_key(peer) {
+                        assigned.insert(written_marker(peer));
+                    }
+                    pending.push(peer.clone());
+                }
+            }
+        }
+        let context = Loop {
+            f,
+            stmt,
+            fn_ret_ty,
+            assigned,
+            guard_writes,
+        };
+        let diverges = f.effects.iter().any(|e| e == "diverge");
+        let plan = if let Some(selected) = self.discovery.selected(stmt, st) {
+            selected
+        } else if crate::loop_replay::written_only()
+            || guard_writes
+            || diverges
+            || (decreases.is_some() && !invariants.is_empty())
+        {
+            Plan::default()
+        } else {
+            let plan = self.discover(&context, st, cond, body, decreases.is_some());
+            self.discovery.remember(stmt, &plan);
+            plan
+        };
+        let outer = std::mem::take(&mut self.rejected);
+        let returns = self.check_loop(&context, st, Rc::new(plan));
+        self.rejected = outer;
+        returns
+    }
+
+    fn discover(
+        &mut self,
+        context: &Loop<'_>,
+        st: &VerifyState,
+        cond: &Expr,
+        body: &[Stmt],
+        pinned: bool,
+    ) -> Plan {
+        let limit = self.discovery_limit();
+        let baseline = || {
+            if pinned {
+                Plan::default()
+            } else {
+                crate::loop_plan::counting_baseline(self, st, cond, &context.assigned)
+            }
+        };
+        if self.exhausted(limit) {
+            return baseline();
+        }
+        let entry = st.isolated();
+        let mut plan = crate::loop_plan::generate(self, &entry, cond, body, &context.assigned);
+        if !pinned && plan.ranks.is_empty() {
+            return Plan::default();
+        }
+        plan.filter_entry(&self.discovery_context(limit), &entry);
+        let ranks = std::mem::take(&mut plan.ranks);
+        let mut removals = 0;
+        for rank in 0..if pinned { 1 } else { ranks.len() } {
+            plan.ranks = ranks.get(rank).cloned().into_iter().collect();
+            loop {
+                if self.exhausted(limit) {
+                    return baseline();
+                }
+                let mut trial = self.discovery_context(limit);
+                trial.check_loop(context, &mut st.isolated(), Rc::new(plan.clone()));
+                if trial.diagnostics.is_empty() && trial.rejected.is_empty() {
+                    self.discovery.accept_nested(trial.discovery);
+                    return plan;
+                }
+                if trial.rejected.is_empty() {
+                    break;
+                }
+                if removals == 8 {
+                    return baseline();
+                }
+                plan.prune(&trial.rejected);
+                removals += 1;
+            }
+        }
+        if pinned {
+            Plan::default()
+        } else {
+            plan
+        }
+    }
+
+    #[inline(never)]
+    fn check_loop(&mut self, context: &Loop<'_>, st: &mut VerifyState, plan: Rc<Plan>) -> bool {
+        let Loop {
+            f,
+            stmt,
+            fn_ret_ty,
+            ref assigned,
+            guard_writes,
+        } = *context;
+        let StmtKind::While {
+            cond,
             invariants,
             decreases,
             body,
@@ -27,44 +159,8 @@ impl<'a> UnitCx<'_, 'a> {
             return false;
         };
         let allows_diverge = f.effects.iter().any(|e| e == "diverge");
-        let mut eff_invs: Vec<Expr> = invariants.clone();
-        let mut eff_dec: Option<Expr> = decreases.clone();
-        if !allows_diverge && eff_invs.is_empty() && eff_dec.is_none() {
-            if let ExprKind::BinOp(BinOp::Lt, lhs, rhs) = &cond.kind {
-                if let ExprKind::Var(_) = &lhs.kind {
-                    let sp = stmt.span;
-                    let ge_zero = Expr {
-                        kind: ExprKind::BinOp(
-                            BinOp::Ge,
-                            lhs.clone(),
-                            Box::new(Expr {
-                                kind: ExprKind::Int(0),
-                                span: sp,
-                            }),
-                        ),
-                        span: sp,
-                    };
-                    let le_rhs = Expr {
-                        kind: ExprKind::BinOp(BinOp::Le, lhs.clone(), rhs.clone()),
-                        span: sp,
-                    };
-                    eff_invs.push(Expr {
-                        kind: ExprKind::BinOp(BinOp::And, Box::new(ge_zero), Box::new(le_rhs)),
-                        span: sp,
-                    });
-                    eff_dec = Some(Expr {
-                        kind: ExprKind::BinOp(BinOp::Sub, rhs.clone(), lhs.clone()),
-                        span: sp,
-                    });
-                }
-            }
-        }
-        let invariants = &eff_invs;
-        let decreases = &eff_dec;
-
-        // SOUNDNESS FIX (Mythos): Verify `while` condition on entry!
-        let _ = self.verify_expr(f, cond, st);
-
+        let decreases = decreases.as_ref().or_else(|| plan.ranks.first());
+        self.check_candidates(f, st, &plan, &stmt.span, "E_LOOP_INV_ENTRY");
         for inv in invariants {
             self.check_contract_opaque_privacy(f, st, fn_ret_ty, inv);
             match self.contract_formula(inv, st, &HashMap::new()) {
@@ -89,24 +185,27 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
-        if let Some(ref dec_expr) = decreases {
+        if let Some(dec_expr) = decreases {
             self.check_contract_opaque_privacy(f, st, fn_ret_ty, dec_expr);
         }
         if decreases.is_none() && !allows_diverge {
-            self.emit_fn_diag(
-                f,
-                "E_LOOP_NON_TOTAL",
-                &stmt.span,
-                "while loop missing termination variant `dec <expr>` (totality required)".to_string(),
-                Some("totality: dec >= 0 && dec' < dec".to_string()),
-                "add `dec <non-negative decreasing expression>` (e.g. `dec n - i`) or declare `eff { diverge }`".to_string(),
-            );
+            self.emit_diag_structured(crate::Report {
+                code: "E_LOOP_NON_TOTAL",
+                cause: crate::DiagCause::InsufficientInvariant,
+                owner: crate::Owner {
+                    function: &f.name,
+                    crate_hint: &f.crate_name,
+                },
+                span: &stmt.span,
+                message: "while loop has no proved termination variant".into(),
+                violated_contract: Some("totality: dec >= 0 && dec' < dec".into()),
+                counterexample: None,
+                known: Vec::new(),
+                missing: Some("a non-negative decreasing expression".into()),
+                hint: "provide a decreasing `dec` and sufficient loop invariants".into(),
+            });
         }
 
-        // Collect every variable, struct/slice field mutated, AND buffer freed in BOTH `cond` and `body`!
-        let mut assigned = BTreeSet::new();
-        self.collect_expr_mutated_structs(f, cond, &mut assigned);
-        self.collect_assigned_vars_deep(f, body, &mut assigned);
         let mut freed_in_cond = BTreeSet::new();
         self.collect_expr_freed_bufs(f, cond, &mut freed_in_cond);
         let mut freed_in_loop = freed_in_cond.clone();
@@ -120,10 +219,12 @@ impl<'a> UnitCx<'_, 'a> {
 
         let mut body_st = st.clone();
         body_st.break_states = Vec::new();
-        body_st
-            .active_loop_invs
-            .push((invariants.to_vec(), pre_loop_roots.clone()));
-        self.havoc_assigned_set(&mut body_st, &assigned);
+        body_st.active_loop_invs.push(Frame {
+            written: invariants.to_vec(),
+            roots: pre_loop_roots.clone(),
+            plan: plan.clone(),
+        });
+        self.havoc_assigned_set(&mut body_st, assigned);
         let pre_body_freed = if body_can_repeat {
             &freed_in_loop
         } else {
@@ -139,39 +240,48 @@ impl<'a> UnitCx<'_, 'a> {
             self.prescan_while_body_taint(f, body, st, &resized, &mut body_st);
         }
 
+        plan.assume(&mut body_st);
         for inv in invariants {
             if let Some(inv_form) = self.contract_formula(inv, &mut body_st, &HashMap::new()) {
                 body_st.path_conds.push(inv_form);
-            }
-        }
-        if let Some((cond_form, _)) = self.eval_condition(f, cond, &mut body_st) {
-            body_st.assume_guard(cond_form);
-        }
-
-        let dec_before = decreases.as_ref().and_then(|d| {
-            let e = self.contract_measure_on(d, &mut body_st, &HashMap::new());
-            if let Some(ref le) = e {
-                let non_neg = Formula::ge(le.clone(), LinExpr::constant(0));
-                self.check_obligation(
-                    f,
-                    &mut body_st,
-                    &non_neg,
-                    Obligation {
-                        code: "E_LOOP_DEC_NEG",
-                        msg: &format!(
-                            "termination measure `{}` may be negative inside loop",
-                            d.to_source()
-                        ),
-                        violated: Some(format!("{} >= 0", d.to_source())),
-                        span: &d.span,
-                        hint: "strengthen loop invariant `inv` to prove termination measure >= 0",
-                    },
-                );
             } else {
-                self.push_undecidable(f, d);
+                self.push_undecidable_once(f, inv);
             }
-            e
+        }
+        let dec_before = decreases.and_then(|d| {
+            let value = self.contract_measure_on(d, &mut body_st, &HashMap::new());
+            if value.is_none() {
+                self.push_undecidable_once(f, d);
+            }
+            value
         });
+        let audit = self.loop_audit(f, stmt, &body_st);
+        let header = body_st.clone();
+        let meaning = self.eval_condition(f, cond, &mut body_st);
+        let mut false_exit = body_st.clone();
+        if let Some((entered, exited)) = meaning {
+            body_st.assume_guard(entered);
+            false_exit.assume_guard(exited);
+        }
+        self.loop_audit_guard(f, &audit, &body_st);
+        if let Some((d, le)) = decreases.zip(dec_before.as_ref()) {
+            let non_neg = Formula::ge(le.clone(), LinExpr::constant(0));
+            self.check_obligation(
+                f,
+                &mut body_st,
+                &non_neg,
+                Obligation {
+                    code: "E_LOOP_DEC_NEG",
+                    msg: &format!(
+                        "termination measure `{}` may be negative inside loop",
+                        d.to_source()
+                    ),
+                    violated: Some(format!("{} >= 0", d.to_source())),
+                    span: &d.span,
+                    hint: "strengthen loop invariant `inv` to prove termination measure >= 0",
+                },
+            );
+        }
 
         let bottom = crate::loops::bottom_exit(cond, body);
         let iteration = bottom.as_ref().map_or(body.as_slice(), |b| b.prefix);
@@ -191,6 +301,18 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         if !body_returns {
+            for buf in body_st.freed_bufs.difference(&header.freed_bufs) {
+                if st.buf_caps.contains_key(buf) {
+                    self.emit_fn_diag(
+                        f,
+                        "E_USE_AFTER_FREE",
+                        &stmt.span,
+                        format!("loop releases outer buffer `{buf}` before its next iteration"),
+                        Some(format!("buffer `{buf}` remains live")),
+                        "move the allocation inside the loop or release it after the loop".into(),
+                    );
+                }
+            }
             self.check_scoped_leaks(f, &body_st, &pre_linear_keys, &stmt.span);
             for (k, (_, _, pre_stat)) in &pre_linear {
                 if let Some((_, _, post_stat)) = body_st.linear_state.get(k) {
@@ -210,8 +332,39 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
 
-            let measure = decreases.as_ref().zip(dec_before);
+            self.loop_audit_edge(f, &audit, &body_st, &pre_loop_roots);
+            self.check_candidates(f, &mut body_st, &plan, &stmt.span, "E_LOOP_INV_PRESERVE");
+            let measure = decreases.zip(dec_before);
             self.check_loop_preservation(f, &mut body_st, (invariants, measure), &pre_loop_roots);
+        }
+
+        self.loop_audit_end(f, audit);
+        if bottom.is_none() {
+            let mut out = if !body_st.break_states.is_empty() || stmts_contain_break(body) {
+                if guard_writes
+                    || !freed_in_cond.is_empty()
+                    || header
+                        .ssa_map
+                        .iter()
+                        .any(|(k, v)| false_exit.ssa_map.get(k) != Some(v))
+                {
+                    self.emit_fn_diag(
+                        f,
+                        "E_LOOP_GUARD_EFFECT",
+                        &cond.span,
+                        "cannot join a mutating loop condition with a break exit".into(),
+                        None,
+                        "move the state update into the loop body".into(),
+                    );
+                }
+                self.unmodeled_assumption = true;
+                header
+            } else {
+                false_exit
+            };
+            out.active_loop_invs.pop();
+            out.break_states = std::mem::take(&mut st.break_states);
+            *st = out;
         }
 
         for br in &body_st.break_states {
@@ -363,21 +516,6 @@ impl<'a> UnitCx<'_, 'a> {
             return false;
         }
 
-        self.havoc_assigned_set(st, &assigned);
-        for inv in invariants {
-            if let Some(inv_form) = self.contract_formula(inv, st, &HashMap::new()) {
-                st.path_conds.push(inv_form);
-            }
-        }
-        let exit_fact = if stmts_contain_break(body) {
-            None
-        } else {
-            self.loop_exit_fact(f, cond, st)
-        };
-        match exit_fact {
-            Some(exited) => st.assume_guard(exited),
-            None => self.unmodeled_assumption = true,
-        }
         false
     }
 
@@ -473,32 +611,6 @@ impl<'a> UnitCx<'_, 'a> {
         for v in assigned {
             self.assume_invariants_along(st, v);
         }
-    }
-
-    /// What holds after `cond` evaluated to false. A condition with calls is evaluated once more
-    /// on the exit state so their postconditions apply; its checks were already made in the body.
-    fn loop_exit_fact(&mut self, f: &FnDecl, cond: &Expr, st: &mut VerifyState) -> Option<Formula> {
-        if !has_call(cond) {
-            return self
-                .bool_meaning_of(cond, st, &HashMap::new())
-                .map(|(_, no)| no);
-        }
-        let reported = self.diagnostics.len();
-        let linear = st.linear_state.clone();
-        let counters = (
-            st.proven_obligations,
-            st.eliminated_bounds_checks,
-            st.eliminated_div_checks,
-        );
-        let meaning = self.eval_condition(f, cond, st);
-        self.diagnostics.truncate(reported);
-        st.linear_state = linear;
-        (
-            st.proven_obligations,
-            st.eliminated_bounds_checks,
-            st.eliminated_div_checks,
-        ) = counters;
-        meaning.map(|(_, no)| no)
     }
 }
 

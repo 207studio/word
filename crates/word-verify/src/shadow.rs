@@ -3,12 +3,26 @@ use word_ast::ast::*;
 
 /// Gives every binding that shadows one from an enclosing block its own name, so that
 /// facts about the inner value can never be merged into the outer one.
-struct Renamer {
+struct Renamer<'a> {
     scopes: Vec<HashMap<String, String>>,
     fresh: usize,
+    replay: Option<(Span, &'a mut [Expr])>,
 }
 
-impl Renamer {
+impl Renamer<'_> {
+    fn new(f: &FnDecl) -> Self {
+        let params = f
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.name.clone()))
+            .collect();
+        Self {
+            scopes: vec![params],
+            fresh: 0,
+            replay: None,
+        }
+    }
+
     fn resolve(&self, name: &mut String) {
         if let Some(to) = self.scopes.iter().rev().find_map(|s| s.get(name.as_str())) {
             name.clone_from(to);
@@ -148,6 +162,15 @@ impl Renamer {
                 decreases,
                 body,
             } => {
+                if self
+                    .replay
+                    .as_ref()
+                    .is_some_and(|(span, _)| *span == s.span)
+                {
+                    if let Some((_, properties)) = self.replay.take() {
+                        properties.iter_mut().for_each(|e| self.expr(e));
+                    }
+                }
                 self.expr(cond);
                 invariants
                     .iter_mut()
@@ -163,16 +186,14 @@ impl Renamer {
 }
 
 pub(crate) fn rename_shadowed(f: &FnDecl) -> Vec<Stmt> {
-    let params = f
-        .params
-        .iter()
-        .map(|p| (p.name.clone(), p.name.clone()))
-        .collect();
-    let mut renamer = Renamer {
-        scopes: vec![params],
-        fresh: 0,
-    };
     let mut body = f.body.clone();
-    renamer.block(&mut body);
+    Renamer::new(f).block(&mut body);
     body
+}
+
+pub(crate) fn bind_loop_properties(f: &FnDecl, span: Span, properties: &mut [Expr]) -> bool {
+    let mut renamer = Renamer::new(f);
+    renamer.replay = Some((span, properties));
+    renamer.block(&mut f.body.clone());
+    renamer.replay.is_none()
 }

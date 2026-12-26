@@ -49,6 +49,9 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn prove(&self, conds: &Facts, goal: &Formula) -> Result<(), ProveErr> {
+        if !self.discovery_query() {
+            return Err(ProveErr::Unknown("loop discovery budget".into()));
+        }
         word_verify_logic::prove(conds, &self.definitions, goal, &SolverConfig::default())
     }
 

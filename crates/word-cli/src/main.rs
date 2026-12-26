@@ -3,6 +3,7 @@ mod fmt;
 mod json;
 mod link;
 mod load;
+mod loop_replay;
 mod merge;
 mod pipeline;
 mod run;
@@ -387,6 +388,20 @@ fn main() {
 fn compiler_main() {
     let args: Vec<String> = env::args().collect();
     let agent_fmt_any = wants_agent_format(&args, false);
+    if let Err(error) = loop_replay::configure(&args) {
+        emit_error(
+            agent_fmt_any,
+            "E_SHADOW_REPLAY",
+            None,
+            None,
+            None,
+            None,
+            None,
+            &error,
+            None,
+        );
+        process::exit(2);
+    }
 
     if args.len() < 2 {
         if agent_fmt_any {
@@ -976,7 +991,7 @@ fn cmd_inspect(args: &[String]) {
                 .map(|(code, f_str, line, col, msg)| {
                     format!(
                         "{{\"code\": {}, \"file\": {}, \"line\": {}, \"col\": {}, \"error\": {}, \"message\": {}, \"fix_hint\": {}}}",
-                        json_str(code),
+                        json_str(json::diagnostic_code(code, msg)),
                         json_str(f_str),
                         json_opt_usize(*line),
                         json_opt_usize(*col),

@@ -8,6 +8,7 @@ pub mod ids;
 mod index;
 mod intrinsics;
 pub mod memory;
+mod place;
 mod provenance;
 pub mod summary;
 pub mod ty;
@@ -26,6 +27,7 @@ pub use hir::{
 pub use ids::{canonical_key, CrateId, DefEntry, DefId, DefKind, DefTable, LocalId, Visibility};
 pub use index::HirNodeIndex;
 pub use memory::{MemoryFlow, MemorySource};
+pub use place::{LoopVersion, Place, Projection};
 pub use summary::{FnSummary, RoReturn, RoWrite, SummaryStore};
 pub use ty::HirTy;
 

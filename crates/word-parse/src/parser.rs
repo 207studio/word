@@ -2733,7 +2733,13 @@ impl Parser {
                     invariants.push(self.parse_expr_no_struct()?);
                 }
                 TokenKind::Dec => {
-                    self.advance();
+                    let dec = self.advance().span;
+                    if decreases.is_some() {
+                        return Err(format!(
+                            "line {}:{}: E_DUPLICATE_DEC: duplicate `dec` clause on `while` loop",
+                            dec.line, dec.col
+                        ));
+                    }
                     decreases = Some(self.parse_expr_no_struct()?);
                 }
                 _ => break,
@@ -2955,10 +2961,23 @@ impl Parser {
     }
 
     pub fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.parse_expr_with_eof(false)
+    }
+
+    pub fn parse_complete_expr(&mut self) -> Result<Expr, String> {
+        self.parse_expr_with_eof(true)
+    }
+
+    fn parse_expr_with_eof(&mut self, require_eof: bool) -> Result<Expr, String> {
         let root = self.tracking.as_deref().and_then(Tracking::root);
         let siblings = std::mem::take(&mut self.expr_height);
         self.start_node();
-        let result = self.parse_expr_inner();
+        let result = self.parse_expr_inner().and_then(|expr| {
+            if require_eof {
+                self.expect(TokenKind::Eof)?;
+            }
+            Ok(expr)
+        });
         if result.is_err() {
             self.expr_height = siblings;
         } else {

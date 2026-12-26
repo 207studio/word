@@ -1,3 +1,4 @@
+pub mod affine;
 pub mod bits;
 pub mod confirm;
 pub mod facts;

@@ -57,6 +57,24 @@ The CLI obtains the checked HIR from the verifier with `into_hir`. The verifier 
 
 Baseline replay keeps the 23-package capture immutable and verifies the three additional verifier libraries against the Stage 1 graph. It still compares non-debug artifact hashes exactly. The four debug fixtures must each describe three frame-relative variables and preserve the ordered source files and line numbers. The fast profiles keep the original instruction addresses. Release profiles retain stack stores for debugging, so replay checks the entry address and increasing instruction addresses while recording the new bytes and hashes.
 
+## Stage 2 checks
+
+Build the current compiler and run each suite from the repository root. Use the environment and evidence directory from the build instructions above.
+
+```bash
+hstn cargo build --frozen --release --bin wordc --bin smt_oracle
+python3 bench/word3_metrics.py check loop-replay --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py check loop-mutations --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py check loop-holdout --wordc "$W" --out "$OUT"
+python3 -B -m unittest bench/test_word3_loops.py
+```
+
+`loop-replay` replaces only the bytes of selected clauses with spaces in a temporary archive of the frozen revision. It checks the combined edits twice, once with the ordinary compiler and once with the original clauses as separate proof goals. Source counts use the 56 positive loops and 118 clauses. Replay counts use every distinct loop, concrete verification unit and clause. The evidence also checks repeated visits within each invocation. A clause counts as deleted only when all of its instances pass. The remaining token count includes the `inv` and `dec` keywords.
+
+The measurement pass uses `--no-cache`. The harness sets `WORD_LOOP_REPLAY` to a separate TSV file. Each row contains the source path, loop line, loop column, clause ordinal, kind and predicate in that order. Positions and ordinals start at one. An empty file records just the executed loops. The verifier queries omitted invariants before evaluating the guard. It checks the original measure at the guarded header and the next header. Discovery trials produce no replay records. The checks use WORD's ordinary proof engine, so the Z3 comparison remains a separate gate.
+
+`loop-mutations` runs valid controls before checking semantic rejection, including a false original invariant implied only by the guard, invalid old ranks, solver exhaustion and the weakened UTF-8 counter bound. `loop-holdout` measures the 40 positive functions individually and checks their 40 original invalid partners against the frozen diagnostic sets. It credits a deletion only if applying the same deletion to the invalid partner still produces a semantic rejection under ordinary verification. When a batch fails either check, the harness splits it and retries the smaller batches. Keep these inputs separate from template development.
+
 ## Frozen inputs
 
 - `loops/positive.tsv` holds 118 clauses on 56 explicit loops. The example, kernel and standard library counts are 14/30, 13/26 and 29/62 respectively. The only unranked loop is the diverging spin in `std-alloc`. `loops/negative.tsv` isolates 12 clauses on six loops. The Rust collector uses the compiler lexer and syntax declarations before lowering. Offsets are half-open UTF-8 byte ranges. `ordinal` counts loops within their original owner, `path` includes enclosing loops, and `from` and `to` delimit each written clause including its keyword. The hash covers those exact bytes.

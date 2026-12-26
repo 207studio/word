@@ -12,7 +12,7 @@ pub type Meaning = Rc<(Formula, Formula)>;
 const GROUND: u32 = 0;
 const NONE: u32 = u32::MAX;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Names {
     ids: HashMap<Rc<str>, u32>,
     all: Vec<Rc<str>>,
@@ -85,6 +85,14 @@ impl Extend<Formula> for Facts {
 }
 
 impl Facts {
+    pub fn isolated(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            latest: self.latest.clone(),
+            names: Rc::new(RefCell::new(self.names.borrow().clone())),
+        }
+    }
+
     pub fn push(&mut self, formula: Formula) {
         let at = self.items.len() as u32;
         let vars = self.names.borrow_mut().of(&formula);
@@ -172,5 +180,28 @@ impl Facts {
             .collect();
         facts.extend(defined);
         Cone { facts, omitted }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trial_can_intern_and_truncate_while_entry_names_are_borrowed() {
+        let mut entry = Facts::default();
+        let x = LinExpr::var("x");
+        let y = LinExpr::var("y");
+        entry.push(Formula::Le(x.clone()));
+        let mut trial = entry.isolated();
+        {
+            let _names = entry.names.borrow();
+            trial.push(Formula::eq(x.clone(), y.clone()));
+            assert_eq!(trial.cone_of_value(&y).facts.len(), 2);
+            trial.truncate(0);
+            assert!(trial.cone_of_value(&x).facts.is_empty());
+        }
+        assert_eq!(entry.cone_of_value(&x).facts.len(), 1);
+        assert!(entry.cone_of_value(&y).facts.is_empty());
     }
 }

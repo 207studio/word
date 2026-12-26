@@ -3,6 +3,8 @@ use std::ops::Deref;
 
 pub(crate) struct UnitCx<'s, 'p> {
     pub(crate) frozen: &'s Frozen<'p>,
+    pub(crate) discovery: crate::loop_plan::Discovery,
+    pub(crate) rejected: BTreeSet<usize>,
     pub(crate) facts: hir_view::FnFacts,
     pub(crate) fallbacks: usize,
     pub(crate) diagnostics: Vec<Diagnostic>,
@@ -29,6 +31,8 @@ impl<'s, 'p> UnitCx<'s, 'p> {
     pub(crate) fn new(frozen: &'s Frozen<'p>) -> Self {
         Self {
             frozen,
+            discovery: Default::default(),
+            rejected: BTreeSet::new(),
             facts: hir_view::FnFacts::default(),
             fallbacks: 0,
             diagnostics: Vec::new(),

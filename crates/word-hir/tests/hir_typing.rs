@@ -786,3 +786,49 @@ fn long_operator_chains_and_growing_generics_stay_bounded() {
     grow.push('}');
     assert!(build_hir(&parse(&grow)).validate_complete().is_err());
 }
+
+#[test]
+fn loop_places_preserve_bindings_versions_and_typed_projections() {
+    use word_hir::{LoopVersion, Place, Projection};
+
+    let hir = typed(
+        r#"
+        struct Buf { len: i64, data: Slice<u8> }
+        fn f(b: Buf, i: i64) -> i64 {
+            let start = i;
+            let i = b.len;
+            let size = b.data.len;
+            let same = b.data.len();
+            let other = slice.len(b.data);
+            let byte = b.data[i];
+            let ptr = b.data.ptr;
+            let empty = b.data.is_empty();
+            ret i;
+        }
+        "#,
+    );
+    let f = hir.fn_by_name("", "f").unwrap();
+    let head = |at: usize| hir.integer_place(value(&f.body[at]), LoopVersion::Head);
+    let b = Place::head(f.params[0].local);
+    let i = f.params[1].local;
+    assert_eq!(head(0), Some(Place::head(i)));
+    assert_eq!(
+        hir.integer_place(value(&f.body[0]), LoopVersion::Entry),
+        Some(Place::entry(i))
+    );
+    assert_ne!(Place::entry(i), Place::head(i));
+    assert_eq!(
+        head(1),
+        Some(b.clone().project(Projection::Field("len".into())))
+    );
+    let length = b
+        .project(Projection::Field("data".into()))
+        .project(Projection::Length);
+    for at in 2..=4 {
+        assert_eq!(head(at).as_ref(), Some(&length));
+    }
+    for at in 5..=7 {
+        assert_eq!(head(at), None);
+    }
+    assert_ne!(head(8).unwrap().root, i);
+}

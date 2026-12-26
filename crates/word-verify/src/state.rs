@@ -6,7 +6,7 @@ use crate::shared::Shared;
 use crate::MAX_SLICE_LEN;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use word_ast::ast::{BinOp, Expr, Ownership, Type};
+use word_ast::ast::{BinOp, Ownership, Type};
 use word_smt::{Formula, LinExpr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,7 +175,8 @@ pub(crate) struct VerifyState {
     pub(crate) mul_terms: Shared<Vec<(LinExpr, LinExpr, String)>>,
     pub(crate) op_terms: Shared<Vec<OpTerm>>,
     pub(crate) break_states: Vec<Rc<BreakExitState>>,
-    pub(crate) active_loop_invs: Shared<Vec<(Vec<Expr>, HashSet<String>)>>,
+    pub(crate) active_loop_invs: Shared<Vec<crate::loop_plan::Frame>>,
+    pub(crate) locals: Shared<HashMap<String, word_hir::LocalId>>,
     pub(crate) ssa_counter: usize,
     pub(crate) proven_obligations: usize,
     pub(crate) eliminated_bounds_checks: usize,
@@ -196,6 +197,14 @@ pub(crate) struct BreakExitState {
 }
 
 impl VerifyState {
+    pub(crate) fn isolated(&self) -> Self {
+        Self {
+            terms: crate::confirm::Terms::isolated(&self.terms),
+            path_conds: self.path_conds.isolated(),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             crate_name: String::new(),
@@ -230,6 +239,7 @@ impl VerifyState {
             op_terms: Shared::default(),
             break_states: Vec::new(),
             active_loop_invs: Shared::default(),
+            locals: Shared::default(),
             ssa_counter: 0,
             proven_obligations: 0,
             eliminated_bounds_checks: 0,

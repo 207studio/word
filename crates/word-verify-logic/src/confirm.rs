@@ -35,14 +35,14 @@ pub enum Term {
     Branch(Vec<(Rc<Guard>, LinExpr)>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Slot {
     Opaque,
     Known(Term),
     Unusable,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Terms {
     slots: HashMap<String, Slot>,
     disturbed: HashSet<String>,
@@ -55,6 +55,10 @@ pub type Range = (LinExpr, i128, i128);
 pub type Model = BTreeMap<String, i128>;
 
 impl Terms {
+    pub fn isolated(table: &TermTable) -> TermTable {
+        Rc::new(RefCell::new(table.borrow().clone()))
+    }
+
     pub fn issue(&mut self, name: &str) {
         let fresh = if self.havocking {
             Slot::Known(Term::Contract)

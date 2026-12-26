@@ -748,3 +748,114 @@ fn invalid_float_const_initialisers_are_rejected() {
     ok("const A: i8 = 1000.0 as i8 fn f() -> i8 { ret A }");
     ok("const A: i64 = 2.9 as i64 fn f() -> [i64; 2] { let x: [i64; A] = [0; 2] ret x }");
 }
+
+#[test]
+fn inferred_loop_bounds_include_zero_trip_and_stride() {
+    ok("fn f(n: i64) -> i64 req n >= 0 ens ret == 0 { let left = n; while left > 0 { left = left - 1 } ret left }");
+    ok("fn f(n: i64) -> i64 ens ret >= 0 { let i = 0; while i < n { i = i + 1 } ret i }");
+    ok("fn f(n: i64) -> i64 req n >= 1 && n <= 100 ens ret >= n && ret <= n + 2 { let i = 1; while i < n { i = i + 3 } ret i }");
+    ok("fn f(n: i64) -> i64 req n >= 1 && n < 100 ens ret == n + 1 { let i = 1; while i <= n { i = i + 1 } ret i }");
+    ok("fn f(n: i64) -> i64 req n >= 0 ens ret >= -2 && ret < 0 { let i = n; while i >= 0 { i = i - 2 } ret i }");
+    rejects(
+        "fn f(n: i64) -> i64 ens ret == n { let i = 0; while i < n { i = i + 1 } ret i }",
+        "E_POSTCOND_FAIL",
+    );
+}
+
+#[test]
+fn inferred_loop_progress_is_checked_on_every_backedge() {
+    for body in [
+        "i = i",
+        "i = i - 1",
+        "if b { i = i + 1 }",
+        "let i = 1; i = i + 1",
+    ] {
+        rejects(
+            &format!("fn f(b: bool) {{ let i = 0; while i < 9 {{ {body} }} }}"),
+            "E_LOOP_NO_PROGRESS",
+        );
+    }
+    rejects(
+        "fn f(n: i64) req n >= 0 { let i = 0; while i <= n { i = i + 1 } }",
+        "E_INT_OVERFLOW",
+    );
+    rejects(
+        "fn f() { let i = 0; while i < 7 dec i { i = i + 1 } }",
+        "E_LOOP_NO_PROGRESS",
+    );
+    rejects(
+        "fn f() { let i = 0; while i < 7 inv i > 0 { i = i + 1 } }",
+        "E_LOOP_INV_ENTRY",
+    );
+    rejects(
+        "fn f() { let i = 0; while i < 7 inv i <= 7 { i = 8; break } }",
+        "E_LOOP_INV_BREAK",
+    );
+}
+
+#[test]
+fn inferred_bracket_and_accumulator_invariants() {
+    let bracket = |step: &str| {
+        format!("fn f(view a: Slice<i64>, key: i64) -> i64 ens ret >= 0 && ret <= a.len {{ let lo = 0; let hi = a.len; while lo < hi {{ let mid = lo + (hi - lo) / 2; if a[mid] < key {{ lo = {step} }} else {{ hi = mid }} }} ret lo }}")
+    };
+    ok(&bracket("mid + 1"));
+    rejects(&bracket("mid"), "E_LOOP_NO_PROGRESS");
+    ok("fn f(a: [i32; 5]) -> i64 { let i = 0; let s = 0; while i < 5 { s = s + a[i]; i = i + 1 } ret s }");
+    ok("fn f(n: i64) -> i64 req n >= 0 && n <= 100000 ens ret >= 0 { let i = 0; let s = 0; while i < n { s = s + i; i = i + 1 } ret s }");
+}
+
+#[test]
+fn inferred_break_exit_does_not_assume_the_negated_guard() {
+    ok("fn f(a: [i64; 5]) -> i64 ens ret >= -1 && ret < 5 { let i = 0; let x = -1; while i < 5 { if a[i] > 0 { x = i; break } i = i + 1 } ret x }");
+    rejects("fn f(b: bool) -> i64 ens ret == 5 { let i = 0; while i < 5 { if b { break } i = i + 1 } ret i }","E_POSTCOND_FAIL");
+}
+
+#[test]
+fn loop_condition_does_not_restore_a_pre_call_invariant_on_exit() {
+    let clear = "fn clear(inout x: i64) -> bool ens x == 0 && ret == false { x = 0; ret false }";
+    rejects(&format!("{clear} fn f() -> i64 ens ret == 5 {{ let x = 5; while clear(x) inv x == 5 dec 0 {{ break }} ret x }}"),"E_ALIAS_CONFLICT");
+    let set = "struct C { val: i64 } fn clear(x: C) -> bool ens x.val == 0 && ret == false { x.val = 0; ret false }";
+    rejects(&format!("{set} fn f() -> i64 ens ret == 5 {{ let x = C {{ val: 5 }}; while clear(x) inv x.val == 5 dec 0 {{ break }} ret x.val }}"),"E_LOOP_GUARD_EFFECT");
+}
+
+#[test]
+fn inference_uses_independent_masks_constant_steps_and_parameter_ranges() {
+    ok("fn slot(seed: i64) -> i64 ens ret >= 0 && ret < 8 { let p = seed & 7; let i = 0; while i < 31 { p = (p + 1) & 7; i = i + 1 } ret p }");
+    ok("fn sum(n: i64, x: i64) -> i64 req n >= 0 && n <= 12 && x >= 1 && x <= 42 ens ret >= 0 && ret <= n * 42 { let i = 0; let s = 0; while i < n { s = s + x; i = i + 1 } ret s }");
+    ok("fn stride(n: i64) -> i64 req n >= 0 && n < 100 ens ret >= n && ret < n + 4 { let k = 4; let i = 0; while i < n { i = i + k } ret i }");
+    ok("fn count(n: i64) -> i64 req n >= 0 ens ret == n { let i = 0; while i != n { i = i + 1 } ret i }");
+    rejects(
+        "fn missed() { let i = 0; while i != 5 { i = i + 2 } }",
+        "E_LOOP_NO_PROGRESS",
+    );
+    rejects(
+        "fn mutable_step() { let k = 4; let i = 0; while i < 12 { i = i + k; k = 0 } }",
+        "E_LOOP_NO_PROGRESS",
+    );
+    rejects("fn wrapped() -> i64 ens ret >= 0 { let s = 9223372036854775807; let i = 0; while i < 1 { s = wrapping_add(s, 1); i = i + 1 } ret s }", "E_POSTCOND_FAIL");
+}
+
+#[test]
+fn nested_loop_replay_does_not_repeat_discovery_at_the_budget_boundary() {
+    let prefix = (0..54)
+        .map(|n| format!("let x{n} = 0; while x{n} < 4 {{ x{n} = x{n} + 1; }}"))
+        .collect::<String>();
+    ok(&format!("fn f() {{ {prefix} let i = 0; while i < 4 {{ let j = 0; while j < 2 {{ j = j + 1; }} i = i + 1; }} }}"));
+}
+
+#[test]
+fn inferred_positive_lower_bound_survives_nested_trials() {
+    ok("fn f(n: i64) req n >= 1 && n <= 100 { let i = 1; while i < n { let k = 1; while k < i { let a = 40 / k; k = k + 1 } i = i + 1 } }");
+    rejects("fn f(n: i64) req n >= 1 && n <= 100 { let i = 1; while i < n { let k = 1; while k < i { k = k } i = i + 1 } }", "E_LOOP_NO_PROGRESS");
+}
+
+#[test]
+fn inferred_mask_and_guarded_initial_value() {
+    ok("fn f(seed: i64, n: i64) -> i64 req n > 0 && n <= 100 ens ret >= 0 && ret < n { let mask = n - 1; let p = seed & mask; let i = 0; while i < n { p = (p + 1) & mask; i = i + 1 } ret p }");
+    ok("fn f(n: i64) -> i64 req n >= 0 ens n != 0 || ret == 42 { let h = 42; let i = 0; while i < n { h = wrapping_add(h, i); i = i + 1 } ret h }");
+}
+
+#[test]
+fn loop_backedge_cannot_reuse_a_buffer_absorbed_by_an_implicit_drop() {
+    rejects(&buf("fn f() eff { mem } { let p = mem.alloc(8); let i = 0; while i < 2 { let b = Buf { ptr: p }; i = i + 1 } }"),"E_USE_AFTER_FREE");
+}

@@ -48,15 +48,6 @@ fn record_element(
 }
 
 impl<'a> UnitCx<'_, 'a> {
-    pub(crate) fn verify_expr(
-        &mut self,
-        f: &FnDecl,
-        expr: &Expr,
-        st: &mut VerifyState,
-    ) -> Option<LinExpr> {
-        self.verify_expr_info(f, expr, st).lin
-    }
-
     /// Evaluates a boolean expression: (holds when it is true, holds when it is false).
     pub(crate) fn eval_condition(
         &mut self,

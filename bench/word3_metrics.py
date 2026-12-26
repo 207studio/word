@@ -16,6 +16,8 @@ import tempfile
 import time
 import tomllib
 from collections import Counter, defaultdict
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import run_bench
@@ -165,7 +167,7 @@ class Run:
         self.raw.mkdir()
         self.root = directory / "work"
         self.root.mkdir()
-        self.env = {k: v for k, v in os.environ.items() if k != "WORD_STD"}
+        self.env = {k: v for k, v in os.environ.items() if k != "WORD_STD" and not k.startswith("WORD_LOOP_")}
         self.env["PYTHONDONTWRITEBYTECODE"] = "1"
         self.commands = []
         self.observed, self.counters, self.samples = {}, {}, {}
@@ -372,7 +374,7 @@ def semantic(data, required):
     return sorted(codes)
 
 
-def holdout(run):
+def holdout_pairs():
     source = (CORPUS / "loops/holdout.word").read_text()
     mutations = json.loads((CORPUS / "loops/mutations.json").read_bytes())
     same({family: 5 for family in FAMILIES}, dict(Counter(m["family"] for m in mutations)), "families")
@@ -380,14 +382,30 @@ def holdout(run):
     names = [match[1] for match in starts]
     same(names, [m["name"] for m in mutations], "holdout declarations")
     same(40, len(set(names)), "holdout identities")
-    run.agent("holdout-all", "verify", "bench/word3/loops/holdout.word", "--target=linux-x64", "--no-cache")
-    histogram = Counter()
     for i, mutation in enumerate(mutations):
         name, old, new = (mutation[k] for k in ("name", "before", "after"))
         end = starts[i + 1].start() if i + 1 < len(starts) else len(source)
         positive = source[starts[i].start():end]
         same(["while", "inv", "dec"], re.findall(r"^\s*(while|inv|dec)\b", positive, re.M), name)
         require(positive.count(old) == 1 and old != new, "mutation site", name)
+        yield mutation, positive
+
+
+def invalid_partner(data, mutation):
+    codes = semantic(data, set(mutation["codes"]))
+    same(mutation["codes"], codes, mutation["name"])
+    require(any(code.startswith("E_LOOP_") or code in {
+        "E_POSTCOND_FAIL", "E_BOUNDS_UNPROVEN", "E_SLICE_BOUNDS", "E_INT_OVERFLOW"
+    } for code in codes), "non-verification error", mutation["name"])
+    return codes
+
+
+def holdout(run):
+    pairs = list(holdout_pairs())
+    run.agent("holdout-all", "verify", "bench/word3/loops/holdout.word", "--target=linux-x64", "--no-cache")
+    histogram = Counter()
+    for mutation, positive in pairs:
+        name, old, new = (mutation[k] for k in ("name", "before", "after"))
         path = f"{name}.word"
         args = ("verify", path, "--target=linux-x64", "--no-cache")
         (run.root / path).write_bytes(positive.encode())
@@ -396,13 +414,8 @@ def holdout(run):
                 "holdout work", name)
         (run.root / path).write_bytes(positive.replace(old, new).encode())
         data = run.agent(f"invalid-{name}", *args, exits=(1,))
-        codes = semantic(data, set(mutation["codes"]))
-        same(mutation["codes"], codes, name)
-        require(any(code.startswith("E_LOOP_") or code in {
-            "E_POSTCOND_FAIL", "E_BOUNDS_UNPROVEN", "E_SLICE_BOUNDS", "E_INT_OVERFLOW"
-        } for code in codes), "non-verification error", name)
-        histogram.update(codes)
-    run.counters.update(positive_holdout=len(names), rejected_holdout=len(mutations),
+        histogram.update(invalid_partner(data, mutation))
+    run.counters.update(positive_holdout=len(pairs), rejected_holdout=len(pairs),
                         holdout_diagnostics=dict(histogram))
 
 
@@ -1356,7 +1369,415 @@ def origins(run, reference):
                 "tests_workspace::workspace_keeps_origins_in_the_defining_file")
 
 
-STANDALONE = {"detector-controls": detector_controls, "dag": dag, "shared-hir": shared_hir, "origins": origins}
+
+LOOP_CORPUS = "ce26936fb6a8ad884cdcfcb91bc2d4ae03cb1bc24bf6706e0411feccb7458136"
+LOOP_FLAGS = ("--target=linux-x64", "--no-cache")
+
+
+@dataclass(frozen=True)
+class LoopClause:
+    file: str
+    line: int
+    col: int
+    ordinal: int
+    kind: str
+    predicate: str
+    start: int
+    end: int
+
+    @property
+    def location(self):
+        return f"{self.file}:{self.line}:{self.col}"
+
+    def request(self):
+        return f"{self.file}\t{self.line}\t{self.col}\t{self.ordinal}\t{self.kind}\t{self.predicate}\n"
+
+    def tokens(self):
+        tokens = re.findall(r"\w+|&&|\|\||[<>!=]=|\S", self.predicate)
+        return [self.kind, *tokens]
+
+
+def original_clauses(root):
+    clauses = []
+    for (file, _), rows in sorted(loop_manifest(root).items()):
+        if file in BAD_EXAMPLES:
+            continue
+        source = (root / file).read_bytes()
+        for row in rows:
+            start, end = int(row["from"]), int(row["to"])
+            kind, predicate = source[start:end].decode().split(maxsplit=1)
+            clause = LoopClause(file, int(row["line"]), int(row["col"]), int(row["clause"]),
+                                kind, predicate, start, end)
+            same([row["kind"], *row["predicate"].split()], clause.tokens(), clause.location)
+            clauses.append(clause)
+    return clauses
+
+
+def pair_clauses(file, source):
+    matches = list(re.finditer(rb"^( *)(while|inv|dec) ([^\n]+)$", source, re.M))
+    same([b"while", b"inv", b"dec"], [m[2] for m in matches], file)
+    line = source.count(b"\n", 0, matches[0].start()) + 1
+    col = len(matches[0][1]) + 1
+    return [LoopClause(file, line, col, i, m[2].decode(), m[3].decode(), m.start(2), m.end())
+            for i, m in enumerate(matches[1:], 1)]
+
+
+def loop_evidence(log, root, requested):
+    traces = Counter()
+    replay = Counter()
+    for line in log.splitlines():
+        if line.startswith(("word3-loop\t", "word3-replay\t")):
+            tag, file, row, col, name, *rest = line.split("\t")
+            file = (root / file).resolve().relative_to(root).as_posix()
+            key = (f"{file}:{row}:{col}", name)
+            require(name, "loop identity", key)
+            if tag == "word3-loop":
+                same([], rest, "loop trace")
+                traces[key] += 1
+            else:
+                ordinal, kind = rest
+                replay[(*key, int(ordinal), kind)] += 1
+    expected = Counter()
+    for clause in requested:
+        keys = [key for key in traces if key[0] == clause.location]
+        require(keys, "missing loop", clause.location)
+        for key in keys:
+            expected[(*key, clause.ordinal, clause.kind)] += traces[key]
+    same(sorted(expected.items()), sorted(replay.items()), "original property replay")
+    return traces, replay
+
+
+def loop_work(data):
+    crates = data.get("crates", [])
+    work = data.get("proven_obligations", sum(c["proven_obligations"] for c in crates))
+    count = data.get("functions", data.get("functions_verified", 0))
+    require(data["status"] == "proven" and count > 0 and work > 0 and data["cache_hits"] == 0
+            and not data.get("diagnostics") and not any(c["cache_hits"] for c in crates),
+            "loop proof work", (count, work))
+    return {"functions": count, "trust": data["trust_assumptions"], "warnings": data["warnings"],
+            "crates": sorted((c["crate"], c["functions_verified"]) for c in crates)}
+
+
+def loop_verify(run, name, args, requests=(), *, exits=(0,), mode=None):
+    path = run.raw / f"{len(run.commands):04d}-{name}.tsv"
+    path.write_bytes("".join(c.request() for c in requests).encode())
+    env = {"WORD_LOOP_REPLAY": str(path)}
+    if mode:
+        env[mode] = "1"
+    previous = run.env
+    run.env = previous | env
+    index = len(run.commands)
+    try:
+        data = run.agent(name, *args, *LOOP_FLAGS, exits=exits, record=False)
+    finally:
+        run.env = previous
+        if len(run.commands) > index:
+            run.commands[index]["env"] = env
+    if not data["ok"]:
+        semantic(data, set())
+        return data, None, None
+    log = (run.raw / run.commands[-1]["stderr"]).read_text(encoding="utf-8")
+    traces, replay = loop_evidence(log, run.root, requests)
+    require(traces, "missing loop trace", name)
+    return data, traces, replay
+
+
+def erased_source(source, deleted):
+    result = bytearray(source)
+    for c in deleted:
+        same([c.kind, c.predicate], result[c.start:c.end].decode().split(maxsplit=1), c.location)
+        result[c.start:c.end] = b" " * (c.end - c.start)
+    return bytes(result)
+
+
+def measure_loops(run, clauses, commands, frozen=None, partner=None):
+    originals = {c.file: (run.root / c.file).read_bytes() for c in clauses}
+    baseline = {}
+    covered = defaultdict(set)
+    for label, args in commands.items():
+        data, traces, _ = loop_verify(run, "original-" + label, args)
+        work = loop_work(data)
+        if frozen is None:
+            same(1, work["functions"], label)
+            same(1, len(traces), label)
+            require(next(iter(traces))[1].split("::")[-1] in (label, "root__" + label), "holdout owner", label)
+        baseline[label] = work, traces
+        for location, name in traces:
+            covered[location].add(name)
+    locations = {c.location for c in clauses}
+    require(locations <= covered.keys(), "unobserved loops", sorted(locations - covered.keys()))
+    instances = {key: sorted(covered[key]) for key in sorted(locations)}
+    if frozen is not None:
+        same(frozen, instances, "Stage 0 concrete loops")
+    removed = []
+    evidence = set()
+
+    def check(label, phase, requested):
+        args = commands[label]
+        work, traces = baseline[label]
+        relevant = [c for c in requested if any(loc == c.location for loc, _ in traces)]
+        name = phase + "-" + label
+        if phase == "final":
+            ordinary = run.agent(name, *args, *LOOP_FLAGS, record=False)
+            same(work, loop_work(ordinary), name)
+        data, actual, replay = loop_verify(run, name, args, relevant,
+                                           exits=(0, 1) if phase == "trial" else (0,))
+        if not data["ok"]:
+            return False
+        same(work, loop_work(data), name)
+        same(sorted(traces.items()), sorted(actual.items()), name)
+        if phase == "final":
+            same([c["abi_hash"] for c in ordinary.get("crates", [])],
+                 [c["abi_hash"] for c in data.get("crates", [])], "audit ABI")
+            evidence.update(replay)
+        return True
+
+    def attempt(batch):
+        affected = {c.location for c in batch}
+        path = run.root / batch[0].file
+        before = path.read_bytes()
+        path.write_bytes(erased_source(before, batch))
+        accepted = all(check(label, "trial", removed + batch) for label, (_, traces) in baseline.items()
+                       if any(loc in affected for loc, _ in traces))
+        if accepted and (partner is None or partner(path)):
+            removed.extend(batch)
+            return
+        path.write_bytes(before)
+        if len(batch) > 1:
+            cuts = [i for i in range(1, len(batch)) if batch[i - 1].location != batch[i].location]
+            mid = min(cuts, key=lambda i: abs(2 * i - len(batch))) if cuts else len(batch) // 2
+            attempt(batch[:mid])
+            attempt(batch[mid:])
+
+    for file in originals:
+        attempt([c for c in clauses if c.file == file])
+    for label in commands:
+        check(label, "final", removed)
+    for file, source in originals.items():
+        expected = erased_source(source, [c for c in removed if c.file == file])
+        same(digest(expected), digest((run.root / file).read_bytes()), file)
+    expected = {(c.location, name, c.ordinal, c.kind) for c in removed for name in instances[c.location]}
+    same(sorted(expected), sorted(evidence), "combined replay")
+    retained = [c for c in clauses if c not in removed]
+    counts = {"loops": len(locations), "instances": sum(map(len, instances.values())),
+              "clauses": len(clauses), "removed": len(removed),
+              "inv": sum(c.kind == "inv" for c in removed), "dec": sum(c.kind == "dec" for c in removed),
+              "fully_omitted_loops": len(locations - {c.location for c in retained}),
+              "remaining_tokens": sum(len(c.tokens()) for c in retained),
+              "replayed": len(evidence), "requested": len(expected)}
+    if frozen is not None:
+        counts.update(Counter(c.file.split("/")[0] for c in removed))
+    run.record("loop-replay" if frozen is not None else "deletions-" + clauses[0].file,
+               {"instances": instances, "removed": [[c.location, c.ordinal, c.kind] for c in removed],
+                "replayed": sorted(evidence), "counts": counts, "work": {k: v[0] for k, v in baseline.items()}})
+    return counts
+
+
+def loop_replay(run):
+    clauses = original_clauses(run.root)
+    instances = json.loads((CORPUS / "loops/instances.json").read_bytes())
+    frozen = {k: v for k, v in instances.items() if k.rsplit(":", 2)[0] not in BAD_EXAMPLES}
+    inputs = loop_commands([(c.file, c.start) for c in clauses])
+    commands = {"std": inputs.pop("std")}
+    commands.update((Path(file).stem, args) for file, args in inputs.items())
+    minimum = {"examples": 24, "bench": 21, "std": 50, "removed": 95, "inv": 51, "dec": 44}
+    run.report["expected"]["loop-replay"] = {"denominator": DENOMINATOR, "minimum": minimum}
+    counts = measure_loops(run, clauses, commands, frozen)
+    run.counters["loop-replay"] = counts
+    require(counts["replayed"] == counts["requested"] >= counts["removed"] > 0, "replay coverage", counts)
+    print("loop-replay", json.dumps(counts, sort_keys=True), flush=True)
+    for key, limit in minimum.items():
+        require(counts.get(key, 0) >= limit, "loop threshold", (key, counts.get(key, 0), limit))
+
+
+def mutated_source(source, mutation):
+    before = mutation["before"]
+    same(1, source.count(before), "partner mutation after deletion")
+    return source.replace(before, mutation["after"], 1)
+
+
+def rejected_after_deletion(run, path, mutation, phase):
+    candidate = path.read_bytes()
+    try:
+        path.write_bytes(mutated_source(candidate.decode(), mutation).encode())
+        data = run.agent(f"{phase}-partner-{mutation['name']}", "verify", path.name, *LOOP_FLAGS,
+                         record=phase == "erased", exits=(0, 1))
+    finally:
+        path.write_bytes(candidate)
+    if data["ok"]:
+        return False
+    codes = semantic(data, set())
+    return any(code in {"E_LOOP_NO_PROGRESS", "E_LOOP_INV_ENTRY", "E_LOOP_INV_PRESERVE",
+                        "E_LOOP_INV_BREAK", "E_POSTCOND_FAIL", "E_BOUNDS_UNPROVEN",
+                        "E_SLICE_BOUNDS", "E_INT_OVERFLOW", "E_LOOP_DEC_NEG"} for code in codes)
+
+
+def loop_holdout(run):
+    totals = Counter()
+    run.report["expected"]["loop-holdout"] = {"loops": 40, "clauses": 80, "minimum": 64, "invalid": 40}
+    for mutation, positive in holdout_pairs():
+        name = mutation["name"]
+        file = name + ".word"
+        args = ("verify", file)
+        source = positive.encode()
+        path = run.root / file
+        path.write_bytes(source)
+        paired = partial(rejected_after_deletion, run, mutation=mutation, phase="trial")
+        totals.update(measure_loops(run, pair_clauses(file, source), {name: args}, partner=paired))
+        require(rejected_after_deletion(run, path, mutation, "erased"), "invalid partner after deletion", name)
+        totals["invalid_after_deletion"] += 1
+        path.write_bytes(mutated_source(positive, mutation).encode())
+        data = run.agent("partner-" + name, *args, *LOOP_FLAGS, exits=(1,))
+        invalid_partner(data, mutation)
+        totals["invalid"] += 1
+    run.counters["loop-holdout"] = dict(totals)
+    print("loop-holdout", json.dumps(totals, sort_keys=True), flush=True)
+    same([40, 80, 40], [totals[k] for k in ("loops", "clauses", "invalid")], "holdout coverage")
+    same(40, totals["invalid_after_deletion"], "invalid partners after deletion")
+    require(totals["removed"] >= 64 and totals["replayed"] == totals["requested"] == totals["removed"],
+            "holdout score", totals)
+
+
+def mutation_cases():
+    count = """fn count(n: i64) -> i64 req n >= 0 ens ret == n {
+    let i = 0
+    while i < n inv i >= 0 && i <= n dec n - i {
+        i = i + 1
+    }
+    ret i
+}"""
+    step = "i = i + 1"
+    progress = "E_LOOP_NO_PROGRESS"
+    yield "distance-one", """fn search() -> i64 {
+    let lo = 0
+    let hi = 1
+    while lo < hi inv 0 <= lo && lo <= hi && hi == 1 dec hi - lo {
+        let mid = lo + (hi - lo) / 2
+        lo = mid + 1
+    }
+    ret lo
+}""", "lo = mid + 1", "lo = mid", progress
+    yield "zero-step", count, step, "i = i", progress
+    yield "wrong-sign", count, step, "i = i - 1", progress
+    yield "bad-break", count, step, "i = -1; break", "E_LOOP_INV_BREAK"
+    yield "shadowed-counter", count, step, "if i < n { let i = 0; i = i + 1; }", progress
+    yield "alias-write", """struct Cell { val: i64 }
+fn clear(inout s: Cell) ens s.val == 0 { s.val = 0 }
+fn check(n: i64) -> i64 req n >= 0 {
+    let cell = Cell { val: 5 }
+    let i = 0
+    while i < n inv i >= 0 && i <= n dec n - i {
+        i = i + 1
+    }
+    ret 100 / cell.val
+}""", step, "clear(cell); i = i + 1", "E_DIV_BY_ZERO"
+    yield "stale-length", """fn resize() eff { mem, raw_mem } {
+    let p = mem.alloc(16)
+    let s = slice.from_buf(p, 0, 16)
+    let i = 0
+    while i < 1 inv i >= 0 && i <= 1 dec 1 - i {
+        p = mem.realloc(p, 16, 8)
+        i = i + 1
+    }
+    mem.free(p, 8)
+}""", "mem.free(p, 8)", "let x = slice.load_u8(s, 15); mem.free(p, 8)", "E_USE_AFTER_FREE"
+    yield "overflow", count, step, "i = i + 2", "E_INT_OVERFLOW"
+    yield "dead-branch", count, step, "if i >= n { i = i + 1; }", progress
+    yield "conditional-return", count, step, "if i == 0 { ret i; } i = i + 1", "E_POSTCOND_FAIL"
+
+
+def replay_rejection(data, clause, owner):
+    codes = semantic(data, {"E_SHADOW_REPLAY"})
+    same(["E_SHADOW_REPLAY"], codes, "replay diagnostic")
+    expected = [token for token in clause.tokens() if token not in ("(", ")")]
+    for diagnostic in data["diagnostics"]:
+        same((clause.file, clause.line, clause.col, owner),
+             (Path(diagnostic["file"]).as_posix(), diagnostic["line"], diagnostic["col"], diagnostic["fn"]),
+             "replay location")
+        actual = re.findall(r"\w+|&&|\|\||[<>!=]=|[^\s()]", diagnostic["violated"] or "")
+        same(expected, actual, "replay property")
+    return codes
+
+
+def loop_mutations(run):
+    rejected = {}
+    for name, source, before, after, code in mutation_cases():
+        plain, edits = re.subn(r" inv [^{}\n]+ dec [^{}\n]+(?= \{)", "", source)
+        same(1, edits, name)
+        for label, program, expected in [(name, source, code),
+                                         ("auto-" + name, plain, "E_POSTCOND_FAIL" if name == "bad-break" else code)]:
+            same(1, program.count(before), label)
+            file = label + ".word"
+            args = ("verify", file)
+            path = run.root / file
+            path.write_bytes(program.encode())
+            data, traces, _ = loop_verify(run, label + "-valid", args)
+            loop_work(data)
+            same(1, len(traces), label)
+            path.write_bytes(program.replace(before, after).encode())
+            data = run.agent(label + "-invalid", *args, *LOOP_FLAGS, exits=(1,))
+            rejected[label] = semantic(data, {expected})
+
+    file = "guard.word"
+    args = ("verify", file)
+    source = b"fn step(n: i64) -> i64 req n >= 0 {\n    let i = 0\n    while i < n { i = i + 1 }\n    ret i\n}"
+    (run.root / file).write_bytes(source)
+    valid = [LoopClause(file, 3, 5, 1, "inv", "i >= 0 && i <= n", 0, 0),
+             LoopClause(file, 3, 5, 2, "dec", "n - i", 0, 0)]
+    data, _, _ = loop_verify(run, "guard-valid", args, valid)
+    loop_work(data)
+    for label, kind, predicate in [("guard-only", "inv", "i < n"), ("increasing", "dec", "i"),
+                                   ("negative-next", "dec", "n - i - 1")]:
+        request = LoopClause(file, 3, 5, 1 if kind == "inv" else 2, kind, predicate, 0, 0)
+        data, _, _ = loop_verify(run, label, args, [request], exits=(1,))
+        rejected[label] = replay_rejection(data, request, "step")
+    data, _, _ = loop_verify(run, "unknown", args, mode="WORD_LOOP_FORCE_UNKNOWN", exits=(1,))
+    rejected["unknown"] = semantic(data, {"E_PROOF_UNKNOWN"})
+
+    [bound] = [c for c in original_clauses(run.root) if c.kind == "inv" and
+               c.location == "std/word-std/crates/std-collections/src/lib.word:379:9"]
+    require(bound.predicate.startswith("k >= 1 &&"), "positive initial bound", bound.predicate)
+    path = run.root / bound.file
+    source = path.read_bytes()
+    args = ("ws", "verify", "std/word-std", "--jobs=1")
+    mode = "WORD_LOOP_WRITTEN_ONLY"
+    data, original, _ = loop_verify(run, "original-bound", args, [bound], mode=mode)
+    work = loop_work(data)
+    path.write_bytes(source[:bound.start] + source[bound.start:bound.end].replace(b"k >= 1", b"k >= 0", 1)
+                     + source[bound.end:])
+    data, traces, _ = loop_verify(run, "weak-valid", args, mode=mode)
+    same(work, loop_work(data), "weakened verification work")
+    same(sorted(original.items()), sorted(traces.items()), "weakened loop instances")
+    data, _, _ = loop_verify(run, "weak-replay", args, [bound], mode=mode, exits=(1,))
+    rejected["string_is_utf8"] = replay_rejection(data, bound, "std_collections__string_is_utf8")
+    same(25, len(rejected), "mutation controls")
+    for file, codes in BAD_EXAMPLES.items():
+        data = run.agent("negative-" + Path(file).stem, "verify", file, STD, *LOOP_FLAGS, exits=(1,))
+        semantic(data, codes)
+    run.record("loop-mutations", rejected)
+    run.counters["loop-mutations"] = len(rejected)
+    print(f"loop-mutations: rejected {len(rejected)}/25 controls", flush=True)
+
+
+def stage_two(suite, run, reference):
+    same(LOOP_CORPUS, digest(canonical(hashes(CORPUS / "loops"))), "frozen loop corpus")
+    run.report["flags"].update(verification_target="linux-x64", workspace_jobs=1, cache=False)
+    previous = run.root
+    run.root = previous / suite.__name__
+    run.root.mkdir()
+    try:
+        if suite != loop_holdout:
+            run.inputs["loop_archive_sha256"] = frozen_tree(run.root)
+        suite(run)
+    finally:
+        run.root = previous
+
+
+LOOP_SUITES = {"loop-replay": loop_replay, "loop-mutations": loop_mutations, "loop-holdout": loop_holdout}
+
+
+STANDALONE = {"detector-controls": detector_controls, "dag": dag, "shared-hir": shared_hir, "origins": origins,
+              **{name: partial(stage_two, suite) for name, suite in LOOP_SUITES.items()}}
 SUITES = {"baseline": baseline, **STANDALONE}
 
 
@@ -1379,6 +1800,9 @@ def arguments():
     for key in ("wordc", "baseline_wordc", "reference", "out"):
         if path := getattr(args, key, None):
             setattr(args, key, path.expanduser().resolve())
+    if args.suite in LOOP_SUITES and not args.wordc:
+        target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+        args.wordc = (target / "release" / ("wordc.exe" if os.name == "nt" else "wordc")).resolve()
     if args.suite not in STANDALONE:
         if not args.reference or not args.out:
             parser.error("--reference and --out are required")

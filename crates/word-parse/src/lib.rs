@@ -1380,6 +1380,17 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_while_dec_points_to_second_keyword() {
+        for clauses in ["dec n", "dec n + 1 inv n >= 0"] {
+            let src = format!("fn f(n: i64) {{\n  while n > 0 {clauses}\n    dec n {{}}\n}}");
+            assert_eq!(
+                parse(&src).unwrap_err(),
+                "line 3:5: E_DUPLICATE_DEC: duplicate `dec` clause on `while` loop"
+            );
+        }
+    }
+
+    #[test]
     fn test_error_messages_include_line_col() {
         let lex_errs = [
             tokenize("\"unterminated").unwrap_err(),

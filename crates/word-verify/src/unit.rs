@@ -231,7 +231,8 @@ impl Verifier<'_> {
             proof_hashes: BTreeMap::new(),
             diagnostics: cx.diagnostics,
         };
-        let canonical_hir = matches!(self.frozen.view.program, Cow::Owned(_));
+        let canonical_hir =
+            matches!(self.frozen.view.program, Cow::Owned(_)) && !crate::loop_replay::enabled();
         for unit in units {
             let outcome = self
                 .frozen

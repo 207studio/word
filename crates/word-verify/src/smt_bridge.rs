@@ -150,7 +150,14 @@ impl<'a> UnitCx<'_, 'a> {
             span,
             hint,
         } = obligation;
-        let outcome = match self.prove(&st.path_conds, goal) {
+        let proof = if code.starts_with("E_LOOP_") && crate::loop_replay::force_unknown() {
+            Err(ProveErr::Unknown(
+                "forced loop solver budget exhaustion".into(),
+            ))
+        } else {
+            self.prove(&st.path_conds, goal)
+        };
+        let outcome = match proof {
             Err(ProveErr::Counterexample(_)) if self.mentions_float_atom(&st.path_conds, goal) => {
                 Err(ProveErr::Unknown(
                     "counterexamples over floats cannot be confirmed by exact evaluation"
@@ -636,6 +643,30 @@ impl<'a> UnitCx<'_, 'a> {
         out: &mut BTreeSet<String>,
     ) {
         match &e.kind {
+            ExprKind::Try(x) => self.collect_expr_mutated_structs(f, x, out),
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.collect_expr_mutated_structs(f, cond, out);
+                self.collect_assigned_vars_deep(f, then_body, out);
+                self.collect_assigned_vars_deep(f, else_body, out);
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.collect_expr_mutated_structs(f, scrutinee, out);
+                for arm in arms {
+                    self.collect_assigned_vars_deep(f, &arm.body, out);
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                for arg in std::iter::once(receiver.as_ref()).chain(args) {
+                    self.collect_expr_mutated_structs(f, arg, out);
+                    if let Some(key) = field_path(arg) {
+                        out.insert(key);
+                    }
+                }
+            }
             ExprKind::BinOp(_, l, r) => {
                 self.collect_expr_mutated_structs(f, l, out);
                 self.collect_expr_mutated_structs(f, r, out);
@@ -671,7 +702,7 @@ impl<'a> UnitCx<'_, 'a> {
                 if let (Some(sig), ExprKind::Call { callee, .. }) = (&sig, &e.kind) {
                     self.mark_written_arrays(&self.callee_of(f, e, callee), sig, args, out);
                 }
-                if let Some(sig) = sig.filter(|s| s.ret_ownership == Ownership::Copy) {
+                if let Some(sig) = sig {
                     let tp_map: HashMap<String, Type> = sig
                         .type_params
                         .iter()
@@ -963,6 +994,30 @@ impl<'a> UnitCx<'_, 'a> {
 
     pub(crate) fn collect_expr_freed_bufs(&self, f: &FnDecl, e: &Expr, out: &mut BTreeSet<String>) {
         match &e.kind {
+            ExprKind::Try(x) => self.collect_expr_freed_bufs(f, x, out),
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.collect_expr_freed_bufs(f, cond, out);
+                self.collect_freed_bufs_deep(f, then_body, out, &mut BTreeSet::new());
+                self.collect_freed_bufs_deep(f, else_body, out, &mut BTreeSet::new());
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.collect_expr_freed_bufs(f, scrutinee, out);
+                for arm in arms {
+                    self.collect_freed_bufs_deep(f, &arm.body, out, &mut BTreeSet::new());
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                for arg in std::iter::once(receiver.as_ref()).chain(args) {
+                    self.collect_expr_freed_bufs(f, arg, out);
+                    if let Some(key) = field_path(arg) {
+                        out.insert(key);
+                    }
+                }
+            }
             ExprKind::BinOp(_, l, r) => {
                 self.collect_expr_freed_bufs(f, l, out);
                 self.collect_expr_freed_bufs(f, r, out);

@@ -835,3 +835,17 @@ fn preconditions_may_call_pure_definitions() {
         "E_PRECOND_FAIL",
     );
 }
+
+#[test]
+fn loop_models_use_the_proved_postcondition_of_a_mutable_call() {
+    app_ok(&format!("fn fill() -> i64 {FX} ens ret == 8 {{ let v = vec_new::<i64>(); let i = 0; while i < 8 {{ vec_push(v, i); i = i + 1 }} ret vec_len(v) }}"));
+    app_rejects(&format!("fn fill() -> i64 {FX} ens ret == 8 {{ let v = vec_new::<i64>(); let i = 0; while i < 8 {{ if i > 1 {{ vec_push(v, i) }} i = i + 1 }} ret vec_len(v) }}"),"E_POSTCOND_FAIL");
+}
+
+#[test]
+fn inferred_countdown_projects_an_opaque_field_through_a_public_model() {
+    let (program, src) = containers(&format!(
+        "fn drain(inout v: Vec<i64>) {FX} ens v.len == 0 {{ while v.buf.init > 0 {{ let item = vec_pop_last(v) }} }} fn use_it() {FX} {{ let v = vec_new::<i64>(); drain(v) }}"
+    ));
+    check_ok(&program, &src);
+}

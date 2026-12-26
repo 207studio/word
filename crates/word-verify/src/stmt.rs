@@ -332,6 +332,9 @@ impl<'a> UnitCx<'_, 'a> {
             } => {
                 let resolved_ty = self.resolve_type(ty, &f.name, &f.crate_name, &stmt.span);
                 let typed = self.facts.binding_ty(stmt).cloned();
+                if let Some(id) = self.facts.binding_id(stmt) {
+                    st.locals.insert(name.clone(), id);
+                }
                 let _ = self.bind_let_value(
                     f,
                     name,
@@ -345,7 +348,12 @@ impl<'a> UnitCx<'_, 'a> {
                 );
                 false
             }
-            StmtKind::LetMatch { .. } => self.let_match(f, stmt, st, fn_ret_ty),
+            StmtKind::LetMatch { name, .. } => {
+                if let Some(id) = self.facts.binding_id(stmt) {
+                    st.locals.insert(name.clone(), id);
+                }
+                self.let_match(f, stmt, st, fn_ret_ty)
+            }
             StmtKind::Assign { .. } => self.assign(f, stmt, st),
             StmtKind::FieldAssign { .. } => self.field_assign(f, stmt, st),
             StmtKind::IndexAssign { .. } => self.index_assign(f, stmt, st),
@@ -353,7 +361,10 @@ impl<'a> UnitCx<'_, 'a> {
             StmtKind::Match { .. } => self.match_stmt(f, stmt, st, fn_ret_ty),
             StmtKind::While { .. } => self.while_stmt(f, stmt, st, fn_ret_ty),
             StmtKind::Break => {
-                if let Some((invs, pre_loop_roots)) = st.active_loop_invs.last().cloned() {
+                if let Some(frame) = st.active_loop_invs.last().cloned() {
+                    self.check_candidates(f, st, &frame.plan, &stmt.span, "E_LOOP_INV_BREAK");
+                    let pre_loop_roots = frame.roots;
+                    let invs = frame.written;
                     let mut loop_scope_st = st.scoped_for_contract(&pre_loop_roots);
                     for inv in &invs {
                         if let Some(inv_form) =

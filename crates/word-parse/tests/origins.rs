@@ -106,6 +106,30 @@ fn shadowed_for_loop_survives_path_remap() {
 }
 
 #[test]
+fn written_loop_clauses_keep_source_order_before_for_lowering() {
+    let src = SourceSnapshot::new(
+        7,
+        "fn f() { for i in 0..=3 inv i >= 0 { while i > 0 inv i <= 3 dec i + 1 inv i != 4 {} } }",
+    );
+    let mut parser = Parser::from_snapshot(&src).unwrap();
+    parser.parse_program_raw().unwrap();
+    let table = parser.origins().unwrap();
+    for (path, text) in [
+        (vec![0, 2], "i >= 0"),
+        (vec![0, 3, 1], "i <= 3"),
+        (vec![0, 3, 2], "i + 1"),
+        (vec![0, 3, 3], "i != 4"),
+    ] {
+        let key = NodeKey {
+            source_item: (7, 0),
+            lexical_child_path: path,
+            expansion_role: ExpansionRole::Written,
+        };
+        assert_eq!(table.range(&key).and_then(|r| src.slice(r)), Some(text));
+    }
+}
+
+#[test]
 fn nested_loops_have_distinct_lexical_parents() {
     let source = SourceSnapshot::new(4, "fn f() { for i in 0..1 { for j in 0..1 {} } }");
     let mut parser = Parser::from_snapshot(&source).unwrap();
@@ -164,6 +188,26 @@ fn consecutive_expressions_have_distinct_roots() {
         };
         assert_eq!(src.slice(table.range(&key).unwrap()), Some(text));
     }
+}
+
+#[test]
+fn complete_expression_rejects_trailing_tokens_before_committing_origins() {
+    let src = SourceSnapshot::new(4, "n - i  true");
+    let mut parser = Parser::from_snapshot(&src).unwrap();
+    let err = parser.parse_complete_expr().unwrap_err();
+    assert!(err.starts_with("line 1:8: expected end of file"), "{err}");
+    assert_eq!(parser.origins().unwrap().iter().count(), 0);
+
+    let src = SourceSnapshot::new(4, "n - i  ");
+    let mut parser = Parser::from_snapshot(&src).unwrap();
+    assert_eq!(parser.parse_complete_expr().unwrap().to_source(), "(n - i)");
+    let key = NodeKey {
+        source_item: (4, 0),
+        lexical_child_path: vec![],
+        expansion_role: ExpansionRole::Written,
+    };
+    let range = parser.origins().unwrap().range(&key).unwrap();
+    assert_eq!(src.slice(range), Some("n - i"));
 }
 
 #[test]

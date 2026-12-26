@@ -11,8 +11,10 @@ use crate::state::ConstVal;
 use crate::unit::UnitId;
 use crate::{Owner, UnitCx};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FnFacts {
+    pub(crate) params: HashMap<String, word_hir::LocalId>,
+    locals: HashMap<usize, word_hir::LocalId>,
     calls: HashMap<usize, HirCallTarget>,
     exprs: HashMap<usize, HirTy>,
     bindings: HashMap<usize, HirTy>,
@@ -201,8 +203,11 @@ impl FnFacts {
         let Some(hir) = index.stmt(source) else {
             return;
         };
-        if let HirStmtKind::Let { ty, .. } | HirStmtKind::LetMatch { ty, .. } = &hir.kind {
+        if let HirStmtKind::Let { ty, local, .. } | HirStmtKind::LetMatch { ty, local, .. } =
+            &hir.kind
+        {
             for key in [address(source), address(walked)] {
+                self.locals.insert(key, *local);
                 self.bindings.insert(key, ty.clone());
             }
         }
@@ -266,6 +271,12 @@ impl<'a> HirView<'a> {
     fn function_facts(&self, at: usize, f: &FnDecl, walked: &[Stmt]) -> Option<FnFacts> {
         let index = HirNodeIndex::for_fn(f, self.program.fns.get(at)?).ok()?;
         let mut facts = FnFacts::default();
+        facts.params.extend(
+            self.program.fns[at]
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), p.local)),
+        );
         facts.record(&index, declared_nodes(f), declared_nodes(f));
         facts.record(
             &index,
@@ -291,6 +302,11 @@ impl<'a> HirView<'a> {
         let decl = source.drops.get(at)?;
         let index = HirNodeIndex::for_drop(decl, self.program.drops.get(at)?).ok()?;
         let mut facts = FnFacts::default();
+        if let Some(p) = unit.params.first() {
+            facts
+                .params
+                .insert(p.name.clone(), self.program.drops[at].self_local);
+        }
         for body in [&unit.body[..], walked] {
             facts.record(
                 &index,
@@ -310,6 +326,10 @@ pub(crate) fn summary_key(defs: &DefTable, crate_name: &str, callee: &str) -> Op
 impl FnFacts {
     pub(crate) fn expr_ty(&self, e: &Expr) -> Option<&HirTy> {
         self.exprs.get(&address(e))
+    }
+
+    pub(crate) fn binding_id(&self, stmt: &Stmt) -> Option<word_hir::LocalId> {
+        self.locals.get(&address(stmt)).copied()
     }
 
     pub(crate) fn binding_ty(&self, s: &Stmt) -> Option<&HirTy> {

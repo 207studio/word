@@ -23,6 +23,8 @@ mod float_order;
 mod iface;
 mod intrinsics;
 mod invariant;
+mod loop_plan;
+pub mod loop_replay;
 mod loops;
 mod names;
 mod projection;
@@ -80,7 +82,7 @@ use word_ir::layout::TypeLayouts;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "m2b-hir-v12";
+const RULES_VERSION: &str = "astra-loop-v13";
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,

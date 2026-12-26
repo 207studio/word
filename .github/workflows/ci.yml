@@ -107,44 +107,35 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runs_on: [self-hosted, macOS, mac-mini]
-            target: macos-arm64
-          - runs_on: [self-hosted, Windows, workstation]
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: windows-latest
             target: windows-x64
-    runs-on: ${{ matrix.runs_on }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: 207studio-oss/houston@v1
 
       - name: Select Cargo toolchain
         shell: bash
-        run: |
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-          echo "HSTN_CARGO=$(rustup which cargo | tr -d '\r')" >> "$GITHUB_ENV"
+        run: echo "HSTN_CARGO=$(rustup which cargo | tr -d '\r')" >> "$GITHUB_ENV"
 
       - name: Build release compiler
         run: hstn cargo build --frozen --release --bin wordc
 
       - name: ARM64 runtime, collections and native showcase
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         shell: bash
         run: |
-          case "$(uname -sm)" in
-            "Darwin arm64") ;;
-            *) exit 1 ;;
-          esac
+          test "$(uname -sm)" = "Linux aarch64"
           hstn cargo test --frozen -p word-codegen-aarch64 --lib runtime_tests -- --show-output | tee "$RUNNER_TEMP/arm-tests.log"
           test "$(grep -c '^test runtime_tests::.* \.\.\. ok$' "$RUNNER_TEMP/arm-tests.log")" -ge 13
           ./target/release/wordc test examples/collections_test.word --std=std/word-std --release
           ./target/release/wordc run examples/verified_v1_showcase.word > showcase.txt
           printf '144\n47\n7\n42\n254\n1\n' | cmp - showcase.txt
 
-      - name: Build and smoke-test the macOS host
-        if: runner.os == 'macOS'
-        run: WORDC="$CARGO_TARGET_DIR/release/wordc" bash std/word-ui/macos-host/build_macos.sh --check
-
       - name: Compare interpreter and native fast and release output
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         run: python3 tools/diff_fuzz.py --wordc ./target/release/wordc --cases 40 --seed 2026 --min-acceptance 1.0 --release --oracles interp,${{ matrix.target }} --require-oracle ${{ matrix.target }}
 
       - name: Test PE64 and run the native showcase
@@ -170,10 +161,10 @@ jobs:
           if ($app.ExitCode -ne 0) { exit $app.ExitCode }
           if ($stdout -cne "144`n47`n7`n42`n254`n1`n") { throw "Unexpected showcase output: $stdout" }
 
-  native-linux-arm64:
-    name: Native execution (linux-arm64)
+  native-macos-arm64:
+    name: Native execution (macos-arm64)
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04-arm
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: 207studio-oss/houston@v1
@@ -188,12 +179,15 @@ jobs:
       - name: ARM64 runtime, collections and native showcase
         shell: bash
         run: |
-          test "$(uname -sm)" = "Linux aarch64"
+          test "$(uname -sm)" = "Darwin arm64"
           hstn cargo test --frozen -p word-codegen-aarch64 --lib runtime_tests -- --show-output | tee "$RUNNER_TEMP/arm-tests.log"
           test "$(grep -c '^test runtime_tests::.* \.\.\. ok$' "$RUNNER_TEMP/arm-tests.log")" -ge 13
           ./target/release/wordc test examples/collections_test.word --std=std/word-std --release
           ./target/release/wordc run examples/verified_v1_showcase.word > showcase.txt
           printf '144\n47\n7\n42\n254\n1\n' | cmp - showcase.txt
 
+      - name: Build and smoke-test the macOS host
+        run: WORDC="$CARGO_TARGET_DIR/release/wordc" bash std/word-ui/macos-host/build_macos.sh --check
+
       - name: Compare interpreter and native fast and release output
-        run: python3 tools/diff_fuzz.py --wordc ./target/release/wordc --cases 40 --seed 2026 --min-acceptance 1.0 --release --oracles interp,linux-arm64 --require-oracle linux-arm64
+        run: python3 tools/diff_fuzz.py --wordc ./target/release/wordc --cases 40 --seed 2026 --min-acceptance 1.0 --release --oracles interp,macos-arm64 --require-oracle macos-arm64

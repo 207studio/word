@@ -2037,6 +2037,59 @@ fn wordc_in(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     )
 }
 
+#[test]
+fn duplicate_loop_rank_has_its_own_diagnostic() {
+    let dir = temp_dir("duplicate_dec");
+    write_file(
+        &dir.join("input.word"),
+        "fn f() { let i = 0; while i < 1 dec 0\n    dec 1 - i { i = i + 1; } }",
+    );
+    let (code, out, _) = wordc_in(
+        &dir,
+        &["verify", "input.word", "--format=agent", "--no-cache"],
+    );
+    assert_eq!(code, Some(2), "{out}");
+    assert!(out.contains("\"code\": \"E_DUPLICATE_DEC\""), "{out}");
+    assert!(out.contains("\"line\": 2, \"col\": 5"), "{out}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn loop_replay_resolves_shadowed_bindings_and_requires_reachable_edges() {
+    let dir = temp_dir("loop_replay");
+    let check = |guard: &str, step: &str, property: &str, expected: i32| {
+        let source = format!(
+            "fn f(n: i64) req n >= 1 {{ let i = 0; if n > 0 {{ let i = 1;\n    while {guard} {{ {step} }} }} }}"
+        );
+        write_file(&dir.join("input.word"), &source);
+        write_file(
+            &dir.join("old.tsv"),
+            &format!("input.word\t2\t5\t1\t{property}\n"),
+        );
+        let output = Command::new(wordc_bin())
+            .current_dir(&dir)
+            .env("WORD_LOOP_REPLAY", "old.tsv")
+            .args(["verify", "input.word", "--format=agent", "--no-cache"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8(output.stdout).unwrap();
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{out} {err}");
+        assert_eq!(
+            err.matches("word3-replay\t").count(),
+            usize::from(expected == 0),
+            "{err}"
+        );
+        assert_eq!(out.contains("E_SHADOW_REPLAY"), expected != 0, "{out}");
+    };
+    check("i < n", "i = i + 1", "inv\ti >= 1", 0);
+    check("i < n", "i = i + 1", "inv\ti == 0", 1);
+    check("i < n", "i = i + 1", "dec\tn - i", 0);
+    check("i < 1", "i = i + 1", "dec\ti", 1);
+    check("i < n", "if i < n { ret; } i = i + 1", "dec\ti", 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn showcase_path() -> String {
     repo_example("v3_phase2_showcase.word")
         .to_string_lossy()
