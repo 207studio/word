@@ -378,3 +378,60 @@ fn match_pattern_control_runs_only_after_earlier_arms_miss() {
     ));
     assert!(matches!(&arms[1].body[1].kind, StmtKind::Match { .. }));
 }
+
+#[test]
+fn expanded_default_keeps_range_origin_and_binds_v_only_in_the_predicate() {
+    let origin = word_ast::NodeKey {
+        source_item: (0, 1),
+        lexical_child_path: vec![2],
+        expansion_role: word_ast::ExpansionRole::Written,
+    };
+    let range = RangeSpec {
+        lower: var("v"),
+        upper: expr(ExprKind::SpecInt(BoundLit(i128::from(u64::MAX)))),
+        upper_closed: true,
+        subject: Subject::Binding(()),
+        origin: origin.clone(),
+    }
+    .into_predicate(SPAN);
+    let predicate = expr(ExprKind::BinOp(
+        BinOp::Gt,
+        Box::new(var("v")),
+        Box::new(int(0)),
+    ));
+    let binding = stmt(StmtKind::Let {
+        name: "x".into(),
+        ownership: Ownership::Copy,
+        ty: Type::U64,
+        refinement: Some(expr(ExprKind::BinOp(
+            BinOp::And,
+            Box::new(predicate),
+            Box::new(range),
+        ))),
+        value: branch(vec![tail(int(3))], int(4)),
+    });
+    let default = branch(vec![binding, tail(var("x"))], int(0));
+    let mut p = program(vec![bind("v", int(77)), tail(literal("Cfg"))]);
+    p.consts.push(constant("v", Type::U64, int(2)));
+    p.structs.push(structure("Cfg", Type::U64, default));
+    resolve_surface(&mut p).unwrap();
+    let StmtKind::LetMatch { arms, .. } = &p.functions[0].body[1].kind else {
+        panic!()
+    };
+    let StmtKind::LetMatch {
+        refinement: Some(r),
+        ..
+    } = &arms[0].body[0].kind
+    else {
+        panic!()
+    };
+    let ExprKind::BinOp(BinOp::And, pred, range) = &r.kind else {
+        panic!()
+    };
+    assert_eq!(pred.to_source(), "(v > 0)");
+    let spec = range.range_spec().unwrap();
+    assert_eq!(spec.origin, origin);
+    assert_eq!(spec.subject, Subject::Binding(()));
+    assert_module_reference(&p, spec.lower, "v");
+    assert!(matches!(spec.upper.kind, ExprKind::SpecInt(BoundLit(n)) if n == i128::from(u64::MAX)));
+}

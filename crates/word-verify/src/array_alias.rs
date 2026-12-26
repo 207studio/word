@@ -150,6 +150,8 @@ impl<'s> Scan<'s> {
                 self.arms(arms, stack);
             }
             ExprKind::Int(_)
+            | ExprKind::RefSubject(_)
+            | ExprKind::SpecInt(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)

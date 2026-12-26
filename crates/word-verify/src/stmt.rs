@@ -114,7 +114,11 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 _ => {}
             }
-            if let Some(ref_expr) = &p.refinement {
+            for ref_expr in p
+                .refinement
+                .iter()
+                .flat_map(word_verify_contracts::free_predicates)
+            {
                 let mut subst = HashMap::new();
                 subst.insert("v".to_string(), LinExpr::var(&p.name));
                 subst.insert(p.name.clone(), LinExpr::var(&p.name));
@@ -147,25 +151,13 @@ impl<'a> UnitCx<'_, 'a> {
         for ens in &f.ensures {
             self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, ens);
         }
+        self.enter_ranges(f, &mut st, &fn_ret_ty);
         let is_external_stub = f.body.is_empty()
             && !f.crate_name.is_empty()
             && !self.cap_policy.crate_name.is_empty()
             && f.crate_name != self.cap_policy.crate_name;
-        if has_entry_contracts
-            && !is_external_stub
-            && self.prove(&st.path_conds, &Formula::False).is_ok()
-        {
-            self.emit_fn_diag(
-                f,
-                "E_REQ_UNSAT",
-                &f.span,
-                format!(
-                    "unsatisfiable precondition/refinement in '{}': entry assumptions are contradictory (vacuous contract)",
-                    f.name
-                ),
-                Some("entry preconditions and parameter refinements must be satisfiable".to_string()),
-                "relax contradictory `req` or parameter refinement constraints".to_string(),
-            );
+        if has_entry_contracts && !is_external_stub {
+            self.check_entry_consistency(f, &st);
         }
 
         self.entry_ssa = st
@@ -234,7 +226,8 @@ impl<'a> UnitCx<'_, 'a> {
                 );
             } else {
                 self.check_no_leaks(f, &st, None, &f.span);
-                if !f.ensures.is_empty() || f.ret_refinement.is_some() {
+                if !f.ensures.is_empty() || f.ret_refinement.is_some() || !st.persistent.is_empty()
+                {
                     let unit = Expr {
                         kind: ExprKind::Unit,
                         span: f.span,
@@ -256,6 +249,22 @@ impl<'a> UnitCx<'_, 'a> {
             st.eliminated_bounds_checks,
             st.eliminated_div_checks,
         )
+    }
+
+    pub(crate) fn check_entry_consistency(&mut self, f: &FnDecl, st: &VerifyState) {
+        if self.prove(&st.path_conds, &Formula::False).is_ok() {
+            self.emit_fn_diag(
+                f,
+                "E_REQ_UNSAT",
+                &f.span,
+                format!(
+                    "unsatisfiable precondition/refinement in '{}': entry assumptions are contradictory (vacuous contract)",
+                    f.name
+                ),
+                Some("entry preconditions and parameter refinements must be satisfiable".to_string()),
+                "relax contradictory `req` or parameter refinement constraints".to_string(),
+            );
+        }
     }
 
     pub(crate) fn push_undecidable(&mut self, f: &FnDecl, e: &Expr) {
@@ -335,13 +344,15 @@ impl<'a> UnitCx<'_, 'a> {
                 if let Some(id) = self.facts.binding_id(stmt) {
                     st.locals.insert(name.clone(), id);
                 }
+                let range =
+                    self.freeze_range(f, st, &resolved_ty, refinement.as_ref(), None, Some(stmt));
                 let _ = self.bind_let_value(
                     f,
                     name,
                     *ownership,
                     &resolved_ty,
                     typed.as_ref(),
-                    refinement.as_ref(),
+                    (refinement.as_ref(), range.as_ref()),
                     value,
                     &stmt.span,
                     st,
@@ -363,6 +374,9 @@ impl<'a> UnitCx<'_, 'a> {
             StmtKind::Break => {
                 if let Some(frame) = st.active_loop_invs.last().cloned() {
                     self.check_candidates(f, st, &frame.plan, &stmt.span, "E_LOOP_INV_BREAK");
+                    for name in frame.ranges {
+                        self.check_stored_range(f, st, &name, &stmt.span);
+                    }
                     let pre_loop_roots = frame.roots;
                     let invs = frame.written;
                     let mut loop_scope_st = st.scoped_for_contract(&pre_loop_roots);

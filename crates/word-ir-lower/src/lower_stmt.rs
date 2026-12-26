@@ -489,6 +489,9 @@ impl<'a> FnLowerCtx<'a> {
         }
         match &expr.kind {
             ExprKind::Int(n) => Ok(self.emit_const_int(*n, IrType::I64)),
+            ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
+                Err("lower: refinement expression used as a runtime value".to_string())
+            }
             ExprKind::Float(bits) => Ok(self.emit_const_float(*bits, IrType::F64)),
             ExprKind::Cast(inner, ty) => self.lower_cast(inner, ty),
             ExprKind::Bool(b) => Ok(self.emit_const_int(if *b { 1 } else { 0 }, IrType::Bool)),

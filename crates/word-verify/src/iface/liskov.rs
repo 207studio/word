@@ -65,7 +65,12 @@ impl<'a> UnitCx<'_, 'a> {
 
         let has_req_checks =
             !impl_fn.requires.is_empty() || impl_fn.params.iter().any(|p| p.refinement.is_some());
-        let has_ens_checks = !im.ensures.is_empty() || im.ret_refinement.is_some();
+        let has_ens_checks = !im.ensures.is_empty()
+            || im.ret_refinement.is_some()
+            || im.params.iter().any(|p| {
+                p.ownership == Ownership::Inout
+                    && p.refinement.as_ref().is_some_and(Expr::has_range)
+            });
         let has_im_contracts = !im.requires.is_empty()
             || !im.ensures.is_empty()
             || im.ret_refinement.is_some()
@@ -102,6 +107,38 @@ impl<'a> UnitCx<'_, 'a> {
             param_tys,
         };
         self.check_liskov_postconditions(&cx, &mut st, exit);
+    }
+
+    pub(super) fn verify_iface_ranges(&mut self, f: &FnDecl, ret_ty: &Type) {
+        if !f
+            .params
+            .iter()
+            .filter_map(|p| p.refinement.as_ref())
+            .chain(&f.ret_refinement)
+            .any(Expr::has_range)
+        {
+            return;
+        }
+        let mut st = self.liskov_entry_state(f).st;
+        for p in &f.params {
+            for pred in p
+                .refinement
+                .iter()
+                .flat_map(word_verify_contracts::free_predicates)
+            {
+                let subst = HashMap::from([("v".into(), LinExpr::var(&p.name))]);
+                if let Some(goal) = self.contract_formula(pred, &mut st, &subst) {
+                    st.path_conds.push(goal);
+                }
+            }
+        }
+        for req in &f.requires {
+            if let Some(goal) = self.contract_formula(req, &mut st, &HashMap::new()) {
+                st.path_conds.push(goal);
+            }
+        }
+        self.enter_ranges(f, &mut st, ret_ty);
+        self.check_entry_consistency(f, &st);
     }
 
     fn liskov_entry_state(&mut self, impl_fn: &FnDecl) -> LiskovEntry {
@@ -212,7 +249,19 @@ impl<'a> UnitCx<'_, 'a> {
             impl_fn,
         } = *cx;
         for (ip, fp) in im.params.iter().zip(impl_fn.params.iter()) {
-            if let Some(ref pref) = ip.refinement {
+            if let (Some(expr), Some(ty)) = (&ip.refinement, st.var_types.get(&fp.name)) {
+                let renamed = rename_vars_in_expr(expr, param_rename);
+                if let Some(range) = self.freeze_range(impl_fn, st, ty, Some(&renamed), None, None)
+                {
+                    st.path_conds.push(range.contains(&LinExpr::var(&fp.name)));
+                    st.persistent.insert(fp.name.clone(), range);
+                }
+            }
+            for pref in ip
+                .refinement
+                .iter()
+                .flat_map(word_verify_contracts::free_predicates)
+            {
                 let mut ref_map = param_rename.clone();
                 ref_map.insert("v".to_string(), fp.name.clone());
                 let renamed = rename_vars_in_expr(pref, &ref_map);
@@ -232,7 +281,25 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         for fp in &impl_fn.params {
-            if let Some(ref pref) = fp.refinement {
+            if let Some(ty) = st.var_types.get(&fp.name) {
+                if let Some(range) =
+                    self.freeze_range(impl_fn, st, ty, fp.refinement.as_ref(), None, None)
+                {
+                    self.check_range_value(
+                        impl_fn,
+                        st,
+                        &range,
+                        Some(&LinExpr::var(&fp.name)),
+                        &fp.span,
+                        "E_IFACE_LISKOV_REQ",
+                    );
+                }
+            }
+            for pref in fp
+                .refinement
+                .iter()
+                .flat_map(word_verify_contracts::free_predicates)
+            {
                 let mut vmap = HashMap::new();
                 vmap.insert("v".to_string(), fp.name.clone());
                 let renamed = rename_vars_in_expr(pref, &vmap);
@@ -372,7 +439,40 @@ impl<'a> UnitCx<'_, 'a> {
         }
         st.terms.borrow_mut().set_havocking(false);
 
-        if let Some(ref rref) = impl_fn.ret_refinement {
+        for param in impl_fn
+            .params
+            .iter()
+            .filter(|p| p.ownership == Ownership::Inout)
+        {
+            if let Some(ty) = st.var_types.get(&param.name) {
+                if let Some(range) = self.freeze_range(
+                    impl_fn,
+                    st,
+                    ty,
+                    param.refinement.as_ref(),
+                    Some(&pre_subst),
+                    None,
+                ) {
+                    st.path_conds
+                        .push(range.contains(&LinExpr::var(st.current_ssa(&param.name))));
+                }
+            }
+        }
+        if let Some(range) = self.freeze_range(
+            impl_fn,
+            st,
+            &actual_ret,
+            impl_fn.ret_refinement.as_ref(),
+            Some(&pre_subst),
+            None,
+        ) {
+            st.path_conds.push(range.contains(&LinExpr::var("ret")));
+        }
+        for rref in impl_fn
+            .ret_refinement
+            .iter()
+            .flat_map(word_verify_contracts::free_predicates)
+        {
             let mut vmap = HashMap::new();
             vmap.insert("v".to_string(), "ret".to_string());
             let renamed = rename_vars_in_expr(rref, &vmap);
@@ -399,7 +499,48 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
-        if let Some(ref rref) = im.ret_refinement {
+        for param in impl_fn
+            .params
+            .iter()
+            .filter(|p| p.ownership == Ownership::Inout)
+        {
+            if let Some(range) = st.persistent.get(&param.name).cloned() {
+                let value = LinExpr::var(st.current_ssa(&param.name));
+                self.check_range_value(
+                    impl_fn,
+                    st,
+                    &range,
+                    Some(&value),
+                    &param.span,
+                    "E_IFACE_LISKOV_ENS",
+                );
+            }
+        }
+        if let Some(expr) = &im.ret_refinement {
+            let renamed = rename_vars_in_expr(expr, &param_rename);
+            if let Some(range) = self.freeze_range(
+                impl_fn,
+                st,
+                &actual_ret,
+                Some(&renamed),
+                Some(&pre_subst),
+                None,
+            ) {
+                self.check_range_value(
+                    impl_fn,
+                    st,
+                    &range,
+                    Some(&LinExpr::var("ret")),
+                    &impl_fn.span,
+                    "E_IFACE_LISKOV_ENS",
+                );
+            }
+        }
+        for rref in im
+            .ret_refinement
+            .iter()
+            .flat_map(word_verify_contracts::free_predicates)
+        {
             let mut ref_map = param_rename.clone();
             ref_map.insert("v".to_string(), "ret".to_string());
             let renamed = rename_vars_in_expr(rref, &ref_map);

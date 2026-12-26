@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
-use word_ast::ast::{Stmt, StmtKind};
+use word_ast::ast::{Stmt, StmtKind, Subject};
 
 use crate::canon::{hash_ownership, hash_type, hash_var_ref};
-use crate::expr::walk_expr;
+use crate::expr::{walk_expr, walk_refinement};
 use crate::hasher::DomainHasher;
 use crate::refs::{collect_type_refs, SymbolRefs};
 
@@ -29,15 +29,13 @@ pub(crate) fn hash_stmt(
             walk_expr(h, value, env, refs);
             let sym = format!("$l{}", *next_local);
             *next_local += 1;
-            env.insert(name.clone(), sym.clone());
             if let Some(r) = refinement {
                 h.write_bool(true);
-                let mut renv = env.clone();
-                renv.insert("v".to_string(), sym);
-                walk_expr(h, r, &renv, refs);
+                walk_refinement(h, r, env, Subject::Binding((name, &sym)), refs);
             } else {
                 h.write_bool(false);
             }
+            env.insert(name.clone(), sym);
         }
         StmtKind::LetMatch {
             name,
@@ -76,15 +74,13 @@ pub(crate) fn hash_stmt(
             }
             let sym = format!("$l{}", *next_local);
             *next_local += 1;
-            env.insert(name.clone(), sym.clone());
             if let Some(r) = refinement {
                 h.write_bool(true);
-                let mut renv = env.clone();
-                renv.insert("v".to_string(), sym);
-                walk_expr(h, r, &renv, refs);
+                walk_refinement(h, r, env, Subject::Binding((name, &sym)), refs);
             } else {
                 h.write_bool(false);
             }
+            env.insert(name.clone(), sym);
         }
         StmtKind::Assign { name, value } => {
             h.write_tag("stmt:assign");

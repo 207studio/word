@@ -471,6 +471,8 @@ fn private_dependency_const_in_refinement_reports_visibility() {
         "type S = i64{v < a::LIMIT}\nfn g(x: S) {}",
         "use a::*\nconst M: i64 = LIMIT\ntype S = i64{v < M}",
         "const M: i64 = a::LIMIT\ntype S = i64{v < M}",
+        "use a::*\ntype S = i64{0..LIMIT}",
+        "type S = i64{0..a::LIMIT}",
     ];
     for (i, decls) in cases.into_iter().enumerate() {
         let app = format!("{decls}\nfn main() -> i64 {{ ret 0; }}");
@@ -482,4 +484,184 @@ fn private_dependency_const_in_refinement_reports_visibility() {
         .expect_err(decls);
         assert_eq!(err.code, PkgErrorCode::VisibilityDenied, "{decls}: {err:?}");
     }
+}
+
+#[test]
+fn imported_range_alias_keeps_each_origin_through_linking() {
+    use word_ast::{BinOp, ExprKind, RefinementLifetime, StmtKind, Subject, Type};
+
+    let ws = load("range_reexport", &[
+        ("limits", "", "pub const v: i64 = 42\npub type Small = i64{0..v}"),
+        ("api", "\"limits\"", "use limits::Small\npub type Positive = Small{v > 0}"),
+        ("app", "\"api\"", "use api::*\nfn check(v: i64, x: Positive{1..=v}) -> api::Positive { let y: Positive = x; ret y; }\nfn main() -> i64 { ret check(3, 1); }"),
+    ]).unwrap();
+    let (linked, _) = ws.linked_program_with_dce("app", "linux-x64").unwrap();
+    let written = |key: &word_ast::NodeKey| {
+        let file = key.source_item.0;
+        let range = ws.source_map.origins(file).unwrap().range(key).unwrap();
+        ws.source_map.snapshot(file).unwrap().slice(range).unwrap()
+    };
+    for program in [&ws.crates["app"].verify_program, &linked] {
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.name.ends_with("check"))
+            .unwrap();
+        assert_eq!(f.params[1].ty, Type::I64);
+        let ExprKind::BinOp(BinOp::And, alias, local) =
+            &f.params[1].refinement.as_ref().unwrap().kind
+        else {
+            panic!()
+        };
+        let direct = local.range_spec().unwrap();
+        assert_eq!(direct.subject, Subject::Param(()));
+        assert_eq!(direct.upper.to_source(), "v");
+        assert_eq!(written(&direct.origin), "{1..=v}");
+        let StmtKind::Let {
+            refinement: Some(binding),
+            ..
+        } = &f.body[0].kind
+        else {
+            panic!()
+        };
+        for term in [alias.as_ref(), binding, f.ret_refinement.as_ref().unwrap()] {
+            let ExprKind::BinOp(BinOp::And, range, predicate) = &term.kind else {
+                panic!()
+            };
+            let spec = range.range_spec().unwrap();
+            assert_eq!(spec.subject, Subject::AliasParam);
+            assert_eq!(spec.upper.to_source(), "42");
+            assert_eq!(written(&spec.origin), "{0..v}");
+            assert_eq!(predicate.to_source(), "(v > 0)");
+        }
+    }
+    let hir = word_hir::build_hir(&linked);
+    assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+    let f = hir.fns.iter().find(|f| f.name.ends_with("check")).unwrap();
+    let subject = Subject::Param(f.params[1].local);
+    let key = hir.refinements.key(f.def_id, subject).unwrap();
+    let sites = hir.refinements.get(key).unwrap();
+    assert_eq!(sites.len(), 3);
+    assert!(sites.iter().all(|site| site.subject == subject));
+    use RefinementLifetime::{Once, Persistent};
+    assert_eq!(
+        sites.iter().map(|s| s.lifetime).collect::<Vec<_>>(),
+        [Persistent, Once, Persistent]
+    );
+    assert_eq!(
+        sites
+            .iter()
+            .flat_map(|s| &s.bound_nodes)
+            .map(written)
+            .collect::<Vec<_>>(),
+        ["0", "v", "1", "v"]
+    );
+}
+
+#[test]
+fn imported_range_constants_and_local_v_do_not_capture_each_other() {
+    let ws = load("range_const", &[
+        ("bounds", "", "pub const v: i64 = 10"),
+        ("app", "\"bounds\"", "use bounds::v\nfn a(x: i64{0..v}) {}\nfn b(view v: Slice<i64>, x: i64{0..v.len}, y: i64{0..bounds::v}) {}\nfn main() -> i64 { ret 0; }"),
+    ]).unwrap();
+    let funcs = &ws.crates["app"].own_program.functions;
+    let upper = |name: &str, i: usize| {
+        let f = funcs.iter().find(|f| f.name.ends_with(name)).unwrap();
+        f.params[i]
+            .refinement
+            .as_ref()
+            .unwrap()
+            .range_spec()
+            .unwrap()
+            .upper
+            .to_source()
+    };
+    assert_eq!(upper("a", 0), "bounds__v");
+    assert_eq!(upper("b", 1), "v.len");
+    assert_eq!(upper("b", 2), "bounds__v");
+}
+
+#[test]
+fn imported_range_alias_cannot_be_erased_by_a_type_only_position() {
+    for (i, decl) in [
+        "struct Boxed { value: Limit }",
+        "fn g(x: [a::Limit; 2]) {}",
+        "fn g(x: Slice<Limit>) {}",
+        "struct Wrapper<T> { value: T } fn g(x: Wrapper<Limit>) {}",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let app = format!("use a::Limit\n{decl}\nfn main() -> i64 {{ ret 0; }}");
+        let err = load(
+            &format!("range_erasure_{i}"),
+            &[
+                ("a", "", "pub type Limit = u64{0..=18446744073709551615}"),
+                ("app", "\"a\"", &app),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, PkgErrorCode::ParseError, "{err:?}");
+        assert_eq!(err.line, Some(2), "{err:?}");
+        assert!(err.message.contains("refined type alias"), "{err:?}");
+    }
+}
+
+#[test]
+fn dce_distinguishes_a_range_dependency_from_the_predicate_subject() {
+    use word_parse::{lexer::tokenize, parser::Parser};
+
+    for (ty, kept) in [("i64{0..v}", 1), ("i64{v > 0}", 0)] {
+        let src = format!("const v: i64 = 5\nfn main() -> i64 {{ let x: {ty} = 1; ret x; }}");
+        let mut p = Parser::new(tokenize(&src).unwrap())
+            .parse_program()
+            .unwrap();
+        crate::eliminate_dead_code(&mut p, &["main"]);
+        assert_eq!(p.consts.len(), kept, "{ty}");
+    }
+}
+
+#[test]
+fn late_range_constants_bind_in_the_defining_file() {
+    use word_ast::{BoundLit, ExprKind};
+    let td = workspace("late_range", &[
+        ("big", "", "pub const HALF: u64 = 1 << 63\npub const MAX: u64 = 9223372036854775807 * 2 + 1"),
+        ("small", "", "pub const MAX: u64 = 3"),
+        ("api", "\"big\", \"small\"", "use small::MAX\npub fn take(MAX: u64, n: Full) -> Full { ret n; }"),
+        ("app", "\"api\"", "const MAX: u64 = 8\nfn f(x: api::Full) -> api::Full { ret x; }\nfn main() -> i64 { ret 0; }"),
+    ]);
+    td.write(
+        "crates/api/src/types.word",
+        "use big::MAX\npub type Full = u64{big::HALF..=MAX}",
+    );
+    let ws = ResolvedWorkspace::load(td.path()).unwrap();
+    let linked = ws.linked_program("app", "linux-x64").unwrap();
+    let hir = word_hir::build_hir(&linked);
+    assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+    for (suffix, i) in [("take", 1), ("__f", 0)] {
+        let f = linked
+            .functions
+            .iter()
+            .find(|f| f.name.ends_with(suffix))
+            .unwrap();
+        for r in [&f.params[i].refinement, &f.ret_refinement] {
+            let spec = r.as_ref().unwrap().range_spec().unwrap();
+            assert!(matches!(spec.lower.kind, ExprKind::SpecInt(BoundLit(n)) if n == 1_i128 << 63));
+            assert!(
+                matches!(spec.upper.kind, ExprKind::SpecInt(BoundLit(n)) if n == i128::from(u64::MAX)),
+                "{spec:?}"
+            );
+        }
+    }
+    assert_eq!(
+        hir.consts.get_i128("big", "big__MAX"),
+        Some(i128::from(u64::MAX))
+    );
+}
+
+#[test]
+fn a_computed_bound_cannot_overflow_u64() {
+    let error = load("wide_overflow", &[("app", "", "const END: u64 = 9223372036854775807 * 2 + 2\ntype Limit = u64{0..END}\nfn main() -> i64 { ret 0; }")]).unwrap_err();
+    assert_eq!(error.code, PkgErrorCode::ConstEval, "{error:?}");
+    assert_eq!(error.line, Some(1));
 }

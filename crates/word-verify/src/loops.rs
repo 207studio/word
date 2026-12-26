@@ -110,6 +110,7 @@ impl VerifyState {
             .collect();
         for name in &locals {
             self.var_types.remove(name);
+            self.persistent.remove(name);
             self.locals.remove(name);
             self.var_ownership.remove(name);
             self.linear_state.remove(name);

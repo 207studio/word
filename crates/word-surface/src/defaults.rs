@@ -1,4 +1,4 @@
-use crate::surface::needs_value_hoist;
+use crate::surface::{needs_value_hoist, visit_refinement_mut};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use word_ast::ast::*;
 
@@ -287,6 +287,8 @@ impl<'a> Defaults<'a> {
             }
             ExprKind::Var(_)
             | ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::RefSubject(_)
             | ExprKind::Float(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)
@@ -535,6 +537,8 @@ impl<'a> Defaults<'a> {
                     self.arms(arms, locals)?;
                 }
                 ExprKind::Int(_)
+                | ExprKind::SpecInt(_)
+                | ExprKind::RefSubject(_)
                 | ExprKind::Float(_)
                 | ExprKind::Str(_)
                 | ExprKind::Bool(_)
@@ -625,15 +629,24 @@ impl<'a> Defaults<'a> {
                 name, refinement, ..
             } = &mut stmt.kind
             {
-                if let Some(s) = &mut scope {
-                    s.insert(name.clone());
-                }
                 if let Some(r) = refinement {
                     let mut refined = scope.clone();
                     if let Some(s) = &mut refined {
+                        s.insert(name.clone());
                         s.insert("v".into());
                     }
-                    self.expr(r, refined.as_ref())?;
+                    visit_refinement_mut(r, |term, kind| {
+                        self.expr(
+                            term,
+                            match kind {
+                                RefinementKind::Range => locals,
+                                RefinementKind::Predicate => refined.as_ref(),
+                            },
+                        )
+                    })?;
+                }
+                if let Some(s) = &mut scope {
+                    s.insert(name.clone());
                 }
             }
         }

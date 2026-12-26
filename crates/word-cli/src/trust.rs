@@ -189,6 +189,8 @@ fn stmts_trap(stmts: &[Stmt]) -> bool {
 fn expr_traps(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Int(_)
+        | ExprKind::SpecInt(_)
+        | ExprKind::RefSubject(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Unit

@@ -46,6 +46,16 @@ impl Locals {
         self.list.get(id.0 as usize)
     }
 
+    pub(super) fn lookup_before(&self, name: &str, before: LocalId) -> Option<&HirLocal> {
+        let id = self
+            .visible
+            .get(name)?
+            .iter()
+            .rev()
+            .find(|&&id| id < before)?;
+        self.list.get(id.0 as usize)
+    }
+
     pub(crate) fn mark(&self) -> usize {
         self.stack.len()
     }

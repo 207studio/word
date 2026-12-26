@@ -14,7 +14,7 @@ use super::errors::syntax_error;
 use super::imports::{
     augment_known_types_for_file, build_base_known_types, build_file_scope, CrateTypes, KnownTypes,
 };
-use super::symbols::{FileScope, RawCatalog, ResolvedExports, TokenizedFile};
+use super::symbols::{FileScope, RawCatalog, RawSymKind, ResolvedExports, TokenizedFile};
 use crate::builtins::reject_builtin_names;
 use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::{PkgError, PkgErrorCode};
@@ -99,6 +99,36 @@ pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
         })
         .collect();
 
+    let mut names = HashSet::new();
+    for owner in std::iter::once(&spec.name).chain(&spec.deps) {
+        for (name, is_pub) in &raw_catalogs[owner].consts {
+            if owner == &spec.name {
+                names.insert(name.clone());
+            } else if !is_pub {
+                continue;
+            }
+            names.insert(format!("{}::{name}", graph.crates[owner].ident));
+        }
+    }
+    for ((scope, tf), used) in file_scopes.iter_mut().zip(files).zip(&mentioned) {
+        scope.file_id = tf.file_id;
+        for name in used {
+            if names.contains(name)
+                || scope
+                    .explicit
+                    .get(name)
+                    .or_else(|| scope.wildcard.get(name))
+                    .is_some_and(|entries| {
+                        entries
+                            .iter()
+                            .any(|(_, _, kind)| *kind == RawSymKind::Const)
+                    })
+            {
+                scope.const_names.insert(name.clone());
+            }
+        }
+    }
+
     let (crate_consts, visible_consts) =
         module_const_scopes(spec, graph, files, &file_scopes, crate_exports);
 
@@ -145,18 +175,26 @@ pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
             f_enums,
             tf.file_id,
         );
+        parser.bind_module_const_names(scope.const_names.iter().cloned());
         parser.bind_module_consts(visible_consts[file_idx].clone());
         parser.track_ranges(tf.ranges.clone());
         let prog = parser.parse_program_raw().map_err(|e| {
-            unfoldable_const_error(&e, spec, files, &file_scopes, raw_catalogs, source_map)
-                .unwrap_or_else(|| {
-                    let mut error =
-                        syntax_error(&e, false, &spec.name, &tf.path.display().to_string());
-                    if names_negative_bound_length(&e, &tf.tokens) {
-                        error.code = PkgErrorCode::ConstEval;
-                    }
-                    error
-                })
+            unfoldable_const_error(
+                &e,
+                tf.file_id,
+                spec,
+                files,
+                &file_scopes,
+                raw_catalogs,
+                source_map,
+            )
+            .unwrap_or_else(|| {
+                let mut error = syntax_error(&e, false, &spec.name, &tf.path.display().to_string());
+                if names_negative_bound_length(&e, &tf.tokens) {
+                    error.code = PkgErrorCode::ConstEval;
+                }
+                error
+            })
         })?;
         reject_builtin_names(&prog, &spec.name, source_map)?;
         for ta in &prog.type_aliases {

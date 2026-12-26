@@ -28,7 +28,7 @@ use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::PkgError;
 
 pub(super) struct Globals {
-    pub(super) const_values: BTreeMap<String, i64>,
+    pub(super) const_values: BTreeMap<String, i128>,
     pub(super) type_vis: TypeVis,
     pub(super) const_vis: SymVis,
     pub(super) fn_vis: SymVis,
@@ -54,6 +54,7 @@ impl<'a> CrateScope<'a> {
         ResolveCtx {
             spec: self.spec,
             scope: &self.file_scopes[file_idx],
+            file_scopes: self.file_scopes,
             local: self.local,
             graph: self.graph,
             raw_catalogs: self.raw_catalogs,

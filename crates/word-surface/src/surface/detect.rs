@@ -154,6 +154,8 @@ fn expr_needs_surface(e: &Expr) -> bool {
         ExprKind::ArrayLit(xs) => xs.iter().any(expr_needs_surface),
         ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_needs_surface(v)),
         ExprKind::Int(_)
+        | ExprKind::SpecInt(_)
+        | ExprKind::RefSubject(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)

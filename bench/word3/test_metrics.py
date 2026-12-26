@@ -16,6 +16,23 @@ class MetricsTests(unittest.TestCase):
         return subprocess.run([sys.executable, metrics.__file__, *args, "--out", out],
                               capture_output=True, text=True, timeout=60)
 
+    def test_range_rejection_requires_the_expected_diagnostic(self):
+        case = next(c for c in metrics.ranges.writebacks() if c.name == "direct")
+        metrics.range_result(case, {"status": "rejected", "diagnostics": [{"code": "E_RANGE_WRITE"}]})
+        for result in ({"status": "proven"}, {"status": "rejected", "code": "E_PARSE"},
+                       {"status": "rejected", "diagnostics": [{"code": "E_RANGE_WRITE"}, {"code": "E_HIR_DISAGREE"}]},
+                       {"status": "rejected", "diagnostics": [{"code": "E_REFINEMENT_FAIL"}]}):
+            with self.subTest(result=result), self.assertRaises(metrics.Gate):
+                metrics.range_result(case, result)
+
+    def test_slice_range_requires_checked_proof_work(self):
+        case = next(c for c in metrics.ranges.ranges() if c.name == "read")
+        proof = {"status": "proven", "functions": 1, "trust_assumptions": [], "eliminated_bounds_checks": 1}
+        metrics.range_result(case, proof)
+        for change in ({"functions": 0}, {"trust_assumptions": ["unchecked"]}, {"eliminated_bounds_checks": 0}):
+            with self.subTest(change=change), self.assertRaises(metrics.Gate):
+                metrics.range_result(case, proof | change)
+
     def test_prepared_controls_reject_each_mutation(self):
         with tempfile.TemporaryDirectory() as out:
             result = self.invoke(out, "check", "detector-controls")

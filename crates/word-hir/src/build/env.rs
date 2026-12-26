@@ -21,6 +21,7 @@ pub(crate) struct Method {
 
 pub(crate) struct Env<'p> {
     pub program: &'p Program,
+    pub refinements: std::cell::RefCell<crate::RefinementIndex>,
     pub defs: DefTable,
     pub consts: ConstTable,
     pub structs: Vec<HirStruct>,

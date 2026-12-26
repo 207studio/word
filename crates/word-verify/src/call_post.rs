@@ -417,12 +417,14 @@ impl<'a> UnitCx<'_, 'a> {
         callee_st_view.crate_name = sig.crate_name.clone();
         callee_st_view.ssa_map = Default::default();
         callee_st_view.var_types = sig_param_tys.into();
-        if let Some(rref) = sig.ret_refinement.as_ref().filter(|_| !is_projection) {
+        if let Some(refinement) = sig.ret_refinement.as_ref().filter(|_| !is_projection) {
             let mut rr_st_view = callee_st_view.clone();
             rr_st_view.var_types = rr_param_tys.into();
-            match self.contract_formula_in(rref, st, &mut rr_st_view, &rr_subst) {
-                Some(fact) => st.path_conds.push(fact),
-                None => self.unmodeled_assumption = true,
+            for rref in word_verify_contracts::free_predicates(refinement) {
+                match self.contract_formula_in(rref, st, &mut rr_st_view, &rr_subst) {
+                    Some(fact) => st.path_conds.push(fact),
+                    None => self.unmodeled_assumption = true,
+                }
             }
         }
         for ens in sig.ensures.iter().filter(|_| !is_projection) {

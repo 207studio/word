@@ -288,6 +288,8 @@ pub(super) fn rename_callee_in_expr(expr: &mut Expr, old_name: &str, new_name: &
             }
         }
         ExprKind::Int(_)
+        | ExprKind::SpecInt(_)
+        | ExprKind::RefSubject(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)

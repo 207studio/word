@@ -460,12 +460,8 @@ impl<'a> Mono<'a> {
             out.push(p2);
         }
         for p in &mut out {
-            if let Some(r) = &p.refinement {
-                self.scopes.push(HashMap::new());
-                self.declare("v", Some(p.ty.clone()));
-                let rewritten = self.contract(r);
-                self.scopes.pop();
-                p.refinement = Some(rewritten?);
+            if let Some(r) = &mut p.refinement {
+                self.refinement(r, Slot::concrete(&p.ty))?;
             }
         }
         Ok(out)
@@ -482,12 +478,8 @@ impl<'a> Mono<'a> {
         }
         self.scopes.push(HashMap::new());
         self.declare("ret", Some(out.ret_ty.clone()));
-        if let Some(r) = &f.ret_refinement {
-            self.scopes.push(HashMap::new());
-            self.declare("v", Some(out.ret_ty.clone()));
-            let rewritten = self.contract(r);
-            self.scopes.pop();
-            out.ret_refinement = Some(rewritten?);
+        if let Some(r) = &mut out.ret_refinement {
+            self.refinement(r, Slot::concrete(&out.ret_ty))?;
         }
         for e in &mut out.ensures {
             *e = self.contract(e)?;
@@ -1160,10 +1152,9 @@ impl<'a> Mono<'a> {
             self.enter(&a.crate_name, a.span, 0, Vec::new(), Subst::new());
             let mut a2 = a.clone();
             a2.base = self.concrete_here(&a.base)?;
-            if let Some(r) = &a.refinement {
+            if let Some(r) = &mut a2.refinement {
                 self.declare("self", Some(a2.base.clone()));
-                self.declare("v", Some(a2.base.clone()));
-                a2.refinement = Some(self.contract(r)?);
+                self.refinement(r, Slot::concrete(&a2.base))?;
             }
             out.type_aliases.push(a2);
         }

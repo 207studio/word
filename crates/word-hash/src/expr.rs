@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use word_ast::ast::{Expr, ExprKind, FnDecl, UnOp};
+use word_ast::ast::{
+    Expr, ExprKind, FnDecl, RefinementKind, RefinementLifetime, RefinementOrigin, Subject, UnOp,
+};
 
 use crate::builtins::spawn_target;
 use crate::canon::{hash_type, hash_types, hash_var_ref};
@@ -18,12 +20,72 @@ pub(crate) fn walk_expr(
     env: &HashMap<String, String>,
     refs: &mut SymbolRefs,
 ) {
+    walk_scoped(h, root, env, env, refs);
+}
+
+pub(crate) fn walk_refinement(
+    h: &mut DomainHasher,
+    root: &Expr,
+    env: &HashMap<String, String>,
+    subject: Subject<(&str, &str)>,
+    refs: &mut SymbolRefs,
+) {
+    let mut predicate = env.clone();
+    let symbol = match subject {
+        Subject::Param((name, symbol)) | Subject::Binding((name, symbol)) => {
+            predicate.insert(name.to_owned(), symbol.to_owned());
+            symbol
+        }
+        Subject::Return(()) => {
+            predicate.insert("ret".to_owned(), "$ret".to_owned());
+            "$ret"
+        }
+        Subject::AliasParam => "$v",
+    };
+    predicate.insert("v".to_owned(), symbol.to_owned());
+    walk_scoped(h, root, &predicate, env, refs);
+}
+
+fn hash_subject(h: &mut DomainHasher, subject: Subject) {
+    h.write_tag(match subject {
+        Subject::Param(()) => "subject:param",
+        Subject::Binding(()) => "subject:binding",
+        Subject::Return(()) => "subject:return",
+        Subject::AliasParam => "subject:alias",
+    });
+}
+
+fn hash_origin(h: &mut DomainHasher, origin: &RefinementOrigin) {
+    h.write_tag(match origin.kind {
+        RefinementKind::Predicate => "refinement:predicate",
+        RefinementKind::Range => "refinement:range",
+    });
+    hash_subject(h, origin.subject);
+    h.write_bool(origin.lifetime == RefinementLifetime::Persistent);
+    h.write_u64(origin.bound_nodes.len() as u64);
+}
+
+fn walk_scoped(
+    h: &mut DomainHasher,
+    root: &Expr,
+    env: &HashMap<String, String>,
+    bounds: &HashMap<String, String>,
+    refs: &mut SymbolRefs,
+) {
     let mut pending = vec![root];
     while let Some(e) = pending.pop() {
         match &e.kind {
             ExprKind::Int(v) => {
                 h.write_tag("expr:int");
                 h.write_i64(*v);
+            }
+            ExprKind::SpecInt(value) => {
+                h.write_tag("expr:spec_int");
+                h.write_bytes(&value.0.to_le_bytes());
+            }
+            ExprKind::RefSubject(site) => {
+                h.write_tag("expr:ref_subject");
+                hash_subject(h, site.subject);
             }
             ExprKind::Bool(b) => {
                 h.write_tag("expr:bool");
@@ -52,6 +114,19 @@ pub(crate) fn walk_expr(
                 }
             }
             ExprKind::BinOp(op, l, r) => {
+                if let Some(range) = e.range_spec() {
+                    hash_origin(h, &RefinementOrigin::range(range.subject, &range.origin));
+                    h.write_bool(range.upper_closed);
+                    let empty = HashMap::new();
+                    let scope = if range.subject == Subject::AliasParam {
+                        &empty
+                    } else {
+                        bounds
+                    };
+                    walk_expr(h, range.lower, scope, refs);
+                    walk_expr(h, range.upper, scope, refs);
+                    continue;
+                }
                 h.write_tag("expr:binop");
                 h.write_str(op.sym());
                 pending.push(r);

@@ -319,6 +319,19 @@ impl<'a> UnitCx<'_, 'a> {
         expr: &Expr,
         span: &Span,
     ) {
+        for param in f.params.iter().filter(|p| p.ownership == Ownership::Inout) {
+            self.check_stored_range(f, st, &param.name, span);
+        }
+        if let Some(range) = st.result_range.clone() {
+            self.check_range_value(
+                f,
+                st,
+                &range,
+                ret_info.lin.as_ref(),
+                span,
+                "E_POSTCOND_FAIL",
+            );
+        }
         let mut subst = HashMap::new();
         if fn_ret_ty.is_float() {
             let value = ret_info.float_value.as_ref();
@@ -407,7 +420,11 @@ impl<'a> UnitCx<'_, 'a> {
                 .var_types
                 .insert("ret".to_string(), fn_ret_ty.clone());
 
-            if let Some(ref_expr) = &f.ret_refinement {
+            for ref_expr in f
+                .ret_refinement
+                .iter()
+                .flat_map(word_verify_contracts::free_predicates)
+            {
                 match self.contract_formula_in(ref_expr, st, &mut post_st, &subst) {
                     Some(goal) => {
                         self.check_obligation(

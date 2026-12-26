@@ -29,6 +29,8 @@ impl PubItem<'_> {
         match &expr.kind {
             ExprKind::Cast(x, _) => self.check_expr(x, bound_locals, err_span),
             ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::RefSubject(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)

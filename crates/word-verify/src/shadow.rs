@@ -66,6 +66,8 @@ impl Renamer<'_> {
                 }
             }
             ExprKind::Int(_)
+            | ExprKind::RefSubject(_)
+            | ExprKind::SpecInt(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
@@ -98,6 +100,39 @@ impl Renamer<'_> {
         }
     }
 
+    fn refinement(&self, e: &mut Expr, range: bool) {
+        if let Some(spec) = e.range_spec() {
+            if range && spec.subject != Subject::AliasParam {
+                self.expr(e);
+            }
+        } else if e.has_range() {
+            if let ExprKind::BinOp(_, left, right) = &mut e.kind {
+                self.refinement(left, range);
+                self.refinement(right, range);
+            }
+        } else if !range {
+            self.expr(e);
+        }
+    }
+
+    fn declare_refined(&mut self, name: &mut String, refinement: Option<&mut Expr>) {
+        let Some(expr) = refinement else {
+            return self.declare(name);
+        };
+        if !expr.has_range() {
+            self.declare(name);
+            self.expr(expr);
+            return;
+        }
+        self.refinement(expr, true);
+        self.declare(name);
+        if expr.range_spec().is_none() {
+            self.scopes.push(HashMap::from([("v".into(), "v".into())]));
+            self.refinement(expr, false);
+            self.scopes.pop();
+        }
+    }
+
     fn stmt(&mut self, s: &mut Stmt) {
         match &mut s.kind {
             StmtKind::Let {
@@ -107,10 +142,7 @@ impl Renamer<'_> {
                 ..
             } => {
                 self.expr(value);
-                self.declare(name);
-                if let Some(r) = refinement {
-                    self.expr(r);
-                }
+                self.declare_refined(name, refinement.as_mut());
             }
             StmtKind::LetMatch {
                 name,
@@ -121,10 +153,7 @@ impl Renamer<'_> {
             } => {
                 self.expr(scrutinee);
                 self.arms(arms);
-                self.declare(name);
-                if let Some(r) = refinement {
-                    self.expr(r);
-                }
+                self.declare_refined(name, refinement.as_mut());
             }
             StmtKind::Match { scrutinee, arms } => {
                 self.expr(scrutinee);

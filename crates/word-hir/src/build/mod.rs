@@ -2,13 +2,14 @@ mod call;
 mod decls;
 mod env;
 mod expr;
+mod range;
 mod scope;
 mod stmt;
 
 use word_ast::ast::{DropDecl, FnDecl, Program, Span, Type, TypeBound};
 
-use crate::const_eval::eval_program_consts;
-use crate::hir::{HirDrop, HirError, HirExpr, HirFn, HirParam, HirProgram, HirVarRef};
+use crate::const_eval::eval_checked;
+use crate::hir::{HirDrop, HirError, HirExpr, HirFn, HirParam, HirProgram, HirVarRef, Subject};
 use crate::ids::{DefId, DefKind, DefTable, LocalId, Visibility};
 use crate::summary::SummaryStore;
 use crate::ty::HirTy;
@@ -17,7 +18,7 @@ use crate::typeck;
 use env::Env;
 use scope::Locals;
 
-pub(crate) struct Subject {
+pub(crate) struct PredicateSubject {
     pub res: HirVarRef,
     pub ty: HirTy,
     pub overrides: bool,
@@ -25,6 +26,7 @@ pub(crate) struct Subject {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Owner<'e> {
+    pub def: DefId,
     pub crate_name: &'e str,
     pub function: &'e str,
     pub type_params: &'e [String],
@@ -39,7 +41,8 @@ pub(crate) struct Builder<'e, 'p> {
     bounds: &'e [(String, Vec<TypeBound>)],
     ret_ty: HirTy,
     ret_visible: bool,
-    subject: Option<Subject>,
+    def: DefId,
+    subject: Option<PredicateSubject>,
     locals: Locals,
     errors: Vec<HirError>,
 }
@@ -54,6 +57,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             bounds: owner.bounds,
             ret_ty: HirTy::Unit,
             ret_visible: false,
+            def: owner.def,
             subject: None,
             locals: Locals::default(),
             errors: Vec::new(),
@@ -98,25 +102,8 @@ impl<'e, 'p> Builder<'e, 'p> {
             hir.refinement = p
                 .refinement
                 .as_ref()
-                .map(|r| self.refined(r, HirVarRef::Local(hir.local), &hir.ty, true));
+                .map(|r| self.refined(r, Subject::Param(hir.local), &hir.ty));
         }
-        out
-    }
-
-    fn refined(
-        &mut self,
-        pred: &word_ast::ast::Expr,
-        res: HirVarRef,
-        ty: &HirTy,
-        overrides: bool,
-    ) -> HirExpr {
-        self.subject = Some(Subject {
-            res,
-            ty: ty.clone(),
-            overrides,
-        });
-        let out = self.condition(pred);
-        self.subject = None;
         out
     }
 
@@ -128,7 +115,7 @@ impl<'e, 'p> Builder<'e, 'p> {
         let ret_ty = self.ret_ty.clone();
         let ret_refinement = spec
             .ret_refinement
-            .map(|r| self.refined(r, HirVarRef::Ret, &ret_ty, false));
+            .map(|r| self.refined(r, Subject::Return(self.def), &ret_ty));
         self.ret_visible = false;
         LoweredContracts {
             requires,
@@ -155,6 +142,7 @@ struct LoweredContracts {
 
 fn lower_fn(env: &Env<'_>, f: &FnDecl, def_id: DefId, errors: &mut Vec<HirError>) -> HirFn {
     let owner = Owner {
+        def: def_id,
         crate_name: &f.crate_name,
         function: &f.name,
         type_params: &f.type_params,
@@ -193,6 +181,7 @@ fn lower_fn(env: &Env<'_>, f: &FnDecl, def_id: DefId, errors: &mut Vec<HirError>
 
 fn lower_drop(env: &Env<'_>, d: &DropDecl, def: DefId, errors: &mut Vec<HirError>) -> HirDrop {
     let owner = Owner {
+        def,
         crate_name: &d.crate_name,
         function: &d.type_name,
         type_params: &d.type_params,
@@ -234,10 +223,11 @@ fn lower_drop(env: &Env<'_>, d: &DropDecl, def: DefId, errors: &mut Vec<HirError
 
 pub fn build_hir(program: &Program) -> HirProgram {
     let defs = DefTable::from_program(program);
-    let consts = eval_program_consts(program);
-    let summaries = SummaryStore::compute(program, &defs, &consts);
     let mut errors = Vec::new();
+    let consts = eval_checked(program, &mut errors);
+    let summaries = SummaryStore::compute(program, &defs, &consts);
     let mut env = Env::declare(program, defs, consts, &mut errors);
+    env.lower_alias_ranges(&mut errors);
     let externs = env.declare_functions(&mut errors);
     env.lower_struct_specs(&mut errors);
     let ifaces = env.lower_ifaces(&mut errors);
@@ -254,6 +244,7 @@ pub fn build_hir(program: &Program) -> HirProgram {
         .map(|(d, id)| lower_drop(&env, d, id, &mut errors))
         .collect();
     HirProgram {
+        refinements: env.refinements.into_inner(),
         defs: env.defs,
         consts: env.consts,
         structs: env.structs,

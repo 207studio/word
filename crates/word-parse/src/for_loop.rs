@@ -27,6 +27,7 @@ enum NodeMut<'a> {
     Block(&'a mut [Stmt]),
     Arm(&'a mut MatchArm),
     Expr(&'a mut Expr),
+    Refinement(&'a mut Expr, RefinementKind),
 }
 
 #[derive(Default)]
@@ -125,6 +126,8 @@ fn push_operands<'a>(e: &'a Expr, out: &mut Vec<Node<'a>>) {
             out.extend(arms.iter().map(|a| Node::Block(&a.body)));
         }
         ExprKind::Int(_)
+        | ExprKind::SpecInt(_)
+        | ExprKind::RefSubject(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
@@ -256,6 +259,8 @@ fn push_operands_mut<'a>(e: &'a mut Expr, out: &mut Vec<NodeMut<'a>>) {
             out.extend(arms.iter_mut().map(NodeMut::Arm));
         }
         ExprKind::Int(_)
+        | ExprKind::SpecInt(_)
+        | ExprKind::RefSubject(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
@@ -276,10 +281,32 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
     while let Some(node) = stack.pop() {
         let stmts = match node {
             NodeMut::Expr(e) => {
+                if e.range_spec()
+                    .is_some_and(|r| r.subject == Subject::AliasParam)
+                {
+                    continue;
+                }
                 if matches!(&e.kind, ExprKind::Var(v) if v == name) {
                     e.kind = to.kind.clone();
                 } else {
                     push_operands_mut(e, &mut stack);
+                }
+                continue;
+            }
+            NodeMut::Refinement(e, wanted) => {
+                if e.range_spec().is_some() {
+                    if wanted == RefinementKind::Range {
+                        stack.push(NodeMut::Expr(e));
+                    }
+                } else if !matches!(e.kind, ExprKind::BinOp(BinOp::And, _, _)) {
+                    if wanted == RefinementKind::Predicate {
+                        stack.push(NodeMut::Expr(e));
+                    }
+                } else if let ExprKind::BinOp(_, l, r) = &mut e.kind {
+                    stack.extend([
+                        NodeMut::Refinement(l, wanted),
+                        NodeMut::Refinement(r, wanted),
+                    ]);
                 }
                 continue;
             }
@@ -289,14 +316,19 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
         };
         for s in stmts {
             let rebinds = binds(s, name);
+            let refinement_node = |r| {
+                if rebinds || name == "v" {
+                    NodeMut::Refinement(r, RefinementKind::Range)
+                } else {
+                    NodeMut::Expr(r)
+                }
+            };
             match &mut s.kind {
                 StmtKind::Let {
                     value, refinement, ..
                 } => {
                     stack.push(NodeMut::Expr(value));
-                    if !rebinds && name != "v" {
-                        stack.extend(refinement.iter_mut().map(NodeMut::Expr));
-                    }
+                    stack.extend(refinement.iter_mut().map(refinement_node));
                 }
                 StmtKind::LetMatch {
                     scrutinee,
@@ -306,9 +338,7 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                 } => {
                     stack.push(NodeMut::Expr(scrutinee));
                     stack.extend(arms.iter_mut().map(NodeMut::Arm));
-                    if !rebinds && name != "v" {
-                        stack.extend(refinement.iter_mut().map(NodeMut::Expr));
-                    }
+                    stack.extend(refinement.iter_mut().map(refinement_node));
                 }
                 StmtKind::Match { scrutinee, arms } => {
                     stack.push(NodeMut::Expr(scrutinee));
@@ -392,7 +422,11 @@ fn separate_shadows(body: &mut [Stmt], name: &str, span: Span) {
         {
             bound.clone_from(&inner);
             if let (Some(r), true) = (refinement, name != "v") {
-                substitute(NodeMut::Expr(r), name, &inner_ref);
+                substitute(
+                    NodeMut::Refinement(r, RefinementKind::Predicate),
+                    name,
+                    &inner_ref,
+                );
             }
         }
         substitute(NodeMut::Block(tail), name, &inner_ref);

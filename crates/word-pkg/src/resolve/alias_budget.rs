@@ -211,6 +211,7 @@ fn is_leaf(kind: &TokenKind) -> bool {
             | TokenKind::False
             | TokenKind::Int(_)
             | TokenKind::IntMinMag
+            | TokenKind::WideMagnitude(_)
             | TokenKind::Float(_)
             | TokenKind::Str(_)
     )

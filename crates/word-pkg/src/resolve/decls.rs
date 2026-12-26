@@ -40,7 +40,10 @@ pub(super) fn finish_consts(
         let mangled = mangle(&spec.ident, &orig_name);
         let ctx = scope.ctx(file_idx, &[]);
         ctx.resolve_type(&mut c.ty, c.span)?;
-        if let Some(&val) = global_const_values.get(&mangled) {
+        if let Some(val) = global_const_values
+            .get(&mangled)
+            .and_then(|&v| i64::try_from(v).ok())
+        {
             c.value = Expr {
                 kind: ExprKind::Int(val),
                 span: c.value.span,
@@ -203,9 +206,7 @@ pub(super) fn resolve_type_aliases(
                 .check_type(&ta.base, ta.span)?;
         }
         if let Some(ref mut r) = ta.refinement {
-            let mut locals = BTreeSet::new();
-            locals.insert("v".to_string());
-            ctx.resolve_refinement_expr(r, &locals)?;
+            let locals = ctx.resolve_refinement_expr(r, &BTreeSet::new(), None)?;
             if ta.is_pub {
                 scope
                     .pub_item(&orig_name, "type alias")
@@ -218,8 +219,7 @@ pub(super) fn resolve_type_aliases(
             if let Some((_, bound)) = bound_aliases.get(&orig_name) {
                 exported.refinement = bound.clone();
                 if let Some(r) = &mut exported.refinement {
-                    let locals = BTreeSet::from(["v".to_string()]);
-                    ctx.resolve_refinement_expr(r, &locals)?;
+                    ctx.resolve_refinement_expr(r, &BTreeSet::new(), None)?;
                 }
             }
             exports.pub_type_aliases.insert(orig_name, exported);

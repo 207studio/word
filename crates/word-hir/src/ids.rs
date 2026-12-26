@@ -342,6 +342,17 @@ impl DefTable {
             );
         }
         t.add_builtins(program);
+        for iface in &program.ifaces {
+            for method in &iface.methods {
+                t.insert(
+                    &iface.crate_name,
+                    &format!("{}.{}", iface.name, method.name),
+                    Visibility::from_bool(iface.is_pub),
+                    DefKind::IfaceMethod,
+                    method.span,
+                );
+            }
+        }
         t
     }
 }

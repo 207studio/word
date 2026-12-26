@@ -73,6 +73,12 @@ impl Privacy<'_, '_> {
     ) {
         let mut work: Vec<&Expr> = vec![root_expr];
         while let Some(expr) = work.pop() {
+            if let Some(spec) = expr.range_spec() {
+                for bound in [spec.lower, spec.upper] {
+                    self.check_contract_opaque_privacy_with_v(f, st, ret_ty, None, bound);
+                }
+                continue;
+            }
             if let Some(path) = field_path(expr) {
                 let mut parts = path.split('.');
                 if let Some(root) = parts.next() {

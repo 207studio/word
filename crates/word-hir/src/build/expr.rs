@@ -26,6 +26,14 @@ impl Builder<'_, '_> {
     pub(crate) fn expr(&mut self, e: &Expr, want: Option<&HirTy>) -> HirExpr {
         let (kind, ty) = match &e.kind {
             ExprKind::Int(n) => (HirExprKind::Int(*n), typeck::int_literal(*n, want)),
+            ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
+                self.error(
+                    "E_RANGE_SPEC",
+                    e.span,
+                    "range-only expression outside a range refinement".into(),
+                );
+                (HirExprKind::Opaque, typeck::unknown("range"))
+            }
             ExprKind::Float(bits) => (HirExprKind::Float(*bits), typeck::float_literal(want)),
             ExprKind::Bool(b) => (HirExprKind::Bool(*b), HirTy::Bool),
             ExprKind::Str(s) => (HirExprKind::Str(s.clone()), typeck::bytes()),

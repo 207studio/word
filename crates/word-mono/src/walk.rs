@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use word_ast::ast::{BinOp, Expr, ExprKind, MatchArm, Span, Stmt, StmtKind, Type, UnOp};
+use word_ast::ast::{
+    BinOp, Expr, ExprKind, MatchArm, RefinementKind, Span, Stmt, StmtKind, Type, UnOp,
+};
 
 use crate::infer::{is_literal, Goal};
 use crate::mono::{FnRef, Instance, Mono, TypeDecl};
@@ -21,6 +23,13 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    pub(crate) fn concrete(ty: &Type) -> Self {
+        Self {
+            ty: Some(ty.clone()),
+            template: None,
+        }
+    }
+
     fn widened(self) -> Self {
         if matches!(self.template, Some(Type::TypeParam(_))) {
             return self;
@@ -335,6 +344,18 @@ impl Mono<'_> {
         self.rewrite(e, Some(&Type::Bool))
     }
 
+    pub(crate) fn refinement(&mut self, expr: &mut Expr, var: Slot) -> Result<(), String> {
+        word_surface::surface::visit_refinement_mut(expr, |term, kind| {
+            if kind == RefinementKind::Predicate {
+                self.scopes.push(HashMap::from([("v".into(), var.clone())]));
+                let rewritten = self.contract(term);
+                self.scopes.pop();
+                *term = rewritten?;
+            }
+            Ok(())
+        })
+    }
+
     fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Typed, String> {
         let result = self.emit(e, expected);
         self.probes.cache.clear();
@@ -377,6 +398,9 @@ impl Mono<'_> {
 
     fn expr_kind(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Walked, String> {
         Ok(match &e.kind {
+            ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
+                return self.fail("E_MONO_UNKNOWN", "range operand outside a range refinement");
+            }
             ExprKind::Int(_) => Walked {
                 expr: Some(e.kind.clone()),
                 ty: Some(
@@ -440,48 +464,7 @@ impl Mono<'_> {
                     weak: false,
                 }
             }
-            ExprKind::ArrayLit(elems) => {
-                let mut elem = element(expected);
-                let has_explicit_elem = elem.is_some();
-                let mut fallback: Option<Type> = None;
-                let mut weak = true;
-                let mut template = None;
-                let mut hints = Vec::with_capacity(elems.len());
-                for x in elems {
-                    let t = self.probe(x, elem.as_ref())?;
-                    hints.push((elem.clone(), t.weak, t.ty.clone()));
-                    if weak && !t.weak {
-                        template = t.template.clone();
-                    }
-                    weak &= t.weak;
-                    if !t.weak && elem.is_none() {
-                        let keep_first_numeric = !has_explicit_elem
-                            && fallback.as_ref().is_some_and(Type::is_numeric)
-                            && t.ty.as_ref().is_some_and(Type::is_numeric);
-                        if !keep_first_numeric {
-                            elem = t.ty.clone();
-                        }
-                    }
-                    fallback = fallback.or(t.ty);
-                }
-                let mut out = Vec::with_capacity(elems.len());
-                for (x, (hint, flexible, ty)) in elems.iter().zip(hints) {
-                    let want = if flexible && !weak && elem.is_some() && ty != elem {
-                        elem.as_ref()
-                    } else {
-                        hint.as_ref()
-                    };
-                    out.extend(self.scan(x, want)?.expr);
-                }
-                Walked {
-                    expr: Some(ExprKind::ArrayLit(out)),
-                    ty: elem
-                        .or(fallback)
-                        .map(|t| Type::Array(Box::new(t), elems.len())),
-                    template: template.map(|t| Type::Array(Box::new(t), elems.len())),
-                    weak,
-                }
-            }
+            ExprKind::ArrayLit(elems) => return self.array_literal(elems, expected),
             ExprKind::ArrayRepeat(value, n) => {
                 let t = self.scan(value, element(expected).as_ref())?;
                 Walked {
@@ -562,7 +545,7 @@ impl Mono<'_> {
                 callee,
                 args,
                 type_args,
-            } => self.call(callee, args, type_args, expected, e.span)?,
+            } => return self.call(callee, args, type_args, expected, e.span),
             ExprKind::NewResource { name, state } => strong(
                 ExprKind::NewResource {
                     name: name.clone(),
@@ -582,6 +565,49 @@ impl Mono<'_> {
                     e.span.line, e.span.col
                 ));
             }
+        })
+    }
+
+    fn array_literal(&mut self, elems: &[Expr], expected: Option<&Type>) -> Result<Walked, String> {
+        let mut elem = element(expected);
+        let has_explicit_elem = elem.is_some();
+        let mut fallback: Option<Type> = None;
+        let mut weak = true;
+        let mut template = None;
+        let mut hints = Vec::with_capacity(elems.len());
+        for x in elems {
+            let t = self.probe(x, elem.as_ref())?;
+            hints.push((elem.clone(), t.weak, t.ty.clone()));
+            if weak && !t.weak {
+                template = t.template.clone();
+            }
+            weak &= t.weak;
+            if !t.weak && elem.is_none() {
+                let keep_first_numeric = !has_explicit_elem
+                    && fallback.as_ref().is_some_and(Type::is_numeric)
+                    && t.ty.as_ref().is_some_and(Type::is_numeric);
+                if !keep_first_numeric {
+                    elem = t.ty.clone();
+                }
+            }
+            fallback = fallback.or(t.ty);
+        }
+        let mut out = Vec::with_capacity(elems.len());
+        for (x, (hint, flexible, ty)) in elems.iter().zip(hints) {
+            let want = if flexible && !weak && elem.is_some() && ty != elem {
+                elem.as_ref()
+            } else {
+                hint.as_ref()
+            };
+            out.extend(self.scan(x, want)?.expr);
+        }
+        Ok(Walked {
+            expr: Some(ExprKind::ArrayLit(out)),
+            ty: elem
+                .or(fallback)
+                .map(|t| Type::Array(Box::new(t), elems.len())),
+            template: template.map(|t| Type::Array(Box::new(t), elems.len())),
+            weak,
         })
     }
 
@@ -1403,16 +1429,10 @@ impl Mono<'_> {
                 self.span = s.span;
                 let (ty, var) = self.let_types(ty, declared, value.slot())?;
                 self.bind(name, var.clone());
-                let refinement = match refinement {
-                    Some(r) => {
-                        self.scopes.push(HashMap::new());
-                        self.bind("v", var);
-                        let rewritten = self.contract(r);
-                        self.scopes.pop();
-                        Some(rewritten?)
-                    }
-                    None => None,
-                };
+                let mut refinement = refinement.clone();
+                if let Some(r) = &mut refinement {
+                    self.refinement(r, var)?;
+                }
                 StmtKind::Let {
                     name: name.clone(),
                     ownership: *ownership,
@@ -1436,16 +1456,10 @@ impl Mono<'_> {
                 self.span = s.span;
                 let (ty, var) = self.let_types(ty, declared, inferred)?;
                 self.bind(name, var.clone());
-                let refinement = match refinement {
-                    Some(r) => {
-                        self.scopes.push(HashMap::new());
-                        self.bind("v", var);
-                        let rewritten = self.contract(r);
-                        self.scopes.pop();
-                        Some(rewritten?)
-                    }
-                    None => None,
-                };
+                let mut refinement = refinement.clone();
+                if let Some(r) = &mut refinement {
+                    self.refinement(r, var)?;
+                }
                 StmtKind::LetMatch {
                     name: name.clone(),
                     ownership: *ownership,

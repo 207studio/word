@@ -102,6 +102,7 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         self.check_caller_store(f, name, StorePath::Whole, &val_info, &stmt.span);
+        let preserved = self.check_range_write(f, st, name, val_info.lin.as_ref(), &stmt.span);
 
         if matches!(var_ty, Some(Type::Slice(_))) && val_info.is_view {
             // Prevent laundering a read-only `view` slice into a mutable slice variable!
@@ -126,6 +127,11 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if let Some(ref lin) = val_info.lin {
             st.bind_value(&ssa, lin);
+        }
+        if preserved {
+            if let Some(range) = st.persistent.get(name) {
+                st.path_conds.push(range.contains(&LinExpr::var(&ssa)));
+            }
         }
         match &var_ty {
             Some(Type::Slice(_)) => {

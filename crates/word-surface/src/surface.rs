@@ -106,6 +106,31 @@ struct CallSite<'a> {
     span: Span,
 }
 
+pub fn visit_refinement_mut<E>(
+    expr: &mut Expr,
+    mut visit: impl FnMut(&mut Expr, RefinementKind) -> Result<(), E>,
+) -> Result<(), E> {
+    if !expr.has_range() {
+        return visit(expr, RefinementKind::Predicate);
+    }
+    let mut pending = vec![expr];
+    while let Some(term) = pending.pop() {
+        if term.range_spec().is_some() {
+            visit(term, RefinementKind::Range)?;
+        } else if let Expr {
+            kind: ExprKind::BinOp(BinOp::And, left, right),
+            ..
+        } = term
+        {
+            pending.push(right);
+            pending.push(left);
+        } else {
+            visit(term, RefinementKind::Predicate)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn program_has_control_exprs(program: &Program) -> bool {
     program
         .functions

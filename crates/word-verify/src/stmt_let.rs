@@ -46,12 +46,15 @@ impl<'a> UnitCx<'_, 'a> {
         ownership: Ownership,
         resolved_ty: &Type,
         typed: Option<&HirTy>,
-        refinement: Option<&Expr>,
+        (refinement, range): (Option<&Expr>, Option<&crate::ranges::FrozenRange>),
         value: &Expr,
         span: &Span,
         st: &mut VerifyState,
     ) -> Type {
         let mut val_info = self.verify_value(f, value, resolved_ty, st);
+        let verified = range.filter(|range| {
+            self.check_range_value(f, st, range, val_info.lin.as_ref(), span, "E_RANGE_WRITE")
+        });
 
         // String literal passed where Slice<u8> is expected
         if let (Type::Slice(elem), ExprKind::Str(lit)) = (resolved_ty, &value.kind) {
@@ -149,6 +152,12 @@ impl<'a> UnitCx<'_, 'a> {
             st.bind_value(&ssa, lin);
         }
         self.declare_value(st, &eff_ty, &ssa, &val_info);
+        if let Some(range) = verified {
+            st.persistent.insert(name.to_string(), range.clone());
+            st.path_conds.push(range.contains(&LinExpr::var(&ssa)));
+        } else if !st.persistent.is_empty() {
+            st.persistent.remove(name);
+        }
 
         let mut bound_len_ssa: Option<String> = None;
         if matches!(eff_ty, Type::Slice(_)) {
@@ -270,7 +279,10 @@ impl<'a> UnitCx<'_, 'a> {
             _ => self.bind_array_value(st, name, &eff_ty, &val_info),
         }
 
-        if let Some(ref_expr) = refinement {
+        for ref_expr in refinement
+            .into_iter()
+            .flat_map(word_verify_contracts::free_predicates)
+        {
             self.check_contract_opaque_privacy_with_v(f, st, &f.ret_ty, Some(&eff_ty), ref_expr);
             let mut subst = HashMap::new();
             subst.insert("v".to_string(), LinExpr::var(&ssa));
@@ -497,6 +509,7 @@ impl<'a> UnitCx<'_, 'a> {
             return false;
         };
         let resolved_ty = self.resolve_type(ty, &f.name, &f.crate_name, &stmt.span);
+        let range = self.freeze_range(f, st, &resolved_ty, refinement.as_ref(), None, Some(stmt));
         let scr_info = self.verify_expr_info(f, scrutinee, st);
         let match_ty = scr_info.ty.clone();
         let scr_lin = scr_info.lin.clone();
@@ -777,7 +790,7 @@ impl<'a> UnitCx<'_, 'a> {
                             _ => &resolved_ty,
                         },
                         None,
-                        refinement.as_ref(),
+                        (refinement.as_ref(), range.as_ref()),
                         val_expr,
                         &last.span,
                         &mut arm_st,
@@ -843,6 +856,11 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         let final_ty = inferred_ty.unwrap_or(resolved_ty);
+        if let Some(range) = range {
+            st.persistent.insert(name.clone(), range);
+        } else if !st.persistent.is_empty() {
+            st.persistent.remove(name);
+        }
         let join = LetMatchJoin {
             name,
             ownership: *ownership,
@@ -1039,6 +1057,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             for (var, _) in &merged_pairs {
+                self.join_range(st, var, &arm_refs);
                 self.assume_invariants_along(st, var);
             }
 

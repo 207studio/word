@@ -99,6 +99,14 @@ impl<'a> UnitCx<'_, 'a> {
 
     fn verify_expr_kind(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState) -> ExprInfo {
         match &expr.kind {
+            ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
+                self.type_mismatch(
+                    f,
+                    &expr.span,
+                    "a range contract cannot be evaluated at runtime".into(),
+                );
+                ExprInfo::none()
+            }
             ExprKind::Float(_) => ExprInfo::with_ty(Type::F64),
             ExprKind::Cast(inner, to) => self.verify_cast(f, st, inner, to, expr),
             ExprKind::Int(n) => ExprInfo::with_lin(LinExpr::constant(*n as i128), Type::I64),
@@ -706,10 +714,17 @@ impl<'a> UnitCx<'_, 'a> {
             }
             mutated_keys.sort();
             st.ssa_counter = st.ssa_counter.max(rhs_st.ssa_counter);
+            let skipped = mutated_keys
+                .iter()
+                .any(|key| st.persistent.contains_key(key))
+                .then(|| st.clone());
             for k in mutated_keys {
                 let hv = st.fresh(&k);
                 st.bind_ssa(k.clone(), hv.clone());
                 self.assume_range_for_ssa_key(st, &k, &hv);
+                if let Some(prev) = &skipped {
+                    self.join_range(st, &k, &[prev, &rhs_st]);
+                }
             }
             for fb in &rhs_st.freed_bufs {
                 if st.var_types.contains_key(fb) || st.buf_caps.contains_key(fb) {

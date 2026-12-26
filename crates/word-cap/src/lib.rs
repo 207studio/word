@@ -876,6 +876,8 @@ fn collect_expr_direct_calls_and_effects(
             collect_expr_direct_calls_and_effects(p, ctx, callees, intrinsic_effs);
         }
         ExprKind::Int(_)
+        | ExprKind::RefSubject(_)
+        | ExprKind::SpecInt(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)

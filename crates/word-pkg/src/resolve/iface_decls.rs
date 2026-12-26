@@ -106,9 +106,7 @@ pub(super) fn resolve_ifaces(
                 }
                 m_locals.insert(p.name.clone());
                 if let Some(ref mut r) = p.refinement {
-                    let mut rl = m_locals.clone();
-                    rl.insert("v".to_string());
-                    ctx.resolve_refinement_expr(r, &rl)?;
+                    let rl = ctx.resolve_refinement_expr(r, &m_locals, None)?;
                     if iface.is_pub {
                         scope
                             .pub_item(&orig_name, "iface")
@@ -123,10 +121,7 @@ pub(super) fn resolve_ifaces(
                     .check_type(&m.ret_ty, m.span)?;
             }
             if let Some(ref mut r) = m.ret_refinement {
-                let mut rl = m_locals.clone();
-                rl.insert("v".to_string());
-                rl.insert("ret".to_string());
-                ctx.resolve_refinement_expr(r, &rl)?;
+                let rl = ctx.resolve_refinement_expr(r, &m_locals, Some("ret"))?;
                 if iface.is_pub {
                     scope
                         .pub_item(&orig_name, "iface")

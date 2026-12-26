@@ -212,20 +212,18 @@ impl Builder<'_, '_> {
         })
     }
 
-    fn declared(&mut self, ty: &Type, s: &Stmt) -> Option<HirTy> {
-        (*ty != Type::Infer).then(|| self.ty(ty, s.span))
-    }
-
-    fn refinement(&mut self, pred: Option<&Expr>, res: HirVarRef, ty: &HirTy) -> Option<HirExpr> {
-        let pred = pred?;
-        let previous = self.subject.replace(Subject {
-            res,
-            ty: ty.clone(),
-            overrides: true,
-        });
-        let out = self.condition(pred);
-        self.subject = previous;
-        Some(out)
+    fn declared(&mut self, parts: &LetParts<'_>, s: &Stmt) -> Option<HirTy> {
+        if *parts.declared != Type::Infer {
+            return Some(self.ty(parts.declared, s.span));
+        }
+        if let Some(pred) = parts.refinement.filter(|e| e.has_range()) {
+            self.error(
+                "E_RANGE_TYPE",
+                pred.span,
+                "a range binding requires an explicit integer type".into(),
+            );
+        }
+        None
     }
 
     fn let_stmt(
@@ -235,12 +233,14 @@ impl Builder<'_, '_> {
         ownership: word_ast::ast::Ownership,
         value: &Expr,
     ) -> HirStmtKind {
-        let declared = self.declared(parts.declared, s);
+        let declared = self.declared(&parts, s);
         let local = self.locals.reserve(parts.name, s.span);
         let value = self.expr(value, declared.as_ref());
         let ty = declared.unwrap_or_else(|| typeck::local_type(&value));
         self.locals.bind(local, ty.clone());
-        let refinement = self.refinement(parts.refinement, HirVarRef::Local(local), &ty);
+        let refinement = parts
+            .refinement
+            .map(|r| self.refined(r, Subject::Binding(local), &ty));
         HirStmtKind::Let {
             local,
             name: parts.name.to_string(),
@@ -258,7 +258,7 @@ impl Builder<'_, '_> {
         ownership: word_ast::ast::Ownership,
         (scrutinee, arms): (&Expr, &[MatchArm]),
     ) -> HirStmtKind {
-        let declared = self.declared(parts.declared, s);
+        let declared = self.declared(&parts, s);
         let local = self.locals.reserve(parts.name, s.span);
         let scrutinee = self.expr(scrutinee, None);
         let mut arms = self.arms(&scrutinee.ty, arms, declared.as_ref());
@@ -270,7 +270,9 @@ impl Builder<'_, '_> {
             typeck::binding_type(&found)
         });
         self.locals.bind(local, ty.clone());
-        let refinement = self.refinement(parts.refinement, HirVarRef::Local(local), &ty);
+        let refinement = parts
+            .refinement
+            .map(|r| self.refined(r, Subject::Binding(local), &ty));
         HirStmtKind::LetMatch {
             local,
             name: parts.name.to_string(),

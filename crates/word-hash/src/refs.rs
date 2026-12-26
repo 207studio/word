@@ -1,30 +1,44 @@
 use std::collections::{BTreeSet, HashMap};
 
-use word_ast::ast::{Expr, ExternFnDecl, FnDecl, IfaceDecl, Type, TypeBound};
+use word_ast::ast::{Expr, ExternFnDecl, FnDecl, IfaceDecl, Param, Subject, Type, TypeBound};
 
-use crate::expr::walk_expr;
+use crate::expr::{walk_expr, walk_refinement};
 use crate::hasher::DomainHasher;
+
+fn collect_refinement(
+    expr: &Expr,
+    env: &HashMap<String, String>,
+    subject: Subject<(&str, &str)>,
+    refs: &mut SymbolRefs,
+) {
+    walk_refinement(&mut DomainHasher::new("DUMMY"), expr, env, subject, refs);
+}
+
+fn collect_signature(
+    params: &[Param],
+    ret_ty: &Type,
+    ret_refinement: Option<&Expr>,
+    refs: &mut SymbolRefs,
+) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    for (idx, p) in params.iter().enumerate() {
+        let sym = format!("$p{}", idx);
+        collect_type_refs(&p.ty, refs);
+        if let Some(r) = &p.refinement {
+            collect_refinement(r, &env, Subject::Param((&p.name, &sym)), refs);
+        }
+        env.insert(p.name.clone(), sym);
+    }
+    collect_type_refs(ret_ty, refs);
+    if let Some(r) = ret_refinement {
+        collect_refinement(r, &env, Subject::Return(()), refs);
+    }
+    env
+}
 
 pub(crate) fn collect_iface_refs(iface: &IfaceDecl, refs: &mut SymbolRefs) {
     for m in &iface.methods {
-        let mut env = HashMap::new();
-        for (idx, p) in m.params.iter().enumerate() {
-            let sym = format!("$p{}", idx);
-            env.insert(p.name.clone(), sym.clone());
-            collect_type_refs(&p.ty, refs);
-            if let Some(r) = &p.refinement {
-                let mut renv = env.clone();
-                renv.insert("v".to_string(), sym);
-                collect_expr_refs(r, &renv, refs);
-            }
-        }
-        collect_type_refs(&m.ret_ty, refs);
-        if let Some(r) = &m.ret_refinement {
-            let mut renv = env.clone();
-            renv.insert("v".to_string(), "$ret".to_string());
-            renv.insert("ret".to_string(), "$ret".to_string());
-            collect_expr_refs(r, &renv, refs);
-        }
+        let env = collect_signature(&m.params, &m.ret_ty, m.ret_refinement.as_ref(), refs);
         for req in &m.requires {
             collect_expr_refs(req, &env, refs);
         }
@@ -106,24 +120,7 @@ pub(crate) fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &
 
 pub(crate) fn collect_fn_sig_refs(f: &FnDecl, refs: &mut SymbolRefs) {
     collect_type_bound_refs(&f.type_bounds, refs);
-    let mut env = HashMap::new();
-    for (idx, p) in f.params.iter().enumerate() {
-        let sym = format!("$p{}", idx);
-        env.insert(p.name.clone(), sym.clone());
-        collect_type_refs(&p.ty, refs);
-        if let Some(r) = &p.refinement {
-            let mut renv = env.clone();
-            renv.insert("v".to_string(), sym);
-            collect_expr_refs(r, &renv, refs);
-        }
-    }
-    collect_type_refs(&f.ret_ty, refs);
-    if let Some(r) = &f.ret_refinement {
-        let mut renv = env.clone();
-        renv.insert("v".to_string(), "$ret".to_string());
-        renv.insert("ret".to_string(), "$ret".to_string());
-        collect_expr_refs(r, &renv, refs);
-    }
+    let env = collect_signature(&f.params, &f.ret_ty, f.ret_refinement.as_ref(), refs);
     for req in &f.requires {
         collect_expr_refs(req, &env, refs);
     }
@@ -138,16 +135,5 @@ pub(crate) fn collect_fn_sig_refs(f: &FnDecl, refs: &mut SymbolRefs) {
 }
 
 pub(crate) fn collect_extern_sig_refs(f: &ExternFnDecl, refs: &mut SymbolRefs) {
-    let mut env = HashMap::new();
-    for (idx, p) in f.params.iter().enumerate() {
-        let sym = format!("$p{}", idx);
-        env.insert(p.name.clone(), sym.clone());
-        collect_type_refs(&p.ty, refs);
-        if let Some(r) = &p.refinement {
-            let mut renv = env.clone();
-            renv.insert("v".to_string(), sym);
-            collect_expr_refs(r, &renv, refs);
-        }
-    }
-    collect_type_refs(&f.ret_ty, refs);
+    collect_signature(&f.params, &f.ret_ty, None, refs);
 }

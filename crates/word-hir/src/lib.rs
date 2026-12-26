@@ -10,6 +10,7 @@ mod intrinsics;
 pub mod memory;
 mod place;
 mod provenance;
+mod refinement;
 pub mod summary;
 pub mod ty;
 mod typeck;
@@ -28,6 +29,7 @@ pub use ids::{canonical_key, CrateId, DefEntry, DefId, DefKind, DefTable, LocalI
 pub use index::HirNodeIndex;
 pub use memory::{MemoryFlow, MemorySource};
 pub use place::{LoopVersion, Place, Projection};
+pub use refinement::RefinementIndex;
 pub use summary::{FnSummary, RoReturn, RoWrite, SummaryStore};
 pub use ty::HirTy;
 

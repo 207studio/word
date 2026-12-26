@@ -11,14 +11,16 @@ use super::symbols::{
 use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::{PkgError, PkgErrorCode};
 
+#[derive(Clone, Copy)]
 pub(super) struct ResolveCtx<'a> {
     pub(super) spec: &'a CrateSpec,
     pub(super) scope: &'a FileScope,
+    pub(super) file_scopes: &'a [FileScope],
     pub(super) local: &'a LocalCrateSymbols,
     pub(super) graph: &'a WorkspaceGraph,
     pub(super) raw_catalogs: &'a BTreeMap<String, RawCatalog>,
     pub(super) exports: &'a BTreeMap<String, ResolvedExports>,
-    pub(super) const_values: &'a BTreeMap<String, i64>,
+    pub(super) const_values: &'a BTreeMap<String, i128>,
     pub(super) type_vis: &'a BTreeMap<String, (String, String, bool, RawSymKind)>,
     pub(super) const_vis: &'a BTreeMap<String, (String, String, bool)>,
     pub(super) fn_vis: &'a BTreeMap<String, (String, String, bool)>,
@@ -321,7 +323,7 @@ impl<'a> ResolveCtx<'a> {
                 if !is_pub {
                     return Err(self.vis_denied(&target_crate, sym, span));
                 }
-                return Ok(target_exp.pub_type_aliases[sym].base.clone());
+                return self.imported_type(&target_crate, sym, RawSymKind::TypeAlias, span);
             }
             return Err(span_error(
                 PkgErrorCode::UnresolvedSymbol,
@@ -450,7 +452,22 @@ impl<'a> ResolveCtx<'a> {
         match kind {
             RawSymKind::Struct => Ok(Type::Struct(exp.pub_structs[orig_sym].clone())),
             RawSymKind::Enum => Ok(Type::Enum(exp.pub_enums[orig_sym].0.clone())),
-            RawSymKind::TypeAlias => Ok(exp.pub_type_aliases[orig_sym].base.clone()),
+            RawSymKind::TypeAlias => {
+                let alias = &exp.pub_type_aliases[orig_sym];
+                if alias.refinement.is_some() {
+                    return Err(span_error(
+                        PkgErrorCode::ParseError,
+                        format!(
+                            "cannot discard the refinement of imported type alias '{orig_sym}'"
+                        ),
+                        &self.spec.name,
+                        span,
+                        self.source_map,
+                        "use a refined alias on a parameter, local binding, return type or alias",
+                    ));
+                }
+                Ok(alias.base.clone())
+            }
             _ => Err(span_error(
                 PkgErrorCode::UnresolvedSymbol,
                 format!("imported symbol '{}' is not a type", orig_sym),
@@ -822,7 +839,11 @@ impl<'a> ResolveCtx<'a> {
         display_name: &str,
         span: Span,
     ) -> Result<usize, PkgError> {
-        let Some(&val) = self.const_values.get(mangled_const) else {
+        let Some(val) = self
+            .const_values
+            .get(mangled_const)
+            .and_then(|&v| i64::try_from(v).ok())
+        else {
             return Err(span_error(
                 PkgErrorCode::ConstEval,
                 format!("constant '{}' is not a compile-time integer", display_name),

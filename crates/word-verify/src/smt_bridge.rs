@@ -213,7 +213,11 @@ impl<'a> UnitCx<'_, 'a> {
                 let known = summarize_known_bounds(f, st);
                 let missing = violated.clone();
                 self.emit_diag_structured(Report {
-                    code: "E_PROOF_UNKNOWN",
+                    code: if code == "E_RANGE_WRITE" {
+                        code
+                    } else {
+                        "E_PROOF_UNKNOWN"
+                    },
                     cause,
                     owner: Owner {
                         function: &f.name,

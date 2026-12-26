@@ -693,6 +693,8 @@ impl<'a> Env<'a> {
             }
             ExprKind::UnOp(_, x) | ExprKind::Cast(x, _) => self.expr(x, Mode::Read, locals),
             ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::RefSubject(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)

@@ -41,9 +41,7 @@ pub(super) fn resolve_functions(
             }
             bound_locals.insert(p.name.clone());
             if let Some(ref mut r) = p.refinement {
-                let mut rl = bound_locals.clone();
-                rl.insert("v".to_string());
-                ctx.resolve_refinement_expr(r, &rl)?;
+                let rl = ctx.resolve_refinement_expr(r, &bound_locals, None)?;
                 if check_pub_vis {
                     scope
                         .pub_item(&orig_name, "fn")
@@ -60,10 +58,7 @@ pub(super) fn resolve_functions(
         }
 
         if let Some(ref mut r) = f.ret_refinement {
-            let mut rl = bound_locals.clone();
-            rl.insert("v".to_string());
-            rl.insert("ret".to_string());
-            ctx.resolve_refinement_expr(r, &rl)?;
+            let rl = ctx.resolve_refinement_expr(r, &bound_locals, Some("ret"))?;
             if check_pub_vis {
                 scope
                     .pub_item(&orig_name, "fn")
@@ -137,9 +132,7 @@ pub(super) fn resolve_externs(
             }
             bound_locals.insert(p.name.clone());
             if let Some(ref mut r) = p.refinement {
-                let mut rl = bound_locals.clone();
-                rl.insert("v".to_string());
-                ctx.resolve_refinement_expr(r, &rl)?;
+                let rl = ctx.resolve_refinement_expr(r, &bound_locals, None)?;
                 if d.is_pub {
                     scope
                         .pub_item(&d.name, "extern fn")

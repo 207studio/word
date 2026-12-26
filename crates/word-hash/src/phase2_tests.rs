@@ -40,6 +40,122 @@ fn assert_all_distinct(hashes: &[String]) {
 }
 
 #[test]
+fn persistent_range_hashes_use_semantic_sites_and_full_precision() {
+    let key = |subject, location, upper, upper_closed| {
+        let mut f = parse("fn f(x: u64) {}").functions.remove(0);
+        let span = Span::with_file(location, 1, 1);
+        let range = RangeSpec {
+            lower: Expr {
+                kind: ExprKind::Int(0),
+                span,
+            },
+            upper: Expr {
+                kind: ExprKind::SpecInt(BoundLit(upper)),
+                span,
+            },
+            upper_closed,
+            subject,
+            origin: word_ast::NodeKey {
+                source_item: (location, location),
+                lexical_child_path: vec![location],
+                expansion_role: word_ast::ExpansionRole::Written,
+            },
+        };
+        f.params[0].refinement = Some(range.into_predicate(span));
+        contract_hash(&f)
+    };
+    let max = i128::from(u64::MAX);
+    let param = Subject::Param(());
+    assert_eq!(key(param, 1, max, true), key(param, 42, max, true));
+    assert_all_distinct(&[
+        key(param, 1, max, true),
+        key(param, 1, max, false),
+        key(param, 1, max - 1, true),
+        key(param, 1, -1, true),
+        key(Subject::AliasParam, 1, max, true),
+        key(Subject::Binding(()), 1, max, true),
+        key(Subject::Return(()), 1, max, true),
+    ]);
+}
+
+#[test]
+fn range_site_pairing_and_subject_identity_reach_contract_hashes() {
+    let mut f = parse("fn f(x: i64{0..10}) {}").functions.remove(0);
+    let original = contract_hash(&f);
+    let replace_upper_subject = |f: &mut FnDecl, kind| {
+        let root = f.params[0].refinement.as_mut().unwrap();
+        let ExprKind::BinOp(BinOp::And, _, upper) = &mut root.kind else {
+            unreachable!()
+        };
+        let ExprKind::BinOp(BinOp::Lt, subject, _) = &mut upper.kind else {
+            unreachable!()
+        };
+        subject.kind = kind;
+        contract_hash(f)
+    };
+    let spec = f.params[0]
+        .refinement
+        .as_ref()
+        .unwrap()
+        .range_spec()
+        .unwrap();
+    let mut origin = spec.origin;
+    origin.lexical_child_path.push(1);
+    let other = ExprKind::RefSubject(
+        RangeSite {
+            subject: spec.subject,
+            origin,
+        }
+        .into(),
+    );
+    assert_all_distinct(&[
+        original,
+        replace_upper_subject(&mut f, other),
+        replace_upper_subject(&mut f, ExprKind::Var("v".into())),
+    ]);
+}
+
+#[test]
+fn alias_range_hashes_keep_both_terms_and_ignore_source_positions() {
+    let source = "type Limit = i64{0..=12}; pub fn main(x: Limit{2..10}) -> i64 { ret x }";
+    for hash in [contract, unit, abi] {
+        let original = hash(source);
+        assert_eq!(original, hash(&source.replace('{', "\n    { ")));
+        assert_all_distinct(&[
+            original,
+            hash(&source.replace("0..=12", "1..=12")),
+            hash(&source.replace("2..10", "2..=10")),
+            hash(&source.replace("2..10", "2..9")),
+            hash(&source.replace("0..=12", "0 <= v && v <= 12")),
+        ]);
+    }
+}
+
+#[test]
+fn range_bounds_resolve_before_subject_binding_even_in_conjunctions() {
+    let source = |name: &str, bound: &str| {
+        format!(
+        "type Valid = i64{{v >= 0}}; pub fn main({name}: i64, m: i64, x: Valid{{0..{bound}}}) -> i64{{0..{bound}}} {{
+            let i: i64{{0..{bound}}} = x; ret i
+        }}"
+    )
+    };
+    for hash in [contract, unit, abi] {
+        let original = hash(&source("v", "v"));
+        assert_eq!(original, hash(&source("n", "n")));
+        assert_ne!(original, hash(&source("v", "m")));
+    }
+    assert_ne!(
+        unit("fn main() { let i: i64{0..10} = 1; i = -1; }"),
+        unit("fn main() { let i: i64{0 <= v && v < 10} = 1; i = -1; }"),
+    );
+    assert_ne!(
+        unit("const LIMIT: i64 = 3; fn main() { let i: i64{0..LIMIT} = 1; }"),
+        unit("const LIMIT: i64 = 4; fn main() { let i: i64{0..LIMIT} = 1; }"),
+    );
+}
+
+#[test]
 fn ownership_and_numeric_types_are_distinct() {
     let mut hashes = vec![
         contract("fn f(x: i64) { }"),

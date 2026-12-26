@@ -140,10 +140,11 @@ struct EvalCtx<'a> {
     failed: HashSet<String>,
 }
 
-fn collect_const_deps(expr: &Expr, out: &mut Vec<String>) {
+fn collect_const_deps(expr: &Expr, out: &mut Vec<String>) -> Option<word_ast::Span> {
     let mut stack: Vec<&Expr> = vec![expr];
     while let Some(cur) = stack.pop() {
         match &cur.kind {
+            ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => return Some(cur.span),
             ExprKind::Var(name) => out.push(name.clone()),
             ExprKind::UnOp(_, x)
             | ExprKind::Cast(x, _)
@@ -168,17 +169,22 @@ fn collect_const_deps(expr: &Expr, out: &mut Vec<String>) {
             ExprKind::EnumVariant {
                 payload: Some(p), ..
             } => stack.push(p),
-            ExprKind::Call { args, .. } => {
-                for a in args {
-                    stack.push(a);
-                }
+            ExprKind::Call { args, .. } => stack.extend(args),
+            ExprKind::MethodCall { receiver, args, .. } => {
+                stack.push(receiver);
+                stack.extend(args);
             }
             _ => {}
         }
     }
+    None
 }
 
 pub fn eval_program_consts(program: &Program) -> ConstTable {
+    eval_checked(program, &mut Vec::new())
+}
+
+pub(crate) fn eval_checked(program: &Program, errors: &mut Vec<crate::HirError>) -> ConstTable {
     let mut by_key: HashMap<String, &ConstDecl> = HashMap::new();
     let mut keys: Vec<String> = Vec::with_capacity(program.consts.len());
     for c in &program.consts {
@@ -220,7 +226,17 @@ pub fn eval_program_consts(program: &Program) -> ConstTable {
     for key in &keys {
         if let Some(&decl) = ctx.by_key.get(key) {
             let mut raw = Vec::new();
-            collect_const_deps(&decl.value, &mut raw);
+            if let Some(span) = collect_const_deps(&decl.value, &mut raw) {
+                errors.push(crate::HirError {
+                    code: "E_RANGE_SPEC",
+                    owner_crate: decl.crate_name.clone(),
+                    function: decl.name.clone(),
+                    span,
+                    message: "range-only expression in a constant initializer".into(),
+                });
+                ctx.failed.insert(key.clone());
+                continue;
+            }
             let mut resolved = Vec::new();
             for name in raw {
                 if let Some((dk, _)) = ctx.lookup_decl(&decl.crate_name, &name) {

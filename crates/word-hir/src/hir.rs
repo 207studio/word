@@ -6,6 +6,9 @@ use crate::ids::{CrateId, DefId, DefKind, DefTable, LocalId, Visibility};
 use crate::summary::SummaryStore;
 use crate::ty::HirTy;
 
+pub type Subject = word_ast::Subject<LocalId, DefId>;
+pub type RefinementOrigin = word_ast::RefinementOrigin<Subject>;
+
 #[derive(Debug, Clone)]
 pub struct HirError {
     pub code: &'static str,
@@ -87,6 +90,8 @@ pub struct HirExpr {
 #[derive(Debug, Clone)]
 pub enum HirExprKind {
     Int(i64),
+    SpecInt(word_ast::BoundLit),
+    RefSubject(Subject),
     Float(u64),
     Bool(bool),
     Str(String),
@@ -262,6 +267,7 @@ pub struct HirIface {
 
 #[derive(Debug, Clone)]
 pub struct HirIfaceMethod {
+    pub def: DefId,
     pub name: String,
     pub params: Vec<HirParam>,
     pub ret_ty: HirTy,
@@ -358,6 +364,7 @@ pub struct HirDrop {
 
 #[derive(Debug, Clone)]
 pub struct HirProgram {
+    pub refinements: crate::RefinementIndex,
     pub defs: DefTable,
     pub consts: ConstTable,
     pub structs: Vec<HirStruct>,

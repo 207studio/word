@@ -313,14 +313,13 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
             }
             WorkItem::TypeAlias(name) => {
                 if let Some(indices) = alias_index.get(&name) {
-                    let mut locals = BTreeSet::new();
-                    locals.insert("v".to_string());
+                    let locals = BTreeSet::new();
                     for &idx in indices {
                         let ta = &prog.type_aliases[idx];
                         state.current_crate = ta.crate_name.clone();
                         state.visit_type(&ta.base);
                         if let Some(r) = &ta.refinement {
-                            state.visit_expr(r, &locals);
+                            state.visit_refinement(r, &locals, None);
                         }
                     }
                 }
@@ -521,10 +520,7 @@ impl<'a> DceState<'a> {
                     self.visit_type(ty);
                     self.visit_expr(value, locals);
                     if let Some(r) = refinement {
-                        let mut rl = locals.clone();
-                        rl.insert(name.clone());
-                        rl.insert("v".to_string());
-                        self.visit_expr(r, &rl);
+                        self.visit_refinement(r, locals, Some(name));
                     }
                     locals.insert(name.clone());
                 }
@@ -549,10 +545,7 @@ impl<'a> DceState<'a> {
                         self.visit_stmts(&arm.body, &mut arm_locals);
                     }
                     if let Some(r) = refinement {
-                        let mut rl = locals.clone();
-                        rl.insert(name.clone());
-                        rl.insert("v".to_string());
-                        self.visit_expr(r, &rl);
+                        self.visit_refinement(r, locals, Some(name));
                     }
                     locals.insert(name.clone());
                 }
@@ -611,9 +604,30 @@ impl<'a> DceState<'a> {
         }
     }
 
+    fn visit_refinement(&mut self, expr: &Expr, locals: &BTreeSet<String>, subject: Option<&str>) {
+        let mut predicate = locals.clone();
+        predicate.insert("v".into());
+        if let Some(name) = subject {
+            predicate.insert(name.into());
+        }
+        let mut pending = vec![expr];
+        while let Some(term) = pending.pop() {
+            if term.range_spec().is_some() {
+                self.visit_expr(term, locals);
+            } else if let ExprKind::BinOp(BinOp::And, left, right) = &term.kind {
+                pending.push(right);
+                pending.push(left);
+            } else {
+                self.visit_expr(term, &predicate);
+            }
+        }
+    }
+
     fn visit_expr(&mut self, expr: &Expr, locals: &BTreeSet<String>) {
         match &expr.kind {
             ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::RefSubject(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
@@ -756,10 +770,12 @@ impl<'a> DceState<'a> {
     fn visit_fn_item(&mut self, prog: &Program, name: String) {
         let fn_index = self.fn_index;
         for f in prog.extern_fns.iter().filter(|f| f.name == name) {
+            let mut locals = BTreeSet::new();
             for p in &f.params {
                 self.visit_type(&p.ty);
+                locals.insert(p.name.clone());
                 if let Some(r) = &p.refinement {
-                    self.visit_expr(r, &BTreeSet::from([p.name.clone(), "v".to_string()]));
+                    self.visit_refinement(r, &locals, None);
                 }
             }
             self.visit_type(&f.ret_ty);
@@ -781,20 +797,14 @@ impl<'a> DceState<'a> {
                 let mut locals = BTreeSet::new();
                 for p in &f.params {
                     self.visit_type(&p.ty);
-                    if let Some(r) = &p.refinement {
-                        let mut rl = locals.clone();
-                        rl.insert(p.name.clone());
-                        rl.insert("v".to_string());
-                        self.visit_expr(r, &rl);
-                    }
                     locals.insert(p.name.clone());
+                    if let Some(r) = &p.refinement {
+                        self.visit_refinement(r, &locals, None);
+                    }
                 }
                 self.visit_type(&f.ret_ty);
                 if let Some(r) = &f.ret_refinement {
-                    let mut rl = locals.clone();
-                    rl.insert("v".to_string());
-                    rl.insert("ret".to_string());
-                    self.visit_expr(r, &rl);
+                    self.visit_refinement(r, &locals, Some("ret"));
                 }
                 for req in &f.requires {
                     self.visit_expr(req, &locals);
@@ -828,17 +838,12 @@ impl<'a> DceState<'a> {
                         self.visit_type(&p.ty);
                         locals.insert(p.name.clone());
                         if let Some(r) = &p.refinement {
-                            let mut rl = locals.clone();
-                            rl.insert("v".to_string());
-                            self.visit_expr(r, &rl);
+                            self.visit_refinement(r, &locals, None);
                         }
                     }
                     self.visit_type(&m.ret_ty);
                     if let Some(r) = &m.ret_refinement {
-                        let mut rl = locals.clone();
-                        rl.insert("v".to_string());
-                        rl.insert("ret".to_string());
-                        self.visit_expr(r, &rl);
+                        self.visit_refinement(r, &locals, Some("ret"));
                     }
                     for req in &m.requires {
                         self.visit_expr(req, &locals);

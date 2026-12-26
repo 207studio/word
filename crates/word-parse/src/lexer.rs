@@ -40,9 +40,8 @@ pub enum TokenKind {
     Ident(String),
     Int(i64),
     Float(u64),
-    /// Exact unsigned magnitude `9223372036854775808` (`0x8000000000000000`),
-    /// valid only when immediately preceded by unary `-` to form `i64::MIN`.
     IntMinMag,
+    WideMagnitude(u64),
     Str(String),
 
     // Punctuation & Operators
@@ -164,6 +163,7 @@ impl std::fmt::Display for TokenKind {
             Self::Ident(name) => name,
             Self::Int(n) => return write!(f, "'{n}'"),
             Self::IntMinMag => "9223372036854775808",
+            Self::WideMagnitude(n) => return write!(f, "'{n}'"),
             Self::Float(bits) => return write!(f, "'{}'", f64::from_bits(*bits)),
             Self::Str(_) => return f.write_str("string literal"),
             Self::Eof => return f.write_str("end of file"),
@@ -176,6 +176,14 @@ impl std::fmt::Display for TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+}
+
+fn magnitude(value: u64) -> TokenKind {
+    match i64::try_from(value) {
+        Ok(n) => TokenKind::Int(n),
+        Err(_) if value == i64::MIN.unsigned_abs() => TokenKind::IntMinMag,
+        Err(_) => TokenKind::WideMagnitude(value),
+    }
 }
 
 fn skip_digits(bytes: &[u8], mut i: usize) -> usize {
@@ -436,17 +444,7 @@ fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<
                         span.line, span.col, text
                     )
                 })?;
-                let kind = if raw <= i64::MAX as u64 {
-                    TokenKind::Int(raw as i64)
-                } else if raw == i64::MIN.unsigned_abs() {
-                    TokenKind::IntMinMag
-                } else {
-                    return Err(format!(
-                        "line {}:{}: hex literal '0x{}' exceeds i64 range",
-                        span.line, span.col, text
-                    ));
-                };
-                emit(&mut tokens, kind, i);
+                emit(&mut tokens, magnitude(raw), i);
                 continue;
             }
             let start = i;
@@ -498,17 +496,7 @@ fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<
                     span.line, span.col, text
                 )
             })?;
-            let kind = if raw <= i64::MAX as u64 {
-                TokenKind::Int(raw as i64)
-            } else if raw == i64::MIN.unsigned_abs() {
-                TokenKind::IntMinMag
-            } else {
-                return Err(format!(
-                    "line {}:{}: integer literal '{}' exceeds i64 range",
-                    span.line, span.col, text
-                ));
-            };
-            emit(&mut tokens, kind, i);
+            emit(&mut tokens, magnitude(raw), i);
             continue;
         }
 

@@ -21,6 +21,7 @@ from functools import partial
 from pathlib import Path
 
 import run_bench
+from word3 import ranges
 from word3.cache import scale
 from word3.proof import observe
 
@@ -173,7 +174,8 @@ class Run:
         self.observed, self.counters, self.samples = {}, {}, {}
         self.inputs = {"corpus": corpus_hashes()}
         harness = {p.relative_to(ROOT).as_posix(): digest(p.read_bytes())
-                   for p in [Path(__file__).resolve(), Path(run_bench.__file__), Path(observe.__file__), Path(scale.__file__)]}
+                   for p in [Path(__file__).resolve(), Path(run_bench.__file__), Path(observe.__file__),
+                             Path(scale.__file__), Path(ranges.__file__)]}
         self.report = {
             "revision": git("rev-parse", "HEAD").decode().strip(), "baseline": BASE,
             "host": HOST, "target": TARGET, "suite": args.suite, "seed": 2026, "harness": harness,
@@ -1776,7 +1778,71 @@ def stage_two(suite, run, reference):
 LOOP_SUITES = {"loop-replay": loop_replay, "loop-mutations": loop_mutations, "loop-holdout": loop_holdout}
 
 
+def range_result(case, data):
+    if case.error is None:
+        same("proven", data["status"], case.name)
+        require(data["functions"] > 0 and not data.get("diagnostics") and not data.get("warnings")
+                and not data["trust_assumptions"], "range proof", case.name)
+        if case.name in ("read", "slice"):
+            require(data["eliminated_bounds_checks"] > 0, "slice bounds check", case.name)
+        return
+    same("rejected", data["status"], case.name)
+    codes = {d["code"] for d in data.get("diagnostics", [])}
+    if "code" in data:
+        codes.add(data["code"])
+    require(codes == {case.error},
+            "range diagnostic", f"{case.name}: expected {case.error}, got {sorted(codes)}")
+
+
+def range_ir(run, suite):
+    if suite == "ranges":
+        contracts = list(ranges.contracts())
+        names = [name for name, *_ in contracts]
+        programs = [(label, "\n".join(pair[i] for pair in contracts))
+                    for i, label in enumerate(("ranges-ir", "explicit-ir"), 1)]
+    else:
+        names = ["bounded", "dispatch"]
+        programs = [(f"writebacks-{label}", source) for label, source in ranges.writeback_ir()]
+    require(len(programs) >= 2 and names, "incomplete release IR comparison", suite)
+    outputs = []
+    for label, source in programs:
+        path = run.raw / f"{label}.word"
+        path.write_text(source + "\nfn main() -> i64 { ret 0 }\n", encoding="utf-8")
+        run.command(label, run.wordc, "ir", path, "--target=linux-x64")
+        output = (run.raw / run.commands[-1]["stdout"]).read_bytes()
+        for name in names:
+            require(f"pub fn @{name}(".encode() in output, "missing release IR function", name)
+        outputs.append(output)
+        run.record(label, {"bytes": len(output), "sha256": digest(output)})
+    for output in outputs[1:]:
+        same(outputs[0], output, "release IR bytes")
+    print(f"release IR: {len(names)} functions, {len(outputs[0])} identical bytes, "
+          f"sha256={digest(outputs[0])}", flush=True)
+
+
+def stage_three(label, run, reference):
+    cases = list(RANGE_SUITES[label]())
+    run.report["flags"].update(verification_target="linux-x64", cache=False)
+    run.report["expected"][label] = {c.name: c.error or "proven" for c in cases}
+    counts = Counter()
+    for case in cases:
+        name = f"{label}-{case.name}"
+        path = run.raw / f"{name}.word"
+        path.write_text(case.source, encoding="utf-8")
+        data = run.agent(name, "verify", path, "--target=linux-x64", "--no-cache",
+                         exits=(1, 2) if case.error else (0,))
+        range_result(case, data)
+        counts[case.error or "proven"] += 1
+    run.counters[label] = dict(counts)
+    print(f"{label}: {sum(counts.values())} cases", json.dumps(counts, sort_keys=True), flush=True)
+    range_ir(run, label)
+
+
+RANGE_SUITES = {"ranges": ranges.ranges, "range-writebacks": ranges.writebacks}
+
+
 STANDALONE = {"detector-controls": detector_controls, "dag": dag, "shared-hir": shared_hir, "origins": origins,
+              **{name: partial(stage_three, name) for name in RANGE_SUITES},
               **{name: partial(stage_two, suite) for name, suite in LOOP_SUITES.items()}}
 SUITES = {"baseline": baseline, **STANDALONE}
 
@@ -1800,7 +1866,7 @@ def arguments():
     for key in ("wordc", "baseline_wordc", "reference", "out"):
         if path := getattr(args, key, None):
             setattr(args, key, path.expanduser().resolve())
-    if args.suite in LOOP_SUITES and not args.wordc:
+    if (args.suite in LOOP_SUITES or args.suite in RANGE_SUITES) and not args.wordc:
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
         args.wordc = (target / "release" / ("wordc.exe" if os.name == "nt" else "wordc")).resolve()
     if args.suite not in STANDALONE:

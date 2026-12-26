@@ -681,6 +681,48 @@ fn proofs_and_sources_are_isolated_per_target() {
     verify("linux-x64").assert(1).has("E_POSTCOND");
 }
 
+#[test]
+fn imported_range_changes_invalidate_cached_write_proofs() {
+    let t = Temp::new("range_cache");
+    t.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    let limits = |range: &str| {
+        t.crate_files(
+            "",
+            "limits",
+            "kind = \"lib\"\n",
+            &format!(
+                "pub type Digit = i64{{{range}}}\npub fn keep(x: Digit) -> Digit {{ ret x }}\n"
+            ),
+        );
+    };
+    t.crate_files(
+        "",
+        "app",
+        "kind = \"lib\"\ndeps = [\"limits\"]\n",
+        "use limits::{Digit, keep}\npub fn check() -> i64 { let i: Digit = keep(0); i = 9; ret i }\n",
+    );
+    let verify = || {
+        wordc(
+            &t.0,
+            &[
+                "ws",
+                "verify",
+                ".",
+                "--jobs=1",
+                "--target=linux-x64",
+                "--format=agent",
+            ],
+        )
+    };
+    limits("0..=9");
+    verify().assert(0).has("\"cache_hits\": 0");
+    limits("0 ..= 9");
+    verify().assert(0).has("\"cache_hits\": 2");
+    limits("0..9");
+    verify().assert(1).has("E_RANGE_WRITE");
+    verify().assert(1).has("E_RANGE_WRITE");
+}
+
 const PURE_MAIN: &str = "fn main() -> i64 {\n  ret 0\n}\n";
 
 fn assert_trust(t: &Temp, source: &str, names: &[&str]) {

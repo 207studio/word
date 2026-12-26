@@ -207,7 +207,27 @@ fn same_content(src: &str, before: &Scan, out: &str) -> Result<(), String> {
     ))
 }
 
+fn range_openings(pieces: &[Piece]) -> BTreeSet<usize> {
+    let mut ranges = BTreeSet::new();
+    let mut brace = None;
+    for piece in pieces {
+        match piece {
+            Piece::Token(TokenKind::LBrace, span) => brace = Some(span.start),
+            Piece::Token(TokenKind::In | TokenKind::RBrace, _) => brace = None,
+            Piece::Token(TokenKind::DotDot | TokenKind::DotDotEq, _) => {
+                if let Some(start) = brace.take() {
+                    ranges.insert(start);
+                }
+            }
+            _ => {}
+        }
+    }
+    ranges
+}
+
 fn layout(src: &str, pieces: &[Piece]) -> String {
+    let ranges = range_openings(pieces);
+    let mut in_range = false;
     let mut out = String::with_capacity(src.len() + 16);
     let mut indent = 0usize;
     let mut end = 0;
@@ -237,12 +257,18 @@ fn layout(src: &str, pieces: &[Piece]) -> String {
         let (mut opens, mut closes) = (0usize, 0usize);
         for piece in line {
             let span = piece.span();
+            if matches!(piece, Piece::Token(TokenKind::LBrace, _)) {
+                in_range = ranges.contains(&span.start);
+            }
             let spaced = matches!(piece, Piece::Comment(_)) && span.start != first.span().start;
-            if spaced || span.start > end {
+            if spaced || (!in_range && span.start > end) {
                 out.push(' ');
             }
             out.push_str(&src[span.clone()]);
             end = span.end;
+            if matches!(piece, Piece::Token(TokenKind::RBrace, _)) {
+                in_range = false;
+            }
             match piece {
                 Piece::Token(TokenKind::LBrace, _) => opens += 1,
                 Piece::Token(TokenKind::RBrace, _) if opens > 0 => opens -= 1,
@@ -260,6 +286,17 @@ fn layout(src: &str, pieces: &[Piece]) -> String {
 #[cfg(test)]
 mod tests {
     use super::format_source;
+
+    #[test]
+    fn ranges_keep_spelling_and_format_idempotently() {
+        let src = "type Full = u64 { 0 ..= 18_446_744_073_709_551_615 }\nfn f(v: i64, x: i64 { -1 .. v }) -> i64{0 ..= v} {\nlet n: Full = 0\nfor i in 0 ..= v {}\nret x\n}\n";
+        let formatted = format_source(src).unwrap();
+        assert!(formatted.contains("u64{0..=18_446_744_073_709_551_615}"));
+        assert!(formatted.contains("i64{-1..v}) -> i64{0..=v}"));
+        assert!(formatted.contains("\n    let n: Full = 0\n"));
+        assert!(formatted.contains("for i in 0 ..= v {}"));
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
 
     #[test]
     fn loop_invariants_align_with_decreases_and_models_keep_top_level_invariants() {

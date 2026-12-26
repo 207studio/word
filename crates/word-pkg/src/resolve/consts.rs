@@ -6,7 +6,7 @@ use word_parse::fold_module_consts;
 use word_parse::lexer::{Token, TokenKind};
 
 use super::aliases::referenced_names;
-use super::errors::span_error;
+use super::errors::{extract_line_col, span_error};
 use super::symbols::{FileScope, RawCatalog, RawSymKind, ResolvedExports, TokenizedFile};
 use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
@@ -126,14 +126,34 @@ pub(super) fn names_negative_bound_length(parse_error: &str, tokens: &[Token]) -
 
 pub(super) fn unfoldable_const_error(
     parse_error: &str,
+    file_id: u32,
     spec: &CrateSpec,
     files: &[TokenizedFile],
     file_scopes: &[FileScope],
     raw_catalogs: &BTreeMap<String, RawCatalog>,
     source_map: &SourceMap,
 ) -> Option<PkgError> {
-    let (_, rest) = parse_error.split_once("cannot fold module const '")?;
+    let (_, rest) = parse_error
+        .split_once("cannot fold module const '")
+        .or_else(|| parse_error.split_once("type alias range bound '"))?;
     let (blamed, _) = rest.split_once('\'')?;
+    let private_const = |head: &str, sym: &str, span| {
+        let dep = spec.deps.iter().find(|dep| {
+            normalize_crate_ident(dep) == head && raw_catalogs[*dep].consts.get(sym) == Some(&false)
+        })?;
+        Some(span_error(
+            PkgErrorCode::VisibilityDenied,
+            format!("symbol '{}' in crate '{}' is private", sym, dep),
+            &spec.name,
+            span,
+            source_map,
+            &format!("mark '{}' as `pub` in crate '{}'", sym, dep),
+        ))
+    };
+    if let Some((head, sym)) = blamed.split_once("::") {
+        let (line, col) = extract_line_col(parse_error)?;
+        return private_const(head, sym, Span::with_file(file_id, line, col));
+    }
     let mut pending = vec![blamed.to_string()];
     let mut seen = BTreeSet::new();
     while let Some(wanted) = pending.pop() {
@@ -173,19 +193,8 @@ pub(super) fn unfoldable_const_error(
                         }
                         continue;
                     };
-                    let private = spec.deps.iter().find(|dep| {
-                        normalize_crate_ident(dep) == head
-                            && raw_catalogs[*dep].consts.get(sym) == Some(&false)
-                    });
-                    if let Some(dep) = private {
-                        return Some(span_error(
-                            PkgErrorCode::VisibilityDenied,
-                            format!("symbol '{}' in crate '{}' is private", sym, dep),
-                            &spec.name,
-                            pair[1].span,
-                            source_map,
-                            &format!("mark '{}' as `pub` in crate '{}'", sym, dep),
-                        ));
+                    if let Some(error) = private_const(head, sym, pair[1].span) {
+                        return Some(error);
                     }
                 }
             }
@@ -253,7 +262,7 @@ pub(super) fn collect_const_expr_deps(expr: &Expr, out: &mut Vec<String>) {
 
 pub(super) fn eval_local_consts_iteratively(
     local_consts: &BTreeMap<String, (ConstDecl, usize)>,
-    values: &mut BTreeMap<String, i64>,
+    values: &mut BTreeMap<String, i128>,
     const_vis: &BTreeMap<String, (String, String, bool)>,
     spec: &CrateSpec,
     source_map: &SourceMap,
@@ -330,9 +339,9 @@ pub(super) fn eval_local_consts_iteratively(
             continue;
         }
         let (decl, _) = &local_consts[&mangled_name];
-        let val = eval_const_expr_iter(&decl.value, values, const_vis, spec, source_map)?;
+        let val = eval_const_expr_iter(decl, values, const_vis, spec, source_map)?;
         if let Some((lo, hi)) = decl.ty.int_bounds() {
-            if !(lo..=hi).contains(&i128::from(val)) {
+            if !(lo..=hi).contains(&val) {
                 return Err(span_error(
                     PkgErrorCode::ConstEval,
                     format!(
@@ -356,12 +365,12 @@ pub(super) fn eval_local_consts_iteratively(
 }
 
 pub(super) fn eval_const_expr_iter(
-    root: &Expr,
-    values: &BTreeMap<String, i64>,
+    decl: &ConstDecl,
+    values: &BTreeMap<String, i128>,
     const_vis: &BTreeMap<String, (String, String, bool)>,
     spec: &CrateSpec,
     source_map: &SourceMap,
-) -> Result<i64, PkgError> {
+) -> Result<i128, PkgError> {
     enum Work<'a> {
         Eval(&'a Expr),
         ApplyNeg(Span),
@@ -369,13 +378,21 @@ pub(super) fn eval_const_expr_iter(
         ApplyBin(BinOp, Span),
     }
 
-    let mut work = vec![Work::Eval(root)];
-    let mut vals: Vec<i64> = Vec::new();
+    let mut work = vec![Work::Eval(&decl.value)];
+    let mut vals: Vec<i128> = Vec::new();
+    let wide = decl.ty == Type::U64;
+    let fits = |n: &i128| {
+        if wide {
+            u64::try_from(*n).is_ok()
+        } else {
+            i64::try_from(*n).is_ok()
+        }
+    };
 
     while let Some(step) = work.pop() {
         match step {
             Work::Eval(expr) => match &expr.kind {
-                ExprKind::Int(n) => vals.push(*n),
+                ExprKind::Int(n) => vals.push(i128::from(*n)),
                 ExprKind::Var(name) => {
                     if let Some((owner_crate, orig_name, is_pub)) = const_vis.get(name) {
                         if owner_crate != &spec.name {
@@ -456,7 +473,7 @@ pub(super) fn eval_const_expr_iter(
             },
             Work::ApplyNeg(span) => {
                 let v = vals.pop().unwrap_or(0);
-                let res = v.checked_neg().ok_or_else(|| {
+                let res = v.checked_neg().filter(fits).ok_or_else(|| {
                     span_error(
                         PkgErrorCode::ConstEval,
                         "signed 64-bit overflow in const negation",
@@ -471,7 +488,7 @@ pub(super) fn eval_const_expr_iter(
             Work::ApplyCast(ty, span) => {
                 let v = vals.pop().unwrap_or(0);
                 match ty.int_bounds() {
-                    Some((lo, hi)) if (lo..=hi).contains(&i128::from(v)) => vals.push(v),
+                    Some((lo, hi)) if (lo..=hi).contains(&v) => vals.push(v),
                     _ => {
                         return Err(span_error(
                             PkgErrorCode::ConstEval,
@@ -514,7 +531,11 @@ pub(super) fn eval_const_expr_iter(
                     BinOp::BitXor => Some(lv ^ rv),
                     BinOp::Shl => u32::try_from(rv).ok().and_then(|s| {
                         if s < 64 {
-                            lv.checked_shl(s)
+                            if wide {
+                                Some(i128::from((lv as u64).wrapping_shl(s)))
+                            } else {
+                                Some(i128::from((lv as i64).wrapping_shl(s)))
+                            }
                         } else {
                             None
                         }
@@ -528,7 +549,7 @@ pub(super) fn eval_const_expr_iter(
                     }),
                     _ => None,
                 };
-                let val = res.ok_or_else(|| {
+                let val = res.filter(fits).ok_or_else(|| {
                     span_error(
                         PkgErrorCode::ConstEval,
                         format!(

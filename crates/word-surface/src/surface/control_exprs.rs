@@ -51,6 +51,8 @@ pub(crate) fn needs_value_hoist(e: &Expr) -> bool {
     !matches!(
         e.kind,
         ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::RefSubject(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
@@ -84,6 +86,8 @@ pub(crate) fn expr_has_control(e: &Expr) -> bool {
         ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_has_control(v)),
         ExprKind::EnumVariant { payload, .. } => payload.as_deref().is_some_and(expr_has_control),
         ExprKind::Int(_)
+        | ExprKind::SpecInt(_)
+        | ExprKind::RefSubject(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)

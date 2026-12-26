@@ -57,6 +57,7 @@ impl Discovery {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
+    pub(crate) ranges: Vec<String>,
     pub(crate) written: Vec<Expr>,
     pub(crate) roots: HashSet<String>,
     pub(crate) plan: Rc<Plan>,

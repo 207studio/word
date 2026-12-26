@@ -631,6 +631,108 @@ pub enum UnOp {
     Not,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BoundLit(pub i128);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Subject<L = (), D = ()> {
+    Param(L),
+    Binding(L),
+    Return(D),
+    AliasParam,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefinementKind {
+    Predicate,
+    Range,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefinementLifetime {
+    Once,
+    Persistent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RefinementOrigin<S = Subject> {
+    pub kind: RefinementKind,
+    pub subject: S,
+    pub bound_nodes: Vec<crate::NodeKey>,
+    pub lifetime: RefinementLifetime,
+}
+
+impl<S> RefinementOrigin<S> {
+    pub fn predicate(subject: S) -> Self {
+        Self {
+            kind: RefinementKind::Predicate,
+            subject,
+            bound_nodes: Vec::new(),
+            lifetime: RefinementLifetime::Once,
+        }
+    }
+
+    pub fn range(subject: S, site: &crate::NodeKey) -> Self {
+        let bound_nodes = (0..2)
+            .map(|index| {
+                let mut key = site.clone();
+                key.lexical_child_path.push(index);
+                key
+            })
+            .collect();
+        Self {
+            kind: RefinementKind::Range,
+            subject,
+            bound_nodes,
+            lifetime: RefinementLifetime::Persistent,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RangeSpec<E = Expr, S = Subject> {
+    pub lower: E,
+    pub upper: E,
+    pub upper_closed: bool,
+    pub subject: S,
+    pub origin: crate::NodeKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RangeSite {
+    pub subject: Subject,
+    pub origin: crate::NodeKey,
+}
+
+impl RangeSpec {
+    pub fn into_predicate(self, span: Span) -> Expr {
+        let subject = Expr {
+            span,
+            kind: ExprKind::RefSubject(Arc::new(RangeSite {
+                subject: self.subject,
+                origin: self.origin,
+            })),
+        };
+        let binary = |op, left, right| Expr {
+            span,
+            kind: ExprKind::BinOp(op, Box::new(left), Box::new(right)),
+        };
+        binary(
+            BinOp::And,
+            binary(BinOp::Le, self.lower, subject.clone()),
+            binary(
+                if self.upper_closed {
+                    BinOp::Le
+                } else {
+                    BinOp::Lt
+                },
+                subject,
+                self.upper,
+            ),
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Expr {
     pub kind: ExprKind,
@@ -640,6 +742,8 @@ pub struct Expr {
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     Int(i64),
+    SpecInt(BoundLit),
+    RefSubject(Arc<RangeSite>),
     Bool(bool),
     Str(String),
     Unit,
@@ -785,9 +889,51 @@ fn float_source(bits: u64) -> String {
 }
 
 impl Expr {
+    pub fn range_spec(&self) -> Option<RangeSpec<&Expr>> {
+        let ExprKind::BinOp(BinOp::And, lo, hi) = &self.kind else {
+            return None;
+        };
+        let ExprKind::BinOp(BinOp::Le, lower, left) = &lo.kind else {
+            return None;
+        };
+        let ExprKind::BinOp(op @ (BinOp::Le | BinOp::Lt), right, upper) = &hi.kind else {
+            return None;
+        };
+        let (ExprKind::RefSubject(a), ExprKind::RefSubject(b)) = (&left.kind, &right.kind) else {
+            return None;
+        };
+        (a == b).then(|| RangeSpec {
+            lower: lower.as_ref(),
+            upper: upper.as_ref(),
+            upper_closed: *op == BinOp::Le,
+            subject: a.subject,
+            origin: a.origin.clone(),
+        })
+    }
+
+    pub fn has_range(&self) -> bool {
+        let mut pending = Vec::new();
+        let mut term = self;
+        loop {
+            if let ExprKind::BinOp(BinOp::And, left, right) = &term.kind {
+                if term.range_spec().is_some() {
+                    return true;
+                }
+                pending.push(left.as_ref());
+                term = right;
+            } else if let Some(next) = pending.pop() {
+                term = next;
+            } else {
+                return false;
+            }
+        }
+    }
+
     fn has_generics(&self) -> bool {
         match &self.kind {
             ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::RefSubject(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
@@ -852,8 +998,18 @@ impl Expr {
     }
 
     pub fn to_source(&self) -> String {
+        if let Some(spec) = self.range_spec() {
+            return format!(
+                "{}..{}{}",
+                spec.lower.to_source(),
+                if spec.upper_closed { "=" } else { "" },
+                spec.upper.to_source()
+            );
+        }
         match &self.kind {
             ExprKind::Int(n) => n.to_string(),
+            ExprKind::SpecInt(n) => n.0.to_string(),
+            ExprKind::RefSubject(_) => "<subject>".to_string(),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Str(s) => format!("\"{}\"", s),
             ExprKind::Unit => "()".to_string(),
@@ -862,6 +1018,9 @@ impl Expr {
                 let mut cur = self;
                 let mut steps: Vec<(BinOp, &Expr)> = Vec::new();
                 while let ExprKind::BinOp(op, l, r) = &cur.kind {
+                    if cur.range_spec().is_some() {
+                        break;
+                    }
                     steps.push((*op, r.as_ref()));
                     cur = l.as_ref();
                 }

@@ -4,8 +4,9 @@ use word_ast::ast::*;
 
 use crate::canon::{hash_effects, hash_opt_str, hash_ownership, hash_strs, hash_type, hash_types};
 use crate::contract::{hash_params, hash_type_bounds};
-use crate::expr::hash_expr;
+use crate::expr::{hash_expr, walk_refinement};
 use crate::hasher::DomainHasher;
+use crate::refs::SymbolRefs;
 
 pub(crate) fn hash_struct_decl(h: &mut DomainHasher, s: &StructDecl) {
     h.write_tag("decl:struct");
@@ -127,10 +128,7 @@ pub(crate) fn hash_iface_decl(h: &mut DomainHasher, iface: &IfaceDecl) {
         hash_ownership(h, m.ret_ownership);
         if let Some(r) = &m.ret_refinement {
             h.write_bool(true);
-            let mut renv = env.clone();
-            renv.insert("v".to_string(), "$ret".to_string());
-            renv.insert("ret".to_string(), "$ret".to_string());
-            hash_expr(h, r, &renv);
+            walk_refinement(h, r, &env, Subject::Return(()), &mut SymbolRefs::default());
         } else {
             h.write_bool(false);
         }

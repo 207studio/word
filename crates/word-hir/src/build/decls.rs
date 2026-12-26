@@ -45,6 +45,7 @@ impl<'p> Env<'p> {
         errors: &mut Vec<HirError>,
     ) -> Self {
         let mut env = Env {
+            refinements: Default::default(),
             program,
             defs,
             consts,
@@ -224,6 +225,7 @@ impl<'p> Env<'p> {
             let mut b = Builder::new(
                 self,
                 Owner {
+                    def,
                     crate_name: &f.crate_name,
                     function: &f.name,
                     type_params: &[],
@@ -268,6 +270,7 @@ impl<'p> Env<'p> {
             let mut b = Builder::new(
                 self,
                 Owner {
+                    def: decl.def,
                     crate_name: &s.crate_name,
                     function: &s.name,
                     type_params: &s.type_params,
@@ -304,6 +307,7 @@ impl<'p> Env<'p> {
     }
 
     pub(super) fn lower_ifaces(&self, errors: &mut Vec<HirError>) -> Vec<HirIface> {
+        let mut methods = self.defs.ids_of_kind(DefKind::IfaceMethod).into_iter();
         self.program
             .ifaces
             .iter()
@@ -313,6 +317,7 @@ impl<'p> Env<'p> {
                     .chain(i.type_params.iter().cloned())
                     .collect();
                 let owner = Owner {
+                    def,
                     crate_name: &i.crate_name,
                     function: &i.name,
                     type_params: &names,
@@ -326,7 +331,10 @@ impl<'p> Env<'p> {
                     methods: i
                         .methods
                         .iter()
-                        .map(|m| self.lower_iface_method(m, owner, errors))
+                        .map(|m| {
+                            let def = methods.next().expect("declared interface method");
+                            self.lower_iface_method(m, Owner { def, ..owner }, errors)
+                        })
                         .collect(),
                 }
             })
@@ -350,6 +358,7 @@ impl<'p> Env<'p> {
         });
         errors.append(&mut b.errors);
         HirIfaceMethod {
+            def: owner.def,
             name: m.name.clone(),
             params,
             ret_ty: b.ret_ty,

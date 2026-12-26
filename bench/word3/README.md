@@ -75,6 +75,17 @@ The measurement pass uses `--no-cache`. The harness sets `WORD_LOOP_REPLAY` to a
 
 `loop-mutations` runs valid controls before checking semantic rejection, including a false original invariant implied only by the guard, invalid old ranks, solver exhaustion and the weakened UTF-8 counter bound. `loop-holdout` measures the 40 positive functions individually and checks their 40 original invalid partners against the frozen diagnostic sets. It credits a deletion only if applying the same deletion to the invalid partner still produces a semantic rejection under ordinary verification. When a batch fails either check, the harness splits it and retries the smaller batches. Keep these inputs separate from template development.
 
+## Stage 3 checks
+
+```bash
+python3 bench/word3_metrics.py check ranges --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py check range-writebacks --wordc "$W" --out "$OUT"
+```
+
+`ranges` checks both endpoint conventions on eight fixed-width integer types. It verifies signed and unsigned limits, dependent bounds, narrowing, interface contracts and C entry points. The last two observations compare the complete optimized IR for the range and explicit-contract programs. Both must retain every exported example, including the slice access and the `inout` store.
+
+`range-writebacks` checks initialization, reassignment, branch and loop paths, value matches, aliases and calls. An invalid write must report `E_RANGE_WRITE`. The slice shrink case must fail the current bounds check. The suite compares a two-function program using ranges with versions using explicit contracts and plain integers. Both suites use the default release optimization of `wordc ir`, run without proof reuse and report the case counts separately from the IR comparison.
+
 ## Frozen inputs
 
 - `loops/positive.tsv` holds 118 clauses on 56 explicit loops. The example, kernel and standard library counts are 14/30, 13/26 and 29/62 respectively. The only unranked loop is the diverging spin in `std-alloc`. `loops/negative.tsv` isolates 12 clauses on six loops. The Rust collector uses the compiler lexer and syntax declarations before lowering. Offsets are half-open UTF-8 byte ranges. `ordinal` counts loops within their original owner, `path` includes enclosing loops, and `from` and `to` delimit each written clause including its keyword. The hash covers those exact bytes.

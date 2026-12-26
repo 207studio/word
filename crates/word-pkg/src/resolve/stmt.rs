@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use word_ast::ast::{Expr, ExprKind, Span, Stmt, StmtKind, Type};
+use word_ast::ast::{
+    BoundLit, Expr, ExprKind, RangeSpec, RefinementKind, Span, Stmt, StmtKind, Subject, Type,
+};
 
 use super::errors::span_error;
 use super::sources::resolve_declared_dep_crate;
@@ -27,10 +29,7 @@ impl<'a> ResolveCtx<'a> {
                     self.resolve_type(ty, span)?;
                     self.resolve_expr(value, bound_locals)?;
                     if let Some(ref mut r) = refinement {
-                        let mut rl = bound_locals.clone();
-                        rl.insert(name.clone());
-                        rl.insert("v".to_string());
-                        self.resolve_refinement_expr(r, &rl)?;
+                        self.resolve_refinement_expr(r, bound_locals, Some(name))?;
                     }
                     bound_locals.insert(name.clone());
                 }
@@ -55,10 +54,7 @@ impl<'a> ResolveCtx<'a> {
                         self.resolve_stmts(&mut arm.body, &mut arm_locals)?;
                     }
                     if let Some(ref mut r) = refinement {
-                        let mut rl = bound_locals.clone();
-                        rl.insert(name.clone());
-                        rl.insert("v".to_string());
-                        self.resolve_refinement_expr(r, &rl)?;
+                        self.resolve_refinement_expr(r, bound_locals, Some(name))?;
                     }
                     bound_locals.insert(name.clone());
                 }
@@ -130,8 +126,78 @@ impl<'a> ResolveCtx<'a> {
         &self,
         expr: &mut Expr,
         bound_locals: &BTreeSet<String>,
-    ) -> Result<(), PkgError> {
-        self.resolve_expr_inner(expr, bound_locals, true)
+        subject: Option<&str>,
+    ) -> Result<BTreeSet<String>, PkgError> {
+        let mut predicate_locals = bound_locals.clone();
+        predicate_locals.insert("v".to_string());
+        if let Some(name) = subject {
+            predicate_locals.insert(name.to_string());
+        }
+        word_surface::surface::visit_refinement_mut(expr, |term, kind| {
+            if let Some(spec) = term
+                .range_spec()
+                .filter(|spec| spec.subject == Subject::AliasParam)
+            {
+                if [spec.lower, spec.upper]
+                    .iter()
+                    .any(|e| !matches!(e.kind, ExprKind::Int(_) | ExprKind::SpecInt(_)))
+                {
+                    *term = RangeSpec {
+                        lower: self.alias_bound(spec.lower)?,
+                        upper: self.alias_bound(spec.upper)?,
+                        subject: spec.subject,
+                        origin: spec.origin,
+                        upper_closed: spec.upper_closed,
+                    }
+                    .into_predicate(term.span);
+                }
+                return Ok(());
+            }
+            let locals = match kind {
+                RefinementKind::Range => bound_locals,
+                RefinementKind::Predicate => &predicate_locals,
+            };
+            self.resolve_expr_inner(term, locals, true)
+        })?;
+        Ok(predicate_locals)
+    }
+
+    fn alias_bound(&self, bound: &Expr) -> Result<Expr, PkgError> {
+        let span = bound.span;
+        let invalid = || {
+            span_error(
+                PkgErrorCode::ConstEval,
+                "a closed range alias requires integer constants",
+                &self.spec.name,
+                span,
+                self.source_map,
+                "use a fixed integer bound or a visible integer constant",
+            )
+        };
+        let raw = match &bound.kind {
+            ExprKind::Int(_) | ExprKind::SpecInt(_) => return Ok(bound.clone()),
+            ExprKind::Var(name) => name.clone(),
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload: None,
+                ..
+            } => format!("{enum_name}::{variant}"),
+            _ => return Err(invalid()),
+        };
+        let scope = self
+            .file_scopes
+            .iter()
+            .find(|file| file.file_id == span.file_id)
+            .ok_or_else(invalid)?;
+        let owner = ResolveCtx { scope, ..*self };
+        let name = owner.resolve_const_name(&raw, span)?;
+        let value = *self.const_values.get(&name).ok_or_else(invalid)?;
+        let kind = match i64::try_from(value) {
+            Ok(n) => ExprKind::Int(n),
+            Err(_) => ExprKind::SpecInt(BoundLit(value)),
+        };
+        Ok(Expr { kind, span })
     }
 
     pub(super) fn resolve_callee(

@@ -169,6 +169,8 @@ impl<'a> Ast<'a> {
         self.exprs.push(e);
         match &e.kind {
             ExprKind::Int(_)
+            | ExprKind::RefSubject(_)
+            | ExprKind::SpecInt(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)

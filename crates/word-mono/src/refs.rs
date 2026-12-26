@@ -20,6 +20,8 @@ impl Refs {
     pub(crate) fn expr(&mut self, e: &Expr) {
         match &e.kind {
             ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::RefSubject(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
             | ExprKind::Str(_)

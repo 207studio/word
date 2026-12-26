@@ -128,6 +128,8 @@ fn rewrite_expr(e: &mut Expr, self_name: &str, linear: &BTreeSet<String>) {
             }
         }
         ExprKind::Int(_)
+        | ExprKind::RefSubject(_)
+        | ExprKind::SpecInt(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)

@@ -60,6 +60,8 @@ impl RawCatalog {
 
 #[derive(Debug, Default)]
 pub(super) struct FileScope {
+    pub(super) file_id: u32,
+    pub(super) const_names: BTreeSet<String>,
     pub(super) explicit: BTreeMap<String, Vec<(String, String, RawSymKind)>>,
     pub(super) wildcard: BTreeMap<String, Vec<(String, String, RawSymKind)>>,
     pub(super) wildcard_crates: BTreeSet<String>,

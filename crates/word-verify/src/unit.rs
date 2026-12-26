@@ -179,14 +179,22 @@ impl Verifier<'_> {
     ) -> (Vec<String>, VerifyReport) {
         if let Err(error) = &self.frozen.view.contracts {
             let mut cx = UnitCx::new(&self.frozen);
-            cx.report_hir_disagreement(
-                Owner {
-                    function: &error.function,
-                    crate_hint: &error.owner_crate,
-                },
-                &error.span,
-                error.message.clone(),
-            );
+            let owner = Owner {
+                function: &error.function,
+                crate_hint: &error.owner_crate,
+            };
+            if error.code.starts_with("E_RANGE_") {
+                cx.emit_diag(
+                    error.code,
+                    owner,
+                    &error.span,
+                    error.message.clone(),
+                    None,
+                    "use a fixed-width integer and bounds visible before the binding".into(),
+                );
+            } else {
+                cx.report_hir_disagreement(owner, &error.span, error.message.clone());
+            }
             return (
                 Vec::new(),
                 VerifyReport {

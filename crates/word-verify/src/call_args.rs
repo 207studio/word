@@ -97,6 +97,12 @@ impl<'a> UnitCx<'_, 'a> {
                     ),
                 );
             }
+            if p_ty.is_integer() {
+                if let Some(path) = field_path(arg) {
+                    fx.subst
+                        .insert(param.name.clone(), LinExpr::var(st.current_ssa(&path)));
+                }
+            }
             fx.inout_args.push((i, p_ty.clone()));
         }
         if arg_infos[i].is_freed_slice {
@@ -403,13 +409,17 @@ impl<'a> UnitCx<'_, 'a> {
             arg,
             p_ty,
         } = *site;
-        if let Some(ref p_ref) = param.refinement {
-            let float_value = fx
+        for p_ref in param
+            .refinement
+            .iter()
+            .flat_map(word_verify_contracts::free_predicates)
+        {
+            let bound_value = fx
                 .subst
                 .get(&param.name)
-                .filter(|_| p_ty.is_float())
+                .filter(|_| p_ty.is_float() || param.ownership == Ownership::Inout)
                 .cloned();
-            if let Some(le) = float_value.or_else(|| arg_lins[i].clone()) {
+            if let Some(le) = bound_value.or_else(|| arg_lins[i].clone()) {
                 let mut p_subst = fx.subst.clone();
                 p_subst.insert(param.name.clone(), le.clone());
                 p_subst.insert("v".to_string(), le.clone());

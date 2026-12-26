@@ -360,6 +360,10 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), String> {
 
 fn validate_expr(expr: &Expr) -> Result<(), String> {
     match &expr.kind {
+        ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => Err(format!(
+            "codegen: refinement expression used as a runtime value at {}:{}",
+            expr.span.line, expr.span.col
+        )),
         ExprKind::ArrayRepeatConst(_, name) => Err(format!(
             "codegen: unresolved ArrayRepeatConst length constant '{}'",
             name

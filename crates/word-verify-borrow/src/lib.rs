@@ -577,9 +577,12 @@ impl<'t, 'a> Flow<'t, 'a> {
                 prov: single(ZERO),
                 ..Val::default()
             },
-            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Unit | ExprKind::NewResource { .. } => {
-                Val::default()
-            }
+            ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::RefSubject(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit
+            | ExprKind::NewResource { .. } => Val::default(),
             ExprKind::Float(_) => Val::of(Some(Type::F64)),
             ExprKind::Bool(_) => Val::of(Some(Type::Bool)),
             ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Index(..) => self.place(e),

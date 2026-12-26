@@ -34,6 +34,8 @@ fn arms<'a>(list: &'a [HirMatchArm], out: &mut Vec<Node<'a>>) {
 fn expr_children<'a>(e: &'a HirExpr, out: &mut Vec<Node<'a>>) {
     match &e.kind {
         HirExprKind::Int(_)
+        | HirExprKind::SpecInt(_)
+        | HirExprKind::RefSubject(_)
         | HirExprKind::Float(_)
         | HirExprKind::Bool(_)
         | HirExprKind::Str(_)

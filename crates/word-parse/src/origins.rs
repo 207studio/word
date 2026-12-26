@@ -19,6 +19,7 @@ pub(crate) struct Tracking {
     ranges: Vec<ByteRange>,
     item: u32,
     pending: Vec<(NodeKey, Origin)>,
+    fixed: Vec<(NodeKey, Origin)>,
     statements: HashMap<Span, usize>,
     stack: Vec<Frame>,
     generated: Vec<ExpansionRole>,
@@ -53,7 +54,7 @@ impl Tracking {
 
     pub(crate) fn complete(&mut self, start: u32, success: bool) {
         if success {
-            for (key, origin) in self.pending.drain(..) {
+            for (key, origin) in self.pending.drain(..).chain(self.fixed.drain(..)) {
                 self.table.record(key, origin);
             }
         } else {
@@ -61,6 +62,7 @@ impl Tracking {
             self.stack.clear();
             self.generated.clear();
             self.pending.clear();
+            self.fixed.clear();
         }
         self.statements.clear();
     }
@@ -84,6 +86,34 @@ impl Tracking {
             parent.children += 1;
         }
         self.stack.push(Frame { start, children: 0 });
+    }
+
+    pub(crate) fn range_site(
+        &mut self,
+        start: usize,
+        separator: usize,
+        end: usize,
+        fixed: Option<NodeKey>,
+    ) -> NodeKey {
+        let first = self.pending.len();
+        self.enter(start);
+        self.enter(start + 1);
+        self.finish(separator);
+        self.enter(separator + 1);
+        self.finish(end - 1);
+        self.finish(end);
+        let written = &self.pending.last().unwrap().0;
+        let Some(key) = fixed else {
+            return written.clone();
+        };
+        let depth = written.lexical_child_path.len();
+        for (node, origin) in &self.pending[first..] {
+            let mut copy = key.clone();
+            copy.lexical_child_path
+                .extend_from_slice(&node.lexical_child_path[depth..]);
+            self.fixed.push((copy, origin.clone()));
+        }
+        key
     }
 
     pub(crate) fn operand(&self, start: usize) -> Option<Operand> {

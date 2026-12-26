@@ -44,6 +44,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 let ret_ty =
                     self.resolve_type(&m.ret_ty, &synth_fn.name, &iface.crate_name, &m.span);
+                self.verify_iface_ranges(&synth_fn, &ret_ty);
                 for p in &m.params {
                     if let Some(ref r) = p.refinement {
                         let p_ty = st.var_types.get(&p.name).cloned();

@@ -69,6 +69,8 @@ fn expr_children<'n>(e: &'n Expr, out: &mut Vec<Node<'n>>) {
         ExprKind::StructLit { fields, .. } => out.extend(fields.iter().map(|(_, v)| Node::Expr(v))),
         ExprKind::EnumVariant { payload, .. } => out.extend(payload.iter().map(|p| Node::Expr(p))),
         ExprKind::Int(_)
+        | ExprKind::RefSubject(_)
+        | ExprKind::SpecInt(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)

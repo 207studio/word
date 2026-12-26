@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
-use word_ast::ast::{DropDecl, ExternFnDecl, FnDecl, Param, TypeBound};
+use word_ast::ast::{DropDecl, ExternFnDecl, FnDecl, Param, Subject, TypeBound};
 
 use crate::canon::{hash_effects, hash_opt_str, hash_ownership, hash_strs, hash_type, hash_types};
-use crate::expr::hash_expr;
+use crate::expr::{hash_expr, walk_refinement};
 use crate::hasher::DomainHasher;
 use crate::refs::SymbolRefs;
 use crate::stmt::hash_stmt;
@@ -48,10 +48,13 @@ pub(crate) fn contract_hash_with_origin(f: &FnDecl, mono_origin: Option<&str>) -
     hash_ownership(&mut h, f.ret_ownership);
     if let Some(r) = &f.ret_refinement {
         h.write_bool(true);
-        let mut renv = env.clone();
-        renv.insert("v".to_string(), "$ret".to_string());
-        renv.insert("ret".to_string(), "$ret".to_string());
-        hash_expr(&mut h, r, &renv);
+        walk_refinement(
+            &mut h,
+            r,
+            &env,
+            Subject::Return(()),
+            &mut SymbolRefs::default(),
+        );
     } else {
         h.write_bool(false);
     }
@@ -85,17 +88,21 @@ pub(crate) fn hash_params(h: &mut DomainHasher, params: &[Param]) -> HashMap<Str
     h.write_u64(params.len() as u64);
     for (idx, p) in params.iter().enumerate() {
         let sym = format!("$p{}", idx);
-        env.insert(p.name.clone(), sym.clone());
         hash_ownership(h, p.ownership);
         hash_type(h, &p.ty);
         if let Some(r) = &p.refinement {
             h.write_bool(true);
-            let mut renv = env.clone();
-            renv.insert("v".to_string(), sym);
-            hash_expr(h, r, &renv);
+            walk_refinement(
+                h,
+                r,
+                &env,
+                Subject::Param((&p.name, &sym)),
+                &mut SymbolRefs::default(),
+            );
         } else {
             h.write_bool(false);
         }
+        env.insert(p.name.clone(), sym);
     }
     env
 }

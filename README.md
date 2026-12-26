@@ -36,6 +36,26 @@ To cross-check the solver, build `smt_oracle` and `wordc` in the same directory 
 
 For an incomplete expression such as `let y = x +` followed by `ret 0`, the parser reports `E_PARSE` at the `ret` token. A postcondition such as `ens ret >= 0` can still refer to the result. Both `if` and `match` can produce values.
 
+### Integer ranges
+
+`T{lo..hi}` includes the lower endpoint and excludes the upper endpoint. `T{lo..=hi}` includes both. Use a fixed-width integer (`i8` through `i64` or `u8` through `u64`) on a parameter, an explicit local binding, a result or a closed type alias.
+
+```word
+type Percent = u64{0..=100}
+
+fn read(view xs: Slice<i64>, i: i64{0..xs.len}) -> i64 {
+    ret xs[i]
+}
+
+fn set(inout value: Percent, next: Percent) {
+    value = next
+}
+```
+
+The verifier checks each assignment and each `inout` writeback against the original range. An unproven write reports `E_RANGE_WRITE`. Ordinary predicates such as `i64{v >= 0}` retain their existing behavior. Ranges preserve the base integer's layout and add no runtime checks.
+
+Parameter and result bounds use the values at function entry. Local bounds use the values just before initialization. If the initializer can change a bound, evaluate it into a temporary first. After a slice shrinks, an index known to fit its original length still needs a proof against its current length.
+
 ### Loop contracts
 
 For a counting loop, the verifier can infer inductive bounds and a decreasing integer measure. For example, the following function checks both the zero-iteration case and the countdown to zero.

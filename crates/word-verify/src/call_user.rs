@@ -148,7 +148,9 @@ impl<'a> UnitCx<'_, 'a> {
             return ExprInfo::none();
         }
 
+        let before = self.diagnostics.len();
         let mut fx = self.judge_user_args(call, st);
+        let ranges = self.call_ranges(call, st, &fx.subst);
 
         self.bind_unbound_params(f, st, sig, &mut fx.subst);
         self.pass_array_args(call, st, &mut fx.subst);
@@ -185,7 +187,11 @@ impl<'a> UnitCx<'_, 'a> {
             mutated_tp_args.clear();
             inout_args.clear();
         }
+        let mut mutated_scalars = Vec::new();
         for (av, param_name) in mutated_tp_args {
+            if st.persistent.contains_key(&av) {
+                mutated_scalars.push(av.clone());
+            }
             let fresh = st.fresh(&av);
             st.bind_ssa(av, fresh.clone());
             ens_subst.insert(param_name, LinExpr::var(&fresh));
@@ -193,6 +199,7 @@ impl<'a> UnitCx<'_, 'a> {
         let mut mutated_paths =
             self.havoc_struct_args(call, st, mutated_struct_args, &prov, &mut ens_subst);
 
+        mutated_paths.extend(mutated_scalars);
         self.havoc_container_args(call, st, mutated_container_args, &prov);
 
         self.havoc_inout_args(call, st, inout_args, &mut ens_subst, &mut mutated_paths);
@@ -202,6 +209,22 @@ impl<'a> UnitCx<'_, 'a> {
 
         st.terms.borrow_mut().set_havocking(false);
 
+        if !is_projection && self.diagnostics.len() == before {
+            for (key, range) in ranges {
+                if let Some(value) = ens_subst.get(&key) {
+                    st.path_conds.push(range.contains(value));
+                } else {
+                    self.emit_fn_diag(
+                        f,
+                        "E_RANGE_WRITE",
+                        &expr.span,
+                        format!("missing post-call value for `{key}`"),
+                        None,
+                        "use a named argument for the writeback".into(),
+                    );
+                }
+            }
+        }
         self.assume_call_postconditions(
             call,
             st,
@@ -216,6 +239,7 @@ impl<'a> UnitCx<'_, 'a> {
         mutated_paths.sort();
         mutated_paths.dedup();
         for path in &mutated_paths {
+            self.check_stored_range(f, st, path, &expr.span);
             let what = format!("`{}` mutated `{}`", callee, path);
             self.prove_invariants_above(f, st, path, &what, &expr.span);
         }

@@ -1063,3 +1063,40 @@ fn syntax_mode_accepts_every_std_file() {
         syntax(&src).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
     }
 }
+
+#[test]
+fn range_bounds_follow_the_scope_before_the_binding_in_lowered_loops() {
+    for name in ["v", "i"] {
+        let source = format!(
+            "type A = i64{{v >= 0}} fn f() {{
+            for {name} in 0..=2 {{
+                let {name}: i64{{0..={name}}} = 0
+                let j: A{{0..={name}}} = match {name} {{ _ => 0 }}
+                break
+            }}
+        }}"
+        );
+        let program = raw(&source).unwrap();
+        let mut loops = Vec::new();
+        user_loops(&program.functions[0].body, &mut loops);
+        let StmtKind::While { body, .. } = &loops[0].kind else {
+            panic!()
+        };
+        let StmtKind::Let {
+            refinement: Some(own),
+            ..
+        } = &body[0].kind
+        else {
+            panic!()
+        };
+        let StmtKind::LetMatch {
+            refinement: Some(next),
+            ..
+        } = &body[1].kind
+        else {
+            panic!()
+        };
+        assert_eq!(own.to_source(), format!("0..={name}"));
+        assert_eq!(next.to_source(), format!("((v >= 0) && 0..={name}~0)"));
+    }
+}

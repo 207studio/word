@@ -28,6 +28,7 @@ pub mod loop_replay;
 mod loops;
 mod names;
 mod projection;
+mod ranges;
 pub(crate) use word_verify_borrow::prov;
 mod scope;
 mod shadow;
@@ -82,7 +83,7 @@ use word_ir::layout::TypeLayouts;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "astra-loop-v13";
+const RULES_VERSION: &str = "astra-range-v14";
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,

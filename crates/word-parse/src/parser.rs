@@ -8,6 +8,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 
+mod ranges;
+
 pub const MAX_PARSE_DEPTH: usize = 48;
 const MAX_STMT_DEPTH: usize = 32;
 const MAX_EXPR_HEIGHT: usize = 2048;
@@ -254,6 +256,7 @@ pub struct Parser {
     type_params: Vec<String>,
     local_consts: BTreeMap<String, i64>,
     local_const_exprs: BTreeMap<String, ExprKind>,
+    module_const_names: BTreeSet<String>,
     desugar_counter: usize,
     allow_struct_lit: bool,
     allow_implies: bool,
@@ -367,6 +370,7 @@ impl Parser {
             type_params: Vec::new(),
             local_consts: BTreeMap::new(),
             local_const_exprs: BTreeMap::new(),
+            module_const_names: BTreeSet::new(),
             desugar_counter: 0,
             allow_struct_lit: true,
             allow_implies: true,
@@ -635,6 +639,13 @@ impl Parser {
     fn parse_unrefined_type(&mut self, ctx: &str) -> Result<Type, String> {
         let span = self.peek().span;
         let (ty, alias_ref) = self.parse_type_with_refinement()?;
+        if self.peek().kind == TokenKind::LBrace && self.range_separator()?.is_some() {
+            let at = self.peek().span;
+            return Err(format!(
+                "line {}:{}: range refinement cannot be used in {}",
+                at.line, at.col, ctx
+            ));
+        }
         if alias_ref.is_some() {
             return Err(format!(
                 "line {}:{}: refined type alias cannot be used in {}; attach refinements on parameters, `let` bindings, or return types",
@@ -817,6 +828,10 @@ impl Parser {
         self.aliases.get(name)
     }
 
+    pub fn bind_module_const_names(&mut self, names: impl IntoIterator<Item = String>) {
+        self.module_const_names.extend(names);
+    }
+
     pub fn bind_module_consts<I: IntoIterator<Item = (String, ExprKind)>>(&mut self, consts: I) {
         for (name, value) in consts {
             self.record_length_const(&name, &value);
@@ -934,6 +949,7 @@ impl Parser {
             aliases: std::mem::take(&mut declarations.rebound),
             consts: self.shadow_bound_consts(&declarations.const_names),
         };
+        self.bind_module_const_names(std::mem::take(&mut declarations.const_names));
         for refinement in self.aliases.values_mut().filter_map(|(_, r)| r.as_mut()) {
             if let Err(e) = check_refinement(refinement, Some(&self.local_const_exprs), false) {
                 return (rebound, Some(e));
@@ -1618,7 +1634,7 @@ impl Parser {
         let (name, nspan) = self.expect_ident()?;
         reject_reserved_ident(&name, nspan)?;
         self.expect(TokenKind::Eq)?;
-        let (base, refinement) = self.parse_type_with_opt_refinement(true)?;
+        let (base, refinement) = self.parse_type_with_opt_refinement(Subject::AliasParam)?;
         self.eat_optional_semi();
         Ok(TypeAlias {
             is_pub,
@@ -1789,13 +1805,11 @@ impl Parser {
 
     fn parse_type_with_opt_refinement(
         &mut self,
-        allow_brace_refinement: bool,
+        subject: Subject,
     ) -> Result<(Type, Option<Expr>), String> {
         let (ty, mut ref_expr) = self.parse_type_with_refinement()?;
-        if allow_brace_refinement && self.peek().kind == TokenKind::LBrace {
-            self.advance();
-            let pred = self.parse_expr()?;
-            self.expect(TokenKind::RBrace)?;
+        if self.peek().kind == TokenKind::LBrace {
+            let pred = self.parse_refinement_body(&ty, subject)?;
             ref_expr = Some(combine_refinement(ref_expr, pred)?);
         }
         Ok((ty, ref_expr))
@@ -1808,7 +1822,7 @@ impl Parser {
         let (type_params, type_bounds) = self.parse_type_params_with_bounds()?;
         self.type_params = type_params.clone();
         let params = self.parse_params()?;
-        let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type()?;
+        let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(true)?;
         let mut f = self.parse_fn_tail(FnHead {
             is_pub,
             span: fn_tok.span,
@@ -1862,7 +1876,7 @@ impl Parser {
                 (copy_type(self_ty), None)
             } else {
                 self.expect(TokenKind::Colon)?;
-                self.parse_type_with_opt_refinement(true)?
+                self.parse_type_with_opt_refinement(Subject::Param(()))?
             };
             let eff_own = if ty.is_linear() && ownership == Ownership::Copy {
                 Ownership::Own
@@ -1887,7 +1901,10 @@ impl Parser {
         Ok(params)
     }
 
-    fn parse_return_type(&mut self) -> Result<(Ownership, Type, Option<Expr>), String> {
+    fn parse_return_type(
+        &mut self,
+        may_have_body: bool,
+    ) -> Result<(Ownership, Type, Option<Expr>), String> {
         let mut ownership = Ownership::Copy;
         let (ret_ty, ret_refinement) = if self.peek().kind == TokenKind::Arrow {
             self.advance();
@@ -1909,12 +1926,14 @@ impl Parser {
                 self.advance();
                 ownership = Ownership::Inout;
             }
-            let (t, mut r) = self.parse_type_with_refinement()?;
-            if self.peek().kind == TokenKind::LBrace && self.looks_like_refinement_brace() {
-                let pred = self.parse_postcondition()?;
-                r = Some(combine_refinement(r, pred)?);
+            let (ty, mut refinement) = self.parse_type_with_refinement()?;
+            if self.peek().kind == TokenKind::LBrace
+                && (!may_have_body || self.looks_like_refinement_brace())
+            {
+                let pred = self.parse_refinement_body(&ty, Subject::Return(()))?;
+                refinement = Some(combine_refinement(refinement, pred)?);
             }
-            (t, r)
+            (ty, refinement)
         } else {
             (Type::Unit, None)
         };
@@ -2001,7 +2020,7 @@ impl Parser {
             let (mname, mnspan) = self.expect_member_ident()?;
             reject_reserved_ident(&mname, mnspan)?;
             let params = self.parse_params()?;
-            let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type()?;
+            let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(false)?;
             let mut effects = Vec::new();
             let mut requires = Vec::new();
             let mut ensures = Vec::new();
@@ -2109,7 +2128,7 @@ impl Parser {
             combined_bounds.extend(fn_type_bounds);
             self.type_params = combined_tps.clone();
             let params = self.parse_params()?;
-            let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type()?;
+            let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(true)?;
             let target_mangle = mangle_impl_target(&target_ty, &target_base, &impl_type_params);
             let mangled = if let Some((ref iname, ref iargs)) = iface_header {
                 let iface_mangle = mangle_impl_iface(iname, iargs, &impl_type_params);
@@ -2233,7 +2252,7 @@ impl Parser {
             ));
         }
         let params = self.parse_params()?;
-        let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type()?;
+        let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(allow_body)?;
         if ret_ownership != Ownership::Copy {
             return Err(format!(
                 "line {}:{}: extern \"C\" function '{}' cannot return a borrow",
@@ -2611,7 +2630,7 @@ impl Parser {
         reject_reserved_ident(&name, nspan)?;
         let (explicit_ty, refinement) = if self.peek().kind == TokenKind::Colon {
             self.advance();
-            let (t, r) = self.parse_type_with_opt_refinement(true)?;
+            let (t, r) = self.parse_type_with_opt_refinement(Subject::Binding(()))?;
             (Some(t), r)
         } else {
             (None, None)
@@ -3785,6 +3804,10 @@ fn literal(tok: Token) -> Result<Expr, String> {
             "line {}:{}: integer literal 9223372036854775808 exceeds i64::MAX (only valid with unary '-')",
             tok.span.line, tok.span.col
         )),
+        TokenKind::WideMagnitude(n) => Err(format!(
+            "line {}:{}: integer literal '{}' exceeds i64 range",
+            tok.span.line, tok.span.col, n
+        )),
         TokenKind::True => Ok(Expr {
             kind: ExprKind::Bool(true),
             span: tok.span,
@@ -4187,6 +4210,14 @@ fn check_refinement(
     let mut stack = vec![(expr, ExprHeight::default())];
     while let Some((cur, height)) = stack.pop() {
         if let Some(consts) = alias_consts {
+            if cur
+                .range_spec()
+                .is_some_and(|r| r.subject == Subject::AliasParam)
+            {
+                let mut path = height;
+                path.extend(2, 2, cur.span)?;
+                continue;
+            }
             let name = const_ref_name(&cur.kind).filter(|n| n != "v");
             if let Some(value) = name.and_then(|n| consts.get(n.as_ref())) {
                 cur.kind = value.clone();

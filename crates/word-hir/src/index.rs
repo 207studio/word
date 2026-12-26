@@ -4,10 +4,12 @@ use word_ast::ast::{DropDecl, Expr, ExprKind, FnDecl, MatchArm, Span, Stmt, Stmt
 
 use crate::hir::{
     HirDrop, HirError, HirExpr, HirExprKind, HirFn, HirMatchArm, HirStmt, HirStmtKind, HirStruct,
+    Subject,
 };
 use crate::ty::HirTy;
 
 pub struct HirNodeIndex<'a> {
+    refinements: Vec<(Subject, &'a Expr)>,
     exprs: HashMap<usize, &'a HirExpr>,
     stmts: HashMap<usize, &'a HirStmt>,
 }
@@ -19,13 +21,17 @@ enum Pair<'a> {
 
 struct Mirror<'a> {
     index: HirNodeIndex<'a>,
+    locals: &'a [crate::HirLocal],
+    specs: HashMap<usize, (Subject, &'a HirTy)>,
     pending: Vec<Pair<'a>>,
 }
 
 impl<'a> Mirror<'a> {
-    fn new() -> Self {
+    fn new(locals: &'a [crate::HirLocal]) -> Self {
         Self {
+            locals,
             index: HirNodeIndex::empty(),
+            specs: HashMap::new(),
             pending: Vec::new(),
         }
     }
@@ -52,6 +58,42 @@ impl<'a> Mirror<'a> {
             (None, None) => Some(()),
             _ => None,
         }
+    }
+
+    fn refinement(
+        &mut self,
+        ast: Option<&'a Expr>,
+        hir: Option<&'a HirExpr>,
+        subject: Subject,
+        ty: &'a HirTy,
+    ) -> Option<()> {
+        if let Some(pred) = ast {
+            self.index.refinements.push((subject, pred));
+            for (term, _) in crate::refinement::conjuncts(pred) {
+                let Some(spec) = term.range_spec() else {
+                    continue;
+                };
+                let ExprKind::BinOp(_, lo, hi) = &term.kind else {
+                    return None;
+                };
+                let (ExprKind::BinOp(_, _, left), ExprKind::BinOp(_, right, _)) =
+                    (&lo.kind, &hi.kind)
+                else {
+                    return None;
+                };
+                for mut node in [left.as_ref(), right.as_ref(), spec.lower, spec.upper] {
+                    loop {
+                        self.specs
+                            .insert(std::ptr::from_ref(node) as usize, (subject, ty));
+                        let ExprKind::FieldAccess(base, _) = &node.kind else {
+                            break;
+                        };
+                        node = base;
+                    }
+                }
+            }
+        }
+        self.optional(ast, hir)
     }
 
     fn block(&mut self, ast: &'a [Stmt], hir: &'a [HirStmt]) -> Option<()> {
@@ -95,11 +137,63 @@ impl<'a> Mirror<'a> {
         let same = |ok: bool| ok.then_some(());
         match (&a.kind, &h.kind) {
             (A::Int(x), H::Int(y)) => same(x == y),
+            (A::SpecInt(x), H::SpecInt(y)) => {
+                let (_, ty) = *self.specs.get(&(std::ptr::from_ref(a) as usize))?;
+                same(x == y && ty == &h.ty)
+            }
+            (A::RefSubject(site), H::RefSubject(actual)) => {
+                let (expected, ty) = *self.specs.get(&(std::ptr::from_ref(a) as usize))?;
+                same(
+                    *actual == expected
+                        && ty == &h.ty
+                        && matches!(
+                            (site.subject, expected),
+                            (word_ast::Subject::AliasParam, _)
+                                | (word_ast::Subject::Param(()), Subject::Param(_))
+                                | (word_ast::Subject::Binding(()), Subject::Binding(_))
+                                | (word_ast::Subject::Return(()), Subject::Return(_))
+                        ),
+                )
+            }
+            (
+                A::EnumVariant {
+                    enum_name,
+                    variant,
+                    payload: None,
+                    type_args,
+                },
+                H::Var {
+                    name,
+                    res: crate::HirVarRef::Const(_),
+                },
+            ) => same(
+                self.specs.contains_key(&(std::ptr::from_ref(a) as usize))
+                    && type_args.is_empty()
+                    && *name == format!("{enum_name}::{variant}"),
+            ),
             (A::Float(x), H::Float(y)) => same(x == y),
             (A::Bool(x), H::Bool(y)) => same(x == y),
             (A::Str(x), H::Str(y)) => same(x == y),
             (A::Unit, H::Unit) => Some(()),
-            (A::Var(x), H::Var { name, .. }) => same(x == name),
+            (A::Var(x), H::Var { name, res }) => {
+                same(x == name)?;
+                if let Some(&(subject, _)) = self.specs.get(&(std::ptr::from_ref(a) as usize)) {
+                    match res {
+                        crate::HirVarRef::Local(id) => {
+                            if let Subject::Param(before) | Subject::Binding(before) = subject {
+                                same(*id < before)?;
+                            }
+                            if !self.locals.is_empty() {
+                                let local = self.locals.get(id.0 as usize)?;
+                                same(local.id == *id && local.name == *name && local.ty == h.ty)?;
+                            }
+                        }
+                        crate::HirVarRef::Const(_) => {}
+                        _ => return None,
+                    }
+                }
+                Some(())
+            }
             (A::UnOp(x, v), H::UnOp(y, w)) => {
                 same(x == y)?;
                 self.expr(v, w)
@@ -243,12 +337,19 @@ impl<'a> Mirror<'a> {
                 H::Let {
                     name: hn,
                     refinement: hr,
+                    local,
+                    ty,
                     value: hv,
                     ..
                 },
             ) => {
                 same(name == hn)?;
-                self.optional(refinement.as_ref(), hr.as_ref())?;
+                self.refinement(
+                    refinement.as_ref(),
+                    hr.as_ref(),
+                    Subject::Binding(*local),
+                    ty,
+                )?;
                 self.expr(value, hv)
             }
             (
@@ -262,13 +363,20 @@ impl<'a> Mirror<'a> {
                 H::LetMatch {
                     name: hn,
                     refinement: hr,
+                    local,
+                    ty,
                     scrutinee: hs,
                     arms: ha,
                     ..
                 },
             ) => {
                 same(name == hn)?;
-                self.optional(refinement.as_ref(), hr.as_ref())?;
+                self.refinement(
+                    refinement.as_ref(),
+                    hr.as_ref(),
+                    Subject::Binding(*local),
+                    ty,
+                )?;
                 self.expr(scrutinee, hs)?;
                 self.arms(arms, ha)
             }
@@ -399,18 +507,28 @@ fn mismatch(crate_name: &str, function: &str, span: Span) -> HirError {
 impl<'a> HirNodeIndex<'a> {
     pub fn for_fn(decl: &'a FnDecl, hir: &'a HirFn) -> Result<Self, HirError> {
         let fail = |span| mismatch(&decl.crate_name, &decl.name, span);
-        let mut walk = Mirror::new();
+        let mut walk = Mirror::new(&hir.locals);
         let headers = |walk: &mut Mirror<'a>| {
             (decl.name == hir.name && decl.crate_name == hir.crate_name).then_some(())?;
             (decl.params.len() == hir.params.len()).then_some(())?;
             for (a, h) in decl.params.iter().zip(&hir.params) {
                 (a.name == h.name).then_some(())?;
-                walk.optional(a.refinement.as_ref(), h.refinement.as_ref())?;
+                walk.refinement(
+                    a.refinement.as_ref(),
+                    h.refinement.as_ref(),
+                    Subject::Param(h.local),
+                    &h.ty,
+                )?;
             }
             walk.exprs(decl.requires.iter(), hir.requires.iter())?;
             walk.exprs(decl.ensures.iter(), hir.ensures.iter())?;
             walk.optional(decl.decreases.as_ref(), hir.decreases.as_ref())?;
-            walk.optional(decl.ret_refinement.as_ref(), hir.ret_refinement.as_ref())?;
+            walk.refinement(
+                decl.ret_refinement.as_ref(),
+                hir.ret_refinement.as_ref(),
+                Subject::Return(hir.def_id),
+                &hir.ret_ty,
+            )?;
             walk.block(&decl.body, &hir.body)
         };
         headers(&mut walk).ok_or_else(|| fail(decl.span))?;
@@ -419,7 +537,7 @@ impl<'a> HirNodeIndex<'a> {
 
     pub fn for_drop(decl: &'a DropDecl, hir: &'a HirDrop) -> Result<Self, HirError> {
         let fail = |span| mismatch(&decl.crate_name, &decl.type_name, span);
-        let mut walk = Mirror::new();
+        let mut walk = Mirror::new(&hir.locals);
         (decl.type_name == hir.type_name && decl.crate_name == hir.crate_name)
             .then_some(())
             .and_then(|()| walk.block(&decl.body, &hir.body))
@@ -429,6 +547,7 @@ impl<'a> HirNodeIndex<'a> {
 
     pub fn empty() -> Self {
         Self {
+            refinements: Vec::new(),
             exprs: HashMap::new(),
             stmts: HashMap::new(),
         }
@@ -440,7 +559,7 @@ impl<'a> HirNodeIndex<'a> {
         hir: &'a HirStruct,
     ) -> Result<(), HirError> {
         let fail = |span| mismatch(&decl.crate_name, &decl.name, span);
-        let mut walk = Mirror::new();
+        let mut walk = Mirror::new(&hir.locals);
         (decl.name == hir.name
             && decl.crate_name == hir.crate_name
             && decl.defaults.len() == hir.defaults.len())
@@ -453,6 +572,7 @@ impl<'a> HirNodeIndex<'a> {
         })
         .ok_or_else(|| fail(decl.span))?;
         let found = walk.run().map_err(fail)?;
+        self.refinements.extend(found.refinements);
         self.exprs.extend(found.exprs);
         self.stmts.extend(found.stmts);
         Ok(())
@@ -474,6 +594,9 @@ impl<'a> HirNodeIndex<'a> {
 impl crate::HirProgram {
     pub fn validate_structure(&self, program: &word_ast::Program) -> Result<(), HirError> {
         use crate::DefKind;
+        if let Some(error) = self.errors.iter().find(|e| e.code.starts_with("E_RANGE_")) {
+            return Err(error.clone());
+        }
         let invalid = || mismatch("", "<program>", Span::new(0, 0));
         if self.program_enum_count != program.enums.len()
             || self.program_resource_count != program.resources.len()
@@ -533,6 +656,19 @@ impl crate::HirProgram {
         declarations!(ExternFn, program.extern_fns, &self.externs, name, def);
         declarations!(Fn, program.functions, &self.fns, name, def_id);
         declarations!(Drop, program.drops, &self.drops, type_name, def);
+        for alias in &program.type_aliases {
+            if let Some(pred) = &alias.refinement {
+                let def = self
+                    .defs
+                    .lookup(DefKind::TypeAlias, &alias.crate_name, &alias.name);
+                if !def.is_some_and(|id| {
+                    self.refinements
+                        .matches(id, Subject::AliasParam, pred, None)
+                }) {
+                    return Err(mismatch(&alias.crate_name, &alias.name, pred.span));
+                }
+            }
+        }
         for (d, h) in program.functions.iter().zip(&self.fns) {
             if h.owner_crate != self.defs.get(h.def_id).owner_crate
                 || d.type_params != h.type_params
@@ -542,12 +678,7 @@ impl crate::HirProgram {
             {
                 return Err(mismatch(&d.crate_name, &d.name, d.span));
             }
-            HirNodeIndex::for_fn(d, h)?.validate_references(
-                self,
-                &d.crate_name,
-                &d.name,
-                &h.locals,
-            )?;
+            HirNodeIndex::for_fn(d, h)?.validate_references(self, h.def_id, &h.locals)?;
         }
         for (d, h) in program.drops.iter().zip(&self.drops) {
             if !has_local(&h.locals, h.self_local, &d.self_name)
@@ -559,12 +690,7 @@ impl crate::HirProgram {
             {
                 return Err(mismatch(&d.crate_name, &d.type_name, d.span));
             }
-            HirNodeIndex::for_drop(d, h)?.validate_references(
-                self,
-                &d.crate_name,
-                &d.type_name,
-                &h.locals,
-            )?;
+            HirNodeIndex::for_drop(d, h)?.validate_references(self, h.def, &h.locals)?;
         }
         for (d, h) in program.structs.iter().zip(&self.structs) {
             let fail = |span| mismatch(&d.crate_name, &d.name, span);
@@ -582,7 +708,7 @@ impl crate::HirProgram {
             {
                 return Err(fail(d.span));
             }
-            let mut walk = Mirror::new();
+            let mut walk = Mirror::new(&h.locals);
             walk.exprs(d.invariants.iter(), h.invariants.iter())
                 .ok_or_else(|| fail(d.span))?;
             for (model, typed) in d.models.iter().zip(&h.models) {
@@ -591,7 +717,7 @@ impl crate::HirProgram {
             }
             let mut index = walk.run().map_err(fail)?;
             index.include_defaults(d, h)?;
-            index.validate_references(self, &d.crate_name, &d.name, &h.locals)?;
+            index.validate_references(self, h.def, &h.locals)?;
         }
         for (d, h) in program.enums.iter().zip(enums) {
             if d.type_params != h.type_params
@@ -614,6 +740,45 @@ impl crate::HirProgram {
             {
                 return Err(mismatch(&d.crate_name, &d.name, d.span));
             }
+            for (method, typed) in d.methods.iter().zip(&h.methods) {
+                let fail = |span| mismatch(&d.crate_name, &method.name, span);
+                let mut walk = Mirror::new(&typed.locals);
+                if typed.def.0 as usize >= self.defs.len()
+                    || self.defs.get(typed.def).kind != DefKind::IfaceMethod
+                    || self.defs.get(typed.def).crate_name != d.crate_name
+                    || self.defs.get(typed.def).name != format!("{}.{}", d.name, method.name)
+                {
+                    return Err(fail(method.span));
+                }
+                for (a, p) in method.params.iter().zip(&typed.params) {
+                    if a.name != p.name || !has_local(&typed.locals, p.local, &p.name) {
+                        return Err(fail(a.span));
+                    }
+                    walk.refinement(
+                        a.refinement.as_ref(),
+                        p.refinement.as_ref(),
+                        Subject::Param(p.local),
+                        &p.ty,
+                    )
+                    .ok_or_else(|| fail(a.span))?;
+                }
+                walk.refinement(
+                    method.ret_refinement.as_ref(),
+                    typed.ret_refinement.as_ref(),
+                    Subject::Return(typed.def),
+                    &typed.ret_ty,
+                )
+                .ok_or_else(|| fail(method.span))?;
+                walk.exprs(method.requires.iter(), typed.requires.iter())
+                    .ok_or_else(|| fail(method.span))?;
+                walk.exprs(method.ensures.iter(), typed.ensures.iter())
+                    .ok_or_else(|| fail(method.span))?;
+                walk.optional(method.decreases.as_ref(), typed.decreases.as_ref())
+                    .ok_or_else(|| fail(method.span))?;
+                walk.run()
+                    .map_err(fail)?
+                    .validate_references(self, typed.def, &typed.locals)?;
+            }
         }
         for (d, h) in program.extern_fns.iter().zip(&self.externs) {
             if !d
@@ -624,6 +789,20 @@ impl crate::HirProgram {
             {
                 return Err(mismatch(&d.crate_name, &d.name, d.span));
             }
+            let fail = |span| mismatch(&d.crate_name, &d.name, span);
+            let mut walk = Mirror::new(&[]);
+            for (a, p) in d.params.iter().zip(&h.params) {
+                walk.refinement(
+                    a.refinement.as_ref(),
+                    p.refinement.as_ref(),
+                    Subject::Param(p.local),
+                    &p.ty,
+                )
+                .ok_or_else(|| fail(a.span))?;
+            }
+            walk.run()
+                .map_err(fail)?
+                .validate_references(self, h.def, &[])?;
         }
         Ok(())
     }
@@ -639,11 +818,17 @@ impl HirNodeIndex<'_> {
     fn validate_references(
         &self,
         hir: &crate::HirProgram,
-        owner: &str,
-        name: &str,
+        def: crate::DefId,
         locals: &[crate::HirLocal],
     ) -> Result<(), HirError> {
         use crate::HirCallTarget;
+        let entry = hir.defs.get(def);
+        let (owner, name) = (&entry.crate_name, &entry.name);
+        for &(subject, pred) in &self.refinements {
+            if !hir.refinements.matches(def, subject, pred, Some(self)) {
+                return Err(mismatch(owner, name, pred.span));
+            }
+        }
         fn valid(hir: &crate::HirProgram, ty: &HirTy) -> bool {
             match ty {
                 HirTy::Array(elem, _) | HirTy::Slice(elem) => valid(hir, elem),

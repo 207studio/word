@@ -12,6 +12,20 @@ use std::sync::Arc;
 use word_ast::ast::*;
 use word_hir::{DefId, DefKind, HirProgram};
 
+pub fn free_predicates(expr: &Expr) -> Vec<&Expr> {
+    if !expr.has_range() {
+        return vec![expr];
+    }
+    if let ExprKind::BinOp(BinOp::And, left, right) = &expr.kind {
+        if expr.range_spec().is_none() {
+            let mut parts = free_predicates(left);
+            parts.extend(free_predicates(right));
+            return parts;
+        }
+    }
+    Vec::new()
+}
+
 pub type Bindings = HashMap<String, Type>;
 pub type ItemIssue = (&'static str, String, String, Span, String);
 
@@ -296,6 +310,8 @@ fn contract_child_exprs<'b>(expr: &'b Expr, out: &mut Vec<&'b Expr>) {
         ExprKind::StructLit { fields, .. } => out.extend(fields.iter().map(|(_, e)| e)),
         ExprKind::EnumVariant { payload, .. } => out.extend(payload.as_deref()),
         ExprKind::Int(_)
+        | ExprKind::RefSubject(_)
+        | ExprKind::SpecInt(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)

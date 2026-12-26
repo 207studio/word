@@ -24,7 +24,11 @@ pub fn subst_type(ty: &Type, map: &HashMap<String, Type>) -> Type {
 }
 
 pub fn rename_vars_in_expr(expr: &Expr, map: &HashMap<String, String>) -> Expr {
-    if map.is_empty() {
+    if map.is_empty()
+        || expr
+            .range_spec()
+            .is_some_and(|spec| spec.subject == Subject::AliasParam)
+    {
         return expr.clone();
     }
     let span = expr.span;

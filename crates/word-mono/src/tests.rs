@@ -1344,3 +1344,89 @@ fn narrowed_builtin_and_operator_arguments_infer_the_same_type() {
         assert_eq!(fn_names(&out), ["id__i64", "f"], "{arg}");
     }
 }
+
+#[test]
+fn specialization_keeps_alias_and_dependent_range_sites() {
+    use word_ast::{BinOp, BoundLit, Subject};
+
+    let p = parse(
+        "type Whole = u64{0..=18446744073709551615}
+         type Positive = Whole{v > 0}
+         fn choose<T>(view v: Slice<i64>, n: Positive, i: i64{0..v.len}, tag: T) -> i64{0..v.len} {
+             let x: Positive = n;
+             let j: i64{0..v.len} = if true { i } else { 0 };
+             ret j;
+         }
+         fn run(view xs: Slice<i64>) { choose(xs, 1, 0, true); choose(xs, 1, 0, 2); }",
+    );
+    let original = func(&p, "choose");
+    let origin = p.type_aliases[0]
+        .refinement
+        .as_ref()
+        .unwrap()
+        .range_spec()
+        .unwrap()
+        .origin;
+    let out = check(&p);
+    for name in ["choose__bool", "choose__i64"] {
+        let f = func(&out, name);
+        let StmtKind::Let {
+            refinement: Some(local),
+            ..
+        } = &f.body[0].kind
+        else {
+            panic!()
+        };
+        for r in [local, f.params[1].refinement.as_ref().unwrap()] {
+            let ExprKind::BinOp(BinOp::And, range, predicate) = &r.kind else {
+                panic!()
+            };
+            let spec = range.range_spec().unwrap();
+            assert_eq!(spec.subject, Subject::AliasParam);
+            assert_eq!(spec.origin, origin);
+            assert!(spec.upper_closed);
+            assert!(
+                matches!(spec.upper.kind, ExprKind::SpecInt(BoundLit(n)) if n == i128::from(u64::MAX))
+            );
+            assert_eq!(predicate.to_source(), "(v > 0)");
+        }
+        let StmtKind::LetMatch {
+            refinement: Some(binding),
+            ..
+        } = &f.body[1].kind
+        else {
+            panic!()
+        };
+        let StmtKind::LetMatch {
+            refinement: Some(before),
+            ..
+        } = &original.body[1].kind
+        else {
+            panic!()
+        };
+        for (r, source, subject) in [
+            (
+                &f.params[2].refinement,
+                &original.params[2].refinement,
+                Subject::Param(()),
+            ),
+            (
+                &f.ret_refinement,
+                &original.ret_refinement,
+                Subject::Return(()),
+            ),
+        ] {
+            let spec = r.as_ref().unwrap().range_spec().unwrap();
+            assert_eq!(
+                spec.origin,
+                source.as_ref().unwrap().range_spec().unwrap().origin
+            );
+            assert_eq!(spec.subject, subject);
+            assert_eq!(spec.upper.to_source(), "v.len");
+        }
+        let spec = binding.range_spec().unwrap();
+        assert_eq!(spec.subject, Subject::Binding(()));
+        assert_eq!(spec.origin, before.range_spec().unwrap().origin);
+        assert_eq!(spec.upper.to_source(), "v.len");
+    }
+}

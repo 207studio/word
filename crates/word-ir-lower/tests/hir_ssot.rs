@@ -108,6 +108,45 @@ fn lower_program_is_the_hir_path() {
 }
 
 #[test]
+fn range_nodes_cannot_supply_runtime_values() {
+    let source = parse("fn f(x: u64{0..=18446744073709551615}) -> u64 { ret x }");
+    let pred = source.functions[0].params[0].refinement.as_ref().unwrap();
+    let ExprKind::BinOp(_, _, hi) = &pred.kind else {
+        panic!("missing range comparison");
+    };
+    let ExprKind::BinOp(_, subject, upper) = &hi.kind else {
+        panic!("missing upper bound");
+    };
+    assert!(matches!(subject.kind, ExprKind::RefSubject(_)));
+    assert!(matches!(upper.kind, ExprKind::SpecInt(_)));
+    for node in [subject, upper] {
+        let mut program = source.clone();
+        program.functions[0].body[0].kind = StmtKind::Return(*node.clone());
+        let error = validate_program_ast(&program).unwrap_err();
+        assert!(error.contains("runtime value"), "{error}");
+        assert!(lower_program(&program, OPTS).is_err());
+    }
+}
+
+#[test]
+fn range_contracts_keep_scalar_and_inout_layouts() {
+    let ranged = "fn put(inout x: i32{0..=42}, n: i32{0..=42}) -> i32{0..=42} {
+                      let y: i32{0..=42} = n; x = y; ret x
+                  }
+                  fn main() -> i64 { let a: i32{0..=42} = 0; ret put(a, 42) as i64 }";
+    let plain = ranged.replace("{0..=42}", "");
+    for level in [OptLevel::Fast, OptLevel::Release] {
+        let ir = |source| {
+            let (program, hir) = built(source);
+            assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+            format_module(&compile_hir_to_ir_with_opt(&hir, &program, OPTS, level).unwrap())
+        };
+        assert_eq!(ir(ranged), ir(&plain));
+    }
+    assert_eq!(run(ranged), 42);
+}
+
+#[test]
 fn a_hir_of_another_program_is_rejected() {
     let base = "struct S { a: i64 } extern \"C\" { fn labs(x: i64) -> i64; }
                 fn one() -> i64 { ret 1; } fn main() -> i64 { let x = one(); ret x; }";

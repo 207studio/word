@@ -217,14 +217,32 @@ impl<'a> UnitCx<'_, 'a> {
         let pre_linear_keys: HashSet<String> = pre_linear.keys().cloned().collect();
         let pre_loop_roots: HashSet<String> = st.var_types.keys().cloned().collect();
 
+        let ranges: Vec<String> = assigned
+            .iter()
+            .filter(|key| st.persistent.contains_key(*key))
+            .cloned()
+            .collect();
+        let mut pinned = Vec::new();
+        for name in ranges {
+            if self.check_stored_range(f, st, &name, &stmt.span) {
+                pinned.push(name);
+            }
+        }
         let mut body_st = st.clone();
         body_st.break_states = Vec::new();
         body_st.active_loop_invs.push(Frame {
+            ranges: pinned.clone(),
             written: invariants.to_vec(),
             roots: pre_loop_roots.clone(),
             plan: plan.clone(),
         });
         self.havoc_assigned_set(&mut body_st, assigned);
+        for name in &pinned {
+            let value = LinExpr::var(body_st.current_ssa(name));
+            body_st
+                .path_conds
+                .push(body_st.persistent[name].contains(&value));
+        }
         let pre_body_freed = if body_can_repeat {
             &freed_in_loop
         } else {
@@ -332,6 +350,9 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
 
+            for name in &pinned {
+                self.check_stored_range(f, &mut body_st, name, &stmt.span);
+            }
             self.loop_audit_edge(f, &audit, &body_st, &pre_loop_roots);
             self.check_candidates(f, &mut body_st, &plan, &stmt.span, "E_LOOP_INV_PRESERVE");
             let measure = decreases.zip(dec_before);

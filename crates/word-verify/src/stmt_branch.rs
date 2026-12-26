@@ -250,6 +250,7 @@ impl<'a> UnitCx<'_, 'a> {
                 ]));
             }
             for var in &modified {
+                self.join_range(st, var, &[&then_st, &else_st]);
                 self.assume_invariants_along(st, var);
             }
             for (k, val) in then_st.linear_state.into_inner() {
@@ -664,6 +665,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             for (var, _) in &merged_pairs {
+                self.join_range(st, var, &arm_refs);
                 self.assume_invariants_along(st, var);
             }
 

@@ -434,6 +434,8 @@ pub fn children(e: &Expr) -> Vec<&Expr> {
         ExprKind::StructLit { fields, .. } => fields.iter().map(|(_, v)| v).collect(),
         ExprKind::EnumVariant { payload, .. } => payload.iter().map(|p| &**p).collect(),
         ExprKind::Int(_)
+        | ExprKind::SpecInt(_)
+        | ExprKind::RefSubject(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
@@ -724,7 +726,7 @@ impl<'t, 'a> Pass<'t, 'a> {
 
     fn value_inner(&mut self, e: &Expr, mode: Use) -> Val {
         match &e.kind {
-            ExprKind::Int(_) => Val::of(None),
+            ExprKind::Int(_) | ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => Val::of(None),
             ExprKind::Float(_) => Val::of(Some(Type::F64)),
             ExprKind::Bool(_) => Val::of(Some(Type::Bool)),
             ExprKind::Str(_) | ExprKind::Unit => Val::of(None),

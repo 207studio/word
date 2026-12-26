@@ -240,6 +240,11 @@ pub(super) fn order_local_aliases(
             used_enums,
             files[decl.file].file_id,
         );
+        parser.bind_module_const_names(
+            references[i]
+                .iter()
+                .filter_map(|(name, _)| file_scopes[decl.file].const_names.get(name).cloned()),
+        );
         parser.bind_module_consts(references[i].iter().filter_map(|(word, _)| {
             visible_consts[decl.file]
                 .get_key_value(word)

@@ -859,3 +859,169 @@ fn inferred_mask_and_guarded_initial_value() {
 fn loop_backedge_cannot_reuse_a_buffer_absorbed_by_an_implicit_drop() {
     rejects(&buf("fn f() eff { mem } { let p = mem.alloc(8); let i = 0; while i < 2 { let b = Buf { ptr: p }; i = i + 1 } }"),"E_USE_AFTER_FREE");
 }
+
+#[test]
+fn range_endpoints_and_narrowing() {
+    for (ty, lo, hi) in [
+        ("i8", "-128", "127"),
+        ("u8", "0", "255"),
+        ("i16", "-32768", "32767"),
+        ("u16", "0", "65535"),
+        ("i32", "-2147483648", "2147483647"),
+        ("u32", "0", "4294967295"),
+        ("i64", "-9223372036854775808", "9223372036854775807"),
+        ("u64", "0", "18446744073709551615"),
+    ] {
+        ok(&format!("fn id(x: {ty}{{{lo}..={hi}}}) -> {ty}{{{lo}..={hi}}} {{ ret x }} fn f(x: {ty}) -> {ty} {{ ret id(x) }}"));
+    }
+    ok("fn f(x: i64{0..256}) -> u8 { ret x }");
+    rejects("fn f(x: i64{0..=256}) -> u8 { ret x }", "E_INT_OVERFLOW");
+    ok("fn z() -> i64{0..=0} { ret 0 }");
+    rejects(
+        "fn f(x: u64{0..=18446744073709551615}) -> u64{0..18446744073709551615} { ret x }",
+        "E_POSTCOND_FAIL",
+    );
+    ok("fn f(x: i64{0..=255}) -> u8 { ret x as u8 }");
+    rejects(
+        "fn f(x: i64{0..=256}) -> u8 { ret x as u8 }",
+        "E_CAST_RANGE",
+    );
+    rejects(
+        "const ZERO: i64 = 0; fn f(x: i64{0..ZERO}) {}",
+        "E_RANGE_EMPTY",
+    );
+    rejects("fn f(x: i64{0..10}) req x >= 10 {}", "E_REQ_UNSAT");
+    rejects("fn f(hi: i64, x: u8{0..hi}) {}", "E_RANGE_BOUND");
+    ok("fn f(hi: i64, x: u8{0..hi}) req hi >= 0 && hi <= 255 {}");
+}
+
+#[test]
+fn range_writes_and_free_predicates() {
+    ok("fn f() -> i64 { let i: i64{v >= 0} = 1; i = -1; ret i }");
+    rejects("fn f() { let i: i64{0..10} = 10 }", "E_RANGE_WRITE");
+    rejects("fn f() { let i: i64{0..10} = 1; i = -1 }", "E_RANGE_WRITE");
+    rejects(
+        "type Small = i64{0..10} fn f(x: Small) { x = 10 }",
+        "E_RANGE_WRITE",
+    );
+    ok("type Small = i64{0..10} fn f(x: Small{v > 0}) { x = 0 }");
+    rejects(
+        "type Small = i64{0..10} fn f(x: Small{v > 0}) { x = 10 }",
+        "E_RANGE_WRITE",
+    );
+    rejects(
+        "type Small = i64{0..10} fn f(x: Small{v > 0}) {} fn g() { f(0) }",
+        "E_PRECOND_FAIL",
+    );
+    rejects(
+        "fn f(inout n: i64{0..10}, b: bool) { if b { n = 10; ret } }",
+        "E_RANGE_WRITE",
+    );
+    rejects(
+        "fn f(b: bool) -> i64{0..10} { if b { ret 10 } ret 1 }",
+        "E_POSTCOND_FAIL",
+    );
+}
+
+#[test]
+fn range_frozen_and_hygienic() {
+    ok("fn f(v: i64, x: i64{0..v}) -> i64{0..v} { v = 0; ret x } fn g() -> i64{0..4} { ret f(4, 3) }");
+    rejects(
+        "fn f(v: i64, x: i64{0..v}) {} fn g() { f(4, 4) }",
+        "E_PRECOND_FAIL",
+    );
+    ok("fn f() -> i64{0..5} { let v = 5; let x: i64{0..v} = 3; v = 1; x = 4; ret x }");
+    rejects(
+        "fn f() { let n = 5; let x: i64{0..n} = 3; n = 8; x = 6 }",
+        "E_RANGE_WRITE",
+    );
+    rejects("fn g(inout n: i64) -> i64 ens ret == 1 { n = 4; ret 1 } fn f() { let n = 3; let x: i64{0..n} = g(n) }","E_RANGE_WRITE");
+    ok("fn f(inout n: i64, x: i64{0..n}) -> i64{0..n} { n = 0; ret x } fn g() -> i64{0..4} { let n = 4; ret f(n, 3) }");
+    ok("fn read(view xs: Slice<i64>, i: i64{0..xs.len}) -> i64 { ret xs[i] }");
+    rejects(
+        "fn read(view xs: Slice<i64>, i: i64{0..xs.len}) -> i64 { xs = []; ret xs[i] }",
+        "E_SLICE_BOUNDS",
+    );
+}
+
+#[test]
+fn range_writebacks() {
+    rejects(
+        r#"extern "C" fn edit(inout x: i64{0..5}); fn f() eff { ffi } { let i: i64{0..5} = 1; edit(i) }"#,
+        "E_RANGE_WRITE",
+    );
+    ok("fn edit(inout n: i64, inout i: i64{0..n}) { n = 1 } fn f() -> i64{0..4} { let n = 4; let i: i64{0..4} = 3; edit(n, i); ret i }");
+    rejects(
+        "fn set(inout x: i64) { x = 9 } fn f() { let i: i64{0..5} = 1; set(i) }",
+        "E_RANGE_WRITE",
+    );
+    ok("fn set(inout x: i64) ens x == 2 { x = 2 } fn f() { let i: i64{0..5} = 1; set(i) }");
+    ok("fn set(inout x: i64{0..4}) { x = 3 } fn f() -> i64{0..5} { let i: i64{0..5} = 1; set(i); ret i }");
+    rejects(
+        "fn set(inout x: i64{0..9}) { x = 3 } fn f() { let i: i64{0..5} = 1; set(i) }",
+        "E_RANGE_WRITE",
+    );
+    rejects("fn change(inout n: i64) -> i64 ens n == 0 && ret == 2 { n = 0; ret 2 } fn take(inout n: i64, i: i64{0..n}) {} fn f() { let n = 5; take(n, change(n)) }", "E_PRECOND_FAIL");
+}
+
+#[test]
+fn range_branch_loop_and_match() {
+    ok("fn f(b: bool, i: i64{0..10}) -> i64{0..10} eff { diverge } { while b { if i == 9 { break } i = i + 1 } ret i }");
+    rejects(
+        "fn f(b: bool, i: i64{0..10}) eff { diverge } { while b { i = i + 1 } }",
+        "E_RANGE_WRITE",
+    );
+    ok("fn f(b: bool) -> i64{0..=5} { let i: i64{0..=5} = match b { true => 1, false => 2 }; if b { i = 0 } while i < 5 dec 5 - i { i = i + 1 } ret i }");
+    rejects(
+        "fn f(b: bool) { let i: i64{0..5} = match b { true => 1, false => 5 } }",
+        "E_RANGE_WRITE",
+    );
+    rejects(
+        "fn f(b: bool) { let i: i64{0..5} = match b { true => 1, false => 3 }; i = 5 }",
+        "E_RANGE_WRITE",
+    );
+    rejects(
+        "fn f() { let i: i64{0..5} = 0; while i < 5 dec 5 - i { i = i + 1 } }",
+        "E_RANGE_WRITE",
+    );
+}
+
+#[test]
+fn range_interface_variance_and_c_entries() {
+    ok("pub iface I { fn read(view self, x: i64{1..7}) -> i64{0..10}; } impl I for i64 { fn read(view self, y: i64{0..10}) -> i64{1..4} { ret 3 } }");
+    rejects("pub iface I { fn read(view self, x: i64{0..10}); } impl I for i64 { fn read(view self, y: i64{1..7}) {} }","E_IFACE_LISKOV_REQ");
+    rejects("pub iface I { fn read(view self) -> i64{0..7}; } impl I for i64 { fn read(view self) -> i64{0..9} { ret 3 } }","E_IFACE_LISKOV_ENS");
+    rejects("pub iface I { fn set(view self, inout x: i64{0..7}); } impl I for i64 { fn set(view self, inout y: i64{0..9}) { y = 0 } }","E_IFACE_LISKOV_ENS");
+    rejects("extern \"C\" fn f(x: i64{0..4}) {}", "E_FFI_CONTRACT");
+}
+
+#[test]
+fn range_models_shadowing_and_sequenced_calls() {
+    rejects(
+        "type Positive = i64{v > 0} fn f(v: i64) { let v = 5; let i: Positive{0..v} = 0 }",
+        "E_REFINEMENT_FAIL",
+    );
+    rejects(
+        "type Positive = i64{v > 0} fn f(v: i64) { let v = 5; let i: Positive{0..v} = 1; i = 5 }",
+        "E_RANGE_WRITE",
+    );
+    let model = "opaque struct Buf { cap: i64 } model room: i64 = cap ";
+    ok(&format!("{model}fn get(view b: Buf, x: i64{{0..b.room}}) -> i64{{0..b.room}} {{ ret x }} fn f() -> i64{{0..3}} {{ let b = Buf {{ cap: 3 }}; ret get(b, 2) }}"));
+    rejects(&format!("{model}fn get(view b: Buf, x: i64{{0..b.room}}) {{}} fn f() {{ let b = Buf {{ cap: 3 }}; get(b, 3) }}"), "E_PRECOND_FAIL");
+    ok("fn f(v: i64, x: i64{0..v}) -> i64{0..v} { let v: i64{0..v} = x; ret v }");
+    rejects(
+        "fn f(v: i64) req v == 4 { let v: i64{0..v} = 3; v = 4 }",
+        "E_RANGE_WRITE",
+    );
+    rejects(
+        "fn f() { let n = 2; let i: i64{0..n} = match n { 2 => { n = 4; 1 }, _ => 0 } }",
+        "E_RANGE_WRITE",
+    );
+    ok("fn next(inout n: i64) -> i64 req n == 0 ens n == 1 && ret == 0 { n = 1; ret 0 } fn g(x: i64{0..1}) {} fn f() -> i64{1..=1} { let n = 0; g(next(n)); ret n }");
+    ok("fn change(inout n: i64) -> i64 ens n == 0 && ret == 2 { n = 0; ret 2 } fn take(n: i64, i: i64{0..n}) {} fn f() { let n = 5; let initial = n; take(initial, change(n)) }");
+    rejects(
+        "pub iface I { fn bad(view self, n: i64, x: i64{0..n}) req n <= 0; }",
+        "E_REQ_UNSAT",
+    );
+    ok("pub iface I { fn read(view self, v: i64, x: i64{0..v}) -> i64{0..v}; } impl I for i64 { fn read(view self, n: i64, i: i64{0..n}) -> i64{0..n} { ret i } }");
+}
