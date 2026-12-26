@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
-use word_ast::ast::{Span, UseDecl, TypeAlias};
-use word_parse::lexer::{Token, TokenKind};
+use word_ast::ast::{Span, TypeAlias, UseDecl};
 use word_ast::sourcemap::SourceMap;
+use word_parse::lexer::{Token, TokenKind};
 
+use super::consts::ConstValues;
+use super::errors::span_error;
 use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::manifest::CrateKind;
 use crate::{PkgError, PkgErrorCode};
-use super::consts::ConstValues;
-use super::errors::span_error;
 
 // ---------------------------------------------------------------------------
 // Internal structures & helpers

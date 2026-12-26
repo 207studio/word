@@ -1,9 +1,11 @@
+use crate::copy::{
+    copy_expr, copy_type, copy_types, display_type, fold_type, type_children, with_children,
+};
+use crate::for_loop::ForLoop;
+use crate::lexer::{Token, TokenKind};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
-use crate::copy::{copy_expr, copy_type, copy_types, display_type, fold_type, type_children, with_children};
-use crate::for_loop::ForLoop;
-use crate::lexer::{Token, TokenKind};
 
 pub const MAX_PARSE_DEPTH: usize = 48;
 const MAX_STMT_DEPTH: usize = 32;
@@ -87,9 +89,19 @@ struct Declared {
 }
 
 impl Declared {
-    fn add(seen: &mut BTreeMap<String, Span>, what: &str, name: &str, span: Span) -> Result<(), String> {
+    fn add(
+        seen: &mut BTreeMap<String, Span>,
+        what: &str,
+        name: &str,
+        span: Span,
+    ) -> Result<(), String> {
         match seen.insert(name.to_string(), span) {
-            Some(first) => Err(duplicate_declaration(what, name, span, &location(first, span.file_id))),
+            Some(first) => Err(duplicate_declaration(
+                what,
+                name,
+                span,
+                &location(first, span.file_id),
+            )),
             None => Ok(()),
         }
     }
@@ -99,7 +111,10 @@ fn location(at: Span, from_file: u32) -> String {
     if at.file_id == from_file {
         format!("at line {}:{}", at.line, at.col)
     } else {
-        format!("at line {}:{} of imported source file #{}", at.line, at.col, at.file_id)
+        format!(
+            "at line {}:{} of imported source file #{}",
+            at.line, at.col, at.file_id
+        )
     }
 }
 
@@ -115,7 +130,9 @@ fn same_const(a: &ExprKind, b: &ExprKind) -> bool {
         (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
         (ExprKind::Bool(a), ExprKind::Bool(b)) => a == b,
         (ExprKind::Float(a), ExprKind::Float(b)) => a == b,
-        (ExprKind::Cast(a, from), ExprKind::Cast(b, to)) => from == to && same_const(&a.kind, &b.kind),
+        (ExprKind::Cast(a, from), ExprKind::Cast(b, to)) => {
+            from == to && same_const(&a.kind, &b.kind)
+        }
         _ => false,
     }
 }
@@ -143,7 +160,10 @@ pub fn fold_module_consts(
             let mut tokens = file.to_vec();
             let span = tokens.last()?.span;
             if tokens.last()?.kind != TokenKind::Eof {
-                tokens.push(Token { kind: TokenKind::Eof, span });
+                tokens.push(Token {
+                    kind: TokenKind::Eof,
+                    span,
+                });
             }
             Some(Parser::new_with_file(tokens, span.file_id))
         })
@@ -179,7 +199,14 @@ fn fold_declarations(units: &mut [Parser], mut pending: Declarations) -> Option<
     }
     let originals: Vec<_> = units
         .iter()
-        .map(|p| (p.tokens.clone(), p.pos, p.desugar_counter, p.allow_struct_lit))
+        .map(|p| {
+            (
+                p.tokens.clone(),
+                p.pos,
+                p.desugar_counter,
+                p.allow_struct_lit,
+            )
+        })
         .collect();
     let mut binding_error;
     loop {
@@ -400,7 +427,9 @@ impl Parser {
     fn scan_type_head(&self, mut i: usize) -> usize {
         i += 1;
         for sep in [TokenKind::ColonColon, TokenKind::At] {
-            if self.kind_at(i) == Some(&sep) && matches!(self.kind_at(i + 1), Some(TokenKind::Ident(_))) {
+            if self.kind_at(i) == Some(&sep)
+                && matches!(self.kind_at(i + 1), Some(TokenKind::Ident(_)))
+            {
                 i += 2;
             }
         }
@@ -409,7 +438,10 @@ impl Parser {
 
     fn scan_array_tail(&self, mut i: usize) -> Option<usize> {
         if self.kind_at(i) != Some(&TokenKind::Semi)
-            || !matches!(self.kind_at(i + 1), Some(TokenKind::Int(_) | TokenKind::Ident(_)))
+            || !matches!(
+                self.kind_at(i + 1),
+                Some(TokenKind::Int(_) | TokenKind::Ident(_))
+            )
         {
             return None;
         }
@@ -464,7 +496,9 @@ impl Parser {
                 };
                 i += 1;
                 for left in (0..closes).rev() {
-                    let Some(OpenType::List { count, .. }) = open.pop_if(|o| matches!(o, OpenType::List { .. })) else {
+                    let Some(OpenType::List { count, .. }) =
+                        open.pop_if(|o| matches!(o, OpenType::List { .. }))
+                    else {
                         return None;
                     };
                     if open.is_empty() {
@@ -713,7 +747,11 @@ impl Parser {
     fn parse_postcondition(&mut self) -> Result<Expr, String> {
         let braced = self.advance().kind == TokenKind::LBrace;
         let prev = std::mem::replace(&mut self.in_postcondition, true);
-        let result = if braced { self.parse_expr() } else { self.parse_expr_no_struct() };
+        let result = if braced {
+            self.parse_expr()
+        } else {
+            self.parse_expr_no_struct()
+        };
         self.in_postcondition = prev;
         let expr = result?;
         if braced {
@@ -777,12 +815,18 @@ impl Parser {
                 continue;
             };
             if w[0].kind == TokenKind::Const {
-                found.consts.push(PendingConst { unit, at, parsed: None });
+                found.consts.push(PendingConst {
+                    unit,
+                    at,
+                    parsed: None,
+                });
                 found.const_names.insert(name.clone());
                 continue;
             }
-            if !matches!(w[0].kind, TokenKind::Struct | TokenKind::Enum | TokenKind::Type)
-                || !declared.insert(name.clone())
+            if !matches!(
+                w[0].kind,
+                TokenKind::Struct | TokenKind::Enum | TokenKind::Type
+            ) || !declared.insert(name.clone())
             {
                 continue;
             }
@@ -818,7 +862,9 @@ impl Parser {
             }
         }
         let Some(c) = &decl.parsed else { return false };
-        let Some(value) = self.eval_const_expr_kind(&c.value, &c.ty) else { return false };
+        let Some(value) = self.eval_const_expr_kind(&c.value, &c.ty) else {
+            return false;
+        };
         self.local_const_exprs.insert(c.name.clone(), value);
         true
     }
@@ -829,7 +875,9 @@ impl Parser {
         if self.tokens.len() != original.len() {
             self.tokens = original.to_vec();
         }
-        let Ok(mut alias) = parsed else { return Ok(true) };
+        let Ok(mut alias) = parsed else {
+            return Ok(true);
+        };
         check_type_size(&alias.base, &alias.name, alias.span)?;
         if has_named_array(&alias.base) {
             return Ok(true);
@@ -837,7 +885,8 @@ impl Parser {
         if let Some(pred) = &mut alias.refinement {
             check_refinement(pred, Some(&self.local_const_exprs), false)?;
         }
-        self.aliases.insert(alias.name, (alias.base, alias.refinement));
+        self.aliases
+            .insert(alias.name, (alias.base, alias.refinement));
         Ok(false)
     }
 
@@ -860,7 +909,9 @@ impl Parser {
     fn settled_type(&self, ty: &Type) -> Type {
         fold_type(ty, |ty, children| {
             let settled = with_children(ty, children);
-            let Type::NamedArray(elem, name) = settled else { return settled };
+            let Type::NamedArray(elem, name) = settled else {
+                return settled;
+            };
             let len = self.local_const_exprs.get(&name).and_then(length_const);
             match len.and_then(|n| usize::try_from(n).ok()) {
                 Some(len) => Type::Array(elem, len),
@@ -883,8 +934,13 @@ impl Parser {
     }
 
     fn rebound_alias(&self, name: &str, span: Span) -> String {
-        let known = self.aliases.get(name).and_then(|(_, refinement)| refinement.as_ref());
-        let first = known.map_or("in an imported source file".to_string(), |r| location(r.span, span.file_id));
+        let known = self
+            .aliases
+            .get(name)
+            .and_then(|(_, refinement)| refinement.as_ref());
+        let first = known.map_or("in an imported source file".to_string(), |r| {
+            location(r.span, span.file_id)
+        });
         duplicate_declaration("type", name, span, &first)
     }
 
@@ -940,16 +996,23 @@ impl Parser {
         while let Some(task) = tasks.pop() {
             let value = match task {
                 Task::Visit(e) => match &e.kind {
-                    ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Float(_) => {
-                        Folded { value: e.kind.clone(), float: None }
-                    }
+                    ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Float(_) => Folded {
+                        value: e.kind.clone(),
+                        float: None,
+                    },
                     ExprKind::Var(_) | ExprKind::EnumVariant { payload: None, .. } => {
-                        match self.local_const_exprs.get(const_ref_name(&e.kind)?.as_ref())? {
+                        match self
+                            .local_const_exprs
+                            .get(const_ref_name(&e.kind)?.as_ref())?
+                        {
                             ExprKind::Cast(inner, ty) => Folded {
                                 value: inner.kind.clone(),
                                 float: ty.is_float().then(|| ty.clone()),
                             },
-                            other => Folded { value: other.clone(), float: None },
+                            other => Folded {
+                                value: other.clone(),
+                                float: None,
+                            },
                         }
                     }
                     ExprKind::UnOp(op, inner) => {
@@ -986,11 +1049,17 @@ impl Parser {
                     let value = match values.pop()?.value {
                         ExprKind::Int(v) if ty.is_integer() => {
                             let (lo, hi) = ty.int_bounds()?;
-                            (lo..=hi).contains(&i128::from(v)).then_some(ExprKind::Int(v))?
+                            (lo..=hi)
+                                .contains(&i128::from(v))
+                                .then_some(ExprKind::Int(v))?
                         }
-                        ExprKind::Int(v) if *ty == Type::F32 => folded_float(f64::from(v as f32), ty)?,
+                        ExprKind::Int(v) if *ty == Type::F32 => {
+                            folded_float(f64::from(v as f32), ty)?
+                        }
                         ExprKind::Int(v) if ty.is_float() => folded_float(v as f64, ty)?,
-                        ExprKind::Float(bits) if ty.is_float() => folded_float(f64::from_bits(bits), ty)?,
+                        ExprKind::Float(bits) if ty.is_float() => {
+                            folded_float(f64::from_bits(bits), ty)?
+                        }
                         ExprKind::Float(bits) if ty.is_integer() => {
                             let (lo, hi) = ty.int_bounds()?;
                             let n = (f64::from_bits(bits) as i128).clamp(lo, hi);
@@ -998,7 +1067,10 @@ impl Parser {
                         }
                         _ => return None,
                     };
-                    Folded { value, float: ty.is_float().then(|| ty.clone()) }
+                    Folded {
+                        value,
+                        float: ty.is_float().then(|| ty.clone()),
+                    }
                 }
                 Task::Binary(op) => {
                     let right = values.pop()?;
@@ -1034,7 +1106,9 @@ impl Parser {
     fn reject_reserved_tokens(&self) -> Result<(), String> {
         for token in &self.tokens {
             match &token.kind {
-                TokenKind::Ident(name) if name.starts_with("__") => reject_reserved_ident(name, token.span)?,
+                TokenKind::Ident(name) if name.starts_with("__") => {
+                    reject_reserved_ident(name, token.span)?
+                }
                 _ => {}
             }
         }
@@ -1169,7 +1243,8 @@ impl Parser {
                         if let Some(pred) = &mut refinement {
                             check_refinement(pred, Some(&self.local_const_exprs), opaque_names)?;
                         }
-                        self.aliases.insert(alias.name.clone(), (copy_type(&alias.base), refinement));
+                        self.aliases
+                            .insert(alias.name.clone(), (copy_type(&alias.base), refinement));
                     }
                     type_aliases.push(alias);
                 }
@@ -1616,10 +1691,12 @@ impl Parser {
             return Ok((copy_type(base), refinement.as_ref().map(copy_expr)));
         }
         let is_struct = self.struct_names.contains(&full_name);
-        let is_enum =
-            self.enum_names.contains(&full_name) || is_builtin_os_result_enum(&full_name);
+        let is_enum = self.enum_names.contains(&full_name) || is_builtin_os_result_enum(&full_name);
         if self.peek().kind == TokenKind::Lt
-            && (is_struct || is_enum || self.generic_types.contains(&full_name) || self.is_opaque_type(&full_name))
+            && (is_struct
+                || is_enum
+                || self.generic_types.contains(&full_name)
+                || self.is_opaque_type(&full_name))
         {
             let args = self.parse_type_args()?;
             return Ok((
@@ -2304,7 +2381,10 @@ impl Parser {
                     .generic_args_end(self.pos + 1)
                     .is_some_and(|(end, ..)| self.kind_at(end) == Some(&TokenKind::ColonColon));
             if generic_path
-                || matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::ColonColon))
+                || matches!(
+                    self.peek_next().map(|t| &t.kind),
+                    Some(TokenKind::ColonColon)
+                )
             {
                 let start_span = self.peek().span;
                 let (first, _) = self.expect_ident()?;
@@ -2406,19 +2486,34 @@ impl Parser {
             self.parse_block()?
         } else {
             let e = self.parse_expr_allow_struct()?;
-            vec![Stmt { span: e.span, kind: StmtKind::Expr(e) }]
+            vec![Stmt {
+                span: e.span,
+                kind: StmtKind::Expr(e),
+            }]
         };
         self.wrap_value_tail(&mut block, wrap, first_ty);
         Ok(block)
     }
 
-    fn wrap_value_tail(&self, block: &mut Vec<Stmt>, wrap: fn(Expr) -> StmtKind, first_ty: &mut Option<Type>) {
+    fn wrap_value_tail(
+        &self,
+        block: &mut Vec<Stmt>,
+        wrap: fn(Expr) -> StmtKind,
+        first_ty: &mut Option<Type>,
+    ) {
         promote_tail_value_stmt(block);
-        if let Some(Stmt { kind: StmtKind::Expr(e), .. }) = block.pop_if(|s| matches!(s.kind, StmtKind::Expr(_))) {
+        if let Some(Stmt {
+            kind: StmtKind::Expr(e),
+            ..
+        }) = block.pop_if(|s| matches!(s.kind, StmtKind::Expr(_)))
+        {
             if first_ty.is_none() {
                 *first_ty = Some(self.infer_expr_type(&e));
             }
-            block.push(Stmt { span: e.span, kind: wrap(e) });
+            block.push(Stmt {
+                span: e.span,
+                kind: wrap(e),
+            });
         }
     }
 
@@ -2467,9 +2562,7 @@ impl Parser {
         // Emit dedicated `StmtKind::LetMatch` directly (no dummy zero-init).
         if self.peek().kind == TokenKind::Match {
             let (scrutinee, arms, first_ty) = self.parse_match_expr_arms(StmtKind::Expr)?;
-            let ty = explicit_ty.unwrap_or_else(|| {
-                first_ty.unwrap_or(Type::Infer)
-            });
+            let ty = explicit_ty.unwrap_or_else(|| first_ty.unwrap_or(Type::Infer));
             let eff_own = if ty.is_linear() && ownership == Ownership::Copy {
                 Ownership::Own
             } else {
@@ -2770,14 +2863,21 @@ impl Parser {
         let kind = if self.peek().kind == TokenKind::Eq {
             self.advance();
             let value = self.parse_expr()?;
-            StmtKind::IndexAssign { array: name, index, value }
+            StmtKind::IndexAssign {
+                array: name,
+                index,
+                value,
+            }
         } else {
             if matches!(name.as_str(), "iface" | "impl" | "drop" | "extern") {
                 return Err(expected_expression(span, TokenKind::Ident(name)));
             }
             self.expr_height.has_child = true;
             self.expr_height.extend(1, 1, bracket)?;
-            let base = Expr { kind: ExprKind::Var(name), span };
+            let base = Expr {
+                kind: ExprKind::Var(name),
+                span,
+            };
             let place = Expr {
                 kind: ExprKind::Index(Box::new(base), Box::new(index)),
                 span: bracket,
@@ -2874,17 +2974,32 @@ impl Parser {
         loop {
             let next = self.peek_binop();
             let floor = next.map_or(0, |(_, prec)| prec);
-            while let Some(PendingOp { left, op, height, span, .. }) = pending.pop_if(|p| p.prec >= floor) {
+            while let Some(PendingOp {
+                left,
+                op,
+                height,
+                span,
+                ..
+            }) = pending.pop_if(|p| p.prec >= floor)
+            {
                 self.expr_height.binary(height, span)?;
                 right = Expr {
                     kind: ExprKind::BinOp(op, Box::new(left), Box::new(right)),
                     span,
                 };
             }
-            let Some((op, prec)) = next else { return Ok(right) };
+            let Some((op, prec)) = next else {
+                return Ok(right);
+            };
             let span = self.advance().span;
             let height = std::mem::take(&mut self.expr_height);
-            pending.push(PendingOp { left: right, op, prec, height, span });
+            pending.push(PendingOp {
+                left: right,
+                op,
+                prec,
+                height,
+                span,
+            });
             right = self.parse_cast()?;
         }
     }
@@ -2910,7 +3025,10 @@ impl Parser {
                 reject_reserved_ident(&first, first_span)?;
                 let target = self.finish_qualified_ident(first)?;
                 self.expr_height.extend(1, 1, span)?;
-                expr = Expr { kind: ExprKind::Cast(Box::new(expr), Type::Struct(target)), span };
+                expr = Expr {
+                    kind: ExprKind::Cast(Box::new(expr), Type::Struct(target)),
+                    span,
+                };
                 continue;
             }
             let (ty, refinement) = self.parse_type_with_refinement()?;
@@ -2938,7 +3056,10 @@ impl Parser {
         let expr = match min {
             Some(span) => {
                 self.expr_height.has_child = true;
-                Expr { kind: ExprKind::Int(i64::MIN), span }
+                Expr {
+                    kind: ExprKind::Int(i64::MIN),
+                    span,
+                }
             }
             None => {
                 self.depth += added;
@@ -3110,9 +3231,7 @@ impl Parser {
             self.advance();
             let len_tok = self.advance();
             let kind = match len_tok.kind {
-                TokenKind::Int(v) if v >= 0 => {
-                    ExprKind::ArrayRepeat(Box::new(first), v as usize)
-                }
+                TokenKind::Int(v) if v >= 0 => ExprKind::ArrayRepeat(Box::new(first), v as usize),
                 TokenKind::Ident(const_name) => {
                     let full_name = self.finish_qualified_ident(const_name)?;
                     if let Some(&v) = self.local_consts.get(&full_name) {
@@ -3135,10 +3254,7 @@ impl Parser {
                 }
             };
             self.expect(TokenKind::RBracket)?;
-            return Ok(Expr {
-                kind,
-                span,
-            });
+            return Ok(Expr { kind, span });
         }
         let mut elems = vec![first];
         while self.peek().kind == TokenKind::Comma {
@@ -3170,9 +3286,7 @@ impl Parser {
         let mut segments = vec![if name == "Self" {
             if let Some(ref self_ty) = self.self_ty {
                 match self_ty {
-                    Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
-                        n.clone()
-                    }
+                    Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => n.clone(),
                     _ => name,
                 }
             } else {
@@ -3248,7 +3362,11 @@ impl Parser {
         })
     }
 
-    fn parse_qualified_path(&mut self, mut segments: Vec<String>, span: Span) -> Result<Expr, String> {
+    fn parse_qualified_path(
+        &mut self,
+        mut segments: Vec<String>,
+        span: Span,
+    ) -> Result<Expr, String> {
         let full_path = segments.join("::");
         if self.peek().kind == TokenKind::LParen {
             let args = self.parse_call_args()?;
@@ -3369,11 +3487,19 @@ impl Parser {
 
     fn parse_value_subject(&mut self, keyword: Token) -> Result<Expr, String> {
         let binary_only = self.peek().kind != TokenKind::Minus && self.peek_binop().is_some();
-        if binary_only || matches!(
-            self.peek().kind,
-            TokenKind::Semi | TokenKind::Comma | TokenKind::RParen | TokenKind::RBracket
-                | TokenKind::RBrace | TokenKind::FatArrow | TokenKind::Iff | TokenKind::Eof
-        ) {
+        if binary_only
+            || matches!(
+                self.peek().kind,
+                TokenKind::Semi
+                    | TokenKind::Comma
+                    | TokenKind::RParen
+                    | TokenKind::RBracket
+                    | TokenKind::RBrace
+                    | TokenKind::FatArrow
+                    | TokenKind::Iff
+                    | TokenKind::Eof
+            )
+        {
             return Err(expected_expression(keyword.span, keyword.kind));
         }
         self.parse_expr_no_struct()
@@ -3530,7 +3656,10 @@ fn apply_unary(ops: Vec<(UnOp, Span)>, expr: Expr) -> Expr {
 }
 
 fn expected_expression(span: Span, found: TokenKind) -> String {
-    format!("line {}:{}: expected expression, found {found}", span.line, span.col)
+    format!(
+        "line {}:{}: expected expression, found {found}",
+        span.line, span.col
+    )
 }
 
 fn literal(tok: Token) -> Result<Expr, String> {
@@ -3612,7 +3741,13 @@ fn promote_tail_value_stmt(stmts: &mut [Stmt]) {
                 && block_produces_value_or_diverges(else_body)
                 && (has_val(then_body) || has_val(else_body))
             {
-                let c = std::mem::replace(cond, Expr { kind: ExprKind::Unit, span });
+                let c = std::mem::replace(
+                    cond,
+                    Expr {
+                        kind: ExprKind::Unit,
+                        span,
+                    },
+                );
                 let t = std::mem::take(then_body);
                 let e = std::mem::take(else_body);
                 last.kind = StmtKind::Expr(Expr {
@@ -3631,10 +3766,18 @@ fn promote_tail_value_stmt(stmts: &mut [Stmt]) {
             }
             let has_val = |b: &[Stmt]| matches!(b.last().map(|s| &s.kind), Some(StmtKind::Expr(_)));
             if !arms.is_empty()
-                && arms.iter().all(|a| block_produces_value_or_diverges(&a.body))
+                && arms
+                    .iter()
+                    .all(|a| block_produces_value_or_diverges(&a.body))
                 && arms.iter().any(|a| has_val(&a.body))
             {
-                let s = std::mem::replace(scrutinee, Expr { kind: ExprKind::Unit, span });
+                let s = std::mem::replace(
+                    scrutinee,
+                    Expr {
+                        kind: ExprKind::Unit,
+                        span,
+                    },
+                );
                 let a = std::mem::take(arms);
                 last.kind = StmtKind::Expr(Expr {
                     kind: ExprKind::MatchExpr {
@@ -3683,7 +3826,9 @@ fn check_type_size(ty: &Type, name: &str, span: Span) -> Result<(), String> {
             ("expanded size", MAX_TYPE_NODES)
         } else {
             match cur {
-                Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => stack.push((e, depth + 1)),
+                Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => {
+                    stack.push((e, depth + 1))
+                }
                 Type::Generic { args, .. } => stack.extend(args.iter().map(|a| (a, depth + 1))),
                 _ => {}
             }
@@ -3721,7 +3866,10 @@ fn is_builtin_ns(name: &str) -> bool {
 
 fn mangle_ty_arg(ty: &Type) -> String {
     fold_type(ty, |ty, children: Vec<String>| {
-        let parts: Vec<String> = children.iter().map(|s| format!("{}t{}", s.len(), s)).collect();
+        let parts: Vec<String> = children
+            .iter()
+            .map(|s| format!("{}t{}", s.len(), s))
+            .collect();
         let parts = parts.join("_");
         match ty {
             Type::Struct(n) | Type::Enum(n) => n.replace("::", "__"),
@@ -3739,7 +3887,10 @@ fn mangle_ty_arg(ty: &Type) -> String {
 fn reject_reserved_ident(name: &str, span: Span) -> Result<(), String> {
     let rule = if name.starts_with("__") {
         "starts with `__`, which is reserved for compiler-generated names"
-    } else if ["__i_", "__m_", "__a_", "__g_"].iter().any(|marker| name.contains(marker)) {
+    } else if ["__i_", "__m_", "__a_", "__g_"]
+        .iter()
+        .any(|marker| name.contains(marker))
+    {
         "uses reserved compiler mangling marker (`__i_`/`__m_`/`__a_`/`__g_`)"
     } else {
         return Ok(());
@@ -3801,7 +3952,11 @@ fn mangle_impl_iface(iface_name: &str, iface_args: &[Type], impl_tps: &[String])
 }
 
 fn folded_float(v: f64, ty: &Type) -> Option<ExprKind> {
-    let value = if *ty == Type::F32 { (v as f32) as f64 } else { v };
+    let value = if *ty == Type::F32 {
+        (v as f32) as f64
+    } else {
+        v
+    };
     value.is_finite().then(|| ExprKind::Float(value.to_bits()))
 }
 
@@ -3901,9 +4056,12 @@ fn combine_refinement(prev: Option<Expr>, pred: Expr) -> Result<Expr, String> {
 fn const_ref_name(kind: &ExprKind) -> Option<Cow<'_, str>> {
     match kind {
         ExprKind::Var(name) => Some(Cow::Borrowed(name)),
-        ExprKind::EnumVariant { enum_name, variant, payload: None, .. } => {
-            Some(Cow::Owned(format!("{enum_name}::{variant}")))
-        }
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            payload: None,
+            ..
+        } => Some(Cow::Owned(format!("{enum_name}::{variant}"))),
         _ => None,
     }
 }
@@ -3927,7 +4085,9 @@ fn check_refinement(
                         cur.span.line, cur.span.col, n
                     ));
                 }
-                ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. } | ExprKind::ArrayRepeatConst(_, _) => {
+                ExprKind::IfExpr { .. }
+                | ExprKind::MatchExpr { .. }
+                | ExprKind::ArrayRepeatConst(_, _) => {
                     return Err(format!(
                         "line {}:{}: cannot bind expression in type alias refinement",
                         cur.span.line, cur.span.col
@@ -3952,7 +4112,9 @@ fn check_refinement(
             | ExprKind::Try(x)
             | ExprKind::ArrayRepeat(x, _)
             | ExprKind::ArrayRepeatConst(x, _)
-            | ExprKind::EnumVariant { payload: Some(x), .. } => stack.push((x, child(1)?)),
+            | ExprKind::EnumVariant {
+                payload: Some(x), ..
+            } => stack.push((x, child(1)?)),
             ExprKind::Index(l, r) => {
                 stack.push((l, child(1)?));
                 stack.push((r, child(1)?));

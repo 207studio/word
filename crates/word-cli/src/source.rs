@@ -35,11 +35,17 @@ fn is_reopenable(path: &Path) -> bool {
     !device(path) && !device(&key(path)) && fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
-pub fn reopenable(path: &Path) -> Result<(PathBuf, Option<TempDir>), String> {
-    if is_reopenable(path) {
+pub fn reopenable(
+    path: &Path,
+    replacement: Option<&str>,
+) -> Result<(PathBuf, Option<TempDir>), String> {
+    if replacement.is_none() && is_reopenable(path) {
         return Ok((path.to_path_buf(), None));
     }
-    let src = read(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+    let src = match replacement {
+        Some(text) => Arc::from(text),
+        None => read(path).map_err(|e| format!("cannot read '{}': {}", path.display(), e))?,
+    };
     let dir = TempDir::create()?;
     let spooled = dir.path.join("main.word");
     fs::write(&spooled, src.as_bytes())

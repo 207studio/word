@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use word_ast::ast::{Type, Expr, UseDecl};
+use word_ast::ast::{Expr, Type, UseDecl};
 use word_ast::sourcemap::SourceMap;
 
+use super::aliases::AliasMap;
+use super::errors::span_error;
+use super::sources::resolve_declared_dep_crate;
+use super::symbols::{FileScope, RawCatalog, RawSymKind, ResolvedExports};
 use crate::builtins::reject_builtin_name;
 use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
-use super::symbols::{RawSymKind, RawCatalog, FileScope, ResolvedExports};
-use super::sources::resolve_declared_dep_crate;
-use super::aliases::AliasMap;
-use super::errors::span_error;
 
 pub(super) fn build_file_scope(
     spec: &CrateSpec,
@@ -35,11 +35,11 @@ pub(super) fn build_file_scope(
                 for (sym, entries) in &catalog.symbols {
                     for &(kind, is_pub) in entries {
                         if !is_cross_crate || is_pub {
-                            scope
-                                .wildcard
-                                .entry(sym.clone())
-                                .or_default()
-                                .push((target_crate.clone(), sym.clone(), kind));
+                            scope.wildcard.entry(sym.clone()).or_default().push((
+                                target_crate.clone(),
+                                sym.clone(),
+                                kind,
+                            ));
                         }
                     }
                 }
@@ -58,10 +58,7 @@ pub(super) fn build_file_scope(
                     &spec.name,
                     u.span,
                     source_map,
-                    &format!(
-                        "check the symbol spelling in crate '{}'",
-                        target_crate
-                    ),
+                    &format!("check the symbol spelling in crate '{}'", target_crate),
                 ));
             };
 
@@ -245,14 +242,7 @@ pub(super) fn augment_known_types_for_file(
                 && !known.enums.contains(sym)
                 && !known.aliases.contains_key(sym)
             {
-                register_imported(
-                    &mut known,
-                    mentioned,
-                    crate_exports,
-                    sym,
-                    dep_crate,
-                    *kind,
-                );
+                register_imported(&mut known, mentioned, crate_exports, sym, dep_crate, *kind);
             }
         }
     }
@@ -263,14 +253,7 @@ pub(super) fn augment_known_types_for_file(
             && !crate_local_aliases.contains_key(sym)
         {
             for (dep_crate, _, kind) in entries {
-                register_imported(
-                    &mut known,
-                    mentioned,
-                    crate_exports,
-                    sym,
-                    dep_crate,
-                    *kind,
-                );
+                register_imported(&mut known, mentioned, crate_exports, sym, dep_crate, *kind);
             }
         }
     }

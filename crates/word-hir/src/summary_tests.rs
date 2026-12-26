@@ -25,16 +25,21 @@ fn with_d(body: &str, name: &str) -> Vec<usize> {
 }
 
 fn kill_frees(body: &str) -> Vec<usize> {
-    with_d(&format!("fn kill(p: i64) -> i64 eff {{ mem, raw_mem }} {{ {body} }}\n"), "kill")
+    with_d(
+        &format!("fn kill(p: i64) -> i64 eff {{ mem, raw_mem }} {{ {body} }}\n"),
+        "kill",
+    )
 }
 
 #[test]
 fn putting_an_owner_transfers_it_and_preserves_its_provenance() {
-    let src = format!("{D}
+    let src = format!(
+        "{D}
         fn put(dst: i64, own value: D) eff {{ mem, raw_mem }} {{ mem.put::<D>(dst, 0, value); }}
         fn add(dst: i64, p: i64) eff {{ mem, raw_mem }} {{ mem.put::<D>(dst, 0, mk(p)); }}
         fn pop(dst: i64) eff {{ mem, raw_mem }} {{ let d = mem.take::<D>(dst, 0); }}
-        fn both(dst: i64, p: i64) eff {{ mem, raw_mem }} {{ add(dst, p); pop(dst); }}");
+        fn both(dst: i64, p: i64) eff {{ mem, raw_mem }} {{ add(dst, p); pop(dst); }}"
+    );
     for name in ["put", "add"] {
         let s = summary(&src, name);
         assert!(s.frees_params.is_empty(), "{s:?}");
@@ -52,12 +57,18 @@ fn inferred_call_result_local_is_dropped() {
 fn discarded_temporaries_are_dropped() {
     assert_eq!(kill_frees("mk(p); ret 0;"), [0]);
     assert_eq!(kill_frees("if 1 > 0 { mk(p); } ret 0;"), [0]);
-    assert_eq!(kill_frees("let i = 0; while i < 1 { i = i + 1; mk(p); } ret 0;"), [0]);
+    assert_eq!(
+        kill_frees("let i = 0; while i < 1 { i = i + 1; mk(p); } ret 0;"),
+        [0]
+    );
 }
 
 #[test]
 fn inferred_match_if_and_block_tail_values_are_dropped() {
-    assert_eq!(kill_frees("let a = match p { 0 => mk(p), _ => mk(p) }; ret 0;"), [0]);
+    assert_eq!(
+        kill_frees("let a = match p { 0 => mk(p), _ => mk(p) }; ret 0;"),
+        [0]
+    );
     assert_eq!(
         kill_frees("let c = 1; let d = if c > 0 { let t = mk(p); t } else { mk(0) }; ret 0;"),
         [0]
@@ -80,8 +91,17 @@ fn field_of_inferred_drop_value_is_dropped() {
 #[test]
 fn moved_and_returned_values_are_not_dropped() {
     let none: [usize; 0] = [];
-    assert_eq!(with_d("fn keep(p: i64) -> D { let d = mk(p); ret d; }\n", "keep"), none);
-    assert_eq!(with_d("fn keep(p: i64) -> D { let d = mk(p); let e = d; ret e; }\n", "keep"), none);
+    assert_eq!(
+        with_d("fn keep(p: i64) -> D { let d = mk(p); ret d; }\n", "keep"),
+        none
+    );
+    assert_eq!(
+        with_d(
+            "fn keep(p: i64) -> D { let d = mk(p); let e = d; ret e; }\n",
+            "keep"
+        ),
+        none
+    );
     assert_eq!(
         with_d(
             "struct W { d: D }\nfn keep(p: i64) -> W { let d = mk(p); ret W { d: d }; }\n",
@@ -95,7 +115,10 @@ fn moved_and_returned_values_are_not_dropped() {
 fn match_binding_may_shadow_its_scrutinee() {
     let src = "enum O { S(D), N }\n\
          fn get(own x: O) -> D { match x { O::S(x) => ret x, O::N => ret mk(0), } }\n";
-    assert_eq!(summary(&format!("{D}{src}"), "get").returns_params, BTreeSet::from([0]));
+    assert_eq!(
+        summary(&format!("{D}{src}"), "get").returns_params,
+        BTreeSet::from([0])
+    );
 }
 
 #[test]
@@ -202,9 +225,21 @@ fn reserve_with_early_returns_before_the_free_replaces() {
 #[test]
 fn overwriting_a_drop_local_frees_the_old_value() {
     assert_eq!(kill_frees("let d: D = mk(p); d = mk(0); ret 0;"), [0]);
-    assert_eq!(with_d("fn kill(p: i64) -> D { let d: D = mk(p); d = mk(0); ret d; }\n", "kill"), [0]);
+    assert_eq!(
+        with_d(
+            "fn kill(p: i64) -> D { let d: D = mk(p); d = mk(0); ret d; }\n",
+            "kill"
+        ),
+        [0]
+    );
     let none: [usize; 0] = [];
-    assert_eq!(with_d("fn keep(p: i64) -> D { let d: D = mk(0); d = mk(p); ret d; }\n", "keep"), none);
+    assert_eq!(
+        with_d(
+            "fn keep(p: i64) -> D { let d: D = mk(0); d = mk(p); ret d; }\n",
+            "keep"
+        ),
+        none
+    );
 }
 
 #[test]
@@ -289,23 +324,48 @@ fn dag(depth: usize, leaf: &str, member: impl Fn(usize, usize) -> String) -> Str
 #[test]
 fn dag_shaped_types_are_summarised_in_linear_time() {
     let start = Instant::now();
-    let structs = |leaf: &str| dag(40, leaf, |i, n| format!("struct S{i} {{ f0: S{n}, f1: S{n} }}\n"));
-    for (leaf, slices) in [("struct S40 { }\n", false), ("struct S40 { s: Slice<u8> }\n", true)] {
-        let src = format!("{}fn stub(x: S0) -> S0 {{ }}\nfn f(view s: S0) -> S0 {{ ret s; }}\n", structs(leaf));
+    let structs = |leaf: &str| {
+        dag(40, leaf, |i, n| {
+            format!("struct S{i} {{ f0: S{n}, f1: S{n} }}\n")
+        })
+    };
+    for (leaf, slices) in [
+        ("struct S40 { }\n", false),
+        ("struct S40 { s: Slice<u8> }\n", true),
+    ] {
+        let src = format!(
+            "{}fn stub(x: S0) -> S0 {{ }}\nfn f(view s: S0) -> S0 {{ ret s; }}\n",
+            structs(leaf)
+        );
         let s = summary(&src, "stub");
         assert_eq!(s.ret_ro != RoReturn::None, slices);
         assert_eq!(s.param_ro_writes.contains_key(&0), slices);
         summary(&src, "f");
     }
-    let enums = dag(40, "enum E40 { A }\n", |i, n| format!("enum E{i} {{ A(E{n}), B(E{n}) }}\n"));
-    summary(&format!("{enums}fn f(e: E0) -> E0 {{ let x = e; ret x; }}\n"), "f");
+    let enums = dag(40, "enum E40 { A }\n", |i, n| {
+        format!("enum E{i} {{ A(E{n}), B(E{n}) }}\n")
+    });
+    summary(
+        &format!("{enums}fn f(e: E0) -> E0 {{ let x = e; ret x; }}\n"),
+        "f",
+    );
     let drops = dag(
         23,
         "struct S23 { p: i64 }\ndrop S23(self) eff { mem, raw_mem } { mem.free(self.p, 16); }\n",
         |i, n| format!("struct S{i} {{ f0: S{n}, f1: S{n} }}\n"),
     );
-    assert_eq!(frees(&format!("{drops}fn f(own s: S0) -> i64 {{ ret 0; }}\n"), "f"), [0]);
-    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    assert_eq!(
+        frees(
+            &format!("{drops}fn f(own s: S0) -> i64 {{ ret 0; }}\n"),
+            "f"
+        ),
+        [0]
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 const B: &str = "struct B { ptr: i64, cap: i64 }\nstruct O { inner: B, n: i64 }\n\
@@ -348,7 +408,8 @@ fn a_value_derived_from_the_freed_pointer_is_not_a_replacement() {
 #[test]
 fn a_droppable_value_rebuilt_from_its_own_pointer_is_not_replaced() {
     let swap = |body: &str| {
-        let src = format!("{D}fn swap(inout d: D) -> i64 eff {{ mem, raw_mem }} {{ {body} ret 0; }}\n");
+        let src =
+            format!("{D}fn swap(inout d: D) -> i64 eff {{ mem, raw_mem }} {{ {body} ret 0; }}\n");
         let s = summary(&src, "swap");
         assert_eq!(s.frees_params, BTreeSet::from([0]), "{body}");
         s.replaces_params
@@ -361,8 +422,14 @@ fn a_droppable_value_rebuilt_from_its_own_pointer_is_not_replaced() {
 
 #[test]
 fn replacing_a_local_copy_replaces_the_source_only_when_written_back() {
-    assert!(!replaces("inout b: O", "let c = b.inner; let z = regrow(c);"));
-    assert!(replaces("inout b: O", "let c = b.inner; let z = regrow(c); b.inner = c;"));
+    assert!(!replaces(
+        "inout b: O",
+        "let c = b.inner; let z = regrow(c);"
+    ));
+    assert!(replaces(
+        "inout b: O",
+        "let c = b.inner; let z = regrow(c); b.inner = c;"
+    ));
 }
 
 #[test]
@@ -471,7 +538,9 @@ fn alias_chain(links: usize) -> Vec<usize> {
     for i in 1..=links {
         body.push_str(&format!("let s{i} = s{}; ", i - 1));
     }
-    body.push_str(&format!("slice.set(s{links}, 0, p); mem.free(a[0], 16); ret 0;"));
+    body.push_str(&format!(
+        "slice.set(s{links}, 0, p); mem.free(a[0], 16); ret 0;"
+    ));
     kill_frees(&body)
 }
 
@@ -489,7 +558,9 @@ fn a_saturated_alias_closure_reaches_every_candidate() {
 }
 
 fn nested(depth: usize, leaf: &str) -> (String, String) {
-    let mut types: String = (0..depth).map(|i| format!("struct N{i} {{ f: N{} }}\n", i + 1)).collect();
+    let mut types: String = (0..depth)
+        .map(|i| format!("struct N{i} {{ f: N{} }}\n", i + 1))
+        .collect();
     types.push_str(&format!("struct N{depth} {{ {leaf} }}\n"));
     (types, vec!["f"; depth].join("."))
 }
@@ -498,14 +569,24 @@ fn nested(depth: usize, leaf: &str) -> (String, String) {
 fn paths_deeper_than_the_cap_stay_conservative() {
     let (types, path) = nested(20, "p: i64, q: i64");
     let run = |body: &str| {
-        summary(&format!("{types}fn go(inout n: N0) -> i64 eff {{ mem, raw_mem }} {{ {body} ret 0; }}\n"), "go")
+        summary(
+            &format!(
+                "{types}fn go(inout n: N0) -> i64 eff {{ mem, raw_mem }} {{ {body} ret 0; }}\n"
+            ),
+            "go",
+        )
     };
-    let kept = run(&format!("let q = n.{path}.p; mem.free(n.{path}.p, 16); n.{path}.p = q;"));
+    let kept = run(&format!(
+        "let q = n.{path}.p; mem.free(n.{path}.p, 16); n.{path}.p = q;"
+    ));
     assert_eq!(kept.frees_params, BTreeSet::from([0]));
     assert!(kept.replaces_params.is_empty());
     let (types, path) = nested(20, "s: Slice<u8>");
     let src = format!("{types}fn poison(inout n: N0) -> i64 {{ n.{path}.s = \"ro\"; ret 0; }}\n");
-    assert_eq!(summary(&src, "poison").param_ro_writes.get(&0), Some(&RoWrite::Whole));
+    assert_eq!(
+        summary(&src, "poison").param_ro_writes.get(&0),
+        Some(&RoWrite::Whole)
+    );
 }
 
 #[test]
@@ -513,8 +594,14 @@ fn drops_nested_deeper_than_the_type_walk_still_free_memory() {
     for depth in [1, 24, 25, 60] {
         let mut src = String::from(MEM);
         src.extend((0..depth).map(|i| format!("struct N{i} {{ f: N{} }}\n", i + 1)));
-        src.push_str(&format!("struct N{depth} {{ s: S }}\nfn sink(own n: N0) -> i64 {{ ret 0; }}\n"));
-        assert_eq!(summary(&src, "sink").memory.frees, BTreeSet::from([0]), "{depth}");
+        src.push_str(&format!(
+            "struct N{depth} {{ s: S }}\nfn sink(own n: N0) -> i64 {{ ret 0; }}\n"
+        ));
+        assert_eq!(
+            summary(&src, "sink").memory.frees,
+            BTreeSet::from([0]),
+            "{depth}"
+        );
     }
 }
 
@@ -528,7 +615,9 @@ fn duplicate_declarations_terminate_and_join() {
     for s in [pair(writes, reads), pair(reads, writes)] {
         assert_eq!(s.mutates_params, BTreeSet::from([0]));
     }
-    let by_ref = format!("fn dup(inout b: B) -> i64 {eff} {{ mem.free(b.ptr, 16); b.ptr = mem.alloc(16); ret 0; }}");
+    let by_ref = format!(
+        "fn dup(inout b: B) -> i64 {eff} {{ mem.free(b.ptr, 16); b.ptr = mem.alloc(16); ret 0; }}"
+    );
     let by_val = format!("fn dup(b: B) -> i64 {eff} {{ mem.free(b.ptr, 16); ret 0; }}");
     for s in [pair(&by_ref, &by_val), pair(&by_val, &by_ref)] {
         assert_eq!(s.frees_params, BTreeSet::from([0]));
@@ -542,9 +631,15 @@ fn duplicate_declarations_terminate_and_join() {
         assert_eq!(s.frees_params, BTreeSet::from([0]));
         assert_eq!(s.returns_params, BTreeSet::from([0]));
         assert!(s.in_recursive_scc);
-        assert!(s.transitive_effects.is_superset(&BTreeSet::from(["io".to_string(), "mem".to_string()])));
+        assert!(s
+            .transitive_effects
+            .is_superset(&BTreeSet::from(["io".to_string(), "mem".to_string()])));
     }
-    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
@@ -560,33 +655,66 @@ fn self_embedding_values_terminate() {
     let s = summary(src, "knot");
     assert_eq!(s.frees_params, BTreeSet::from([0]));
     assert!(s.replaces_params.is_empty());
-    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
 fn realloc_transfers_contents_and_revokes_the_previous_owner() {
     assert!(regrow("b.ptr = mem.realloc(b.ptr, 16, 32); ret 0;"));
-    let s = summary("fn resize(p: i64, stored: i64) -> i64 eff { mem, raw_mem } {
+    let s = summary(
+        "fn resize(p: i64, stored: i64) -> i64 eff { mem, raw_mem } {
         mem.store_i64(p, 0, stored);
         let q = mem.realloc(p, 8, 32);
         mem.free(mem.load_i64(q, 0), 8);
         ret q;
-    }", "resize");
+    }",
+        "resize",
+    );
     assert_eq!(s.frees_params, BTreeSet::from([0, 1]));
     assert!(s.returns_params.is_empty());
-    let inferred = summary("fn resize(p: i64) -> i64 { ret mem.realloc(p, 8, 32); }", "resize");
-    assert_eq!(inferred.direct_effects, BTreeSet::from(["mem".into(), "raw_mem".into()]));
+    let inferred = summary(
+        "fn resize(p: i64) -> i64 { ret mem.realloc(p, 8, 32); }",
+        "resize",
+    );
+    assert_eq!(
+        inferred.direct_effects,
+        BTreeSet::from(["mem".into(), "raw_mem".into()])
+    );
 }
 
 #[test]
 fn every_memory_intrinsic_has_an_explicit_rule() {
     use crate::memory::{mem_rule, MemRule};
     for name in [
-        "mem.size_of", "mem.alloc", "mem.realloc", "mem.free", "mem.slice", "mem.place", "mem.take", "mem.copy", "mem.put",
-        "mem.load_u8", "mem.load_i64", "mem.load_u64", "mem.store_u8", "mem.store_i64", "mem.store_u64",
-        "mem.move_bytes", "atomic.load", "atomic.store", "atomic.cas", "atomic.fetch_add",
+        "mem.size_of",
+        "mem.alloc",
+        "mem.realloc",
+        "mem.free",
+        "mem.slice",
+        "mem.place",
+        "mem.take",
+        "mem.copy",
+        "mem.put",
+        "mem.load_u8",
+        "mem.load_i64",
+        "mem.load_u64",
+        "mem.store_u8",
+        "mem.store_i64",
+        "mem.store_u64",
+        "mem.move_bytes",
+        "atomic.load",
+        "atomic.store",
+        "atomic.cas",
+        "atomic.fetch_add",
     ] {
-        assert!(!matches!(mem_rule(name), None | Some(MemRule::Opaque)), "{name}");
+        assert!(
+            !matches!(mem_rule(name), None | Some(MemRule::Opaque)),
+            "{name}"
+        );
     }
     assert_eq!(mem_rule("atomic.unlisted"), Some(MemRule::Opaque));
     assert_eq!(mem_rule("slice.get"), None);

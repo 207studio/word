@@ -59,12 +59,20 @@ impl<'p> Env<'p> {
         env.structs = env.declare_structs(errors);
         env.enums = env.declare_enums(errors);
         env.resources = env.declare_resources();
-        for (c, id) in program.consts.iter().zip(env.defs.ids_of_kind(DefKind::Const)) {
+        for (c, id) in program
+            .consts
+            .iter()
+            .zip(env.defs.ids_of_kind(DefKind::Const))
+        {
             let is_str = matches!(c.value.kind, ExprKind::Str(_));
             let ty = env.const_type(id, &c.ty, is_str);
             env.const_types.insert(id, ty);
         }
-        for (i, id) in program.ifaces.iter().zip(env.defs.ids_of_kind(DefKind::Iface)) {
+        for (i, id) in program
+            .ifaces
+            .iter()
+            .zip(env.defs.ids_of_kind(DefKind::Iface))
+        {
             env.ifaces.insert(id, i);
         }
         env
@@ -179,7 +187,11 @@ impl<'p> Env<'p> {
 
     pub(super) fn declare_functions(&mut self, errors: &mut Vec<HirError>) -> Vec<HirExternFn> {
         let program = self.program;
-        for (f, id) in program.functions.iter().zip(self.defs.ids_of_kind(DefKind::Fn)) {
+        for (f, id) in program
+            .functions
+            .iter()
+            .zip(self.defs.ids_of_kind(DefKind::Fn))
+        {
             let site = TypeSite {
                 crate_name: &f.crate_name,
                 owner: &f.name,
@@ -241,7 +253,9 @@ impl<'p> Env<'p> {
     pub(super) fn lower_struct_specs(&mut self, errors: &mut Vec<HirError>) {
         let program = self.program;
         for (index, s) in program.structs.iter().enumerate() {
-            if s.invariants.is_empty() && s.models.is_empty() && s.defaults.iter().all(Option::is_none)
+            if s.invariants.is_empty()
+                && s.models.is_empty()
+                && s.defaults.iter().all(Option::is_none)
             {
                 if let Some(out) = self.structs.get_mut(index) {
                     out.defaults = s.defaults.iter().map(|_| None).collect();

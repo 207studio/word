@@ -53,7 +53,10 @@ const NET_KINDS: [IntrinsicKind; 6] = [
     IntrinsicKind::NetClose,
 ];
 
-pub(super) fn add_os_imports(module: &IrModule, kernel32: &mut Vec<&'static str>) -> Vec<&'static str> {
+pub(super) fn add_os_imports(
+    module: &IrModule,
+    kernel32: &mut Vec<&'static str>,
+) -> Vec<&'static str> {
     let mut need = |used: bool, names: &[&'static str]| {
         if used {
             for &name in names {
@@ -68,13 +71,21 @@ pub(super) fn add_os_imports(module: &IrModule, kernel32: &mut Vec<&'static str>
         uses(IntrinsicKind::FsOpen),
         &["CreateFileA", "CloseHandle", "GetLastError"],
     );
-    need(module.uses_any_intrinsic(&FS_KINDS), &["GetStdHandle", "GetLastError"]);
+    need(
+        module.uses_any_intrinsic(&FS_KINDS),
+        &["GetStdHandle", "GetLastError"],
+    );
     need(uses(IntrinsicKind::FsRead), &["ReadFile"]);
     need(uses(IntrinsicKind::FsWrite), &["WriteFile"]);
     need(uses(IntrinsicKind::FsClose), &["CloseHandle"]);
     need(
         uses(IntrinsicKind::ThreadSpawn),
-        &["VirtualAlloc", "VirtualFree", "CreateThread", "GetLastError"],
+        &[
+            "VirtualAlloc",
+            "VirtualFree",
+            "CreateThread",
+            "GetLastError",
+        ],
     );
     need(
         uses(IntrinsicKind::ThreadJoin),
@@ -202,9 +213,8 @@ impl CodegenPe64 {
                     IntrinsicKind::OsEnvLen | IntrinsicKind::OsEnv => (CallTarget::Env, 2),
                     other => {
                         return Err(format!(
-                            "codegen (pe64): intrinsic {:?} is not supported on Windows PE32+ target",
-                            other
-                        ))
+                            "codegen (pe64): intrinsic {other:?} is not supported on Windows PE32+ target"
+                        ));
                     }
                 };
                 expect_args(kind, args, arity)?;
@@ -492,7 +502,12 @@ impl CodegenPe64 {
         self.bind(fits);
     }
 
-    fn emit_runtime_fs_transfer(&mut self, target: CallTarget, symbol: &'static str, is_read: bool) {
+    fn emit_runtime_fs_transfer(
+        &mut self,
+        target: CallTarget,
+        symbol: &'static str,
+        is_read: bool,
+    ) {
         let frame = self.emit_enter(target, 48, &[RBX, RSI, RDI]);
         self.emit_mov_reg_reg(RSI, RDX);
         self.emit_mov_reg_reg(RBX, R8);
@@ -565,7 +580,9 @@ impl CodegenPe64 {
         let retry = self.code.len();
         self.emit(&[0x8b, 0x03, 0x83, 0xf8, 0x02]);
         let ready = self.emit_jz_placeholder();
-        self.emit(&[0x31, 0xc0, 0xb9, 0x01, 0x00, 0x00, 0x00, 0xf0, 0x0f, 0xb1, 0x0b]);
+        self.emit(&[
+            0x31, 0xc0, 0xb9, 0x01, 0x00, 0x00, 0x00, 0xf0, 0x0f, 0xb1, 0x0b,
+        ]);
         let contended = self.emit_jnz_placeholder();
         self.emit_mov_reg_imm64(RCX, 0x0202);
         self.emit_lea_disp(RDX, RSP, 0x20);
@@ -930,7 +947,9 @@ impl CodegenPe64 {
         self.bind(not_cached);
         self.emit_lea_bss(RCX, head);
         let publish = self.code.len();
-        self.emit(&[0x48, 0x8b, 0x01, 0x49, 0x89, 0x04, 0x24, 0xf0, 0x4c, 0x0f, 0xb1, 0x21]);
+        self.emit(&[
+            0x48, 0x8b, 0x01, 0x49, 0x89, 0x04, 0x24, 0xf0, 0x4c, 0x0f, 0xb1, 0x21,
+        ]);
         let raced = self.emit_jnz_placeholder();
         self.jump_to(raced, publish);
         self.emit_mov_reg_reg(RAX, R12);

@@ -1,7 +1,7 @@
 use crate::Verifier;
+use word_hash::ProofCache;
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
-use word_hash::ProofCache;
 
 fn verify_src(src: &str) -> Vec<crate::Diagnostic> {
     let tokens = tokenize(src).expect("tokenize");
@@ -12,12 +12,19 @@ fn verify_src(src: &str) -> Vec<crate::Diagnostic> {
         .unwrap_or_else(|e| panic!("mono/surface failed: {e}\n{src}"));
     let dir = std::env::temp_dir().join(format!("word_m2_verify_{}", std::process::id()));
     let mut cache = ProofCache::load(&dir.to_string_lossy());
-    Verifier::new(&mono).verify_program(&mut cache, false).diagnostics
+    Verifier::new(&mono)
+        .verify_program(&mut cache, false)
+        .diagnostics
 }
 
 fn assert_ok(src: &str) {
     let diags = verify_src(src);
-    assert!(diags.is_empty(), "expected proof OK, got:\n{:#?}\nsource:\n{}", diags, src);
+    assert!(
+        diags.is_empty(),
+        "expected proof OK, got:\n{:#?}\nsource:\n{}",
+        diags,
+        src
+    );
 }
 
 fn assert_rejects(src: &str, code: &str) {
@@ -294,7 +301,9 @@ fn verify_modular_src(src: &str) -> Vec<crate::Diagnostic> {
     if !mod_rep.diagnostics.is_empty() {
         return mod_rep.diagnostics;
     }
-    Verifier::new(&prog).verify_program(&mut cache, false).diagnostics
+    Verifier::new(&prog)
+        .verify_program(&mut cache, false)
+        .diagnostics
 }
 
 #[test]
@@ -418,7 +427,11 @@ fn m2b_modular_generic_verification_proves_once_without_instantiation() {
         }
         "#,
     );
-    assert!(ok_diags.is_empty(), "expected modular proof OK, got:\n{:#?}", ok_diags);
+    assert!(
+        ok_diags.is_empty(),
+        "expected modular proof OK, got:\n{:#?}",
+        ok_diags
+    );
 
     let bad_post = verify_modular_src(
         r#"
@@ -666,7 +679,9 @@ fn m2b_audit_liskov_inout_old_undecidable_refinements_and_generic_impl() {
         "#,
     );
     assert!(
-        generic_impl_diags.iter().any(|d| d.code == "E_IFACE_LISKOV_ENS"),
+        generic_impl_diags
+            .iter()
+            .any(|d| d.code == "E_IFACE_LISKOV_ENS"),
         "expected E_IFACE_LISKOV_ENS on generic impl, got:\n{:#?}",
         generic_impl_diags
     );
@@ -674,11 +689,13 @@ fn m2b_audit_liskov_inout_old_undecidable_refinements_and_generic_impl() {
 
 #[test]
 fn m2b_audit_iface_forgery_and_type_param_ownership() {
-    let parse_err = Parser::new(
-        tokenize("fn forge() -> i64 { ret __iface::Ord::cmp(1, 2); }").unwrap(),
-    )
-    .parse_program();
-    assert!(parse_err.is_err(), "user code must not parse __iface identifiers");
+    let parse_err =
+        Parser::new(tokenize("fn forge() -> i64 { ret __iface::Ord::cmp(1, 2); }").unwrap())
+            .parse_program();
+    assert!(
+        parse_err.is_err(),
+        "user code must not parse __iface identifiers"
+    );
 
     let call_double_move = verify_modular_src(
         r#"
@@ -693,7 +710,9 @@ fn m2b_audit_iface_forgery_and_type_param_ownership() {
         "#,
     );
     assert!(
-        call_double_move.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+        call_double_move
+            .iter()
+            .any(|d| d.code == "E_USE_AFTER_MOVE"),
         "expected E_USE_AFTER_MOVE on generic arg move, got:\n{:#?}",
         call_double_move
     );
@@ -709,7 +728,9 @@ fn m2b_audit_iface_forgery_and_type_param_ownership() {
         "#,
     );
     assert!(
-        slice_partial_move.iter().any(|d| d.code == "E_PARTIAL_MOVE"),
+        slice_partial_move
+            .iter()
+            .any(|d| d.code == "E_PARTIAL_MOVE"),
         "expected E_PARTIAL_MOVE on moving non-Copy T out of Slice<T>, got:\n{:#?}",
         slice_partial_move
     );
@@ -724,7 +745,9 @@ fn m2b_audit_iface_forgery_and_type_param_ownership() {
         "#,
     );
     assert!(
-        array_double_move.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+        array_double_move
+            .iter()
+            .any(|d| d.code == "E_USE_AFTER_MOVE"),
         "expected E_USE_AFTER_MOVE on moving [T; 2] twice, got:\n{:#?}",
         array_double_move
     );
@@ -777,10 +800,16 @@ fn m2b_audit_model_cycle_opaque_contracts_and_empty_unit_unsat() {
     for f in &mut app.functions {
         f.crate_name = "app".to_string();
     }
-    let mut cache = ProofCache::load(&std::env::temp_dir().join("word_m2b_while_op").to_string_lossy());
+    let mut cache = ProofCache::load(
+        &std::env::temp_dir()
+            .join("word_m2b_while_op")
+            .to_string_lossy(),
+    );
     let rep = Verifier::new(&app).verify_program(&mut cache, false);
     assert!(
-        rep.diagnostics.iter().any(|d| d.code == "E_OPAQUE_FIELD_IN_CONTRACT"),
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "E_OPAQUE_FIELD_IN_CONTRACT"),
         "expected E_OPAQUE_FIELD_IN_CONTRACT in while inv, got:\n{:#?}",
         rep.diagnostics
     );
@@ -803,9 +832,14 @@ fn m2b_audit_mono_iface_args_target_specialization_and_impl_bounds() {
             ret 0;
         }
     "#;
-    let p1 = Parser::new(tokenize(bad_iface_arg).unwrap()).parse_program().unwrap();
+    let p1 = Parser::new(tokenize(bad_iface_arg).unwrap())
+        .parse_program()
+        .unwrap();
     let e1 = word_mono::monomorphize_program(&p1).unwrap_err();
-    assert!(e1.contains("E_IFACE_NOT_IMPLEMENTED"), "expected E_IFACE_NOT_IMPLEMENTED, got: {e1}");
+    assert!(
+        e1.contains("E_IFACE_NOT_IMPLEMENTED"),
+        "expected E_IFACE_NOT_IMPLEMENTED, got: {e1}"
+    );
 
     let bad_target_spec = r#"
         pub iface Get {
@@ -821,9 +855,14 @@ fn m2b_audit_mono_iface_args_target_specialization_and_impl_bounds() {
             ret read_g(p);
         }
     "#;
-    let p2 = Parser::new(tokenize(bad_target_spec).unwrap()).parse_program().unwrap();
+    let p2 = Parser::new(tokenize(bad_target_spec).unwrap())
+        .parse_program()
+        .unwrap();
     let e2 = word_mono::monomorphize_program(&p2).unwrap_err();
-    assert!(e2.contains("E_IFACE_NOT_IMPLEMENTED"), "expected E_IFACE_NOT_IMPLEMENTED, got: {e2}");
+    assert!(
+        e2.contains("E_IFACE_NOT_IMPLEMENTED"),
+        "expected E_IFACE_NOT_IMPLEMENTED, got: {e2}"
+    );
 
     let bad_cond_bound = r#"
         pub iface Ord {
@@ -843,9 +882,14 @@ fn m2b_audit_mono_iface_args_target_specialization_and_impl_bounds() {
             ret use_tag(w);
         }
     "#;
-    let p3 = Parser::new(tokenize(bad_cond_bound).unwrap()).parse_program().unwrap();
+    let p3 = Parser::new(tokenize(bad_cond_bound).unwrap())
+        .parse_program()
+        .unwrap();
     let e3 = word_mono::monomorphize_program(&p3).unwrap_err();
-    assert!(e3.contains("E_IFACE_NOT_IMPLEMENTED"), "expected E_IFACE_NOT_IMPLEMENTED, got: {e3}");
+    assert!(
+        e3.contains("E_IFACE_NOT_IMPLEMENTED"),
+        "expected E_IFACE_NOT_IMPLEMENTED, got: {e3}"
+    );
 }
 
 #[test]
@@ -858,11 +902,13 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         "E_DUPLICATE_FN",
     );
 
-    let bad_mangle_ident = Parser::new(
-        tokenize("fn i64__i_G__m_g(view s: i64) -> i64 { ret 2; }").unwrap(),
-    )
-    .parse_program();
-    assert!(bad_mangle_ident.is_err(), "user fn must not use __i_/__m_ markers");
+    let bad_mangle_ident =
+        Parser::new(tokenize("fn i64__i_G__m_g(view s: i64) -> i64 { ret 2; }").unwrap())
+            .parse_program();
+    assert!(
+        bad_mangle_ident.is_err(),
+        "user fn must not use __i_/__m_ markers"
+    );
 
     assert_rejects(
         r#"
@@ -946,9 +992,14 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
             ret require_copy(o);
         }
     "#;
-    let p_nc = Parser::new(tokenize(non_copy_generic).unwrap()).parse_program().unwrap();
+    let p_nc = Parser::new(tokenize(non_copy_generic).unwrap())
+        .parse_program()
+        .unwrap();
     let e_nc = word_mono::monomorphize_program(&p_nc).unwrap_err();
-    assert!(e_nc.contains("E_IFACE_NOT_IMPLEMENTED"), "Owned<i64> must fail Copy bound: {e_nc}");
+    assert!(
+        e_nc.contains("E_IFACE_NOT_IMPLEMENTED"),
+        "Owned<i64> must fail Copy bound: {e_nc}"
+    );
 
     let repeat_diags = verify_modular_src(
         r#"
@@ -1116,11 +1167,12 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         "E_IFACE_DUPLICATE_IMPL",
     );
 
-    let struct_bound_err = Parser::new(
-        tokenize("struct Bad<T: Ord> { v: T }").unwrap(),
-    )
-    .parse_program();
-    assert!(struct_bound_err.is_err(), "struct type bounds must fail at parse time");
+    let struct_bound_err =
+        Parser::new(tokenize("struct Bad<T: Ord> { v: T }").unwrap()).parse_program();
+    assert!(
+        struct_bound_err.is_err(),
+        "struct type bounds must fail at parse time"
+    );
 
     assert_ok(
         r#"
@@ -1155,7 +1207,9 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         "#,
     );
     assert!(
-        generic_mut_liskov.iter().any(|d| d.code == "E_IFACE_LISKOV_ENS"),
+        generic_mut_liskov
+            .iter()
+            .any(|d| d.code == "E_IFACE_LISKOV_ENS"),
         "generic impl<T> inout Box<T> must havoc fields: {:#?}",
         generic_mut_liskov
     );
@@ -1208,14 +1262,19 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         "#,
     );
 
-    let bad_extern = Parser::new(
-        tokenize("extern \"C\" fn Foo__i_Bar__m_baz() -> i64;").unwrap(),
-    )
-    .parse_program();
-    assert!(bad_extern.is_err(), "extern C fn must not use reserved mangling markers");
+    let bad_extern = Parser::new(tokenize("extern \"C\" fn Foo__i_Bar__m_baz() -> i64;").unwrap())
+        .parse_program();
+    assert!(
+        bad_extern.is_err(),
+        "extern C fn must not use reserved mangling markers"
+    );
 
-    let bad_a_marker = Parser::new(tokenize("struct Box__a_3ti64 { x: i64 }").unwrap()).parse_program();
-    assert!(bad_a_marker.is_err(), "struct must not use __a_ reserved marker");
+    let bad_a_marker =
+        Parser::new(tokenize("struct Box__a_3ti64 { x: i64 }").unwrap()).parse_program();
+    assert!(
+        bad_a_marker.is_err(),
+        "struct must not use __a_ reserved marker"
+    );
 
     assert_ok(
         r#"
@@ -1273,8 +1332,11 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         "#,
     );
 
-    let reserved = tokenize("fn f() -> i64 { let __eval_0: i64 = 40; ret __eval_0; }").expect("tokenize");
-    let err = Parser::new(reserved).parse_program().expect_err("reserved name");
+    let reserved =
+        tokenize("fn f() -> i64 { let __eval_0: i64 = 40; ret __eval_0; }").expect("tokenize");
+    let err = Parser::new(reserved)
+        .parse_program()
+        .expect_err("reserved name");
     assert!(err.to_string().contains("E_RESERVED_IDENT"), "{err}");
 
     let nested_generic_liskov = verify_modular_src(
@@ -1298,7 +1360,9 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         "#,
     );
     assert!(
-        nested_generic_liskov.iter().any(|d| d.code == "E_IFACE_LISKOV_ENS"),
+        nested_generic_liskov
+            .iter()
+            .any(|d| d.code == "E_IFACE_LISKOV_ENS"),
         "nested generic Outer<T>.inner.count must be havoced in Liskov: {:#?}",
         nested_generic_liskov
     );
@@ -1315,7 +1379,9 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         "#,
     );
     assert!(
-        producer_ret_own.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+        producer_ret_own
+            .iter()
+            .any(|d| d.code == "E_USE_AFTER_MOVE"),
         "Producer<U>::make() return type must substitute T->U: {:#?}",
         producer_ret_own
     );
@@ -1327,9 +1393,14 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         impl G<i32> for S { fn g(view self, a: i32) -> i64 ens ret == 2 { ret 2; } }
         fn main() -> i64 { let s = S { x: 1 }; ret s.g(3); }
     "#;
-    let mut p_ambig = Parser::new(tokenize(ambig_src).unwrap()).parse_program_raw().unwrap();
+    let mut p_ambig = Parser::new(tokenize(ambig_src).unwrap())
+        .parse_program_raw()
+        .unwrap();
     let ambig_err = word_surface::resolve_surface(&mut p_ambig).unwrap_err();
-    assert!(ambig_err.contains("ambiguous method"), "expected ambiguous method error, got: {ambig_err}");
+    assert!(
+        ambig_err.contains("ambiguous method"),
+        "expected ambiguous method error, got: {ambig_err}"
+    );
 
     assert_rejects(
         r#"
@@ -1454,7 +1525,9 @@ fn test_m2b_gate_v4_regressions() {
         "#,
     );
     assert!(
-        concrete_generic_havoc.iter().any(|d| d.code == "E_POSTCOND_FAIL"),
+        concrete_generic_havoc
+            .iter()
+            .any(|d| d.code == "E_POSTCOND_FAIL"),
         "Concrete.inner<i64>.count must be havoced across call: {:#?}",
         concrete_generic_havoc
     );
@@ -1584,7 +1657,8 @@ fn test_m2b_gate_v4_regressions() {
         "#,
     );
 
-    let bad_g = Parser::new(tokenize("struct Box__g_3ti64 { x: i64 }").unwrap()).parse_program_raw();
+    let bad_g =
+        Parser::new(tokenize("struct Box__g_3ti64 { x: i64 }").unwrap()).parse_program_raw();
     assert!(bad_g.is_err(), "reserved __g_ identifier must be rejected");
 }
 
@@ -1801,8 +1875,14 @@ fn test_m2b_gate_v5_regressions() {
         }
     "#;
     assert_ok(run_mut_src);
-    let parsed_run = Parser::new(tokenize(run_mut_src).unwrap()).parse_program().unwrap();
-    let run_fn = parsed_run.functions.iter().find(|f| f.name == "run").unwrap();
+    let parsed_run = Parser::new(tokenize(run_mut_src).unwrap())
+        .parse_program()
+        .unwrap();
+    let run_fn = parsed_run
+        .functions
+        .iter()
+        .find(|f| f.name == "run")
+        .unwrap();
     let has_eval_hoist = run_fn.body.iter().any(|s| {
         matches!(&s.kind, word_ast::ast::StmtKind::Let { name, .. } if name.starts_with("__eval_"))
     });
@@ -1851,9 +1931,14 @@ fn test_m2b_gate_v5_regressions() {
         pub iface B { fn m(view self) -> i64 ens ret == 2; }
         pub fn g<U: A + B>(view u: U) -> i64 { ret u.m(); }
     "#;
-    let mut p_ab = Parser::new(tokenize(ambig_bound).unwrap()).parse_program_raw().unwrap();
+    let mut p_ab = Parser::new(tokenize(ambig_bound).unwrap())
+        .parse_program_raw()
+        .unwrap();
     let ab_err = word_surface::resolve_surface(&mut p_ab).unwrap_err();
-    assert!(ab_err.contains("ambiguous method"), "expected ambiguous bound method error, got: {ab_err}");
+    assert!(
+        ab_err.contains("ambiguous method"),
+        "expected ambiguous bound method error, got: {ab_err}"
+    );
 }
 
 #[test]
@@ -2172,8 +2257,14 @@ fn test_m2b_gate_v6_regressions() {
             ret p.add(if true { p.set() } else { 3 });
         }
     "#;
-    let parsed_copy = Parser::new(tokenize(copy_order_src).unwrap()).parse_program().unwrap();
-    let run_fn = parsed_copy.functions.iter().find(|f| f.name == "run").unwrap();
+    let parsed_copy = Parser::new(tokenize(copy_order_src).unwrap())
+        .parse_program()
+        .unwrap();
+    let run_fn = parsed_copy
+        .functions
+        .iter()
+        .find(|f| f.name == "run")
+        .unwrap();
     let has_eval_hoist = run_fn.body.iter().any(|s| {
         matches!(&s.kind, word_ast::ast::StmtKind::Let { name, .. } if name.starts_with("__eval_"))
     });
@@ -2347,7 +2438,11 @@ fn test_gate_v8_verify_alias_uaf_ens_and_binop_regressions() {
         }
         "#,
     );
-    assert!(d1_ok.is_empty(), "inclusive loop with inv + break inside if must verify: {:#?}", d1_ok);
+    assert!(
+        d1_ok.is_empty(),
+        "inclusive loop with inv + break inside if must verify: {:#?}",
+        d1_ok
+    );
 
     let mut sum = String::from("fn big() -> i64 { ret 1");
     for _ in 0..80 {
@@ -2355,5 +2450,9 @@ fn test_gate_v8_verify_alias_uaf_ens_and_binop_regressions() {
     }
     sum.push_str("; }");
     let big_ok = verify_src(&sum);
-    assert!(big_ok.is_empty(), "80-term left-associative sum must verify without stack overflow: {:#?}", big_ok);
+    assert!(
+        big_ok.is_empty(),
+        "80-term left-associative sum must verify without stack overflow: {:#?}",
+        big_ok
+    );
 }

@@ -1,12 +1,12 @@
-use crate::smt_bridge::Obligation;
-use std::collections::HashMap;
-use word_ast::ast::*;
-use word_smt::{Formula, LinExpr};
-use std::rc::Rc;
 use crate::borrow;
 use crate::cap::fn_canonical_key;
+use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
 use crate::Verifier;
+use std::collections::HashMap;
+use std::rc::Rc;
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
 
 impl<'a> Verifier<'a> {
     pub(crate) fn verify_fn(&mut self, f: &FnDecl) -> (usize, usize, usize) {
@@ -51,9 +51,12 @@ impl<'a> Verifier<'a> {
                     st.bind_ssa(len_key.clone(), len_key.clone());
                     st.slice_len_keys.insert(len_key.clone());
                     if f.is_extern_c {
-                        st.path_conds.push(Formula::ge(LinExpr::var(&len_key), LinExpr::constant(0)));
                         st.path_conds
-                            .push(Formula::le(LinExpr::var(&len_key), LinExpr::constant(i64::MAX as i128)));
+                            .push(Formula::ge(LinExpr::var(&len_key), LinExpr::constant(0)));
+                        st.path_conds.push(Formula::le(
+                            LinExpr::var(&len_key),
+                            LinExpr::constant(i64::MAX as i128),
+                        ));
                     } else {
                         st.assume_slice_len_range(&len_key);
                     }
@@ -64,7 +67,11 @@ impl<'a> Verifier<'a> {
                     if is_builtin_os_result_enum(ename) {
                         st.linear_state.insert(
                             p.name.clone(),
-                            (ename.clone(), p.ownership, ResourceStatus::Live("Pending".to_string())),
+                            (
+                                ename.clone(),
+                                p.ownership,
+                                ResourceStatus::Live("Pending".to_string()),
+                            ),
                         );
                     }
                 }
@@ -98,7 +105,11 @@ impl<'a> Verifier<'a> {
                     }
                     st.linear_state.insert(
                         p.name.clone(),
-                        (name.clone(), p.ownership, ResourceStatus::Live(state.clone())),
+                        (
+                            name.clone(),
+                            p.ownership,
+                            ResourceStatus::Live(state.clone()),
+                        ),
                     );
                 }
                 _ => {}
@@ -115,8 +126,8 @@ impl<'a> Verifier<'a> {
         }
 
         let empty_subst = HashMap::new();
-        let has_entry_contracts = !f.requires.is_empty()
-            || f.params.iter().any(|p| p.refinement.is_some());
+        let has_entry_contracts =
+            !f.requires.is_empty() || f.params.iter().any(|p| p.refinement.is_some());
         for p in &f.params {
             if let Some(ref r) = p.refinement {
                 let p_ty = st.var_types.get(&p.name).cloned();
@@ -157,7 +168,11 @@ impl<'a> Verifier<'a> {
             );
         }
 
-        self.entry_ssa = st.ssa_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.entry_ssa = st
+            .ssa_map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         self.check_old_uses(f, &st);
 
         // Recursion termination setup (direct & mutual recursion via SCC):
@@ -209,15 +224,29 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_MISSING_RETURN",
                     &f.span,
-                    format!("function '{}' can exit without returning {}", f.name, fn_ret_ty.display()),
+                    format!(
+                        "function '{}' can exit without returning {}",
+                        f.name,
+                        fn_ret_ty.display()
+                    ),
                     None,
                     "add an explicit `ret <expr>` along every control-flow path".to_string(),
                 );
             } else {
                 self.check_no_leaks(f, &st, None, &f.span);
                 if !f.ensures.is_empty() || f.ret_refinement.is_some() {
-                    let unit = Expr { kind: ExprKind::Unit, span: f.span };
-                    self.check_postconditions(f, &mut st, &fn_ret_ty, &ExprInfo::with_ty(Type::Unit), &unit, &f.span);
+                    let unit = Expr {
+                        kind: ExprKind::Unit,
+                        span: f.span,
+                    };
+                    self.check_postconditions(
+                        f,
+                        &mut st,
+                        &fn_ret_ty,
+                        &ExprInfo::with_ty(Type::Unit),
+                        &unit,
+                        &f.span,
+                    );
                 }
             }
         }
@@ -237,23 +266,31 @@ impl<'a> Verifier<'a> {
             f,
             "E_CONTRACT_UNDECIDABLE",
             &e.span,
-            format!("contract expression `{}` is outside decidable QF_LIA fragment", e.to_source()),
+            format!(
+                "contract expression `{}` is outside decidable QF_LIA fragment",
+                e.to_source()
+            ),
             Some(e.to_source()),
             "express contract using linear arithmetic, comparisons, and boolean logic".to_string(),
         );
     }
 
     pub(crate) fn push_undecidable_once(&mut self, f: &FnDecl, e: &Expr) {
-        let reported = self
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "E_CONTRACT_UNDECIDABLE" && d.function == f.name && d.span == e.span);
+        let reported = self.diagnostics.iter().any(|d| {
+            d.code == "E_CONTRACT_UNDECIDABLE" && d.function == f.name && d.span == e.span
+        });
         if !reported {
             self.push_undecidable(f, e);
         }
     }
 
-    pub(crate) fn verify_block(&mut self, f: &FnDecl, stmts: &[Stmt], st: &mut VerifyState, fn_ret_ty: &Type) -> bool {
+    pub(crate) fn verify_block(
+        &mut self,
+        f: &FnDecl,
+        stmts: &[Stmt],
+        st: &mut VerifyState,
+        fn_ret_ty: &Type,
+    ) -> bool {
         for stmt in stmts {
             if self.verify_stmt(f, stmt, st, fn_ret_ty) {
                 return true;
@@ -280,7 +317,13 @@ impl<'a> Verifier<'a> {
         (expected.is_integer() && actual.is_integer()) || (expected.is_float() && actual.is_float())
     }
 
-    pub(crate) fn verify_stmt(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState, fn_ret_ty: &Type) -> bool {
+    pub(crate) fn verify_stmt(
+        &mut self,
+        f: &FnDecl,
+        stmt: &Stmt,
+        st: &mut VerifyState,
+        fn_ret_ty: &Type,
+    ) -> bool {
         match &stmt.kind {
             StmtKind::Let {
                 name,
@@ -315,7 +358,9 @@ impl<'a> Verifier<'a> {
                 if let Some((invs, pre_loop_roots)) = st.active_loop_invs.last().cloned() {
                     let mut loop_scope_st = st.scoped_for_contract(&pre_loop_roots);
                     for inv in &invs {
-                        if let Some(inv_form) = self.contract_formula_in(inv, st, &mut loop_scope_st, &HashMap::new()) {
+                        if let Some(inv_form) =
+                            self.contract_formula_in(inv, st, &mut loop_scope_st, &HashMap::new())
+                        {
                             self.check_obligation(
                                 f,
                                 st,
@@ -356,8 +401,12 @@ impl<'a> Verifier<'a> {
                                 ty.display(),
                                 e.to_source()
                             ),
-                            Some(format!("linear value `{}` consumed or matched", ty.display())),
-                            "bind with `let` or `match` the Result enum and close the handle".to_string(),
+                            Some(format!(
+                                "linear value `{}` consumed or matched",
+                                ty.display()
+                            )),
+                            "bind with `let` or `match` the Result enum and close the handle"
+                                .to_string(),
                         );
                     }
                 }
@@ -406,7 +455,11 @@ impl<'a> Verifier<'a> {
         }
 
         let returned_var = if let ExprKind::Var(v) = &expr.kind {
-            if let Type::Resource { name: exp_r, state: exp_s } = fn_ret_ty {
+            if let Type::Resource {
+                name: exp_r,
+                state: exp_s,
+            } = fn_ret_ty
+            {
                 if let Some((rname, own, status)) = st.linear_state.get(v).cloned() {
                     if own == Ownership::View {
                         self.emit_fn_diag(
@@ -439,7 +492,10 @@ impl<'a> Verifier<'a> {
                                 f,
                                 "E_USE_AFTER_CONSUME",
                                 &stmt.span,
-                                format!("cannot return resource '{}' already consumed at line {}", v, line),
+                                format!(
+                                    "cannot return resource '{}' already consumed at line {}",
+                                    v, line
+                                ),
                                 Some(format!("{} live", v)),
                                 format!("do not consume '{}' before returning it", v),
                             );
@@ -464,7 +520,10 @@ impl<'a> Verifier<'a> {
                             f,
                             "E_USE_AFTER_CONSUME",
                             &stmt.span,
-                            format!("cannot return linear result '{}' already consumed at line {}", v, line),
+                            format!(
+                                "cannot return linear result '{}' already consumed at line {}",
+                                v, line
+                            ),
                             Some(format!("{} live", v)),
                             format!("do not consume '{}' before returning it", v),
                         );
@@ -504,7 +563,10 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_USE_AFTER_CONSUME",
                     &stmt.span,
-                    format!("use-after-consume: resource '{}' was already consumed at line {}", var, line),
+                    format!(
+                        "use-after-consume: resource '{}' was already consumed at line {}",
+                        var, line
+                    ),
                     Some(format!("{} live", var)),
                     format!("remove transition on consumed resource '{}'", var),
                 );
@@ -552,7 +614,10 @@ impl<'a> Verifier<'a> {
             return false;
         };
         if let Some((rname, own, status)) = st.linear_state.get(var).cloned() {
-            if is_builtin_os_resource(&rname) || is_builtin_os_result_enum(&rname) || rname == crate::thread::THREAD {
+            if is_builtin_os_resource(&rname)
+                || is_builtin_os_result_enum(&rname)
+                || rname == crate::thread::THREAD
+            {
                 self.emit_fn_diag(
                     f,
                     "E_HANDLE_RAW_CONSUME",
@@ -578,7 +643,10 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_DOUBLE_CONSUME",
                     &stmt.span,
-                    format!("double-free/double-consume: resource '{}' already consumed at line {}", var, line),
+                    format!(
+                        "double-free/double-consume: resource '{}' already consumed at line {}",
+                        var, line
+                    ),
                     Some(format!("{} consumed exactly once", var)),
                     format!("remove duplicate `consume {}`", var),
                 );

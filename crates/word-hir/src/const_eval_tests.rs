@@ -29,7 +29,10 @@ fn table(body: &str) -> ConstTable {
 }
 
 fn fold(ty: &str, expr: &str) -> Option<ConstVal> {
-    table(&format!("const X: {ty} = {expr};\n")).values.get("X").copied()
+    table(&format!("const X: {ty} = {expr};\n"))
+        .values
+        .get("X")
+        .copied()
 }
 
 fn float(v: f64) -> Option<ConstVal> {
@@ -106,7 +109,8 @@ fn every_nested_operator_pair_folds_in_f32() {
                 panic!("{src} did not fold");
             };
             let got = f64::from_bits(*bits);
-            let same = got.to_bits() == f64::from(want).to_bits() || (got.is_nan() && want.is_nan());
+            let same =
+                got.to_bits() == f64::from(want).to_bits() || (got.is_nan() && want.is_nan());
             assert!(same, "{src}: {got} != {want}");
         }
     }
@@ -119,7 +123,10 @@ fn integer_casts_see_the_f32_value() {
     assert_eq!(fold("i64", "((0.7 as f32) * 10.0) as i64"), int(7));
     assert_eq!(fold("u8", "(A * B) as u8"), int(7));
     assert_eq!(fold("i64", "(W * 10.0) as i64"), int((W * 10.0) as i64));
-    assert_eq!(fold("i64", "((A as f64) * 10.0) as i64"), int((f64::from(A) * 10.0) as i64));
+    assert_eq!(
+        fold("i64", "((A as f64) * 10.0) as i64"),
+        int((f64::from(A) * 10.0) as i64)
+    );
     assert_eq!(fold("i64", "(E + 1.0) as i64"), int((E + 1.0) as i64));
 }
 
@@ -127,7 +134,10 @@ fn integer_casts_see_the_f32_value() {
 fn integer_to_f32_casts_round_once() {
     let n = (1i64 << 60) + (1 << 36) + 1;
     assert_ne!(f64::from(n as f32), f64::from((n as f64) as f32));
-    assert_eq!(fold("f32", &format!("{n} as f32")), float(f64::from(n as f32)));
+    assert_eq!(
+        fold("f32", &format!("{n} as f32")),
+        float(f64::from(n as f32))
+    );
 }
 
 #[test]
@@ -151,10 +161,19 @@ fn comparisons_adapt_literals_to_the_typed_operand() {
 fn literal_only_expressions_fold_in_f64_and_convert_once() {
     let once = (16777216.0f64 + 1.0 + 1.0e-8) as f32;
     assert_ne!(once, 16777216.0f32 + 1.0 + 1.0e-8);
-    assert_eq!(fold("f32", "16777216.0 + 1.0 + 0.00000001"), float(f64::from(once)));
-    assert_eq!(fold("f32", "(16777216.0 + 1.0 + 0.00000001) as f32"), float(f64::from(once)));
+    assert_eq!(
+        fold("f32", "16777216.0 + 1.0 + 0.00000001"),
+        float(f64::from(once))
+    );
+    assert_eq!(
+        fold("f32", "(16777216.0 + 1.0 + 0.00000001) as f32"),
+        float(f64::from(once))
+    );
     assert_eq!(fold("f64", "0.1 + 0.2"), float(0.1 + 0.2));
-    assert_eq!(fold("i64", "(0.7 * 10.0) as i64"), int((0.7f64 * 10.0) as i64));
+    assert_eq!(
+        fold("i64", "(0.7 * 10.0) as i64"),
+        int((0.7f64 * 10.0) as i64)
+    );
 }
 
 #[test]
@@ -167,7 +186,10 @@ fn chains_and_aliases_of_f32_constants_stay_f32() {
          const T: Real = Q + C;\n",
     );
     assert_eq!(folded.get_i64("", "N"), Some(7));
-    assert_eq!(folded.values.get("S").copied(), float(f64::from((A + C) / D)));
+    assert_eq!(
+        folded.values.get("S").copied(),
+        float(f64::from((A + C) / D))
+    );
 }
 
 #[test]
@@ -183,6 +205,12 @@ fn array_lengths_use_the_f32_value_in_every_crate() {
     let defs = DefTable::default();
     let named = Type::NamedArray(Box::new(Type::I64), "N".to_string());
     let expected = HirTy::Array(Box::new(HirTy::I64), 7);
-    assert_eq!(HirTy::from_ast(&named, "geo", &defs, &folded), Ok(expected.clone()));
-    assert_eq!(HirTy::from_ast(&parsed, "geo", &defs, &folded), Ok(expected));
+    assert_eq!(
+        HirTy::from_ast(&named, "geo", &defs, &folded),
+        Ok(expected.clone())
+    );
+    assert_eq!(
+        HirTy::from_ast(&parsed, "geo", &defs, &folded),
+        Ok(expected)
+    );
 }

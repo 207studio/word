@@ -12,12 +12,17 @@ fn verify(src: &str) -> Vec<Diagnostic> {
     let tokens = tokenize(src).expect("tokenize");
     let prog = Parser::new(tokens).parse_program().expect("parse");
     let mut cache = ProofCache::load("/tmp/word_witness_unused_cache");
-    Verifier::new(&prog).verify_program(&mut cache, false).diagnostics
+    Verifier::new(&prog)
+        .verify_program(&mut cache, false)
+        .diagnostics
 }
 
 fn assert_unconfirmed(src: &str, code: &str) {
     let diags = verify(src);
-    assert!(diags.iter().any(|d| d.code == code), "expected {code}: {diags:?}");
+    assert!(
+        diags.iter().any(|d| d.code == code),
+        "expected {code}: {diags:?}"
+    );
     for d in &diags {
         assert_eq!(d.cause, DiagCause::UnconfirmedCounterexample, "{d:?}");
         assert_eq!(d.counterexample, None, "{d:?}");
@@ -26,7 +31,10 @@ fn assert_unconfirmed(src: &str, code: &str) {
 
 fn assert_real(src: &str, code: &str, falsifies: impl Fn(&Witness) -> bool) {
     let diags = verify(src);
-    let d = diags.iter().find(|d| d.code == code).unwrap_or_else(|| panic!("expected {code}: {diags:?}"));
+    let d = diags
+        .iter()
+        .find(|d| d.code == code)
+        .unwrap_or_else(|| panic!("expected {code}: {diags:?}"));
     assert_eq!(d.cause, DiagCause::RealCounterexample, "{d:?}");
     let witness = d.counterexample.as_ref().expect("counterexample");
     assert!(falsifies(witness), "witness does not falsify: {witness:?}");
@@ -48,9 +56,18 @@ fn square_is_never_reported_with_an_impossible_model() {
     assert_eq!(diags[0].cause, DiagCause::UnconfirmedCounterexample);
     assert_eq!(diags[0].counterexample, None);
     let json = diags[0].to_json();
-    assert!(json.contains("\"cause\": \"unconfirmed_counterexample\""), "{json}");
+    assert!(
+        json.contains("\"cause\": \"unconfirmed_counterexample\""),
+        "{json}"
+    );
     assert!(json.contains("\"counterexample\": null"), "{json}");
-    assert!(diags[0].message.contains("could not be confirmed as a violation"), "{}", diags[0].message);
+    assert!(
+        diags[0]
+            .message
+            .contains("could not be confirmed as a violation"),
+        "{}",
+        diags[0].message
+    );
 }
 
 #[test]
@@ -161,7 +178,11 @@ fn genuine_linear_bugs_keep_falsifying_witnesses() {
         "E_DIV_BY_ZERO",
         |w| w["d"] == 0,
     );
-    assert_real("fn bad_inc(x: i64) -> i64 { ret x + 1; }", "E_INT_OVERFLOW", |w| w["x"] == i64::MAX as i128);
+    assert_real(
+        "fn bad_inc(x: i64) -> i64 { ret x + 1; }",
+        "E_INT_OVERFLOW",
+        |w| w["x"] == i64::MAX as i128,
+    );
 }
 
 #[test]
@@ -247,26 +268,189 @@ fn merged_branches_and_matches_are_confirmed() {
     );
 }
 
-#[test]
-fn callee_results_effects_and_elements_are_legitimate_witnesses() {
-    assert_real(
-        r#"
-        fn pick() -> i64
-            ens ret >= 0
-        {
-            ret 1;
-        }
+fn assert_contract(src: &str, code: &str, falsifies: impl Fn(&Witness) -> bool) {
+    let diags = verify(src);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    let d = &diags[0];
+    assert_eq!(d.code, code, "{d:?}");
+    assert_eq!(d.cause, DiagCause::ContractCounterexample, "{d:?}");
+    assert_eq!(d.cause.as_str(), "contract_counterexample");
+    assert!(
+        falsifies(d.counterexample.as_ref().expect("counterexample")),
+        "{d:?}"
+    );
+}
 
-        fn needs_positive() -> i64
-            ens ret > 0
-        {
-            let r: i64 = pick();
-            ret r;
-        }
-    "#,
+#[test]
+fn weak_postcondition_permits_a_contract_witness() {
+    assert_contract(
+        "fn pick() -> i64 ens ret >= 0 { ret 1; }
+         fn needs_positive() -> i64 ens ret > 0 { let r: i64 = pick(); ret r; }",
         "E_POSTCOND_FAIL",
         |w| w["r"] == 0,
     );
+    assert_contract(
+        "fn pick() -> i64 ens ret >= 0 { ret 1; }
+         fn direct() -> i64 ens ret > 0 { ret pick(); }",
+        "E_POSTCOND_FAIL",
+        |w| w.values().any(|v| *v == 0),
+    );
+}
+
+#[test]
+fn unrelated_calls_and_temporary_lookalikes_leave_real_witnesses() {
+    assert_real(
+        "fn pick(x: i64) -> i64 ens ret >= x { ret x; }
+         fn bad(ret_pick: i64) -> i64 ens ret >= 0 {
+             let ignored: i64 = pick(ret_pick);
+             let ret_other: i64 = ret_pick;
+             ret ret_other;
+         }",
+        "E_POSTCOND_FAIL",
+        |w| w["ret_pick"] < 0 && w["ret_other"] == w["ret_pick"],
+    );
+    assert_real(
+        "fn pick() -> i64 ens ret >= 0 { ret 1; }
+         fn bad(x: i64) -> i64 ens ret >= 0 { let r: i64 = pick(); r = x; ret r; }",
+        "E_POSTCOND_FAIL",
+        |w| w["x"] < 0 && w["r"] == w["x"],
+    );
+}
+
+#[test]
+fn long_alias_chains_do_not_turn_unrelated_calls_into_dependencies() {
+    let mut src = String::from(
+        "fn pick(x: i64) -> i64 ens ret >= x { ret x; }
+         fn bad(x: i64) -> i64 ens ret >= 0 { let ignored = pick(x); let y = x;",
+    );
+    for _ in 0..130 {
+        src.push_str(" y = y;");
+    }
+    src.push_str(" ret y; }");
+    assert_real(&src, "E_POSTCOND_FAIL", |w| w["x"] < 0);
+}
+
+#[test]
+fn contract_witnesses_follow_indices_fields_and_computations() {
+    assert_contract(
+        "fn index() -> i64 ens ret >= 0 && ret <= 4 { ret 1; }
+         fn read(a: [i64; 4]) -> i64 { let i: i64 = index(); ret a[i]; }",
+        "E_BOUNDS_UNPROVEN",
+        |w| w["i"] == 4,
+    );
+    assert_contract(
+        "struct Cell { val: i64 }
+         fn pick() -> Cell ens ret.val >= 0 { ret Cell { val: 1 }; }
+         fn bad() -> i64 ens ret > 0 { let c = pick(); let x: i64 = c.val; ret x; }",
+        "E_POSTCOND_FAIL",
+        |w| w["c.val"] == 0 && w["x"] == 0,
+    );
+    assert_contract(
+        "fn pick() -> i64 ens ret >= 0 && ret <= 4 { ret 1; }
+         fn positive(n: i64) req n > 0 {}
+         fn bad() { let x: i64 = pick(); let y: i64 = x * x; positive(y); }",
+        "E_PRECOND_FAIL",
+        |w| w["x"] == 0 && w["y"] == 0,
+    );
+}
+
+#[test]
+fn slice_lengths_and_interface_results_come_from_contracts() {
+    assert_contract(
+        r#"fn text() -> Slice<u8> { ret slice.from_str("a"); }
+           fn first() -> u8 { let s = text(); ret s[0]; }"#,
+        "E_SLICE_BOUNDS",
+        |w| w["s.len"] == 0,
+    );
+    assert_contract(
+        "pub iface Positive { fn read(view self) -> i64 ens ret > 0; }
+         impl Positive for i64 { fn read(view self) -> i64 ens ret >= 0 { ret 1; } }",
+        "E_IFACE_LISKOV_ENS",
+        |w| w["ret"] == 0,
+    );
+}
+
+#[test]
+fn control_dependencies_need_the_callee_result() {
+    assert_contract(
+        "fn pick() -> i64 ens ret >= 0 { ret 1; }
+         fn bad() -> i64 ens ret > 0 {
+             let x: i64 = pick();
+             if x > 0 { ret 1; }
+             ret 0;
+         }",
+        "E_POSTCOND_FAIL",
+        |w| w["x"] == 0,
+    );
+    assert_contract(
+        "fn pick() -> i64 ens ret >= 0 { ret 1; }
+         fn bad() -> i64 ens ret > 0 {
+             let x: i64 = pick();
+             let yes: bool = x > 0;
+             let y: i64 = 0;
+             if yes { y = 1; }
+             ret y;
+         }",
+        "E_POSTCOND_FAIL",
+        |w| w["x"] == 0 && w["y"] == 0,
+    );
+}
+
+#[test]
+fn nested_exits_retain_the_contract_of_a_branch_local() {
+    for control in [
+        "if x == 0 { let n = one(); if n == 1 { ret 1; } }",
+        "match x { 0 => { let n = one(); if n == 1 { ret 1; } }, _ => {} }",
+    ] {
+        let src = format!(
+            "fn one() -> i64 ens ret == 1 {{ ret 1; }}
+             fn test(x: i64) -> i64 ens ret == 1 {{
+                 {control}
+                 if x != 0 {{ ret 1; }}
+                 ret 0;
+             }}"
+        );
+        let strong = verify(&src);
+        assert!(strong.is_empty(), "{strong:?}");
+        let weak = src.replacen("ens ret == 1", "ens ret >= 0", 1);
+        assert_contract(&weak, "E_POSTCOND_FAIL", |w| w["x"] == 0);
+    }
+}
+
+#[test]
+fn match_distinguishes_control_from_incidental_facts() {
+    assert_contract(
+        "fn pick() -> i64 ens ret >= 0 { ret 1; }
+         fn bad() -> i64 ens ret > 0 {
+             let x: i64 = pick();
+             match x { 0 => {}, _ => { ret 1; } }
+             ret 0;
+         }",
+        "E_POSTCOND_FAIL",
+        |w| w["x"] == 0,
+    );
+    assert_real(
+        "fn pick() -> i64 ens ret >= 0 { ret 1; }
+         fn bad(x: i64) -> i64 ens ret > 0 {
+             let y = match x { 0 => { let ignored = pick(); x }, _ => 1 };
+             ret y;
+         }",
+        "E_POSTCOND_FAIL",
+        |w| w["x"] == 0,
+    );
+}
+
+#[test]
+fn opaque_computation_after_a_call_stays_unconfirmed() {
+    assert_unconfirmed(
+        "fn pick() -> i64 ens ret >= 0 { ret 1; }
+         fn bad(x: i64) -> i64 ens ret > 0 { ret min(x, pick()); }",
+        "E_POSTCOND_FAIL",
+    );
+}
+
+#[test]
+fn effects_and_elements_are_legitimate_witnesses() {
     assert_real(
         r#"
         fn now() -> i64
@@ -285,7 +469,11 @@ fn callee_results_effects_and_elements_are_legitimate_witnesses() {
         "E_POSTCOND_FAIL",
         |w| w["s.len"] > 0,
     );
-    assert_real(
+}
+
+#[test]
+fn callee_post_state_is_a_contract_witness() {
+    assert_contract(
         r#"
         struct Cell { val: i64 }
 
@@ -326,7 +514,10 @@ fn loop_model_that_satisfies_the_condition_is_dropped() {
         }
     "#;
     let diags = verify(src);
-    let d = diags.iter().find(|d| d.code == "E_DIV_BY_ZERO").unwrap_or_else(|| panic!("{diags:?}"));
+    let d = diags
+        .iter()
+        .find(|d| d.code == "E_DIV_BY_ZERO")
+        .unwrap_or_else(|| panic!("{diags:?}"));
     assert_eq!(d.cause, DiagCause::InsufficientInvariant, "{d:?}");
     assert_eq!(d.counterexample, None, "{d:?}");
 }

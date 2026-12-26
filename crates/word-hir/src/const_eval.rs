@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use word_ast::ast::{builtin_os_result_enums, BinOp, ConstDecl, Expr, ExprKind, Program, Type, UnOp};
+use word_ast::ast::{
+    builtin_os_result_enums, BinOp, ConstDecl, Expr, ExprKind, Program, Type, UnOp,
+};
 
 const MAX_EXPR_DEPTH: usize = 128;
 
@@ -163,7 +165,9 @@ fn collect_const_deps(expr: &Expr, out: &mut Vec<String>) {
                     stack.push(v);
                 }
             }
-            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
+            ExprKind::EnumVariant {
+                payload: Some(p), ..
+            } => stack.push(p),
             ExprKind::Call { args, .. } => {
                 for a in args {
                     stack.push(a);
@@ -185,7 +189,10 @@ pub fn eval_program_consts(program: &Program) -> ConstTable {
     }
     let mut enums: HashMap<String, HashMap<String, i64>> = HashMap::new();
     let mut enum_discs: HashMap<String, Vec<i64>> = HashMap::new();
-    for e in builtin_os_result_enums().into_iter().chain(program.enums.iter().cloned()) {
+    for e in builtin_os_result_enums()
+        .into_iter()
+        .chain(program.enums.iter().cloned())
+    {
         let mut vmap = HashMap::new();
         let mut discs = Vec::with_capacity(e.variants.len());
         for v in &e.variants {
@@ -280,7 +287,8 @@ fn const_key(crate_name: &str, name: &str) -> String {
 
 fn const_fits(n: i128, ty: &Type) -> bool {
     if ty.is_integer() {
-        ty.int_bounds().is_some_and(|(lo, hi)| (lo..=hi).contains(&n))
+        ty.int_bounds()
+            .is_some_and(|(lo, hi)| (lo..=hi).contains(&n))
     } else {
         (i64::MIN as i128..=i64::MAX as i128).contains(&n)
     }
@@ -331,7 +339,10 @@ impl<'a> EvalCtx<'a> {
             }
             (Type::Enum(ename), ConstVal::Int(n)) => {
                 let qual = const_key(&decl.crate_name, ename);
-                let discs = self.enum_discs.get(&qual).or_else(|| self.enum_discs.get(ename))?;
+                let discs = self
+                    .enum_discs
+                    .get(&qual)
+                    .or_else(|| self.enum_discs.get(ename))?;
                 discs.iter().any(|d| *d as i128 == n).then_some(v)
             }
             _ => None,
@@ -361,28 +372,41 @@ impl<'a> EvalCtx<'a> {
         Some(Folded { val, float })
     }
 
-    fn eval_exact_binop(op: &BinOp, lv: ConstVal, rv: ConstVal, owner_ty: &Type) -> Option<ConstVal> {
+    fn eval_exact_binop(
+        op: &BinOp,
+        lv: ConstVal,
+        rv: ConstVal,
+        owner_ty: &Type,
+    ) -> Option<ConstVal> {
         match (op, lv, rv) {
-            (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => {
-                a.checked_add(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
-            }
-            (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => {
-                a.checked_sub(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
-            }
-            (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => {
-                a.checked_mul(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
-            }
-            (BinOp::Div, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => {
-                a.checked_div(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
-            }
-            (BinOp::Mod, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => {
-                a.checked_rem(b).filter(|r| const_fits(*r, owner_ty)).map(ConstVal::Int)
-            }
+            (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => a
+                .checked_add(b)
+                .filter(|r| const_fits(*r, owner_ty))
+                .map(ConstVal::Int),
+            (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => a
+                .checked_sub(b)
+                .filter(|r| const_fits(*r, owner_ty))
+                .map(ConstVal::Int),
+            (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => a
+                .checked_mul(b)
+                .filter(|r| const_fits(*r, owner_ty))
+                .map(ConstVal::Int),
+            (BinOp::Div, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => a
+                .checked_div(b)
+                .filter(|r| const_fits(*r, owner_ty))
+                .map(ConstVal::Int),
+            (BinOp::Mod, ConstVal::Int(a), ConstVal::Int(b)) if b != 0 => a
+                .checked_rem(b)
+                .filter(|r| const_fits(*r, owner_ty))
+                .map(ConstVal::Int),
             (BinOp::BitAnd, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a & b)),
             (BinOp::BitOr, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a | b)),
             (BinOp::BitXor, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a ^ b)),
             (BinOp::Shl, ConstVal::Int(a), ConstVal::Int(b)) if (0..64).contains(&b) => {
-                let res = if owner_ty.int_bounds().is_some_and(|(_, hi)| hi > i64::MAX as i128) {
+                let res = if owner_ty
+                    .int_bounds()
+                    .is_some_and(|(_, hi)| hi > i64::MAX as i128)
+                {
                     (a as u64).wrapping_shl(b as u32) as i128
                 } else {
                     (a as i64).wrapping_shl(b as u32) as i128
@@ -420,7 +444,12 @@ impl<'a> EvalCtx<'a> {
             ExprKind::Int(n) => Some(Folded::exact(ConstVal::Int(*n as i128))),
             ExprKind::Bool(b) => Some(Folded::exact(ConstVal::Bool(*b))),
             ExprKind::Float(bits) => Some(Folded::exact(ConstVal::Float(*bits))),
-            ExprKind::EnumVariant { enum_name, variant, payload, .. } => {
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                ..
+            } => {
                 if payload.is_some() {
                     return None;
                 }
@@ -435,12 +464,17 @@ impl<'a> EvalCtx<'a> {
             ExprKind::Var(name) => {
                 let (k, decl) = self.lookup_decl(crate_name, name)?;
                 let val = self.table.values.get(&k).copied()?;
-                Some(Folded { val, float: FloatTy::of(&decl.ty) })
+                Some(Folded {
+                    val,
+                    float: FloatTy::of(&decl.ty),
+                })
             }
             ExprKind::UnOp(op, x) => {
                 let Folded { val, float } = self.eval_expr(crate_name, x, owner_ty, depth + 1)?;
                 let val = match (op, val) {
-                    (UnOp::Neg, ConstVal::Float(bits)) => ConstVal::Float((-f64::from_bits(bits)).to_bits()),
+                    (UnOp::Neg, ConstVal::Float(bits)) => {
+                        ConstVal::Float((-f64::from_bits(bits)).to_bits())
+                    }
                     (UnOp::Neg, ConstVal::Int(n)) => {
                         ConstVal::Int(n.checked_neg().filter(|r| const_fits(*r, owner_ty))?)
                     }
@@ -458,7 +492,10 @@ impl<'a> EvalCtx<'a> {
                         ConstVal::Bool(_) => return None,
                     };
                     let val = ConstVal::Float(value.to_bits());
-                    return Some(Folded { val, float: Some(float) });
+                    return Some(Folded {
+                        val,
+                        float: Some(float),
+                    });
                 }
                 let (lo, hi) = to.int_bounds()?;
                 let from_float = matches!(v, ConstVal::Float(_));
@@ -502,11 +539,19 @@ pub fn fold_named_arrays_in_type(ty: &Type, crate_name: &str, consts: &ConstTabl
                 Type::NamedArray(Box::new(e), name.clone())
             }
         }
-        Type::Array(elem, n) => Type::Array(Box::new(fold_named_arrays_in_type(elem, crate_name, consts)), *n),
-        Type::Slice(elem) => Type::Slice(Box::new(fold_named_arrays_in_type(elem, crate_name, consts))),
+        Type::Array(elem, n) => Type::Array(
+            Box::new(fold_named_arrays_in_type(elem, crate_name, consts)),
+            *n,
+        ),
+        Type::Slice(elem) => Type::Slice(Box::new(fold_named_arrays_in_type(
+            elem, crate_name, consts,
+        ))),
         Type::Generic { name, args } => Type::Generic {
             name: name.clone(),
-            args: args.iter().map(|a| fold_named_arrays_in_type(a, crate_name, consts)).collect(),
+            args: args
+                .iter()
+                .map(|a| fold_named_arrays_in_type(a, crate_name, consts))
+                .collect(),
         },
         other => other.clone(),
     }

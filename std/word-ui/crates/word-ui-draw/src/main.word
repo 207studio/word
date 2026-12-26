@@ -180,8 +180,8 @@ fn main() -> i64
         ret 12
     }
     if !is_primary_shortcut(PlatformId::Linux, MOD_CTRL)
-        || !is_primary_shortcut(PlatformId::Web, MOD_CTRL)
-        || !is_primary_shortcut(PlatformId::Android, MOD_CTRL)
+    || !is_primary_shortcut(PlatformId::Web, MOD_CTRL)
+    || !is_primary_shortcut(PlatformId::Android, MOD_CTRL)
     {
         ret 13
     }

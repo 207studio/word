@@ -90,12 +90,22 @@ fn distinct(alloc: &Allocation, values: &[u32]) {
 #[test]
 fn temporaries_do_not_cross_call_boundaries_or_clobber_arguments() {
     let mut f = function(&[I64; 6], vec![ret()]);
-    f.params.push(IrParam::Scalar { name: "x".into(), val: V(0), ty: I64 });
+    f.params.push(IrParam::Scalar {
+        name: "x".into(),
+        val: V(0),
+        ty: I64,
+    });
     f.blocks[0].insts = vec![
         constant(1, I64),
         add(2, 0, 1),
         constant(3, I64),
-        Inst::Call { dst: Some(V(4)), dst_len: None, callee: FuncId(1), args: vec![V(3)], sret: None },
+        Inst::Call {
+            dst: Some(V(4)),
+            dst_len: None,
+            callee: FuncId(1),
+            args: vec![V(3)],
+            sret: None,
+        },
         add(5, 2, 4),
     ];
     let a = crate::regalloc::allocate_with_temporaries(&f, &[19, 20, 21], &[], &[0, 1], |_| false);
@@ -106,6 +116,49 @@ fn temporaries_do_not_cross_call_boundaries_or_clobber_arguments() {
     distinct(&a, &[2, 3, 4]);
     assert!(matches!(a.location(V(1)), Some(Reg(0..=1))));
     assert_eq!(a.used_gprs, [19, 20, 21]);
+}
+
+#[test]
+fn volatile_fprs_accept_call_endpoints_but_spill_values_live_across_calls() {
+    let mut f = function(
+        &[F64; 4],
+        vec![Terminator::Return {
+            val: Some(V(3)),
+            len: None,
+        }],
+    );
+    f.ret_ty = IrRetTy::Scalar(F64);
+    f.params = (0..2)
+        .map(|i| IrParam::Scalar {
+            name: format!("p{i}"),
+            val: V(i),
+            ty: F64,
+        })
+        .collect();
+    f.blocks[0].insts = vec![
+        Inst::ExternCall {
+            dst: Some(V(2)),
+            name: "round".into(),
+            args: vec![V(0)],
+            arg_tys: vec![F64],
+            ret_ty: F64,
+        },
+        add(3, 1, 2),
+    ];
+    let allocate = |saved: &[u8]| {
+        crate::regalloc::allocate_with_caller_saved(&f, &[], saved, &[], &[8, 9], |_| false)
+    };
+    let a = allocate(&[]);
+    assert!(matches!(a.location(V(1)), Some(Stack(_))));
+    for i in [0, 2, 3] {
+        assert!(matches!(a.location(V(i)), Some(FReg(8..=9))));
+    }
+    assert!(a.used_fprs.is_empty());
+    assert_eq!(a.spills, 1);
+    let b = allocate(&[10]);
+    assert_eq!(b.location(V(1)), Some(FReg(10)));
+    assert_eq!(b.used_fprs, [10]);
+    assert_eq!(b.spills, 0);
 }
 
 #[test]
@@ -146,6 +199,28 @@ fn empty_invalid_and_parallel_edges_are_safe() {
     assert_eq!(cfg.rpo, [0, 1, 2]);
     assert_eq!(cfg.preds[2], [1]);
     assert!(!cfg.dominates(0, 3));
+}
+
+#[test]
+fn sequential_loops_reuse_one_volatile_register_before_the_return() {
+    let mut f = function(
+        &[Bool, Bool],
+        vec![
+            jump(1),
+            branch(0, 2, 3),
+            jump(1),
+            jump(4),
+            branch(1, 5, 6),
+            jump(4),
+            ret(),
+        ],
+    );
+    f.blocks[0].insts.push(constant(0, Bool));
+    f.blocks[3].insts.push(constant(1, Bool));
+    let allocation = crate::regalloc::allocate_with_temporaries(&f, &[], &[], &[3], |_| false);
+    assert_eq!(allocation.spills, 0);
+    assert_eq!(allocation.location(V(0)), Some(Reg(3)));
+    assert_eq!(allocation.location(V(1)), Some(Reg(3)));
 }
 
 #[test]

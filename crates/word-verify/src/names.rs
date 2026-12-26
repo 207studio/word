@@ -10,7 +10,9 @@ pub(crate) fn in_source_terms(text: String) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
     while let Some(first) = rest.chars().next() {
-        let end = rest.find(|c| is_name(c) != is_name(first)).unwrap_or(rest.len());
+        let end = rest
+            .find(|c| is_name(c) != is_name(first))
+            .unwrap_or(rest.len());
         let (token, tail) = rest.split_at(end);
         rest = tail;
         if !token.starts_with(RESERVED) {
@@ -29,5 +31,8 @@ pub(crate) fn in_source_terms(text: String) -> String {
 }
 
 pub(crate) fn in_source_witness(witness: BTreeMap<String, i128>) -> BTreeMap<String, i128> {
-    witness.into_iter().filter(|(name, _)| !name.starts_with(RESERVED)).collect()
+    witness
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with(RESERVED))
+        .collect()
 }

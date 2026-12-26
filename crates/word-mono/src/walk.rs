@@ -153,8 +153,7 @@ fn joined_template(l: &Info, r: &Info) -> Option<Type> {
         bare_param(l.template.as_ref()),
         bare_param(r.template.as_ref()),
     );
-    let absorbed =
-        |t: &Info, p: &Option<Type>| t.weak || p.is_some() || t.ty == Some(Type::U8);
+    let absorbed = |t: &Info, p: &Option<Type>| t.weak || p.is_some() || t.ty == Some(Type::U8);
     if absorbed(l, &a) && absorbed(r, &b) {
         a.or(b)
     } else {
@@ -1647,8 +1646,9 @@ impl Mono<'_> {
                     match self.expr(value, hint) {
                         Ok(t) => {
                             if strong_slot.ty.is_none() && !t.weak && t.ty.is_some() {
-                                let keep_first_numeric = fallback.ty.as_ref().is_some_and(Type::is_numeric)
-                                    && t.ty.as_ref().is_some_and(Type::is_numeric);
+                                let keep_first_numeric =
+                                    fallback.ty.as_ref().is_some_and(Type::is_numeric)
+                                        && t.ty.as_ref().is_some_and(Type::is_numeric);
                                 if !keep_first_numeric {
                                     strong_slot = t.slot();
                                 }
@@ -1710,7 +1710,10 @@ impl Mono<'_> {
         for (arm, pass) in arms.iter().zip(passes) {
             let has_tail_expr = matches!(arm.body.last().map(|s| &s.kind), Some(StmtKind::Expr(_)));
             if !has_tail_expr {
-                let end_scopes = pass.tail_done.map(|(_, _, sc)| sc).unwrap_or_else(|| saved.clone());
+                let end_scopes = pass
+                    .tail_done
+                    .map(|(_, _, sc)| sc)
+                    .unwrap_or_else(|| saved.clone());
                 if !stmts_terminate(&pass.prefix) && surviving.is_none() {
                     surviving = Some(end_scopes);
                 }
@@ -1894,7 +1897,8 @@ fn stmts_terminate(stmts: &[Stmt]) -> bool {
         match &s.kind {
             StmtKind::Return(_) | StmtKind::Break => return true,
             StmtKind::Expr(e) => {
-                if matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit") {
+                if matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit")
+                {
                     return true;
                 }
             }

@@ -114,7 +114,7 @@ pub fn compile_ir_to_macho_arm64_debug(
     debug: &DebugInfo<'_>,
 ) -> Result<MachODebugObject, String> {
     let cg = apple_codegen(module, platform)?;
-    let functions = debug.functions(&cg.fn_offsets, "main", 0, cg.code.len())?;
+    let functions = debug.functions(&cg.fn_offsets, &cg.lines, "main", 0, cg.code.len())?;
     let artifact = finish_apple_artifact(module, cg)?;
     let sections = word_ir::debug::dwarf_sections(&functions)?;
     let bytes = encode_object(&artifact, platform, &functions, &sections)?;

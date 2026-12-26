@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub use crate::manifest::check_target_name;
 use crate::manifest::{
     canonical_in_workspace, expand_workspace_members, manifest_is_file, CrateKind, DepSpec,
     ManifestFile, PackageManifest,
 };
-pub use crate::manifest::check_target_name;
 use crate::{is_valid_crate_name, normalize_crate_ident, PkgError, PkgErrorCode};
 
 /// Resolved metadata and direct dependency edges for a single crate in a workspace.
@@ -381,10 +381,7 @@ impl WorkspaceGraph {
                             );
                             return Err(PkgError::new(
                                 PkgErrorCode::DepMissing,
-                                format!(
-                                    "crate '{}' depends on unknown crate '{}'",
-                                    cname, dep_key
-                                ),
+                                format!("crate '{}' depends on unknown crate '{}'", cname, dep_key),
                             )
                             .with_crate(cname)
                             .with_file(c_mpath.display().to_string())
@@ -544,7 +541,11 @@ pub fn std_crate_dirs(std_root: &Path) -> Result<BTreeMap<String, String>, PkgEr
     let fail = |e: std::io::Error| {
         PkgError::new(
             PkgErrorCode::ManifestIo,
-            format!("failed to read std crates in {}: {}", crates_dir.display(), e),
+            format!(
+                "failed to read std crates in {}: {}",
+                crates_dir.display(),
+                e
+            ),
         )
     };
     let mut out = BTreeMap::new();

@@ -65,17 +65,31 @@ impl CodegenPe64 {
             return self.emit_store_val(dst, RAX, layout);
         }
         if matches!(left, Location::Immediate(_))
-            && matches!(op, IrBinOp::Add | IrBinOp::WrappingAdd | IrBinOp::Mul
-                | IrBinOp::WrappingMul | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
-                | IrBinOp::Eq | IrBinOp::Ne)
+            && matches!(
+                op,
+                IrBinOp::Add
+                    | IrBinOp::WrappingAdd
+                    | IrBinOp::Mul
+                    | IrBinOp::WrappingMul
+                    | IrBinOp::BitAnd
+                    | IrBinOp::BitOr
+                    | IrBinOp::BitXor
+                    | IrBinOp::Eq
+                    | IrBinOp::Ne
+            )
         {
             std::mem::swap(&mut left, &mut right);
         }
         let out = layout.output(dst)?;
         let unsigned = ty.is_unsigned64();
         match op {
-            IrBinOp::Add | IrBinOp::WrappingAdd | IrBinOp::Sub | IrBinOp::WrappingSub
-            | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
+            IrBinOp::Add
+            | IrBinOp::WrappingAdd
+            | IrBinOp::Sub
+            | IrBinOp::WrappingSub
+            | IrBinOp::BitAnd
+            | IrBinOp::BitOr
+            | IrBinOp::BitXor => {
                 let opcode = match op {
                     IrBinOp::Add | IrBinOp::WrappingAdd => 0x01,
                     IrBinOp::Sub | IrBinOp::WrappingSub => 0x29,
@@ -126,12 +140,7 @@ impl CodegenPe64 {
                     self.emit(&[prefix, 0xd3, group | out.code]);
                 }
             }
-            IrBinOp::Eq
-            | IrBinOp::Ne
-            | IrBinOp::Lt
-            | IrBinOp::Le
-            | IrBinOp::Gt
-            | IrBinOp::Ge => {
+            IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
                 let cc = match (op, unsigned) {
                     (IrBinOp::Eq, _) => 0x94,
                     (IrBinOp::Ne, _) => 0x95,
@@ -354,7 +363,9 @@ impl CodegenPe64 {
         if to == IrType::Bool {
             self.emit(&[0x66, 0x0f, 0x57, 0xc9]);
             self.emit(&UCOMISD_XMM0_XMM1);
-            self.emit(&[0x0f, 0x95, 0xc0, 0x0f, 0x9a, 0xc1, 0x08, 0xc8, 0x0f, 0xb6, 0xc0]);
+            self.emit(&[
+                0x0f, 0x95, 0xc0, 0x0f, 0x9a, 0xc1, 0x08, 0xc8, 0x0f, 0xb6, 0xc0,
+            ]);
             return Ok(());
         }
 
@@ -396,12 +407,7 @@ impl CodegenPe64 {
                 self.patch_rel32(small, off)?;
                 self.emit(&CVTTSD2SI_RAX);
             }
-            IrType::I8
-            | IrType::I16
-            | IrType::I32
-            | IrType::U8
-            | IrType::U16
-            | IrType::U32 => {
+            IrType::I8 | IrType::I16 | IrType::I32 | IrType::U8 | IrType::U16 | IrType::U32 => {
                 let bits = to.bits() as i32;
                 let (lo, hi) = if to.is_signed() {
                     (-(2f64.powi(bits - 1)), 2f64.powi(bits - 1) - 1.0)

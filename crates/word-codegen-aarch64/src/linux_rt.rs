@@ -4,7 +4,8 @@ use crate::*;
 const SYS_EXIT: u16 = 93;
 const SYS_FUTEX: u16 = 98;
 const SYS_MPROTECT: u16 = 226;
-const CLONE_FLAGS: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x4_0000 | 0x10_0000 | 0x20_0000;
+const CLONE_FLAGS: u64 =
+    0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x4_0000 | 0x10_0000 | 0x20_0000;
 const MAP_PRIVATE_ANON_STACK: u64 = 0x2_0022;
 const TCB_BYTES: u32 = 64;
 

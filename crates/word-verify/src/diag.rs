@@ -5,6 +5,7 @@ use word_ast::ast::Span;
 pub enum DiagCause {
     Semantic,
     RealCounterexample,
+    ContractCounterexample,
     InsufficientInvariant,
     SolverBudgetExceeded,
     UnsupportedTheory,
@@ -16,6 +17,7 @@ impl DiagCause {
         match self {
             DiagCause::Semantic => "semantic",
             DiagCause::RealCounterexample => "real_counterexample",
+            DiagCause::ContractCounterexample => "contract_counterexample",
             DiagCause::InsufficientInvariant => "insufficient_invariant",
             DiagCause::SolverBudgetExceeded => "solver_budget_exceeded",
             DiagCause::UnsupportedTheory => "unsupported_theory",
@@ -118,4 +120,3 @@ pub struct VerifyReport {
     pub proof_hashes: BTreeMap<String, String>,
     pub diagnostics: Vec<Diagnostic>,
 }
-

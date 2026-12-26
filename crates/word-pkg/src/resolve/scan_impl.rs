@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use word_parse::lexer::{Token, TokenKind};
 use word_parse::MAX_PARSE_DEPTH;
 
-use super::symbols::{RawSymKind, RawCatalog};
+use super::symbols::{RawCatalog, RawSymKind};
 
 pub(super) fn scan_impl_block(tokens: &[Token], mut i: usize, catalog: &mut RawCatalog) -> usize {
     i += 1;
@@ -20,8 +20,7 @@ pub(super) fn scan_impl_block(tokens: &[Token], mut i: usize, catalog: &mut RawC
     while i < tokens.len() && tokens[i].kind != TokenKind::LBrace {
         i += 1;
     }
-    if !target_base.is_empty() && tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::LBrace)
-    {
+    if !target_base.is_empty() && tokens.get(i).map(|t| &t.kind) == Some(&TokenKind::LBrace) {
         i = scan_impl_methods(tokens, i, &target_base, iface_name.as_deref(), catalog);
     }
     i
@@ -234,10 +233,7 @@ fn scan_impl_head(tokens: &[Token], i: &mut usize, impl_tps: &BTreeSet<String>) 
     }
     *i += 1;
     let mut args: Vec<String> = Vec::new();
-    while *i < tokens.len()
-        && !at_gt(tokens, *i, pending_gt)
-        && tokens[*i].kind != TokenKind::Eof
-    {
+    while *i < tokens.len() && !at_gt(tokens, *i, pending_gt) && tokens[*i].kind != TokenKind::Eof {
         let a = scan_one_mangled_type(tokens, i, &mut pending_gt, 0);
         if !a.is_empty() {
             args.push(a);
@@ -260,10 +256,7 @@ fn scan_impl_head(tokens: &[Token], i: &mut usize, impl_tps: &BTreeSet<String>) 
     if args.is_empty() || all_distinct_tps {
         base
     } else {
-        let parts: Vec<String> = args
-            .iter()
-            .map(|a| format!("{}t{}", a.len(), a))
-            .collect();
+        let parts: Vec<String> = args.iter().map(|a| format!("{}t{}", a.len(), a)).collect();
         format!("{}__a_{}", base, parts.join("_"))
     }
 }

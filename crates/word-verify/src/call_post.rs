@@ -1,14 +1,14 @@
 use crate::call::CallCx;
+use crate::call_user::{ArgProv, UserCall};
+use crate::old::{bind_old, rewrite_old};
+use crate::state::{ExprInfo, VerifyState};
 use crate::struct_ssa::RetFields;
 use crate::struct_ssa::StructTy;
+use crate::summary::{enum_may_contain_slice, field_path};
+use crate::Verifier;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::LinExpr;
-use crate::old::{bind_old, rewrite_old};
-use crate::state::{ExprInfo, VerifyState};
-use crate::summary::{enum_may_contain_slice, field_path};
-use crate::Verifier;
-use crate::call_user::{ArgProv, UserCall};
 
 pub(crate) struct CallResult {
     sig_has_v_param: bool,
@@ -26,13 +26,37 @@ pub(crate) struct PostSubst {
 }
 
 impl<'a> Verifier<'a> {
-    pub(crate) fn havoc_struct_args(&mut self, call: &UserCall<'_>, st: &mut VerifyState, mutated_struct_args: Vec<(String, String, String, Vec<Type>, usize)>, prov: &ArgProv, ens_subst: &mut HashMap<String, LinExpr>) -> Vec<String> {
-        let CallCx { f, expr, callee, arg_infos, .. } = *call.cx;
+    pub(crate) fn havoc_struct_args(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        mutated_struct_args: Vec<(String, String, String, Vec<Type>, usize)>,
+        prov: &ArgProv,
+        ens_subst: &mut HashMap<String, LinExpr>,
+    ) -> Vec<String> {
+        let CallCx {
+            f,
+            expr,
+            callee,
+            arg_infos,
+            ..
+        } = *call.cx;
         let callee_key = call.callee_key;
-        let ArgProv { any_freed_arg, ref all_arg_buf_origins, .. } = *prov;
+        let ArgProv {
+            any_freed_arg,
+            ref all_arg_buf_origins,
+            ..
+        } = *prov;
         let mut mutated_paths = Vec::new();
         for (av, param_name, sname, sargs, param_idx) in mutated_struct_args {
-            self.havoc_struct_fields_with_subst_generic(st, &av, &param_name, &sname, &sargs, ens_subst);
+            self.havoc_struct_fields_with_subst_generic(
+                st,
+                &av,
+                &param_name,
+                &sname,
+                &sargs,
+                ens_subst,
+            );
             self.assume_invariants_at_generic(st, &av, &sname, &sargs);
             mutated_paths.push(av.clone());
             let mut wrote_ro = false;
@@ -54,7 +78,10 @@ impl<'a> Verifier<'a> {
             let struct_ty = if sargs.is_empty() {
                 Type::Struct(sname.clone())
             } else {
-                Type::Generic { name: sname.clone(), args: sargs.clone() }
+                Type::Generic {
+                    name: sname.clone(),
+                    args: sargs.clone(),
+                }
             };
             if !all_slices.is_empty() && !all_arg_buf_origins.is_empty() {
                 for rel in &all_slices {
@@ -66,11 +93,18 @@ impl<'a> Verifier<'a> {
                     if any_freed_arg {
                         st.freed_slices.insert(full.clone());
                     }
-                    st.propagate_alias_taint(&full, false, false, all_arg_buf_origins, any_freed_arg);
+                    st.propagate_alias_taint(
+                        &full,
+                        false,
+                        false,
+                        all_arg_buf_origins,
+                        any_freed_arg,
+                    );
                 }
                 st.propagate_alias_taint(&av, false, false, all_arg_buf_origins, any_freed_arg);
             }
-            let has_compat_stack = self.has_compatible_stack_arg(Some(param_idx), &struct_ty, arg_infos);
+            let has_compat_stack =
+                self.has_compatible_stack_arg(Some(param_idx), &struct_ty, arg_infos);
             if has_compat_stack && !all_slices.is_empty() {
                 for rel in &all_slices {
                     let full = format!("{}.{}", av, rel);
@@ -102,10 +136,26 @@ impl<'a> Verifier<'a> {
         mutated_paths
     }
 
-    pub(crate) fn havoc_container_args(&mut self, call: &UserCall<'_>, st: &mut VerifyState, mutated_container_args: Vec<(Option<String>, usize, Type, Span, bool)>, prov: &ArgProv) {
-        let CallCx { f, callee, args, arg_infos, .. } = *call.cx;
+    pub(crate) fn havoc_container_args(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        mutated_container_args: Vec<(Option<String>, usize, Type, Span, bool)>,
+        prov: &ArgProv,
+    ) {
+        let CallCx {
+            f,
+            callee,
+            args,
+            arg_infos,
+            ..
+        } = *call.cx;
         let callee_key = call.callee_key;
-        let ArgProv { any_freed_arg, ref all_arg_buf_origins, .. } = *prov;
+        let ArgProv {
+            any_freed_arg,
+            ref all_arg_buf_origins,
+            ..
+        } = *prov;
         for (av_opt, param_idx, p_ty, aspan, is_indexed) in mutated_container_args {
             let writes_ro = self
                 .view
@@ -141,7 +191,11 @@ impl<'a> Verifier<'a> {
                 }
                 if let Some(aexpr) = args.get(param_idx) {
                     let mut embedded = BTreeSet::new();
-                    crate::summary::collect_embedded_array_aliases(aexpr, &st.array_slice_aliases, &mut embedded);
+                    crate::summary::collect_embedded_array_aliases(
+                        aexpr,
+                        &st.array_slice_aliases,
+                        &mut embedded,
+                    );
                     for r in embedded {
                         st.slice_buf_origin
                             .entry(r.clone())
@@ -150,7 +204,13 @@ impl<'a> Verifier<'a> {
                         if any_freed_arg {
                             st.freed_slices.insert(r.clone());
                         }
-                        st.propagate_alias_taint(&r, false, false, all_arg_buf_origins, any_freed_arg);
+                        st.propagate_alias_taint(
+                            &r,
+                            false,
+                            false,
+                            all_arg_buf_origins,
+                            any_freed_arg,
+                        );
                     }
                 }
             }
@@ -171,7 +231,11 @@ impl<'a> Verifier<'a> {
                 }
                 if let Some(aexpr) = args.get(param_idx) {
                     let mut embedded = BTreeSet::new();
-                    crate::summary::collect_embedded_array_aliases(aexpr, &st.array_slice_aliases, &mut embedded);
+                    crate::summary::collect_embedded_array_aliases(
+                        aexpr,
+                        &st.array_slice_aliases,
+                        &mut embedded,
+                    );
                     for r in embedded {
                         st.stack_slices.insert(r.clone());
                         st.propagate_alias_taint(&r, false, true, &BTreeSet::new(), false);
@@ -194,8 +258,21 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn havoc_inout_args(&mut self, call: &UserCall<'_>, st: &mut VerifyState, inout_args: Vec<(usize, Type)>, ens_subst: &mut HashMap<String, LinExpr>, mutated_paths: &mut Vec<String>) {
-        let CallCx { f, args, type_args, arg_infos, .. } = *call.cx;
+    pub(crate) fn havoc_inout_args(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        inout_args: Vec<(usize, Type)>,
+        ens_subst: &mut HashMap<String, LinExpr>,
+        mutated_paths: &mut Vec<String>,
+    ) {
+        let CallCx {
+            f,
+            args,
+            type_args,
+            arg_infos,
+            ..
+        } = *call.cx;
         let sig = call.sig;
         for (i, p_ty) in inout_args {
             let param = &sig.params[i];
@@ -207,7 +284,9 @@ impl<'a> Verifier<'a> {
         }
 
         for i in self.reassigned_enum_params(sig, type_args) {
-            let Some(path) = args.get(i).and_then(field_path) else { continue };
+            let Some(path) = args.get(i).and_then(field_path) else {
+                continue;
+            };
             let fresh = st.fresh(&path);
             if let Some(ty) = arg_infos[i].ty.clone() {
                 self.assume_range_for_type(st, &ty, &fresh);
@@ -219,7 +298,12 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn bind_call_result(&mut self, call: &UserCall<'_>, st: &mut VerifyState, ens_subst: &mut HashMap<String, LinExpr>) -> (CallResult, HashMap<String, LinExpr>) {
+    pub(crate) fn bind_call_result(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        ens_subst: &mut HashMap<String, LinExpr>,
+    ) -> (CallResult, HashMap<String, LinExpr>) {
         let CallCx { callee, .. } = *call.cx;
         let sig = call.sig;
         let sig_has_v_param = sig.params.iter().any(|p| p.name == "v");
@@ -263,9 +347,10 @@ impl<'a> Verifier<'a> {
                 );
                 self.assume_invariants_of(st, ret_sname, &ret_struct_field_ssas);
             }
-            Type::Generic { name: ret_sname, args: ret_sargs }
-                if self.structs.contains_key(ret_sname) =>
-            {
+            Type::Generic {
+                name: ret_sname,
+                args: ret_sargs,
+            } if self.structs.contains_key(ret_sname) => {
                 self.create_ret_struct_field_ssas_generic(
                     st,
                     RetFields {
@@ -274,20 +359,47 @@ impl<'a> Verifier<'a> {
                         out_field_ssas: &mut ret_struct_field_ssas,
                     },
                     "",
-                    StructTy { name: ret_sname, args: ret_sargs },
+                    StructTy {
+                        name: ret_sname,
+                        args: ret_sargs,
+                    },
                 );
                 self.assume_invariants_of_generic(st, ret_sname, ret_sargs, &ret_struct_field_ssas);
             }
             _ => {}
         }
-        (CallResult { sig_has_v_param, callee_ret_ty, ret_var, ret_slice_len, ret_struct_field_ssas }, rr_subst)
+        (
+            CallResult {
+                sig_has_v_param,
+                callee_ret_ty,
+                ret_var,
+                ret_slice_len,
+                ret_struct_field_ssas,
+            },
+            rr_subst,
+        )
     }
 
-    pub(crate) fn assume_call_postconditions(&mut self, call: &UserCall<'_>, st: &mut VerifyState, ret: &CallResult, post: PostSubst) {
+    pub(crate) fn assume_call_postconditions(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        ret: &CallResult,
+        post: PostSubst,
+    ) {
         let CallCx { expr, .. } = *call.cx;
         let sig = call.sig;
-        let CallResult { sig_has_v_param, ref callee_ret_ty, .. } = *ret;
-        let PostSubst { pre_call, mut ens_subst, rr_subst, is_projection } = post;
+        let CallResult {
+            sig_has_v_param,
+            ref callee_ret_ty,
+            ..
+        } = *ret;
+        let PostSubst {
+            pre_call,
+            mut ens_subst,
+            rr_subst,
+            is_projection,
+        } = post;
         let mut sig_param_tys = HashMap::new();
         for p in &sig.params {
             sig_param_tys.insert(
@@ -339,20 +451,46 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn call_result_info(&mut self, call: &UserCall<'_>, st: &mut VerifyState, ret: CallResult, prov: ArgProv, any_view_arg: bool) -> ExprInfo {
-        let CallCx { callee, args, arg_infos, .. } = *call.cx;
+    pub(crate) fn call_result_info(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        ret: CallResult,
+        prov: ArgProv,
+        any_view_arg: bool,
+    ) -> ExprInfo {
+        let CallCx {
+            callee,
+            args,
+            arg_infos,
+            ..
+        } = *call.cx;
         let sig = call.sig;
         let callee_key = call.callee_key;
-        let CallResult { callee_ret_ty, ret_var, ret_slice_len, ret_struct_field_ssas, .. } = ret;
-        let ArgProv { any_stack_arg, all_arg_buf_origins, any_freed_arg } = prov;
+        let CallResult {
+            callee_ret_ty,
+            ret_var,
+            ret_slice_len,
+            ret_struct_field_ssas,
+            ..
+        } = ret;
+        let ArgProv {
+            any_stack_arg,
+            all_arg_buf_origins,
+            any_freed_arg,
+        } = prov;
         let is_iface_call = callee.starts_with("__iface::");
-        let ret_may_borrow = self.types.contains_slice_or_tp(&sig.crate_name, &callee_ret_ty, 0);
+        let ret_may_borrow = self
+            .types
+            .contains_slice_or_tp(&sig.crate_name, &callee_ret_ty, 0);
         let ret_borrows_view = ret_may_borrow
-            && sig.params.iter().any(|p| p.ownership == Ownership::View && self.drop_info.needs_drop(&p.ty));
+            && sig
+                .params
+                .iter()
+                .any(|p| p.ownership == Ownership::View && self.drop_info.needs_drop(&p.ty));
         let ret_is_view = sig.ret_ownership == Ownership::View
             || ret_borrows_view
-            || (ret_may_borrow
-                && self.fn_returns_ro_slice.get(callee_key) == Some(&true))
+            || (ret_may_borrow && self.fn_returns_ro_slice.get(callee_key) == Some(&true))
             || (ret_may_borrow
                 && matches!(
                     callee_ret_ty,
@@ -382,30 +520,38 @@ impl<'a> Verifier<'a> {
                 }
                 fields
             }
-            Type::Generic { name: ref ret_sname, args: ref ret_sargs }
-                if self.structs.contains_key(ret_sname) =>
-            {
+            Type::Generic {
+                name: ref ret_sname,
+                args: ref ret_sargs,
+            } if self.structs.contains_key(ret_sname) => {
                 let mut fields = self
                     .fn_returns_ro_struct_fields
                     .get(callee_key)
                     .cloned()
                     .unwrap_or_default();
                 if ret_borrows_view || (is_iface_call && ret_may_borrow) || any_view_arg {
-                    self.collect_all_struct_slice_fields_generic(ret_sname, ret_sargs, "", &mut fields);
+                    self.collect_all_struct_slice_fields_generic(
+                        ret_sname,
+                        ret_sargs,
+                        "",
+                        &mut fields,
+                    );
                 }
                 fields
             }
             _ => BTreeSet::new(),
         };
-        let ret_ro_struct_fields = if ret_may_borrow { ret_ro_struct_fields } else { BTreeSet::new() };
+        let ret_ro_struct_fields = if ret_may_borrow {
+            ret_ro_struct_fields
+        } else {
+            BTreeSet::new()
+        };
 
         let ret_is_stack_slice = any_stack_arg
             && match &callee_ret_ty {
                 Type::Slice(_) | Type::TypeParam(_) => true,
                 Type::Array(_, _) | Type::NamedArray(_, _) => ret_may_borrow,
-                Type::Enum(ename) => {
-                    enum_may_contain_slice(ename, &self.structs, &self.enums, 0)
-                }
+                Type::Enum(ename) => enum_may_contain_slice(ename, &self.structs, &self.enums, 0),
                 Type::Generic { name: ename, .. } if self.enums.contains_key(ename) => {
                     ret_may_borrow
                 }
@@ -422,9 +568,10 @@ impl<'a> Verifier<'a> {
                         &mut ret_stack_struct_fields,
                     );
                 }
-                Type::Generic { name: ref ret_sname, args: ref ret_sargs }
-                    if self.structs.contains_key(ret_sname) =>
-                {
+                Type::Generic {
+                    name: ref ret_sname,
+                    args: ref ret_sargs,
+                } if self.structs.contains_key(ret_sname) => {
                     self.collect_all_struct_slice_fields_generic(
                         ret_sname,
                         ret_sargs,
@@ -444,7 +591,11 @@ impl<'a> Verifier<'a> {
                 if let Some(ai) = arg_infos.get(pidx) {
                     out.extend(ai.buf_origins.iter().cloned());
                 }
-                if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.get(pidx) {
+                if let Some(Expr {
+                    kind: ExprKind::Var(bname),
+                    ..
+                }) = args.get(pidx)
+                {
                     if st.buf_caps.contains_key(bname) || st.freed_bufs.contains(bname) {
                         out.insert(bname.clone());
                     }

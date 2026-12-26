@@ -2,8 +2,7 @@ use word_ast::ast::*;
 use word_hir::DefId;
 
 use word_ir::ir::{
-    FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, Terminator,
-    ValueId,
+    FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, Terminator, ValueId,
 };
 use word_ir::layout::{flatten_field_access, ir_type_of, mem_width_of, TypeLayouts};
 
@@ -107,7 +106,9 @@ impl ModuleLowerCtx {
             Type::Array(e, _) | Type::NamedArray(e, _) => self.has_unowned_resource(e),
             Type::Struct(n) if self.drops.decl(n).is_none() => {
                 self.layouts.structs.get(n).is_some_and(|l| {
-                    l.fields.iter().any(|(_, _, t)| self.has_unowned_resource(t))
+                    l.fields
+                        .iter()
+                        .any(|(_, _, t)| self.has_unowned_resource(t))
                 })
             }
             Type::Enum(n) if self.drops.decl(n).is_none() => {
@@ -171,7 +172,11 @@ pub(crate) fn check_projection_positions(
                 ctx,
                 types,
                 e,
-                if in_projection { Allow::View } else { Allow::No },
+                if in_projection {
+                    Allow::View
+                } else {
+                    Allow::No
+                },
             )?,
             StmtKind::Expr(e) => none(e)?,
             StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
@@ -337,7 +342,11 @@ impl<'a> FnLowerCtx<'a> {
         }
     }
 
-    fn intrinsic_value(&mut self, kind: IntrinsicKind, args: Vec<ValueId>) -> Result<ValueId, String> {
+    fn intrinsic_value(
+        &mut self,
+        kind: IntrinsicKind,
+        args: Vec<ValueId>,
+    ) -> Result<ValueId, String> {
         self.emit_intrinsic(kind, args, Some(IrType::I64), None)
             .0
             .ok_or_else(|| format!("lower: internal: {:?} has no result", kind))
@@ -506,10 +515,7 @@ impl<'a> FnLowerCtx<'a> {
         }
     }
 
-    pub(crate) fn lower_projection_call(
-        &mut self,
-        expr: &Expr,
-    ) -> Result<(ValueId, Type), String> {
+    pub(crate) fn lower_projection_call(&mut self, expr: &Expr) -> Result<(ValueId, Type), String> {
         let ExprKind::Call {
             callee,
             args,
@@ -543,9 +549,7 @@ impl<'a> FnLowerCtx<'a> {
                 Some(Place::Ptr(p)) if self.borrow_roots.contains(&p)
             ),
             ExprKind::FieldAccess(base, _) | ExprKind::Index(base, _) => self.is_param_rooted(base),
-            ExprKind::Call { .. } => {
-                self.is_projection_expr(expr) && self.roots_outlive_call(expr)
-            }
+            ExprKind::Call { .. } => self.is_projection_expr(expr) && self.roots_outlive_call(expr),
             _ => false,
         }
     }
@@ -599,7 +603,9 @@ impl<'a> FnLowerCtx<'a> {
 
     fn lower_thread_spawn(&mut self, f: &Expr, arg: &Expr) -> Result<ValueId, String> {
         let ExprKind::Var(name) = &f.kind else {
-            return Err("lower: E_THREAD_TARGET: thread.spawn needs a bare function name".to_string());
+            return Err(
+                "lower: E_THREAD_TARGET: thread.spawn needs a bare function name".to_string(),
+            );
         };
         let (target, decl) = self
             .mod_ctx
@@ -721,4 +727,3 @@ pub(crate) fn lower_trampoline<'a>(
         false,
     ))
 }
-

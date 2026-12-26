@@ -132,7 +132,11 @@ impl<'a> Env<'a> {
                 .iter()
                 .map(|a| (a.name.as_str(), &a.base))
                 .collect(),
-            consts: prog.consts.iter().map(|c| (c.name.as_str(), &c.ty)).collect(),
+            consts: prog
+                .consts
+                .iter()
+                .map(|c| (c.name.as_str(), &c.ty))
+                .collect(),
             fns: BTreeMap::new(),
             drops: DropInfo::new(prog),
             any_opaque,
@@ -354,7 +358,9 @@ impl<'a> Env<'a> {
                     return type_args.first().cloned().unwrap_or(Type::Infer);
                 }
                 if callee == "slice.get" {
-                    let base = args.first().map_or(Type::Infer, |a| self.type_of(a, locals));
+                    let base = args
+                        .first()
+                        .map_or(Type::Infer, |a| self.type_of(a, locals));
                     return match self.expand(&base) {
                         Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => *e,
                         _ => Type::Infer,
@@ -509,7 +515,9 @@ impl<'a> Env<'a> {
                 return Type::Infer;
             }
             match &stmt.kind {
-                StmtKind::Let { name, ty, value, .. } => {
+                StmtKind::Let {
+                    name, ty, value, ..
+                } => {
                     let t = if *ty == Type::Infer {
                         self.type_of(value, &local)
                     } else {
@@ -615,12 +623,30 @@ impl<'a> Env<'a> {
                     let arg_mode = match sig.and_then(|s| s.params.get(i)) {
                         Some((_, Ownership::View)) => Mode::Read,
                         Some((_, Ownership::Inout)) => Mode::Inout,
-                        _ if matches!(callee.as_str(), "slice.from_array" | "mem.place") && i == 0 => Mode::Inout,
-                        _ if matches!(callee.as_str(), "slice.set" | "slice.store_u8" | "slice.store_i64") && i == 0 => Mode::Inout,
+                        _ if matches!(callee.as_str(), "slice.from_array" | "mem.place")
+                            && i == 0 =>
+                        {
+                            Mode::Inout
+                        }
                         _ if matches!(
                             callee.as_str(),
-                            "old" | "slice.len" | "slice.get" | "slice.sub" | "slice.subslice" | "slice.load_u8"
-                        ) => Mode::Read,
+                            "slice.set" | "slice.store_u8" | "slice.store_i64"
+                        ) && i == 0 =>
+                        {
+                            Mode::Inout
+                        }
+                        _ if matches!(
+                            callee.as_str(),
+                            "old"
+                                | "slice.len"
+                                | "slice.get"
+                                | "slice.sub"
+                                | "slice.subslice"
+                                | "slice.load_u8"
+                        ) =>
+                        {
+                            Mode::Read
+                        }
                         _ => Mode::Move,
                     };
                     self.expr(arg, arg_mode, locals)?;
@@ -682,7 +708,9 @@ impl<'a> Env<'a> {
                 let rty = self.expand(&self.type_of(receiver, locals));
                 if matches!(rty, Type::Slice(_)) && matches!(method.as_str(), "len" | "is_empty") {
                     self.expr(receiver, Mode::Read, locals)?;
-                    return args.iter().try_for_each(|a| self.expr(a, Mode::Read, locals));
+                    return args
+                        .iter()
+                        .try_for_each(|a| self.expr(a, Mode::Read, locals));
                 }
                 self.expr(receiver, Mode::Inout, locals)?;
                 for a in args {
@@ -900,10 +928,7 @@ impl<'a> Env<'a> {
             .filter(|f| f.is_extern_c && f.crate_name == self.crate_name)
             .map(|f| ("exported C function", &f.name, &f.params, &f.ret_ty, f.span));
         for (kind, name, params, ret, span) in imports.chain(exports) {
-            let crossing = params
-                .iter()
-                .map(|p| (&p.ty, p.span))
-                .chain([(ret, span)]);
+            let crossing = params.iter().map(|p| (&p.ty, p.span)).chain([(ret, span)]);
             for (ty, span) in crossing {
                 if let Some(opaque) = self.mentions_foreign_opaque(ty) {
                     return Err(Violation {

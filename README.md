@@ -30,6 +30,10 @@ Functional correctness is only as strong as the contracts you write. Properties 
 
 A successful `verify` prints `PROVEN OK` or lists the assumptions behind the proof. With `--format=agent`, the JSON field `trust_assumptions` can include `raw_mem`, `ffi`, `diverge`, `rt.trap` and `unverified_generic`. An empty array still assumes a correct compiler and host environment.
 
+The diagnostic field `cause` distinguishes a replayed input witness (`real_counterexample`) from a value permitted by a callee's contract (`contract_counterexample`). The latter can expose a missing postcondition even when the current implementation always returns a safe value. An `unconfirmed_counterexample` could not be validated. The local verification cache stores hashes of successful checks. Use `--no-cache` to recompute them.
+
+To cross-check the solver, build `smt_oracle` and `wordc` in the same directory and run `python3 tools/smt_z3_check.py --oracle /path/to/smt_oracle --queries 1000 --require-z3`. Linear queries exercise the solver directly. For nonlinear integer arithmetic, array reads after writes and bitwise operations, the driver also checks each generated WORD obligation with the verifier. The corpus covers selected identities and counterexamples in these theories.
+
 For an incomplete expression such as `let y = x +` followed by `ret 0`, the parser reports `E_PARSE` at the `ret` token. A postcondition such as `ens ret >= 0` can still refer to the result. Both `if` and `match` can produce values.
 
 ## Targets
@@ -39,6 +43,8 @@ For an incomplete expression such as `let y = x +` followed by `ret 0`, the pars
 For `fn main() -> i64 { ret 42 }`, the test `test_all_six_minimal_binary_size_budgets` in `crates/word-codegen/src/lib.rs` asserts these upper bounds on the code generators' output: Linux x86-64 ELF 206 B, ARM64 ELF 196 B, WASM32 61 B, bare-metal x86-64 23 B, Windows PE32+ 1,536 B, macOS ARM64 Mach-O object 264 B. These are minimal-program sizes, not typical program sizes. A recorded runtime and size baseline, including where WORD is slower than C, is in [bench/BASELINE_M0.md](bench/BASELINE_M0.md).
 
 The release pipeline includes mem2reg and inlining, with a linear scan register allocator for native code. The [Phase 4 benchmarks](bench/BENCHMARK_PHASE4.md) report median WORD release runtime divided by Apple clang `-O2` runtime on Apple M4 over five runs per variant. The ratios were **1.03x** for `sum`, **1.10x** for `bsearch` and **1.89x** for `collections`. Values above 1 mean WORD took longer.
+
+The [Phase 7 benchmarks](bench/BENCHMARK_PHASE7.md) compare runtime inputs and checksums for WORD, Blood and C on four kernels, including repeated map deletion and reinsertion.
 
 ### Native debugging
 
@@ -53,7 +59,7 @@ nm -n /tmp/showcase
 dwarfdump --debug-line /tmp/showcase
 ```
 
-Each emitted WORD function maps to its declaration file and line. Use a function breakpoint or the declaration line. Statement-level stepping, inlined call sites and local variable descriptions are outside this scope. `--release` still enables optimizations, which can remove functions. Use `--emit=obj` for a relocatable macOS object. Linux x64 debug output requires an executable.
+Line tables map each emitted function to its declaration and the instructions for its executable statements. Use a function or source-line breakpoint. Statements that share a machine address can share a row. Optimizations in `--release` can remove or reorder statements and functions. The compiler emits no local-variable descriptions or inline call stacks. Use `--emit=obj` for a relocatable macOS object. Linux x64 debug output requires an executable.
 
 ## Self-Hosting
 
@@ -83,10 +89,14 @@ python3 tools/diff_fuzz.py --cases=100 --mutations=60 --seed=2026
 
 `wordc run` supports `linux-x64`, or `macos-arm64` on an Apple Silicon Mac. Run `wordc --help` for the full command list, including `ir`, `fmt`, `inspect`, `parallel-check`, `parallel-merge` and `run --interp`. `wordc ws audit` exits with code 3 when a crate exceeds its capability budget.
 
+`wordc inspect examples/collections_test.word --std=std/word-std --format=agent` lists the declaring program's contracts, including private functions. Omit `--std` to use standard library discovery. Single-file builds with standard library imports lower the same typed HIR that the verifier checked.
+
+In `std_collections`, a `HashMap` has no stable iteration order. Removing a key moves the final dense entry into the vacated index and updates its slot. Reacquire indices for `map_key_at` and `map_val_at` after deletion. The operation takes expected constant time for fixed-size keys with well-distributed hashes. Long collision chains can take linear time, and hashing a string costs time proportional to its length.
+
 ### Native tests
 
 ```text
-wordc test <file.word|dir> [--filter=<substr>] [--release] [--std=DIR] [--format=agent|human]
+wordc test <file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--release] [--std=DIR] [--format=agent|human]
 ```
 
 Save these functions in `checks.word`. A test is a top-level, non-generic `test_*` function with no parameters. It passes when it returns normally with unit or an `i64` of zero. Any nonzero value, including 256, or a trap fails the case.
@@ -103,7 +113,9 @@ fn test_output() eff { io } { io.println("ready"); }
 
 The filter matches a case-sensitive substring of the function name. Directories are searched recursively. In a `Word.toml` project the manifest selects source files and dependencies for the host. A file argument selects only tests declared in that file. The verifier checks each source unit and the selected calls, including their preconditions. Tests need no `main` and can call an existing one.
 
-The runner builds one temporary native executable per matching file or crate on Linux x64, Linux ARM64 or macOS ARM64. Each case runs in a separate process. A failure leaves later cases runnable and makes the command exit nonzero. With no matches, successful verification reports zero tests. Agent mode emits one JSON object with counts, diagnostics and per-test source, name, status, duration in microseconds, stdout and stderr.
+The runner builds one temporary native executable per matching file or crate on Linux x64, Linux ARM64 or macOS ARM64. Each case runs in a separate process with a decimal `WORD_TEST_INDEX` environment variable and `os.argc() == 1`. The per-case timeout defaults to 60 seconds. A failed or timed-out case leaves later cases runnable and makes the command exit nonzero. An explicit filter must match at least one test across the selection. Agent mode reports counts, diagnostics, errors, `trust_assumptions` and each case's declaring file, name, status, duration in microseconds, stdout and stderr.
+
+The runner retains up to 1 MiB per output stream per test and 32 MiB across the command. It continues draining both streams after those limits. Agent results mark omitted bytes with `stdout_truncated` and `stderr_truncated`. Human output names each truncated stream. Truncation alone does not change a test's exit status.
 
 ### Verified 1.0 showcase
 

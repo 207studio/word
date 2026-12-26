@@ -79,13 +79,43 @@ const MEM_RULES: &[(&str, MemRule)] = &[
     ("mem.load_u8", MemRule::Load { word: false }),
     ("mem.load_i64", MemRule::Load { word: true }),
     ("mem.load_u64", MemRule::Load { word: true }),
-    ("mem.put", MemRule::Store { value: 2, word: false }),
-    ("mem.store_u8", MemRule::Store { value: 2, word: false }),
-    ("mem.store_i64", MemRule::Store { value: 2, word: true }),
-    ("mem.store_u64", MemRule::Store { value: 2, word: true }),
+    (
+        "mem.put",
+        MemRule::Store {
+            value: 2,
+            word: false,
+        },
+    ),
+    (
+        "mem.store_u8",
+        MemRule::Store {
+            value: 2,
+            word: false,
+        },
+    ),
+    (
+        "mem.store_i64",
+        MemRule::Store {
+            value: 2,
+            word: true,
+        },
+    ),
+    (
+        "mem.store_u64",
+        MemRule::Store {
+            value: 2,
+            word: true,
+        },
+    ),
     ("mem.move_bytes", MemRule::Move { dst: 0, src: 2 }),
     ("atomic.load", MemRule::Load { word: true }),
-    ("atomic.store", MemRule::Store { value: 2, word: true }),
+    (
+        "atomic.store",
+        MemRule::Store {
+            value: 2,
+            word: true,
+        },
+    ),
     ("atomic.fetch_add", MemRule::Exchange { value: 2 }),
     ("atomic.cas", MemRule::Exchange { value: 3 }),
 ];

@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use word_ast::ast::{Type, Span, FnDecl, ExternFnDecl, DropDecl};
+use word_ast::ast::{DropDecl, ExternFnDecl, FnDecl, Span, Type};
 
-use crate::{PkgError, PkgErrorCode};
-use super::symbols::{ResolvedExports, mangle};
 use super::errors::span_error;
-use super::types::ResolveCtx;
 use super::pipeline::CrateScope;
+use super::symbols::{mangle, ResolvedExports};
+use super::types::ResolveCtx;
+use crate::{PkgError, PkgErrorCode};
 
 pub(super) fn resolve_functions(
     scope: &CrateScope<'_>,
@@ -14,7 +14,11 @@ pub(super) fn resolve_functions(
     iface_impl_fn_vis: &BTreeMap<String, bool>,
     exports: &mut ResolvedExports,
 ) -> Result<Vec<FnDecl>, PkgError> {
-    let CrateScope { spec, local: local_symbols, .. } = *scope;
+    let CrateScope {
+        spec,
+        local: local_symbols,
+        ..
+    } = *scope;
     // 2j. Resolve functions (params, return type, contracts, body, E_PRIVATE_IN_PUBLIC).
     let mut resolved_fns = Vec::with_capacity(raw_fns.len());
     for (file_idx, mut f) in raw_fns {
@@ -41,14 +45,18 @@ pub(super) fn resolve_functions(
                 rl.insert("v".to_string());
                 ctx.resolve_refinement_expr(r, &rl)?;
                 if check_pub_vis {
-                    scope.pub_item(&orig_name, "fn").check_expr(r, &rl, r.span)?;
+                    scope
+                        .pub_item(&orig_name, "fn")
+                        .check_expr(r, &rl, r.span)?;
                 }
             }
         }
 
         ctx.resolve_type(&mut f.ret_ty, f.span)?;
         if check_pub_vis {
-            scope.pub_item(&orig_name, "fn").check_type(&f.ret_ty, f.span)?;
+            scope
+                .pub_item(&orig_name, "fn")
+                .check_type(&f.ret_ty, f.span)?;
         }
 
         if let Some(ref mut r) = f.ret_refinement {
@@ -57,14 +65,18 @@ pub(super) fn resolve_functions(
             rl.insert("ret".to_string());
             ctx.resolve_refinement_expr(r, &rl)?;
             if check_pub_vis {
-                scope.pub_item(&orig_name, "fn").check_expr(r, &rl, r.span)?;
+                scope
+                    .pub_item(&orig_name, "fn")
+                    .check_expr(r, &rl, r.span)?;
             }
         }
 
         for req in &mut f.requires {
             ctx.resolve_expr(req, &bound_locals)?;
             if check_pub_vis {
-                scope.pub_item(&orig_name, "fn").check_expr(req, &bound_locals, req.span)?;
+                scope
+                    .pub_item(&orig_name, "fn")
+                    .check_expr(req, &bound_locals, req.span)?;
             }
         }
 
@@ -73,14 +85,18 @@ pub(super) fn resolve_functions(
         for ens in &mut f.ensures {
             ctx.resolve_expr(ens, &ens_locals)?;
             if check_pub_vis {
-                scope.pub_item(&orig_name, "fn").check_expr(ens, &ens_locals, ens.span)?;
+                scope
+                    .pub_item(&orig_name, "fn")
+                    .check_expr(ens, &ens_locals, ens.span)?;
             }
         }
 
         if let Some(ref mut dec) = f.decreases {
             ctx.resolve_expr(dec, &bound_locals)?;
             if check_pub_vis {
-                scope.pub_item(&orig_name, "fn").check_expr(dec, &bound_locals, dec.span)?;
+                scope
+                    .pub_item(&orig_name, "fn")
+                    .check_expr(dec, &bound_locals, dec.span)?;
             }
         }
 
@@ -115,7 +131,9 @@ pub(super) fn resolve_externs(
         for p in &mut d.params {
             ctx.resolve_type(&mut p.ty, p.span)?;
             if d.is_pub {
-                scope.pub_item(&d.name, "extern fn").check_type(&p.ty, p.span)?;
+                scope
+                    .pub_item(&d.name, "extern fn")
+                    .check_type(&p.ty, p.span)?;
             }
             bound_locals.insert(p.name.clone());
             if let Some(ref mut r) = p.refinement {
@@ -123,13 +141,17 @@ pub(super) fn resolve_externs(
                 rl.insert("v".to_string());
                 ctx.resolve_refinement_expr(r, &rl)?;
                 if d.is_pub {
-                    scope.pub_item(&d.name, "extern fn").check_expr(r, &rl, r.span)?;
+                    scope
+                        .pub_item(&d.name, "extern fn")
+                        .check_expr(r, &rl, r.span)?;
                 }
             }
         }
         ctx.resolve_type(&mut d.ret_ty, d.span)?;
         if d.is_pub {
-            scope.pub_item(&d.name, "extern fn").check_type(&d.ret_ty, d.span)?;
+            scope
+                .pub_item(&d.name, "extern fn")
+                .check_type(&d.ret_ty, d.span)?;
             exports.pub_fns.insert(d.name.clone(), d.name.clone());
         }
         resolved_externs.push(d);
@@ -142,7 +164,9 @@ pub(super) fn resolve_drops(
     raw_drops: Vec<(usize, DropDecl)>,
     type_arity: &BTreeMap<String, usize>,
 ) -> Result<Vec<DropDecl>, PkgError> {
-    let CrateScope { spec, source_map, .. } = *scope;
+    let CrateScope {
+        spec, source_map, ..
+    } = *scope;
     let mut resolved_drops: Vec<DropDecl> = Vec::with_capacity(raw_drops.len());
     for (file_idx, mut d) in raw_drops {
         let fail = |code, message: String, hint: &str| {
@@ -232,13 +256,23 @@ pub(super) fn resolve_method_owner(
                     '<' | '[' => depth += 1,
                     '>' | ']' => depth = depth.saturating_sub(1),
                     ',' if depth == 0 => {
-                        parts.push(resolve_method_owner(ctx, &inner[start..i], type_params, span));
+                        parts.push(resolve_method_owner(
+                            ctx,
+                            &inner[start..i],
+                            type_params,
+                            span,
+                        ));
                         start = i + 1;
                     }
                     _ => {}
                 }
             }
-            parts.push(resolve_method_owner(ctx, &inner[start..], type_params, span));
+            parts.push(resolve_method_owner(
+                ctx,
+                &inner[start..],
+                type_params,
+                span,
+            ));
             return format!("{}<{}>", resolved_head, parts.join(", "));
         }
     }

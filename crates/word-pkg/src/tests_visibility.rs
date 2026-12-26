@@ -178,7 +178,10 @@ fn test_mangled_const_theft_and_spoofing_rejected() {
         "crates/victim/src/lib.word",
         "const SECRET: i64 = 42;\npub const PUB_VAL: i64 = 7;\n",
     );
-    td.write("crates/attacker/Word.toml", "[crate]\nname = \"attacker\"\n");
+    td.write(
+        "crates/attacker/Word.toml",
+        "[crate]\nname = \"attacker\"\n",
+    );
     td.write(
         "crates/attacker/src/lib.word",
         "const STOLEN: i64 = victim__SECRET;\npub fn f() -> i64 { ret STOLEN }\n",
@@ -409,7 +412,8 @@ fn test_qualified_struct_literals_resolution_and_visibility() {
         "crates/app/src/main.word",
         "fn main() -> i64 {\n    let s = dep::MyStruct { a: 10, b: 32 };\n    ret s.a + s.b\n}\n",
     );
-    let ws = ResolvedWorkspace::load(td.path()).expect("qualified pub struct literal should resolve");
+    let ws =
+        ResolvedWorkspace::load(td.path()).expect("qualified pub struct literal should resolve");
     let main_fn = ws.crates["app"]
         .own_program
         .functions

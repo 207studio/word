@@ -37,18 +37,42 @@ struct Reg {
 
 impl Reg {
     fn gpr(id: u8) -> Self {
-        Self { code: id & 7, ext: id >= 8 }
+        Self {
+            code: id & 7,
+            ext: id >= 8,
+        }
     }
 }
 
 const CALLEE_SAVED: &[u8] = &[3, 7, 6, 12, 13, 14, 15];
-const RAX: Reg = Reg { code: 0, ext: false };
-const RCX: Reg = Reg { code: 1, ext: false };
-const RDX: Reg = Reg { code: 2, ext: false };
-const RBX: Reg = Reg { code: 3, ext: false };
-const RSP: Reg = Reg { code: 4, ext: false };
-const RSI: Reg = Reg { code: 6, ext: false };
-const RDI: Reg = Reg { code: 7, ext: false };
+const RAX: Reg = Reg {
+    code: 0,
+    ext: false,
+};
+const RCX: Reg = Reg {
+    code: 1,
+    ext: false,
+};
+const RDX: Reg = Reg {
+    code: 2,
+    ext: false,
+};
+const RBX: Reg = Reg {
+    code: 3,
+    ext: false,
+};
+const RSP: Reg = Reg {
+    code: 4,
+    ext: false,
+};
+const RSI: Reg = Reg {
+    code: 6,
+    ext: false,
+};
+const RDI: Reg = Reg {
+    code: 7,
+    ext: false,
+};
 const R8: Reg = Reg { code: 0, ext: true };
 const R9: Reg = Reg { code: 1, ext: true };
 const R10: Reg = Reg { code: 2, ext: true };
@@ -124,7 +148,12 @@ fn forbidden_pe64_intrinsic(kind: IntrinsicKind) -> Option<(&'static str, &'stat
 }
 
 pub fn compile_to_pe64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
-    let module = compile_to_ir(prog, LowerOptions { keep_pub_exports: false })?;
+    let module = compile_to_ir(
+        prog,
+        LowerOptions {
+            keep_pub_exports: false,
+        },
+    )?;
     CodegenPe64::compile_module(&module)
 }
 
@@ -180,7 +209,8 @@ fn call_slots(inst: &Inst) -> usize {
         Inst::Call { args, sret, .. } => (args.len() + usize::from(sret.is_some())).max(4),
         Inst::ExternCall { args, .. } => args.len().max(4),
         Inst::Intrinsic {
-            kind: IntrinsicKind::Trap
+            kind:
+                IntrinsicKind::Trap
                 | IntrinsicKind::MemMove
                 | IntrinsicKind::AtomicLoad
                 | IntrinsicKind::AtomicStore
@@ -206,7 +236,12 @@ impl FnLayout {
         let allocation =
             allocate_with_immediates(func, CALLEE_SAVED, &[], |v| i32::try_from(v).is_ok());
         let call_space = stack_bytes(
-            func.blocks.iter().flat_map(|bb| &bb.insts).map(call_slots).max().unwrap_or(0),
+            func.blocks
+                .iter()
+                .flat_map(|bb| &bb.insts)
+                .map(call_slots)
+                .max()
+                .unwrap_or(0),
         )?;
         let mut offset = call_space
             .checked_add(stack_bytes(allocation.spills)?)
@@ -229,7 +264,9 @@ impl FnLayout {
                 .checked_add(align.saturating_sub(16))
                 .ok_or_else(frame_overflow)?;
             slot_disps.push(offset as i32);
-            offset = offset.checked_add(slot.size.max(1) as u32).ok_or_else(frame_overflow)?;
+            offset = offset
+                .checked_add(slot.size.max(1) as u32)
+                .ok_or_else(frame_overflow)?;
         }
 
         let saved = allocation.used_gprs.iter().copied().map(Reg::gpr).collect();
@@ -243,7 +280,8 @@ impl FnLayout {
     }
 
     fn location(&self, v: ValueId) -> Result<Location, String> {
-        self.allocation.location(v)
+        self.allocation
+            .location(v)
             .ok_or_else(|| format!("codegen (pe64): invalid ValueId({})", v.0))
     }
 
@@ -251,7 +289,10 @@ impl FnLayout {
         match self.location(v)? {
             Location::Reg(id) => Ok(Reg::gpr(id)),
             Location::Stack(_) => Ok(RAX),
-            _ => Err(format!("codegen (pe64): invalid result location for v{}", v.0)),
+            _ => Err(format!(
+                "codegen (pe64): invalid result location for v{}",
+                v.0
+            )),
         }
     }
 
@@ -261,7 +302,9 @@ impl FnLayout {
 
     fn incoming_disp(&self, slot: usize) -> Result<i32, String> {
         let arg_offset = stack_bytes(slot)?;
-        let disp = (self.frame.size + 8).checked_add(arg_offset).ok_or_else(frame_overflow)?;
+        let disp = (self.frame.size + 8)
+            .checked_add(arg_offset)
+            .ok_or_else(frame_overflow)?;
         i32::try_from(disp).map_err(|_| frame_overflow())
     }
 
@@ -463,17 +506,24 @@ impl CodegenPe64 {
                 )
             })?;
             let off = *cg.targets.get(&CallTarget::Func(func.id)).ok_or_else(|| {
-                format!("codegen (pe64): exported function '{}' was not emitted", name)
+                format!(
+                    "codegen (pe64): exported function '{}' was not emitted",
+                    name
+                )
             })?;
             if exports.insert(name.clone(), off).is_some() {
-                return Err(format!("codegen (pe64): duplicate export symbol '{}'", name));
+                return Err(format!(
+                    "codegen (pe64): duplicate export symbol '{}'",
+                    name
+                ));
             }
         }
         cg.assemble_pe32_plus(&imports, &exports)
     }
 
     fn compile_func(&mut self, func: &IrFunc) -> Result<(), String> {
-        self.targets.insert(CallTarget::Func(func.id), self.code.len());
+        self.targets
+            .insert(CallTarget::Func(func.id), self.code.len());
 
         if func.is_extern_c && matches!(func.ret_ty, IrRetTy::Slice | IrRetTy::SRet(_)) {
             return Err(format!(
@@ -530,13 +580,7 @@ impl CodegenPe64 {
             } else {
                 None
             };
-            self.compile_terminator(
-                func,
-                &bb.term,
-                next_bb,
-                &layout,
-                &mut jump_patches,
-            )?;
+            self.compile_terminator(func, &bb.term, next_bb, &layout, &mut jump_patches)?;
         }
 
         for (patch_pos, target_bb) in jump_patches {
@@ -607,7 +651,10 @@ impl CodegenPe64 {
                 self.emit_load_val(reg, arg, layout)?;
                 if Self::value_type(func, arg)?.is_float() {
                     self.emit(&[
-                        0x66, rex(true, false, false, reg.ext), 0x0f, 0x6e,
+                        0x66,
+                        rex(true, false, false, reg.ext),
+                        0x0f,
+                        0x6e,
                         0xc0 | ((idx as u8) << 3) | reg.code,
                     ]);
                 }
@@ -619,8 +666,14 @@ impl CodegenPe64 {
         Ok(())
     }
 
-    fn compile_inst(&mut self, func: &IrFunc, inst: &Inst, layout: &FnLayout) -> Result<(), String> {
+    fn compile_inst(
+        &mut self,
+        func: &IrFunc,
+        inst: &Inst,
+        layout: &FnLayout,
+    ) -> Result<(), String> {
         match inst {
+            Inst::SourceLine(_) => {}
             Inst::ConstInt { dst, val, .. } => {
                 if !matches!(layout.location(*dst)?, Location::Immediate(_)) {
                     let out = layout.output(*dst)?;
@@ -679,7 +732,8 @@ impl CodegenPe64 {
                     ));
                 }
                 for (&arg, &ty) in args.iter().zip(arg_tys) {
-                    if ty == IrType::Unit || Self::value_type(func, arg)?.is_float() != ty.is_float()
+                    if ty == IrType::Unit
+                        || Self::value_type(func, arg)?.is_float() != ty.is_float()
                     {
                         return Err(format!(
                             "codegen (pe64): extern call '{}' has an argument of the wrong class",
@@ -902,7 +956,10 @@ impl CodegenPe64 {
             }
             IntrinsicKind::MemRealloc => {
                 let [ptr, old, new] = args else {
-                    return Err(format!("codegen (pe64): MemRealloc expects 3 args, got {}", args.len()));
+                    return Err(format!(
+                        "codegen (pe64): MemRealloc expects 3 args, got {}",
+                        args.len()
+                    ));
                 };
                 self.emit_load_val(RCX, *ptr, layout)?;
                 self.emit_load_val(RDX, *old, layout)?;
@@ -940,7 +997,10 @@ impl CodegenPe64 {
             .ok_or_else(|| format!("codegen (pe64): invalid target BlockId({})", target_bb))?;
         for op in layout.allocation.edge_copies(target, args)? {
             match op {
-                CopyOp::Move { src, dst: Location::Reg(id) } => {
+                CopyOp::Move {
+                    src,
+                    dst: Location::Reg(id),
+                } => {
                     self.emit_load_location(Reg::gpr(id), src, layout);
                 }
                 CopyOp::Move { src, dst } => {
@@ -1494,8 +1554,9 @@ impl CodegenPe64 {
                 .get(&(*dll, sym.as_str()))
                 .ok_or_else(|| format!("codegen (pe64): unresolved IAT symbol '{}'", sym))?;
             let next_rip = (TEXT_RVA as i64) + (patch_pos as i64) + 4;
-            let disp = i32::try_from((target_rva as i64) - next_rip)
-                .map_err(|_| "codegen (pe64): IAT RIP-relative displacement overflow".to_string())?;
+            let disp = i32::try_from((target_rva as i64) - next_rip).map_err(|_| {
+                "codegen (pe64): IAT RIP-relative displacement overflow".to_string()
+            })?;
             self.code[patch_pos..patch_pos + 4].copy_from_slice(&disp.to_le_bytes());
         }
 
@@ -1511,8 +1572,9 @@ impl CodegenPe64 {
         for &(patch_pos, bss_off) in &self.bss_fixups {
             let target_rva = (bss_rva as i64) + (bss_off as i64);
             let next_rip = (TEXT_RVA as i64) + (patch_pos as i64) + 4;
-            let disp = i32::try_from(target_rva - next_rip)
-                .map_err(|_| "codegen (pe64): .bss RIP-relative displacement overflow".to_string())?;
+            let disp = i32::try_from(target_rva - next_rip).map_err(|_| {
+                "codegen (pe64): .bss RIP-relative displacement overflow".to_string()
+            })?;
             self.code[patch_pos..patch_pos + 4].copy_from_slice(&disp.to_le_bytes());
         }
 
@@ -1964,13 +2026,13 @@ fn emit_section_header(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use word_ir::{IrBinOp, IrExtern, IrUnOp};
     use std::collections::BTreeSet;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use word_ir::{BasicBlock, BlockId, ConstEnv, IrType, TypeLayouts};
+    use word_ir::{IrBinOp, IrExtern, IrUnOp};
     use word_parse::lexer::tokenize;
     use word_parse::parser::Parser;
-    use word_ir::{BasicBlock, BlockId, ConstEnv, IrType, TypeLayouts};
 
     static PE_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2202,13 +2264,21 @@ mod tests {
         assert_eq!(&pe1[sec0..sec0 + 8], b".text\0\0\0");
         let text_chars = read_u32(&pe1, sec0 + 36);
         assert_eq!(text_chars, 0x6000_0020);
-        assert_eq!(text_chars & 0x8000_0000, 0, ".text MUST NOT be writable (W^X)");
+        assert_eq!(
+            text_chars & 0x8000_0000,
+            0,
+            ".text MUST NOT be writable (W^X)"
+        );
 
         let sec1 = sec0 + 40;
         assert_eq!(&pe1[sec1..sec1 + 8], b".rdata\0\0");
         let rdata_chars = read_u32(&pe1, sec1 + 36);
         assert_eq!(rdata_chars, 0x4000_0040);
-        assert_eq!(rdata_chars & 0x2000_0000, 0, ".rdata MUST NOT be executable");
+        assert_eq!(
+            rdata_chars & 0x2000_0000,
+            0,
+            ".rdata MUST NOT be executable"
+        );
 
         let imports = parse_pe_imports(&pe1);
         assert_eq!(
@@ -2395,11 +2465,26 @@ mod tests {
             "objdump -p failed: {}",
             String::from_utf8_lossy(&obj.stderr)
         );
-        assert!(obj_stdout.contains("KERNEL32.dll"), "objdump missing KERNEL32.dll");
-        assert!(obj_stdout.contains("ExitProcess"), "objdump missing ExitProcess");
-        assert!(obj_stdout.contains("WriteFile"), "objdump missing WriteFile");
-        assert!(obj_stdout.contains("VirtualAlloc"), "objdump missing VirtualAlloc");
-        assert!(obj_stdout.contains("VirtualFree"), "objdump missing VirtualFree");
+        assert!(
+            obj_stdout.contains("KERNEL32.dll"),
+            "objdump missing KERNEL32.dll"
+        );
+        assert!(
+            obj_stdout.contains("ExitProcess"),
+            "objdump missing ExitProcess"
+        );
+        assert!(
+            obj_stdout.contains("WriteFile"),
+            "objdump missing WriteFile"
+        );
+        assert!(
+            obj_stdout.contains("VirtualAlloc"),
+            "objdump missing VirtualAlloc"
+        );
+        assert!(
+            obj_stdout.contains("VirtualFree"),
+            "objdump missing VirtualFree"
+        );
     }
 
     #[test]
@@ -2527,7 +2612,8 @@ mod tests {
             "pe64 sat_sub must NOT emit `xor eax, eax` (clobbers RFLAGS!)"
         );
 
-        let alloc_only_prog = parse("fn main() -> i64 { let p: i64 = mem.alloc(4096); ret p & 1; }");
+        let alloc_only_prog =
+            parse("fn main() -> i64 { let p: i64 = mem.alloc(4096); ret p & 1; }");
         let alloc_pe = compile_to_pe64_bytes(&alloc_only_prog).expect("alloc-only compile failed");
         let imports = parse_pe_imports(&alloc_pe);
         assert_eq!(
@@ -3093,33 +3179,57 @@ mod tests {
         let mut module = one_block_module(
             vec![IrType::I64; 6],
             vec![
-                Inst::ConstInt { dst: V(2), val: 3, ty: IrType::I64 },
-                Inst::BinOp { dst: V(3), op: IrBinOp::Add, lhs: V(0), rhs: V(1) },
-                Inst::BinOp { dst: V(4), op: IrBinOp::Shl, lhs: V(3), rhs: V(2) },
-                Inst::BinOp { dst: V(5), op: IrBinOp::Lt, lhs: V(4), rhs: V(1) },
+                Inst::ConstInt {
+                    dst: V(2),
+                    val: 3,
+                    ty: IrType::I64,
+                },
+                Inst::BinOp {
+                    dst: V(3),
+                    op: IrBinOp::Add,
+                    lhs: V(0),
+                    rhs: V(1),
+                },
+                Inst::BinOp {
+                    dst: V(4),
+                    op: IrBinOp::Shl,
+                    lhs: V(3),
+                    rhs: V(2),
+                },
+                Inst::BinOp {
+                    dst: V(5),
+                    op: IrBinOp::Lt,
+                    lhs: V(4),
+                    rhs: V(1),
+                },
             ],
         );
         let func = &mut module.functions[0];
-        func.params = (0..2).map(|id| IrParam::Scalar {
-            name: format!("p{id}"),
-            val: V(id),
-            ty: IrType::I64,
-        }).collect();
+        func.params = (0..2)
+            .map(|id| IrParam::Scalar {
+                name: format!("p{id}"),
+                val: V(id),
+                ty: IrType::I64,
+            })
+            .collect();
         func.value_types[5] = IrType::Bool;
         func.ret_ty = IrRetTy::Scalar(IrType::Bool);
-        func.blocks[0].term = Terminator::Return { val: Some(V(5)), len: None };
+        func.blocks[0].term = Terminator::Return {
+            val: Some(V(5)),
+            len: None,
+        };
         word_ir::verify_module(&module).unwrap();
 
         let mut cg = CodegenPe64::new(&module);
         cg.compile_func(&module.functions[0]).unwrap();
-        assert_eq!(cg.code, [
-            0x53, 0x56, 0x57,
-            0x48, 0x89, 0xcb, 0x48, 0x89, 0xd6,
-            0x48, 0x89, 0xdf, 0x48, 0x01, 0xf7,
-            0x48, 0x89, 0xfb, 0x48, 0xc1, 0xe3, 0x03,
-            0x48, 0x39, 0xf3, 0x40, 0x0f, 0x9c, 0xc7, 0x40, 0x0f, 0xb6, 0xff,
-            0x48, 0x89, 0xf8, 0x5f, 0x5e, 0x5b, 0xc3,
-        ]);
+        assert_eq!(
+            cg.code,
+            [
+                0x53, 0x56, 0x57, 0x48, 0x89, 0xcb, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xdf, 0x48, 0x01,
+                0xf7, 0x48, 0x89, 0xfb, 0x48, 0xc1, 0xe3, 0x03, 0x48, 0x39, 0xf3, 0x40, 0x0f, 0x9c,
+                0xc7, 0x40, 0x0f, 0xb6, 0xff, 0x48, 0x89, 0xf8, 0x5f, 0x5e, 0x5b, 0xc3,
+            ]
+        );
     }
 
     #[test]
@@ -3131,13 +3241,13 @@ mod tests {
         cg.emit_load_reg_disp(r13, R12, -8, MemWidth::I64);
         cg.emit_load_reg_disp(R12, r13, 128, MemWidth::I32);
         cg.emit_canonical(RDI, RSI, IrType::U8);
-        assert_eq!(cg.code, [
-            0x41, 0x88, 0x34, 0x24,
-            0x41, 0x88, 0x7d, 0x00,
-            0x4d, 0x8b, 0x6c, 0x24, 0xf8,
-            0x4d, 0x63, 0xa5, 0x80, 0x00, 0x00, 0x00,
-            0x40, 0x0f, 0xb6, 0xfe,
-        ]);
+        assert_eq!(
+            cg.code,
+            [
+                0x41, 0x88, 0x34, 0x24, 0x41, 0x88, 0x7d, 0x00, 0x4d, 0x8b, 0x6c, 0x24, 0xf8, 0x4d,
+                0x63, 0xa5, 0x80, 0x00, 0x00, 0x00, 0x40, 0x0f, 0xb6, 0xfe,
+            ]
+        );
     }
 
     #[test]
@@ -3146,11 +3256,13 @@ mod tests {
         for count in 0..=10 {
             let mut module = one_block_module(vec![IrType::I64; count], vec![]);
             let func = &mut module.functions[0];
-            func.params = (0..count).map(|id| IrParam::Scalar {
-                name: format!("p{id}"),
-                val: ValueId(id as u32),
-                ty: IrType::I64,
-            }).collect();
+            func.params = (0..count)
+                .map(|id| IrParam::Scalar {
+                    name: format!("p{id}"),
+                    val: ValueId(id as u32),
+                    ty: IrType::I64,
+                })
+                .collect();
             func.blocks[0].insts.push(Inst::Call {
                 dst: None,
                 dst_len: None,
@@ -3164,24 +3276,37 @@ mod tests {
             assert_eq!(layout.spill_base, 8 * count.max(4) as i32);
             let bytes = 8 * (count.max(4) + count) as u32;
             assert_eq!(layout.frame.size, (bytes + 8).next_multiple_of(16) - 8);
-            assert_eq!(layout.incoming_disp(4).unwrap(), layout.frame.size as i32 + 40);
+            assert_eq!(
+                layout.incoming_disp(4).unwrap(),
+                layout.frame.size as i32 + 40
+            );
         }
 
-        let mut module = one_block_module(vec![IrType::Ptr], vec![
-            Inst::SlotAddr { dst: ValueId(0), slot: SlotId(0) },
-        ]);
+        let mut module = one_block_module(
+            vec![IrType::Ptr],
+            vec![Inst::SlotAddr {
+                dst: ValueId(0),
+                slot: SlotId(0),
+            }],
+        );
         for pages in [1, 2, 3] {
             let size = PAGE_SIZE * pages;
             module.functions[0].slots = vec![StackSlot {
-                id: SlotId(0), size: size as i32, align: 16,
+                id: SlotId(0),
+                size: size as i32,
+                align: 16,
             }];
             let mut cg = CodegenPe64::new(&module);
             cg.compile_func(&module.functions[0]).unwrap();
-            assert!(cg.code.windows(10).any(|w| w == [
-                0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00, 0x85, 0x04, 0x24,
-            ]));
+            assert!(cg
+                .code
+                .windows(10)
+                .any(|w| w == [0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00, 0x85, 0x04, 0x24,]));
             if pages > 1 {
-                assert!(cg.code.windows(6).any(|w| w == [0x48, 0x29, 0xc4, 0x85, 0x04, 0x24]));
+                assert!(cg
+                    .code
+                    .windows(6)
+                    .any(|w| w == [0x48, 0x29, 0xc4, 0x85, 0x04, 0x24]));
             }
         }
     }
@@ -3298,7 +3423,10 @@ mod tests {
             (IntrinsicKind::OsExit, 1),
         ] {
             let wrong = vec![ValueId(0); arity + 1];
-            rejected(&intrinsic(kind, wrong, None), &format!("expects {arity} args"));
+            rejected(
+                &intrinsic(kind, wrong, None),
+                &format!("expects {arity} args"),
+            );
         }
         rejected(
             &intrinsic(IntrinsicKind::OsEnv, vec![ValueId(0); 2], Some(ValueId(1))),

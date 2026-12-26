@@ -12,7 +12,10 @@ pub(super) fn is_immediate(n: i64) -> bool {
 #[derive(Clone, Copy)]
 pub(super) enum Fusion {
     Branch(u32),
-    ZeroBranch { reg: u32, equal: bool },
+    ZeroBranch {
+        reg: u32,
+        equal: bool,
+    },
     Madd {
         dst: ValueId,
         addend: ValueId,
@@ -51,11 +54,25 @@ fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
             if index < next {
                 continue;
             }
-            if let [Inst::BinOp { dst: address, op: Add | WrappingAdd, .. },
-                    Inst::Load { dst, addr, offset: 0, width }] = pair
+            if let [Inst::BinOp {
+                dst: address,
+                op: Add | WrappingAdd,
+                ..
+            }, Inst::Load {
+                dst,
+                addr,
+                offset: 0,
+                width,
+            }] = pair
             {
-                if address == addr && uses[addr.0 as usize] == 1 && !func.value_types[dst.0 as usize].is_float() {
-                    fused[addr.0 as usize] = Some(Fusion::IndexedLoad { dst: *dst, width: *width });
+                if address == addr
+                    && uses[addr.0 as usize] == 1
+                    && !func.value_types[dst.0 as usize].is_float()
+                {
+                    fused[addr.0 as usize] = Some(Fusion::IndexedLoad {
+                        dst: *dst,
+                        width: *width,
+                    });
                 }
                 continue;
             }
@@ -102,9 +119,13 @@ fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
                     dst: result,
                     offset: 0,
                     width,
-                }) if addr == dst && matches!(combine, Add | WrappingAdd)
-                    && !right && shift == width.bytes().trailing_zeros()
-                    && !func.value_types[result.0 as usize].is_float() && uses[dst.0 as usize] == 1 => {
+                }) if addr == dst
+                    && matches!(combine, Add | WrappingAdd)
+                    && !right
+                    && shift == width.bytes().trailing_zeros()
+                    && !func.value_types[result.0 as usize].is_float()
+                    && uses[dst.0 as usize] == 1 =>
+                {
                     Some((*result, *width))
                 }
                 _ => None,
@@ -131,6 +152,7 @@ pub(super) struct FnLayout {
     pub(super) slot_disps: Vec<i32>,
     pub(super) incoming: Vec<AbiArg>,
     pub(super) frame_size: u32,
+    spilled_slots: BTreeMap<ValueId, i32>,
     spill_base: i32,
 }
 
@@ -146,9 +168,15 @@ impl FnLayout {
             let Some(&Inst::BinOp { dst, lhs, rhs, .. }) = bb.insts.last() else {
                 continue;
             };
-            if let (Some(Fusion::Branch(cc @ (COND_EQ | COND_NE))), Some(Reg(reg)), Some(Immediate(0))) =
-                (fused[dst.0 as usize], allocation.location(lhs), allocation.location(rhs))
-            {
+            if let (
+                Some(Fusion::Branch(cc @ (COND_EQ | COND_NE))),
+                Some(Reg(reg)),
+                Some(Immediate(0)),
+            ) = (
+                fused[dst.0 as usize],
+                allocation.location(lhs),
+                allocation.location(rhs),
+            ) {
                 fused[dst.0 as usize] = Some(Fusion::ZeroBranch {
                     reg: u32::from(reg),
                     equal: cc == COND_EQ,
@@ -201,6 +229,18 @@ impl FnLayout {
             slot_disps[slot.id.0 as usize] = offset;
         }
         let frame_size = offset.unsigned_abs().next_multiple_of(16);
+        let mut spilled_slots = BTreeMap::new();
+        if allocation.spills > 0 && !slot_disps.is_empty() {
+            for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+                if let Inst::SlotAddr { dst, slot } = inst {
+                    if matches!(allocation.location(*dst), Some(Stack(_))) {
+                        if let Some(&disp) = slot_disps.get(slot.0 as usize) {
+                            spilled_slots.insert(*dst, disp);
+                        }
+                    }
+                }
+            }
+        }
         let incoming = AbiAssigner::new(apple, has_sret).params(&func.params, func.is_extern_c);
         Ok(Self {
             fused,
@@ -210,6 +250,7 @@ impl FnLayout {
             slot_disps,
             incoming,
             frame_size,
+            spilled_slots,
             spill_base,
         })
     }
@@ -321,6 +362,22 @@ impl CodegenAArch64 {
         } else {
             self.gpr(v, X9, layout)
         }
+    }
+
+    pub(super) fn memory_operand(
+        &mut self,
+        addr: ValueId,
+        offset: i32,
+        layout: &FnLayout,
+    ) -> Result<(u32, i32), String> {
+        if let Some(disp) = layout
+            .spilled_slots
+            .get(&addr)
+            .and_then(|d| d.checked_add(offset))
+        {
+            return Ok((FP, disp));
+        }
+        Ok((self.gpr(addr, X9, layout)?, offset))
     }
 
     pub(super) fn gpr(

@@ -1,9 +1,9 @@
 use word_ast::ast::Program;
-use word_parse::lexer::tokenize;
-use word_parse::parser::Parser;
 use word_ir::*;
 use word_ir_interp::{interpret_entry, InterpVal};
 use word_ir_lower::{compile_to_ir, lower_program, LowerOptions};
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))
@@ -376,11 +376,27 @@ fn a_moved_thread_argument_is_dropped_once_by_the_thread() {
 #[test]
 fn unsupported_thread_targets_and_borrows_are_rejected() {
     for (f, stmt, code) in [
-        ("fn w(a: i64, b: i64) -> i64 { ret a; }", "thread.spawn(w, 1)", "E_THREAD_TARGET"),
+        (
+            "fn w(a: i64, b: i64) -> i64 { ret a; }",
+            "thread.spawn(w, 1)",
+            "E_THREAD_TARGET",
+        ),
         ("fn w(a: i64) { }", "thread.spawn(w, 1)", "E_THREAD_TARGET"),
-        ("fn w(view a: i64) -> i64 { ret a; }", "thread.spawn(w, 1)", "E_THREAD_TARGET"),
-        ("fn w(a: i64) -> i64 eff { diverge } { ret a; }", "thread.spawn(w, 1)", "E_THREAD_TARGET"),
-        ("fn w(own a: Slice<u8>) -> i64 { ret 0; }", "thread.spawn(w, \"x\")", "E_THREAD_BORROW"),
+        (
+            "fn w(view a: i64) -> i64 { ret a; }",
+            "thread.spawn(w, 1)",
+            "E_THREAD_TARGET",
+        ),
+        (
+            "fn w(a: i64) -> i64 eff { diverge } { ret a; }",
+            "thread.spawn(w, 1)",
+            "E_THREAD_TARGET",
+        ),
+        (
+            "fn w(own a: Slice<u8>) -> i64 { ret 0; }",
+            "thread.spawn(w, \"x\")",
+            "E_THREAD_BORROW",
+        ),
     ] {
         let e = lower_err(&format!(
             "{f} fn main() -> i64 {{ let h = {stmt}; ret thread.join(h); }}"
@@ -413,9 +429,17 @@ fn trap_and_exit_end_the_block_without_drops() {
         let block = die
             .blocks
             .iter()
-            .find(|b| b.insts.iter().any(|i| matches!(i, Inst::Intrinsic { kind: k, .. } if *k == kind)))
+            .find(|b| {
+                b.insts
+                    .iter()
+                    .any(|i| matches!(i, Inst::Intrinsic { kind: k, .. } if *k == kind))
+            })
             .expect("diverging block");
-        assert!(matches!(block.term, Terminator::Unreachable), "{}", format_module(&m));
+        assert!(
+            matches!(block.term, Terminator::Unreachable),
+            "{}",
+            format_module(&m)
+        );
         assert!(
             matches!(block.insts.last(), Some(Inst::Intrinsic { kind: k, .. }) if *k == kind),
             "{}",
@@ -445,13 +469,20 @@ fn environment_and_syscall_intrinsics_have_the_contract_shapes() {
     );
     assert_eq!(
         kinds(&m, "main"),
-        [IntrinsicKind::OsEnvLen, IntrinsicKind::OsEnv, IntrinsicKind::OsSyscall6]
+        [
+            IntrinsicKind::OsEnvLen,
+            IntrinsicKind::OsEnv,
+            IntrinsicKind::OsSyscall6
+        ]
     );
 }
 
 #[test]
 fn selfhost_bootstrap_lowers() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../selfhost/wordc_bootstrap.word");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../selfhost/wordc_bootstrap.word"
+    );
     let src = std::fs::read_to_string(path).expect("read bootstrap");
     let m = verified(&src);
     assert!(m.uses_intrinsic(IntrinsicKind::OsSyscall6));
@@ -483,21 +514,18 @@ fn borrowing_a_droppable_through_a_projection_does_not_drop_it() {
 
 #[test]
 fn a_diverging_arm_of_an_aggregate_match_has_no_value() {
-    let (r, _) = run(
-        "struct P { a: i64, b: i64 }
+    let (r, _) = run("struct P { a: i64, b: i64 }
          fn pick(k: i64) -> P {
              let p: P = match k { 0 => rt.trap(), _ => P { a: k, b: 2 } };
              ret p;
          }
-         fn main() -> i64 { let p = pick(40); ret p.a + p.b; }",
-    );
+         fn main() -> i64 { let p = pick(40); ret p.a + p.b; }");
     assert_eq!(r, 42);
 }
 
 #[test]
 fn m2a_methods_try_if_match_contextual_variants_execute() {
-    let (r, _) = run(
-        r#"
+    let (r, _) = run(r#"
         enum Result<T, E> {
             Ok(T),
             Err(E),
@@ -561,15 +589,13 @@ fn m2a_methods_try_if_match_contextual_variants_execute() {
             let bonus: i64 = if ok_val == 12 && err_val == -1 { 30 } else { 0 };
             ret ok_val + bonus;
         }
-        "#,
-    );
+        "#);
     assert_eq!(r, 42);
 }
 
 #[test]
 fn m2b_iface_generic_dispatch_executes_statically() {
-    let (r, _) = run(
-        r#"
+    let (r, _) = run(r#"
         pub iface Ord {
             fn cmp(view self, view other: Self) -> i64
                 ens ret >= -1 && ret <= 1;
@@ -614,7 +640,6 @@ fn m2b_iface_generic_dispatch_executes_statically() {
             }
             ret 0;
         }
-        "#,
-    );
+        "#);
     assert_eq!(r, 42);
 }

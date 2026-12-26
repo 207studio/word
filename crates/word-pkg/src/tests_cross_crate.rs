@@ -4,7 +4,7 @@ use word_ast::ast::{ExprKind, StmtKind};
 
 use crate::manifest::parse_manifest;
 use crate::resolve::ResolvedWorkspace;
-use crate::test_support::{TempDir, two_crate_ws, fn_names};
+use crate::test_support::{fn_names, two_crate_ws, TempDir};
 use crate::PkgErrorCode;
 
 const GENERIC_LIB: &str = r#"
@@ -40,7 +40,10 @@ fn main() -> i64 {
     let ws = ResolvedWorkspace::load(td.path()).unwrap();
     let app = &ws.crates["app"];
     let wrap = &app.own_program.functions[0];
-    assert_eq!(wrap.params[0].ty.display(), "dep__Pair<u8, dep__Option<i64>>");
+    assert_eq!(
+        wrap.params[0].ty.display(),
+        "dep__Pair<u8, dep__Option<i64>>"
+    );
 
     let verify = &app.verify_program;
     let body_len = |name: &str| {
@@ -56,7 +59,14 @@ fn main() -> i64 {
     assert_eq!(body_len("dep__plain"), Some(1));
     assert_eq!(body_len("dep__unused"), None);
     assert!(verify.structs.iter().any(|s| s.name == "dep__Secret"));
-    assert_eq!(verify.consts.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["dep__HIDDEN"]);
+    assert_eq!(
+        verify
+            .consts
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["dep__HIDDEN"]
+    );
 
     let (linked, _) = ws.linked_program_with_dce("app", "linux-x64").unwrap();
     assert!(fn_names(&linked).contains(&"dep__inner"));
@@ -69,7 +79,11 @@ fn main() -> i64 {
 fn test_private_generic_and_helper_stay_unnameable() {
     for call in ["dep::inner::<i64>(1)", "dep::helper(1)", "dep__helper(1)"] {
         let td = TempDir::new("generic_private");
-        two_crate_ws(&td, GENERIC_LIB, &format!("fn main() -> i64 {{ ret {call} }}\n"));
+        two_crate_ws(
+            &td,
+            GENERIC_LIB,
+            &format!("fn main() -> i64 {{ ret {call} }}\n"),
+        );
         let err = ResolvedWorkspace::load(td.path()).unwrap_err();
         assert_eq!(err.code, PkgErrorCode::VisibilityDenied, "{call}");
     }
@@ -125,8 +139,16 @@ fn main() -> i64 {
 #[test]
 fn test_drop_must_be_owned_and_unique() {
     let cases = [
-        ("pub struct G { v: i64 }\n", "use dep::G\ndrop G(self) { }\nfn main() -> i64 { ret 0 }\n", PkgErrorCode::UnresolvedSymbol),
-        ("pub struct G<T> { v: T }\ndrop G(self) { }\n", "fn main() -> i64 { ret 0 }\n", PkgErrorCode::UnresolvedSymbol),
+        (
+            "pub struct G { v: i64 }\n",
+            "use dep::G\ndrop G(self) { }\nfn main() -> i64 { ret 0 }\n",
+            PkgErrorCode::UnresolvedSymbol,
+        ),
+        (
+            "pub struct G<T> { v: T }\ndrop G(self) { }\n",
+            "fn main() -> i64 { ret 0 }\n",
+            PkgErrorCode::UnresolvedSymbol,
+        ),
     ];
     for (lib, app, code) in cases {
         let td = TempDir::new("drop_bad");
@@ -134,7 +156,11 @@ fn test_drop_must_be_owned_and_unique() {
         assert_eq!(ResolvedWorkspace::load(td.path()).unwrap_err().code, code);
     }
     let td = TempDir::new("drop_dup");
-    two_crate_ws(&td, "pub struct G { v: i64 }\ndrop G(self) { }\n", "fn main() -> i64 { ret 0 }\n");
+    two_crate_ws(
+        &td,
+        "pub struct G { v: i64 }\ndrop G(self) { }\n",
+        "fn main() -> i64 { ret 0 }\n",
+    );
     td.write("dep/src/more.word", "drop G(self) { }\n");
     assert_eq!(
         ResolvedWorkspace::load(td.path()).unwrap_err().code,
@@ -197,15 +223,34 @@ fn main() -> i64 eff { ffi } {
 fn test_extern_conflicts_and_reserved_names_rejected() {
     let main = "fn main() -> i64 { ret 0 }\n";
     let cases = [
-        ("pub extern \"C\" fn f(x: i32) -> i32;\n", "extern \"C\" fn f(x: i64) -> i64;\n"),
-        ("pub extern \"C\" fn f(x: i32) -> i32 { ret x }\n", "extern \"C\" fn f(x: i64) -> i64;\n"),
-        ("pub extern \"C\" fn f(x: i32) -> i32 eff { io } { ret x }\n", "extern \"C\" fn f(x: i32) -> i32;\n"),
-        ("extern \"C\" fn f() -> i32 { ret 1 }\n", "extern \"C\" fn f() -> i32 { ret 2 }\n"),
+        (
+            "pub extern \"C\" fn f(x: i32) -> i32;\n",
+            "extern \"C\" fn f(x: i64) -> i64;\n",
+        ),
+        (
+            "pub extern \"C\" fn f(x: i32) -> i32 { ret x }\n",
+            "extern \"C\" fn f(x: i64) -> i64;\n",
+        ),
+        (
+            "pub extern \"C\" fn f(x: i32) -> i32 eff { io } { ret x }\n",
+            "extern \"C\" fn f(x: i32) -> i32;\n",
+        ),
+        (
+            "extern \"C\" fn f() -> i32 { ret 1 }\n",
+            "extern \"C\" fn f() -> i32 { ret 2 }\n",
+        ),
         (main, "extern \"C\" fn dep__secret() -> i64;\n"),
-        (main, "extern \"C\" fn f() -> i64;\nextern \"C\" fn f() -> i32;\n"),
+        (
+            main,
+            "extern \"C\" fn f() -> i64;\nextern \"C\" fn f() -> i32;\n",
+        ),
     ];
     for (i, (lib, app)) in cases.iter().enumerate() {
-        let lib = if *lib == main { "pub fn x() -> i64 { ret 0 }\n" } else { lib };
+        let lib = if *lib == main {
+            "pub fn x() -> i64 { ret 0 }\n"
+        } else {
+            lib
+        };
         let td = TempDir::new("ffi_bad");
         two_crate_ws(&td, lib, &format!("{app}{main}"));
         let err = ResolvedWorkspace::load(td.path())
@@ -248,7 +293,10 @@ fn test_typed_consts_and_ffi_effect_budget() {
     .unwrap()
     .package
     .unwrap();
-    assert_eq!(pkg.allowed_effects, Some(BTreeSet::from(["ffi".to_string()])));
+    assert_eq!(
+        pkg.allowed_effects,
+        Some(BTreeSet::from(["ffi".to_string()]))
+    );
 
     let td = TempDir::new("typed_const");
     td.write("Word.toml", "[package]\nname = \"app\"\nkind = \"bin\"\n");
@@ -257,7 +305,10 @@ fn test_typed_consts_and_ffi_effect_budget() {
         "const N: u32 = 4\nfn main() -> i64 { let a = [0; N]; ret 0 }\n",
     );
     ResolvedWorkspace::load(td.path()).unwrap();
-    td.write("src/main.word", "const N: i8 = 200\nfn main() -> i64 { ret 0 }\n");
+    td.write(
+        "src/main.word",
+        "const N: i8 = 200\nfn main() -> i64 { ret 0 }\n",
+    );
     assert_eq!(
         ResolvedWorkspace::load(td.path()).unwrap_err().code,
         PkgErrorCode::ConstEval
@@ -327,6 +378,9 @@ fn main() -> i64 {
     );
     let ws = ResolvedWorkspace::load(td.path()).unwrap();
     let linked = ws.linked_program("app", "linux-x64").unwrap();
-    assert!(linked.functions.iter().any(|f| f.name == "dep__Meter__m_inc"));
+    assert!(linked
+        .functions
+        .iter()
+        .any(|f| f.name == "dep__Meter__m_inc"));
     assert!(linked.functions.iter().any(|f| f.name == "main"));
 }

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -11,7 +12,7 @@ use word_ir::{
 };
 
 use crate::macho64::{wrap_macho64_arm64_object, ApplePlatform};
-use crate::{elf_from_module, apple_artifact};
+use crate::{apple_artifact, elf_from_module};
 
 struct F {
     func: IrFunc,
@@ -201,7 +202,9 @@ impl F {
         let inner = self.block();
         let done = self.block();
         let i = self.value(IrType::I64);
-        self.func.blocks[head.0 as usize].params.push((i, IrType::I64));
+        self.func.blocks[head.0 as usize]
+            .params
+            .push((i, IrType::I64));
         self.term(Terminator::Jump {
             target: head,
             args: vec![zero],
@@ -291,12 +294,20 @@ fn scratch() -> PathBuf {
     dir.canonicalize().expect("canonical scratch")
 }
 
-fn finish(mut cmd: Command) -> Output {
+fn finish(mut cmd: Command, input: Option<&[u8]>) -> Output {
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn");
+    if let Some(input) = input {
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input)
+            .expect("send ELF");
+    }
     let start = Instant::now();
     while child.try_wait().expect("wait").is_none() {
         if start.elapsed() > Duration::from_secs(120) {
@@ -325,7 +336,14 @@ fn docker_ready() -> bool {
     static READY: OnceLock<bool> = OnceLock::new();
     *READY.get_or_init(|| {
         docker()
-            .args(["run", "--rm", "--platform", "linux/arm64", "busybox", "true"])
+            .args([
+                "run",
+                "--rm",
+                "--platform",
+                "linux/arm64",
+                "busybox",
+                "true",
+            ])
             .output()
             .is_ok_and(|o| o.status.success())
     })
@@ -337,22 +355,28 @@ fn run_linux(module: &IrModule, env: &[&str], args: &[&str]) -> Option<Output> {
         eprintln!("SKIP: docker linux/arm64 unavailable; ELF compiled but not executed");
         return None;
     }
-    let dir = scratch();
-    let bin = dir.join("p");
-    std::fs::write(&bin, elf).expect("write elf");
-    let mut perms = std::fs::metadata(&bin).expect("meta").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&bin, perms).expect("chmod");
     let mut cmd = docker();
-    cmd.args(["run", "--rm", "--platform", "linux/arm64", "-v"])
-        .arg(format!("{}:/w:ro", dir.display()));
+    cmd.args([
+        "run",
+        "--rm",
+        "--platform",
+        "linux/arm64",
+        "--network=none",
+        "-i",
+    ])
+    .stdin(Stdio::piped());
     for e in env {
         cmd.args(["-e", e]);
     }
-    cmd.args(["busybox", "/w/p"]).args(args);
-    let out = finish(cmd);
-    let _ = std::fs::remove_dir_all(&dir);
-    Some(out)
+    cmd.args([
+        "busybox",
+        "sh",
+        "-ec",
+        r#"cat >/tmp/p && chmod +x /tmp/p && exec /tmp/p "$@""#,
+        "sh",
+    ])
+    .args(args);
+    Some(finish(cmd, Some(&elf)))
 }
 
 fn run_macos(module: &IrModule, env: &[&str], args: &[&str]) -> Option<Output> {
@@ -370,15 +394,23 @@ fn run_macos(module: &IrModule, env: &[&str], args: &[&str]) -> Option<Output> {
         .arg(&bin)
         .output()
         .expect("cc");
-    assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
-    assert!(cc.stderr.is_empty(), "{}", String::from_utf8_lossy(&cc.stderr));
+    assert!(
+        cc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    assert!(
+        cc.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
     let mut cmd = Command::new(&bin);
     cmd.current_dir(&dir).args(args);
     for e in env {
         let (k, v) = e.split_once('=').expect("env");
         cmd.env(k, v);
     }
-    let out = finish(cmd);
+    let out = finish(cmd, None);
     let _ = std::fs::remove_dir_all(&dir);
     Some(out)
 }
@@ -389,12 +421,7 @@ enum Os {
     Mac,
 }
 
-fn both(
-    build: impl Fn(Os) -> IrModule,
-    env: &[&str],
-    args: &[&str],
-    verify: impl Fn(Os, Output),
-) {
+fn both(build: impl Fn(Os) -> IrModule, env: &[&str], args: &[&str], verify: impl Fn(Os, Output)) {
     if let Some(out) = run_macos(&build(Os::Mac), env, args) {
         verify(Os::Mac, out);
     }
@@ -569,7 +596,12 @@ fn env_module(_: Os) -> IrModule {
     let (e, el) = m.str(&mut f, "WORD_EMPTY");
     let n = f.intr(K::OsEnvLen, &[e, el]);
     f.check_eq(n, 0, 9);
-    for (key, code) in [("WORD_", 10), ("WORD_TT", 11), ("WORD_T=h", 12), ("WORD_T\0x", 13)] {
+    for (key, code) in [
+        ("WORD_", 10),
+        ("WORD_TT", 11),
+        ("WORD_T=h", 12),
+        ("WORD_T\0x", 13),
+    ] {
         let (k, kl) = m.str(&mut f, key);
         let n = f.intr(K::OsEnvLen, &[k, kl]);
         f.check_eq(n, -1, code);
@@ -591,9 +623,12 @@ fn env_module(_: Os) -> IrModule {
 
 #[test]
 fn argv_env_and_exit_from_nested_call() {
-    both(env_module, &["WORD_T=hello", "WORD_EMPTY="], &["ab", "c"], |os, out| {
-        assert_code(os, &out, 42)
-    });
+    both(
+        env_module,
+        &["WORD_T=hello", "WORD_EMPTY="],
+        &["ab", "c"],
+        |os, out| assert_code(os, &out, 42),
+    );
 }
 
 const N: i64 = 100_000;
@@ -916,13 +951,23 @@ fn ios_objects_link_against_the_device_sdk() {
         let o = dir.join("p.o");
         std::fs::write(&o, obj).expect("write");
         let cc = Command::new("xcrun")
-            .args(["--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios17.0"])
+            .args([
+                "--sdk",
+                "iphoneos",
+                "clang",
+                "-target",
+                "arm64-apple-ios17.0",
+            ])
             .arg(&o)
             .arg("-o")
             .arg(dir.join("p"))
             .output()
             .expect("clang");
-        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        assert!(
+            cc.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1149,9 +1194,10 @@ fn release_loop_uses_direct_alu_fpu_and_flag_branches() {
     let words = instruction_words(&artifact.code);
     let end = words
         .iter()
-        .position(|w| w >> 25 == 0b0001011)
-        .expect("backedge");
-    let start = (end as i32 + ((words[end] << 6) as i32 >> 6)) as usize;
+        .position(|w| w & 0xFF80_001F == 0x5480_000B)
+        .expect("backward b.lt");
+    let displacement = (words[end] << 8) as i32 >> 13;
+    let start = end.checked_add_signed(displacement as isize).unwrap();
     let body = &words[start..=end];
     assert!(
         body.iter().all(|w| w & 0x0A00_0000 != 0x0800_0000),

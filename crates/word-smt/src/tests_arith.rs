@@ -37,12 +37,18 @@ fn normalize_rounds_positive_constant_up() {
 #[test]
 fn normalize_keeps_negative_coefficient_sign() {
     assert_eq!(normalized(&[("x", -2)], 1), lin(&[("x", -1)], 1));
-    assert_eq!(normalized(&[("x", -4), ("y", -4)], -5), lin(&[("x", -1), ("y", -1)], -1));
+    assert_eq!(
+        normalized(&[("x", -4), ("y", -4)], -5),
+        lin(&[("x", -1), ("y", -1)], -1)
+    );
 }
 
 #[test]
 fn normalize_rounds_negative_constant_toward_zero() {
-    assert_eq!(normalized(&[("x", 6), ("y", 4)], -3), lin(&[("x", 3), ("y", 2)], -1));
+    assert_eq!(
+        normalized(&[("x", 6), ("y", 4)], -3),
+        lin(&[("x", 3), ("y", 2)], -1)
+    );
     assert_eq!(normalized(&[("x", 3)], -7), lin(&[("x", 1)], -2));
     assert_eq!(normalized(&[("x", 5)], -10), lin(&[("x", 1)], -2));
 }
@@ -66,7 +72,11 @@ fn gcd_gap_equalities_are_unsat_and_their_twins_are_sat() {
     ];
     for (terms, gap, feasible) in cases {
         let infeasible = Formula::eq(lin(terms, 0), c(gap));
-        assert_eq!(check_sat(&infeasible), SatResult::Unsat, "{terms:?} == {gap}");
+        assert_eq!(
+            check_sat(&infeasible),
+            SatResult::Unsat,
+            "{terms:?} == {gap}"
+        );
         assert_verified_sat(&Formula::eq(lin(terms, 0), c(feasible)));
     }
 }
@@ -147,12 +157,30 @@ fn starved_configs() -> Vec<SolverConfig> {
     for limit in [0, 1] {
         let base = SolverConfig::default();
         out.extend([
-            SolverConfig { dpll_budget: limit, ..base },
-            SolverConfig { max_dpll_depth: limit, ..base },
-            SolverConfig { fm_work_budget: limit, ..base },
-            SolverConfig { max_fm_ineqs: limit, ..base },
-            SolverConfig { max_bb_depth: limit, ..base },
-            SolverConfig { coi_dead_branch_limit: limit, ..base },
+            SolverConfig {
+                dpll_budget: limit,
+                ..base
+            },
+            SolverConfig {
+                max_dpll_depth: limit,
+                ..base
+            },
+            SolverConfig {
+                fm_work_budget: limit,
+                ..base
+            },
+            SolverConfig {
+                max_fm_ineqs: limit,
+                ..base
+            },
+            SolverConfig {
+                max_bb_depth: limit,
+                ..base
+            },
+            SolverConfig {
+                coi_dead_branch_limit: limit,
+                ..base
+            },
         ]);
     }
     out
@@ -160,7 +188,10 @@ fn starved_configs() -> Vec<SolverConfig> {
 
 fn split_heavy(lower: i128) -> Formula {
     Formula::And(vec![
-        Formula::Or(vec![omega_polytope(lower), Formula::eq(lin(&[("x", 2)], 0), c(1))]),
+        Formula::Or(vec![
+            omega_polytope(lower),
+            Formula::eq(lin(&[("x", 2)], 0), c(1)),
+        ]),
         Formula::Or(vec![
             Formula::le(var("y"), c(100)),
             Formula::ge(var("y"), c(200)),
@@ -275,6 +306,38 @@ fn i128_max_point_and_i128_min_constant_are_satisfiable() {
     assert_eq!(check_sat(&top), SatResult::Sat(model(&[("x", i128::MAX)])));
     let loose = Formula::Le(lin(&[("x", 1)], i128::MIN));
     assert_verified_sat(&loose);
+}
+
+#[test]
+fn disjoint_integer_bounds_precede_overflowing_projection_and_substitution() {
+    let high = Formula::Le(lin(&[("x", -1)], i128::MAX));
+    let low = Formula::Le(lin(&[("x", 1)], 5));
+    assert_eq!(check_sat(&Formula::And(vec![high, low])), SatResult::Unsat);
+    let factor = 1_i128 << 64;
+    let chain = Formula::And(vec![
+        Formula::eq(lin(&[("x", factor)], 0), var("y")),
+        Formula::eq(lin(&[("y", factor)], 0), var("z")),
+        Formula::Le(lin(&[("x", -3)], 8)),
+        Formula::Le(lin(&[("x", 2)], -5)),
+    ]);
+    assert_eq!(check_sat(&chain), SatResult::Unsat);
+}
+
+#[test]
+fn checked_zero_witness_survives_overflowing_intermediate_coefficients() {
+    let factor = 1_i128 << 64;
+    for limit in [0, 3] {
+        let f = Formula::And(vec![
+            Formula::eq(lin(&[("x", factor)], 0), var("y")),
+            Formula::eq(lin(&[("y", factor)], 0), var("z")),
+            Formula::ge(var("x"), c(0)),
+            Formula::le(var("x"), c(limit)),
+        ]);
+        assert_eq!(
+            assert_verified_sat(&f),
+            model(&[("x", 0), ("y", 0), ("z", 0)])
+        );
+    }
 }
 
 #[test]

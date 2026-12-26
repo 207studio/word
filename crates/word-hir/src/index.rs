@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 
-use word_ast::ast::{
-    DropDecl, Expr, ExprKind, FnDecl, MatchArm, Span, Stmt, StmtKind, StructDecl,
-};
+use word_ast::ast::{DropDecl, Expr, ExprKind, FnDecl, MatchArm, Span, Stmt, StmtKind, StructDecl};
 
 use crate::hir::{
     HirDrop, HirError, HirExpr, HirExprKind, HirFn, HirMatchArm, HirStmt, HirStmtKind, HirStruct,
@@ -79,16 +77,12 @@ impl<'a> Mirror<'a> {
                 Pair::Expr(a, h) => {
                     (a.span == h.span).then_some(()).ok_or(a.span)?;
                     self.expr_pair(a, h).ok_or(a.span)?;
-                    self.index
-                        .exprs
-                        .insert(std::ptr::from_ref(a) as usize, h);
+                    self.index.exprs.insert(std::ptr::from_ref(a) as usize, h);
                 }
                 Pair::Stmt(a, h) => {
                     (a.span == h.span).then_some(()).ok_or(a.span)?;
                     self.stmt_pair(a, h).ok_or(a.span)?;
-                    self.index
-                        .stmts
-                        .insert(std::ptr::from_ref(a) as usize, h);
+                    self.index.stmts.insert(std::ptr::from_ref(a) as usize, h);
                 }
             }
         }

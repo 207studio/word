@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use word_ast::ast::{
-    builtin_os_resources, builtin_os_result_enums, Program, ResourceDecl, Span,
-};
+use word_ast::ast::{builtin_os_resources, builtin_os_result_enums, Program, ResourceDecl, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CrateId(pub u32);
@@ -183,7 +181,10 @@ impl DefTable {
             if ids.len() == 1 {
                 return Some(ids[0]);
             }
-            if let Some(&same) = ids.iter().find(|&&id| self.get(id).crate_name == context_crate) {
+            if let Some(&same) = ids
+                .iter()
+                .find(|&&id| self.get(id).crate_name == context_crate)
+            {
                 return Some(same);
             }
         }
@@ -250,35 +251,95 @@ impl DefTable {
     pub fn from_program(program: &Program) -> Self {
         let mut t = Self::new();
         for s in &program.structs {
-            t.insert(&s.crate_name, &s.name, Visibility::from_bool(s.is_pub), DefKind::Struct, s.span);
+            t.insert(
+                &s.crate_name,
+                &s.name,
+                Visibility::from_bool(s.is_pub),
+                DefKind::Struct,
+                s.span,
+            );
         }
         for e in &program.enums {
-            t.insert(&e.crate_name, &e.name, Visibility::from_bool(e.is_pub), DefKind::Enum, e.span);
+            t.insert(
+                &e.crate_name,
+                &e.name,
+                Visibility::from_bool(e.is_pub),
+                DefKind::Enum,
+                e.span,
+            );
         }
         for r in &program.resources {
-            t.insert(&r.crate_name, &r.name, Visibility::from_bool(r.is_pub), DefKind::Resource, r.span);
+            t.insert(
+                &r.crate_name,
+                &r.name,
+                Visibility::from_bool(r.is_pub),
+                DefKind::Resource,
+                r.span,
+            );
         }
         for a in &program.type_aliases {
-            t.insert(&a.crate_name, &a.name, Visibility::from_bool(a.is_pub), DefKind::TypeAlias, a.span);
+            t.insert(
+                &a.crate_name,
+                &a.name,
+                Visibility::from_bool(a.is_pub),
+                DefKind::TypeAlias,
+                a.span,
+            );
         }
         for c in &program.consts {
-            t.insert(&c.crate_name, &c.name, Visibility::from_bool(c.is_pub), DefKind::Const, c.span);
+            t.insert(
+                &c.crate_name,
+                &c.name,
+                Visibility::from_bool(c.is_pub),
+                DefKind::Const,
+                c.span,
+            );
         }
         for i in &program.ifaces {
-            t.insert(&i.crate_name, &i.name, Visibility::from_bool(i.is_pub), DefKind::Iface, i.span);
+            t.insert(
+                &i.crate_name,
+                &i.name,
+                Visibility::from_bool(i.is_pub),
+                DefKind::Iface,
+                i.span,
+            );
         }
         for f in &program.functions {
-            t.insert(&f.crate_name, &f.name, Visibility::from_bool(f.is_pub), DefKind::Fn, f.span);
+            t.insert(
+                &f.crate_name,
+                &f.name,
+                Visibility::from_bool(f.is_pub),
+                DefKind::Fn,
+                f.span,
+            );
         }
         for e in &program.extern_fns {
-            t.insert(&e.crate_name, &e.name, Visibility::from_bool(e.is_pub), DefKind::ExternFn, e.span);
+            t.insert(
+                &e.crate_name,
+                &e.name,
+                Visibility::from_bool(e.is_pub),
+                DefKind::ExternFn,
+                e.span,
+            );
         }
         for imp in &program.iface_impls {
             let label = format!("impl {} for {}", imp.iface_name, imp.target_base);
-            t.insert(&imp.crate_name, &label, Visibility::Public, DefKind::IfaceImpl, imp.span);
+            t.insert(
+                &imp.crate_name,
+                &label,
+                Visibility::Public,
+                DefKind::IfaceImpl,
+                imp.span,
+            );
         }
         for d in &program.drops {
-            t.insert(&d.crate_name, &d.type_name, Visibility::Public, DefKind::Drop, d.span);
+            t.insert(
+                &d.crate_name,
+                &d.type_name,
+                Visibility::Public,
+                DefKind::Drop,
+                d.span,
+            );
         }
         t.add_builtins(program);
         t

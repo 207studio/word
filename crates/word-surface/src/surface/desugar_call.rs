@@ -20,7 +20,12 @@ impl<'a> ControlDesugar<'a> {
                     if (self.places.fn_arg_is_not_inout(&callee, i)
                         && self.caller_place_is_scalar(&d))
                         || self.places.fn_arg_is_copy_scalar(&callee, i)
-                        || self.places.iface_arg_is_hoistable_copy(&callee, i, &type_args, &self.copy_tps)
+                        || self.places.iface_arg_is_hoistable_copy(
+                            &callee,
+                            i,
+                            &type_args,
+                            &self.copy_tps,
+                        )
                         || (self.places.fn_arg_is_not_inout(&callee, i)
                             && self.caller_place_is_pure_pod(&d))
                         || (self.places.fn_arg_is_non_mutated(&callee, i)

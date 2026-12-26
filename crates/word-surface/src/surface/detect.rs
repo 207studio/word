@@ -1,6 +1,6 @@
 use word_ast::ast::*;
 
-use super::{expr_has_control};
+use super::expr_has_control;
 
 pub(super) fn stmts_have_control(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
@@ -14,18 +14,17 @@ pub(super) fn stmts_have_control(stmts: &[Stmt]) -> bool {
             scrutinee, arms, ..
         }
         | StmtKind::Match { scrutinee, arms } => {
-            expr_has_control(scrutinee) || arms.iter().any(|a| {
-                a.pattern.as_ref().is_some_and(expr_has_control) || stmts_have_control(&a.body)
-            })
+            expr_has_control(scrutinee)
+                || arms.iter().any(|a| {
+                    a.pattern.as_ref().is_some_and(expr_has_control) || stmts_have_control(&a.body)
+                })
         }
         StmtKind::If {
             cond,
             then_body,
             else_body,
         } => {
-            expr_has_control(cond)
-                || stmts_have_control(then_body)
-                || stmts_have_control(else_body)
+            expr_has_control(cond) || stmts_have_control(then_body) || stmts_have_control(else_body)
         }
         StmtKind::While { cond, body, .. } => expr_has_control(cond) || stmts_have_control(body),
         StmtKind::Return(e) | StmtKind::Expr(e) => expr_has_control(e),
@@ -44,26 +43,29 @@ pub(super) fn program_needs_surface_resolve(program: &Program) -> bool {
                 .any(|d| d.as_ref().is_some_and(expr_needs_surface))
                 || s.invariants.iter().any(expr_needs_surface)
                 || s.models.iter().any(|m| expr_needs_surface(&m.expr))
-        }) || program.ifaces.iter().any(|iface| {
-        iface.methods.iter().any(|m| {
-            m.params
+        })
+        || program.ifaces.iter().any(|iface| {
+            iface.methods.iter().any(|m| {
+                m.params
+                    .iter()
+                    .any(|p| p.refinement.as_ref().is_some_and(expr_needs_surface))
+                    || m.requires.iter().any(expr_needs_surface)
+                    || m.ensures.iter().any(expr_needs_surface)
+                    || m.ret_refinement.as_ref().is_some_and(expr_needs_surface)
+                    || m.decreases.as_ref().is_some_and(expr_needs_surface)
+            })
+        })
+        || program.functions.iter().any(|f| {
+            f.params
                 .iter()
                 .any(|p| p.refinement.as_ref().is_some_and(expr_needs_surface))
-                || m.requires.iter().any(expr_needs_surface)
-                || m.ensures.iter().any(expr_needs_surface)
-                || m.ret_refinement.as_ref().is_some_and(expr_needs_surface)
-                || m.decreases.as_ref().is_some_and(expr_needs_surface)
+                || f.requires.iter().any(expr_needs_surface)
+                || f.ensures.iter().any(expr_needs_surface)
+                || f.ret_refinement.as_ref().is_some_and(expr_needs_surface)
+                || f.decreases.as_ref().is_some_and(expr_needs_surface)
+                || stmts_need_surface(&f.body)
         })
-    }) || program.functions.iter().any(|f| {
-        f.params
-            .iter()
-            .any(|p| p.refinement.as_ref().is_some_and(expr_needs_surface))
-            || f.requires.iter().any(expr_needs_surface)
-            || f.ensures.iter().any(expr_needs_surface)
-            || f.ret_refinement.as_ref().is_some_and(expr_needs_surface)
-            || f.decreases.as_ref().is_some_and(expr_needs_surface)
-            || stmts_need_surface(&f.body)
-    }) || program.drops.iter().any(|d| stmts_need_surface(&d.body))
+        || program.drops.iter().any(|d| stmts_need_surface(&d.body))
 }
 
 fn stmts_need_surface(stmts: &[Stmt]) -> bool {

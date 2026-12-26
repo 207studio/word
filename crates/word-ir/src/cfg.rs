@@ -38,8 +38,11 @@ pub(crate) struct Traversal {
 
 impl Traversal {
     pub fn blocks(func: &IrFunc) -> Self {
-        let successors: Vec<Vec<_>> = func
-            .blocks
+        Self::from_entry(&Self::successors(func))
+    }
+
+    fn successors(func: &IrFunc) -> Vec<Vec<usize>> {
+        func.blocks
             .iter()
             .map(|block| {
                 block
@@ -50,8 +53,27 @@ impl Traversal {
                     .filter(|&target| target < func.blocks.len())
                     .collect()
             })
-            .collect();
-        Self::from_entry(&successors)
+            .collect()
+    }
+
+    pub fn for_allocation(func: &IrFunc) -> (Self, Vec<usize>) {
+        let mut successors = Self::successors(func);
+        let traversal = Self::from_entry(&successors);
+        let depths = traversal.loop_depths();
+        let mut reordered = false;
+        for targets in &mut successors {
+            if let [first, second] = targets.as_slice() {
+                if depths[*first] > depths[*second] {
+                    targets.swap(0, 1);
+                    reordered = true;
+                }
+            }
+        }
+        if reordered {
+            (Self::from_entry(&successors), depths)
+        } else {
+            (traversal, depths)
+        }
     }
 
     fn from_entry(successors: &[Vec<usize>]) -> Self {

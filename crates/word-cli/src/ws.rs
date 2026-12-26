@@ -9,8 +9,7 @@ use std::time::Instant;
 
 use word_ast::ast;
 use word_codegen::{
-    aarch64,
-    c_header,
+    aarch64, c_header,
     macho64::{self, ApplePlatform},
     pe64,
     wasm::CodegenWasm,
@@ -24,8 +23,8 @@ use word_verify::{CrateCapPolicy, Diagnostic, Verifier};
 
 use crate::audit;
 use crate::json::{
-    diag_to_json, emit_error, emit_human_diag, emit_pkg_error, json_opt_str, json_str,
-    generic_suffix, json_str_array, ownership_prefix, wants_agent_format,
+    diag_to_json, emit_error, emit_human_diag, emit_pkg_error, generic_suffix, json_opt_str,
+    json_str, json_str_array, ownership_prefix, wants_agent_format,
 };
 use crate::link::{
     check_system_linker, link_executable, linked_target_program, take_linker_flag, take_std_flag,
@@ -73,35 +72,71 @@ pub fn compile_unit_bytes(
 ) -> Result<Vec<u8>, String> {
     match target {
         "linux-x64" => {
-            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: false }, opt)?;
+            let module = unit.to_ir(
+                word_ir_lower::LowerOptions {
+                    keep_pub_exports: false,
+                },
+                opt,
+            )?;
             CodegenX64::compile_ir_to_elf_bytes(&module)
         }
-        "baremetal-x64" => CodegenX64::compile_to_baremetal_bytes_with_opt(unit.program(), 0x100000, opt),
+        "baremetal-x64" => {
+            CodegenX64::compile_to_baremetal_bytes_with_opt(unit.program(), 0x100000, opt)
+        }
         "wasm32" => {
-            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: true }, opt)?;
+            let module = unit.to_ir(
+                word_ir_lower::LowerOptions {
+                    keep_pub_exports: true,
+                },
+                opt,
+            )?;
             CodegenWasm::compile_ir_to_wasm_bytes(&module)
         }
         "windows-x64" => {
-            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: false }, opt)?;
+            let module = unit.to_ir(
+                word_ir_lower::LowerOptions {
+                    keep_pub_exports: false,
+                },
+                opt,
+            )?;
             pe64::compile_ir_to_pe64_bytes(&module)
         }
         "linux-arm64" | "android-arm64" => {
-            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: false }, opt)?;
+            let module = unit.to_ir(
+                word_ir_lower::LowerOptions {
+                    keep_pub_exports: false,
+                },
+                opt,
+            )?;
             aarch64::compile_ir_to_elf_arm64_bytes(&module)
         }
         "macos-arm64" => {
-            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: true }, opt)?;
+            let module = unit.to_ir(
+                word_ir_lower::LowerOptions {
+                    keep_pub_exports: true,
+                },
+                opt,
+            )?;
             macho64::compile_ir_to_macho_arm64_bytes(&module, ApplePlatform::MacOS)
         }
         "ios-arm64" => {
-            let module = unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: true }, opt)?;
+            let module = unit.to_ir(
+                word_ir_lower::LowerOptions {
+                    keep_pub_exports: true,
+                },
+                opt,
+            )?;
             macho64::compile_ir_to_macho_arm64_bytes(&module, ApplePlatform::IOS)
         }
         other => Err(format!("unknown target '{}'", other)),
     }
 }
 
-pub fn write_sibling_c_header(out_path: &Path, prog: &ast::Program, stem: &str) -> Result<(), String> {
+pub fn write_sibling_c_header(
+    out_path: &Path,
+    prog: &ast::Program,
+    stem: &str,
+) -> Result<(), String> {
     let mut header_path = out_path.to_path_buf();
     header_path.set_extension("h");
     if header_path == out_path {
@@ -111,10 +146,22 @@ pub fn write_sibling_c_header(out_path: &Path, prog: &ast::Program, stem: &str) 
     }
     let guard: String = stem
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
         .collect();
     let header_src = c_header::generate_c_header(prog, &format!("WORD_{}_H", guard));
-    fs::write(&header_path, header_src).map_err(|e| format!("failed to write C ABI header '{}': {}", header_path.display(), e))
+    fs::write(&header_path, header_src).map_err(|e| {
+        format!(
+            "failed to write C ABI header '{}': {}",
+            header_path.display(),
+            e
+        )
+    })
 }
 
 pub fn default_jobs() -> usize {
@@ -244,7 +291,9 @@ pub fn ws_usage() {
     eprintln!("  wordc ws run            [dir] --crate=<bin> [--std=DIR] [--jobs=N] [--no-cache] [-- args]");
     eprintln!("  wordc ws inspect        [dir] [--compact] [--target=<t>] [--std=DIR] [--format=agent|human]");
     eprintln!("  wordc ws audit          [dir] [--target=<t>] [--std=DIR] [--format=agent|human]");
-    eprintln!("  wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--format=agent|human]");
+    eprintln!(
+        "  wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--format=agent|human]"
+    );
     eprintln!("  Targets: {}", target_list());
 }
 
@@ -260,7 +309,10 @@ fn parse_jobs(raw: &str, agent_fmt: bool) -> usize {
                 None,
                 None,
                 None,
-                &format!("invalid --jobs value '{}' (expected positive integer >= 1)", raw),
+                &format!(
+                    "invalid --jobs value '{}' (expected positive integer >= 1)",
+                    raw
+                ),
                 Some("pass `--jobs=1` or a positive integer such as `--jobs=4`"),
             );
             process::exit(2);
@@ -268,7 +320,12 @@ fn parse_jobs(raw: &str, agent_fmt: bool) -> usize {
     }
 }
 
-fn load_or_exit(dir: &Path, target: &str, std_dir: Option<&Path>, agent_fmt: bool) -> LoadedWorkspace {
+fn load_or_exit(
+    dir: &Path,
+    target: &str,
+    std_dir: Option<&Path>,
+    agent_fmt: bool,
+) -> LoadedWorkspace {
     match load::workspace(dir, target, std_dir) {
         Ok(w) => w,
         Err(e) => {
@@ -324,7 +381,8 @@ fn validate_target_or_exit(target: &str, agent_fmt: bool) {
             None,
             &format!(
                 "unknown target '{}' (supported targets: {})",
-                target, target_list()
+                target,
+                target_list()
             ),
             Some(&format!(
                 "pass `--target=<t>` where `<t>` is one of: {}",
@@ -397,13 +455,19 @@ pub fn build_dag_waves(selected: &[String], ws: &ResolvedWorkspace) -> Vec<Vec<S
     waves
 }
 
+pub struct VerifiedUnit {
+    pub program: ast::Program,
+    pub hir: word_hir::HirProgram,
+    pub hir_fallbacks: usize,
+}
+
 fn verify_single_crate(
     ws: &ResolvedWorkspace,
     cname: &str,
     target: &str,
     all_budgets: &BTreeMap<String, BTreeSet<String>>,
     use_cache: bool,
-) -> CrateVerifyResult {
+) -> (CrateVerifyResult, Option<VerifiedUnit>) {
     let t0 = Instant::now();
     let rc = &ws.crates[cname];
     let cache_dir = match CacheDir::new(use_cache, &ws.graph.root_dir.join(".wordcache")) {
@@ -431,10 +495,26 @@ fn verify_single_crate(
 
     let templates = pipeline::generic_templates(&rc.own_program);
     let mut modular_verified = BTreeSet::new();
-    if rc.own_program.functions.iter().any(|f| !f.type_params.is_empty())
-        || rc.own_program.structs.iter().any(|s| !s.type_params.is_empty())
-        || rc.own_program.enums.iter().any(|e| !e.type_params.is_empty())
-        || rc.own_program.drops.iter().any(|d| !d.type_params.is_empty())
+    if rc
+        .own_program
+        .functions
+        .iter()
+        .any(|f| !f.type_params.is_empty())
+        || rc
+            .own_program
+            .structs
+            .iter()
+            .any(|s| !s.type_params.is_empty())
+        || rc
+            .own_program
+            .enums
+            .iter()
+            .any(|e| !e.type_params.is_empty())
+        || rc
+            .own_program
+            .drops
+            .iter()
+            .any(|d| !d.type_params.is_empty())
         || !rc.own_program.iface_impls.is_empty()
         || !rc.own_program.ifaces.is_empty()
     {
@@ -447,19 +527,22 @@ fn verify_single_crate(
                 .with_dep_abi_hashes(proof_context.clone())
                 .verify_modular_generics_with_crate_cache(&cache, use_cache);
             if !mod_report.diagnostics.is_empty() {
-                return CrateVerifyResult {
-                    crate_name: rc.name.clone(),
-                    abi_hash: rc.crate_abi_hash.clone(),
-                    functions_verified: mod_report.total_functions,
-                    cache_hits: mod_report.cached_hits,
-                    proven_obligations: mod_report.proven_obligations,
-                    eliminated_bounds_checks: mod_report.eliminated_bounds_checks,
-                    eliminated_div_checks: mod_report.eliminated_div_checks,
-                    verify_us: t0.elapsed().as_micros(),
-                    diagnostics: mod_report.diagnostics,
-                    templates,
-                    instantiated: BTreeSet::new(),
-                };
+                return (
+                    CrateVerifyResult {
+                        crate_name: rc.name.clone(),
+                        abi_hash: rc.crate_abi_hash.clone(),
+                        functions_verified: mod_report.total_functions,
+                        cache_hits: mod_report.cached_hits,
+                        proven_obligations: mod_report.proven_obligations,
+                        eliminated_bounds_checks: mod_report.eliminated_bounds_checks,
+                        eliminated_div_checks: mod_report.eliminated_div_checks,
+                        verify_us: t0.elapsed().as_micros(),
+                        diagnostics: mod_report.diagnostics,
+                        templates,
+                        instantiated: BTreeSet::new(),
+                    },
+                    None,
+                );
             }
             for name in verified_fns {
                 let bare = name.rsplit("::").next().unwrap_or(&name);
@@ -471,19 +554,22 @@ fn verify_single_crate(
     let program = match pipeline::monomorphize(&rc.verify_program, "", &rc.name) {
         Ok(p) => p,
         Err(d) => {
-            return CrateVerifyResult {
-                crate_name: rc.name.clone(),
-                abi_hash: rc.crate_abi_hash.clone(),
-                functions_verified: 0,
-                cache_hits: 0,
-                proven_obligations: 0,
-                eliminated_bounds_checks: 0,
-                eliminated_div_checks: 0,
-                verify_us: t0.elapsed().as_micros(),
-                diagnostics: vec![*d],
-                templates: BTreeSet::new(),
-                instantiated: BTreeSet::new(),
-            };
+            return (
+                CrateVerifyResult {
+                    crate_name: rc.name.clone(),
+                    abi_hash: rc.crate_abi_hash.clone(),
+                    functions_verified: 0,
+                    cache_hits: 0,
+                    proven_obligations: 0,
+                    eliminated_bounds_checks: 0,
+                    eliminated_div_checks: 0,
+                    verify_us: t0.elapsed().as_micros(),
+                    diagnostics: vec![*d],
+                    templates: BTreeSet::new(),
+                    instantiated: BTreeSet::new(),
+                },
+                None,
+            );
         }
     };
 
@@ -524,7 +610,7 @@ fn verify_single_crate(
         .collect();
     let mut instantiated = pipeline::instantiated_templates(&program);
     instantiated.extend(modular_verified);
-    CrateVerifyResult {
+    let result = CrateVerifyResult {
         crate_name: rc.name.clone(),
         abi_hash: rc.crate_abi_hash.clone(),
         functions_verified: report.total_functions,
@@ -536,10 +622,46 @@ fn verify_single_crate(
         diagnostics: own_diags,
         templates,
         instantiated,
-    }
+    };
+    let hir_fallbacks = verifier.hir_fallbacks();
+    let hir = verifier.into_hir();
+    (
+        result,
+        Some(VerifiedUnit {
+            program,
+            hir,
+            hir_fallbacks,
+        }),
+    )
 }
 
-fn target_source_hashes(ws: &ResolvedWorkspace, cname: &str, target: &str) -> BTreeMap<String, String> {
+pub fn verify_single_file(
+    ws: &ResolvedWorkspace,
+    closure: &[String],
+    target: &str,
+    use_cache: bool,
+) -> Result<(Vec<CrateVerifyResult>, VerifiedUnit), Vec<Diagnostic>> {
+    let (root, dependencies) = closure
+        .split_last()
+        .expect("entry crate in its own closure");
+    let mut results =
+        verify_workspace_crates(ws, dependencies, target, default_jobs(), use_cache).results;
+    let (result, unit) = verify_single_crate(ws, root, target, &collect_all_budgets(ws), use_cache);
+    results.push(result);
+    if results.iter().any(|r| !r.diagnostics.is_empty()) {
+        return Err(results.into_iter().flat_map(|r| r.diagnostics).collect());
+    }
+    Ok((
+        results,
+        unit.expect("successful verification produces a typed program"),
+    ))
+}
+
+fn target_source_hashes(
+    ws: &ResolvedWorkspace,
+    cname: &str,
+    target: &str,
+) -> BTreeMap<String, String> {
     ws.graph
         .transitive_closure(cname)
         .unwrap_or_default()
@@ -568,7 +690,7 @@ pub fn verify_workspace_crates(
     for wave in &waves {
         if jobs <= 1 || wave.len() <= 1 {
             for cname in wave {
-                let res = verify_single_crate(ws, cname, target, &all_budgets, use_cache);
+                let (res, _) = verify_single_crate(ws, cname, target, &all_budgets, use_cache);
                 by_name.insert(res.crate_name.clone(), res);
             }
         } else {
@@ -585,7 +707,8 @@ pub fn verify_workspace_crates(
                             break;
                         }
                         let cname = &wave[idx];
-                        let res = verify_single_crate(ws, cname, target, &all_budgets, use_cache);
+                        let (res, _) =
+                            verify_single_crate(ws, cname, target, &all_budgets, use_cache);
                         if let Ok(mut guard) = collected.lock() {
                             guard.push(res);
                         }
@@ -970,7 +1093,11 @@ fn resolve_artifact_output_path(
         }
     } else {
         let profile = if release { "release" } else { "debug" };
-        ws_root.join("target").join(profile).join(target).join(fname)
+        ws_root
+            .join("target")
+            .join(profile)
+            .join(target)
+            .join(fname)
     }
 }
 
@@ -1264,7 +1391,10 @@ fn cmd_ws_build(args: &[String]) {
                 let err = PkgError::new(
                     PkgErrorCode::TargetUnsupported,
                     if is_apple_object_target(target) {
-                        format!("no `bin` or `lib` crate in workspace supports target '{}'", target)
+                        format!(
+                            "no `bin` or `lib` crate in workspace supports target '{}'",
+                            target
+                        )
                     } else {
                         format!("no `bin` crate in workspace supports target '{}'", target)
                     },
@@ -1325,10 +1455,7 @@ fn cmd_ws_build(args: &[String]) {
                     all_diags.join(", "),
                 );
             } else {
-                eprintln!(
-                    "WS BUILD ABORTED — VERIFICATION FAILED [{}]:",
-                    target
-                );
+                eprintln!("WS BUILD ABORTED — VERIFICATION FAILED [{}]:", target);
                 for r in &summary.results {
                     for d in &r.diagnostics {
                         emit_human_diag(d);
@@ -1352,7 +1479,10 @@ fn cmd_ws_build(args: &[String]) {
     let trust = target_summaries
         .iter()
         .map(|(target, summary)| {
-            Trust::of_crates(&loads[target].ws, summary.results.iter().map(|r| &r.crate_name))
+            Trust::of_crates(
+                &loads[target].ws,
+                summary.results.iter().map(|r| &r.crate_name),
+            )
         })
         .fold(Trust::default(), Trust::union)
         .with_unverified(&unverified);
@@ -1360,28 +1490,39 @@ fn cmd_ws_build(args: &[String]) {
     for (bin_crate, target) in &plan {
         let t_cg = Instant::now();
         let ws = &loads[target].ws;
-        let (linked, dce_stats) = match linked_target_program(ws, bin_crate, target, is_apple_object_target(target)) {
-            Ok(v) => v,
-            Err(LinkError::Pkg(e)) => {
-                emit_pkg_error(&e, agent_fmt);
-                process::exit(2);
-            }
-            Err(LinkError::Mono(d)) => {
-                if agent_fmt {
-                    println!(
-                        "{{\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}]}}",
-                        diag_to_json(&d)
-                    );
-                } else {
-                    emit_human_diag(&d);
+        let (linked, dce_stats) =
+            match linked_target_program(ws, bin_crate, target, is_apple_object_target(target)) {
+                Ok(v) => v,
+                Err(LinkError::Pkg(e)) => {
+                    emit_pkg_error(&e, agent_fmt);
+                    process::exit(2);
                 }
-                process::exit(1);
-            }
-        };
+                Err(LinkError::Mono(d)) => {
+                    if agent_fmt {
+                        println!(
+                            "{{\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}]}}",
+                            diag_to_json(&d)
+                        );
+                    } else {
+                        emit_human_diag(&d);
+                    }
+                    process::exit(1);
+                }
+            };
 
         if linker == Some(Linker::System) {
             if let Err(msg) = check_system_linker(target, !linked.extern_fns.is_empty()) {
-                emit_error(agent_fmt, "E_LINKER", Some(bin_crate), None, None, None, None, &msg, Some(OBJ_WORKFLOW_HINT));
+                emit_error(
+                    agent_fmt,
+                    "E_LINKER",
+                    Some(bin_crate),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &msg,
+                    Some(OBJ_WORKFLOW_HINT),
+                );
                 process::exit(2);
             }
         }
@@ -1407,7 +1548,9 @@ fn cmd_ws_build(args: &[String]) {
                     None,
                     None,
                     &e,
-                    Some("ensure all linked functions are supported by the selected target backend"),
+                    Some(
+                        "ensure all linked functions are supported by the selected target backend",
+                    ),
                 );
                 process::exit(4);
             }
@@ -1447,20 +1590,28 @@ fn cmd_ws_build(args: &[String]) {
             header_base = PathBuf::from(format!("{}.o", out_path.display()));
             link_executable(&bytes, &out_path).map_err(|e| ("E_LINK", e, LINK_HINT))
         } else {
-            fs::write(&out_path, &bytes)
-                .map(|()| bytes)
-                .map_err(|e| {
-                    (
-                        "E_IO",
-                        format!("failed to write artifact: {}", e),
-                        "check filesystem permissions and disk space",
-                    )
-                })
+            fs::write(&out_path, &bytes).map(|()| bytes).map_err(|e| {
+                (
+                    "E_IO",
+                    format!("failed to write artifact: {}", e),
+                    "check filesystem permissions and disk space",
+                )
+            })
         };
         let bytes = match written {
             Ok(b) => b,
             Err((code, msg, hint)) => {
-                emit_error(agent_fmt, code, Some(bin_crate), Some(&out_path.display().to_string()), None, None, None, &msg, Some(hint));
+                emit_error(
+                    agent_fmt,
+                    code,
+                    Some(bin_crate),
+                    Some(&out_path.display().to_string()),
+                    None,
+                    None,
+                    None,
+                    &msg,
+                    Some(hint),
+                );
                 process::exit(4);
             }
         };
@@ -1577,7 +1728,10 @@ fn cmd_ws_build(args: &[String]) {
     } else {
         print_std_root(std_used.as_deref());
         pipeline::print_unverified_warning(&unverified);
-        let assumed = trust.qualifier().map(|q| format!(" {q}")).unwrap_or_default();
+        let assumed = trust
+            .qualifier()
+            .map(|q| format!(" {q}"))
+            .unwrap_or_default();
         println!(
             "WS BUILT {} artifact(s) in {}µs (PROVEN{}):",
             artifacts.len(),
@@ -2455,7 +2609,11 @@ fn cmd_ws_audit(args: &[String]) {
         print_std_root(std_used.as_deref());
         println!(
             "raw_mem crates: {}",
-            if raw_mem_crates.is_empty() { "none".to_string() } else { raw_mem_crates.join(", ") }
+            if raw_mem_crates.is_empty() {
+                "none".to_string()
+            } else {
+                raw_mem_crates.join(", ")
+            }
         );
         for cname in &ws.graph.topo_order {
             let rc = &ws.crates[cname];
@@ -2509,7 +2667,10 @@ fn cmd_ws_audit(args: &[String]) {
             );
         }
         if !ok {
-            eprintln!("CAPABILITY POLICY VIOLATIONS ({}):", report.violations.len());
+            eprintln!(
+                "CAPABILITY POLICY VIOLATIONS ({}):",
+                report.violations.len()
+            );
             for v in &report.violations {
                 let file_str = ws
                     .source_map

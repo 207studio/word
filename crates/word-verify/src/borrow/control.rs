@@ -1,8 +1,14 @@
+use super::{
+    assigned_names, collect_from_array_roots, conjuncts, diverges, holds_pointer, zero_test,
+    BorrowReport, Exit, Flow, Loop, State, Val, CELL_LIMIT,
+};
+use crate::prov::{
+    is_exact, is_zero, join_freed, portable, segments, single, write, Freed, Mask, Origin, Origins,
+    OutSlot, Outside, Paths, Placement, Slot, ANY_INDEX, KILLED, ZERO,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use word_ast::ast::*;
-use crate::prov::{is_exact, is_zero, join_freed, portable, segments, single, write, Freed, Mask, Origin, Origins, OutSlot, Outside, Paths, Placement, Slot, ANY_INDEX, KILLED, ZERO};
-use super::{BorrowReport, CELL_LIMIT, Exit, Flow, Loop, State, Val, assigned_names, collect_from_array_roots, conjuncts, diverges, holds_pointer, zero_test};
 
 impl<'t, 'a> Flow<'t, 'a> {
     pub(super) fn exit_check(&mut self, span: Span) {
@@ -12,7 +18,13 @@ impl<'t, 'a> Flow<'t, 'a> {
             .map(|(n, _)| n.clone())
             .collect();
         for n in dangling {
-            self.diag(span, format!("use-after-free: parameter `{}` still borrows a freed buffer on return", n));
+            self.diag(
+                span,
+                format!(
+                    "use-after-free: parameter `{}` still borrows a freed buffer on return",
+                    n
+                ),
+            );
         }
     }
 
@@ -26,7 +38,12 @@ impl<'t, 'a> Flow<'t, 'a> {
         if let Some(ty) = self.unit.clone() {
             self.drop_parts(&ty, span);
         }
-        let ret = self.st.vars.pop().map(|(_, v)| v.prov.clone()).unwrap_or_default();
+        let ret = self
+            .st
+            .vars
+            .pop()
+            .map(|(_, v)| v.prov.clone())
+            .unwrap_or_default();
         let mut st = self.st.clone();
         st.vars.truncate(self.params);
         self.exit = Some(match self.exit.take() {
@@ -70,18 +87,39 @@ impl<'t, 'a> Flow<'t, 'a> {
         (true, pushed)
     }
 
-    pub(super) fn branch(&mut self, cond: &Expr, truth: bool, counted: bool, body: &[Stmt], span: Span) -> Option<State> {
-        let kills = counted.then(|| (self.out.kills.clone(), self.log.len(), self.st.freed.clone()));
+    pub(super) fn branch(
+        &mut self,
+        cond: &Expr,
+        truth: bool,
+        counted: bool,
+        body: &[Stmt],
+        span: Span,
+    ) -> Option<State> {
+        let kills = counted.then(|| {
+            (
+                self.out.kills.clone(),
+                self.log.len(),
+                self.st.freed.clone(),
+            )
+        });
         let (feasible, pushed) = self.refine(cond, truth);
         let ended = feasible && !self.block(body, span);
         self.guards.truncate(self.guards.len() - pushed);
         if let Some((kills, mark, freed)) = kills {
             self.out.kills = kills;
-            let killed: Origins = self.log[mark..].iter().flat_map(|o| self.ids.covered_by(*o)).collect();
+            let killed: Origins = self.log[mark..]
+                .iter()
+                .flat_map(|o| self.ids.covered_by(*o))
+                .collect();
             for (_, v) in &mut self.st.vars {
-                if v.prov.values().any(|s| s.keys().any(|o| killed.contains(o))) {
+                if v.prov
+                    .values()
+                    .any(|s| s.keys().any(|o| killed.contains(o)))
+                {
                     let revived = |s: &mut Slot| {
-                        s.iter_mut().filter(|(o, _)| killed.contains(o)).for_each(|(o, m)| *m = self.ids.killed(*o, &freed));
+                        s.iter_mut()
+                            .filter(|(o, _)| killed.contains(o))
+                            .for_each(|(o, m)| *m = self.ids.killed(*o, &freed));
                     };
                     Rc::make_mut(v).prov.values_mut().for_each(revived);
                 }
@@ -98,7 +136,10 @@ impl<'t, 'a> Flow<'t, 'a> {
             _ => None,
         };
         let outer = self.st.vars.len();
-        let mut source = self.located(scrutinee).filter(|(_, rel)| rel.is_empty()).map(|(i, _)| i);
+        let mut source = self
+            .located(scrutinee)
+            .filter(|(_, rel)| rel.is_empty())
+            .map(|(i, _)| i);
         scr.owns = scr.temp && self.needs_drop(scr.ty.as_ref());
         scr.temp = false;
         if scr.owns {
@@ -130,25 +171,48 @@ impl<'t, 'a> Flow<'t, 'a> {
                 });
                 self.renamed(b, None);
                 let prov = self.project(&scr.prov, "?", scr.sweep);
-                let v = Val { prov, borrow: scr.borrow.clone(), ty: payload, sweep: scr.sweep, source, ..Val::default() };
+                let v = Val {
+                    prov,
+                    borrow: scr.borrow.clone(),
+                    ty: payload,
+                    sweep: scr.sweep,
+                    source,
+                    ..Val::default()
+                };
                 let v = self.filtered(v);
                 self.st.push(b, v);
             }
             variants.extend(variant);
             let tail = match arm.body.last() {
-                Some(Stmt { kind: StmtKind::Expr(t), .. }) if value && !diverges(t) => Some(t),
+                Some(Stmt {
+                    kind: StmtKind::Expr(t),
+                    ..
+                }) if value && !diverges(t) => Some(t),
                 _ => None,
             };
-            let body = if tail.is_some() { &arm.body[..arm.body.len() - 1] } else { &arm.body[..] };
+            let body = if tail.is_some() {
+                &arm.body[..arm.body.len() - 1]
+            } else {
+                &arm.body[..]
+            };
             let diverged = body.iter().any(|s| self.stmt(s));
             if !diverged {
                 let end = arm.body.last().map_or(scrutinee.span, |s| s.span);
                 let got = tail.map(|t| self.consume(t));
                 let held = self.st.vars.len();
-                self.st.push("", Val { owns: false, ..got.clone().unwrap_or_default() });
+                self.st.push(
+                    "",
+                    Val {
+                        owns: false,
+                        ..got.clone().unwrap_or_default()
+                    },
+                );
                 self.drop_from(outer, end);
                 if let Some(v) = got {
-                    let v = Val { prov: self.st.vars[held].1.prov.clone(), ..v };
+                    let v = Val {
+                        prov: self.st.vars[held].1.prov.clone(),
+                        ..v
+                    };
                     result = Some(match result.take() {
                         Some(r) => Val {
                             prov: self.ids.join(&r.prov, &freed, &v.prov, &self.st.freed),
@@ -168,7 +232,8 @@ impl<'t, 'a> Flow<'t, 'a> {
                 ends.push(self.st.clone());
             }
         }
-        if !wildcard && !decl.is_some_and(|d| d.variants.iter().all(|v| variants.contains(&v.name))) {
+        if !wildcard && !decl.is_some_and(|d| d.variants.iter().all(|v| variants.contains(&v.name)))
+        {
             self.st = pre.clone();
             self.drop_from(outer, scrutinee.span);
             self.st.vars.truncate(outer);
@@ -212,15 +277,32 @@ impl<'t, 'a> Flow<'t, 'a> {
         let stale = |p: &Paths| p.values().any(|s| s.values().any(|m| m & bit != 0));
         for (_, v) in &mut self.st.vars {
             if stale(&v.prov) {
-                Rc::make_mut(v).prov.values_mut().flat_map(BTreeMap::values_mut).for_each(settle);
+                Rc::make_mut(v)
+                    .prov
+                    .values_mut()
+                    .flat_map(BTreeMap::values_mut)
+                    .for_each(settle);
             }
         }
         if self.st.cells.values().any(stale) {
             let cells = Rc::make_mut(&mut self.st.cells);
-            cells.values_mut().flat_map(BTreeMap::values_mut).flat_map(BTreeMap::values_mut).for_each(settle);
+            cells
+                .values_mut()
+                .flat_map(BTreeMap::values_mut)
+                .flat_map(BTreeMap::values_mut)
+                .for_each(settle);
         }
-        if self.st.freed.values().flat_map(BTreeMap::values).any(|m| m & bit != 0) {
-            Rc::make_mut(&mut self.st.freed).values_mut().flat_map(BTreeMap::values_mut).for_each(settle);
+        if self
+            .st
+            .freed
+            .values()
+            .flat_map(BTreeMap::values)
+            .any(|m| m & bit != 0)
+        {
+            Rc::make_mut(&mut self.st.freed)
+                .values_mut()
+                .flat_map(BTreeMap::values_mut)
+                .for_each(settle);
         }
     }
 
@@ -268,14 +350,27 @@ impl<'t, 'a> Flow<'t, 'a> {
 
     pub(super) fn stmt(&mut self, s: &Stmt) -> bool {
         match &s.kind {
-            StmtKind::Let { name, ty, value, ownership, .. } => {
+            StmtKind::Let {
+                name,
+                ty,
+                value,
+                ownership,
+                ..
+            } => {
                 let mut v = self.consume(value);
                 v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.realloc"));
                 self.bind(name, *ownership, ty, v);
                 self.alias_roots(name, value);
                 false
             }
-            StmtKind::LetMatch { name, ty, scrutinee, arms, ownership, .. } => {
+            StmtKind::LetMatch {
+                name,
+                ty,
+                scrutinee,
+                arms,
+                ownership,
+                ..
+            } => {
                 let (diverged, v) = self.arms(scrutinee, arms, true);
                 if !diverged {
                     self.bind(name, *ownership, ty, v);
@@ -300,12 +395,18 @@ impl<'t, 'a> Flow<'t, 'a> {
                         }
                     }
                     let step = match &value.kind {
-                        ExprKind::BinOp(op @ (BinOp::Add | BinOp::Sub), l, r) => match (&l.kind, &r.kind) {
-                            (ExprKind::Var(n), ExprKind::Int(by)) if n == name => {
-                                Some(if *op == BinOp::Add { *by } else { by.wrapping_neg() })
+                        ExprKind::BinOp(op @ (BinOp::Add | BinOp::Sub), l, r) => {
+                            match (&l.kind, &r.kind) {
+                                (ExprKind::Var(n), ExprKind::Int(by)) if n == name => {
+                                    Some(if *op == BinOp::Add {
+                                        *by
+                                    } else {
+                                        by.wrapping_neg()
+                                    })
+                                }
+                                _ => None,
                             }
-                            _ => None,
-                        },
+                        }
                         _ => None,
                     };
                     self.renamed(name, step);
@@ -317,16 +418,33 @@ impl<'t, 'a> Flow<'t, 'a> {
                 self.alias_roots(name, value);
                 false
             }
-            StmtKind::FieldAssign { target, fields, value } => {
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
                 let v = self.consume(value);
                 if let Some(i) = self.st.find(target) {
                     let rel: String = fields.iter().map(|f| format!(".{f}")).collect();
-                    let ty = fields.iter().fold(self.st.vars[i].1.ty.clone(), |t, f| self.field_ty(t.as_ref(), f));
+                    let ty = fields.iter().fold(self.st.vars[i].1.ty.clone(), |t, f| {
+                        self.field_ty(t.as_ref(), f)
+                    });
                     self.st.push("", v);
                     if let Some(ty) = ty.as_ref().filter(|_| self.st.vars[i].1.replaces) {
-                        self.drop_at(i, &rel, ty, s.span, &format!("the old value of `{target}{rel}`"));
+                        self.drop_at(
+                            i,
+                            &rel,
+                            ty,
+                            s.span,
+                            &format!("the old value of `{target}{rel}`"),
+                        );
                     }
-                    let v = self.st.vars.pop().map(|(_, v)| Val::clone(&v)).unwrap_or_default();
+                    let v = self
+                        .st
+                        .vars
+                        .pop()
+                        .map(|(_, v)| Val::clone(&v))
+                        .unwrap_or_default();
                     let var = self.st.var(i);
                     var.borrows(&v);
                     if holds_pointer(ty.as_ref()) {
@@ -337,33 +455,59 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 false
             }
-            StmtKind::IndexAssign { array, index, value } => {
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
                 self.eval(index);
                 let v = self.consume(value);
                 if let Some(i) = self.st.find(array) {
                     let base_v = self.st.vars[i].1.clone();
-                    self.check(&base_v, &Expr { kind: ExprKind::Var(array.clone()), span: s.span });
+                    self.check(
+                        &base_v,
+                        &Expr {
+                            kind: ExprKind::Var(array.clone()),
+                            span: s.span,
+                        },
+                    );
                     if matches!(base_v.ty, Some(Type::Slice(_)) | None) {
                         Rc::make_mut(&mut self.st.escaped).extend(v.borrow.iter().copied());
                     }
                     let (key, sweep) = self.index(index);
                     let elem = match &base_v.ty {
-                        Some(Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t)) => Some((**t).clone()),
+                        Some(Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t)) => {
+                            Some((**t).clone())
+                        }
                         _ => None,
                     };
                     if let Some(ty) = elem.as_ref().filter(|_| base_v.replaces && sweep == 0) {
-                        self.drop_at(i, &key, ty, s.span, &format!("the old value of `{array}[{}]`", index.to_source()));
+                        self.drop_at(
+                            i,
+                            &key,
+                            ty,
+                            s.span,
+                            &format!("the old value of `{array}[{}]`", index.to_source()),
+                        );
                     }
                     let var = self.st.var(i);
                     var.borrows(&v);
                     if holds_pointer(elem.as_ref()) {
                         write(&mut var.prov, &key, &v.prov, true);
                     }
-                    self.st.propagate_aliases(array, &v, holds_pointer(elem.as_ref()).then_some(ANY_INDEX));
+                    self.st.propagate_aliases(
+                        array,
+                        &v,
+                        holds_pointer(elem.as_ref()).then_some(ANY_INDEX),
+                    );
                 }
                 false
             }
-            StmtKind::If { cond, then_body, else_body } => {
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 let counted = self.eval(cond).counted;
                 let pre = self.st.clone();
                 let mut ends = Vec::new();
@@ -429,18 +573,26 @@ impl<'t, 'a> Flow<'t, 'a> {
         out
     }
 
-    pub(super) fn finish(mut self, params: &[Param]) -> (BorrowReport, Placement, BTreeSet<String>) {
+    pub(super) fn finish(
+        mut self,
+        params: &[Param],
+    ) -> (BorrowReport, Placement, BTreeSet<String>) {
         if let Some(exit) = self.exit.take() {
             let mut fresh = BTreeMap::new();
             for (k, slot) in &exit.ret {
                 let slot = self.outside(slot, &mut fresh);
                 if !slot.is_empty() {
                     let into = self.out.rets.entry(portable(k)).or_default();
-                    slot.into_iter().for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
+                    slot.into_iter()
+                        .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
                 }
             }
             for (o, held) in exit.st.cells.iter() {
-                let Some((i, path)) = self.ids.entry(*o).filter(|(_, p)| !segments(p).contains(&"*")) else {
+                let Some((i, path)) = self
+                    .ids
+                    .entry(*o)
+                    .filter(|(_, p)| !segments(p).contains(&"*"))
+                else {
                     continue;
                 };
                 let path = portable(path);
@@ -451,9 +603,14 @@ impl<'t, 'a> Flow<'t, 'a> {
                     if out.is_empty() && !is_exact(&key) {
                         continue;
                     }
-                    let key = if self.out.cells.len() < CELL_LIMIT { key } else { ANY_INDEX.to_string() };
+                    let key = if self.out.cells.len() < CELL_LIMIT {
+                        key
+                    } else {
+                        ANY_INDEX.to_string()
+                    };
                     let into = self.out.cells.entry((i, path.clone(), key)).or_default();
-                    out.into_iter().for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
+                    out.into_iter()
+                        .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
                 }
             }
             for (i, (p, (_, v))) in params.iter().zip(&exit.st.vars).enumerate() {
@@ -466,7 +623,8 @@ impl<'t, 'a> Flow<'t, 'a> {
                     let out = self.outside(slot, &mut fresh);
                     if out != OutSlot::from([(Outside::Entry(i, path.clone()), false)]) {
                         let into = self.out.exits.entry((i, path)).or_default();
-                        out.into_iter().for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
+                        out.into_iter()
+                            .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
                     }
                 }
             }

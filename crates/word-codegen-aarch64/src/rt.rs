@@ -76,7 +76,13 @@ pub(crate) fn intrinsic_arity(kind: IntrinsicKind) -> (usize, usize) {
         | K::ThreadSpawn
         | K::OsEnvLen
         | K::OsEnv => (2, 2),
-        K::FsRead | K::FsWrite | K::NetSend | K::NetRecv | K::MemMove | K::MemRealloc | K::AtomicCas => (3, 3),
+        K::FsRead
+        | K::FsWrite
+        | K::NetSend
+        | K::NetRecv
+        | K::MemMove
+        | K::MemRealloc
+        | K::AtomicCas => (3, 3),
         K::FsOpen => (4, 4),
         K::OsSyscall6 => (7, 7),
     }
@@ -168,7 +174,11 @@ impl CodegenAArch64 {
                 let addr = self.gpr(args[0], X9, layout)?;
                 let arg = self.gpr(args[1], X10, layout)?;
                 let cas = kind == IntrinsicKind::AtomicCas;
-                let value = if cas { self.gpr(args[2], X11, layout)? } else { X11 };
+                let value = if cas {
+                    self.gpr(args[2], X11, layout)?
+                } else {
+                    X11
+                };
                 result = atomic_result()?;
                 let top = self.code.len();
                 self.emit_u32(enc_ldaxr(result, addr));

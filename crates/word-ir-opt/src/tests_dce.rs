@@ -81,7 +81,14 @@ fn keeps_unused_shifts_with_unknown_counts() {
 
 #[test]
 fn keeps_an_unused_negation_that_overflows_on_min() {
-    let m = single(&[WORD], WORD, &[], vec![un(1, IrUnOp::Neg, 0)], 0, vec![WORD; 2]);
+    let m = single(
+        &[WORD],
+        WORD,
+        &[],
+        vec![un(1, IrUnOp::Neg, 0)],
+        0,
+        vec![WORD; 2],
+    );
     let opt = check(&m, &unary_args(&EDGES));
     assert_eq!(count(&opt, |i| matches!(i, Inst::UnOp { .. })), 1);
     assert!(run(&opt, &[i64::MIN]).is_err());

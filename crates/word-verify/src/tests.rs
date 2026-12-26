@@ -81,7 +81,9 @@ fn normalize_slice_expr(e: &mut Expr) {
                 normalize_slice_expr(v);
             }
         }
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
+        ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } => {
             normalize_slice_expr(p);
         }
         _ => {}
@@ -91,7 +93,9 @@ fn normalize_slice_expr(e: &mut Expr) {
 fn normalize_slice_stmts(stmts: &mut [Stmt]) {
     for s in stmts {
         match &mut s.kind {
-            StmtKind::Let { value, refinement, .. } => {
+            StmtKind::Let {
+                value, refinement, ..
+            } => {
                 normalize_slice_expr(value);
                 if let Some(r) = refinement {
                     normalize_slice_expr(r);
@@ -104,7 +108,11 @@ fn normalize_slice_stmts(stmts: &mut [Stmt]) {
                 normalize_slice_expr(index);
                 normalize_slice_expr(value);
             }
-            StmtKind::If { cond, then_body, else_body } => {
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 normalize_slice_expr(cond);
                 normalize_slice_stmts(then_body);
                 normalize_slice_stmts(else_body);
@@ -135,7 +143,12 @@ fn normalize_slice_stmts(stmts: &mut [Stmt]) {
                     normalize_slice_stmts(&mut a.body);
                 }
             }
-            StmtKind::While { cond, invariants, decreases, body } => {
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
                 normalize_slice_expr(cond);
                 for inv in invariants {
                     normalize_slice_expr(inv);
@@ -429,7 +442,11 @@ fn test_const_dag_evaluation_and_smt_injection() {
         }
         "#,
     );
-    assert!(report.diagnostics.is_empty(), "unexpected diagnostics: {:?}", report.diagnostics);
+    assert!(
+        report.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        report.diagnostics
+    );
     assert!(report.eliminated_bounds_checks >= 1);
 }
 
@@ -443,7 +460,10 @@ fn test_const_cycle_overflow_and_unresolved_rejected() {
         "#,
     );
     assert!(
-        r_cycle.diagnostics.iter().any(|d| d.code == "E_CONST_CYCLE"),
+        r_cycle
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_CONST_CYCLE"),
         "expected E_CONST_CYCLE, got {:?}",
         r_cycle.diagnostics
     );
@@ -455,7 +475,10 @@ fn test_const_cycle_overflow_and_unresolved_rejected() {
         "#,
     );
     assert!(
-        r_ovf.diagnostics.iter().any(|d| d.code == "E_CONST_OVERFLOW"),
+        r_ovf
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_CONST_OVERFLOW"),
         "expected E_CONST_OVERFLOW, got {:?}",
         r_ovf.diagnostics
     );
@@ -467,7 +490,10 @@ fn test_const_cycle_overflow_and_unresolved_rejected() {
         "#,
     );
     assert!(
-        r_shift.diagnostics.iter().any(|d| d.code == "E_SHIFT_OVERFLOW"),
+        r_shift
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_SHIFT_OVERFLOW"),
         "expected E_SHIFT_OVERFLOW, got {:?}",
         r_shift.diagnostics
     );
@@ -481,7 +507,10 @@ fn test_const_cycle_overflow_and_unresolved_rejected() {
         "#,
     );
     assert!(
-        r_unres.diagnostics.iter().any(|d| d.code == "E_UNRESOLVED_CONST"),
+        r_unres
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_UNRESOLVED_CONST"),
         "expected E_UNRESOLVED_CONST, got {:?}",
         r_unres.diagnostics
     );
@@ -1126,7 +1155,9 @@ fn test_mythos1_rodata_and_view_slice_laundering_rejected() {
     assert!(diag_codes_for(&report, "attack_nested_struct_copy_launder").contains(&"E_VIEW_MUTATE"));
     assert!(diag_codes_for(&report, "attack_return_wrapped_ro").contains(&"E_VIEW_MUTATE"));
     assert!(diag_codes_for(&report, "attack_pass_ro_struct_to_mut").contains(&"E_VIEW_MUTATE"));
-    assert!(diag_codes_for(&report, "attack_pass_nested_ro_struct_to_mut").contains(&"E_VIEW_MUTATE"));
+    assert!(
+        diag_codes_for(&report, "attack_pass_nested_ro_struct_to_mut").contains(&"E_VIEW_MUTATE")
+    );
     assert!(
         diag_codes_for(&report, "ok_pass_ro_struct_to_view").is_empty(),
         "unexpected diags: {:?}",
@@ -1258,7 +1289,9 @@ fn test_mythos2_uaf_across_if_match_while_and_derived_slices() {
 
     assert!(diag_codes_for(&report, "attack_if_free_mem_load").contains(&"E_USE_AFTER_FREE"));
     assert!(diag_codes_for(&report, "attack_if_free_derived_slice").contains(&"E_USE_AFTER_FREE"));
-    assert!(diag_codes_for(&report, "attack_free_slice_index_and_store").contains(&"E_USE_AFTER_FREE"));
+    assert!(
+        diag_codes_for(&report, "attack_free_slice_index_and_store").contains(&"E_USE_AFTER_FREE")
+    );
     assert!(diag_codes_for(&report, "attack_match_free_uaf").contains(&"E_USE_AFTER_FREE"));
     assert!(diag_codes_for(&report, "attack_while_free_uaf").contains(&"E_USE_AFTER_FREE"));
     assert!(diag_codes_for(&report, "attack_while_free_mem_load").contains(&"E_USE_AFTER_FREE"));
@@ -1419,7 +1452,11 @@ fn test_neon4_crate_cache_skips_external_dep_stubs_with_100pct_hit() {
     // Pass 1: verifies ONLY `app_bin::app_main`, skips `dep_core::dep_positive` stub!
     let r1 = Verifier::new_for_target(&app_prog, "linux-x64")
         .verify_program_with_crate_cache(&app_cache, true);
-    assert!(r1.diagnostics.is_empty(), "unexpected diags: {:?}", r1.diagnostics);
+    assert!(
+        r1.diagnostics.is_empty(),
+        "unexpected diags: {:?}",
+        r1.diagnostics
+    );
     assert_eq!(r1.total_functions, 1);
     assert_eq!(r1.cached_hits, 0);
     assert!(!r1.proof_hashes.contains_key("dep_core::dep_positive"));
@@ -1471,7 +1508,11 @@ fn test_let_match_refined_struct_diverging_and_inclusive_for() {
         }
         "#,
     );
-    assert!(ok.diagnostics.is_empty(), "unexpected diags: {:?}", ok.diagnostics);
+    assert!(
+        ok.diagnostics.is_empty(),
+        "unexpected diags: {:?}",
+        ok.diagnostics
+    );
 
     let bad = verify_src(
         r#"
@@ -1521,7 +1562,9 @@ fn test_let_match_refined_struct_diverging_and_inclusive_for() {
         "#,
     );
     assert!(diag_codes_for(&bad, "bad_let_match_refinement").contains(&"E_REFINEMENT_FAIL"));
-    assert!(diag_codes_for(&bad, "bad_let_match_non_exhaustive").contains(&"E_NON_EXHAUSTIVE_MATCH"));
+    assert!(
+        diag_codes_for(&bad, "bad_let_match_non_exhaustive").contains(&"E_NON_EXHAUSTIVE_MATCH")
+    );
     assert!(diag_codes_for(&bad, "bad_let_match_view_merge").contains(&"E_VIEW_MUTATE"));
     assert!(diag_codes_for(&bad, "bad_let_match_uaf").contains(&"E_USE_AFTER_FREE"));
 }
@@ -1555,7 +1598,11 @@ fn test_opus3_struct_return_ens_propagation_and_nested_alias_havoc() {
         }
         "#,
     );
-    assert!(ok.diagnostics.is_empty(), "unexpected diags: {:?}", ok.diagnostics);
+    assert!(
+        ok.diagnostics.is_empty(),
+        "unexpected diags: {:?}",
+        ok.diagnostics
+    );
 
     let bad = verify_src(
         r#"
@@ -2238,13 +2285,34 @@ fn test_v21_posix_fs_net_os_exec_sh_verification_and_audit() {
     }
 
     // fs/net are hosted-only; os.exec_sh exists on Linux and macOS only
-    for target in ["baremetal-x64", "wasm32", "macos-arm64", "ios-arm64", "windows-x64"] {
+    for target in [
+        "baremetal-x64",
+        "wasm32",
+        "macos-arm64",
+        "ios-arm64",
+        "windows-x64",
+    ] {
         let rep = verify_src_target(valid_src, target);
         let rejected = |name: &str| diag_codes_for(&rep, name).contains(&"E_TARGET_UNSUPPORTED");
         let hosted = !matches!(target, "baremetal-x64" | "wasm32");
-        assert_eq!(rejected("fs_roundtrip"), !hosted, "fs.* availability on {}", target);
-        assert_eq!(rejected("net_echo"), !hosted, "net.* availability on {}", target);
-        assert_eq!(rejected("run_cmd"), target != "macos-arm64", "os.exec_sh availability on {}", target);
+        assert_eq!(
+            rejected("fs_roundtrip"),
+            !hosted,
+            "fs.* availability on {}",
+            target
+        );
+        assert_eq!(
+            rejected("net_echo"),
+            !hosted,
+            "net.* availability on {}",
+            target
+        );
+        assert_eq!(
+            rejected("run_cmd"),
+            target != "macos-arm64",
+            "os.exec_sh availability on {}",
+            target
+        );
     }
 
     // Adversarial POSIX misuse checks
@@ -2340,7 +2408,10 @@ fn test_v21_posix_fs_net_os_exec_sh_verification_and_audit() {
     budgets.insert("agent_crate".to_string(), allowed);
 
     let audit = audit_program_effects(&prog, &budgets);
-    assert!(!audit.is_clean(), "audit must flag net, os, and mem violations");
+    assert!(
+        !audit.is_clean(),
+        "audit must flag net, os, and mem violations"
+    );
     let crate_audit = audit.crates.get("agent_crate").expect("agent_crate audit");
     assert!(crate_audit.direct_effects.contains("fs"));
     assert!(crate_audit.direct_effects.contains("net"));
@@ -2629,7 +2700,8 @@ fn test_bug_hunt_all_7_soundness_and_cap_fixes() {
         diag_codes_for(&r4, "attack_linear_assign_double_consume")
     );
     assert!(
-        diag_codes_for(&r4, "attack_linear_assign_use_after_consume").contains(&"E_USE_AFTER_CONSUME"),
+        diag_codes_for(&r4, "attack_linear_assign_use_after_consume")
+            .contains(&"E_USE_AFTER_CONSUME"),
         "assigning already-consumed linear resource must fail with E_USE_AFTER_CONSUME, got {:?}",
         diag_codes_for(&r4, "attack_linear_assign_use_after_consume")
     );
@@ -2816,7 +2888,10 @@ fn test_phase1_stack_escape_soundness() {
         "#,
     );
     assert!(
-        rep_direct.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        rep_direct
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_STACK_ESCAPE"),
         "direct return of stack slice must fail with E_STACK_ESCAPE, got: {:?}",
         rep_direct.diagnostics
     );
@@ -2833,7 +2908,10 @@ fn test_phase1_stack_escape_soundness() {
         "#,
     );
     assert!(
-        rep_sub.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        rep_sub
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_STACK_ESCAPE"),
         "subslice return of stack slice must fail with E_STACK_ESCAPE, got: {:?}",
         rep_sub.diagnostics
     );
@@ -2850,7 +2928,10 @@ fn test_phase1_stack_escape_soundness() {
         "#,
     );
     assert!(
-        rep_struct.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        rep_struct
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_STACK_ESCAPE"),
         "struct return containing stack slice must fail with E_STACK_ESCAPE, got: {:?}",
         rep_struct.diagnostics
     );
@@ -2867,7 +2948,10 @@ fn test_phase1_stack_escape_soundness() {
         "#,
     );
     assert!(
-        rep_enum.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        rep_enum
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_STACK_ESCAPE"),
         "enum payload return containing stack slice must fail with E_STACK_ESCAPE, got: {:?}",
         rep_enum.diagnostics
     );
@@ -2884,7 +2968,10 @@ fn test_phase1_stack_escape_soundness() {
         "#,
     );
     assert!(
-        rep_id.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        rep_id
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_STACK_ESCAPE"),
         "return of stack slice routed through callee must fail with E_STACK_ESCAPE, got: {:?}",
         rep_id.diagnostics
     );
@@ -2902,7 +2989,10 @@ fn test_phase1_stack_escape_soundness() {
         "#,
     );
     assert!(
-        rep_param.diagnostics.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+        rep_param
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_STACK_ESCAPE"),
         "storing stack slice into caller struct param must fail with E_STACK_ESCAPE, got: {:?}",
         rep_param.diagnostics
     );
@@ -2940,7 +3030,10 @@ fn test_phase1_recursion_dec_and_diverge_effect() {
         "#,
     );
     assert!(
-        rep_missing.diagnostics.iter().any(|d| d.code == "E_RECURSION_NON_TOTAL"),
+        rep_missing
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_RECURSION_NON_TOTAL"),
         "direct recursion without dec must fail with E_RECURSION_NON_TOTAL, got: {:?}",
         rep_missing.diagnostics
     );
@@ -2958,7 +3051,10 @@ fn test_phase1_recursion_dec_and_diverge_effect() {
         "#,
     );
     assert!(
-        rep_nondec.diagnostics.iter().any(|d| d.code == "E_RECURSION_DEC_FAIL"),
+        rep_nondec
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_RECURSION_DEC_FAIL"),
         "non-decreasing recursive call must fail with E_RECURSION_DEC_FAIL, got: {:?}",
         rep_nondec.diagnostics
     );
@@ -3000,7 +3096,10 @@ fn test_phase1_recursion_dec_and_diverge_effect() {
         "#,
     );
     assert!(
-        rep_mut_missing.diagnostics.iter().any(|d| d.code == "E_RECURSION_NON_TOTAL"),
+        rep_mut_missing
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_RECURSION_NON_TOTAL"),
         "mutual recursion without dec must fail with E_RECURSION_NON_TOTAL, got: {:?}",
         rep_mut_missing.diagnostics
     );
@@ -3064,7 +3163,10 @@ fn test_phase1_recursion_dec_and_diverge_effect() {
         "#,
     );
     assert!(
-        rep_div_denied.diagnostics.iter().any(|d| d.code == "E_EFFECT_DENIED"),
+        rep_div_denied
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_EFFECT_DENIED"),
         "calling eff {{ diverge }} from pure fn must fail with E_EFFECT_DENIED, got: {:?}",
         rep_div_denied.diagnostics
     );
@@ -3085,7 +3187,10 @@ fn test_phase1_real_linear_os_handles() {
         "#,
     );
     assert!(
-        rep_forge.diagnostics.iter().any(|d| d.code == "E_HANDLE_FORGERY"),
+        rep_forge
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_HANDLE_FORGERY"),
         "forging built-in File@Open must fail with E_HANDLE_FORGERY, got: {:?}",
         rep_forge.diagnostics
     );
@@ -3101,7 +3206,10 @@ fn test_phase1_real_linear_os_handles() {
         "#,
     );
     assert!(
-        rep_raw_int.diagnostics.iter().any(|d| d.code == "E_TYPE_MISMATCH"),
+        rep_raw_int
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_TYPE_MISMATCH"),
         "raw i64 fd in fs.read must fail with E_TYPE_MISMATCH, got: {:?}",
         rep_raw_int.diagnostics
     );
@@ -3254,9 +3362,3 @@ fn test_phase1_real_linear_os_handles() {
         rep_clean.diagnostics
     );
 }
-
-
-
-
-
-

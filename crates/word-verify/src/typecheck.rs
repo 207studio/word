@@ -27,8 +27,12 @@ impl<'a> Verifier<'a> {
         if numeric_literal(expr) {
             return ours;
         }
-        let typed = self.view.expr_ty(expr).filter(|t| !matches!(t, word_hir::HirTy::Resource { .. }));
-        self.backend_type(&f.crate_name, ours.as_ref(), typed).or(ours)
+        let typed = self
+            .view
+            .expr_ty(expr)
+            .filter(|t| !matches!(t, word_hir::HirTy::Resource { .. }));
+        self.backend_type(&f.crate_name, ours.as_ref(), typed)
+            .or(ours)
     }
 
     fn canonical_struct_id(&self, crate_name: &str, name: &str) -> (String, String) {
@@ -44,11 +48,7 @@ impl<'a> Verifier<'a> {
         {
             return (crate_name.to_string(), name.to_string());
         }
-        let mut matches = self
-            .program
-            .structs
-            .iter()
-            .filter(|s| s.name == name);
+        let mut matches = self.program.structs.iter().filter(|s| s.name == name);
         if let Some(first) = matches.next() {
             if matches.next().is_none() {
                 return (first.crate_name.clone(), first.name.clone());
@@ -97,7 +97,12 @@ impl<'a> Verifier<'a> {
 
     /// Positive, crate-qualified nominal type compatibility check.
     /// Rejects unknown/mismatched pairs by default instead of relying on negative exclusions.
-    pub(crate) fn assignable_in_crate(&self, crate_name: &str, target: &Type, value: &Type) -> bool {
+    pub(crate) fn assignable_in_crate(
+        &self,
+        crate_name: &str,
+        target: &Type,
+        value: &Type,
+    ) -> bool {
         match (target, value) {
             (Type::Unit, Type::Unit) => true,
             (Type::Bool, Type::Bool) => true,
@@ -117,9 +122,19 @@ impl<'a> Verifier<'a> {
                 n == m && self.assignable_in_crate(crate_name, a, b)
             }
             (
-                Type::Resource { name: n1, state: s1 },
-                Type::Resource { name: n2, state: s2 },
-            ) => self.canonical_resource_id(crate_name, n1) == self.canonical_resource_id(crate_name, n2) && s1 == s2,
+                Type::Resource {
+                    name: n1,
+                    state: s1,
+                },
+                Type::Resource {
+                    name: n2,
+                    state: s2,
+                },
+            ) => {
+                self.canonical_resource_id(crate_name, n1)
+                    == self.canonical_resource_id(crate_name, n2)
+                    && s1 == s2
+            }
             (Type::TypeParam(a), Type::TypeParam(b)) => a == b,
             (Type::Generic { name: n1, args: a1 }, Type::Generic { name: n2, args: a2 }) => {
                 base(n1) == base(n2)
@@ -151,19 +166,40 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn require_bool(&mut self, f: &FnDecl, info: &ExprInfo, expr: &Expr) {
-        if self.known_type(f, info, expr).is_some_and(|t| t != Type::Bool) {
-            self.type_mismatch(f, &expr.span, format!("condition `{}` is not a `bool`", expr.to_source()));
+        if self
+            .known_type(f, info, expr)
+            .is_some_and(|t| t != Type::Bool)
+        {
+            self.type_mismatch(
+                f,
+                &expr.span,
+                format!("condition `{}` is not a `bool`", expr.to_source()),
+            );
         }
     }
 
     pub(crate) fn require_numeric(&mut self, f: &FnDecl, info: &ExprInfo, expr: &Expr) {
-        if self.known_type(f, info, expr).is_some_and(|t| !self.is_scalar(&t)) {
-            self.type_mismatch(f, &expr.span, format!("`{}` is not a number", expr.to_source()));
+        if self
+            .known_type(f, info, expr)
+            .is_some_and(|t| !self.is_scalar(&t))
+        {
+            self.type_mismatch(
+                f,
+                &expr.span,
+                format!("`{}` is not a number", expr.to_source()),
+            );
         }
     }
 
     /// Operands of `op` must both be numbers, or be compared with a value of the same type.
-    pub(crate) fn check_operands(&mut self, f: &FnDecl, op: BinOp, whole: &Expr, (li, l): (&ExprInfo, &Expr), (ri, r): (&ExprInfo, &Expr)) {
+    pub(crate) fn check_operands(
+        &mut self,
+        f: &FnDecl,
+        op: BinOp,
+        whole: &Expr,
+        (li, l): (&ExprInfo, &Expr),
+        (ri, r): (&ExprInfo, &Expr),
+    ) {
         let (a, b) = (self.known_type(f, li, l), self.known_type(f, ri, r));
         let equality = matches!(op, BinOp::Eq | BinOp::Ne);
         let ordering = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
@@ -172,22 +208,30 @@ impl<'a> Verifier<'a> {
             self.require_numeric(f, ri, r);
             return;
         }
-        if let Some((why, hint)) = self.enum_comparison_error(&f.crate_name, op, (a.as_ref(), l), (b.as_ref(), r)) {
+        if let Some((why, hint)) =
+            self.enum_comparison_error(&f.crate_name, op, (a.as_ref(), l), (b.as_ref(), r))
+        {
             self.enum_comparison_mismatch(f, whole, &why, hint);
             return;
         }
         if self.payload_enum_ctor(l).is_some() || self.payload_enum_ctor(r).is_some() {
             if let (Some(a), Some(b)) = (&a, &b) {
                 if !self.same_enum(&f.crate_name, a, b) {
-                    self.type_mismatch(f, &whole.span, format!("operands of `{}` cannot be compared", whole.to_source()));
+                    self.type_mismatch(
+                        f,
+                        &whole.span,
+                        format!("operands of `{}` cannot be compared", whole.to_source()),
+                    );
                 }
             }
             return;
         }
-        let comparable = |t: &Type| t.is_numeric() || matches!(t, Type::Enum(_)) || equality && *t == Type::Bool;
+        let comparable =
+            |t: &Type| t.is_numeric() || matches!(t, Type::Enum(_)) || equality && *t == Type::Bool;
         let same_kind = match (&a, &b) {
             (Some(a), Some(b)) => {
-                let mixed = self.is_scalar(a) && b.is_numeric() || a.is_numeric() && self.is_scalar(b);
+                let mixed =
+                    self.is_scalar(a) && b.is_numeric() || a.is_numeric() && self.is_scalar(b);
                 mixed
                     || (self.assignable_in_crate(&f.crate_name, a, b)
                         && self.assignable_in_crate(&f.crate_name, b, a))
@@ -195,19 +239,31 @@ impl<'a> Verifier<'a> {
             _ => true,
         };
         if !same_kind || [&a, &b].into_iter().flatten().any(|t| !comparable(t)) {
-            self.type_mismatch(f, &whole.span, format!("operands of `{}` cannot be compared", whole.to_source()));
+            self.type_mismatch(
+                f,
+                &whole.span,
+                format!("operands of `{}` cannot be compared", whole.to_source()),
+            );
         }
     }
 
     fn same_enum(&self, crate_name: &str, a: &Type, b: &Type) -> bool {
         let id = |t: &Type| match t {
-            Type::Enum(n) | Type::Generic { name: n, .. } => Some(self.canonical_enum_id(crate_name, n)),
+            Type::Enum(n) | Type::Generic { name: n, .. } => {
+                Some(self.canonical_enum_id(crate_name, n))
+            }
             _ => None,
         };
         id(a).is_some() && id(a) == id(b)
     }
 
-    pub(crate) fn enum_comparison_mismatch(&mut self, f: &FnDecl, whole: &Expr, why: &str, hint: &str) {
+    pub(crate) fn enum_comparison_mismatch(
+        &mut self,
+        f: &FnDecl,
+        whole: &Expr,
+        why: &str,
+        hint: &str,
+    ) {
         self.emit_fn_diag(
             f,
             "E_TYPE_MISMATCH",
@@ -233,7 +289,9 @@ impl<'a> Verifier<'a> {
             }
             return;
         }
-        let ExprKind::EnumVariant { enum_name, .. } = &pattern.kind else { return };
+        let ExprKind::EnumVariant { enum_name, .. } = &pattern.kind else {
+            return;
+        };
         let wrong = match scrutinee {
             Some(Type::Enum(name)) => {
                 self.canonical_enum_id(&f.crate_name, name)
@@ -247,7 +305,14 @@ impl<'a> Verifier<'a> {
             Some(_) => true,
         };
         if wrong {
-            self.type_mismatch(f, &pattern.span, format!("pattern `{}` does not match the scrutinee type", pattern.to_source()));
+            self.type_mismatch(
+                f,
+                &pattern.span,
+                format!(
+                    "pattern `{}` does not match the scrutinee type",
+                    pattern.to_source()
+                ),
+            );
         }
     }
 }

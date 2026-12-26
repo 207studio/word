@@ -1,9 +1,9 @@
 use word_ast::ast::*;
 
-use word_ir::ir::{Inst, IrExtern, IrRetTy, IrType, ValueId};
-use word_ir::layout::ir_type_of;
 use crate::lower::FnLowerCtx;
 use crate::lower_ext::fn_ret_ty;
+use word_ir::ir::{Inst, IrExtern, IrRetTy, IrType, ValueId};
+use word_ir::layout::ir_type_of;
 
 pub(crate) fn c_symbol(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
@@ -223,6 +223,7 @@ impl<'a> FnLowerCtx<'a> {
             args: ir_args,
             sret,
         });
+        self.emit_line();
         Ok((dst, dst_len))
     }
 

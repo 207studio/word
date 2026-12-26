@@ -3,15 +3,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use word_ast::ast::Span;
-use word_parse::lexer::{tokenize_with_file, TokenKind};
 use word_ast::sourcemap::SourceMap;
+use word_parse::lexer::{tokenize_with_file, TokenKind};
 
+use super::errors::{span_error, syntax_error};
+use super::scan::scan_top_level_symbols;
+use super::symbols::{RawCatalog, TokenizedFile};
 use crate::graph::{check_target_name, std_crate_dirs, Assembly, CrateSpec, WorkspaceGraph};
 use crate::manifest::{is_safe_relative_subpath, CrateKind, DepSpec};
 use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
-use super::symbols::{TokenizedFile, RawCatalog};
-use super::scan::scan_top_level_symbols;
-use super::errors::{syntax_error, span_error};
 
 pub(super) fn checked_entry(
     spec: &CrateSpec,
@@ -104,7 +104,8 @@ pub(super) fn discover_crate_source_files(
     if let Some(entry_rel) = &spec.entry {
         let full = checked_entry(spec, &canon_root, entry_rel)?;
         let mut files = vec![full];
-        files.extend(extra.filter(|x| fs::canonicalize(x).ok() != fs::canonicalize(&files[0]).ok()));
+        files
+            .extend(extra.filter(|x| fs::canonicalize(x).ok() != fs::canonicalize(&files[0]).ok()));
         return Ok(files);
     }
 
@@ -178,7 +179,10 @@ pub(super) fn discover_crate_source_files(
         )
         .with_crate(&spec.name)
         .with_file(spec.manifest_path.display().to_string())
-        .with_hint(format!("add at least one `.word` source file in {}", src_dir.display())));
+        .with_hint(format!(
+            "add at least one `.word` source file in {}",
+            src_dir.display()
+        )));
     }
 
     Ok(files.into_iter().map(|(_, p)| p).collect())
@@ -236,7 +240,11 @@ pub(super) fn collect_word_files(
             let path = entry.path();
             if path.is_dir() {
                 contained("directory", &path)?;
-                if entry.file_type().map_err(|e| io_error("inspect", &path, e))?.is_symlink() {
+                if entry
+                    .file_type()
+                    .map_err(|e| io_error("inspect", &path, e))?
+                    .is_symlink()
+                {
                     linked_dirs.push_back(path);
                 } else {
                     real_dirs.push(path);
@@ -266,7 +274,11 @@ pub(super) fn single_file_graph(
     };
     let io = |e: std::io::Error| fail(format!("failed to read source file: {}", e));
     let mut path = entry.to_path_buf();
-    if fs::symlink_metadata(&path).map_err(io)?.file_type().is_symlink() {
+    if fs::symlink_metadata(&path)
+        .map_err(io)?
+        .file_type()
+        .is_symlink()
+    {
         path = fs::canonicalize(&path).map_err(io)?;
     }
     let file_name = path
@@ -280,8 +292,8 @@ pub(super) fn single_file_graph(
 
     let src = fs::read_to_string(&path).map_err(io)?;
     let path_str = path.display().to_string();
-    let tokens = tokenize_with_file(&src, 0)
-        .map_err(|e| syntax_error(&e, true, "root", &path_str))?;
+    let tokens =
+        tokenize_with_file(&src, 0).map_err(|e| syntax_error(&e, true, "root", &path_str))?;
     if let Some(tok) = tokens.iter().find(|t| t.kind == TokenKind::Import) {
         let mut err = fail(
             "`import \"...\"` is not supported in a single file that uses std crates".to_string(),
@@ -426,9 +438,8 @@ pub(super) fn tokenize_workspace(
                 .with_crate(&spec.name)
                 .with_file(&path_str)
             })?;
-            let tokens = tokenize_with_file(&src, file_id).map_err(|e| {
-                syntax_error(&e, true, &spec.name, &path_str)
-            })?;
+            let tokens = tokenize_with_file(&src, file_id)
+                .map_err(|e| syntax_error(&e, true, &spec.name, &path_str))?;
 
             let raw_uses = scan_top_level_symbols(&tokens, &mut catalog);
             files.push(TokenizedFile {

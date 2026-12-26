@@ -1,12 +1,12 @@
 use crate::array_ssa::marked_array;
 use crate::smt_bridge::Obligation;
+use crate::state::{ResourceStatus, VerifyState};
+use crate::stmt::has_call;
+use crate::summary::stmts_contain_break;
+use crate::Verifier;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
-use crate::state::{ResourceStatus, VerifyState};
-use crate::summary::stmts_contain_break;
-use crate::Verifier;
-use crate::stmt::has_call;
 
 impl<'a> Verifier<'a> {
     #[inline(never)]
@@ -22,7 +22,8 @@ impl<'a> Verifier<'a> {
             invariants,
             decreases,
             body,
-        } = &stmt.kind else {
+        } = &stmt.kind
+        else {
             return false;
         };
         let allows_diverge = f.effects.iter().any(|e| e == "diverge");
@@ -36,7 +37,10 @@ impl<'a> Verifier<'a> {
                         kind: ExprKind::BinOp(
                             BinOp::Ge,
                             lhs.clone(),
-                            Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                            Box::new(Expr {
+                                kind: ExprKind::Int(0),
+                                span: sp,
+                            }),
                         ),
                         span: sp,
                     };
@@ -71,7 +75,10 @@ impl<'a> Verifier<'a> {
                         &inv_form,
                         Obligation {
                             code: "E_LOOP_INV_ENTRY",
-                            msg: &format!("loop invariant `{}` does not hold on entry", inv.to_source()),
+                            msg: &format!(
+                                "loop invariant `{}` does not hold on entry",
+                                inv.to_source()
+                            ),
                             violated: Some(inv.to_source()),
                             span: &stmt.span,
                             hint: "initialize loop variables before the loop to satisfy `inv`",
@@ -113,7 +120,9 @@ impl<'a> Verifier<'a> {
 
         let mut body_st = st.clone();
         body_st.break_states = Vec::new();
-        body_st.active_loop_invs.push((invariants.to_vec(), pre_loop_roots.clone()));
+        body_st
+            .active_loop_invs
+            .push((invariants.to_vec(), pre_loop_roots.clone()));
         self.havoc_assigned_set(&mut body_st, &assigned);
         let pre_body_freed = if body_can_repeat {
             &freed_in_loop
@@ -136,7 +145,7 @@ impl<'a> Verifier<'a> {
             }
         }
         if let Some((cond_form, _)) = self.eval_condition(f, cond, &mut body_st) {
-            body_st.path_conds.push(cond_form);
+            body_st.assume_guard(cond_form);
         }
 
         let dec_before = decreases.as_ref().and_then(|d| {
@@ -149,7 +158,10 @@ impl<'a> Verifier<'a> {
                     &non_neg,
                     Obligation {
                         code: "E_LOOP_DEC_NEG",
-                        msg: &format!("termination measure `{}` may be negative inside loop", d.to_source()),
+                        msg: &format!(
+                            "termination measure `{}` may be negative inside loop",
+                            d.to_source()
+                        ),
                         violated: Some(format!("{} >= 0", d.to_source())),
                         span: &d.span,
                         hint: "strengthen loop invariant `inv` to prove termination measure >= 0",
@@ -171,8 +183,8 @@ impl<'a> Verifier<'a> {
             let meaning = self.eval_condition(f, bottom.exit, &mut body_st);
             let mut out = body_st.clone();
             if let Some((leaves, stays)) = meaning {
-                out.path_conds.push(leaves);
-                body_st.path_conds.push(stays);
+                out.assume_guard(leaves);
+                body_st.assume_guard(stays);
             }
             self.verify_stmt(f, bottom.step, &mut body_st, fn_ret_ty);
             exit_st = Some(out);
@@ -329,7 +341,8 @@ impl<'a> Verifier<'a> {
         }
 
         st.proven_obligations += body_st.proven_obligations - st.proven_obligations;
-        st.eliminated_bounds_checks += body_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
+        st.eliminated_bounds_checks +=
+            body_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
         st.eliminated_div_checks += body_st.eliminated_div_checks - st.eliminated_div_checks;
         st.ssa_counter = body_st.ssa_counter;
 
@@ -356,9 +369,13 @@ impl<'a> Verifier<'a> {
                 st.path_conds.push(inv_form);
             }
         }
-        let exit_fact = if stmts_contain_break(body) { None } else { self.loop_exit_fact(f, cond, st) };
+        let exit_fact = if stmts_contain_break(body) {
+            None
+        } else {
+            self.loop_exit_fact(f, cond, st)
+        };
         match exit_fact {
-            Some(exited) => st.path_conds.push(exited),
+            Some(exited) => st.assume_guard(exited),
             None => self.unmodeled_assumption = true,
         }
         false
@@ -373,14 +390,19 @@ impl<'a> Verifier<'a> {
     ) {
         let mut loop_scope_st = body_st.scoped_for_contract(pre_loop_roots);
         for inv in invariants {
-            if let Some(inv_form) = self.contract_formula_in(inv, body_st, &mut loop_scope_st, &HashMap::new()) {
+            if let Some(inv_form) =
+                self.contract_formula_in(inv, body_st, &mut loop_scope_st, &HashMap::new())
+            {
                 self.check_obligation(
                     f,
                     body_st,
                     &inv_form,
                     Obligation {
                         code: "E_LOOP_INV_PRESERVE",
-                        msg: &format!("loop invariant `{}` not preserved by loop body", inv.to_source()),
+                        msg: &format!(
+                            "loop invariant `{}` not preserved by loop body",
+                            inv.to_source()
+                        ),
                         violated: Some(inv.to_source()),
                         span: &inv.span,
                         hint: "adjust loop body updates or strengthen `inv`",
@@ -392,7 +414,9 @@ impl<'a> Verifier<'a> {
         }
 
         if let Some((d_expr, d_before)) = measure {
-            if let Some(d_after) = self.contract_measure(d_expr, body_st, &mut loop_scope_st, &HashMap::new()) {
+            if let Some(d_after) =
+                self.contract_measure(d_expr, body_st, &mut loop_scope_st, &HashMap::new())
+            {
                 let dec_goal = Formula::And(vec![
                     Formula::lt(d_after.clone(), d_before),
                     Formula::ge(d_after, LinExpr::constant(0)),
@@ -455,15 +479,25 @@ impl<'a> Verifier<'a> {
     /// on the exit state so their postconditions apply; its checks were already made in the body.
     fn loop_exit_fact(&mut self, f: &FnDecl, cond: &Expr, st: &mut VerifyState) -> Option<Formula> {
         if !has_call(cond) {
-            return self.bool_meaning_of(cond, st, &HashMap::new()).map(|(_, no)| no);
+            return self
+                .bool_meaning_of(cond, st, &HashMap::new())
+                .map(|(_, no)| no);
         }
         let reported = self.diagnostics.len();
         let linear = st.linear_state.clone();
-        let counters = (st.proven_obligations, st.eliminated_bounds_checks, st.eliminated_div_checks);
+        let counters = (
+            st.proven_obligations,
+            st.eliminated_bounds_checks,
+            st.eliminated_div_checks,
+        );
         let meaning = self.eval_condition(f, cond, st);
         self.diagnostics.truncate(reported);
         st.linear_state = linear;
-        (st.proven_obligations, st.eliminated_bounds_checks, st.eliminated_div_checks) = counters;
+        (
+            st.proven_obligations,
+            st.eliminated_bounds_checks,
+            st.eliminated_div_checks,
+        ) = counters;
         meaning.map(|(_, no)| no)
     }
 }
@@ -472,7 +506,11 @@ fn stmts_always_exit_loop(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match &s.kind {
             StmtKind::Return(_) | StmtKind::Break => return true,
-            StmtKind::If { then_body, else_body, .. } => {
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
                 if !else_body.is_empty()
                     && stmts_always_exit_loop(then_body)
                     && stmts_always_exit_loop(else_body)

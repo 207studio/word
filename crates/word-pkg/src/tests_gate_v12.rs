@@ -14,15 +14,29 @@ use crate::test_support::TempDir;
 use crate::tests_gate::load;
 use crate::{reject_builtin_names, PkgError, PkgErrorCode};
 
-const RESERVED: [&str; 7] =
-    ["min", "max", "sat_sub", "wrapping_add", "wrapping_sub", "wrapping_mul", "old"];
+const RESERVED: [&str; 7] = [
+    "min",
+    "max",
+    "sat_sub",
+    "wrapping_add",
+    "wrapping_sub",
+    "wrapping_mul",
+    "old",
+];
 const FAST: Duration = Duration::from_secs(5);
 
-fn assert_reserved(result: Result<ResolvedWorkspace, PkgError>, name: &str, label: &str) -> PkgError {
-    let err = result.err().unwrap_or_else(|| panic!("{label}: `{name}` was accepted"));
+fn assert_reserved(
+    result: Result<ResolvedWorkspace, PkgError>,
+    name: &str,
+    label: &str,
+) -> PkgError {
+    let err = result
+        .err()
+        .unwrap_or_else(|| panic!("{label}: `{name}` was accepted"));
     assert_eq!(err.code, PkgErrorCode::DuplicateSymbol, "{label}: {err}");
     assert!(
-        err.message.contains(&format!("'{name}' is reserved by WORD")),
+        err.message
+            .contains(&format!("'{name}' is reserved by WORD")),
         "{label}: {}",
         err.message
     );
@@ -45,9 +59,18 @@ fn builtin_names_cannot_be_declared_by_any_kind_of_free_function() {
         }
         let dep = format!("pub fn {name}(x: i64, y: i64) -> i64 {{ ret 42; }}");
         let uses = [
-            ("import", format!("use a::{name}\nfn main() -> i64 {{ ret {name}(3, 4); }}")),
-            ("wildcard", format!("use a::*\nfn main() -> i64 {{ ret {name}(3, 4); }}")),
-            ("qualified", format!("fn main() -> i64 {{ ret a::{name}(3, 4); }}")),
+            (
+                "import",
+                format!("use a::{name}\nfn main() -> i64 {{ ret {name}(3, 4); }}"),
+            ),
+            (
+                "wildcard",
+                format!("use a::*\nfn main() -> i64 {{ ret {name}(3, 4); }}"),
+            ),
+            (
+                "qualified",
+                format!("fn main() -> i64 {{ ret a::{name}(3, 4); }}"),
+            ),
             ("unused", "fn main() -> i64 { ret 0; }".to_string()),
         ];
         for (label, app) in uses {
@@ -64,8 +87,16 @@ fn builtin_names_cannot_be_declared_by_any_kind_of_free_function() {
 #[test]
 fn importing_a_function_named_like_a_builtin_is_rejected_at_the_use() {
     let app = "use app::min\nfn min(x: i64, y: i64) -> i64 { ret 42; }\nfn main() -> i64 { ret min(3, 4); }";
-    let err = assert_reserved(load("builtin_use", &[("app", "", app)]), "min", "self import");
-    assert!(err.message.starts_with("imported function"), "{}", err.message);
+    let err = assert_reserved(
+        load("builtin_use", &[("app", "", app)]),
+        "min",
+        "self import",
+    );
+    assert!(
+        err.message.starts_with("imported function"),
+        "{}",
+        err.message
+    );
     assert_eq!(err.line, Some(1));
 }
 
@@ -80,8 +111,12 @@ pub struct wrapping_add { v: i64 }";
 fn f(max: i64) -> i64 { let min = max; ret min(min, 3); }
 fn main() -> i64 { let t = Tok { v: 1 }; let w = wrapping_add { v: 2 }; ret t.min(4) + Tok::max() + f(1) + w.v; }";
     let ws = load("builtin_ok", &[("a", "", dep), ("app", "\"a\"", app)]).unwrap();
-    let names: Vec<&str> =
-        ws.crates["a"].own_program.functions.iter().map(|f| f.name.as_str()).collect();
+    let names: Vec<&str> = ws.crates["a"]
+        .own_program
+        .functions
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
     assert_eq!(names.len(), 3);
     for name in names {
         assert!(!word_hash::is_builtin_callee(name), "{name}");
@@ -108,7 +143,10 @@ fn the_reserved_name_check_accepts_a_single_parsed_program() {
         reject_builtin_names(&program, "", &map)
     };
     let err = check("fn ok() -> i64 { ret 1; }\nfn max(x: i64) -> i64 { ret x; }").unwrap_err();
-    assert_eq!((err.code, err.line), (PkgErrorCode::DuplicateSymbol, Some(2)));
+    assert_eq!(
+        (err.code, err.line),
+        (PkgErrorCode::DuplicateSymbol, Some(2))
+    );
     assert_eq!(err.file.as_deref(), Some("one.word"));
     check("fn maxi(x: i64) -> i64 { ret max(x, 1); }").unwrap();
 }
@@ -127,13 +165,26 @@ fn overlap(app: &str, deps: &str, y: &str) -> Result<ResolvedWorkspace, PkgError
     let app = format!("use k::*\n{app}");
     load(
         "overlap",
-        &[("k", "", BOX), ("x", "\"k\"", GENERIC_IMPL), ("y", "\"k\"", y), ("app", deps, &app)],
+        &[
+            ("k", "", BOX),
+            ("x", "\"k\"", GENERIC_IMPL),
+            ("y", "\"k\"", y),
+            ("app", deps, &app),
+        ],
     )
 }
 
 fn main_body(ws: &ResolvedWorkspace) -> String {
     let program = &ws.crates["app"].resolved_program;
-    format!("{:?}", program.functions.iter().find(|f| f.name == "main").unwrap().body)
+    format!(
+        "{:?}",
+        program
+            .functions
+            .iter()
+            .find(|f| f.name == "main")
+            .unwrap()
+            .body
+    )
 }
 
 const ALL_DEPS: &str = "\"k\", \"x\", \"y\"";
@@ -142,20 +193,46 @@ const ALL_DEPS: &str = "\"k\", \"x\", \"y\"";
 fn overlapping_associated_functions_of_two_crates_are_ambiguous_in_every_call_syntax() {
     let bind = "let b: Box<i64> = Box { v: 1 };";
     let calls = [
-        ("path", "fn main() -> i64 { ret Box<i64>::mk(); }".to_string()),
-        ("typed ufcs", format!("fn main() -> i64 {{ {bind} ret Box<i64>::s(b); }}")),
-        ("bare ufcs", format!("fn main() -> i64 {{ {bind} ret Box::s(b); }}")),
-        ("method", format!("fn main() -> i64 {{ {bind} ret b.s(); }}")),
-        ("enum owner", "fn main() -> i64 { ret Opt<i64>::mk(); }".to_string()),
-        ("contract", "fn f(x: i64) -> i64 req x == Box<i64>::mk() { ret x; }\nfn main() -> i64 { ret 0; }".to_string()),
-        ("nested", "fn main() -> i64 { if Box<i64>::mk() > 0 { ret 1; } ret 0; }".to_string()),
+        (
+            "path",
+            "fn main() -> i64 { ret Box<i64>::mk(); }".to_string(),
+        ),
+        (
+            "typed ufcs",
+            format!("fn main() -> i64 {{ {bind} ret Box<i64>::s(b); }}"),
+        ),
+        (
+            "bare ufcs",
+            format!("fn main() -> i64 {{ {bind} ret Box::s(b); }}"),
+        ),
+        (
+            "method",
+            format!("fn main() -> i64 {{ {bind} ret b.s(); }}"),
+        ),
+        (
+            "enum owner",
+            "fn main() -> i64 { ret Opt<i64>::mk(); }".to_string(),
+        ),
+        (
+            "contract",
+            "fn f(x: i64) -> i64 req x == Box<i64>::mk() { ret x; }\nfn main() -> i64 { ret 0; }"
+                .to_string(),
+        ),
+        (
+            "nested",
+            "fn main() -> i64 { if Box<i64>::mk() > 0 { ret 1; } ret 0; }".to_string(),
+        ),
     ];
     for (label, app) in &calls {
         let err = overlap(app, ALL_DEPS, EXACT_IMPL)
             .err()
             .unwrap_or_else(|| panic!("{label}: resolved silently"));
         assert_eq!(err.code, PkgErrorCode::UnresolvedSymbol, "{label}: {err}");
-        assert!(err.message.contains("ambiguous"), "{label}: {}", err.message);
+        assert!(
+            err.message.contains("ambiguous"),
+            "{label}: {}",
+            err.message
+        );
         assert!(
             err.message.contains("x__") && err.message.contains("y__"),
             "{label}: {}",
@@ -173,7 +250,11 @@ fn two_exact_implementations_from_two_crates_are_ambiguous() {
             ("k", "", BOX),
             ("x", "\"k\"", &exact(11)),
             ("y", "\"k\"", &exact(22)),
-            ("app", ALL_DEPS, "use k::*\nfn main() -> i64 { ret Box<i64>::mk(); }"),
+            (
+                "app",
+                ALL_DEPS,
+                "use k::*\nfn main() -> i64 { ret Box<i64>::mk(); }",
+            ),
         ],
     )
     .unwrap_err();
@@ -196,13 +277,29 @@ fn a_single_visible_implementation_keeps_resolving_to_its_own_crate() {
     let hidden = overlap(call, ALL_DEPS, private).unwrap();
     assert!(main_body(&hidden).contains("x__Box__m_mk"));
 
-    for call in ["fn main() -> i64 { ret x::go<i64>(); }", "fn main() -> i64 { ret x::goi(); }"] {
+    for call in [
+        "fn main() -> i64 { ret x::go<i64>(); }",
+        "fn main() -> i64 { ret x::goi(); }",
+    ] {
         let ws = overlap(call, ALL_DEPS, EXACT_IMPL).unwrap();
-        for f in ws.crates["x"].resolved_program.functions.iter().filter(|f| f.name.starts_with("x__go")) {
-            assert!(format!("{:?}", f.body).contains("x__Box__m_mk"), "{}", f.name);
+        for f in ws.crates["x"]
+            .resolved_program
+            .functions
+            .iter()
+            .filter(|f| f.name.starts_with("x__go"))
+        {
+            assert!(
+                format!("{:?}", f.body).contains("x__Box__m_mk"),
+                "{}",
+                f.name
+            );
         }
         let linked = ws.linked_program("app", "linux-x64").unwrap();
-        let goi = linked.functions.iter().find(|f| f.name == "x__goi").unwrap();
+        let goi = linked
+            .functions
+            .iter()
+            .find(|f| f.name == "x__goi")
+            .unwrap();
         assert!(!format!("{:?}", goi.body).contains("y__"));
     }
 }
@@ -210,7 +307,12 @@ fn a_single_visible_implementation_keeps_resolving_to_its_own_crate() {
 fn doubling(prefix: &str, levels: usize, leaf: &str, body: impl Fn(&str) -> String) -> String {
     let mut out = String::new();
     for i in 0..levels {
-        writeln!(out, "pub type {prefix}{i} = {}", body(&format!("{prefix}{}", i + 1))).unwrap();
+        writeln!(
+            out,
+            "pub type {prefix}{i} = {}",
+            body(&format!("{prefix}{}", i + 1))
+        )
+        .unwrap();
     }
     writeln!(out, "pub type {prefix}{levels} = {leaf}").unwrap();
     out
@@ -230,8 +332,15 @@ fn assert_over_budget(label: &str, crates: &[(&str, &str, &str)], limit: usize) 
         .unwrap_or_else(|| panic!("{label}: accepted"));
     let took = start.elapsed();
     assert_eq!(err.code, PkgErrorCode::ParseError, "{label}: {err}");
-    assert!(err.message.contains(&format!("({limit})")), "{label}: {}", err.message);
-    assert!(err.line.is_some_and(|line| line > 0), "{label}: no location");
+    assert!(
+        err.message.contains(&format!("({limit})")),
+        "{label}: {}",
+        err.message
+    );
+    assert!(
+        err.line.is_some_and(|line| line > 0),
+        "{label}: no location"
+    );
     assert!(took < FAST, "{label}: {took:?}");
     err
 }
@@ -243,10 +352,22 @@ fn doubling_aliases_are_rejected_before_they_are_expanded() {
         ("pair", doubling("A", 40, "i64", pair)),
         ("deep", doubling("A", 3000, "i64", pair)),
         ("reversed", reversed(doubling("A", 40, "i64", pair))),
-        ("enum", doubling("A", 40, "bool", |n| format!("E<{n}, {n}>"))),
-        ("fan of four", doubling("A", 20, "i64", |n| format!("Q<{n}, {n}, {n}, {n}>"))),
-        ("array element", doubling("A", 40, "i64", |n| format!("P<[{n}; 2], Slice<{n}>>"))),
-        ("own crate path", doubling("A", 40, "i64", |n| format!("P<app::{n}, {n}>"))),
+        (
+            "enum",
+            doubling("A", 40, "bool", |n| format!("E<{n}, {n}>")),
+        ),
+        (
+            "fan of four",
+            doubling("A", 20, "i64", |n| format!("Q<{n}, {n}, {n}, {n}>")),
+        ),
+        (
+            "array element",
+            doubling("A", 40, "i64", |n| format!("P<[{n}; 2], Slice<{n}>>")),
+        ),
+        (
+            "own crate path",
+            doubling("A", 40, "i64", |n| format!("P<app::{n}, {n}>")),
+        ),
         ("refined leaf", doubling("A", 40, "i64{v < 5}", pair)),
     ];
     for (label, aliases) in cases {
@@ -264,7 +385,11 @@ fn doubling_that_continues_across_crates_is_counted_once_per_definition() {
         ("qualified", "use a::P\n", "a::A0"),
     ] {
         let app = format!("{import}{}{MAIN}", doubling("B", 12, leaf, pair));
-        let err = assert_over_budget(label, &[("a", "", &base), ("app", "\"a\"", &app)], MAX_ALIAS_NODES);
+        let err = assert_over_budget(
+            label,
+            &[("a", "", &base), ("app", "\"a\"", &app)],
+            MAX_ALIAS_NODES,
+        );
         assert_eq!(err.crate_name.as_deref(), Some("app"), "{label}");
     }
 }
@@ -281,11 +406,26 @@ fn repeated_uses_of_a_large_alias_share_one_crate_budget() {
 
 #[test]
 fn ordinary_alias_graphs_keep_resolving() {
-    let shared = format!("{}{PAIR}fn f(view x: A0) -> i64 {{ ret 0; }}\n{MAIN}", doubling("A", 8, "i64", pair));
-    let chain = format!("{}fn f(x: A0) -> i64 {{ ret x; }}\n{MAIN}", doubling("A", 3000, "i64{v < 5}", str::to_string));
-    let refined = format!("{}{MAIN}", doubling("A", 30, "i64", |n| format!("{n}{{v < 9}}")));
-    let shadowing = format!("type A = i64\nfn g(A0: i64) -> i64 {{ let A1 = A0; ret A1; }}\n{MAIN}");
-    for (label, app) in [("shared", shared), ("chain", chain), ("refined", refined), ("values", shadowing)] {
+    let shared = format!(
+        "{}{PAIR}fn f(view x: A0) -> i64 {{ ret 0; }}\n{MAIN}",
+        doubling("A", 8, "i64", pair)
+    );
+    let chain = format!(
+        "{}fn f(x: A0) -> i64 {{ ret x; }}\n{MAIN}",
+        doubling("A", 3000, "i64{v < 5}", str::to_string)
+    );
+    let refined = format!(
+        "{}{MAIN}",
+        doubling("A", 30, "i64", |n| format!("{n}{{v < 9}}"))
+    );
+    let shadowing =
+        format!("type A = i64\nfn g(A0: i64) -> i64 {{ let A1 = A0; ret A1; }}\n{MAIN}");
+    for (label, app) in [
+        ("shared", shared),
+        ("chain", chain),
+        ("refined", refined),
+        ("values", shadowing),
+    ] {
         load("alias_ok", &[("app", "", &app)]).unwrap_or_else(|e| panic!("{label}: {e}"));
     }
     let cycle = format!("type A = P<B, B>\ntype B = P<A, A>\n{PAIR}{MAIN}");
@@ -297,12 +437,24 @@ fn ordinary_alias_graphs_keep_resolving() {
 fn files_that_do_not_mention_a_large_alias_do_not_pay_for_it() {
     let td = TempDir::new("alias_files");
     td.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
-    td.write("crates/a/Word.toml", "[package]\nname = \"a\"\nkind = \"lib\"\n");
-    td.write("crates/a/src/lib.word", &format!("{}{PAIR}", doubling("A", 15, "i64", pair)));
-    td.write("crates/app/Word.toml", "[package]\nname = \"app\"\nkind = \"bin\"\ndeps = [\"a\"]\n");
+    td.write(
+        "crates/a/Word.toml",
+        "[package]\nname = \"a\"\nkind = \"lib\"\n",
+    );
+    td.write(
+        "crates/a/src/lib.word",
+        &format!("{}{PAIR}", doubling("A", 15, "i64", pair)),
+    );
+    td.write(
+        "crates/app/Word.toml",
+        "[package]\nname = \"app\"\nkind = \"bin\"\ndeps = [\"a\"]\n",
+    );
     td.write("crates/app/src/main.word", MAIN);
     for i in 0..900 {
-        td.write(&format!("crates/app/src/f{i}.word"), &format!("use a::*\nfn f{i}() -> i64 {{ ret {i}; }}\n"));
+        td.write(
+            &format!("crates/app/src/f{i}.word"),
+            &format!("use a::*\nfn f{i}() -> i64 {{ ret {i}; }}\n"),
+        );
     }
     let start = Instant::now();
     ResolvedWorkspace::load(td.path()).unwrap();
@@ -317,20 +469,43 @@ fn assert_dependents_see_upstream_summaries(ws: &ResolvedWorkspace) -> usize {
     let mut compared = 0;
     for (name, rc) in &ws.crates {
         let seen = summaries(ws, name);
-        for dep in rc.verify_program.functions.iter().map(|f| &f.crate_name).filter(|c| *c != name) {
+        for dep in rc
+            .verify_program
+            .functions
+            .iter()
+            .map(|f| &f.crate_name)
+            .filter(|c| *c != name)
+        {
             assert!(ws.crates.contains_key(dep), "{dep}");
         }
         for upstream in ws.crates.keys().filter(|c| *c != name) {
             let own = summaries(ws, upstream);
-            for f in rc.verify_program.functions.iter().filter(|f| f.crate_name == *upstream) {
+            for f in rc
+                .verify_program
+                .functions
+                .iter()
+                .filter(|f| f.crate_name == *upstream)
+            {
                 let key = canonical_key(&f.crate_name, &f.name);
-                assert_eq!(seen.by_key[&key], own.by_key[&key], "{key} as seen by {name}");
+                assert_eq!(
+                    seen.by_key[&key], own.by_key[&key],
+                    "{key} as seen by {name}"
+                );
                 compared += 1;
             }
-            for d in rc.verify_program.drops.iter().filter(|d| d.crate_name == *upstream) {
+            for d in rc
+                .verify_program
+                .drops
+                .iter()
+                .filter(|d| d.crate_name == *upstream)
+            {
                 let suffix = format!("${}${}", d.crate_name, d.type_name);
                 let of = |s: &SummaryStore| -> Vec<FnSummary> {
-                    s.by_key.iter().filter(|(k, _)| k.ends_with(&suffix)).map(|(_, v)| v.clone()).collect()
+                    s.by_key
+                        .iter()
+                        .filter(|(k, _)| k.ends_with(&suffix))
+                        .map(|(_, v)| v.clone())
+                        .collect()
                 };
                 assert!(!of(&own).is_empty(), "{suffix}");
                 assert_eq!(of(&seen), of(&own), "drop {suffix} as seen by {name}");
@@ -394,7 +569,10 @@ fn a_dependent_crate_sees_the_facts_of_the_real_upstream_body() {
     assert_eq!(own("call_deep").returns_params, [0].into());
     assert!(own("call_fresh").returns_params.is_empty());
     assert_eq!(own("call_rec").returns_params, [0].into());
-    assert_eq!(own("call_st").param_stores[&(0, "ptr".to_string())], [1].into());
+    assert_eq!(
+        own("call_st").param_stores[&(0, "ptr".to_string())],
+        [1].into()
+    );
     assert!(own("call_put").memory.stores[&0].contains(&MemorySource::Param(1)));
     assert!(own("call_peek").frees_params.is_empty());
     assert_eq!(own("call_kill").frees_params, [0].into());
@@ -405,11 +583,18 @@ fn a_dependent_crate_sees_the_facts_of_the_real_upstream_body() {
 #[test]
 fn cross_crate_summaries_equal_the_single_crate_ones() {
     let app = format!("use lib::*\n{POINTER_CALLS}\n{MAIN}");
-    let split = load("prov_split", &[("lib", "", POINTERS), ("app", "\"lib\"", &app)]).unwrap();
+    let split = load(
+        "prov_split",
+        &[("lib", "", POINTERS), ("app", "\"lib\"", &app)],
+    )
+    .unwrap();
     let joined = format!("{POINTERS}\n{POINTER_CALLS}\n{MAIN}");
     let single = load("prov_single", &[("app", "", &joined)]).unwrap();
     let (split, single) = (summaries(&split, "app"), summaries(&single, "app"));
-    for name in POINTER_CALLS.lines().filter_map(|l| l.strip_prefix("fn ")?.split('(').next()) {
+    for name in POINTER_CALLS
+        .lines()
+        .filter_map(|l| l.strip_prefix("fn ")?.split('(').next())
+    {
         let a = find(&split, "app", &format!("app__{name}"));
         let b = find(&single, "app", &format!("app__{name}"));
         assert_eq!(a, b, "{name}");
@@ -421,14 +606,29 @@ fn summaries_survive_a_chain_of_crates() {
     let ws = load(
         "prov_chain",
         &[
-            ("low", "", "fn raw(p: i64) -> i64 { ret p; }\npub fn a(p: i64) -> i64 { ret raw(p); }"),
-            ("mid", "\"low\"", "pub fn b(p: i64) -> i64 { ret low::a(p) + 0; }"),
-            ("app", "\"mid\"", "fn c(p: i64) -> i64 { ret mid::b(p); }\nfn main() -> i64 { ret 0; }"),
+            (
+                "low",
+                "",
+                "fn raw(p: i64) -> i64 { ret p; }\npub fn a(p: i64) -> i64 { ret raw(p); }",
+            ),
+            (
+                "mid",
+                "\"low\"",
+                "pub fn b(p: i64) -> i64 { ret low::a(p) + 0; }",
+            ),
+            (
+                "app",
+                "\"mid\"",
+                "fn c(p: i64) -> i64 { ret mid::b(p); }\nfn main() -> i64 { ret 0; }",
+            ),
         ],
     )
     .unwrap();
     assert!(assert_dependents_see_upstream_summaries(&ws) >= 5);
-    assert_eq!(find(&summaries(&ws, "app"), "app", "app__c").returns_params, [0].into());
+    assert_eq!(
+        find(&summaries(&ws, "app"), "app", "app__c").returns_params,
+        [0].into()
+    );
 }
 
 #[test]
@@ -436,12 +636,21 @@ fn carried_private_methods_never_become_candidates_of_the_dependent_crate() {
     let lib = "pub struct Tok { v: i64 }
 impl Tok { fn size(view self) -> i64 { ret 1; } }
 pub fn go(view t: Tok) -> i64 { ret t.size(); }";
-    let call = "use lib::{Tok, go}\nfn main() -> i64 { let t = Tok { v: 5 }; ret t.size() + go(t); }";
-    let err = load("private_method", &[("lib", "", lib), ("app", "\"lib\"", call)]).unwrap_err();
+    let call =
+        "use lib::{Tok, go}\nfn main() -> i64 { let t = Tok { v: 5 }; ret t.size() + go(t); }";
+    let err = load(
+        "private_method",
+        &[("lib", "", lib), ("app", "\"lib\"", call)],
+    )
+    .unwrap_err();
     assert_eq!(err.code, PkgErrorCode::UnresolvedSymbol, "{err}");
 
     let own = format!("{call}\nfn size(view t: Tok) -> i64 {{ ret 2; }}");
-    let ws = load("own_function", &[("lib", "", lib), ("app", "\"lib\"", &own)]).unwrap();
+    let ws = load(
+        "own_function",
+        &[("lib", "", lib), ("app", "\"lib\"", &own)],
+    )
+    .unwrap();
     assert!(main_body(&ws).contains("app__size"));
 }
 

@@ -1,6 +1,6 @@
 use word_ast::ast::*;
 
-use super::{ControlDesugar, TryKind, bind_ty, bool_if_arms, expr_has_control, needs_value_hoist};
+use super::{bind_ty, bool_if_arms, expr_has_control, needs_value_hoist, ControlDesugar, TryKind};
 
 impl<'a> ControlDesugar<'a> {
     pub(super) fn desugar_match(
@@ -14,13 +14,19 @@ impl<'a> ControlDesugar<'a> {
         let span = scrutinee.span;
         let mut scrutinee = self.desugar_expr(scrutinee, out)?;
         let mut guards = Vec::new();
-        if arms.iter().any(|arm| arm.pattern.as_ref().is_some_and(expr_has_control)) {
+        if arms
+            .iter()
+            .any(|arm| arm.pattern.as_ref().is_some_and(expr_has_control))
+        {
             scrutinee = self.hoist_expr(scrutinee, out);
         }
         for (index, arm) in arms.iter_mut().enumerate() {
             if let Some(pattern) = arm.pattern.take_if(|pat| expr_has_control(pat)) {
                 if guards.len() >= 64 {
-                    return Err(format!("line {}:{}: too many control-flow match guards", span.line, span.col));
+                    return Err(format!(
+                        "line {}:{}: too many control-flow match guards",
+                        span.line, span.col
+                    ));
                 }
                 let mut prelude = Vec::new();
                 arm.pattern = Some(self.desugar_expr(pattern, &mut prelude)?);
@@ -31,7 +37,9 @@ impl<'a> ControlDesugar<'a> {
                 }
             }
             let saved = self.var_tys.clone();
-            self.places.types.bind_arm(&mut self.var_tys, arm, scr_ty.as_ref());
+            self.places
+                .types
+                .bind_arm(&mut self.var_tys, arm, scr_ty.as_ref());
             let body = std::mem::take(&mut arm.body);
             arm.body = if yield_value {
                 self.desugar_value_stmts(body)?
@@ -56,16 +64,26 @@ impl<'a> ControlDesugar<'a> {
                     span,
                 });
                 body.push(Stmt {
-                    kind: StmtKind::Expr(Expr { kind: ExprKind::Var(name), span }),
+                    kind: StmtKind::Expr(Expr {
+                        kind: ExprKind::Var(name),
+                        span,
+                    }),
                     span,
                 });
             } else {
                 body.push(Stmt {
-                    kind: StmtKind::Match { scrutinee: scrutinee.clone(), arms: rest },
+                    kind: StmtKind::Match {
+                        scrutinee: scrutinee.clone(),
+                        arms: rest,
+                    },
                     span,
                 });
             }
-            arms.push(MatchArm { pattern: None, binding: None, body });
+            arms.push(MatchArm {
+                pattern: None,
+                binding: None,
+                body,
+            });
         }
         Ok((scrutinee, arms))
     }
@@ -163,7 +181,9 @@ impl<'a> ControlDesugar<'a> {
                 let next_ty = if ty != Type::Infer {
                     Some(ty.clone())
                 } else {
-                    self.places.types.infer_arms_ty(scr_ty.as_ref(), &arms, &self.var_tys)
+                    self.places
+                        .types
+                        .infer_arms_ty(scr_ty.as_ref(), &arms, &self.var_tys)
                 };
                 let (scrutinee, arms) = self.desugar_match(scrutinee, arms, true, out)?;
                 out.push(Stmt {
@@ -298,16 +318,18 @@ impl<'a> ControlDesugar<'a> {
                     });
                 }
             },
-            other @ (StmtKind::Break
-            | StmtKind::Transition { .. }
-            | StmtKind::Consume { .. }) => {
+            other @ (StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. }) => {
                 out.push(Stmt { kind: other, span });
             }
         }
         Ok(())
     }
 
-    pub(super) fn build_try_arms(&mut self, span: Span, yield_value: bool) -> Result<Vec<MatchArm>, String> {
+    pub(super) fn build_try_arms(
+        &mut self,
+        span: Span,
+        yield_value: bool,
+    ) -> Result<Vec<MatchArm>, String> {
         let Some((kind, enum_name)) = self.ret_try.clone() else {
             return Err(format!(
                 "line {}:{}: `?` operator requires enclosing function to return `Option` or `Result`",

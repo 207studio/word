@@ -88,11 +88,7 @@ impl ResolvedWorkspace {
 
     /// Builds a virtual workspace holding one crate named `root` made of `entry`, depending on
     /// the std crates named by its `use` items.
-    pub fn from_single_file(
-        entry: &Path,
-        target: &str,
-        std_root: &Path,
-    ) -> Result<Self, PkgError> {
-        Self::from_graph(single_file_graph(entry, target, std_root)?)
+    pub fn from_single_file(entry: &Path, target: &str, std_root: &Path) -> Result<Self, PkgError> {
+        Self::resolve_graph(single_file_graph(entry, target, std_root)?, Some("root"))
     }
 }

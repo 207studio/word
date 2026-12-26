@@ -1,10 +1,10 @@
+pub use word_c_abi::c_header;
 pub use word_codegen_aarch64 as aarch64;
 pub use word_codegen_aarch64::macho64;
 pub use word_codegen_pe64 as pe64;
 pub use word_codegen_wasm as wasm;
 pub use word_codegen_x64 as x64;
 pub use word_ir as ir;
-pub use word_c_abi::c_header;
 
 pub enum Artifact {
     Bytes(Vec<u8>),
@@ -26,8 +26,9 @@ pub fn compile_ir_with_debug(
     debug: &word_ir::debug::DebugInfo<'_>,
 ) -> Result<Artifact, String> {
     match target {
-        "linux-x64" => x64::CodegenX64::compile_ir_to_elf_bytes_with_debug(module, debug)
-            .map(Artifact::Bytes),
+        "linux-x64" => {
+            x64::CodegenX64::compile_ir_to_elf_bytes_with_debug(module, debug).map(Artifact::Bytes)
+        }
         "macos-arm64" => {
             let object = macho64::compile_ir_to_macho_arm64_debug(
                 module,
@@ -36,14 +37,17 @@ pub fn compile_ir_with_debug(
             )?;
             Ok(Artifact::MachODebug(Box::new(object)))
         }
-        _ => Err(format!("debug information is unavailable for target '{target}'")),
+        _ => Err(format!(
+            "debug information is unavailable for target '{target}'"
+        )),
     }
 }
 
 #[allow(unused_imports)]
 pub(crate) use word_ir::layout::{
     align_up_i32, build_enum_map, build_scalar_enum_map, eval_checked_const_i64,
-    eval_program_consts, flatten_field_access, validate_program_ast, ConstEnv, EnumLayout, StructLayout, TypeLayouts,
+    eval_program_consts, flatten_field_access, validate_program_ast, ConstEnv, EnumLayout,
+    StructLayout, TypeLayouts,
 };
 
 #[cfg(test)]
@@ -268,7 +272,10 @@ mod tests {
             }
             let _ = std::fs::remove_file(&path);
             let output = output.unwrap_or_else(|| {
-                panic!("failed to execute ELF after ETXTBSY retries: {:?}", last_err)
+                panic!(
+                    "failed to execute ELF after ETXTBSY retries: {:?}",
+                    last_err
+                )
             });
             let code = output.status.code().unwrap_or(-1);
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -642,11 +649,7 @@ mod tests {
             vec![st(StmtKind::Return(bin(
                 BinOp::Add,
                 bin(BinOp::Add, var("a"), var("e")),
-                bin(
-                    BinOp::Add,
-                    field(var("s"), "len"),
-                    index(var("s"), int(0)),
-                ),
+                bin(BinOp::Add, field(var("s"), "len"), index(var("s"), int(0))),
             )))],
         );
 
@@ -671,7 +674,11 @@ mod tests {
                     refinement: None,
                     value: call(
                         "slice.sub",
-                        vec![call("slice.from_str", vec![str_lit("hello")]), int(1), int(4)],
+                        vec![
+                            call("slice.from_str", vec![str_lit("hello")]),
+                            int(1),
+                            int(4),
+                        ],
                     ),
                 }),
                 // Stack [u8; 8] -> slice.from_array -> slice.store_u8 -> slice.load_u8
@@ -785,7 +792,10 @@ mod tests {
                     "io.write_slice",
                     vec![int(1), var("s")],
                 ))),
-                st(StmtKind::Expr(call("mem.free", vec![var("buf"), int(4096)]))),
+                st(StmtKind::Expr(call(
+                    "mem.free",
+                    vec![var("buf"), int(4096)],
+                ))),
                 st(StmtKind::Return(int(0))),
             ],
         )]);
@@ -814,11 +824,7 @@ mod tests {
                     st(StmtKind::FieldAssign {
                         target: "o".to_string(),
                         fields: vec!["inner".to_string(), "x".to_string()],
-                        value: bin(
-                            BinOp::Add,
-                            field(field(var("o"), "inner"), "x"),
-                            int(5),
-                        ),
+                        value: bin(BinOp::Add, field(field(var("o"), "inner"), "x"), int(5)),
                     }),
                     st(StmtKind::Return(field(field(var("o"), "inner"), "x"))),
                 ],
@@ -1226,13 +1232,17 @@ mod tests {
             crate::macho64::ApplePlatform::MacOS,
         )
         .expect("Mach-O macOS LetMatch compile failed");
-        assert_eq!(u32::from_le_bytes(mac[0..4].try_into().unwrap()), 0xFEED_FACF);
-        let ios = crate::macho64::compile_to_macho_arm64_bytes(
-            &prog,
-            crate::macho64::ApplePlatform::IOS,
-        )
-        .expect("Mach-O iOS LetMatch compile failed");
-        assert_eq!(u32::from_le_bytes(ios[0..4].try_into().unwrap()), 0xFEED_FACF);
+        assert_eq!(
+            u32::from_le_bytes(mac[0..4].try_into().unwrap()),
+            0xFEED_FACF
+        );
+        let ios =
+            crate::macho64::compile_to_macho_arm64_bytes(&prog, crate::macho64::ApplePlatform::IOS)
+                .expect("Mach-O iOS LetMatch compile failed");
+        assert_eq!(
+            u32::from_le_bytes(ios[0..4].try_into().unwrap()),
+            0xFEED_FACF
+        );
     }
 
     #[test]
@@ -1246,7 +1256,10 @@ mod tests {
         let prog = parse_word(src);
         let (code, stdout) = run_linux_x64(&prog);
         assert_eq!(code, 0);
-        assert_eq!(stdout, "42", "io.print_i64 must print '42' without trailing newline");
+        assert_eq!(
+            stdout, "42",
+            "io.print_i64 must print '42' without trailing newline"
+        );
 
         let src_neg = r#"
             fn main() -> i64 {
@@ -1286,8 +1299,16 @@ mod tests {
         )
         .unwrap();
 
-        assert!(elf_x64.len() <= 206, "Linux x64 PIE: {} > 206 B", elf_x64.len());
-        assert!(elf_arm64.len() <= 196, "ARM64 ELF64: {} > 196 B", elf_arm64.len());
+        assert!(
+            elf_x64.len() <= 206,
+            "Linux x64 PIE: {} > 206 B",
+            elf_x64.len()
+        );
+        assert!(
+            elf_arm64.len() <= 196,
+            "ARM64 ELF64: {} > 196 B",
+            elf_arm64.len()
+        );
         assert!(wasm.len() <= 61, "WASM32: {} > 61 B", wasm.len());
         assert!(bare.len() <= 23, "Bare-Metal x64: {} > 23 B", bare.len());
         assert!(pe.len() <= 1536, "Windows PE32+: {} > 1536 B", pe.len());
@@ -1341,8 +1362,16 @@ mod tests {
         "#;
         let prog = parse_word(src);
 
-        assert_eq!(run_linux_x64(&prog).0, 77, "Linux x64 untyped let inference mismatch");
-        assert_eq!(run_wasm32(&prog), 77, "WASM32 untyped let inference mismatch");
+        assert_eq!(
+            run_linux_x64(&prog).0,
+            77,
+            "Linux x64 untyped let inference mismatch"
+        );
+        assert_eq!(
+            run_wasm32(&prog),
+            77,
+            "WASM32 untyped let inference mismatch"
+        );
 
         let pe = crate::pe64::compile_to_pe64_bytes(&prog).expect("PE64 compile failed");
         assert_eq!(&pe[0..2], b"MZ");
@@ -1353,7 +1382,10 @@ mod tests {
             crate::macho64::ApplePlatform::MacOS,
         )
         .expect("Mach-O compile failed");
-        assert_eq!(u32::from_le_bytes(mac[0..4].try_into().unwrap()), 0xFEED_FACF);
+        assert_eq!(
+            u32::from_le_bytes(mac[0..4].try_into().unwrap()),
+            0xFEED_FACF
+        );
     }
 
     #[test]
@@ -1433,10 +1465,19 @@ mod tests {
         "#;
         let prog = parse_word(src);
 
-        assert_eq!(run_linux_x64(&prog).0, 186, "Linux x64 payload union execution mismatch");
-        assert_eq!(run_wasm32(&prog), 186, "WASM32 payload union execution mismatch");
+        assert_eq!(
+            run_linux_x64(&prog).0,
+            186,
+            "Linux x64 payload union execution mismatch"
+        );
+        assert_eq!(
+            run_wasm32(&prog),
+            186,
+            "WASM32 payload union execution mismatch"
+        );
 
-        let pe = crate::pe64::compile_to_pe64_bytes(&prog).expect("PE64 payload union compile failed");
+        let pe =
+            crate::pe64::compile_to_pe64_bytes(&prog).expect("PE64 payload union compile failed");
         assert_eq!(&pe[0..2], b"MZ");
         let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
             .expect("ARM64 payload union compile failed");
@@ -1446,7 +1487,10 @@ mod tests {
             crate::macho64::ApplePlatform::MacOS,
         )
         .expect("Mach-O payload union compile failed");
-        assert_eq!(u32::from_le_bytes(mac[0..4].try_into().unwrap()), 0xFEED_FACF);
+        assert_eq!(
+            u32::from_le_bytes(mac[0..4].try_into().unwrap()),
+            0xFEED_FACF
+        );
 
         // Verify C11 tagged union header with `cc -std=c11 -Wall -Wextra -Werror -fsyntax-only`
         let hdr = crate::c_header::generate_c_header(&prog, "event_union_h");
@@ -1470,7 +1514,14 @@ mod tests {
         )
         .expect("write c check");
         let cc_out = Command::new("cc")
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", &c_path])
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsyntax-only",
+                &c_path,
+            ])
             .output()
             .expect("invoke cc");
         let _ = fs::remove_file(&hdr_path);
@@ -1524,7 +1575,8 @@ mod tests {
         );
         let prog = parse_word(&src);
 
-        let x64_bytes = CodegenX64::compile_to_elf_bytes(&prog).expect("x64 POSIX fs compile failed");
+        let x64_bytes =
+            CodegenX64::compile_to_elf_bytes(&prog).expect("x64 POSIX fs compile failed");
         assert_eq!(&x64_bytes[0..4], b"\x7fELF");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
@@ -1550,7 +1602,8 @@ mod tests {
         "#;
         let prog = parse_word(src);
 
-        let x64_bytes = CodegenX64::compile_to_elf_bytes(&prog).expect("x64 os.exec_sh compile failed");
+        let x64_bytes =
+            CodegenX64::compile_to_elf_bytes(&prog).expect("x64 os.exec_sh compile failed");
         assert_eq!(&x64_bytes[0..4], b"\x7fELF");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
@@ -1609,12 +1662,16 @@ mod tests {
         );
         let prog = parse_word(&src);
 
-        let x64_bytes = CodegenX64::compile_to_elf_bytes(&prog).expect("x64 POSIX TCP compile failed");
+        let x64_bytes =
+            CodegenX64::compile_to_elf_bytes(&prog).expect("x64 POSIX TCP compile failed");
         assert_eq!(&x64_bytes[0..4], b"\x7fELF");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             let (code, _) = run_linux_x64(&prog);
-            assert_eq!(code, 55, "POSIX loopback TCP listen/connect/accept/send/recv/close failed");
+            assert_eq!(
+                code, 55,
+                "POSIX loopback TCP listen/connect/accept/send/recv/close failed"
+            );
         }
 
         let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
@@ -1712,7 +1769,10 @@ mod tests {
         let prog = parse_word(src);
         let layouts = TypeLayouts::build(&prog).expect("TypeLayouts::build");
         let empty_layout = layouts.structs.get("Empty").expect("Empty layout");
-        assert_eq!(empty_layout.size, 1, "Empty struct must have size 1 to match C11");
+        assert_eq!(
+            empty_layout.size, 1,
+            "Empty struct must have size 1 to match C11"
+        );
         assert_eq!(empty_layout.align, 1, "Empty struct must have align 1");
 
         let hdr = crate::c_header::generate_c_header(&prog, "bugfix_abi_h");
@@ -1753,7 +1813,14 @@ mod tests {
         )
         .expect("write c check");
         let cc_out = Command::new("cc")
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", &c_path])
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsyntax-only",
+                &c_path,
+            ])
             .output()
             .expect("invoke cc");
         let _ = fs::remove_file(&hdr_path);
@@ -1856,10 +1923,16 @@ mod tests {
         let prog = parse_word(src);
 
         let (x64_code, _) = run_linux_x64(&prog);
-        assert_eq!(x64_code, 95, "x64 aggregate self-assignment aliasing failed");
+        assert_eq!(
+            x64_code, 95,
+            "x64 aggregate self-assignment aliasing failed"
+        );
 
         let wasm_res = run_wasm32(&prog);
-        assert_eq!(wasm_res, 95, "wasm32 aggregate self-assignment aliasing failed");
+        assert_eq!(
+            wasm_res, 95,
+            "wasm32 aggregate self-assignment aliasing failed"
+        );
 
         let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
             .expect("aarch64 aggregate self-assignment compile failed");
@@ -1892,7 +1965,8 @@ mod tests {
         );
         let prog = parse_word(&src);
 
-        let x64_bytes = CodegenX64::compile_to_elf_bytes(&prog).expect("x64 os.exec_sh signal/len compile failed");
+        let x64_bytes = CodegenX64::compile_to_elf_bytes(&prog)
+            .expect("x64 os.exec_sh signal/len compile failed");
         assert_eq!(&x64_bytes[0..4], b"\x7fELF");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
@@ -1974,10 +2048,16 @@ mod tests {
         let prog = parse_word(src);
 
         let (x64_code, _) = run_linux_x64(&prog);
-        assert_eq!(x64_code, 15, "Linux x64 shadow aggregate-to-scalar LetMatch mismatch");
+        assert_eq!(
+            x64_code, 15,
+            "Linux x64 shadow aggregate-to-scalar LetMatch mismatch"
+        );
 
         let wasm_res = run_wasm32(&prog);
-        assert_eq!(wasm_res, 15, "WASM32 shadow aggregate-to-scalar LetMatch mismatch");
+        assert_eq!(
+            wasm_res, 15,
+            "WASM32 shadow aggregate-to-scalar LetMatch mismatch"
+        );
 
         let pe = crate::pe64::compile_to_pe64_bytes(&prog)
             .expect("PE64 shadow aggregate-to-scalar LetMatch compile failed");
@@ -1988,7 +2068,3 @@ mod tests {
         assert_eq!(&arm[0..4], b"\x7fELF");
     }
 }
-
-
-
-

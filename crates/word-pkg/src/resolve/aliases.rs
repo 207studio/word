@@ -1,12 +1,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use word_ast::ast::{Type, Expr, Span};
+use word_ast::ast::{Expr, Span, Type};
 use word_parse::lexer::{Token, TokenKind};
 use word_parse::parser::Parser;
 
-use super::symbols::{TokenizedFile, FileScope};
-use super::imports::{augment_known_types_for_file, CrateTypes, KnownTypes};
 use super::consts::ConstValues;
+use super::imports::{augment_known_types_for_file, CrateTypes, KnownTypes};
+use super::symbols::{FileScope, TokenizedFile};
 
 pub(super) type AliasMap = HashMap<String, (Type, Option<Expr>)>;
 
@@ -183,10 +183,8 @@ pub(super) fn order_local_aliases(
     for (i, decl) in decls.iter().enumerate() {
         declared.entry(&decl.name).or_default().push(i);
     }
-    let references: Vec<Vec<(String, bool)>> = decls
-        .iter()
-        .map(|d| referenced_names(&d.tokens))
-        .collect();
+    let references: Vec<Vec<(String, bool)>> =
+        decls.iter().map(|d| referenced_names(&d.tokens)).collect();
     let mut waiting: Vec<usize> = vec![0; decls.len()];
     let mut dependents: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, decl) in decls.iter().enumerate() {
@@ -209,7 +207,10 @@ pub(super) fn order_local_aliases(
             dependents.entry(name).or_default().push(i);
         }
     }
-    let mut ready: Vec<usize> = (0..decls.len()).rev().filter(|&i| waiting[i] == 0).collect();
+    let mut ready: Vec<usize> = (0..decls.len())
+        .rev()
+        .filter(|&i| waiting[i] == 0)
+        .collect();
     while let Some(i) = ready.pop() {
         let decl = &decls[i];
         let KnownTypes {

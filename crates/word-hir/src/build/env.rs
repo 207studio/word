@@ -62,7 +62,12 @@ impl Env<'_> {
         if type_params.is_empty() {
             return HirTy::from_ast(ty, crate_name, &self.defs, &self.consts);
         }
-        HirTy::from_ast(&mark_params(ty, type_params), crate_name, &self.defs, &self.consts)
+        HirTy::from_ast(
+            &mark_params(ty, type_params),
+            crate_name,
+            &self.defs,
+            &self.consts,
+        )
     }
 
     pub(crate) fn struct_of(&self, id: DefId) -> Option<&HirStruct> {
@@ -82,12 +87,7 @@ impl Env<'_> {
                     .iter()
                     .find(|(name, _)| name == field)
                     .map(|(_, ty)| ty)
-                    .or_else(|| {
-                        decl.models
-                            .iter()
-                            .find(|m| m.name == field)
-                            .map(|m| &m.ty)
-                    })?;
+                    .or_else(|| decl.models.iter().find(|m| m.name == field).map(|m| &m.ty))?;
                 Some(substitute(ty, &zip_subst(&decl.type_params, args)))
             }
             HirTy::Slice(_) if field == "len" || field == "ptr" => Some(HirTy::I64),
@@ -138,7 +138,10 @@ impl Env<'_> {
             .ok()
             .filter(|t| !typeck::is_unknown(t));
         let ty = declared.unwrap_or_else(|| {
-            match self.consts.values.get(&crate::ids::canonical_key(&entry.crate_name, &entry.name))
+            match self
+                .consts
+                .values
+                .get(&crate::ids::canonical_key(&entry.crate_name, &entry.name))
             {
                 Some(ConstVal::Bool(_)) => HirTy::Bool,
                 Some(ConstVal::Float(_)) => HirTy::F64,

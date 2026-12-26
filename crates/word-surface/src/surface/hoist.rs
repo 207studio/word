@@ -3,9 +3,9 @@ use std::collections::{HashMap, HashSet};
 use word_ast::ast::*;
 
 use super::{
-    ControlDesugar, Mutations, ParamPlaceMap, classify_try_ret, expr_has_control,
-    expr_mutates_var_with_map, is_copyable_ty, is_pod_hoistable_ty, is_pure_value_pod, known_ty,
-    needs_value_hoist, place_root_name,
+    classify_try_ret, expr_has_control, expr_mutates_var_with_map, is_copyable_ty,
+    is_pod_hoistable_ty, is_pure_value_pod, known_ty, needs_value_hoist, place_root_name,
+    ControlDesugar, Mutations, ParamPlaceMap,
 };
 
 impl<'a> ControlDesugar<'a> {
@@ -45,8 +45,9 @@ impl<'a> ControlDesugar<'a> {
     }
 
     pub(super) fn caller_place_is_pure_pod(&self, expr: &Expr) -> bool {
-        self.infer_value_ty(expr)
-            .is_some_and(|t| is_pure_value_pod(&t, &self.places.non_pod, &self.places.slice_carrying))
+        self.infer_value_ty(expr).is_some_and(|t| {
+            is_pure_value_pod(&t, &self.places.non_pod, &self.places.slice_carrying)
+        })
     }
 
     pub(super) fn caller_place_is_type_param(&self, expr: &Expr) -> bool {
@@ -69,15 +70,18 @@ impl<'a> ControlDesugar<'a> {
             .any(|e| expr_mutates_var_with_map(e, name, mutations))
     }
 
-    pub(super) fn hoist_index_base(&mut self, base: Expr, index: &Expr, out: &mut Vec<Stmt>) -> Expr {
+    pub(super) fn hoist_index_base(
+        &mut self,
+        base: Expr,
+        index: &Expr,
+        out: &mut Vec<Stmt>,
+    ) -> Expr {
         if !needs_value_hoist(&base) {
             return base;
         }
         let must_snapshot = match place_root_name(&base) {
             None => true,
-            Some(root) => {
-                self.place_is_copyable(&base) || self.may_mutate(root, &[index], true)
-            }
+            Some(root) => self.place_is_copyable(&base) || self.may_mutate(root, &[index], true),
         };
         if must_snapshot {
             self.hoist_expr(base, out)

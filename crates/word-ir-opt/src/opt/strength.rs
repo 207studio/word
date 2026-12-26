@@ -54,7 +54,9 @@ impl<'a> Guards<'a> {
     fn new(func: &IrFunc, cfg: &'a ControlFlow) -> Self {
         Self {
             cfg,
-            edges: (0..func.blocks.len()).map(|b| ordered_edge(func, cfg, b)).collect(),
+            edges: (0..func.blocks.len())
+                .map(|b| ordered_edge(func, cfg, b))
+                .collect(),
         }
     }
 

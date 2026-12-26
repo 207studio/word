@@ -78,7 +78,10 @@ impl AbiAssigner {
         let width = MemWidth::I64;
         (
             ArgLoc::Stack { off, width },
-            ArgLoc::Stack { off: off + 8, width },
+            ArgLoc::Stack {
+                off: off + 8,
+                width,
+            },
         )
     }
 
@@ -97,8 +100,16 @@ impl AbiAssigner {
                     } else {
                         self.pair()
                     };
-                    out.push(AbiArg { val: ptr, ty: IrType::Ptr, loc: a });
-                    out.push(AbiArg { val: len, ty: IrType::I64, loc: b });
+                    out.push(AbiArg {
+                        val: ptr,
+                        ty: IrType::Ptr,
+                        loc: a,
+                    });
+                    out.push(AbiArg {
+                        val: len,
+                        ty: IrType::I64,
+                        loc: b,
+                    });
                 }
                 IrParam::Scalar { val, ty, .. } => {
                     let loc = self.scalar(ty);
@@ -106,7 +117,11 @@ impl AbiAssigner {
                 }
                 IrParam::AggPtr { ptr, .. } => {
                     let loc = self.scalar(IrType::Ptr);
-                    out.push(AbiArg { val: ptr, ty: IrType::Ptr, loc });
+                    out.push(AbiArg {
+                        val: ptr,
+                        ty: IrType::Ptr,
+                        loc,
+                    });
                 }
             }
         }
@@ -123,10 +138,16 @@ mod tests {
         for _ in 0..8 {
             abi.scalar(ty);
         }
-        [IrType::I8, IrType::Bool, IrType::I16, IrType::I32, IrType::I64]
-            .into_iter()
-            .map(|t| abi.scalar(t))
-            .collect()
+        [
+            IrType::I8,
+            IrType::Bool,
+            IrType::I16,
+            IrType::I32,
+            IrType::I64,
+        ]
+        .into_iter()
+        .map(|t| abi.scalar(t))
+        .collect()
     }
 
     #[test]

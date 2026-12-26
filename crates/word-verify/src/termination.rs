@@ -21,7 +21,11 @@ impl<'p> Scan<'p> {
         self.structs
             .iter()
             .find(|s| s.name == base && s.crate_name == owner)
-            .or_else(|| self.structs.iter().find(|s| s.name == base || s.name == name))
+            .or_else(|| {
+                self.structs
+                    .iter()
+                    .find(|s| s.name == base || s.name == name)
+            })
     }
 }
 
@@ -38,7 +42,11 @@ impl CallGraph {
         for f in &program.functions {
             let key = fn_canonical_key(f);
             let edges = adj.entry(key).or_default();
-            let mut scan = Scan { fn_sigs: &fn_sigs, structs: &program.structs, expanded: BTreeSet::new() };
+            let mut scan = Scan {
+                fn_sigs: &fn_sigs,
+                structs: &program.structs,
+                expanded: BTreeSet::new(),
+            };
             collect_stmt_calls(&f.crate_name, &f.body, &mut scan, edges);
         }
 
@@ -80,7 +88,11 @@ impl CallGraph {
                     .get(&v)
                     .map(|ns| ns.iter().cloned().collect())
                     .unwrap_or_default();
-                call_stack.push(Frame { v, neighbors, pos: 0 });
+                call_stack.push(Frame {
+                    v,
+                    neighbors,
+                    pos: 0,
+                });
             };
             enter(
                 start,
@@ -163,14 +175,21 @@ impl CallGraph {
     }
 
     pub(crate) fn in_same_recursive_scc(&self, caller_key: &str, callee_key: &str) -> bool {
-        match (self.fn_scc_id.get(caller_key), self.fn_scc_id.get(callee_key)) {
+        match (
+            self.fn_scc_id.get(caller_key),
+            self.fn_scc_id.get(callee_key),
+        ) {
             (Some(a), Some(b)) if a == b => self.recursive_sccs.contains(a),
             _ => false,
         }
     }
 }
 
-fn resolve_key(caller_crate: &str, callee: &str, fn_sigs: &HashMap<String, String>) -> Option<String> {
+fn resolve_key(
+    caller_crate: &str,
+    callee: &str,
+    fn_sigs: &HashMap<String, String>,
+) -> Option<String> {
     if !callee.contains("::") && !caller_crate.is_empty() {
         let same_crate = format!("{}::{}", caller_crate, callee);
         if let Some(k) = fn_sigs.get(&same_crate) {
@@ -206,7 +225,10 @@ fn collect_stmt_calls(
                 collect_stmt_calls(caller_crate, then_body, scan, out);
                 collect_stmt_calls(caller_crate, else_body, scan, out);
             }
-            StmtKind::Match { scrutinee, arms } | StmtKind::LetMatch { scrutinee, arms, .. } => {
+            StmtKind::Match { scrutinee, arms }
+            | StmtKind::LetMatch {
+                scrutinee, arms, ..
+            } => {
                 collect_expr_calls(caller_crate, scrutinee, scan, out);
                 for arm in arms {
                     collect_stmt_calls(caller_crate, &arm.body, scan, out);
@@ -240,15 +262,27 @@ fn collect_expr_calls(
             for (_, e) in fields {
                 collect_expr_calls(caller_crate, e, scan, out);
             }
-            let Some(decl) = scan.struct_decl(caller_crate, name) else { return };
+            let Some(decl) = scan.struct_decl(caller_crate, name) else {
+                return;
+            };
             for ((field, _), default) in decl.fields.iter().zip(&decl.defaults) {
                 let Some(default) = default else { continue };
-                if !fields.iter().any(|(n, _)| n == field) && scan.expanded.insert((decl.crate_name.clone(), decl.name.clone(), field.clone())) {
+                if !fields.iter().any(|(n, _)| n == field)
+                    && scan.expanded.insert((
+                        decl.crate_name.clone(),
+                        decl.name.clone(),
+                        field.clone(),
+                    ))
+                {
                     collect_expr_calls(&decl.crate_name, default, scan, out);
                 }
             }
         }
-        ExprKind::IfExpr { cond, then_body, else_body } => {
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
             collect_expr_calls(caller_crate, cond, scan, out);
             collect_stmt_calls(caller_crate, then_body, scan, out);
             collect_stmt_calls(caller_crate, else_body, scan, out);

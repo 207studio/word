@@ -1,9 +1,9 @@
+use crate::state::{ConstEvalMark, ConstVal};
+use crate::{Owner, Verifier, MAX_SLICE_LEN};
 use std::collections::BTreeMap;
 use std::ops::{Add, Div, Mul, Sub};
 use word_ast::ast::*;
 use word_hir::{canonical_key, DefKind};
-use crate::state::{ConstEvalMark, ConstVal};
-use crate::{Owner, Verifier, MAX_SLICE_LEN};
 
 impl<'a> Verifier<'a> {
     /// Evaluates all top-level `const` declarations in DAG order with cycle detection,
@@ -43,8 +43,12 @@ impl<'a> Verifier<'a> {
                         stack.push(l);
                     }
                     ExprKind::ArrayLit(xs) => stack.extend(xs.iter()),
-                    ExprKind::StructLit { fields, .. } => stack.extend(fields.iter().map(|(_, v)| v)),
-                    ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
+                    ExprKind::StructLit { fields, .. } => {
+                        stack.extend(fields.iter().map(|(_, v)| v))
+                    }
+                    ExprKind::EnumVariant {
+                        payload: Some(p), ..
+                    } => stack.push(p),
                     ExprKind::Call { args, .. } => stack.extend(args.iter()),
                     _ => {}
                 }
@@ -92,7 +96,9 @@ impl<'a> Verifier<'a> {
             if let Some(fields) = self.structs.get(&skey).cloned() {
                 let mut resolved_fields = Vec::with_capacity(fields.len());
                 for (fname, fty, def) in fields {
-                    let owner = skey.rsplit_once("::").map_or("", |(crate_name, _)| crate_name);
+                    let owner = skey
+                        .rsplit_once("::")
+                        .map_or("", |(crate_name, _)| crate_name);
                     let rty = self.resolve_type(&fty, "<struct>", owner, &Span::new(0, 0));
                     resolved_fields.push((fname, rty, def));
                 }
@@ -115,9 +121,15 @@ impl<'a> Verifier<'a> {
             Some(ConstEvalMark::Visiting) => {
                 self.emit_diag(
                     "E_CONST_CYCLE",
-                    Owner { function: &format!("const {}", c.name), crate_hint: &c.crate_name },
+                    Owner {
+                        function: &format!("const {}", c.name),
+                        crate_hint: &c.crate_name,
+                    },
                     &c.span,
-                    format!("cyclic constant dependency detected while evaluating `{}`", c.name),
+                    format!(
+                        "cyclic constant dependency detected while evaluating `{}`",
+                        c.name
+                    ),
                     Some(format!("const {} must form an acyclic DAG", c.name)),
                     format!("break the circular reference involving `const {}`", c.name),
                 );
@@ -139,14 +151,18 @@ impl<'a> Verifier<'a> {
                 }
                 (ty, ConstVal::Float(bits))
                     if ty.is_float()
-                        && self.const_float_ty(&c.value).is_none_or(|src| src.can_widen_to(ty)) =>
+                        && self
+                            .const_float_ty(&c.value)
+                            .is_none_or(|src| src.can_widen_to(ty)) =>
                 {
                     let v = ConstVal::Float(round_float(ty, f64::from_bits(bits)));
                     self.define_const(c, v, ty.clone());
                     Some(v)
                 }
                 (ty, ConstVal::Int(n)) if ty.is_integer() => {
-                    let (lo, hi) = ty.int_bounds().unwrap_or((i64::MIN as i128, i64::MAX as i128));
+                    let (lo, hi) = ty
+                        .int_bounds()
+                        .unwrap_or((i64::MIN as i128, i64::MAX as i128));
                     if (lo..=hi).contains(&n) {
                         self.define_const(c, v, ty.clone());
                         Some(v)
@@ -154,9 +170,15 @@ impl<'a> Verifier<'a> {
                         let name = ty.display();
                         self.emit_diag(
                             "E_CONST_OVERFLOW",
-                            Owner { function: &format!("const {}", c.name), crate_hint: &c.crate_name },
+                            Owner {
+                                function: &format!("const {}", c.name),
+                                crate_hint: &c.crate_name,
+                            },
                             &c.span,
-                            format!("const `{}: {}` value {} is outside valid {} range [{}, {}]", c.name, name, n, name, lo, hi),
+                            format!(
+                                "const `{}: {}` value {} is outside valid {} range [{}, {}]",
+                                c.name, name, n, name, lo, hi
+                            ),
                             Some(format!("{} <= {} <= {}", lo, c.name, hi)),
                             format!("change `{}` value to fit in {}..={}", c.name, lo, hi),
                         );
@@ -175,9 +197,15 @@ impl<'a> Verifier<'a> {
                     } else {
                         self.emit_diag(
                             "E_TYPE_MISMATCH",
-                            Owner { function: &format!("const {}", c.name), crate_hint: &c.crate_name },
+                            Owner {
+                                function: &format!("const {}", c.name),
+                                crate_hint: &c.crate_name,
+                            },
                             &c.span,
-                            format!("const `{}` value {} is not a valid discriminant of enum `{}`", c.name, n, ename),
+                            format!(
+                                "const `{}` value {} is not a valid discriminant of enum `{}`",
+                                c.name, n, ename
+                            ),
                             None,
                             format!("use a valid variant of enum `{}`", ename),
                         );
@@ -187,9 +215,16 @@ impl<'a> Verifier<'a> {
                 _ => {
                     self.emit_diag(
                         "E_TYPE_MISMATCH",
-                        Owner { function: &format!("const {}", c.name), crate_hint: &c.crate_name },
+                        Owner {
+                            function: &format!("const {}", c.name),
+                            crate_hint: &c.crate_name,
+                        },
                         &c.span,
-                        format!("const `{}` initializer does not match declared type `{}`", c.name, c.ty.display()),
+                        format!(
+                            "const `{}` initializer does not match declared type `{}`",
+                            c.name,
+                            c.ty.display()
+                        ),
                         None,
                         format!("change initializer or declared type of `const {}`", c.name),
                     );
@@ -222,9 +257,16 @@ impl<'a> Verifier<'a> {
                         ConstVal::Bool(_) => {
                             self.emit_diag(
                                 "E_TYPE_MISMATCH",
-                                Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
+                                Owner {
+                                    function: &ctx_fn,
+                                    crate_hint: &owner.crate_name,
+                                },
                                 &expr.span,
-                                format!("`{}` cannot cast a bool to a float in `const {}`", expr.to_source(), owner.name),
+                                format!(
+                                    "`{}` cannot cast a bool to a float in `const {}`",
+                                    expr.to_source(),
+                                    owner.name
+                                ),
                                 None,
                                 "cast only integers or floats to a float type".to_string(),
                             );
@@ -243,13 +285,24 @@ impl<'a> Verifier<'a> {
                 };
                 let from_float = matches!(v, ConstVal::Float(_));
                 match to.int_bounds() {
-                    Some((lo, hi)) if (lo..=hi).contains(&n) && !(from_float && n > i64::MAX as i128) => Some(ConstVal::Int(n)),
+                    Some((lo, hi))
+                        if (lo..=hi).contains(&n) && !(from_float && n > i64::MAX as i128) =>
+                    {
+                        Some(ConstVal::Int(n))
+                    }
                     _ => {
                         self.emit_diag(
                             "E_CAST_RANGE",
-                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
+                            Owner {
+                                function: &ctx_fn,
+                                crate_hint: &owner.crate_name,
+                            },
                             &expr.span,
-                            format!("`{}` is not a value-preserving cast in `const {}`", expr.to_source(), owner.name),
+                            format!(
+                                "`{}` is not a value-preserving cast in `const {}`",
+                                expr.to_source(),
+                                owner.name
+                            ),
                             None,
                             "cast only values that fit the target integer type".to_string(),
                         );
@@ -258,7 +311,12 @@ impl<'a> Verifier<'a> {
                 }
             }
             ExprKind::Bool(b) => Some(ConstVal::Bool(*b)),
-            ExprKind::EnumVariant { enum_name, variant, payload, .. } => {
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                ..
+            } => {
                 if let Some(vdecl) = self.enums.get(enum_name).and_then(|m| m.get(variant)) {
                     if payload.is_some() || vdecl.payload.is_some() {
                         self.emit_diag(
@@ -278,9 +336,15 @@ impl<'a> Verifier<'a> {
                 } else {
                     self.emit_diag(
                         "E_UNKNOWN_VARIANT",
-                        Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
+                        Owner {
+                            function: &ctx_fn,
+                            crate_hint: &owner.crate_name,
+                        },
                         &expr.span,
-                        format!("unknown enum variant `{}::{}` in const `{}`", enum_name, variant, owner.name),
+                        format!(
+                            "unknown enum variant `{}::{}` in const `{}`",
+                            enum_name, variant, owner.name
+                        ),
                         None,
                         format!("use a declared variant of enum `{}`", enum_name),
                     );
@@ -297,9 +361,15 @@ impl<'a> Verifier<'a> {
                 } else {
                     self.emit_diag(
                         "E_UNRESOLVED_CONST",
-                        Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
+                        Owner {
+                            function: &ctx_fn,
+                            crate_hint: &owner.crate_name,
+                        },
                         &expr.span,
-                        format!("unresolved constant `{}` referenced in `const {}`", name, owner.name),
+                        format!(
+                            "unresolved constant `{}` referenced in `const {}`",
+                            name, owner.name
+                        ),
                         None,
                         format!("define `const {}: i64 = ...` or import it via `use`", name),
                     );
@@ -309,11 +379,14 @@ impl<'a> Verifier<'a> {
             ExprKind::UnOp(UnOp::Neg, inner) => {
                 let v = self.eval_const_expr(inner, owner, decl_map, marks)?;
                 match v {
-                    ConstVal::Float(bits) => Some(ConstVal::Float((-f64::from_bits(bits)).to_bits())),
-                    ConstVal::Int(n) => match n.checked_neg().filter(|r| const_fits(*r, &owner.ty)) {
-                        Some(res) => Some(ConstVal::Int(res)),
-                        None => {
-                            self.emit_diag(
+                    ConstVal::Float(bits) => {
+                        Some(ConstVal::Float((-f64::from_bits(bits)).to_bits()))
+                    }
+                    ConstVal::Int(n) => {
+                        match n.checked_neg().filter(|r| const_fits(*r, &owner.ty)) {
+                            Some(res) => Some(ConstVal::Int(res)),
+                            None => {
+                                self.emit_diag(
                                 "E_CONST_OVERFLOW",
                                 Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                 &expr.span,
@@ -321,13 +394,17 @@ impl<'a> Verifier<'a> {
                                 Some("INT64_MIN <= expr <= INT64_MAX".to_string()),
                                 "keep constant negation within signed 64-bit bounds".to_string(),
                             );
-                            None
+                                None
+                            }
                         }
-                    },
+                    }
                     ConstVal::Bool(_) => {
                         self.emit_diag(
                             "E_TYPE_MISMATCH",
-                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
+                            Owner {
+                                function: &ctx_fn,
+                                crate_hint: &owner.crate_name,
+                            },
                             &expr.span,
                             format!("cannot apply unary `-` to bool in `const {}`", owner.name),
                             None,
@@ -344,7 +421,10 @@ impl<'a> Verifier<'a> {
                     ConstVal::Int(_) | ConstVal::Float(_) => {
                         self.emit_diag(
                             "E_TYPE_MISMATCH",
-                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
+                            Owner {
+                                function: &ctx_fn,
+                                crate_hint: &owner.crate_name,
+                            },
                             &expr.span,
                             format!("cannot apply `!` to a number in `const {}`", owner.name),
                             None,
@@ -368,7 +448,15 @@ impl<'a> Verifier<'a> {
                     let right = self.const_float_ty(r);
                     let mixed = matches!((&float, &right), (Some(x), Some(y)) if x != y);
                     float = float.or(right);
-                    lv = self.eval_const_binop_vals(op, node, lv, rv, float.as_ref().filter(|_| !mixed), mixed, owner)?;
+                    lv = self.eval_const_binop_vals(
+                        op,
+                        node,
+                        lv,
+                        rv,
+                        float.as_ref().filter(|_| !mixed),
+                        mixed,
+                        owner,
+                    )?;
                 }
                 Some(lv)
             }
@@ -399,87 +487,119 @@ impl<'a> Verifier<'a> {
     ) -> Option<ConstVal> {
         let ctx_fn = format!("const {}", owner.name);
         match (lv, rv) {
-                    (ConstVal::Float(a), ConstVal::Float(b)) => {
-                        let (a, b) = (f64::from_bits(a), f64::from_bits(b));
-                        let res = if float == Some(&Type::F32) {
-                            fold_float(op, a as f32, b as f32).map(f64::from)
-                        } else {
-                            fold_float(op, a, b)
-                        };
-                        match res.filter(|_| !mixed) {
-                            Some(x) => Some(ConstVal::Float(x.to_bits())),
-                            None => {
-                                self.emit_diag(
-                                    "E_TYPE_MISMATCH",
-                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
-                                    &expr.span,
-                                    format!("operator `{}` is not valid for these float operands in `const {}`", op.sym(), owner.name),
-                                    None,
-                                    "use `+ - * /` on floats of one type, with `as` to convert".to_string(),
-                                );
-                                None
-                            }
-                        }
+            (ConstVal::Float(a), ConstVal::Float(b)) => {
+                let (a, b) = (f64::from_bits(a), f64::from_bits(b));
+                let res = if float == Some(&Type::F32) {
+                    fold_float(op, a as f32, b as f32).map(f64::from)
+                } else {
+                    fold_float(op, a, b)
+                };
+                match res.filter(|_| !mixed) {
+                    Some(x) => Some(ConstVal::Float(x.to_bits())),
+                    None => {
+                        self.emit_diag(
+                            "E_TYPE_MISMATCH",
+                            Owner {
+                                function: &ctx_fn,
+                                crate_hint: &owner.crate_name,
+                            },
+                            &expr.span,
+                            format!(
+                                "operator `{}` is not valid for these float operands in `const {}`",
+                                op.sym(),
+                                owner.name
+                            ),
+                            None,
+                            "use `+ - * /` on floats of one type, with `as` to convert".to_string(),
+                        );
+                        None
                     }
-                    (ConstVal::Int(a), ConstVal::Int(b)) => match op {
-                        BinOp::Add => match a.checked_add(b).filter(|r| const_fits(*r, &owner.ty)) {
-                            Some(res) => Some(ConstVal::Int(res)),
-                            None => {
-                                self.emit_diag(
-                                    "E_CONST_OVERFLOW",
-                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
-                                    &expr.span,
-                                    format!("64-bit signed integer overflow in `const {}`: {} + {}", owner.name, a, b),
-                                    Some("INT64_MIN <= a + b <= INT64_MAX".to_string()),
-                                    "reduce constant operands to fit within signed 64-bit range".to_string(),
-                                );
-                                None
-                            }
-                        },
-                        BinOp::Sub => match a.checked_sub(b).filter(|r| const_fits(*r, &owner.ty)) {
-                            Some(res) => Some(ConstVal::Int(res)),
-                            None => {
-                                self.emit_diag(
-                                    "E_CONST_OVERFLOW",
-                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
-                                    &expr.span,
-                                    format!("64-bit signed integer overflow in `const {}`: {} - {}", owner.name, a, b),
-                                    Some("INT64_MIN <= a - b <= INT64_MAX".to_string()),
-                                    "reduce constant operands to fit within signed 64-bit range".to_string(),
-                                );
-                                None
-                            }
-                        },
-                        BinOp::Mul => match a.checked_mul(b).filter(|r| const_fits(*r, &owner.ty)) {
-                            Some(res) => Some(ConstVal::Int(res)),
-                            None => {
-                                self.emit_diag(
-                                    "E_CONST_OVERFLOW",
-                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
-                                    &expr.span,
-                                    format!("64-bit signed integer overflow in `const {}`: {} * {}", owner.name, a, b),
-                                    Some("INT64_MIN <= a * b <= INT64_MAX".to_string()),
-                                    "reduce constant factors to fit within signed 64-bit range".to_string(),
-                                );
-                                None
-                            }
-                        },
-                        BinOp::Div => {
-                            if b == 0 {
-                                self.emit_diag(
-                                    "E_DIV_BY_ZERO",
-                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
-                                    &expr.span,
-                                    format!("division by zero in `const {}`", owner.name),
-                                    Some("divisor != 0".to_string()),
-                                    "use a non-zero constant divisor".to_string(),
-                                );
-                                None
-                            } else {
-                                match a.checked_div(b).filter(|r| const_fits(*r, &owner.ty)) {
-                                    Some(res) => Some(ConstVal::Int(res)),
-                                    None => {
-                                        self.emit_diag(
+                }
+            }
+            (ConstVal::Int(a), ConstVal::Int(b)) => {
+                match op {
+                    BinOp::Add => match a.checked_add(b).filter(|r| const_fits(*r, &owner.ty)) {
+                        Some(res) => Some(ConstVal::Int(res)),
+                        None => {
+                            self.emit_diag(
+                                "E_CONST_OVERFLOW",
+                                Owner {
+                                    function: &ctx_fn,
+                                    crate_hint: &owner.crate_name,
+                                },
+                                &expr.span,
+                                format!(
+                                    "64-bit signed integer overflow in `const {}`: {} + {}",
+                                    owner.name, a, b
+                                ),
+                                Some("INT64_MIN <= a + b <= INT64_MAX".to_string()),
+                                "reduce constant operands to fit within signed 64-bit range"
+                                    .to_string(),
+                            );
+                            None
+                        }
+                    },
+                    BinOp::Sub => match a.checked_sub(b).filter(|r| const_fits(*r, &owner.ty)) {
+                        Some(res) => Some(ConstVal::Int(res)),
+                        None => {
+                            self.emit_diag(
+                                "E_CONST_OVERFLOW",
+                                Owner {
+                                    function: &ctx_fn,
+                                    crate_hint: &owner.crate_name,
+                                },
+                                &expr.span,
+                                format!(
+                                    "64-bit signed integer overflow in `const {}`: {} - {}",
+                                    owner.name, a, b
+                                ),
+                                Some("INT64_MIN <= a - b <= INT64_MAX".to_string()),
+                                "reduce constant operands to fit within signed 64-bit range"
+                                    .to_string(),
+                            );
+                            None
+                        }
+                    },
+                    BinOp::Mul => match a.checked_mul(b).filter(|r| const_fits(*r, &owner.ty)) {
+                        Some(res) => Some(ConstVal::Int(res)),
+                        None => {
+                            self.emit_diag(
+                                "E_CONST_OVERFLOW",
+                                Owner {
+                                    function: &ctx_fn,
+                                    crate_hint: &owner.crate_name,
+                                },
+                                &expr.span,
+                                format!(
+                                    "64-bit signed integer overflow in `const {}`: {} * {}",
+                                    owner.name, a, b
+                                ),
+                                Some("INT64_MIN <= a * b <= INT64_MAX".to_string()),
+                                "reduce constant factors to fit within signed 64-bit range"
+                                    .to_string(),
+                            );
+                            None
+                        }
+                    },
+                    BinOp::Div => {
+                        if b == 0 {
+                            self.emit_diag(
+                                "E_DIV_BY_ZERO",
+                                Owner {
+                                    function: &ctx_fn,
+                                    crate_hint: &owner.crate_name,
+                                },
+                                &expr.span,
+                                format!("division by zero in `const {}`", owner.name),
+                                Some("divisor != 0".to_string()),
+                                "use a non-zero constant divisor".to_string(),
+                            );
+                            None
+                        } else {
+                            match a.checked_div(b).filter(|r| const_fits(*r, &owner.ty)) {
+                                Some(res) => Some(ConstVal::Int(res)),
+                                None => {
+                                    self.emit_diag(
                                             "E_CONST_OVERFLOW",
                                             Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
                                             &expr.span,
@@ -487,123 +607,172 @@ impl<'a> Verifier<'a> {
                                             Some("!(a == INT64_MIN && b == -1)".to_string()),
                                             "avoid dividing INT64_MIN by -1".to_string(),
                                         );
-                                        None
-                                    }
+                                    None
                                 }
                             }
                         }
-                        BinOp::Mod => {
-                            if b == 0 {
-                                self.emit_diag(
-                                    "E_DIV_BY_ZERO",
-                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
-                                    &expr.span,
-                                    format!("modulo by zero in `const {}`", owner.name),
-                                    Some("divisor != 0".to_string()),
-                                    "use a non-zero constant divisor".to_string(),
-                                );
-                                None
-                            } else {
-                                match a.checked_rem(b).filter(|r| const_fits(*r, &owner.ty)) {
-                                    Some(res) => Some(ConstVal::Int(res)),
-                                    None => {
-                                        self.emit_diag(
-                                            "E_CONST_OVERFLOW",
-                                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
-                                            &expr.span,
-                                            format!("signed modulo overflow (INT64_MIN % -1) in `const {}`", owner.name),
-                                            Some("!(a == INT64_MIN && b == -1)".to_string()),
-                                            "avoid computing INT64_MIN % -1".to_string(),
-                                        );
-                                        None
-                                    }
+                    }
+                    BinOp::Mod => {
+                        if b == 0 {
+                            self.emit_diag(
+                                "E_DIV_BY_ZERO",
+                                Owner {
+                                    function: &ctx_fn,
+                                    crate_hint: &owner.crate_name,
+                                },
+                                &expr.span,
+                                format!("modulo by zero in `const {}`", owner.name),
+                                Some("divisor != 0".to_string()),
+                                "use a non-zero constant divisor".to_string(),
+                            );
+                            None
+                        } else {
+                            match a.checked_rem(b).filter(|r| const_fits(*r, &owner.ty)) {
+                                Some(res) => Some(ConstVal::Int(res)),
+                                None => {
+                                    self.emit_diag(
+                                        "E_CONST_OVERFLOW",
+                                        Owner {
+                                            function: &ctx_fn,
+                                            crate_hint: &owner.crate_name,
+                                        },
+                                        &expr.span,
+                                        format!(
+                                            "signed modulo overflow (INT64_MIN % -1) in `const {}`",
+                                            owner.name
+                                        ),
+                                        Some("!(a == INT64_MIN && b == -1)".to_string()),
+                                        "avoid computing INT64_MIN % -1".to_string(),
+                                    );
+                                    None
                                 }
                             }
                         }
-                        BinOp::BitAnd => Some(ConstVal::Int(a & b)),
-                        BinOp::BitOr => Some(ConstVal::Int(a | b)),
-                        BinOp::BitXor => Some(ConstVal::Int(a ^ b)),
-                        BinOp::Shl => {
-                            if !(0..64).contains(&b) {
-                                self.emit_diag(
-                                    "E_SHIFT_OVERFLOW",
-                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
-                                    &expr.span,
-                                    format!("shift amount {} out of bounds [0, 64) in `const {}`", b, owner.name),
-                                    Some("0 <= shift && shift < 64".to_string()),
-                                    "ensure constant shift amount is in 0..64".to_string(),
-                                );
-                                None
-                            } else {
-                                Some(ConstVal::Int(if owner.ty.int_bounds().is_some_and(|(_, hi)| hi > i64::MAX as i128) {
+                    }
+                    BinOp::BitAnd => Some(ConstVal::Int(a & b)),
+                    BinOp::BitOr => Some(ConstVal::Int(a | b)),
+                    BinOp::BitXor => Some(ConstVal::Int(a ^ b)),
+                    BinOp::Shl => {
+                        if !(0..64).contains(&b) {
+                            self.emit_diag(
+                                "E_SHIFT_OVERFLOW",
+                                Owner {
+                                    function: &ctx_fn,
+                                    crate_hint: &owner.crate_name,
+                                },
+                                &expr.span,
+                                format!(
+                                    "shift amount {} out of bounds [0, 64) in `const {}`",
+                                    b, owner.name
+                                ),
+                                Some("0 <= shift && shift < 64".to_string()),
+                                "ensure constant shift amount is in 0..64".to_string(),
+                            );
+                            None
+                        } else {
+                            Some(ConstVal::Int(
+                                if owner
+                                    .ty
+                                    .int_bounds()
+                                    .is_some_and(|(_, hi)| hi > i64::MAX as i128)
+                                {
                                     (a as u64).wrapping_shl(b as u32) as i128
                                 } else {
                                     (a as i64).wrapping_shl(b as u32) as i128
-                                }))
-                            }
+                                },
+                            ))
                         }
-                        BinOp::Shr => {
-                            if !(0..64).contains(&b) {
-                                self.emit_diag(
-                                    "E_SHIFT_OVERFLOW",
-                                    Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
-                                    &expr.span,
-                                    format!("shift amount {} out of bounds [0, 64) in `const {}`", b, owner.name),
-                                    Some("0 <= shift && shift < 64".to_string()),
-                                    "ensure constant shift amount is in 0..64".to_string(),
-                                );
-                                None
-                            } else {
-                                Some(ConstVal::Int(a >> (b as u32)))
-                            }
-                        }
-                        BinOp::Eq => Some(ConstVal::Bool(a == b)),
-                        BinOp::Ne => Some(ConstVal::Bool(a != b)),
-                        BinOp::Lt => Some(ConstVal::Bool(a < b)),
-                        BinOp::Le => Some(ConstVal::Bool(a <= b)),
-                        BinOp::Gt => Some(ConstVal::Bool(a > b)),
-                        BinOp::Ge => Some(ConstVal::Bool(a >= b)),
-                        BinOp::And | BinOp::Or => {
+                    }
+                    BinOp::Shr => {
+                        if !(0..64).contains(&b) {
                             self.emit_diag(
-                                "E_TYPE_MISMATCH",
-                                Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
+                                "E_SHIFT_OVERFLOW",
+                                Owner {
+                                    function: &ctx_fn,
+                                    crate_hint: &owner.crate_name,
+                                },
                                 &expr.span,
-                                format!("logical operator `{}` requires bool operands in `const {}`", op.sym(), owner.name),
-                                None,
-                                "use bitwise `&`/`|` for integers or boolean comparisons".to_string(),
+                                format!(
+                                    "shift amount {} out of bounds [0, 64) in `const {}`",
+                                    b, owner.name
+                                ),
+                                Some("0 <= shift && shift < 64".to_string()),
+                                "ensure constant shift amount is in 0..64".to_string(),
                             );
                             None
+                        } else {
+                            Some(ConstVal::Int(a >> (b as u32)))
                         }
-                    },
-                    (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
-                        BinOp::And => Some(ConstVal::Bool(a && b)),
-                        BinOp::Or => Some(ConstVal::Bool(a || b)),
-                        BinOp::Eq => Some(ConstVal::Bool(a == b)),
-                        BinOp::Ne => Some(ConstVal::Bool(a != b)),
-                        _ => {
-                            self.emit_diag(
-                                "E_TYPE_MISMATCH",
-                                Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
-                                &expr.span,
-                                format!("operator `{}` not valid for bool operands in `const {}`", op.sym(), owner.name),
-                                None,
-                                "use `&&`, `||`, `==`, or `!=` on booleans".to_string(),
-                            );
-                            None
-                        }
-                    },
-                    _ => {
+                    }
+                    BinOp::Eq => Some(ConstVal::Bool(a == b)),
+                    BinOp::Ne => Some(ConstVal::Bool(a != b)),
+                    BinOp::Lt => Some(ConstVal::Bool(a < b)),
+                    BinOp::Le => Some(ConstVal::Bool(a <= b)),
+                    BinOp::Gt => Some(ConstVal::Bool(a > b)),
+                    BinOp::Ge => Some(ConstVal::Bool(a >= b)),
+                    BinOp::And | BinOp::Or => {
                         self.emit_diag(
                             "E_TYPE_MISMATCH",
-                            Owner { function: &ctx_fn, crate_hint: &owner.crate_name },
+                            Owner {
+                                function: &ctx_fn,
+                                crate_hint: &owner.crate_name,
+                            },
                             &expr.span,
-                            format!("mismatched operand types for `{}` in `const {}`", op.sym(), owner.name),
+                            format!(
+                                "logical operator `{}` requires bool operands in `const {}`",
+                                op.sym(),
+                                owner.name
+                            ),
                             None,
-                            "ensure both operands of constant expression have compatible types".to_string(),
+                            "use bitwise `&`/`|` for integers or boolean comparisons".to_string(),
                         );
                         None
                     }
                 }
+            }
+            (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
+                BinOp::And => Some(ConstVal::Bool(a && b)),
+                BinOp::Or => Some(ConstVal::Bool(a || b)),
+                BinOp::Eq => Some(ConstVal::Bool(a == b)),
+                BinOp::Ne => Some(ConstVal::Bool(a != b)),
+                _ => {
+                    self.emit_diag(
+                        "E_TYPE_MISMATCH",
+                        Owner {
+                            function: &ctx_fn,
+                            crate_hint: &owner.crate_name,
+                        },
+                        &expr.span,
+                        format!(
+                            "operator `{}` not valid for bool operands in `const {}`",
+                            op.sym(),
+                            owner.name
+                        ),
+                        None,
+                        "use `&&`, `||`, `==`, or `!=` on booleans".to_string(),
+                    );
+                    None
+                }
+            },
+            _ => {
+                self.emit_diag(
+                    "E_TYPE_MISMATCH",
+                    Owner {
+                        function: &ctx_fn,
+                        crate_hint: &owner.crate_name,
+                    },
+                    &expr.span,
+                    format!(
+                        "mismatched operand types for `{}` in `const {}`",
+                        op.sym(),
+                        owner.name
+                    ),
+                    None,
+                    "ensure both operands of constant expression have compatible types".to_string(),
+                );
+                None
+            }
+        }
     }
 
     fn const_float_ty(&self, mut e: &Expr) -> Option<Type> {
@@ -622,7 +791,13 @@ impl<'a> Verifier<'a> {
     }
 
     /// Resolves `Type::NamedArray` using `self.const_env`, rejecting unresolved or negative lengths cleanly.
-    pub(crate) fn resolve_type(&mut self, ty: &Type, fn_name: &str, crate_hint: &str, span: &Span) -> Type {
+    pub(crate) fn resolve_type(
+        &mut self,
+        ty: &Type,
+        fn_name: &str,
+        crate_hint: &str,
+        span: &Span,
+    ) -> Type {
         match ty {
             Type::Array(elem, n) => {
                 let re = self.resolve_type(elem, fn_name, crate_hint, span);
@@ -647,8 +822,15 @@ impl<'a> Verifier<'a> {
                 let found = self.const_value(crate_hint, const_name);
                 if let Some(ConstVal::Int(n)) = found {
                     if self.view.program.consts.get_i128(crate_hint, const_name) != Some(n) {
-                        let owner = Owner { function: fn_name, crate_hint };
-                        self.report_hir_disagreement(owner, span, format!("array length `{}`", const_name));
+                        let owner = Owner {
+                            function: fn_name,
+                            crate_hint,
+                        };
+                        self.report_hir_disagreement(
+                            owner,
+                            span,
+                            format!("array length `{}`", const_name),
+                        );
                         return Type::NamedArray(Box::new(re), const_name.clone());
                     }
                 }
@@ -659,22 +841,42 @@ impl<'a> Verifier<'a> {
                     Some(ConstVal::Int(n)) => {
                         self.emit_diag(
                             "E_UNRESOLVED_CONST",
-                            Owner { function: fn_name, crate_hint },
+                            Owner {
+                                function: fn_name,
+                                crate_hint,
+                            },
                             span,
-                            format!("array length const `{}` = {} must be in [0, {}]", const_name, n, MAX_SLICE_LEN),
+                            format!(
+                                "array length const `{}` = {} must be in [0, {}]",
+                                const_name, n, MAX_SLICE_LEN
+                            ),
                             Some(format!("0 <= {} <= {}", const_name, MAX_SLICE_LEN)),
-                            format!("set `const {}` to a non-negative length <= {}", const_name, MAX_SLICE_LEN),
+                            format!(
+                                "set `const {}` to a non-negative length <= {}",
+                                const_name, MAX_SLICE_LEN
+                            ),
                         );
                         Type::NamedArray(Box::new(re), const_name.clone())
                     }
                     _ => {
                         self.emit_diag(
                             "E_UNRESOLVED_CONST",
-                            Owner { function: fn_name, crate_hint },
+                            Owner {
+                                function: fn_name,
+                                crate_hint,
+                            },
                             span,
-                            format!("unresolved array length constant `{}` in type `[ {}; {} ]`", const_name, re.display(), const_name),
+                            format!(
+                                "unresolved array length constant `{}` in type `[ {}; {} ]`",
+                                const_name,
+                                re.display(),
+                                const_name
+                            ),
                             None,
-                            format!("define `const {}: i64 = <N>` before using it as an array length", const_name),
+                            format!(
+                                "define `const {}: i64 = <N>` before using it as an array length",
+                                const_name
+                            ),
                         );
                         Type::NamedArray(Box::new(re), const_name.clone())
                     }
@@ -686,7 +888,12 @@ impl<'a> Verifier<'a> {
 
     fn define_const(&mut self, c: &ConstDecl, v: ConstVal, ty: Type) {
         let key = canonical_key(&c.crate_name, &c.name);
-        let shadowed = key != c.name && self.program.consts.iter().any(|o| o.crate_name.is_empty() && o.name == c.name);
+        let shadowed = key != c.name
+            && self
+                .program
+                .consts
+                .iter()
+                .any(|o| o.crate_name.is_empty() && o.name == c.name);
         if key != c.name && !shadowed {
             self.const_env.insert(c.name.clone(), v);
             self.const_types.insert(c.name.clone(), ty.clone());
@@ -704,7 +911,9 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn const_value(&self, crate_name: &str, name: &str) -> Option<ConstVal> {
-        self.const_env.get(&self.const_slot(crate_name, name)).copied()
+        self.const_env
+            .get(&self.const_slot(crate_name, name))
+            .copied()
     }
 }
 
@@ -730,6 +939,8 @@ fn round_float(ty: &Type, x: f64) -> u64 {
 }
 
 fn const_fits(v: i128, ty: &Type) -> bool {
-    let hi = ty.int_bounds().map_or(i64::MAX as i128, |(_, hi)| hi.max(i64::MAX as i128));
+    let hi = ty
+        .int_bounds()
+        .map_or(i64::MAX as i128, |(_, hi)| hi.max(i64::MAX as i128));
     v >= i64::MIN as i128 && v <= hi
 }

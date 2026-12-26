@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
@@ -21,7 +22,7 @@ use crate::source;
 use crate::trust::Trust;
 use crate::units::{declarations, three_way_merge_word_source};
 use crate::ws::{default_jobs, target_list, verify_workspace_crates};
-use crate::{load_program_with_imports, LoadError};
+use crate::LoadError;
 
 fn map_program_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let mut ch_b = BTreeMap::new();
@@ -62,7 +63,9 @@ pub fn handle_load_error(err: LoadError, agent_fmt: bool) -> ! {
                 col,
                 None,
                 &message,
-                Some("fix the syntax error in the WORD source file at the reported line and column"),
+                Some(
+                    "fix the syntax error in the WORD source file at the reported line and column",
+                ),
             );
             process::exit(2);
         }
@@ -73,18 +76,46 @@ pub fn handle_load_error(err: LoadError, agent_fmt: bool) -> ! {
     }
 }
 
-fn load_single_for_parallel(file: &str, target: &str, agent_fmt: bool) -> ast::Program {
-    match load::single_file(file, target, None) {
-        Ok(Some(loaded)) => loaded.ws.crates["root"].resolved_program.clone(),
-        Ok(None) => match load_program_with_imports(file) {
-            Ok((p, _)) => p,
-            Err(e) => handle_load_error(e, agent_fmt),
-        },
-        Err(e) => {
-            emit_pkg_error(&e, agent_fmt);
-            process::exit(2);
-        }
+fn publish_verified(out: &str, content: &str, target: &str) -> Result<Trust, single::Failure> {
+    let dest = Path::new(out);
+    let io = |error: std::io::Error| {
+        single::Failure::Load(LoadError::Io {
+            file: out.into(),
+            message: format!("cannot publish '{out}': {error}"),
+        })
+    };
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(io)?;
     }
+    let checked = single::check_input(
+        &single::Request {
+            file: out,
+            target,
+            std_dir: None,
+            use_cache: false,
+            link: false,
+            export_pub: false,
+        },
+        Some(content),
+    )?;
+    let tmp = dest.with_extension(format!("merge-{}.tmp", process::id()));
+    let mut file = fs::File::create_new(&tmp).map_err(io)?;
+    let publish = || {
+        file.write_all(content.as_bytes())?;
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            if meta.is_file() {
+                file.set_permissions(meta.permissions())?;
+            }
+        }
+        drop(file);
+        fs::rename(&tmp, dest)
+    };
+    if let Err(error) = publish() {
+        let _ = fs::remove_file(&tmp);
+        return Err(io(error));
+    }
+    source::written(dest, content);
+    Ok(checked.trust)
 }
 
 pub fn run_parallel_op(
@@ -96,9 +127,12 @@ pub fn run_parallel_op(
 ) {
     let t0 = Instant::now();
     let target = link::host_target().unwrap_or("linux-x64");
-    let base = load_single_for_parallel(base_p, target, agent_fmt);
-    let prog_a = load_single_for_parallel(a_p, target, agent_fmt);
-    let prog_b = load_single_for_parallel(b_p, target, agent_fmt);
+    let load = |file| {
+        load::declarations(file, target, None).unwrap_or_else(|e| handle_load_error(e, agent_fmt))
+    };
+    let base = load(base_p);
+    let prog_a = load(a_p);
+    let prog_b = load(b_p);
 
     let (base_c, base_p_h) = map_program_hashes(&base);
     let (a_c, a_p_h) = map_program_hashes(&prog_a);
@@ -138,7 +172,10 @@ pub fn run_parallel_op(
     let read = |path: &str| {
         source::read(Path::new(path)).unwrap_or_else(|e| {
             handle_load_error(
-                LoadError::Io { file: path.into(), message: format!("cannot read '{}': {}", path, e) },
+                LoadError::Io {
+                    file: path.into(),
+                    message: format!("cannot read '{}': {}", path, e),
+                },
                 agent_fmt,
             )
         })
@@ -146,7 +183,10 @@ pub fn run_parallel_op(
     let (src_base, src_a, src_b) = (read(base_p), read(a_p), read(b_p));
     let src_merge = three_way_merge_word_source(&src_base, &src_a, &src_b);
     let decls_base = declarations(&src_base);
-    for (agent, src, changed) in [("agent_a", &src_a, &mut a_changed), ("agent_b", &src_b, &mut b_changed)] {
+    for (agent, src, changed) in [
+        ("agent_a", &src_a, &mut a_changed),
+        ("agent_b", &src_b, &mut b_changed),
+    ] {
         let decls = declarations(src);
         let keys: BTreeSet<&String> = decls_base.keys().chain(decls.keys()).collect();
         for key in keys {
@@ -186,51 +226,9 @@ pub fn run_parallel_op(
             process::exit(1);
         }
 
-        if let Some(parent) = Path::new(out_file).parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Err(e) = fs::create_dir_all(parent) {
-                    emit_error(
-                        agent_fmt,
-                        "E_IO",
-                        None,
-                        Some(out_file),
-                        None,
-                        None,
-                        None,
-                        &format!("failed to create output directory: {}", e),
-                        None,
-                    );
-                    process::exit(4);
-                }
-            }
-        }
-        if let Err(e) = fs::write(out_file, &src_merge.merged) {
-            emit_error(
-                agent_fmt,
-                "E_IO",
-                None,
-                Some(out_file),
-                None,
-                None,
-                None,
-                &e.to_string(),
-                None,
-            );
-            process::exit(4);
-        }
-        source::written(Path::new(out_file), &src_merge.merged);
-
-        let req = single::Request {
-            file: out_file,
-            target,
-            std_dir: None,
-            use_cache: true,
-            link: false,
-            export_pub: false,
-        };
-        match single::check(&req) {
-            Ok(checked) => {
-                merged_trust = Some(checked.trust);
+        match publish_verified(out_file, &src_merge.merged, target) {
+            Ok(trust) => {
+                merged_trust = Some(trust);
             }
             Err(single::Failure::Load(e)) => handle_load_error(e, agent_fmt),
             Err(single::Failure::Rejected { diagnostics, .. }) => {
@@ -316,8 +314,8 @@ fn collect_workspace_rel_files(
         .map_err(|e| format!("failed to read directory '{}': {}", cur.display(), e))?;
     let mut entries: Vec<PathBuf> = Vec::new();
     for entry_res in rd {
-        let entry = entry_res
-            .map_err(|e| format!("failed to read entry in '{}': {}", cur.display(), e))?;
+        let entry =
+            entry_res.map_err(|e| format!("failed to read entry in '{}': {}", cur.display(), e))?;
         entries.push(entry.path());
     }
     entries.sort();
@@ -356,7 +354,8 @@ fn stale_workspace_files(
     keep: &BTreeMap<PathBuf, String>,
     out: &mut BTreeSet<PathBuf>,
 ) -> Result<(), String> {
-    let inspect = |p: &Path, e: std::io::Error| format!("failed to inspect '{}': {}", p.display(), e);
+    let inspect =
+        |p: &Path, e: std::io::Error| format!("failed to inspect '{}': {}", p.display(), e);
     for entry in fs::read_dir(cur).map_err(|e| inspect(cur, e))? {
         let path = entry.map_err(|e| inspect(cur, e))?.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -397,10 +396,7 @@ fn read_opt_file(root: &Path, rel: &Path) -> Result<Option<String>, String> {
     match fs::symlink_metadata(&full) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing to read symlink '{}'",
-                    full.display()
-                ));
+                return Err(format!("refusing to read symlink '{}'", full.display()));
             }
             if !meta.file_type().is_file() {
                 return Ok(None);
@@ -436,7 +432,11 @@ pub fn run_ws_parallel_merge(
                     None,
                     None,
                     None,
-                    &format!("{} '{}' is a symlink; refusing to follow symlinks", label, d.display()),
+                    &format!(
+                        "{} '{}' is a symlink; refusing to follow symlinks",
+                        label,
+                        d.display()
+                    ),
                     Some("pass three real workspace directories without symlinks"),
                 );
                 process::exit(4);
@@ -451,7 +451,11 @@ pub fn run_ws_parallel_merge(
                     None,
                     None,
                     None,
-                    &format!("{} '{}' does not exist or is not a directory", label, d.display()),
+                    &format!(
+                        "{} '{}' does not exist or is not a directory",
+                        label,
+                        d.display()
+                    ),
                     Some("pass three existing workspace directories: <base_dir> <a_dir> <b_dir>"),
                 );
                 process::exit(4);
@@ -487,21 +491,51 @@ pub fn run_ws_parallel_merge(
         let base_c = match read_opt_file(base_dir, rel) {
             Ok(v) => v,
             Err(e) => {
-                emit_error(agent_fmt, "E_IO", None, Some(&rel_str), None, None, None, &e, None);
+                emit_error(
+                    agent_fmt,
+                    "E_IO",
+                    None,
+                    Some(&rel_str),
+                    None,
+                    None,
+                    None,
+                    &e,
+                    None,
+                );
                 process::exit(4);
             }
         };
         let a_c = match read_opt_file(a_dir, rel) {
             Ok(v) => v,
             Err(e) => {
-                emit_error(agent_fmt, "E_IO", None, Some(&rel_str), None, None, None, &e, None);
+                emit_error(
+                    agent_fmt,
+                    "E_IO",
+                    None,
+                    Some(&rel_str),
+                    None,
+                    None,
+                    None,
+                    &e,
+                    None,
+                );
                 process::exit(4);
             }
         };
         let b_c = match read_opt_file(b_dir, rel) {
             Ok(v) => v,
             Err(e) => {
-                emit_error(agent_fmt, "E_IO", None, Some(&rel_str), None, None, None, &e, None);
+                emit_error(
+                    agent_fmt,
+                    "E_IO",
+                    None,
+                    Some(&rel_str),
+                    None,
+                    None,
+                    None,
+                    &e,
+                    None,
+                );
                 process::exit(4);
             }
         };
@@ -762,7 +796,17 @@ pub fn run_ws_parallel_merge(
 
     for rel in &stale {
         if let Err(e) = remove_stale(out_dir, rel) {
-            emit_error(agent_fmt, "E_IO", None, Some(&rel.display().to_string()), None, None, None, &e, None);
+            emit_error(
+                agent_fmt,
+                "E_IO",
+                None,
+                Some(&rel.display().to_string()),
+                None,
+                None,
+                None,
+                &e,
+                None,
+            );
             process::exit(4);
         }
     }
@@ -860,7 +904,10 @@ pub fn run_ws_parallel_merge(
         };
         let summary = verify_workspace_crates(&ws, &to_verify, target, jobs, true);
         total_verify_us += summary.total_verify_us;
-        trust = trust.union(Trust::of_crates(&ws, summary.results.iter().map(|r| &r.crate_name)));
+        trust = trust.union(Trust::of_crates(
+            &ws,
+            summary.results.iter().map(|r| &r.crate_name),
+        ));
         uninstantiated.extend(summary.unverified_generics());
         for r in summary.results {
             verified_crates.insert(r.crate_name);
@@ -952,7 +999,10 @@ pub fn run_ws_parallel_merge(
             trust.json_field(),
         );
     } else {
-        let assumed = trust.qualifier().map(|q| format!(" ({q})")).unwrap_or_default();
+        let assumed = trust
+            .qualifier()
+            .map(|q| format!(" ({q})"))
+            .unwrap_or_default();
         println!(
             "WS PARALLEL MERGE PROVEN{} ({}µs) | out={} | files={} | crates_verified={} | fns={} | verify={}µs",
             assumed,
@@ -964,7 +1014,10 @@ pub fn run_ws_parallel_merge(
             total_verify_us,
         );
         if !skipped_targets.is_empty() {
-            println!("  skipped targets (no crate supports them): {}", skipped_targets.join(", "));
+            println!(
+                "  skipped targets (no crate supports them): {}",
+                skipped_targets.join(", ")
+            );
         }
     }
 }

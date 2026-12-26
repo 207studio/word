@@ -1,6 +1,6 @@
 use word_ast::ast::*;
 
-use super::{ControlDesugar, bool_if_arms, expr_has_control, needs_value_hoist};
+use super::{bool_if_arms, expr_has_control, needs_value_hoist, ControlDesugar};
 
 impl<'a> ControlDesugar<'a> {
     pub(super) fn desugar_expr(&mut self, expr: Expr, out: &mut Vec<Stmt>) -> Result<Expr, String> {
@@ -70,9 +70,7 @@ impl<'a> ControlDesugar<'a> {
                     span,
                 })
             }
-            ExprKind::BinOp(op, l, r) => {
-                self.desugar_binop_chain(op, *l, *r, span, out)
-            }
+            ExprKind::BinOp(op, l, r) => self.desugar_binop_chain(op, *l, *r, span, out),
             ExprKind::UnOp(op, e) => {
                 let e = self.desugar_expr(*e, out)?;
                 Ok(Expr {
@@ -91,17 +89,13 @@ impl<'a> ControlDesugar<'a> {
                 callee,
                 args,
                 type_args,
-            } => {
-                self.desugar_call(callee, args, type_args, span, out)
-            }
+            } => self.desugar_call(callee, args, type_args, span, out),
             ExprKind::MethodCall {
                 receiver,
                 method,
                 args,
                 type_args,
-            } => {
-                self.desugar_method_call(*receiver, method, args, type_args, span, out)
-            }
+            } => self.desugar_method_call(*receiver, method, args, type_args, span, out),
             ExprKind::ArrayLit(elems) => {
                 let last_ctrl = elems.iter().rposition(expr_has_control);
                 let mut new_elems = Vec::with_capacity(elems.len());

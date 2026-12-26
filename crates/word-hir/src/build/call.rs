@@ -162,17 +162,30 @@ impl Builder<'_, '_> {
         for (field, _) in fields {
             let declared = decl.and_then(|d| d.fields.iter().find(|(n, _)| n == field));
             if declared.is_none() {
-                self.error("E_HIR_FIELD", goal.span, format!("unknown field `{}`", field));
+                self.error(
+                    "E_HIR_FIELD",
+                    goal.span,
+                    format!("unknown field `{}`", field),
+                );
             }
             params.push(declared.map_or_else(|| typeck::unknown(field), |(_, t)| t.clone()));
         }
         let type_params = decl.map_or(&[][..], |d| d.type_params.as_slice());
         let ret = def.map_or_else(
             || typeck::unknown(name),
-            |id| HirTy::Struct(id, type_params.iter().cloned().map(HirTy::TypeParam).collect()),
+            |id| {
+                HirTy::Struct(
+                    id,
+                    type_params.iter().cloned().map(HirTy::TypeParam).collect(),
+                )
+            },
         );
         if def.is_none() {
-            self.error("E_HIR_NAME", goal.span, format!("unknown struct `{}`", name));
+            self.error(
+                "E_HIR_NAME",
+                goal.span,
+                format!("unknown struct `{}`", name),
+            );
         }
         let seed = Seed {
             bound: Subst::new(),
@@ -226,9 +239,17 @@ impl Builder<'_, '_> {
         let type_params = decl.map_or(&[][..], |d| d.type_params.as_slice());
         let ret = def.map_or_else(
             || typeck::unknown(enum_name),
-            |id| HirTy::Enum(id, type_params.iter().cloned().map(HirTy::TypeParam).collect()),
+            |id| {
+                HirTy::Enum(
+                    id,
+                    type_params.iter().cloned().map(HirTy::TypeParam).collect(),
+                )
+            },
         );
-        let params: Vec<HirTy> = declared.and_then(|v| v.payload.clone()).into_iter().collect();
+        let params: Vec<HirTy> = declared
+            .and_then(|v| v.payload.clone())
+            .into_iter()
+            .collect();
         let seed = Seed {
             bound: Subst::new(),
             explicit: self.explicit_types(&goal),
@@ -280,10 +301,15 @@ impl Builder<'_, '_> {
         }
         if let Some(id) = self.env.defs.lookup_fn(self.crate_name, callee) {
             let explicit = self.explicit_types(&goal);
-            return self.direct_call(id, args, goal.want, Seed {
-                bound: Subst::new(),
-                explicit,
-            });
+            return self.direct_call(
+                id,
+                args,
+                goal.want,
+                Seed {
+                    bound: Subst::new(),
+                    explicit,
+                },
+            );
         }
         if let Some(intrinsic) = intrinsics::lookup(callee) {
             return self.intrinsic_call(goal, intrinsic, callee, args);
@@ -304,7 +330,11 @@ impl Builder<'_, '_> {
     ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
         let types = self.explicit_types(&goal);
         let values = args.iter().map(|a| self.expr(a, None)).collect();
-        self.error("E_HIR_CALL", goal.span, format!("unknown function `{}`", callee));
+        self.error(
+            "E_HIR_CALL",
+            goal.span,
+            format!("unknown function `{}`", callee),
+        );
         (
             HirCallTarget::Unresolved(callee.to_string(), types),
             values,
@@ -399,8 +429,7 @@ impl Builder<'_, '_> {
     ) -> Option<(HirCallTarget, Vec<HirExpr>, HirTy)> {
         let env = self.env;
         let bounds = self.bounds;
-        if let Some((iface, iface_args)) =
-            env.bound_method(self.crate_name, bounds, owner, method)
+        if let Some((iface, iface_args)) = env.bound_method(self.crate_name, bounds, owner, method)
         {
             let mut types = vec![HirTy::TypeParam(owner.to_string())];
             types.extend(iface_args.iter().map(|t| self.ty(t, goal.span)));
@@ -413,10 +442,15 @@ impl Builder<'_, '_> {
             .find(|m| base_name(&m.owner) == base_name(owner))?
             .def;
         let explicit = self.explicit_types(&goal);
-        Some(self.direct_call(id, args, goal.want, Seed {
-            bound: Subst::new(),
-            explicit,
-        }))
+        Some(self.direct_call(
+            id,
+            args,
+            goal.want,
+            Seed {
+                bound: Subst::new(),
+                explicit,
+            },
+        ))
     }
 
     pub(crate) fn method_call(
@@ -539,8 +573,7 @@ impl Builder<'_, '_> {
         let (values, ty) = match intrinsic.result {
             ResultRule::Numeric if args.len() == 2 => self.numeric_args(args, goal.want),
             ResultRule::Old => {
-                let values: Vec<HirExpr> =
-                    args.iter().map(|a| self.expr(a, goal.want)).collect();
+                let values: Vec<HirExpr> = args.iter().map(|a| self.expr(a, goal.want)).collect();
                 let ty = first_type(&values);
                 (values, ty)
             }
@@ -615,7 +648,8 @@ impl Builder<'_, '_> {
             ResultRule::Unit => HirTy::Unit,
             ResultRule::Bytes => typeck::bytes(),
             ResultRule::ThreadRunning => {
-                self.env.resource_named(self.crate_name, "Thread", "Running")
+                self.env
+                    .resource_named(self.crate_name, "Thread", "Running")
             }
             ResultRule::OsResult(name) => self.env.enum_named(self.crate_name, name),
             ResultRule::SameAsFirst | ResultRule::Old => first_type(values),

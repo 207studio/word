@@ -411,8 +411,14 @@ fn test_ten_crate_aether_workspace_full_pipeline() {
         .iter()
         .find(|s| s.name == "aether_buf__FrameBuf")
         .expect("FrameBuf struct");
-    assert_eq!(frame_struct.fields[0].1, Type::Array(Box::new(Type::U8), 16));
-    assert_eq!(frame_struct.fields[1].1, Type::Array(Box::new(Type::U8), 32));
+    assert_eq!(
+        frame_struct.fields[0].1,
+        Type::Array(Box::new(Type::U8), 16)
+    );
+    assert_eq!(
+        frame_struct.fields[1].1,
+        Type::Array(Box::new(Type::U8), 32)
+    );
     let buf_fn = buf_crate
         .own_program
         .functions
@@ -450,7 +456,10 @@ fn test_ten_crate_aether_workspace_full_pipeline() {
 
     let body_of = |program: &Program, name: &str| {
         let f = program.functions.iter().find(|f| f.name == name);
-        format!("{:?}", f.unwrap_or_else(|| panic!("no function {name}")).body)
+        format!(
+            "{:?}",
+            f.unwrap_or_else(|| panic!("no function {name}")).body
+        )
     };
     let app_verify = &ws.crates["aether-app"].verify_program;
     let router = &ws.crates["aether-router"].resolved_program;
@@ -508,13 +517,11 @@ fn test_crate_abi_hash_invariance_and_contract_sensitivity() {
     let ws2 = ResolvedWorkspace::load(td2.path()).unwrap();
 
     assert_eq!(
-        ws1.crates["aether-core"].crate_abi_hash,
-        ws2.crates["aether-core"].crate_abi_hash,
+        ws1.crates["aether-core"].crate_abi_hash, ws2.crates["aether-core"].crate_abi_hash,
         "editing a private body must NOT change crate_abi_hash"
     );
     assert_eq!(
-        ws1.crates["aether-app"].crate_abi_hash,
-        ws2.crates["aether-app"].crate_abi_hash,
+        ws1.crates["aether-app"].crate_abi_hash, ws2.crates["aether-app"].crate_abi_hash,
         "downstream crate_abi_hash must remain unchanged when upstream private body changes"
     );
 
@@ -525,13 +532,11 @@ fn test_crate_abi_hash_invariance_and_contract_sensitivity() {
     let ws3 = ResolvedWorkspace::load(td3.path()).unwrap();
 
     assert_ne!(
-        ws1.crates["aether-core"].crate_abi_hash,
-        ws3.crates["aether-core"].crate_abi_hash,
+        ws1.crates["aether-core"].crate_abi_hash, ws3.crates["aether-core"].crate_abi_hash,
         "editing a pub fn contract MUST change crate_abi_hash"
     );
     assert_ne!(
-        ws1.crates["aether-app"].crate_abi_hash,
-        ws3.crates["aether-app"].crate_abi_hash,
+        ws1.crates["aether-app"].crate_abi_hash, ws3.crates["aether-app"].crate_abi_hash,
         "changing upstream ABI hash MUST propagate into downstream crate_abi_hash"
     );
 }
@@ -554,7 +559,10 @@ fn test_missing_dependency_manifest_and_source() {
     let td2 = TempDir::new("dep_missing_source");
     td2.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
     td2.write("crates/base/Word.toml", "[crate]\nname = \"base\"\n");
-    td2.write("crates/base/src/lib.word", "pub fn base_fn() -> i64 { ret 1 }\n");
+    td2.write(
+        "crates/base/src/lib.word",
+        "pub fn base_fn() -> i64 { ret 1 }\n",
+    );
     td2.write(
         "crates/mid/Word.toml",
         "[crate]\nname = \"mid\"\ndeps = [\"base\"]\n",
@@ -580,11 +588,20 @@ fn test_missing_dependency_manifest_and_source() {
 fn test_cycle_detection_reports_cycle_path() {
     let td = TempDir::new("cycle_3");
     td.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
-    td.write("crates/alpha/Word.toml", "[crate]\nname = \"alpha\"\ndeps = [\"beta\"]\n");
+    td.write(
+        "crates/alpha/Word.toml",
+        "[crate]\nname = \"alpha\"\ndeps = [\"beta\"]\n",
+    );
     td.write("crates/alpha/src/lib.word", "pub fn a() -> i64 { ret 1 }\n");
-    td.write("crates/beta/Word.toml", "[crate]\nname = \"beta\"\ndeps = [\"gamma\"]\n");
+    td.write(
+        "crates/beta/Word.toml",
+        "[crate]\nname = \"beta\"\ndeps = [\"gamma\"]\n",
+    );
     td.write("crates/beta/src/lib.word", "pub fn b() -> i64 { ret 2 }\n");
-    td.write("crates/gamma/Word.toml", "[crate]\nname = \"gamma\"\ndeps = [\"alpha\"]\n");
+    td.write(
+        "crates/gamma/Word.toml",
+        "[crate]\nname = \"gamma\"\ndeps = [\"alpha\"]\n",
+    );
     td.write("crates/gamma/src/lib.word", "pub fn c() -> i64 { ret 3 }\n");
 
     let err = WorkspaceGraph::load(td.path()).unwrap_err();
@@ -603,7 +620,10 @@ fn test_target_filtering_rejects_incompatible_dependency() {
         "crates/os-only/Word.toml",
         "[package]\nname = \"os-only\"\ntargets = [\"linux-x64\"]\n",
     );
-    td.write("crates/os-only/src/lib.word", "pub fn sys() -> i64 { ret 1 }\n");
+    td.write(
+        "crates/os-only/src/lib.word",
+        "pub fn sys() -> i64 { ret 1 }\n",
+    );
     td.write(
         "crates/wasm-app/Word.toml",
         "[package]\nname = \"wasm-app\"\nkind = \"bin\"\ntargets = [\"wasm32\", \"linux-x64\"]\ndeps = [\"os-only\"]\n",
@@ -628,7 +648,10 @@ fn test_manifest_path_traversal_rejected() {
     let td = TempDir::new("traversal_entry");
     td.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
     td.write("crates/other/Word.toml", "[package]\nname = \"other\"\n");
-    td.write("crates/other/src/lib.word", "pub fn ok() -> i64 { ret 1 }\n");
+    td.write(
+        "crates/other/src/lib.word",
+        "pub fn ok() -> i64 { ret 1 }\n",
+    );
     td.write(
         "crates/evil/Word.toml",
         "[package]\nname = \"evil\"\nentry = \"../other/src/lib.word\"\n",
@@ -646,20 +669,12 @@ fn test_manifest_path_traversal_rejected() {
     assert_eq!(err_abs.code, PkgErrorCode::ManifestParse);
 
     // 3. `workspace.members` with `..` or absolute path rejected
-    let err_mem = parse_manifest(
-        "[workspace]\nmembers = [\"../outside\"]\n",
-        None,
-        None,
-    )
-    .unwrap_err();
+    let err_mem =
+        parse_manifest("[workspace]\nmembers = [\"../outside\"]\n", None, None).unwrap_err();
     assert_eq!(err_mem.code, PkgErrorCode::ManifestParse);
 
-    let err_mem_abs = parse_manifest(
-        "[workspace]\nmembers = [\"/tmp/outside\"]\n",
-        None,
-        None,
-    )
-    .unwrap_err();
+    let err_mem_abs =
+        parse_manifest("[workspace]\nmembers = [\"/tmp/outside\"]\n", None, None).unwrap_err();
     assert_eq!(err_mem_abs.code, PkgErrorCode::ManifestParse);
 
     // 4. Sibling `[dependencies]` path inside workspace root works,
@@ -669,7 +684,10 @@ fn test_manifest_path_traversal_rejected() {
     outer.write("outside/src/lib.word", "pub fn leak() -> i64 { ret 9 }\n");
     outer.write("ws/Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
     outer.write("ws/crates/lib-a/Word.toml", "[package]\nname = \"lib-a\"\n");
-    outer.write("ws/crates/lib-a/src/lib.word", "pub fn val() -> i64 { ret 7 }\n");
+    outer.write(
+        "ws/crates/lib-a/src/lib.word",
+        "pub fn val() -> i64 { ret 7 }\n",
+    );
     outer.write(
         "ws/crates/app/Word.toml",
         "[package]\nname = \"app\"\n[dependencies]\nlib-a = { path = \"../lib-a\" }\n",
@@ -756,17 +774,28 @@ fn test_bin_dep_main_and_call_fn_vis_and_toml_line_numbers() {
     assert_eq!(err.code, PkgErrorCode::DepMissing);
 
     // 3. TOML parser line numbers are exact (no off-by-one)
-    let err_basic = parse_manifest("[package]\nname = \"unterminated\nkind = \"lib\"\n", None, None)
-        .unwrap_err();
+    let err_basic = parse_manifest(
+        "[package]\nname = \"unterminated\nkind = \"lib\"\n",
+        None,
+        None,
+    )
+    .unwrap_err();
     assert_eq!(err_basic.line, Some(2));
 
-    let err_lit = parse_manifest("[package]\nname = 'unterminated\nkind = \"lib\"\n", None, None)
-        .unwrap_err();
+    let err_lit = parse_manifest(
+        "[package]\nname = 'unterminated\nkind = \"lib\"\n",
+        None,
+        None,
+    )
+    .unwrap_err();
     assert_eq!(err_lit.line, Some(2));
 
-    let err_dup_sec =
-        parse_manifest("[package]\nname = \"a\"\n[package]\nkind = \"lib\"\n", None, None)
-            .unwrap_err();
+    let err_dup_sec = parse_manifest(
+        "[package]\nname = \"a\"\n[package]\nkind = \"lib\"\n",
+        None,
+        None,
+    )
+    .unwrap_err();
     assert_eq!(err_dup_sec.line, Some(3));
 
     let err_dup_key =

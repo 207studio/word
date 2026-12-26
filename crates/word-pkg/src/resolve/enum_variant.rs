@@ -1,9 +1,9 @@
-use word_ast::ast::{ExprKind, Span, is_builtin_os_result_enum};
+use word_ast::ast::{is_builtin_os_result_enum, ExprKind, Span};
 
-use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
-use super::symbols::{RawSymKind, mangle};
 use super::errors::span_error;
+use super::symbols::{mangle, RawSymKind};
 use super::types::ResolveCtx;
+use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
 
 impl<'a> ResolveCtx<'a> {
     pub(super) fn resolve_enum_path(
@@ -64,16 +64,17 @@ impl<'a> ResolveCtx<'a> {
         // (`word-ast` parses two-segment `a::b` without `(` as `EnumVariant { enum_name: "a", variant: "b", payload: None }`).
         let norm_head = normalize_crate_ident(enum_name);
         if is_bare
-            && (norm_head == self.spec.ident
-                || self.graph.resolve_crate_name(enum_name).is_some())
+            && (norm_head == self.spec.ident || self.graph.resolve_crate_name(enum_name).is_some())
         {
-            return self.resolve_qualified_const(enum_name, variant, span).map(Some);
+            return self
+                .resolve_qualified_const(enum_name, variant, span)
+                .map(Some);
         }
 
         // Private enum in wildcard-imported dep?
-        if let Some(dep_crate) = self.find_private_in_wildcards(enum_name, |cat| {
-            cat.enums.get(enum_name.as_str()).copied()
-        }) {
+        if let Some(dep_crate) = self
+            .find_private_in_wildcards(enum_name, |cat| cat.enums.get(enum_name.as_str()).copied())
+        {
             return Err(self.vis_denied(&dep_crate, enum_name, span));
         }
 
@@ -93,7 +94,10 @@ impl<'a> ResolveCtx<'a> {
             let Some((_, variants)) = self.local.enums.get(orig_enum) else {
                 return Err(span_error(
                     PkgErrorCode::UnresolvedSymbol,
-                    format!("enum '{}' not found in crate '{}'", orig_enum, self.spec.name),
+                    format!(
+                        "enum '{}' not found in crate '{}'",
+                        orig_enum, self.spec.name
+                    ),
                     &self.spec.name,
                     span,
                     self.source_map,
@@ -222,7 +226,10 @@ impl<'a> ResolveCtx<'a> {
             }
             return Err(span_error(
                 PkgErrorCode::UnresolvedSymbol,
-                format!("const '{}' not found in crate '{}'", variant, self.spec.name),
+                format!(
+                    "const '{}' not found in crate '{}'",
+                    variant, self.spec.name
+                ),
                 &self.spec.name,
                 span,
                 self.source_map,

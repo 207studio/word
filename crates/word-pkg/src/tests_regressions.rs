@@ -1,5 +1,5 @@
 use crate::resolve::ResolvedWorkspace;
-use crate::test_support::{TempDir, two_crate_ws};
+use crate::test_support::{two_crate_ws, TempDir};
 use crate::PkgErrorCode;
 
 #[test]
@@ -59,7 +59,12 @@ fn main() -> i64 { ret 0; }
         "pub fn bad<T: dep::PrivOrd>(view a: T, view b: T) -> i64 { ret 0; }\nfn main() -> i64 { ret 0; }\n",
     );
     let err_priv = ResolvedWorkspace::load(td2.path()).unwrap_err();
-    assert_eq!(err_priv.code, PkgErrorCode::VisibilityDenied, "got: {:?}", err_priv);
+    assert_eq!(
+        err_priv.code,
+        PkgErrorCode::VisibilityDenied,
+        "got: {:?}",
+        err_priv
+    );
 
     td2.write(
         "dep/src/lib.word",
@@ -71,7 +76,12 @@ model m: i64 = n + PRIV_K
     );
     td2.write("app/src/main.word", "fn main() -> i64 { ret 0; }\n");
     let err_pip = ResolvedWorkspace::load(td2.path()).unwrap_err();
-    assert_eq!(err_pip.code, PkgErrorCode::PrivateInPublic, "got: {:?}", err_pip);
+    assert_eq!(
+        err_pip.code,
+        PkgErrorCode::PrivateInPublic,
+        "got: {:?}",
+        err_pip
+    );
 }
 
 #[test]
@@ -97,7 +107,12 @@ fn main() -> i64 { ret tamper(); }
 "#,
     );
     let err = ResolvedWorkspace::load(td.path()).unwrap_err();
-    assert_eq!(err.code, PkgErrorCode::OpaqueViolation, "IfExpr opaque mutation must fail: {:?}", err);
+    assert_eq!(
+        err.code,
+        PkgErrorCode::OpaqueViolation,
+        "IfExpr opaque mutation must fail: {:?}",
+        err
+    );
 
     td.write(
         "app/src/main.word",
@@ -115,7 +130,12 @@ fn main() -> i64 { ret tamper_match(true); }
 "#,
     );
     let err2 = ResolvedWorkspace::load(td.path()).unwrap_err();
-    assert_eq!(err2.code, PkgErrorCode::OpaqueViolation, "MatchExpr opaque mutation must fail: {:?}", err2);
+    assert_eq!(
+        err2.code,
+        PkgErrorCode::OpaqueViolation,
+        "MatchExpr opaque mutation must fail: {:?}",
+        err2
+    );
 
     let td_dce = TempDir::new("m2b_reaudit_dce_iface");
     two_crate_ws(
@@ -147,7 +167,10 @@ fn main() -> i64 {
     let mut linked = ws.linked_program("app", "linux-x64").expect("links");
     crate::eliminate_dead_code(&mut linked, &["main"]);
     assert!(
-        linked.functions.iter().any(|f| f.name == "dep__Item__i_Show__m_show"),
+        linked
+            .functions
+            .iter()
+            .any(|f| f.name == "dep__Item__i_Show__m_show"),
         "DCE must keep reachable iface impl method"
     );
 }

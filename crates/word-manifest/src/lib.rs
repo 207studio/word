@@ -169,7 +169,10 @@ mod tests {
 
     #[test]
     fn pkg_error_stays_small_and_keeps_its_display_format() {
-        assert_eq!(std::mem::size_of::<PkgError>(), std::mem::size_of::<usize>());
+        assert_eq!(
+            std::mem::size_of::<PkgError>(),
+            std::mem::size_of::<usize>()
+        );
 
         let bare = PkgError::new(PkgErrorCode::Cycle, "loop");
         assert_eq!(bare.to_string(), "[E_CYCLE]: loop");

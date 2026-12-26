@@ -5,7 +5,7 @@ use word_ast::ast::{Stmt, StmtKind};
 use crate::canon::{hash_ownership, hash_type, hash_var_ref};
 use crate::expr::walk_expr;
 use crate::hasher::DomainHasher;
-use crate::refs::{SymbolRefs, collect_type_refs};
+use crate::refs::{collect_type_refs, SymbolRefs};
 
 pub(crate) fn hash_stmt(
     h: &mut DomainHasher,

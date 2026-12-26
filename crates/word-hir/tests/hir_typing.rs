@@ -182,7 +182,10 @@ fn operators_widen_bytes_and_adapt_literal_operands() {
     };
     assert_eq!(seven.ty, HirTy::U8);
     assert!(matches!(value(&stmts[7]).kind, HirExprKind::UnOp(..)));
-    assert!(matches!(value(&stmts[8]).kind, HirExprKind::Cast(_, HirTy::U8)));
+    assert!(matches!(
+        value(&stmts[8]).kind,
+        HirExprKind::Cast(_, HirTy::U8)
+    ));
     assert_eq!(value(&stmts[11]).ty, HirTy::U8);
 }
 
@@ -212,7 +215,10 @@ fn names_resolve_with_block_scopes_shadowing_consts_and_ret() {
         HirExprKind::Var { res, .. } => *res,
         other => panic!("{other:?}"),
     };
-    let HirStmtKind::If { then_body, cond, .. } = &f.body[1].kind else {
+    let HirStmtKind::If {
+        then_body, cond, ..
+    } = &f.body[1].kind
+    else {
         panic!()
     };
     assert_eq!(res(cond), HirVarRef::Const(def(&hir, DefKind::Const, "ON")));
@@ -257,14 +263,29 @@ fn arrays_index_store_and_repeat_by_constant() {
         &value(&stmts[0]).kind,
         HirExprKind::ArrayRepeatConst { len: 4, const_name, .. } if const_name == "N"
     ));
-    assert!(matches!(value(&stmts[1]).kind, HirExprKind::ArrayRepeat(_, 3)));
-    assert!(matches!(value(&stmts[2]).kind, HirExprKind::ElemLoad { .. }));
+    assert!(matches!(
+        value(&stmts[1]).kind,
+        HirExprKind::ArrayRepeat(_, 3)
+    ));
+    assert!(matches!(
+        value(&stmts[2]).kind,
+        HirExprKind::ElemLoad { .. }
+    ));
     assert_eq!(value(&stmts[2]).ty, HirTy::U8);
     assert!(matches!(value(&stmts[3]).kind, HirExprKind::ArrayLit(_)));
-    let HirStmtKind::ElemStore { elem_ty, value: stored, index, .. } = &stmts[5].kind else {
+    let HirStmtKind::ElemStore {
+        elem_ty,
+        value: stored,
+        index,
+        ..
+    } = &stmts[5].kind
+    else {
         panic!()
     };
-    assert_eq!([elem_ty, &stored.ty, &index.ty], [&HirTy::U8, &HirTy::U8, &HirTy::I64]);
+    assert_eq!(
+        [elem_ty, &stored.ty, &index.ty],
+        [&HirTy::U8, &HirTy::U8, &HirTy::I64]
+    );
     let set = value(&stmts[6]);
     assert!(matches!(stmts[6].kind, HirStmtKind::Expr(_)));
     assert_eq!(intrinsic(set), (IntrinsicKind::SliceSet, "slice.set"));
@@ -303,19 +324,33 @@ fn generic_structs_and_calls_substitute_type_arguments() {
     let hir = typed(BOXES);
     let pair = def(&hir, DefKind::Struct, "Pair");
     let make = def(&hir, DefKind::Fn, "make");
-    assert_eq!(local_ty(&hir, "read", "p"), HirTy::Struct(pair, vec![HirTy::U32]));
-    assert_eq!(local_ty(&hir, "read", "q"), HirTy::Struct(pair, vec![HirTy::U8]));
+    assert_eq!(
+        local_ty(&hir, "read", "p"),
+        HirTy::Struct(pair, vec![HirTy::U32])
+    );
+    assert_eq!(
+        local_ty(&hir, "read", "q"),
+        HirTy::Struct(pair, vec![HirTy::U8])
+    );
     assert_eq!(local_ty(&hir, "read", "n"), HirTy::U16);
     let stmts = body(&hir, "read");
     assert!(matches!(
         call_target(value(&stmts[0])),
         HirCallTarget::Direct(id, args) if *id == make && args == &[HirTy::U32]
     ));
-    let HirStmtKind::FieldAssign { field_ty, value: two, .. } = &stmts[2].kind else {
+    let HirStmtKind::FieldAssign {
+        field_ty,
+        value: two,
+        ..
+    } = &stmts[2].kind
+    else {
         panic!()
     };
     assert_eq!([field_ty, &two.ty], [&HirTy::U32, &HirTy::U32]);
-    assert!(matches!(value(&stmts[5]).kind, HirExprKind::FieldAccess(..)));
+    assert!(matches!(
+        value(&stmts[5]).kind,
+        HirExprKind::FieldAccess(..)
+    ));
     assert_eq!(value(&stmts[5]).ty, HirTy::U32);
     let generic = value(&body(&hir, "make")[0]);
     assert!(matches!(generic.kind, HirExprKind::StructLit { .. }));
@@ -369,7 +404,10 @@ fn enum_payloads_bind_per_arm_and_let_match_takes_the_typed_tail() {
     assert_eq!(local_ty(&hir, "f", "inner"), HirTy::I64);
     assert_eq!(local_ty(&hir, "f", "made"), event);
     let stmts = body(&hir, "f");
-    let HirStmtKind::LetMatch { arms, scrutinee, .. } = &stmts[0].kind else {
+    let HirStmtKind::LetMatch {
+        arms, scrutinee, ..
+    } = &stmts[0].kind
+    else {
         panic!()
     };
     assert_eq!(scrutinee.ty, event);
@@ -381,7 +419,10 @@ fn enum_payloads_bind_per_arm_and_let_match_takes_the_typed_tail() {
         HirExprKind::EnumVariant { .. }
     ));
     assert!(matches!(&stmts[2].kind, HirStmtKind::Match { arms, .. } if arms[1].pattern.is_none()));
-    assert!(matches!(value(&stmts[3]).kind, HirExprKind::EnumVariant { .. }));
+    assert!(matches!(
+        value(&stmts[3]).kind,
+        HirExprKind::EnumVariant { .. }
+    ));
 }
 
 #[test]
@@ -444,7 +485,10 @@ fn method_calls_resolve_to_impls_or_iface_requirements() {
                 && type_args == &[HirTy::TypeParam("T".to_string())]
     ));
     let stmts = body(&hir, "main");
-    assert_eq!(intrinsic(value(&stmts[1])), (IntrinsicKind::SliceLen, "slice.len"));
+    assert_eq!(
+        intrinsic(value(&stmts[1])),
+        (IntrinsicKind::SliceLen, "slice.len")
+    );
     let HirCallTarget::Direct(id, _) = call_target(value(&stmts[2])) else {
         panic!()
     };
@@ -518,9 +562,13 @@ fn builtins_have_their_table_types() {
         panic!()
     };
     let work = def(&hir, DefKind::Fn, "work");
-    assert!(matches!(&args[0].kind, HirExprKind::Var { res: HirVarRef::Const(d), .. } if *d == work));
+    assert!(
+        matches!(&args[0].kind, HirExprKind::Var { res: HirVarRef::Const(d), .. } if *d == work)
+    );
     assert_eq!(args[1].ty, HirTy::U32);
-    let file = hir.enum_by_def(def(&hir, DefKind::Enum, "FileResult")).unwrap();
+    let file = hir
+        .enum_by_def(def(&hir, DefKind::Enum, "FileResult"))
+        .unwrap();
     assert_eq!(file.variants[0].payload, Some(resource("File", "Open")));
     assert_eq!(hir.builtin_enums().len(), 3);
     assert_eq!(hir.builtin_resources().len(), 4);
@@ -535,7 +583,9 @@ fn a_user_function_shadows_a_bare_builtin_name() {
         "#,
     );
     let min = def(&hir, DefKind::Fn, "min");
-    assert!(matches!(call_target(value(&body(&hir, "f")[0])), HirCallTarget::Direct(d, _) if *d == min));
+    assert!(
+        matches!(call_target(value(&body(&hir, "f")[0])), HirCallTarget::Direct(d, _) if *d == min)
+    );
     assert_eq!(local_ty(&hir, "f", "x"), HirTy::Bool);
 }
 
@@ -564,10 +614,22 @@ fn every_statement_kind_has_its_own_variant() {
     let hir = complete(&program);
     let door = def(&hir, DefKind::Resource, "Door");
     let f = &hir.fns[0];
-    let closed = HirTy::Resource { def: door, state: "Closed".to_string() };
+    let closed = HirTy::Resource {
+        def: door,
+        state: "Closed".to_string(),
+    };
     assert_eq!(f.locals[2].ty, closed);
-    assert!(matches!(value(&f.body[0]).kind, HirExprKind::NewResource { .. }));
-    let HirStmtKind::While { cond, invariants, decreases, body } = &f.body[2].kind else {
+    assert!(matches!(
+        value(&f.body[0]).kind,
+        HirExprKind::NewResource { .. }
+    ));
+    let HirStmtKind::While {
+        cond,
+        invariants,
+        decreases,
+        body,
+    } = &f.body[2].kind
+    else {
         panic!()
     };
     assert_eq!(cond.ty, HirTy::Bool);
@@ -575,7 +637,13 @@ fn every_statement_kind_has_its_own_variant() {
     assert_eq!(decreases.as_ref().unwrap().ty, HirTy::I64);
     assert!(matches!(&body[0].kind, HirStmtKind::If { then_body, .. }
         if matches!(then_body[0].kind, HirStmtKind::Break)));
-    assert!(matches!(body[1].kind, HirStmtKind::Assign { target: HirVarRef::Local(_), .. }));
+    assert!(matches!(
+        body[1].kind,
+        HirStmtKind::Assign {
+            target: HirVarRef::Local(_),
+            ..
+        }
+    ));
     assert!(matches!(
         &f.body[3].kind,
         HirStmtKind::Transition { root, new_state, .. }
@@ -605,10 +673,15 @@ fn externs_drops_and_struct_specs_are_typed() {
     assert_eq!(strukt.invariants[0].ty, HirTy::Bool);
     let drop = hir.drop_for_type(buf).unwrap();
     assert_eq!(strukt.drop, Some(drop.def));
-    assert_eq!(drop.locals[drop.self_local.0 as usize].ty, HirTy::Struct(buf, Vec::new()));
+    assert_eq!(
+        drop.locals[drop.self_local.0 as usize].ty,
+        HirTy::Struct(buf, Vec::new())
+    );
     let putchar = def(&hir, DefKind::ExternFn, "putchar");
     assert_eq!(hir.externs[0].def, putchar);
-    assert!(matches!(call_target(value(&drop.body[0])), HirCallTarget::Direct(d, _) if *d == putchar));
+    assert!(
+        matches!(call_target(value(&drop.body[0])), HirCallTarget::Direct(d, _) if *d == putchar)
+    );
     assert_eq!(value(&drop.body[0]).ty, HirTy::I32);
     HirNodeIndex::for_drop(&program.drops[0], drop).unwrap();
 }
@@ -632,12 +705,24 @@ fn refinements_bind_the_refined_value() {
         other => panic!("{other:?}"),
     };
     let param = f.params[0].refinement.as_ref().unwrap();
-    assert_eq!(subject(param), (HirVarRef::Local(f.params[0].local), HirTy::U32));
-    assert_eq!(subject(f.ret_refinement.as_ref().unwrap()), (HirVarRef::Ret, HirTy::U32));
-    let HirStmtKind::Let { local, refinement, .. } = &f.body[0].kind else {
+    assert_eq!(
+        subject(param),
+        (HirVarRef::Local(f.params[0].local), HirTy::U32)
+    );
+    assert_eq!(
+        subject(f.ret_refinement.as_ref().unwrap()),
+        (HirVarRef::Ret, HirTy::U32)
+    );
+    let HirStmtKind::Let {
+        local, refinement, ..
+    } = &f.body[0].kind
+    else {
         panic!()
     };
-    assert_eq!(subject(refinement.as_ref().unwrap()), (HirVarRef::Local(*local), HirTy::U32));
+    assert_eq!(
+        subject(refinement.as_ref().unwrap()),
+        (HirVarRef::Local(*local), HirTy::U32)
+    );
 }
 
 #[test]
@@ -675,7 +760,10 @@ fn the_node_index_rejects_foreign_trees() {
     };
     assert!(index.expr(foreign).is_none());
     assert!(index.stmt(&two.functions[0].body[1]).is_none());
-    assert_eq!(index.stmt(&one.functions[0].body[0]).map(|s| s.span), Some(one.functions[0].body[0].span));
+    assert_eq!(
+        index.stmt(&one.functions[0].body[0]).map(|s| s.span),
+        Some(one.functions[0].body[0].span)
+    );
 }
 
 #[test]

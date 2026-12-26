@@ -4,7 +4,10 @@ use crate::resolve::ResolvedWorkspace;
 use crate::test_support::TempDir;
 use crate::{PkgError, PkgErrorCode};
 
-pub(crate) fn load(label: &str, crates: &[(&str, &str, &str)]) -> Result<ResolvedWorkspace, PkgError> {
+pub(crate) fn load(
+    label: &str,
+    crates: &[(&str, &str, &str)],
+) -> Result<ResolvedWorkspace, PkgError> {
     let td = workspace(label, crates);
     ResolvedWorkspace::load(td.path())
 }
@@ -13,7 +16,11 @@ pub(crate) fn workspace(label: &str, crates: &[(&str, &str, &str)]) -> TempDir {
     let td = TempDir::new(label);
     td.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
     for (name, deps, src) in crates {
-        let kind = if name.starts_with("app") { "bin" } else { "lib" };
+        let kind = if name.starts_with("app") {
+            "bin"
+        } else {
+            "lib"
+        };
         let file = if kind == "bin" { "main" } else { "lib" };
         td.write(
             &format!("crates/{name}/Word.toml"),
@@ -53,7 +60,8 @@ fn assert_linked_matches_verified(ws: &ResolvedWorkspace, bin: &str) -> Program 
 
 const TOK: &str = "pub struct Tok { v: i64 }";
 const PRIVATE_SIZE: &str = "use core::Tok\nfn size(view t: Tok) -> i64 ens ret == 1 { ret 1; }\npub fn go(view t: Tok) -> i64 ens ret == 1 { ret t.size(); }";
-const USE_GO: &str = "use core::Tok\nuse lib::go\nfn main() -> i64 { let t = Tok { v: 5 }; ret go(t); }";
+const USE_GO: &str =
+    "use core::Tok\nuse lib::go\nfn main() -> i64 { let t = Tok { v: 5 }; ret go(t); }";
 
 #[test]
 fn linking_never_redispatches_to_methods_the_callee_crate_cannot_see() {
@@ -81,7 +89,10 @@ fn linking_never_redispatches_to_methods_the_callee_crate_cannot_see() {
         .unwrap();
         let linked = assert_linked_matches_verified(&ws, "app");
         let go = body(&linked, "lib__go");
-        assert!(go.contains("lib__size") && !go.contains("ext__"), "{label}: {go}");
+        assert!(
+            go.contains("lib__size") && !go.contains("ext__"),
+            "{label}: {go}"
+        );
     }
 }
 
@@ -136,7 +147,11 @@ fn struct_default_constants_survive_per_crate_resolution_and_linking() {
     names.sort();
     let total = names.len();
     names.dedup();
-    assert_eq!(total, names.len(), "duplicate consts after linking: {names:?}");
+    assert_eq!(
+        total,
+        names.len(),
+        "duplicate consts after linking: {names:?}"
+    );
 }
 
 #[test]
@@ -229,7 +244,11 @@ fn reverse_ordered_alias_chains_resolve_quickly_across_files() {
         .collect();
     let td = workspace(
         "alias_chain",
-        &[("app", "", &format!("{chain}fn main() -> i64 {{ let x: A{count} = 1; ret x; }}"))],
+        &[(
+            "app",
+            "",
+            &format!("{chain}fn main() -> i64 {{ let x: A{count} = 1; ret x; }}"),
+        )],
     );
     td.write("crates/app/src/base.word", "type A0 = i64\n");
     let started = std::time::Instant::now();
@@ -241,7 +260,11 @@ fn reverse_ordered_alias_chains_resolve_quickly_across_files() {
 fn alias_cycles_are_still_rejected() {
     let err = load(
         "alias_cycle",
-        &[("app", "", "type A = B\ntype B = A\nfn main() -> i64 { let x: A = 1; ret x; }")],
+        &[(
+            "app",
+            "",
+            "type A = B\ntype B = A\nfn main() -> i64 { let x: A = 1; ret x; }",
+        )],
     )
     .expect_err("cycle");
     assert_eq!(err.code, PkgErrorCode::ParseError, "{err:?}");
@@ -269,8 +292,14 @@ fn deeply_nested_impl_targets_are_diagnosed_without_recursing() {
 #[cfg(unix)]
 #[test]
 fn symlinked_source_directories_are_walked_once() {
-    let td = workspace("symlink_bomb", &[("app", "", "fn main() -> i64 { ret 0; }")]);
-    td.write("crates/app/src/sub/extra.word", "fn extra() -> i64 { ret 1; }");
+    let td = workspace(
+        "symlink_bomb",
+        &[("app", "", "fn main() -> i64 { ret 0; }")],
+    );
+    td.write(
+        "crates/app/src/sub/extra.word",
+        "fn extra() -> i64 { ret 1; }",
+    );
     let src = td.path().join("crates/app/src");
     std::os::unix::fs::symlink(".", src.join("a")).unwrap();
     std::os::unix::fs::symlink(".", src.join("b")).unwrap();
@@ -311,7 +340,11 @@ fn a_path_head_naming_both_a_crate_and_a_type_is_ambiguous() {
         "crate_path_without_clash",
         &[
             ("Tok", "", DEP),
-            ("app", "\"Tok\"", "fn main() -> i64 { ret Tok::mk() + Tok::Unit2; }"),
+            (
+                "app",
+                "\"Tok\"",
+                "fn main() -> i64 { ret Tok::mk() + Tok::Unit2; }",
+            ),
         ],
     )
     .unwrap();
@@ -392,10 +425,17 @@ fn const_depending_on_a_dependency_const_binds_in_refinements() {
         &[
             ("a", "", "pub const BASE: i64 = 4"),
             ("b", "\"a\"", "pub type Small = i64{v < TOP}"),
-            ("app", "\"b\"", "use b::Small\nfn g(x: Small) -> i64 { ret x; }\nfn main() -> i64 { ret g(1); }"),
+            (
+                "app",
+                "\"b\"",
+                "use b::Small\nfn g(x: Small) -> i64 { ret x; }\nfn main() -> i64 { ret g(1); }",
+            ),
         ],
     );
-    td.write("crates/b/src/top.word", "use a::BASE\npub const TOP: i64 = BASE * 2\n");
+    td.write(
+        "crates/b/src/top.word",
+        "use a::BASE\npub const TOP: i64 = BASE * 2\n",
+    );
     let ws = ResolvedWorkspace::load(td.path()).unwrap();
     assert_eq!(param_refinement(&ws, "app", "g"), "(v < 8)");
 }

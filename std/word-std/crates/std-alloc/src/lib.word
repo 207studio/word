@@ -28,6 +28,16 @@ pub fn rawbuf_new<T>() -> RawBuf<T>
     ret RawBuf { ptr: 0, cap: 0, init: 0 };
 }
 
+fn grown_capacity(cap: i64, bytes: i64) -> i64
+    req cap >= 0 && cap <= 268435456
+    ens ret >= cap * 2
+{
+    if cap >= 16 && bytes <= 1048576 {
+        ret cap * 4;
+    }
+    ret cap * 2;
+}
+
 pub fn rawbuf_reserve<T>(inout b: RawBuf<T>, need: i64)
     ens b.cap >= need && b.init == old(b.init) && b.cap >= old(b.cap)
     eff { mem, raw_mem }
@@ -39,7 +49,7 @@ pub fn rawbuf_reserve<T>(inout b: RawBuf<T>, need: i64)
     if need > max {
         rt.trap();
     }
-    let grown = b.cap * 2;
+    let grown = grown_capacity(b.cap, b.cap * mem.size_of::<T>());
     if grown < need {
         grown = need;
     }
@@ -59,9 +69,12 @@ pub fn rawbuf_push<T>(inout b: RawBuf<T>, own v: T)
     ens b.init == old(b.init) + 1 && b.cap >= old(b.cap)
     eff { mem, raw_mem }
 {
-    rawbuf_reserve(b, b.init + 1);
-    mem.put::<T>(b.ptr, b.init * mem.size_of::<T>(), v);
-    b.init = b.init + 1;
+    let i = b.init;
+    if i == b.cap {
+        rawbuf_reserve(b, i + 1);
+    }
+    mem.put::<T>(b.ptr, i * mem.size_of::<T>(), v);
+    b.init = i + 1;
 }
 
 pub fn rawbuf_pop<T>(inout b: RawBuf<T>) -> T
@@ -159,6 +172,13 @@ model len: i64 = init
 model capacity: i64 = cap
 inv len >= 0 && len <= capacity && capacity <= 16777216
 
+fn tablebuf_drop_at<T>(pairs: i64, offset: i64)
+    req offset >= 0
+    eff { mem, raw_mem }
+{
+    let item = mem.take::<T>(pairs, offset);
+}
+
 drop TableBuf<K, V>(self) eff { mem, raw_mem } {
     let key_bytes = ((mem.size_of::<K>() + 7) / 8) * 8;
     let width = key_bytes + ((mem.size_of::<V>() + 7) / 8) * 8;
@@ -169,8 +189,8 @@ drop TableBuf<K, V>(self) eff { mem, raw_mem } {
     {
         i = i - 1;
         let offset = i * width;
-        let key = mem.take::<K>(self.pairs, offset);
-        let val = mem.take::<V>(self.pairs, offset + key_bytes);
+        tablebuf_drop_at::<V>(self.pairs, offset + key_bytes);
+        tablebuf_drop_at::<K>(self.pairs, offset);
     }
     if self.cap > 0 {
         mem.free(self.slots, self.cap * 5);
@@ -184,18 +204,25 @@ pub fn tablebuf_new<K, V>() -> TableBuf<K, V>
     ret TableBuf { slots: 0, pairs: 0, cap: 0, init: 0 };
 }
 
-pub fn tablebuf_reset_slots<K, V>(inout b: TableBuf<K, V>, cap: i64)
-    req cap >= b.capacity && cap > 0
-    ens b.len == old(b.len) && b.capacity == cap
+pub fn tablebuf_next_capacity<K, V>(view b: TableBuf<K, V>) -> i64
+    ens ret >= 8 && ret > b.capacity
     eff { mem, raw_mem }
 {
-    if cap > 16777216 || (cap & 7) != 0 {
-        rt.trap();
-    }
+    let width = ((mem.size_of::<K>() + 7) / 8 + (mem.size_of::<V>() + 7) / 8) * 8;
+    ret max(grown_capacity(b.cap, b.cap * width), 8);
+}
+
+pub fn tablebuf_reset_slots<K, V>(inout b: TableBuf<K, V>, cap: i64) -> bool
+    req cap >= b.capacity && cap >= 8 && cap <= 16777216 && cap % 8 == 0
+    ens b.len == old(b.len)
+    ens ret == false || b.capacity == cap
+    ens ret == true || b.capacity == old(b.capacity)
+    eff { mem, raw_mem }
+{
     let width = ((mem.size_of::<K>() + 7) / 8 + (mem.size_of::<V>() + 7) / 8) * 8;
     let bytes = cap * width;
     if bytes > 268435456 {
-        rt.trap();
+        ret false;
     }
     if b.cap > 0 {
         mem.free(b.slots, b.cap * 5);
@@ -207,6 +234,7 @@ pub fn tablebuf_reset_slots<K, V>(inout b: TableBuf<K, V>, cap: i64)
     }
     b.slots = mem.alloc(cap * 5);
     b.cap = cap;
+    ret true;
 }
 
 pub fn tablebuf_ctrl<K, V>(view b: TableBuf<K, V>, p: i64) -> u8
@@ -214,6 +242,17 @@ pub fn tablebuf_ctrl<K, V>(view b: TableBuf<K, V>, p: i64) -> u8
     eff { mem, raw_mem }
 {
     ret mem.load_u8(b.slots, p);
+}
+
+pub fn tablebuf_mark_overflow<K, V>(inout b: TableBuf<K, V>, p: i64)
+    req p >= 0 && p < b.capacity
+    ens b.len == old(b.len) && b.capacity == old(b.capacity)
+    eff { mem, raw_mem }
+{
+    let tag = mem.load_u8(b.slots, p) as i64;
+    if tag >= 128 {
+        mem.store_u8(b.slots, p, ((tag & 126) | 129) as u8);
+    }
 }
 
 pub fn tablebuf_position<K, V>(view b: TableBuf<K, V>, p: i64) -> i64
@@ -287,37 +326,37 @@ pub fn tablebuf_push<K, V>(inout b: TableBuf<K, V>, p: i64, tag: u8, own k: K, o
     tablebuf_mark(b, p, tag, i);
 }
 
-pub fn tablebuf_remove<K, V>(inout b: TableBuf<K, V>, i: i64) -> V
+pub fn tablebuf_swap_remove<K, V>(inout b: TableBuf<K, V>, i: i64, slot: i64, last_slot: i64) -> V
     req i >= 0 && i < b.len
+    req slot >= 0 && slot < b.capacity && last_slot >= 0 && last_slot < b.capacity
     ens b.len == old(b.len) - 1 && b.capacity == old(b.capacity)
     eff { mem, raw_mem }
 {
+    let last = b.init - 1;
+    let ctrl = tablebuf_ctrl(b, slot);
+    if ctrl < 128 || tablebuf_position(b, slot) != i {
+        rt.trap();
+    }
+    if i != last {
+        if last_slot == slot || tablebuf_ctrl(b, last_slot) < 128 || tablebuf_position(b, last_slot) != last {
+            rt.trap();
+        }
+    }
     let key_bytes = ((mem.size_of::<K>() + 7) / 8) * 8;
     let width = key_bytes + ((mem.size_of::<V>() + 7) / 8) * 8;
     let offset = i * width;
     let key = mem.take::<K>(b.pairs, offset);
     let val = mem.take::<V>(b.pairs, offset + key_bytes);
-    let tail = b.init - i - 1;
-    if tail > 0 {
-        mem.move_bytes(b.pairs, offset, b.pairs, offset + width, tail * width);
+    mem.store_u8(b.slots, slot, ctrl & 1);
+    if i != last {
+        let source = last * width;
+        let moved_key = mem.take::<K>(b.pairs, source);
+        let moved_val = mem.take::<V>(b.pairs, source + key_bytes);
+        mem.put::<K>(b.pairs, offset, moved_key);
+        mem.put::<V>(b.pairs, offset + key_bytes, moved_val);
+        mem.put::<u32>(b.slots, b.cap + last_slot * 4, i as u32);
     }
-    let j: i64 = 0;
-    while j < b.cap
-        inv j >= 0 && j <= b.cap
-        dec b.cap - j
-    {
-        if mem.load_u8(b.slots, j) >= 128 {
-            let n = tablebuf_position(b, j);
-            if n == i {
-                mem.store_u8(b.slots, j, 1);
-            }
-            if n > i {
-                mem.put::<u32>(b.slots, b.cap + j * 4, (n - 1) as u32);
-            }
-        }
-        j = j + 1;
-    }
-    b.init = b.init - 1;
+    b.init = last;
     ret val;
 }
 
@@ -495,14 +534,17 @@ pub fn locked_at_mut<T>(inout g: Locked<T>) -> inout T
 
 fn verify_instances() eff { mem, sync, raw_mem, diverge } {
     let pairs: TableBuf<i64, i64> = tablebuf_new();
-    tablebuf_reset_slots(pairs, 8);
+    if tablebuf_reset_slots(pairs, 8) == false {
+        ret;
+    }
     tablebuf_push(pairs, 0, 128, 1, 2);
+    tablebuf_mark_overflow(pairs, 0);
     let ctrl = tablebuf_ctrl(pairs, 0);
     let read = tablebuf_get(pairs, 0);
     let key = raw_i64(tablebuf_key(pairs, 0));
     let val = raw_i64(tablebuf_val(pairs, 0));
     let before = tablebuf_replace(pairs, 0, 3);
-    let after = tablebuf_remove(pairs, 0);
+    let after = tablebuf_swap_remove(pairs, 0, 0, 0);
 
     let words: RawBuf<i64> = rawbuf_new();
     rawbuf_reserve(words, 4);

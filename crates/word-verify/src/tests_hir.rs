@@ -8,7 +8,9 @@ use crate::{Verifier, VerifyReport};
 
 fn parse(src: &str) -> Program {
     let tokens = tokenize(src).expect("tokenize");
-    Parser::new(tokens).parse_program().unwrap_or_else(|e| panic!("parse: {e}\n{src}"))
+    Parser::new(tokens)
+        .parse_program()
+        .unwrap_or_else(|e| panic!("parse: {e}\n{src}"))
 }
 
 fn mono(src: &str) -> Program {
@@ -24,7 +26,12 @@ fn outcome(report: &VerifyReport) -> (Vec<String>, usize, usize, usize, usize) {
     let diags = report
         .diagnostics
         .iter()
-        .map(|d| format!("{} {} {}:{} {}", d.code, d.function, d.line, d.col, d.message))
+        .map(|d| {
+            format!(
+                "{} {} {}:{} {}",
+                d.code, d.function, d.line, d.col, d.message
+            )
+        })
         .collect();
     (
         diags,
@@ -36,28 +43,52 @@ fn outcome(report: &VerifyReport) -> (Vec<String>, usize, usize, usize, usize) {
 }
 
 fn codes(program: &Program) -> Vec<&'static str> {
-    run(&mut Verifier::new(program)).diagnostics.iter().map(|d| d.code).collect()
+    run(&mut Verifier::new(program))
+        .diagnostics
+        .iter()
+        .map(|d| d.code)
+        .collect()
 }
 
 fn codes_with(program: &Program, hir: &HirProgram) -> Vec<&'static str> {
-    run(&mut Verifier::new_with_hir(program, hir, "linux-x64")).diagnostics.iter().map(|d| d.code).collect()
+    run(&mut Verifier::new_with_hir(program, hir, "linux-x64"))
+        .diagnostics
+        .iter()
+        .map(|d| d.code)
+        .collect()
 }
 
 fn fn_index(hir: &HirProgram, name: &str) -> usize {
-    hir.fns.iter().position(|f| f.name == name).expect("function")
+    hir.fns
+        .iter()
+        .position(|f| f.name == name)
+        .expect("function")
 }
 
 fn retarget_returned_call(hir: &mut HirProgram, caller: &str, callee: &str) {
     let def = hir.fns[fn_index(hir, callee)].def_id;
     let at = fn_index(hir, caller);
-    let HirStmtKind::Return(value) = &mut hir.fns[at].body[0].kind else { panic!("return") };
-    let HirExprKind::Call { target: HirCallTarget::Direct(target, _), .. } = &mut value.kind else { panic!("call") };
+    let HirStmtKind::Return(value) = &mut hir.fns[at].body[0].kind else {
+        panic!("return")
+    };
+    let HirExprKind::Call {
+        target: HirCallTarget::Direct(target, _),
+        ..
+    } = &mut value.kind
+    else {
+        panic!("call")
+    };
     *target = def;
 }
 
 fn binding_ty(hir: &HirProgram, function: &str, local: &str) -> HirTy {
     let locals = &hir.fns[fn_index(hir, function)].locals;
-    locals.iter().find(|l| l.name == local).expect("local").ty.clone()
+    locals
+        .iter()
+        .find(|l| l.name == local)
+        .expect("local")
+        .ty
+        .clone()
 }
 
 const SHAPES: [&str; 3] = [
@@ -98,15 +129,27 @@ fn the_call_target_in_the_hir_decides_which_contract_is_proven() {
          fn calls_strict() -> i64 { ret strict(1); }\n",
     );
     let original = build_hir(&program);
-    let base = run(&mut Verifier::new_with_hir(&program, &original, "linux-x64"));
-    let blamed: Vec<&str> = base.diagnostics.iter().map(|d| d.function.as_str()).collect();
+    let base = run(&mut Verifier::new_with_hir(
+        &program,
+        &original,
+        "linux-x64",
+    ));
+    let blamed: Vec<&str> = base
+        .diagnostics
+        .iter()
+        .map(|d| d.function.as_str())
+        .collect();
     assert_eq!(blamed, ["calls_strict"]);
 
     let mut swapped = original.clone();
     retarget_returned_call(&mut swapped, "calls_lax", "strict");
     retarget_returned_call(&mut swapped, "calls_strict", "lax");
     let edited = run(&mut Verifier::new_with_hir(&program, &swapped, "linux-x64"));
-    let blamed: Vec<&str> = edited.diagnostics.iter().map(|d| d.function.as_str()).collect();
+    let blamed: Vec<&str> = edited
+        .diagnostics
+        .iter()
+        .map(|d| d.function.as_str())
+        .collect();
     assert_eq!(blamed, ["calls_lax"]);
 }
 
@@ -115,7 +158,9 @@ fn the_binding_type_in_the_hir_decides_the_overflow_obligation() {
     let program = parse("fn main(w: i64) -> i64 { let x = w; ret 0; }\n");
     let mut hir = build_hir(&program);
     assert!(codes_with(&program, &hir).is_empty());
-    let HirStmtKind::Let { ty, .. } = &mut hir.fns[0].body[0].kind else { panic!("let") };
+    let HirStmtKind::Let { ty, .. } = &mut hir.fns[0].body[0].kind else {
+        panic!("let")
+    };
     assert_eq!(*ty, HirTy::I64);
     *ty = HirTy::U8;
     assert!(codes_with(&program, &hir).contains(&"E_INT_OVERFLOW"));
@@ -143,7 +188,10 @@ fn let_match_binds_the_backend_type_of_the_first_non_literal_arm() {
     }
     let widened = parse("fn main(c: i64, w: u8) -> bool { let x = match c { 0 => 1, _ => w }; let y = x + 1; ret y > 0; }\n");
     assert!(codes(&widened).is_empty());
-    assert_eq!(binding_ty(Verifier::new(&widened).hir(), "main", "x"), HirTy::I64);
+    assert_eq!(
+        binding_ty(Verifier::new(&widened).hir(), "main", "x"),
+        HirTy::I64
+    );
 }
 
 #[test]
@@ -219,9 +267,18 @@ fn every_instance_of_a_generic_drop_reads_its_own_hir_body() {
 #[test]
 fn the_corpus_is_verified_without_hir_fallbacks() {
     for (name, src) in [
-        ("v2_1_showcase", include_str!("../../../examples/v2_1_showcase.word")),
-        ("v3_phase2_showcase", include_str!("../../../examples/v3_phase2_showcase.word")),
-        ("wordc_bootstrap", include_str!("../../../selfhost/wordc_bootstrap.word")),
+        (
+            "v2_1_showcase",
+            include_str!("../../../examples/v2_1_showcase.word"),
+        ),
+        (
+            "v3_phase2_showcase",
+            include_str!("../../../examples/v3_phase2_showcase.word"),
+        ),
+        (
+            "wordc_bootstrap",
+            include_str!("../../../selfhost/wordc_bootstrap.word"),
+        ),
     ] {
         let program = mono(src);
         let mut verifier = Verifier::new(&program);

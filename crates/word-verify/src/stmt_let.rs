@@ -1,15 +1,15 @@
-use crate::struct_ssa::StructTy;
-use crate::struct_ssa::Scrutinee;
+use crate::borrow;
 use crate::smt_bridge::Obligation;
+use crate::state::{ConstVal, ResourceStatus, VerifyState};
+use crate::stmt_branch::{arm_guards, joined_value, merge_buf_cap};
+use crate::struct_ssa::Scrutinee;
+use crate::struct_ssa::StructTy;
+use crate::summary::{field_path, place_root_var};
+use crate::Verifier;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 use word_hir::HirTy;
 use word_smt::{Formula, LinExpr};
-use crate::borrow;
-use crate::state::{ConstVal, ResourceStatus, VerifyState};
-use crate::summary::{field_path, place_root_var};
-use crate::Verifier;
-use crate::stmt_branch::{arm_guards, joined_value, merge_buf_cap};
 
 struct LetMatchCoverage<'a> {
     scr_enum_name: Option<&'a str>,
@@ -27,6 +27,7 @@ struct LetMatchJoin<'a> {
     surviving_arms: Vec<VerifyState>,
     scoped_exempt: HashSet<String>,
     pre_path_len: usize,
+    narrowed: bool,
 }
 
 fn widened(found: Option<&Type>) -> Type {
@@ -69,7 +70,11 @@ impl<'a> Verifier<'a> {
         }
 
         if val_info.ty == Some(Type::Unit) && *resolved_ty != Type::Unit {
-            self.type_mismatch(f, span, format!("`{}` has no value to bind to `{}`", value.to_source(), name));
+            self.type_mismatch(
+                f,
+                span,
+                format!("`{}` has no value to bind to `{}`", value.to_source(), name),
+            );
         }
 
         let eff_ty = match resolved_ty {
@@ -99,7 +104,11 @@ impl<'a> Verifier<'a> {
                                 n, exp_n
                             ),
                             None,
-                            format!("use `[{}; {}]` to match declared length", val_e.to_source(), exp_n),
+                            format!(
+                                "use `[{}; {}]` to match declared length",
+                                val_e.to_source(),
+                                exp_n
+                            ),
                         );
                     }
                 }
@@ -180,8 +189,10 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
-        } else if matches!(eff_ty, Type::Enum(_) | Type::Array(_, _) | Type::NamedArray(_, _))
-            || self.is_generic_enum(&eff_ty)
+        } else if matches!(
+            eff_ty,
+            Type::Enum(_) | Type::Array(_, _) | Type::NamedArray(_, _)
+        ) || self.is_generic_enum(&eff_ty)
         {
             if val_info.is_view || ownership == Ownership::View {
                 st.ro_enum_vars.insert(name.to_string());
@@ -216,7 +227,11 @@ impl<'a> Verifier<'a> {
         }
         {
             let mut embedded = BTreeSet::new();
-            crate::summary::collect_embedded_array_aliases(value, &st.array_slice_aliases, &mut embedded);
+            crate::summary::collect_embedded_array_aliases(
+                value,
+                &st.array_slice_aliases,
+                &mut embedded,
+            );
             for r in embedded {
                 if r != name {
                     st.record_array_slice_alias(&r, name);
@@ -243,7 +258,14 @@ impl<'a> Verifier<'a> {
                 self.bind_struct_value_ssa(f, st, name, sname, value, &val_info);
             }
             Type::Generic { name: sname, args } if self.structs.contains_key(sname) => {
-                self.bind_struct_value_ssa_generic(f, st, name, StructTy { name: sname, args }, value, &val_info);
+                self.bind_struct_value_ssa_generic(
+                    f,
+                    st,
+                    name,
+                    StructTy { name: sname, args },
+                    value,
+                    &val_info,
+                );
             }
             _ => self.bind_array_value(st, name, &eff_ty, &val_info),
         }
@@ -265,10 +287,17 @@ impl<'a> Verifier<'a> {
                         &goal,
                         Obligation {
                             code: "E_REFINEMENT_FAIL",
-                            msg: &format!("refinement `{}` for `{}` not proven", ref_expr.to_source(), name),
+                            msg: &format!(
+                                "refinement `{}` for `{}` not proven",
+                                ref_expr.to_source(),
+                                name
+                            ),
                             violated: Some(ref_expr.to_source()),
                             span,
-                            hint: &format!("strengthen preconditions or guard value assigned to `{}`", name),
+                            hint: &format!(
+                                "strengthen preconditions or guard value assigned to `{}`",
+                                name
+                            ),
                         },
                     );
                     st.path_conds.push(goal);
@@ -288,7 +317,10 @@ impl<'a> Verifier<'a> {
                                 f,
                                 "E_VIEW_MOVE",
                                 span,
-                                format!("cannot move `view` linear result '{}' into `own` binding '{}'", src_r, name),
+                                format!(
+                                    "cannot move `view` linear result '{}' into `own` binding '{}'",
+                                    src_r, name
+                                ),
                                 Some(format!("own {}", name)),
                                 format!("bind '{}' from an `own` {}", name, ename),
                             );
@@ -312,19 +344,29 @@ impl<'a> Verifier<'a> {
                             "linear resource leak: shadowing unconsumed `{}: {}@{}`",
                             name, old_r, old_s
                         ),
-                        Some(format!("linear resource {} consumed before shadowing", name)),
+                        Some(format!(
+                            "linear resource {} consumed before shadowing",
+                            name
+                        )),
                         format!("consume `{}` before rebinding `{}`", name, name),
                     );
                 }
                 st.linear_state.insert(
                     name.to_string(),
-                    (ename.clone(), eff_own, ResourceStatus::Live("Pending".to_string())),
+                    (
+                        ename.clone(),
+                        eff_own,
+                        ResourceStatus::Live("Pending".to_string()),
+                    ),
                 );
             }
         }
         if let Type::Resource { name: rname, state } = &eff_ty {
             let actual_state = match &value.kind {
-                ExprKind::NewResource { name: nr, state: ns } => {
+                ExprKind::NewResource {
+                    name: nr,
+                    state: ns,
+                } => {
                     if nr != rname || ns != state {
                         self.emit_fn_diag(
                             f,
@@ -357,7 +399,10 @@ impl<'a> Verifier<'a> {
                                 f,
                                 "E_VIEW_MOVE",
                                 span,
-                                format!("cannot move `view` resource '{}' into `own` binding '{}'", src_r, name),
+                                format!(
+                                    "cannot move `view` resource '{}' into `own` binding '{}'",
+                                    src_r, name
+                                ),
                                 Some(format!("own {}", name)),
                                 format!("bind '{}' as `view` or pass an `own` resource", name),
                             );
@@ -396,7 +441,10 @@ impl<'a> Verifier<'a> {
                         "linear resource leak: shadowing unconsumed `{}: {}@{}`",
                         name, old_r, old_s
                     ),
-                    Some(format!("linear resource {} consumed before shadowing", name)),
+                    Some(format!(
+                        "linear resource {} consumed before shadowing",
+                        name
+                    )),
                     format!("consume `{}` before rebinding `{}`", name, name),
                 );
             }
@@ -416,7 +464,10 @@ impl<'a> Verifier<'a> {
                         "linear resource leak: shadowing unconsumed `{}: {}@{}`",
                         name, old_r, old_s
                     ),
-                    Some(format!("linear resource {} consumed before shadowing", name)),
+                    Some(format!(
+                        "linear resource {} consumed before shadowing",
+                        name
+                    )),
                     format!("consume `{}` before rebinding `{}`", name, name),
                 );
                 st.linear_state.remove(name);
@@ -441,7 +492,8 @@ impl<'a> Verifier<'a> {
             refinement,
             scrutinee,
             arms,
-        } = &stmt.kind else {
+        } = &stmt.kind
+        else {
             return false;
         };
         let resolved_ty = self.resolve_type(ty, &f.name, &f.crate_name, &stmt.span);
@@ -451,7 +503,8 @@ impl<'a> Verifier<'a> {
         let scr_is_view = scr_info.is_view;
         let scr_buf_origins = scr_info.buf_origins;
         let scr_is_freed_slice = scr_info.is_freed_slice;
-        let scr_is_linear_enum = matches!(&scr_info.ty, Some(Type::Enum(en)) if is_builtin_os_result_enum(en));
+        let scr_is_linear_enum =
+            matches!(&scr_info.ty, Some(Type::Enum(en)) if is_builtin_os_result_enum(en));
         if scr_is_linear_enum {
             if let ExprKind::Var(vname) = &scrutinee.kind {
                 if let Some((rname, own, status)) = st.linear_state.get(vname).cloned() {
@@ -460,7 +513,10 @@ impl<'a> Verifier<'a> {
                             f,
                             "E_VIEW_MOVE",
                             &scrutinee.span,
-                            format!("cannot match-consume borrowed `view` linear result '{}'", vname),
+                            format!(
+                                "cannot match-consume borrowed `view` linear result '{}'",
+                                vname
+                            ),
                             Some(format!("own {}", rname)),
                             format!("match an `own {}` value", rname),
                         );
@@ -493,10 +549,15 @@ impl<'a> Verifier<'a> {
                     }
                     _ => (None, Vec::new()),
                 },
-                ExprKind::EnumVariant { enum_name, type_args, .. } => {
-                    (Some(enum_name.clone()), type_args.clone())
-                }
-                ExprKind::Call { .. } => match self.resolve_call_sig(f, scrutinee).map(|s| s.ret_ty.clone()) {
+                ExprKind::EnumVariant {
+                    enum_name,
+                    type_args,
+                    ..
+                } => (Some(enum_name.clone()), type_args.clone()),
+                ExprKind::Call { .. } => match self
+                    .resolve_call_sig(f, scrutinee)
+                    .map(|s| s.ret_ty.clone())
+                {
                     Some(Type::Enum(en)) => (Some(en), Vec::new()),
                     Some(Type::Generic { name: en, args }) if self.enums.contains_key(&en) => {
                         (Some(en), args)
@@ -510,6 +571,7 @@ impl<'a> Verifier<'a> {
         let mut seen_true = false;
         let mut seen_false = false;
         let mut all_diverge = !arms.is_empty();
+        let mut narrowed = false;
         let mut has_wildcard = false;
         let mut neg_pats: Vec<Formula> = Vec::new();
         let mut surviving_arms: Vec<VerifyState> = Vec::new();
@@ -521,19 +583,41 @@ impl<'a> Verifier<'a> {
 
         for arm in arms {
             let mut arm_st = st.clone();
-            arm_st.path_conds.extend(neg_pats.clone());
+            for neg in &neg_pats {
+                arm_st.assume_guard(neg.clone());
+            }
             if let Some(ref pat) = arm.pattern {
                 self.check_pattern(f, match_ty.as_ref(), pat);
-                if let ExprKind::EnumVariant { enum_name, variant, .. } = &pat.kind {
-                    if let Some(vdecl) = self.enums.get(enum_name).and_then(|m| m.get(variant)).cloned() {
+                if let ExprKind::EnumVariant {
+                    enum_name, variant, ..
+                } = &pat.kind
+                {
+                    if let Some(vdecl) = self
+                        .enums
+                        .get(enum_name)
+                        .and_then(|m| m.get(variant))
+                        .cloned()
+                    {
                         if scr_enum_name.as_deref() == Some(enum_name.as_str()) {
                             covered_variants.insert(variant.clone());
                         }
                         if let Some(ref bname) = arm.binding {
                             if let Some(ref raw_pty) = vdecl.payload {
-                                let sub_pty = self.subst_enum_payload(&f.crate_name, enum_name, &scr_enum_args, raw_pty);
-                                let pty = self.resolve_type(&sub_pty, &f.name, &f.crate_name, &pat.span);
-                                let pty = self.backend_type(&f.crate_name, Some(&pty), self.view.payload_ty(arm)).unwrap_or(pty);
+                                let sub_pty = self.subst_enum_payload(
+                                    &f.crate_name,
+                                    enum_name,
+                                    &scr_enum_args,
+                                    raw_pty,
+                                );
+                                let pty =
+                                    self.resolve_type(&sub_pty, &f.name, &f.crate_name, &pat.span);
+                                let pty = self
+                                    .backend_type(
+                                        &f.crate_name,
+                                        Some(&pty),
+                                        self.view.payload_ty(arm),
+                                    )
+                                    .unwrap_or(pty);
                                 self.bind_match_payload(
                                     &mut arm_st,
                                     bname,
@@ -545,7 +629,7 @@ impl<'a> Verifier<'a> {
                                         is_stack_slice: scr_info.is_stack_slice,
                                         value: scr_info.lin.as_ref(),
                                     },
-                            );
+                                );
                             } else {
                                 self.emit_fn_diag(
                                     f,
@@ -563,8 +647,14 @@ impl<'a> Verifier<'a> {
                                 );
                             }
                         } else if let Some(ref raw_pty) = vdecl.payload {
-                            let sub_pty = self.subst_enum_payload(&f.crate_name, enum_name, &scr_enum_args, raw_pty);
-                            let pty = self.resolve_type(&sub_pty, &f.name, &f.crate_name, &pat.span);
+                            let sub_pty = self.subst_enum_payload(
+                                &f.crate_name,
+                                enum_name,
+                                &scr_enum_args,
+                                raw_pty,
+                            );
+                            let pty =
+                                self.resolve_type(&sub_pty, &f.name, &f.crate_name, &pat.span);
                             if pty.is_linear() {
                                 self.emit_fn_diag(
                                     f,
@@ -586,7 +676,10 @@ impl<'a> Verifier<'a> {
                             f,
                             "E_UNKNOWN_VARIANT",
                             &pat.span,
-                            format!("unknown enum variant `{}::{}` in match pattern", enum_name, variant),
+                            format!(
+                                "unknown enum variant `{}::{}` in match pattern",
+                                enum_name, variant
+                            ),
                             None,
                             format!("check declared variants of enum `{}`", enum_name),
                         );
@@ -617,19 +710,21 @@ impl<'a> Verifier<'a> {
                             .or_else(|| scr_lin.as_ref().map(|sl| st.bool_meaning(sl)));
                         if let Some((yes, no)) = bool_mean {
                             if matches!(pat.kind, ExprKind::Bool(true)) {
-                                arm_st.path_conds.push(yes);
+                                arm_st.assume_guard(yes);
                                 neg_pats.push(no);
                             } else {
-                                arm_st.path_conds.push(no);
+                                arm_st.assume_guard(no);
                                 neg_pats.push(yes);
                             }
                         } else {
                             self.unmodeled_assumption = true;
                         }
                     }
-                } else if let (Some(ref sl), Some(pl)) = (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new())) {
+                } else if let (Some(ref sl), Some(pl)) =
+                    (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new()))
+                {
                     let eq_f = Formula::eq(sl.clone(), pl);
-                    arm_st.path_conds.push(eq_f.clone());
+                    arm_st.assume_guard(eq_f.clone());
                     neg_pats.push(Formula::negation(eq_f));
                 } else {
                     self.unmodeled_assumption = true;
@@ -648,6 +743,7 @@ impl<'a> Verifier<'a> {
                 }
             }
 
+            let guard_count = arm_st.witness_guards.len();
             let arm_diverged = if arm.body.is_empty() {
                 self.emit_fn_diag(
                     f,
@@ -711,11 +807,13 @@ impl<'a> Verifier<'a> {
             };
 
             st.proven_obligations += arm_st.proven_obligations - st.proven_obligations;
-            st.eliminated_bounds_checks += arm_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
+            st.eliminated_bounds_checks +=
+                arm_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
             st.eliminated_div_checks += arm_st.eliminated_div_checks - st.eliminated_div_checks;
             st.ssa_counter = st.ssa_counter.max(arm_st.ssa_counter);
             new_breaks.extend(arm_st.break_states.iter().skip(pre_breaks).cloned());
 
+            narrowed |= arm_diverged || arm_st.witness_guards.len() > guard_count;
             if !arm_diverged {
                 self.check_scoped_leaks(f, &arm_st, &scoped_exempt, &stmt.span);
                 if let Some(ref bname) = arm.binding {
@@ -745,12 +843,33 @@ impl<'a> Verifier<'a> {
         }
 
         let final_ty = inferred_ty.unwrap_or(resolved_ty);
-        let join = LetMatchJoin { name, ownership: *ownership, final_ty, surviving_arms, scoped_exempt, pre_path_len };
+        let join = LetMatchJoin {
+            name,
+            ownership: *ownership,
+            final_ty,
+            surviving_arms,
+            scoped_exempt,
+            pre_path_len,
+            narrowed,
+        };
         self.join_let_match_arms(f, stmt, st, join)
     }
 
-    fn check_let_match_exhaustive(&mut self, f: &FnDecl, stmt: &Stmt, name: &str, coverage: LetMatchCoverage<'_>) -> bool {
-        let LetMatchCoverage { scr_enum_name, match_ty, covered_variants, has_wildcard, seen_true, seen_false } = coverage;
+    fn check_let_match_exhaustive(
+        &mut self,
+        f: &FnDecl,
+        stmt: &Stmt,
+        name: &str,
+        coverage: LetMatchCoverage<'_>,
+    ) -> bool {
+        let LetMatchCoverage {
+            scr_enum_name,
+            match_ty,
+            covered_variants,
+            has_wildcard,
+            seen_true,
+            seen_false,
+        } = coverage;
         // Exhaustiveness check: enum matches must cover all variants or have `_`;
         // non-enum `let ... = match` must have `_` so `name` is always initialized!
         let mut is_exhaustive = has_wildcard;
@@ -799,8 +918,22 @@ impl<'a> Verifier<'a> {
         is_exhaustive
     }
 
-    fn join_let_match_arms(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState, join: LetMatchJoin<'_>) -> bool {
-        let LetMatchJoin { name, ownership, final_ty, surviving_arms, scoped_exempt, pre_path_len } = join;
+    fn join_let_match_arms(
+        &mut self,
+        f: &FnDecl,
+        stmt: &Stmt,
+        st: &mut VerifyState,
+        join: LetMatchJoin<'_>,
+    ) -> bool {
+        let LetMatchJoin {
+            name,
+            ownership,
+            final_ty,
+            surviving_arms,
+            scoped_exempt,
+            pre_path_len,
+            narrowed,
+        } = join;
         let final_own = if surviving_arms
             .iter()
             .any(|a| a.var_ownership.get(name) == Some(&Ownership::View))
@@ -851,7 +984,8 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 st.view_fields.extend(arm_st.view_fields.iter().cloned());
-                st.slice_len_keys.extend(arm_st.slice_len_keys.iter().cloned());
+                st.slice_len_keys
+                    .extend(arm_st.slice_len_keys.iter().cloned());
             }
 
             // Merge buf_caps, freed_bufs, slice_buf_origin, freed_slices across arms
@@ -867,14 +1001,16 @@ impl<'a> Verifier<'a> {
                     let root = k.split('.').next().unwrap_or(k);
                     if k == name
                         || k.starts_with(&name_dot)
-                        || (st.ssa_map.get(k) != Some(v) && st.var_types.contains_key(root) && !st.stale_element(k))
+                        || (st.ssa_map.get(k) != Some(v)
+                            && st.var_types.contains_key(root)
+                            && !st.stale_element(k))
                     {
                         to_merge.insert(k.clone());
                     }
                 }
             }
 
-            let guards = arm_guards(&surviving_arms, pre_path_len);
+            let guards = arm_guards(st, &surviving_arms, pre_path_len, narrowed);
             let mut merged_pairs: Vec<(String, String)> = Vec::with_capacity(to_merge.len());
             for var in to_merge {
                 let merged = st.fresh(&var);
@@ -885,16 +1021,15 @@ impl<'a> Verifier<'a> {
                 merged_pairs.push((var, merged));
             }
 
-            if surviving_arms.len() <= 8 && !merged_pairs.is_empty() {
+            let joined = surviving_arms.len() <= 8 && (narrowed || !merged_pairs.is_empty());
+            self.unmodeled_assumption |= !joined && (narrowed || !merged_pairs.is_empty());
+            if joined {
                 let mut disj = Vec::new();
                 for arm_st in &surviving_arms {
                     let mut branch = Vec::new();
                     for (var, merged) in &merged_pairs {
                         let a_ssa = arm_st.current_ssa(var);
-                        branch.push(Formula::eq(
-                            LinExpr::var(merged),
-                            LinExpr::var(&a_ssa),
-                        ));
+                        branch.push(Formula::eq(LinExpr::var(merged), LinExpr::var(&a_ssa)));
                     }
                     branch.extend(arm_st.path_conds.iter().skip(pre_path_len).cloned());
                     disj.push(Formula::And(branch));

@@ -12,7 +12,12 @@ pub(super) fn extract_line_col(msg: &str) -> Option<(usize, usize)> {
     Some((line, col))
 }
 
-pub(super) fn syntax_error(raw: &str, is_lexer: bool, crate_name: &str, file_path: &str) -> PkgError {
+pub(super) fn syntax_error(
+    raw: &str,
+    is_lexer: bool,
+    crate_name: &str,
+    file_path: &str,
+) -> PkgError {
     let message = if is_lexer {
         format!("lexer error: {}", raw)
     } else {

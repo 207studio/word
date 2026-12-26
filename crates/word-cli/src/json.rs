@@ -210,7 +210,9 @@ pub fn emit_error(
             if let (Some(l), Some(c)) = (line, col) {
                 prefix.push_str(&format!(":{}:{}", l, c));
                 if code == "E_PARSE" {
-                    message = message.strip_prefix(&format!("line {l}:{c}: ")).unwrap_or(message);
+                    message = message
+                        .strip_prefix(&format!("line {l}:{c}: "))
+                        .unwrap_or(message);
                 }
             } else if let Some(l) = line {
                 prefix.push_str(&format!(":{}", l));
@@ -267,7 +269,11 @@ pub fn emit_human_diag(d: &Diagnostic) {
     }
     if let Some(ref ce) = d.counterexample {
         let parts: Vec<String> = ce.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
-        eprintln!("    witness  : {{ {} }}", parts.join(", "));
+        if d.cause == word_verify::DiagCause::ContractCounterexample {
+            eprintln!("    contract_counterexample = {{ {} }}", parts.join(", "));
+        } else {
+            eprintln!("    witness  : {{ {} }}", parts.join(", "));
+        }
     }
     let hint = d.hint();
     if !hint.is_empty() {
@@ -369,7 +375,9 @@ pub fn contract_projection_json(program: &ast::Program) -> String {
                 .variants
                 .iter()
                 .map(|v| match &v.payload {
-                    Some(ty) => json_str(&format!("{}({})={}", v.name, ty.display(), v.discriminant)),
+                    Some(ty) => {
+                        json_str(&format!("{}({})={}", v.name, ty.display(), v.discriminant))
+                    }
                     None => json_str(&format!("{}={}", v.name, v.discriminant)),
                 })
                 .collect();
@@ -399,18 +407,17 @@ pub fn contract_projection_json(program: &ast::Program) -> String {
     for f in &program.functions {
         let ch = contract_hash(f);
         let callees = collect_fn_callees(f);
-        let callees_j: Vec<String> = callees.iter().map(|c| json_str(c)).collect();
+        let callees_j: Vec<String> = callees
+            .iter()
+            .map(|c| json_str(crate::contract_name(f, c)))
+            .collect();
         let params: Vec<String> = f.params.iter().map(param_json).collect();
         let reqs: Vec<String> = f
             .requires
             .iter()
             .map(|r| json_str(&r.to_source()))
             .collect();
-        let enss: Vec<String> = f
-            .ensures
-            .iter()
-            .map(|e| json_str(&e.to_source()))
-            .collect();
+        let enss: Vec<String> = f.ensures.iter().map(|e| json_str(&e.to_source())).collect();
         let ret_ref = f
             .ret_refinement
             .as_ref()
@@ -419,7 +426,7 @@ pub fn contract_projection_json(program: &ast::Program) -> String {
         let effs: Vec<String> = f.effects.iter().map(|e| json_str(e)).collect();
         fns_json.push(format!(
             "{{\"name\": {}, \"pub\": {}, \"contract_hash\": {}, \"params\": [{}], \"ret\": {}, \"ret_refinement\": {}, \"eff\": [{}], \"req\": [{}], \"ens\": [{}], \"callees\": [{}], \"type_params\": {}, \"extern_c\": {}}}",
-            json_str(&f.name),
+            json_str(crate::contract_name(f, &f.name)),
             f.is_pub,
             json_str(&ch),
             params.join(", "),
@@ -471,4 +478,3 @@ mod tests {
         assert!(wants_agent_format(&a3, false));
     }
 }
-

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use word_ast::ast::*;
 
-use super::{SurfaceResolver, bind_ty, elem_ty, known_ty};
+use super::{bind_ty, elem_ty, known_ty, SurfaceResolver};
 
 impl SurfaceResolver {
     pub(super) fn resolve_stmts(
@@ -59,12 +59,23 @@ impl SurfaceResolver {
             } => {
                 self.resolve_expr(scrutinee, None, ret_ty, env, bounds, crate_name)?;
                 let scr_ty = self.infer_expr_ty(scrutinee, env);
-                let expected_arm = if *ty == Type::Infer { None } else { Some(ty.clone()) };
+                let expected_arm = if *ty == Type::Infer {
+                    None
+                } else {
+                    Some(ty.clone())
+                };
                 let mut inferred_arm_ty: Option<Type> = None;
                 for arm in arms {
                     let mut arm_env = env.clone();
                     if let Some(ref mut pat) = arm.pattern {
-                        self.resolve_expr(pat, scr_ty.as_ref(), ret_ty, &arm_env, bounds, crate_name)?;
+                        self.resolve_expr(
+                            pat,
+                            scr_ty.as_ref(),
+                            ret_ty,
+                            &arm_env,
+                            bounds,
+                            crate_name,
+                        )?;
                     }
                     self.bind_arm(&mut arm_env, arm, scr_ty.as_ref());
                     self.resolve_match_arm_body(
@@ -133,7 +144,14 @@ impl SurfaceResolver {
                 for arm in arms {
                     let mut arm_env = env.clone();
                     if let Some(ref mut pat) = arm.pattern {
-                        self.resolve_expr(pat, scr_ty.as_ref(), ret_ty, &arm_env, bounds, crate_name)?;
+                        self.resolve_expr(
+                            pat,
+                            scr_ty.as_ref(),
+                            ret_ty,
+                            &arm_env,
+                            bounds,
+                            crate_name,
+                        )?;
                     }
                     self.bind_arm(&mut arm_env, arm, scr_ty.as_ref());
                     self.resolve_stmts(&mut arm.body, &mut arm_env, bounds, ret_ty, crate_name)?;

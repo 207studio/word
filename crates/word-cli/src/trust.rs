@@ -27,7 +27,13 @@ impl Trust {
         let declared = (program.functions.iter().flat_map(|f| &f.effects))
             .chain(program.drops.iter().flat_map(|d| &d.effects))
             .chain(program.extern_fns.iter().flat_map(|e| &e.effects))
-            .chain(program.ifaces.iter().flat_map(|i| &i.methods).flat_map(|m| &m.effects));
+            .chain(
+                program
+                    .ifaces
+                    .iter()
+                    .flat_map(|i| &i.methods)
+                    .flat_map(|m| &m.effects),
+            );
         let mut trust = Trust {
             ffi: !program.extern_fns.is_empty(),
             rt_trap: calls_trap(program),
@@ -101,7 +107,10 @@ impl Trust {
     }
 
     pub fn json_field(&self) -> String {
-        format!("\"trust_assumptions\": {}", json_str_array(self.assumptions().into_iter()))
+        format!(
+            "\"trust_assumptions\": {}",
+            json_str_array(self.assumptions().into_iter())
+        )
     }
 }
 
@@ -142,19 +151,31 @@ fn arms_trap(arms: &[MatchArm]) -> bool {
 
 fn stmts_trap(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
-        StmtKind::Let { refinement, value, .. } => {
-            refinement.as_ref().is_some_and(expr_traps) || expr_traps(value)
-        }
-        StmtKind::LetMatch { refinement, scrutinee, arms, .. } => {
+        StmtKind::Let {
+            refinement, value, ..
+        } => refinement.as_ref().is_some_and(expr_traps) || expr_traps(value),
+        StmtKind::LetMatch {
+            refinement,
+            scrutinee,
+            arms,
+            ..
+        } => {
             refinement.as_ref().is_some_and(expr_traps) || expr_traps(scrutinee) || arms_trap(arms)
         }
         StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => expr_traps(value),
         StmtKind::IndexAssign { index, value, .. } => expr_traps(index) || expr_traps(value),
-        StmtKind::If { cond, then_body, else_body } => {
-            expr_traps(cond) || stmts_trap(then_body) || stmts_trap(else_body)
-        }
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } => expr_traps(cond) || stmts_trap(then_body) || stmts_trap(else_body),
         StmtKind::Match { scrutinee, arms } => expr_traps(scrutinee) || arms_trap(arms),
-        StmtKind::While { cond, invariants, decreases, body } => {
+        StmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            body,
+        } => {
             expr_traps(cond)
                 || invariants.iter().any(expr_traps)
                 || decreases.as_ref().is_some_and(expr_traps)
@@ -185,9 +206,11 @@ fn expr_traps(expr: &Expr) -> bool {
         ExprKind::MethodCall { receiver, args, .. } => {
             expr_traps(receiver) || args.iter().any(expr_traps)
         }
-        ExprKind::IfExpr { cond, then_body, else_body } => {
-            expr_traps(cond) || stmts_trap(then_body) || stmts_trap(else_body)
-        }
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => expr_traps(cond) || stmts_trap(then_body) || stmts_trap(else_body),
         ExprKind::MatchExpr { scrutinee, arms } => expr_traps(scrutinee) || arms_trap(arms),
         ExprKind::ArrayLit(elems) => elems.iter().any(expr_traps),
         ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_traps(e)),
@@ -243,8 +266,14 @@ mod tests {
 
     #[test]
     fn effects_come_from_bodies_and_drops_as_well_as_declarations() {
-        assert_eq!(names("fn f(p: i64) -> i64 { ret mem.load_i64(p); }"), ["raw_mem"]);
-        assert_eq!(names("struct B { n: i64 } drop B(self) eff { diverge } {}"), ["diverge"]);
+        assert_eq!(
+            names("fn f(p: i64) -> i64 { ret mem.load_i64(p); }"),
+            ["raw_mem"]
+        );
+        assert_eq!(
+            names("struct B { n: i64 } drop B(self) eff { diverge } {}"),
+            ["diverge"]
+        );
         assert!(names("fn f() eff { mem, io } {}").is_empty());
     }
 
@@ -278,7 +307,10 @@ mod tests {
             let source = format!("fn f(x: i64) -> i64 {{ {body} }}");
             assert_eq!(names(&source), ["rt.trap"], "{body}");
         }
-        assert_eq!(names("struct B { n: i64 } drop B(self) { rt.trap(); }"), ["rt.trap"]);
+        assert_eq!(
+            names("struct B { n: i64 } drop B(self) { rt.trap(); }"),
+            ["rt.trap"]
+        );
         assert!(names("fn f() eff { io } { io.println(\"rt.trap\"); }").is_empty());
     }
 }

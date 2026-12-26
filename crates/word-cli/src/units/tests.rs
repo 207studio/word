@@ -11,10 +11,16 @@ fn test_extract_all_decls_skips_line_and_block_comments_after_eff() {
   ret x
 }
 "#;
-    let decl = declarations(src).remove("fn:logged").expect("fn:logged extracted");
+    let decl = declarations(src)
+        .remove("fn:logged")
+        .expect("fn:logged extracted");
     assert!(decl.contains("io.println(x)"), "truncated decl: {}", decl);
     assert!(decl.contains("ret x"), "truncated decl: {}", decl);
-    assert!(decl.ends_with('}'), "decl must include closing brace: {}", decl);
+    assert!(
+        decl.ends_with('}'),
+        "decl must include closing brace: {}",
+        decl
+    );
 }
 
 #[test]
@@ -23,7 +29,11 @@ fn test_header_deletion_exact_line_match() {
     let a = "use math_extra::foo\n\npub fn f() -> i64 {\n  ret 2\n}\n";
     let b = "use math_extra::foo\nuse math::bar\n\npub fn f() -> i64 {\n  ret 1\n}\n\npub fn g() -> i64 {\n  ret 3\n}\n";
     let res = three_way_merge_word_source(base, a, b);
-    assert!(res.conflicts.is_empty(), "unexpected conflicts: {:?}", res.conflicts);
+    assert!(
+        res.conflicts.is_empty(),
+        "unexpected conflicts: {:?}",
+        res.conflicts
+    );
     assert_eq!(
         res.merged,
         "use math_extra::foo\n\npub fn f() -> i64 {\n  ret 2\n}\n\npub fn g() -> i64 {\n  ret 3\n}\n"
@@ -53,7 +63,10 @@ struct Random(u64);
 
 impl Random {
     fn below(&mut self, bound: u64) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.0 >> 33) % bound
     }
 
@@ -74,16 +87,31 @@ fn render(blocks: &[Block]) -> String {
     let text = |block: &Block| match block {
         Block::Note(text) => format!("// {}\n", text),
         Block::Function(name, value, documented) => {
-            let lead = if *documented { format!("// about {}\n", name) } else { String::new() };
+            let lead = if *documented {
+                format!("// about {}\n", name)
+            } else {
+                String::new()
+            };
             format!("{}fn {}() -> i64 {{ ret {}; }}\n", lead, name, value)
         }
         Block::Extern(names, documented) => {
-            let lead = if *documented { format!("// about {}\n", names[0]) } else { String::new() };
-            let body: String = names.iter().map(|n| format!("    fn {}(x: i64) -> i64 eff {{ io }};\n", n)).collect();
+            let lead = if *documented {
+                format!("// about {}\n", names[0])
+            } else {
+                String::new()
+            };
+            let body: String = names
+                .iter()
+                .map(|n| format!("    fn {}(x: i64) -> i64 eff {{ io }};\n", n))
+                .collect();
             format!("{}extern \"C\" {{\n{}}}\n", lead, body)
         }
         Block::Impl(methods, documented) => {
-            let lead = if *documented { format!("// about {}\n", methods[0].0) } else { String::new() };
+            let lead = if *documented {
+                format!("// about {}\n", methods[0].0)
+            } else {
+                String::new()
+            };
             let body: String = methods
                 .iter()
                 .map(|(n, v)| format!("    fn {}(view self) -> i64 {{ ret {}; }}\n", n, v))
@@ -102,12 +130,23 @@ fn fresh_block(random: &mut Random, next: &mut usize) -> Block {
     match random.below(4) {
         0 => Block::Note(name("note ")),
         1 => Block::Function(name("f"), 1, random.one_in(2)),
-        2 => Block::Extern((0..1 + random.below(3)).map(|_| name("e")).collect(), random.one_in(2)),
-        _ => Block::Impl((0..1 + random.below(3)).map(|_| (name("m"), 1)).collect(), random.one_in(2)),
+        2 => Block::Extern(
+            (0..1 + random.below(3)).map(|_| name("e")).collect(),
+            random.one_in(2),
+        ),
+        _ => Block::Impl(
+            (0..1 + random.below(3)).map(|_| (name("m"), 1)).collect(),
+            random.one_in(2),
+        ),
     }
 }
 
-fn edited(random: &mut Random, next: &mut usize, base: &[Block], mine: impl Fn(usize) -> bool) -> Vec<Vec<Block>> {
+fn edited(
+    random: &mut Random,
+    next: &mut usize,
+    base: &[Block],
+    mine: impl Fn(usize) -> bool,
+) -> Vec<Vec<Block>> {
     let mut out: Vec<Vec<Block>> = Vec::new();
     for (index, block) in base.iter().enumerate() {
         let mut here = Vec::new();
@@ -137,8 +176,11 @@ fn edited(random: &mut Random, next: &mut usize, base: &[Block], mine: impl Fn(u
 }
 
 fn sorted_lines(blocks: &[Block]) -> Vec<String> {
-    let mut lines: Vec<String> =
-        render(blocks).lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+    let mut lines: Vec<String> = render(blocks)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
     lines.sort();
     lines
 }
@@ -148,30 +190,56 @@ fn edits_of_different_blocks_always_merge_to_exactly_both_edits() {
     for seed in 0..500 {
         let mut random = Random(seed);
         let mut next = 0;
-        let base: Vec<Block> = (0..1 + random.below(7)).map(|_| fresh_block(&mut random, &mut next)).collect();
+        let base: Vec<Block> = (0..1 + random.below(7))
+            .map(|_| fresh_block(&mut random, &mut next))
+            .collect();
         let a = edited(&mut random, &mut next, &base, |i| i % 2 == 0);
         let b = edited(&mut random, &mut next, &base, |i| i % 2 == 1);
         let mut expected: Vec<Block> = Vec::new();
         for (index, block) in base.iter().enumerate() {
             let owner = if index % 2 == 0 { &a[index] } else { &b[index] };
             for side in [&a[index], &b[index]] {
-                expected.extend(side.iter().filter(|x| *x != block && !owner.contains(x)).cloned());
+                expected.extend(
+                    side.iter()
+                        .filter(|x| *x != block && !owner.contains(x))
+                        .cloned(),
+                );
             }
             expected.extend(owner.iter().cloned());
         }
         let (base, a, b) = (render(&base), render(&a.concat()), render(&b.concat()));
         let result = three_way_merge_word_source(&base, &a, &b);
-        let shown = format!("seed {}\n--- base\n{}--- a\n{}--- b\n{}--- merged\n{}", seed, base, a, b, result.merged);
-        assert!(result.conflicts.is_empty(), "{:?} {}", result.conflicts, shown);
-        let mut lines: Vec<String> =
-            result.merged.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+        let shown = format!(
+            "seed {}\n--- base\n{}--- a\n{}--- b\n{}--- merged\n{}",
+            seed, base, a, b, result.merged
+        );
+        assert!(
+            result.conflicts.is_empty(),
+            "{:?} {}",
+            result.conflicts,
+            shown
+        );
+        let mut lines: Vec<String> = result
+            .merged
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
         let merged: Vec<&str> = result.merged.lines().collect();
         lines.sort();
         assert_eq!(lines, sorted_lines(&expected), "{}", shown);
         for pair in merged.windows(2) {
-            assert!(!pair[0].starts_with("// note") || pair[1].is_empty(), "{}", shown);
+            assert!(
+                !pair[0].starts_with("// note") || pair[1].is_empty(),
+                "{}",
+                shown
+            );
             if let Some(name) = pair[0].strip_prefix("// about ") {
-                assert!(pair[1].contains(name) || pair[1].ends_with('{'), "{}", shown);
+                assert!(
+                    pair[1].contains(name) || pair[1].ends_with('{'),
+                    "{}",
+                    shown
+                );
             }
         }
         for (side, text) in [("a", &a), ("b", &b)] {
@@ -181,7 +249,11 @@ fn edits_of_different_blocks_always_merge_to_exactly_both_edits() {
                 three_way_merge_word_source(&base, &base, text)
             };
             let sorted = |t: &str| {
-                let mut lines: Vec<String> = t.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+                let mut lines: Vec<String> = t
+                    .lines()
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect();
                 lines.sort();
                 lines
             };

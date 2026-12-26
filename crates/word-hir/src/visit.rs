@@ -73,7 +73,10 @@ fn expr_children<'a>(e: &'a HirExpr, out: &mut Vec<Node<'a>>) {
             block(then_body, out);
             block(else_body, out);
         }
-        HirExprKind::Match { scrutinee, arms: list } => {
+        HirExprKind::Match {
+            scrutinee,
+            arms: list,
+        } => {
             out.push(Node::Expr(scrutinee));
             arms(list, out);
         }
@@ -113,7 +116,10 @@ fn stmt_children<'a>(s: &'a HirStmt, out: &mut Vec<Node<'a>>) {
             block(then_body, out);
             block(else_body, out);
         }
-        HirStmtKind::Match { scrutinee, arms: list } => {
+        HirStmtKind::Match {
+            scrutinee,
+            arms: list,
+        } => {
             out.push(Node::Expr(scrutinee));
             arms(list, out);
         }

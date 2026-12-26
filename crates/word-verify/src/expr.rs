@@ -1,37 +1,69 @@
+use crate::confirm::Term;
+use crate::construct::VariantExpr;
 use crate::float_order::FloatValue;
 use crate::smt_bridge::Obligation;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use word_ast::ast::*;
-use word_smt::{Formula, LinExpr};
-use crate::confirm::Term;
 use crate::state::{single_var, ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{field_path, field_root};
 use crate::Verifier;
-use crate::construct::VariantExpr;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
 
-fn record_element(f: &FnDecl, st: &VerifyState, array: &Expr, index: Option<LinExpr>, len: LinExpr, loaded: &ExprInfo) {
-    let ExprKind::Var(base) = &array.kind else { return };
+fn record_element(
+    f: &FnDecl,
+    st: &VerifyState,
+    array: &Expr,
+    index: Option<LinExpr>,
+    len: LinExpr,
+    loaded: &ExprInfo,
+) {
+    let ExprKind::Var(base) = &array.kind else {
+        return;
+    };
     let unwritable = |p: &Param| match p.ty {
         Type::Array(..) | Type::NamedArray(..) => p.ownership != Ownership::Inout,
         Type::Slice(_) => p.ownership == Ownership::View,
         _ => false,
     };
-    let scalar = loaded.ty.as_ref().is_some_and(|t| t.is_integer() || matches!(t, Type::Bool | Type::Enum(_)));
-    if !scalar || st.current_ssa(base) != *base || !f.params.iter().any(|p| p.name == *base && unwritable(p)) {
+    let scalar = loaded
+        .ty
+        .as_ref()
+        .is_some_and(|t| t.is_integer() || matches!(t, Type::Bool | Type::Enum(_)));
+    if !scalar
+        || st.current_ssa(base) != *base
+        || !f.params.iter().any(|p| p.name == *base && unwritable(p))
+    {
         return;
     }
     if let (Some(index), Some(elem)) = (index, loaded.lin.as_ref().and_then(single_var)) {
-        st.define(elem, Term::Element { base: base.clone(), index, len });
+        st.define(
+            elem,
+            Term::Element {
+                base: base.clone(),
+                index,
+                len,
+            },
+        );
     }
 }
 
 impl<'a> Verifier<'a> {
-    pub(crate) fn verify_expr(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState) -> Option<LinExpr> {
+    pub(crate) fn verify_expr(
+        &mut self,
+        f: &FnDecl,
+        expr: &Expr,
+        st: &mut VerifyState,
+    ) -> Option<LinExpr> {
         self.verify_expr_info(f, expr, st).lin
     }
 
     /// Evaluates a boolean expression: (holds when it is true, holds when it is false).
-    pub(crate) fn eval_condition(&mut self, f: &FnDecl, cond: &Expr, st: &mut VerifyState) -> Option<(Formula, Formula)> {
+    pub(crate) fn eval_condition(
+        &mut self,
+        f: &FnDecl,
+        cond: &Expr,
+        st: &mut VerifyState,
+    ) -> Option<(Formula, Formula)> {
         let info = self.verify_expr_info(f, cond, st);
         self.require_bool(f, &info, cond);
         let meaning = match info.lin {
@@ -42,11 +74,18 @@ impl<'a> Verifier<'a> {
         meaning
     }
 
-    pub(crate) fn verify_expr_info(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState) -> ExprInfo {
+    pub(crate) fn verify_expr_info(
+        &mut self,
+        f: &FnDecl,
+        expr: &Expr,
+        st: &mut VerifyState,
+    ) -> ExprInfo {
         let mut info = self.verify_expr_kind(f, expr, st);
         if info.ty.as_ref().is_some_and(Type::is_float) {
             info.lin = None;
-            if info.float_value.is_none() && !matches!(expr.kind, ExprKind::BinOp(..) | ExprKind::UnOp(..)) {
+            if info.float_value.is_none()
+                && !matches!(expr.kind, ExprKind::BinOp(..) | ExprKind::UnOp(..))
+            {
                 info.float_value = self.float_value(expr, st, &HashMap::new());
             }
         }
@@ -59,7 +98,8 @@ impl<'a> Verifier<'a> {
             let meaning = value.map(|c| st.bool_meaning(&LinExpr::constant(c)));
             let lin = self.fresh_bool(st, meaning);
             if let Some(c) = value {
-                st.path_conds.push(Formula::eq(lin.clone(), LinExpr::constant(c)));
+                st.path_conds
+                    .push(Formula::eq(lin.clone(), LinExpr::constant(c)));
             }
             info.lin = Some(lin);
         }
@@ -71,7 +111,9 @@ impl<'a> Verifier<'a> {
             ExprKind::Float(_) => ExprInfo::with_ty(Type::F64),
             ExprKind::Cast(inner, to) => self.verify_cast(f, st, inner, to, expr),
             ExprKind::Int(n) => ExprInfo::with_lin(LinExpr::constant(*n as i128), Type::I64),
-            ExprKind::Bool(b) => ExprInfo::with_lin(LinExpr::constant(if *b { 1 } else { 0 }), Type::Bool),
+            ExprKind::Bool(b) => {
+                ExprInfo::with_lin(LinExpr::constant(if *b { 1 } else { 0 }), Type::Bool)
+            }
             ExprKind::Str(_) => ExprInfo {
                 is_view: true,
                 ..ExprInfo::none()
@@ -96,18 +138,44 @@ impl<'a> Verifier<'a> {
                     state: state.clone(),
                 })
             }
-            ExprKind::EnumVariant { enum_name, variant, payload, type_args } => self.enum_variant(f, expr, st, VariantExpr { enum_name, variant, payload: payload.as_deref(), type_args }),
-            ExprKind::StructLit { name: sname, fields, type_args } => self.struct_lit(f, expr, st, sname, fields, type_args),
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                type_args,
+            } => self.enum_variant(
+                f,
+                expr,
+                st,
+                VariantExpr {
+                    enum_name,
+                    variant,
+                    payload: payload.as_deref(),
+                    type_args,
+                },
+            ),
+            ExprKind::StructLit {
+                name: sname,
+                fields,
+                type_args,
+            } => self.struct_lit(f, expr, st, sname, fields, type_args),
             ExprKind::FieldAccess(base, field) => self.field_access(f, expr, st, base, field),
             ExprKind::Var(name) => self.var_read(f, expr, st, name),
             ExprKind::UnOp(UnOp::Neg, inner) => {
                 let info = self.verify_expr_info(f, inner, st);
                 if info.ty.as_ref().is_some_and(Type::is_float) {
                     let float_value = info.float_value.as_ref().and_then(FloatValue::negated);
-                    return ExprInfo { lin: None, float_value, ..info };
+                    return ExprInfo {
+                        lin: None,
+                        float_value,
+                        ..info
+                    };
                 }
                 self.require_numeric(f, &info, inner);
-                let ty = info.ty.filter(|t| t.is_integer() && *t != Type::U8).unwrap_or(Type::I64);
+                let ty = info
+                    .ty
+                    .filter(|t| t.is_integer() && *t != Type::U8)
+                    .unwrap_or(Type::I64);
                 let Some(inner_e) = info.lin else {
                     return ExprInfo::none();
                 };
@@ -124,13 +192,21 @@ impl<'a> Verifier<'a> {
                 let lin = self.fresh_bool(st, meaning);
                 ExprInfo::with_lin(lin, Type::Bool)
             }
-            ExprKind::BinOp(BinOp::And, _, _) | ExprKind::BinOp(BinOp::Or, _, _) => self.logical_chain(f, expr, st),
+            ExprKind::BinOp(BinOp::And, _, _) | ExprKind::BinOp(BinOp::Or, _, _) => {
+                self.logical_chain(f, expr, st)
+            }
             ExprKind::BinOp(op, l, r) => self.verify_binop_chain(f, st, *op, expr, l, r),
             ExprKind::ArrayLit(elems) => self.array_lit(f, st, elems, &expr.span),
             ExprKind::ArrayRepeat(val, n) => self.array_repeat(f, st, val, *n),
-            ExprKind::ArrayRepeatConst(val, const_name) => self.array_repeat_const(f, expr, st, val, const_name),
+            ExprKind::ArrayRepeatConst(val, const_name) => {
+                self.array_repeat_const(f, expr, st, val, const_name)
+            }
             ExprKind::Index(arr_expr, idx_expr) => self.index_read(f, expr, st, arr_expr, idx_expr),
-            ExprKind::Call { callee, args, type_args } => {
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
                 if callee != "slice.len" {
                     for base in args.iter().filter_map(field_path) {
                         st.terms.borrow_mut().disturb(&base);
@@ -164,7 +240,14 @@ impl<'a> Verifier<'a> {
     }
 
     #[inline(never)]
-    fn field_access(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState, base: &Expr, field: &str) -> ExprInfo {
+    fn field_access(
+        &mut self,
+        f: &FnDecl,
+        expr: &Expr,
+        st: &mut VerifyState,
+        base: &Expr,
+        field: &str,
+    ) -> ExprInfo {
         // Fast & exact path for variable/nested field chains: `s.len`, `a.b.c`, `pkt.buf.len`
         if let Some(full_path) = field_path(expr) {
             if let Some(root) = field_root(expr) {
@@ -173,7 +256,10 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_USE_AFTER_CONSUME",
                         &expr.span,
-                        format!("use-after-consume: resource '{}' was already consumed at line {}", root, line),
+                        format!(
+                            "use-after-consume: resource '{}' was already consumed at line {}",
+                            root, line
+                        ),
                         Some(format!("{} live", root)),
                         format!("do not reference '{}' after consuming/moving it", root),
                     );
@@ -215,8 +301,7 @@ impl<'a> Verifier<'a> {
                             &mut ro_struct_fields,
                         );
                     }
-                    let (buf_origins, is_freed_slice) =
-                        st.collect_struct_buf_origins(&full_path);
+                    let (buf_origins, is_freed_slice) = st.collect_struct_buf_origins(&full_path);
                     let stack_struct_fields = st.collect_struct_stack_fields(&full_path);
                     return ExprInfo {
                         lin: Some(LinExpr::var(st.current_ssa(&full_path))),
@@ -239,8 +324,7 @@ impl<'a> Verifier<'a> {
                             &mut ro_struct_fields,
                         );
                     }
-                    let (buf_origins, is_freed_slice) =
-                        st.collect_struct_buf_origins(&full_path);
+                    let (buf_origins, is_freed_slice) = st.collect_struct_buf_origins(&full_path);
                     let stack_struct_fields = st.collect_struct_stack_fields(&full_path);
                     return ExprInfo {
                         lin: Some(LinExpr::var(st.current_ssa(&full_path))),
@@ -253,7 +337,13 @@ impl<'a> Verifier<'a> {
                         ..ExprInfo::none()
                     };
                 }
-                Some(ty @ (Type::Enum(_) | Type::Generic { .. } | Type::Array(_, _) | Type::NamedArray(_, _) | Type::TypeParam(_))) => {
+                Some(
+                    ty @ (Type::Enum(_)
+                    | Type::Generic { .. }
+                    | Type::Array(_, _)
+                    | Type::NamedArray(_, _)
+                    | Type::TypeParam(_)),
+                ) => {
                     let buf_origins = st
                         .slice_buf_origin
                         .get(&full_path)
@@ -334,7 +424,10 @@ impl<'a> Verifier<'a> {
                     }
                     let sub_struct = match fty {
                         Type::Struct(sub) => Some((sub.as_str(), &[][..])),
-                        Type::Generic { name: sub, args: sub_args } if self.structs.contains_key(sub) => {
+                        Type::Generic {
+                            name: sub,
+                            args: sub_args,
+                        } if self.structs.contains_key(sub) => {
                             Some((sub.as_str(), sub_args.as_slice()))
                         }
                         _ => None,
@@ -403,7 +496,11 @@ impl<'a> Verifier<'a> {
                             lin: Some(LinExpr::var(fssa)),
                             ty: Some(fty.clone()),
                             is_view: field_is_view && carries_taint,
-                            buf_origins: if carries_taint { base_info.buf_origins } else { BTreeSet::new() },
+                            buf_origins: if carries_taint {
+                                base_info.buf_origins
+                            } else {
+                                BTreeSet::new()
+                            },
                             is_freed_slice: carries_taint && base_info.is_freed_slice,
                             is_stack_slice: field_is_stack && carries_taint,
                             ..ExprInfo::none()
@@ -415,7 +512,11 @@ impl<'a> Verifier<'a> {
                         lin: Some(LinExpr::var(tmp)),
                         ty: Some(fty.clone()),
                         is_view: field_is_view && carries_taint,
-                        buf_origins: if carries_taint { base_info.buf_origins } else { BTreeSet::new() },
+                        buf_origins: if carries_taint {
+                            base_info.buf_origins
+                        } else {
+                            BTreeSet::new()
+                        },
                         is_freed_slice: carries_taint && base_info.is_freed_slice,
                         is_stack_slice: field_is_stack && carries_taint,
                         ..ExprInfo::none()
@@ -436,7 +537,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_USE_AFTER_CONSUME",
                 &expr.span,
-                format!("use-after-consume: resource '{}' was already consumed at line {}", name, line),
+                format!(
+                    "use-after-consume: resource '{}' was already consumed at line {}",
+                    name, line
+                ),
                 Some(format!("{} live", name)),
                 format!("do not reference '{}' after consuming/moving it", name),
             );
@@ -445,11 +549,7 @@ impl<'a> Verifier<'a> {
             let is_view = st.var_ownership.get(name) == Some(&Ownership::View);
             if let Type::Slice(_) = vty {
                 let len_key = format!("{}.len", name);
-                let buf_origins = st
-                    .slice_buf_origin
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_default();
+                let buf_origins = st.slice_buf_origin.get(name).cloned().unwrap_or_default();
                 let is_freed_slice = st.is_slice_freed(name);
                 return ExprInfo {
                     lin: Some(LinExpr::var(st.current_ssa(name))),
@@ -485,7 +585,11 @@ impl<'a> Verifier<'a> {
                     ..ExprInfo::none()
                 };
             }
-            if let Type::Generic { name: ref sname, args: ref sargs } = vty {
+            if let Type::Generic {
+                name: ref sname,
+                args: ref sargs,
+            } = vty
+            {
                 if self.structs.contains_key(sname) {
                     let mut ro_struct_fields = st.collect_struct_ro_fields(name);
                     if is_view {
@@ -518,11 +622,7 @@ impl<'a> Verifier<'a> {
                     | Type::NamedArray(_, _)
                     | Type::TypeParam(_)
             ) {
-                let buf_origins = st
-                    .slice_buf_origin
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_default();
+                let buf_origins = st.slice_buf_origin.get(name).cloned().unwrap_or_default();
                 let is_freed_slice = st.is_slice_freed(name);
                 return ExprInfo {
                     lin: Some(LinExpr::var(st.current_ssa(name))),
@@ -547,7 +647,13 @@ impl<'a> Verifier<'a> {
             let cty = self.const_types.get(&slot).cloned().unwrap_or(Type::I64);
             let n = match cval {
                 ConstVal::Int(v) => v,
-                ConstVal::Bool(b) => if b { 1 } else { 0 },
+                ConstVal::Bool(b) => {
+                    if b {
+                        1
+                    } else {
+                        0
+                    }
+                }
                 ConstVal::Float(_) => return ExprInfo::with_ty(cty),
             };
             return ExprInfo::with_lin(LinExpr::constant(n), cty);
@@ -567,7 +673,7 @@ impl<'a> Verifier<'a> {
         for (is_and, step_span, r) in steps.into_iter().rev() {
             let mut rhs_st = st.clone();
             if let Some((yes, no)) = &left {
-                rhs_st.path_conds.push(if is_and { yes.clone() } else { no.clone() });
+                rhs_st.assume_guard(if is_and { yes.clone() } else { no.clone() });
             }
             let mark = rhs_st.path_conds.len();
             let right = self.eval_condition(f, r, &mut rhs_st);
@@ -620,7 +726,8 @@ impl<'a> Verifier<'a> {
                 }
             }
             st.proven_obligations += rhs_st.proven_obligations - st.proven_obligations;
-            st.eliminated_bounds_checks += rhs_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
+            st.eliminated_bounds_checks +=
+                rhs_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
             st.eliminated_div_checks += rhs_st.eliminated_div_checks - st.eliminated_div_checks;
         }
         let lin = self.fresh_bool(st, left);
@@ -628,7 +735,14 @@ impl<'a> Verifier<'a> {
     }
 
     #[inline(never)]
-    fn index_read(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState, arr_expr: &Expr, idx_expr: &Expr) -> ExprInfo {
+    fn index_read(
+        &mut self,
+        f: &FnDecl,
+        expr: &Expr,
+        st: &mut VerifyState,
+        arr_expr: &Expr,
+        idx_expr: &Expr,
+    ) -> ExprInfo {
         let arr_info = self.verify_expr_info(f, arr_expr, st);
         let idx_info = self.verify_expr_info(f, idx_expr, st);
         self.require_numeric(f, &idx_info, idx_expr);
@@ -647,10 +761,20 @@ impl<'a> Verifier<'a> {
                         &bounds_goal,
                         Obligation {
                             code: "E_BOUNDS_UNPROVEN",
-                            msg: &format!("array index `{}[{}]` out-of-bounds (len = {})", arr_expr.to_source(), idx_expr.to_source(), n),
+                            msg: &format!(
+                                "array index `{}[{}]` out-of-bounds (len = {})",
+                                arr_expr.to_source(),
+                                idx_expr.to_source(),
+                                n
+                            ),
                             violated: Some(format!("0 <= {} < {}", idx_expr.to_source(), n)),
                             span: &expr.span,
-                            hint: &format!("add `req {} >= 0 && {} < {}` or loop invariant", idx_expr.to_source(), idx_expr.to_source(), n),
+                            hint: &format!(
+                                "add `req {} >= 0 && {} < {}` or loop invariant",
+                                idx_expr.to_source(),
+                                idx_expr.to_source(),
+                                n
+                            ),
                         },
                     ) {
                         st.eliminated_bounds_checks += 1;
@@ -661,13 +785,19 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_BOUNDS_UNPROVEN",
                         &expr.span,
-                        format!("non-linear array index `{}` cannot be proven in [0, {})", idx_expr.to_source(), n),
+                        format!(
+                            "non-linear array index `{}` cannot be proven in [0, {})",
+                            idx_expr.to_source(),
+                            n
+                        ),
                         Some(format!("0 <= {} < {}", idx_expr.to_source(), n)),
                         "mask or guard index with a decidable linear bound".to_string(),
                     );
                 }
                 let tracked = match (&arr_expr.kind, &index) {
-                    (ExprKind::Var(name), Some(at)) if in_bounds && st.tracked(name).is_some() => Some((name, at)),
+                    (ExprKind::Var(name), Some(at)) if in_bounds && st.tracked(name).is_some() => {
+                        Some((name, at))
+                    }
                     _ => None,
                 };
                 if let Some(held) = tracked.and_then(|(name, at)| self.read_element(st, name, at)) {
@@ -677,7 +807,14 @@ impl<'a> Verifier<'a> {
                 if let (Some((name, _)), Some(lin)) = (tracked, &loaded.lin) {
                     self.bound_by_elements(st, name, lin);
                 }
-                record_element(f, st, arr_expr, index, LinExpr::constant(n as i128), &loaded);
+                record_element(
+                    f,
+                    st,
+                    arr_expr,
+                    index,
+                    LinExpr::constant(n as i128),
+                    &loaded,
+                );
                 loaded
             }
             Some(Type::Slice(elem_ty)) => {
@@ -691,7 +828,10 @@ impl<'a> Verifier<'a> {
                             arr_expr.to_source()
                         ),
                         Some(format!("backing buffer of `{}` live", arr_expr.to_source())),
-                        format!("do not index `{}` after freeing its backing buffer", arr_expr.to_source()),
+                        format!(
+                            "do not index `{}` after freeing its backing buffer",
+                            arr_expr.to_source()
+                        ),
                     );
                 }
                 let index = idx_info.lin.clone();
@@ -719,19 +859,36 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_SLICE_BOUNDS",
                         &expr.span,
-                        format!("non-linear slice index `{}` cannot be proven in [0, {}.len)", idx_expr.to_source(), arr_expr.to_source()),
-                        Some(format!("0 <= {} && {} < {}.len", idx_expr.to_source(), idx_expr.to_source(), arr_expr.to_source())),
-                        format!("guard index with `0 <= idx && idx < {}.len`", arr_expr.to_source()),
+                        format!(
+                            "non-linear slice index `{}` cannot be proven in [0, {}.len)",
+                            idx_expr.to_source(),
+                            arr_expr.to_source()
+                        ),
+                        Some(format!(
+                            "0 <= {} && {} < {}.len",
+                            idx_expr.to_source(),
+                            idx_expr.to_source(),
+                            arr_expr.to_source()
+                        )),
+                        format!(
+                            "guard index with `0 <= idx && idx < {}.len`",
+                            arr_expr.to_source()
+                        ),
                     );
                 }
                 let loaded = self.load_element_info(&arr_info, *elem_ty, st, "slice_elem");
-                if let (ExprKind::Var(_), Some(len)) = (&arr_expr.kind, arr_info.slice_len.clone()) {
+                if let (ExprKind::Var(_), Some(len)) = (&arr_expr.kind, arr_info.slice_len.clone())
+                {
                     record_element(f, st, arr_expr, index, len, &loaded);
                 }
                 loaded
             }
             _ => {
-                self.type_mismatch(f, &expr.span, format!("`{}` cannot be indexed", arr_expr.to_source()));
+                self.type_mismatch(
+                    f,
+                    &expr.span,
+                    format!("`{}` cannot be indexed", arr_expr.to_source()),
+                );
                 let elem = st.fresh("elem");
                 st.assume_i64_range(&elem);
                 ExprInfo::with_lin(LinExpr::var(elem), Type::I64)

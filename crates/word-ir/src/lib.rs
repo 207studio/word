@@ -14,8 +14,8 @@ pub use ir::{
 };
 pub use layout::{
     align_up_i32, build_enum_map, build_scalar_enum_map, eval_checked_const_i64,
-    eval_program_consts, flatten_field_access, ir_type_of, is_numeric_literal,
-    join_element_types, mem_width_of, validate_program_ast, ConstEnv, EnumLayout, StructLayout, TypeLayouts,
+    eval_program_consts, flatten_field_access, ir_type_of, is_numeric_literal, join_element_types,
+    mem_width_of, validate_program_ast, ConstEnv, EnumLayout, StructLayout, TypeLayouts,
 };
 pub use verify::verify_module;
 

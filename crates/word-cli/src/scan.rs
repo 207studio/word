@@ -57,11 +57,21 @@ fn starts(text: &str, tokens: &[Token]) -> Vec<usize> {
         .iter()
         .map(|token| {
             while (line, col) != (token.span.line, token.span.col) {
-                let Some((offset, c)) = chars.next() else { return text.len() };
+                let Some((offset, c)) = chars.next() else {
+                    return text.len();
+                };
                 at = offset + c.len_utf8();
-                (line, col) = if c == '\n' { (line + 1, 1) } else { (line, col + 1) };
+                (line, col) = if c == '\n' {
+                    (line + 1, 1)
+                } else {
+                    (line, col + 1)
+                };
             }
-            if token.kind == TokenKind::Eof { text.len() } else { at }
+            if token.kind == TokenKind::Eof {
+                text.len()
+            } else {
+                at
+            }
         })
         .collect()
 }
@@ -90,7 +100,11 @@ impl Scan {
             gap = start + len;
             spans.push(start..gap);
         }
-        Ok(Self { tokens, spans, comments })
+        Ok(Self {
+            tokens,
+            spans,
+            comments,
+        })
     }
 
     pub fn pieces(&self) -> Vec<Piece<'_>> {

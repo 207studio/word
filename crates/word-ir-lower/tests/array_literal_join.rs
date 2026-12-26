@@ -170,8 +170,10 @@ fn literal_only_arrays_are_i64_or_f64() {
         4
     );
     assert_eq!(
-        run("fn f(r: [f64; 3]) -> i64 { ret (r[0] + r[1] + r[2]) as i64; } \
-             fn main() -> i64 { let r = [1.5, 2.0, 3.5]; ret f(r); }"),
+        run(
+            "fn f(r: [f64; 3]) -> i64 { ret (r[0] + r[1] + r[2]) as i64; } \
+             fn main() -> i64 { let r = [1.5, 2.0, 3.5]; ret f(r); }"
+        ),
         7
     );
     for rows in ["[[1.5, 2.5], [x, 0.5]]", "[[x, 0.5], [1.5, 2.5]]"] {
@@ -195,7 +197,12 @@ fn repeat_forms_join_like_written_out_arrays() {
         ("[[1, x]; 3]", "[[i32; 2]; 3]", "r[2][1]", 7),
         ("[[0; 2], [x; 2]]", "[[i32; 2]; 2]", "r[1][1]", 7),
         ("[[x; 2], [3; 2]]", "[[i32; 2]; 2]", "r[1][1]", 3),
-        ("[[[1; 2], [2, x]]; 2]", "[[[i32; 2]; 2]; 2]", "r[1][1][1]", 7),
+        (
+            "[[[1; 2], [2, x]]; 2]",
+            "[[[i32; 2]; 2]; 2]",
+            "r[1][1][1]",
+            7,
+        ),
     ] {
         assert_eq!(
             run(&format!(
@@ -271,8 +278,10 @@ fn aggregate_elements_keep_their_own_type() {
         3
     );
     assert_eq!(
-        run("fn main() -> i64 { let x: i64 = 2; let r = [false, x == 2]; \
-             if r[1] { ret 5; } ret 0; }"),
+        run(
+            "fn main() -> i64 { let x: i64 = 2; let r = [false, x == 2]; \
+             if r[1] { ret 5; } ret 0; }"
+        ),
         5
     );
 }

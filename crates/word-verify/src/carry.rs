@@ -1,8 +1,8 @@
+use crate::state::{ExprInfo, ResourceStatus, VerifyState};
+use crate::Verifier;
 use std::collections::BTreeSet;
 use word_ast::ast::*;
 use word_smt::LinExpr;
-use crate::state::{ExprInfo, ResourceStatus, VerifyState};
-use crate::Verifier;
 
 impl<'a> Verifier<'a> {
     pub(crate) fn consume_stored_linear(
@@ -15,20 +15,31 @@ impl<'a> Verifier<'a> {
         if !target.is_linear() {
             return;
         }
-        let ExprKind::Var(name) = &value.kind else { return };
-        let Some((rname, own, status)) = st.linear_state.get(name).cloned() else { return };
+        let ExprKind::Var(name) = &value.kind else {
+            return;
+        };
+        let Some((rname, own, status)) = st.linear_state.get(name).cloned() else {
+            return;
+        };
         if own == Ownership::View {
             self.emit_fn_diag(
                 f,
                 "E_VIEW_MOVE",
                 &value.span,
-                format!("cannot move `view` linear value '{}' into a struct field", name),
+                format!(
+                    "cannot move `view` linear value '{}' into a struct field",
+                    name
+                ),
                 Some(format!("own {}", name)),
                 "store an `own` value".to_string(),
             );
         }
         if let ResourceStatus::Live(current) = status {
-            if let Type::Resource { name: exp_r, state: exp_s } = target {
+            if let Type::Resource {
+                name: exp_r,
+                state: exp_s,
+            } = target
+            {
                 if *exp_r != rname || *exp_s != current {
                     self.emit_fn_diag(
                         f,
@@ -40,8 +51,10 @@ impl<'a> Verifier<'a> {
                     );
                 }
             }
-            st.linear_state
-                .insert(name.clone(), (rname, own, ResourceStatus::Consumed(value.span.line)));
+            st.linear_state.insert(
+                name.clone(),
+                (rname, own, ResourceStatus::Consumed(value.span.line)),
+            );
         }
     }
 
@@ -75,7 +88,10 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_USE_AFTER_FREE",
                     &value.span,
-                    format!("use-after-free: `{}` was already released before being stored", name),
+                    format!(
+                        "use-after-free: `{}` was already released before being stored",
+                        name
+                    ),
                     Some(format!("`{}` live", name)),
                     "move each buffer into exactly one droppable owner".to_string(),
                 );
@@ -98,8 +114,19 @@ impl<'a> Verifier<'a> {
             }
         }
         let members: Vec<Type> = match ty {
-            Type::Struct(n) => self.structs.get(n).into_iter().flatten().map(|(_, t, _)| t.clone()).collect(),
-            Type::Enum(n) => self.enums.get(n).into_iter().flat_map(|m| m.values().filter_map(|v| v.payload.clone())).collect(),
+            Type::Struct(n) => self
+                .structs
+                .get(n)
+                .into_iter()
+                .flatten()
+                .map(|(_, t, _)| t.clone())
+                .collect(),
+            Type::Enum(n) => self
+                .enums
+                .get(n)
+                .into_iter()
+                .flat_map(|m| m.values().filter_map(|v| v.payload.clone()))
+                .collect(),
             _ => Vec::new(),
         };
         members
@@ -120,7 +147,9 @@ impl<'a> Verifier<'a> {
     fn ty_contains_slice_of_slice_rec(&self, ty: &Type, visiting: &mut BTreeSet<String>) -> bool {
         match ty {
             Type::Slice(inner) => self.ty_can_carry_slice(inner),
-            Type::Array(e, _) | Type::NamedArray(e, _) => self.ty_contains_slice_of_slice_rec(e, visiting),
+            Type::Array(e, _) | Type::NamedArray(e, _) => {
+                self.ty_contains_slice_of_slice_rec(e, visiting)
+            }
             Type::Struct(name) => {
                 if !visiting.insert(name.clone()) {
                     return false;
@@ -143,7 +172,10 @@ impl<'a> Verifier<'a> {
                 })
             }
             Type::Generic { name, args } => {
-                if args.iter().any(|a| self.ty_contains_slice_of_slice_rec(a, visiting)) {
+                if args
+                    .iter()
+                    .any(|a| self.ty_contains_slice_of_slice_rec(a, visiting))
+                {
                     return true;
                 }
                 if !visiting.insert(ty.display()) {
@@ -193,7 +225,10 @@ impl<'a> Verifier<'a> {
                 })
             }
             Type::Generic { name, args } => {
-                if args.iter().any(|a| self.ty_can_carry_slice_rec(a, visiting)) {
+                if args
+                    .iter()
+                    .any(|a| self.ty_can_carry_slice_rec(a, visiting))
+                {
                     return true;
                 }
                 if !visiting.insert(ty.display()) {
@@ -246,18 +281,38 @@ impl<'a> Verifier<'a> {
         match &elem_ty {
             Type::Struct(sub) => {
                 if container_info.is_view {
-                    self.collect_all_struct_slice_fields_generic(sub, &[], "", &mut ro_struct_fields);
+                    self.collect_all_struct_slice_fields_generic(
+                        sub,
+                        &[],
+                        "",
+                        &mut ro_struct_fields,
+                    );
                 }
                 if container_info.is_stack_slice {
-                    self.collect_all_struct_slice_fields_generic(sub, &[], "", &mut stack_struct_fields);
+                    self.collect_all_struct_slice_fields_generic(
+                        sub,
+                        &[],
+                        "",
+                        &mut stack_struct_fields,
+                    );
                 }
             }
             Type::Generic { name: sub, args } if self.structs.contains_key(sub) => {
                 if container_info.is_view {
-                    self.collect_all_struct_slice_fields_generic(sub, args, "", &mut ro_struct_fields);
+                    self.collect_all_struct_slice_fields_generic(
+                        sub,
+                        args,
+                        "",
+                        &mut ro_struct_fields,
+                    );
                 }
                 if container_info.is_stack_slice {
-                    self.collect_all_struct_slice_fields_generic(sub, args, "", &mut stack_struct_fields);
+                    self.collect_all_struct_slice_fields_generic(
+                        sub,
+                        args,
+                        "",
+                        &mut stack_struct_fields,
+                    );
                 }
             }
             _ => {}
@@ -297,7 +352,8 @@ impl<'a> Verifier<'a> {
                     target_desc
                 ),
                 Some(format!("mutable element stored into `{}`", target_desc)),
-                "store a mutable heap-backed slice instead of a read-only `view` or string literal".to_string(),
+                "store a mutable heap-backed slice instead of a read-only `view` or string literal"
+                    .to_string(),
             );
         }
         if val_info.is_freed_slice {
@@ -323,7 +379,8 @@ impl<'a> Verifier<'a> {
                     target_desc
                 ),
                 Some("stack-backed slice does not escape via slice write".to_string()),
-                "use a caller-provided slice or heap buffer instead of `slice.from_array`".to_string(),
+                "use a caller-provided slice or heap buffer instead of `slice.from_array`"
+                    .to_string(),
             );
         }
     }

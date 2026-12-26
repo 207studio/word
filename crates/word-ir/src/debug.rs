@@ -7,11 +7,45 @@ pub struct DebugInfo<'a> {
     sources: &'a SourceMap,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceLocation {
+    pub file_id: u32,
+    pub line: u32,
+}
+
+#[derive(Default)]
+pub struct LineTable(Vec<(usize, SourceLocation)>);
+
+impl LineTable {
+    pub fn record(&mut self, offset: usize, source: SourceLocation) {
+        if let Some((prev, location)) = self.0.last_mut() {
+            if *prev == offset {
+                *location = source;
+                return;
+            }
+        }
+        self.0.push((offset, source));
+    }
+
+    fn range(&self, start: usize, end: usize) -> &[(usize, SourceLocation)] {
+        let first = self.0.partition_point(|&(pc, _)| pc < start);
+        let last = self.0.partition_point(|&(pc, _)| pc < end);
+        &self.0[first..last]
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DebugRow<'a> {
+    pub offset: u64,
+    pub file: &'a str,
+    pub line: u32,
+}
+
 pub struct DebugFunction<'a> {
     pub name: &'a str,
     pub global: bool,
     pub file: &'a str,
-    pub line: usize,
+    pub rows: Vec<DebugRow<'a>>,
     pub address: u64,
     pub size: u64,
 }
@@ -24,6 +58,7 @@ impl<'a> DebugInfo<'a> {
     pub fn functions(
         &self,
         offsets: &BTreeMap<String, usize>,
+        lines: &LineTable,
         entry: &str,
         text_address: u64,
         code_len: usize,
@@ -47,11 +82,33 @@ impl<'a> DebugInfo<'a> {
             let address = text_address
                 .checked_add(start as u64)
                 .ok_or("debug address overflow")?;
+            let mut rows = vec![DebugRow {
+                offset: 0,
+                file,
+                line: u32::try_from(decl.span.line).map_err(|_| "source line overflow")?,
+            }];
+            for &(pc, source) in lines.range(start, *end) {
+                let (_, file) = self
+                    .sources
+                    .get(source.file_id)
+                    .ok_or_else(|| format!("missing source file for line {}", source.line))?;
+                if rows
+                    .last()
+                    .is_some_and(|r| r.line == source.line && r.file == file)
+                {
+                    continue;
+                }
+                rows.push(DebugRow {
+                    offset: (pc - start) as u64,
+                    file,
+                    line: source.line,
+                });
+            }
             functions.push(DebugFunction {
                 name: &decl.name,
                 global: decl.is_pub || decl.is_extern_c || decl.name == entry,
                 file,
-                line: decl.span.line,
+                rows,
                 address,
                 size: (end - start) as u64,
             });
@@ -80,13 +137,20 @@ const DW_LNE_END_SEQUENCE: u8 = 1;
 const DW_LNE_SET_ADDRESS: u8 = 2;
 const STANDARD_LENGTHS: [u8; 12] = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1];
 
-fn leb128(out: &mut Vec<u8>, mut value: u64, signed: bool) {
-    let limit = if signed { 64 } else { 128 };
-    while value >= limit {
+fn uleb128(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 128 {
         out.push(value as u8 | 0x80);
         value >>= 7;
     }
     out.push(value as u8);
+}
+
+fn sleb128(out: &mut Vec<u8>, mut value: i64) {
+    while !(-64..=63).contains(&value) {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8 & 0x7f);
 }
 
 fn dwarf_offset(n: usize) -> Result<u32, String> {
@@ -181,14 +245,14 @@ impl DwarfSection {
         bytes.extend_from_slice(&STANDARD_LENGTHS);
         bytes.push(0);
         let mut files = BTreeMap::new();
-        for f in functions {
+        for row in functions.iter().flat_map(|f| &f.rows) {
             let index = files.len() as u64 + 1;
-            if let std::collections::btree_map::Entry::Vacant(entry) = files.entry(f.file) {
-                if f.file.is_empty() || f.file.contains('\0') {
+            if let std::collections::btree_map::Entry::Vacant(entry) = files.entry(row.file) {
+                if row.file.is_empty() || row.file.contains('\0') {
                     return Err("invalid DWARF source file name".into());
                 }
                 entry.insert(index);
-                bytes.extend_from_slice(f.file.as_bytes());
+                bytes.extend_from_slice(row.file.as_bytes());
                 bytes.extend_from_slice(&[0, 0, 0, 0]);
             }
         }
@@ -200,18 +264,30 @@ impl DwarfSection {
             bytes.extend_from_slice(&[0, 1 + ADDRESS_SIZE, DW_LNE_SET_ADDRESS]);
             address_offsets.push(dwarf_offset(bytes.len())?);
             bytes.extend_from_slice(&f.address.to_le_bytes());
-            let file = files[f.file];
-            if file != 1 {
-                bytes.push(DW_LNS_SET_FILE);
-                leb128(&mut bytes, file, false);
+            let (mut pc, mut file, mut line) = (0, 1, 1);
+            for row in &f.rows {
+                if row.line == 0 || row.offset < pc || row.offset >= f.size {
+                    return Err("invalid DWARF source row".into());
+                }
+                if pc != row.offset {
+                    bytes.push(DW_LNS_ADVANCE_PC);
+                    uleb128(&mut bytes, row.offset - pc);
+                    pc = row.offset;
+                }
+                if file != files[row.file] {
+                    file = files[row.file];
+                    bytes.push(DW_LNS_SET_FILE);
+                    uleb128(&mut bytes, file);
+                }
+                if line != row.line {
+                    bytes.push(DW_LNS_ADVANCE_LINE);
+                    sleb128(&mut bytes, i64::from(row.line) - i64::from(line));
+                    line = row.line;
+                }
+                bytes.push(DW_LNS_COPY);
             }
-            let line_delta = f.line.checked_sub(1).ok_or("invalid source line")?;
-            if line_delta != 0 {
-                bytes.push(DW_LNS_ADVANCE_LINE);
-                leb128(&mut bytes, line_delta as u64, true);
-            }
-            bytes.extend_from_slice(&[DW_LNS_COPY, DW_LNS_ADVANCE_PC]);
-            leb128(&mut bytes, f.size, false);
+            bytes.push(DW_LNS_ADVANCE_PC);
+            uleb128(&mut bytes, f.size - pc);
             bytes.extend_from_slice(&[0, 1, DW_LNE_END_SEQUENCE]);
         }
         let len = dwarf_initial_length(bytes.len() - 4)?;
@@ -229,6 +305,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn line_deltas_use_signed_leb128_in_both_directions() {
+        for (delta, encoded) in [
+            (-129, &[0xff, 0x7e][..]),
+            (-65, &[0xbf, 0x7f]),
+            (-64, &[0x40]),
+            (-1, &[0x7f]),
+            (0, &[0]),
+            (63, &[0x3f]),
+            (64, &[0xc0, 0]),
+        ] {
+            let mut out = Vec::new();
+            sleb128(&mut out, delta);
+            assert_eq!(out, encoded);
+        }
+    }
+
+    #[test]
     fn relocating_multifile_dwarf_matches_direct_emission() {
         let functions = |base| {
             [
@@ -236,7 +329,23 @@ mod tests {
                     name: "helper",
                     global: false,
                     file: "lib/helpers.word",
-                    line: 65,
+                    rows: vec![
+                        DebugRow {
+                            offset: 0,
+                            file: "lib/helpers.word",
+                            line: 65,
+                        },
+                        DebugRow {
+                            offset: 4,
+                            file: "inlined.word",
+                            line: 256,
+                        },
+                        DebugRow {
+                            offset: 252,
+                            file: "lib/helpers.word",
+                            line: 66,
+                        },
+                    ],
                     address: base,
                     size: 260,
                 },
@@ -244,7 +353,11 @@ mod tests {
                     name: "main",
                     global: true,
                     file: "main.word",
-                    line: 7,
+                    rows: vec![DebugRow {
+                        offset: 0,
+                        file: "main.word",
+                        line: 7,
+                    }],
                     address: base + 264,
                     size: 8,
                 },

@@ -25,7 +25,10 @@ fn run(src: &str) -> (i64, Vec<i64>) {
         panic!("non-scalar result {:?}", after.ret)
     };
     let lines = String::from_utf8(after.stdout).expect("utf8");
-    (v, lines.lines().map(|l| l.parse().expect("number")).collect())
+    (
+        v,
+        lines.lines().map(|l| l.parse().expect("number")).collect(),
+    )
 }
 
 fn rejects(src: &str, want: &str) {
@@ -149,21 +152,36 @@ const DECLS: &str = r#"
 "#;
 
 fn rejects_body(body: &str, want: &str) {
-    rejects(&format!("{}\nfn main() -> i64 {{ {} ret 0; }}", DECLS, body), want);
+    rejects(
+        &format!("{}\nfn main() -> i64 {{ {} ret 0; }}", DECLS, body),
+        want,
+    );
 }
 
 #[test]
 fn ordering_on_payload_enums_is_rejected() {
     for op in ["<", "<=", ">", ">="] {
-        rejects_body(&format!("let x = mk(); if x {} M::B {{ }}", op), "is not defined on enum 'M'");
-        rejects_body(&format!("let x = mk(); if x {} x {{ }}", op), "is not defined on enum 'M'");
+        rejects_body(
+            &format!("let x = mk(); if x {} M::B {{ }}", op),
+            "is not defined on enum 'M'",
+        );
+        rejects_body(
+            &format!("let x = mk(); if x {} x {{ }}", op),
+            "is not defined on enum 'M'",
+        );
     }
 }
 
 #[test]
 fn unsupported_payload_comparisons_are_rejected() {
-    rejects_body("let x = F::U; if x == F::V(1.0) { }", "the `f64` payload of F::V");
-    rejects_body("let x = G::U; if x == G::W(S { a: 1 }) { }", "payload of G::W");
+    rejects_body(
+        "let x = F::U; if x == F::V(1.0) { }",
+        "the `f64` payload of F::V",
+    );
+    rejects_body(
+        "let x = G::U; if x == G::W(S { a: 1 }) { }",
+        "payload of G::W",
+    );
     rejects_body("let x = G::U; if x != G::N(M::B) { }", "payload of G::N");
     let (ret, _) = run(&format!(
         "{}\nfn main() -> i64 {{ let x = F::U; let y = G::U; if x == F::U && y == G::U {{ ret 1; }} ret 0; }}",

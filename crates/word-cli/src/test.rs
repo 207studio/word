@@ -1,10 +1,11 @@
 mod harness;
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use word_ir_lower::OptLevel;
 use word_pkg::{ManifestFile, ResolvedWorkspace};
@@ -16,16 +17,18 @@ use crate::json::{
 };
 use crate::link::{host_target, take_std_flag};
 use crate::pipeline::Lowerable;
+use crate::trust::Trust;
 use crate::{load, load_program_with_imports, single, ws, LoadError};
 use harness::{Suite, DISPATCH};
 
 pub const USAGE: &str =
-    "<file.word|dir> [--filter=<substr>] [--release] [--std=DIR] [--format=agent|human]";
+    "<file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--release] [--std=DIR] [--format=agent|human]";
 
 struct Options<'a> {
     target: &'static str,
     std: Option<&'a Path>,
-    filter: &'a str,
+    filter: Option<&'a str>,
+    timeout: Duration,
     opt: OptLevel,
 }
 
@@ -47,13 +50,21 @@ pub fn command(args: &[String]) {
     };
     let (args, std) = take_std_flag(args);
     let mut path = None;
-    let mut filter = "";
+    let mut filter = None;
+    let mut timeout = Duration::from_secs(60);
     let mut opt = OptLevel::Fast;
     for arg in &args {
         match arg.as_str() {
             "--release" => opt = OptLevel::Release,
             "--format=agent" | "--json" | "--format=human" => (),
-            value if value.starts_with("--filter=") => filter = &value["--filter=".len()..],
+            value if value.starts_with("--filter=") => filter = value.strip_prefix("--filter="),
+            value if value.starts_with("--timeout=") => {
+                let secs = &value["--timeout=".len()..];
+                let Ok(seconds) = secs.parse::<std::num::NonZeroU64>() else {
+                    usage("--timeout must be a positive integer in seconds")
+                };
+                timeout = Duration::from_secs(seconds.get());
+            }
             value if !value.starts_with('-') && path.is_none() => path = Some(Path::new(value)),
             _ => usage(&format!("unexpected argument '{arg}'")),
         }
@@ -67,12 +78,20 @@ pub fn command(args: &[String]) {
     let options = Options {
         target,
         filter,
+        timeout,
         opt,
         std: std.as_deref(),
     };
     let mut report = Report::default();
     if let Err(e) = options.run(path, &mut report) {
         report.errors.push(format!("{}: {e}", path.display()));
+    }
+    if let Some(filter) = filter {
+        if report.tests.is_empty() && report.errors.is_empty() && report.diagnostics.is_empty() {
+            report
+                .errors
+                .push(format!("no tests matched --filter={filter}"));
+        }
     }
     process::exit(report.print(agent));
 }
@@ -162,7 +181,9 @@ impl Options<'_> {
             return self.workspace(loaded.ws, path, report);
         }
         let (mut program, map) = load_program_with_imports(file).map_err(load_error)?;
-        let suite = Suite::discover(&program, "", self.filter, |id| id == 0)?;
+        let suite = Suite::discover(&program, &map, "", self.filter.unwrap_or_default(), |id| {
+            id == 0
+        })?;
         if let Some(suite) = &suite {
             program.functions.push(suite.dispatch.clone());
         }
@@ -182,9 +203,10 @@ impl Options<'_> {
                 return Ok(());
             }
         };
+        report.trust = report.trust.union(checked.trust);
         if let Some(suite) = suite {
-            let unit = Lowerable::verified(&checked.program, checked.hir.as_ref());
-            suite.run(unit, self.target, self.opt, file, report)?;
+            let unit = Lowerable::verified(&checked.program, &checked.hir);
+            suite.run(unit, self, report)?;
         }
         Ok(())
     }
@@ -220,9 +242,13 @@ impl Options<'_> {
             }
             selected.extend(deps.iter().cloned());
             let prefix = format!("{}__", krate.ident);
-            if let Some(suite) = Suite::discover(&krate.own_program, &prefix, self.filter, |id| {
-                files.contains(&id)
-            })? {
+            if let Some(suite) = Suite::discover(
+                &krate.own_program,
+                &workspace.source_map,
+                &prefix,
+                self.filter.unwrap_or_default(),
+                |id| files.contains(&id),
+            )? {
                 krate.verify_program.functions.push(suite.dispatch.clone());
                 suites.push((name.clone(), deps, suite));
             }
@@ -237,15 +263,21 @@ impl Options<'_> {
             .filter(|k| selected.contains(*k))
             .cloned()
             .collect();
-        let summary =
+        let mut summary =
             ws::verify_workspace_crates(&workspace, &order, self.target, ws::default_jobs(), false);
         let mut rejected = BTreeSet::new();
-        for result in summary.results {
-            if !result.diagnostics.is_empty() {
-                rejected.insert(result.crate_name);
-                report.diagnostics.extend(result.diagnostics);
+        summary.results.retain_mut(|result| {
+            if result.diagnostics.is_empty() {
+                return true;
             }
-        }
+            rejected.insert(result.crate_name.clone());
+            report.diagnostics.append(&mut result.diagnostics);
+            false
+        });
+        let verified = summary.results.iter().map(|result| &result.crate_name);
+        report.trust = report.trust.union(
+            Trust::of_crates(&workspace, verified).with_unverified(&summary.unverified_generics()),
+        );
         for (name, deps, suite) in suites {
             if deps.iter().any(|dep| rejected.contains(dep)) {
                 continue;
@@ -255,19 +287,10 @@ impl Options<'_> {
                 .map_err(|e| e.to_string())?;
             linked.functions.push(suite.dispatch.clone());
             word_pkg::eliminate_dead_code(&mut linked, &[DISPATCH]);
-            let source = if path.is_file() {
-                path.display().to_string()
-            } else {
-                format!("{}::{name}", path.display())
-            };
-            if let Err(e) = suite.run(
-                Lowerable::unshared(&linked),
-                self.target,
-                self.opt,
-                &source,
-                report,
-            ) {
-                report.errors.push(format!("{source}: {e}"));
+            if let Err(e) = suite.run(Lowerable::unshared(&linked), self, report) {
+                report
+                    .errors
+                    .push(format!("{}::{name}: {e}", path.display()));
             }
         }
         Ok(())
@@ -282,18 +305,32 @@ fn load_error(error: LoadError) -> String {
     }
 }
 
+#[derive(Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl Captured {
+    fn text(&self) -> Cow<'_, str> {
+        String::from_utf8_lossy(&self.bytes)
+    }
+}
+
 struct Outcome {
     source: String,
     name: String,
     duration_us: u128,
-    stdout: String,
-    stderr: String,
+    stdout: Captured,
+    stderr: Captured,
     error: Option<String>,
 }
 
 #[derive(Default)]
 struct Report {
+    trust: Trust,
     tests: Vec<Outcome>,
+    captured_bytes: usize,
     diagnostics: Vec<Diagnostic>,
     errors: Vec<String>,
 }
@@ -309,11 +346,6 @@ impl Report {
         let rejected = !self.diagnostics.is_empty() || !self.errors.is_empty();
         let ok = failed == 0 && !rejected;
         if agent {
-            let tests: Vec<_> = self.tests.iter().map(|test| {
-                let status = if test.error.is_none() { "passed" } else { "failed" };
-                format!(r#"{{"source": {}, "name": {}, "status": "{status}", "duration_us": {}, "stdout": {}, "stderr": {}, "error": {}}}"#,
-                    json_str(&test.source), json_str(&test.name), test.duration_us, json_str(&test.stdout), json_str(&test.stderr), json_opt_str(test.error.as_deref()))
-            }).collect();
             let diagnostics: Vec<_> = self.diagnostics.iter().map(diag_to_json).collect();
             let status = if rejected {
                 "rejected"
@@ -322,11 +354,33 @@ impl Report {
             } else {
                 "failed"
             };
+            print!(
+                r#"{{"ok": {ok}, "status": "{status}", "passed": {passed}, "failed": {failed}, "tests": ["#
+            );
+            for (i, test) in self.tests.iter().enumerate() {
+                let separator = if i == 0 { "" } else { ", " };
+                let status = if test.error.is_none() {
+                    "passed"
+                } else {
+                    "failed"
+                };
+                print!(
+                    r#"{separator}{{"source": {}, "name": {}, "status": "{status}", "duration_us": {}, "stdout": {}, "stderr": {}, "stdout_truncated": {}, "stderr_truncated": {}, "error": {}}}"#,
+                    json_str(&test.source),
+                    json_str(&test.name),
+                    test.duration_us,
+                    json_str(&test.stdout.text()),
+                    json_str(&test.stderr.text()),
+                    test.stdout.truncated,
+                    test.stderr.truncated,
+                    json_opt_str(test.error.as_deref())
+                );
+            }
             println!(
-                r#"{{"ok": {ok}, "status": "{status}", "passed": {passed}, "failed": {failed}, "tests": [{}], "diagnostics": [{}], "errors": {}}}"#,
-                tests.join(", "),
+                r#"], "diagnostics": [{}], "errors": {}, {}}}"#,
                 diagnostics.join(", "),
-                json_str_array(self.errors.iter().map(String::as_str))
+                json_str_array(self.errors.iter().map(String::as_str)),
+                self.trust.json_field()
             );
         } else {
             for test in &self.tests {
@@ -335,11 +389,16 @@ impl Report {
                     "{status} {}::{} ({}µs)",
                     test.source, test.name, test.duration_us
                 );
-                if !test.stdout.is_empty() {
-                    println!("{}", test.stdout.trim_end_matches('\n'));
+                if !test.stdout.bytes.is_empty() {
+                    println!("{}", test.stdout.text().trim_end_matches('\n'));
                 }
-                if !test.stderr.is_empty() {
-                    eprintln!("{}", test.stderr.trim_end_matches('\n'));
+                if !test.stderr.bytes.is_empty() {
+                    eprintln!("{}", test.stderr.text().trim_end_matches('\n'));
+                }
+                for (label, stream) in [("stdout", &test.stdout), ("stderr", &test.stderr)] {
+                    if stream.truncated {
+                        eprintln!("{}: {label} truncated", test.name);
+                    }
                 }
                 if let Some(error) = &test.error {
                     eprintln!("{}: {error}", test.name);

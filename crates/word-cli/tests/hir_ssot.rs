@@ -31,7 +31,9 @@ fn parse_post_surface(path: &str) -> Program {
 
 fn parse_source(src: &str) -> Program {
     let tokens = word_parse::lexer::tokenize(src).unwrap();
-    word_parse::parser::Parser::new(tokens).parse_program().unwrap()
+    word_parse::parser::Parser::new(tokens)
+        .parse_program()
+        .unwrap()
 }
 
 fn verify(verifier: &mut Verifier<'_>) -> VerifyReport {
@@ -43,7 +45,12 @@ fn outcome(report: &VerifyReport) -> (Vec<String>, usize, usize, usize, usize) {
     let diagnostics = report
         .diagnostics
         .iter()
-        .map(|d| format!("{} {} {}:{} {}", d.code, d.function, d.line, d.col, d.message))
+        .map(|d| {
+            format!(
+                "{} {} {}:{} {}",
+                d.code, d.function, d.line, d.col, d.message
+            )
+        })
         .collect();
     (
         diagnostics,
@@ -74,9 +81,14 @@ fn production_corpus() -> Vec<(String, Program)> {
             let label = format!("{workspace}:{name}");
             let mut surfaced = rc.verify_program.clone();
             word_surface::resolve_surface(&mut surfaced).unwrap_or_else(|e| panic!("{label}: {e}"));
-            out.push((format!("{label} [verify mono]"), mono(&label, &rc.verify_program)));
+            out.push((
+                format!("{label} [verify mono]"),
+                mono(&label, &rc.verify_program),
+            ));
             out.push((format!("{label} [verify surface]"), surfaced));
-            let linked = ws.linked_program(name, TARGET).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let linked = ws
+                .linked_program(name, TARGET)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
             out.push((format!("{label} [linked mono]"), mono(&label, &linked)));
         }
     }
@@ -89,11 +101,20 @@ fn incomplete(label: &str, program: &Program, hir: &HirProgram) -> Option<String
         let shown: Vec<String> = issues
             .iter()
             .take(8)
-            .map(|i| format!("    [{:?}] {}::{} {}:{} {}", i.kind, i.owner_crate, i.function, i.span.line, i.span.col, i.detail))
+            .map(|i| {
+                format!(
+                    "    [{:?}] {}::{} {}:{} {}",
+                    i.kind, i.owner_crate, i.function, i.span.line, i.span.col, i.detail
+                )
+            })
             .collect();
         problems.push(format!("  {} issues\n{}", issues.len(), shown.join("\n")));
     }
-    let counts = (hir.count_opaque_nodes(), hir.count_unknown_types(), hir.count_unresolved_calls());
+    let counts = (
+        hir.count_opaque_nodes(),
+        hir.count_unknown_types(),
+        hir.count_unresolved_calls(),
+    );
     if counts != (0, 0, 0) {
         problems.push(format!("  opaque/unknown/unresolved = {counts:?}"));
     }
@@ -121,7 +142,17 @@ fn hir_is_complete_on_every_production_program_form() {
         .iter()
         .filter_map(|(label, program)| incomplete(label, program, &build_hir(program)))
         .collect();
-    assert!(failures.is_empty(), "{} incomplete programs\n{}", failures.len(), failures.iter().take(6).cloned().collect::<Vec<_>>().join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} incomplete programs\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(6)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }
 
 #[test]
@@ -131,10 +162,21 @@ fn verifier_and_backend_run_on_one_shared_hir() {
         let hir = build_hir(&program);
 
         let mut shared = Verifier::new_with_hir(&program, &hir, TARGET);
-        assert!(std::ptr::eq(shared.hir(), &hir), "{path}: the verifier did not keep the shared HIR");
+        assert!(
+            std::ptr::eq(shared.hir(), &hir),
+            "{path}: the verifier did not keep the shared HIR"
+        );
         let shared_report = verify(&mut shared);
-        assert_eq!(shared.hir_fallbacks(), 0, "{path}: functions verified without their HIR");
-        assert!(shared_report.diagnostics.is_empty(), "{path}: {:?}", outcome(&shared_report).0);
+        assert_eq!(
+            shared.hir_fallbacks(),
+            0,
+            "{path}: functions verified without their HIR"
+        );
+        assert!(
+            shared_report.diagnostics.is_empty(),
+            "{path}: {:?}",
+            outcome(&shared_report).0
+        );
         assert!(shared_report.total_functions > 0, "{path}");
 
         let mut owned = Verifier::new_for_target(&program, TARGET);
@@ -154,10 +196,80 @@ fn verifier_and_backend_run_on_one_shared_hir() {
 }
 
 #[test]
+fn std_single_file_build_reuses_verified_hir_without_fallbacks() {
+    let temp = std::env::temp_dir().join(format!("word-std-hir-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let source = temp.join("main.word");
+    let output = temp.join("app");
+    let sdk = repo().join("std/word-std");
+    let program = "use std_collections::*;\nfn main() -> i64 eff { mem } { let xs: Vec<i64> = vec_new(); xs.push(5); ret xs.get(0); }\n";
+    std::fs::write(&source, program).unwrap();
+    let build = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_wordc"))
+            .current_dir(&temp)
+            .args(["build", "main.word", "--target=linux-x64", "--std"])
+            .arg(&sdk)
+            .args(["--release", "--format=agent", "--no-cache", "-o", "app"])
+            .output()
+            .unwrap()
+    };
+    let built = build();
+    let json = String::from_utf8(built.stdout).unwrap();
+    assert!(
+        built.status.success(),
+        "{json} {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    assert!(json.contains("\"hir_fallbacks\": 0"), "{json}");
+    assert!(std::fs::read(output).unwrap().starts_with(b"\x7fELF"));
+
+    let ws = word_pkg::ResolvedWorkspace::from_single_file(&source, TARGET, &sdk).unwrap();
+    let root = mono("root", &ws.crates["root"].verify_program);
+    let policy = word_verify::CrateCapPolicy {
+        crate_name: "root".into(),
+        sealed: ws
+            .graph
+            .crates
+            .values()
+            .filter(|s| !s.sealed_effects.is_empty())
+            .map(|s| (s.name.clone(), s.sealed_effects.clone()))
+            .collect(),
+        crate_budgets: ws
+            .crates
+            .iter()
+            .filter_map(|(n, c)| Some((n.clone(), c.allowed_effects.clone()?)))
+            .collect(),
+        ..Default::default()
+    };
+    let mut verifier = Verifier::new_for_target(&root, TARGET).with_cap_policy(policy);
+    let bodies = verifier.hir().fns.as_ptr();
+    let report = verify(&mut verifier);
+    assert!(report.diagnostics.is_empty(), "{:?}", outcome(&report).0);
+    assert_eq!(verifier.hir_fallbacks(), 0);
+    let mut hir = verifier.into_hir();
+    assert_eq!(bodies, hir.fns.as_ptr());
+    let mut live = root;
+    let stats = word_pkg::dce::eliminate_dead_code(&mut live, &["main"]);
+    assert!(stats.functions_removed > 0);
+    hir.retain_declarations(&live);
+    assert_eq!(bodies, hir.fns.as_ptr());
+    assert!(incomplete("filtered root", &live, &hir).is_none());
+    let opts = LowerOptions::default();
+    let shared = lower_hir_program(&hir, &live, opts).unwrap();
+    assert_eq!(
+        format_module(&shared),
+        format_module(&lower_program(&live, opts).unwrap())
+    );
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
 fn a_hir_of_another_program_cannot_drive_the_backend() {
     let lowered = parse_source("fn main() -> i64 { let x = 1; let y = x + 2; ret y; }\n");
     let other = parse_source("fn main() -> i64 { ret 3; }\n");
-    let opts = LowerOptions { keep_pub_exports: false };
+    let opts = LowerOptions {
+        keep_pub_exports: false,
+    };
     assert!(lower_hir_program(&build_hir(&lowered), &lowered, opts).is_ok());
     let error = lower_hir_program(&build_hir(&other), &lowered, opts).unwrap_err();
     assert!(error.contains("E_HIR_MIRROR"), "{error}");
@@ -170,7 +282,12 @@ fn a_match_bound_local_is_proven_at_the_width_the_backend_compiles() {
     );
     let hir = build_hir(&program);
     let pick = hir.fn_by_name("", "pick").unwrap();
-    let width = |name: &str| pick.locals.iter().find(|l| l.name == name).map(|l| l.ty.clone());
+    let width = |name: &str| {
+        pick.locals
+            .iter()
+            .find(|l| l.name == name)
+            .map(|l| l.ty.clone())
+    };
     assert_eq!(width("x"), Some(HirTy::U32));
     assert_eq!(width("y"), Some(HirTy::U32));
 
@@ -206,7 +323,10 @@ fn mixed_bool_and_integer_builtins_cannot_type_as_bool() {
         let hir = build_hir(&program);
         let report = verify(&mut Verifier::new_with_hir(&program, &hir, TARGET));
         assert!(
-            report.diagnostics.iter().any(|d| d.code == "E_TYPE_MISMATCH"),
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E_TYPE_MISMATCH"),
             "{expr}: expected E_TYPE_MISMATCH, got {:?}",
             outcome(&report).0
         );
@@ -234,10 +354,12 @@ fn dep_extern_c_symbol_never_binds_to_app_prefixed_function() {
         f.crate_name = "app".to_string();
     }
     let mut combined = Program::default();
-    combined.functions.extend(dep.functions.into_iter().map(|mut f: FnDecl| {
-        f.crate_name = "dep".to_string();
-        f
-    }));
+    combined
+        .functions
+        .extend(dep.functions.into_iter().map(|mut f: FnDecl| {
+            f.crate_name = "dep".to_string();
+            f
+        }));
     combined.functions.extend(app.functions);
     let hir = build_hir(&combined);
     let report = verify(&mut Verifier::new_with_hir(&combined, &hir, TARGET));
@@ -264,7 +386,14 @@ fn dep_extern_c_symbol_never_binds_to_app_prefixed_function() {
     };
     let safe_hir = build_hir(&safe);
     assert!(
-        lower_hir_program(&safe_hir, &safe, LowerOptions { keep_pub_exports: false }).is_ok(),
+        lower_hir_program(
+            &safe_hir,
+            &safe,
+            LowerOptions {
+                keep_pub_exports: false
+            }
+        )
+        .is_ok(),
         "calling both dep's extern C probe and app__probe must lower cleanly"
     );
 }

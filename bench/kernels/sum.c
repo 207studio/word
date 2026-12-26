@@ -26,8 +26,9 @@ static int64_t kernel(int64_t seed, int64_t iters) {
 
 int main(void) {
     volatile int64_t seed = 12345, iters = 150000000;
+    int64_t initial = seed, n = iters;
     int64_t t0 = now_ns();
-    int64_t res = kernel(seed, iters);
+    int64_t res = kernel(initial, n);
     int64_t t1 = now_ns();
     printf("%lld\n%lld\n", (long long)res, (long long)(t1 - t0));
     return 0;

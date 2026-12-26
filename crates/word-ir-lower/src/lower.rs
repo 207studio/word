@@ -3,19 +3,17 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use word_ast::ast::*;
 use word_hir::{DefId, HirProgram};
 
+use crate::hir_types::{BodyTypes, Callees, HirBodies};
+use crate::lower_call::{c_symbol, is_c_scalar, scalar_by_ref};
+use crate::lower_drop::{check_supported_type, drop_decl_matches, drop_fn_name, lower_drop_fn};
+use crate::lower_ext::{check_projection_positions, fn_ret_ty, lower_trampoline, thread_fn_name};
 use word_ir::ir::{
     BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrExtern, IrFunc, IrModule, IrParam,
     IrRetTy, IrType, IrUnOp, MemWidth, SlotId, StackSlot, StrId, Terminator, ValueId,
 };
 use word_ir::layout::{
-    build_enum_map, build_scalar_enum_map, eval_program_consts, flatten_field_access,
-    ir_type_of, mem_width_of, validate_program_ast, ConstEnv, TypeLayouts,
-};
-use crate::hir_types::{BodyTypes, Callees, HirBodies};
-use crate::lower_call::{c_symbol, is_c_scalar, scalar_by_ref};
-use crate::lower_drop::{check_supported_type, drop_decl_matches, drop_fn_name, lower_drop_fn};
-use crate::lower_ext::{
-    check_projection_positions, fn_ret_ty, lower_trampoline, thread_fn_name,
+    build_enum_map, build_scalar_enum_map, eval_program_consts, flatten_field_access, ir_type_of,
+    mem_width_of, validate_program_ast, ConstEnv, TypeLayouts,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -34,6 +32,15 @@ pub fn lower_hir_program(
     hir: &HirProgram,
     program: &Program,
     opts: LowerOptions,
+) -> Result<IrModule, String> {
+    lower_typed(hir, program, opts, false)
+}
+
+pub(crate) fn lower_typed(
+    hir: &HirProgram,
+    program: &Program,
+    opts: LowerOptions,
+    track_lines: bool,
 ) -> Result<IrModule, String> {
     validate_program_ast(program)?;
     let layouts = TypeLayouts::build(program)?;
@@ -76,6 +83,7 @@ pub fn lower_hir_program(
     }
 
     let mut mod_ctx = ModuleLowerCtx {
+        track_lines,
         trampolines: Vec::new(),
         trampoline_base: 0,
         layouts,
@@ -122,7 +130,14 @@ pub fn lower_hir_program(
             .iter()
             .zip(&bodies.drops)
             .find(|(d, _)| drop_decl_matches(d, ty));
-        functions.push(lower_drop_fn(id, ty, crate_name, body, &bodies.glue, &mut mod_ctx)?);
+        functions.push(lower_drop_fn(
+            id,
+            ty,
+            crate_name,
+            body,
+            &bodies.glue,
+            &mut mod_ctx,
+        )?);
     }
 
     for (i, target) in mod_ctx.trampolines.clone().iter().enumerate() {
@@ -406,6 +421,7 @@ fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>, layouts: &TypeL
 }
 
 pub(crate) struct ModuleLowerCtx {
+    pub(crate) track_lines: bool,
     pub(crate) layouts: TypeLayouts,
     pub(crate) consts: ConstEnv,
     pub(crate) enums: BTreeMap<String, BTreeMap<String, i64>>,
@@ -481,6 +497,7 @@ pub(crate) struct Droppable {
 }
 
 pub(crate) struct FnLowerCtx<'a> {
+    pub(crate) source: Option<word_ir::debug::SourceLocation>,
     pub(crate) mod_ctx: &'a mut ModuleLowerCtx,
     pub(crate) types: &'a BodyTypes<'a>,
     pub(crate) ret_ast_ty: Type,
@@ -639,6 +656,7 @@ impl<'a> FnLowerCtx<'a> {
             term: Terminator::Unreachable,
         };
         Self {
+            source: None,
             mod_ctx,
             types,
             ret_ast_ty,
@@ -823,7 +841,10 @@ impl<'a> FnLowerCtx<'a> {
         id
     }
 
-    pub(crate) fn new_block_with_params(&mut self, param_tys: &[IrType]) -> (BlockId, Vec<ValueId>) {
+    pub(crate) fn new_block_with_params(
+        &mut self,
+        param_tys: &[IrType],
+    ) -> (BlockId, Vec<ValueId>) {
         let id = BlockId(self.blocks.len() as u32);
         let mut params = Vec::with_capacity(param_tys.len());
         let mut vals = Vec::with_capacity(param_tys.len());
@@ -844,6 +865,13 @@ impl<'a> FnLowerCtx<'a> {
     pub(crate) fn switch_to(&mut self, bb: BlockId) {
         self.cur_bb = bb;
         self.cur_terminated = false;
+        self.emit_line();
+    }
+
+    pub(crate) fn emit_line(&mut self) {
+        if let Some(loc) = self.source {
+            self.emit(Inst::SourceLine(loc));
+        }
     }
 
     pub(crate) fn emit(&mut self, inst: Inst) {
@@ -888,7 +916,13 @@ impl<'a> FnLowerCtx<'a> {
         dst
     }
 
-    pub(crate) fn emit_binop(&mut self, op: IrBinOp, lhs: ValueId, rhs: ValueId, ty: IrType) -> ValueId {
+    pub(crate) fn emit_binop(
+        &mut self,
+        op: IrBinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        ty: IrType,
+    ) -> ValueId {
         let dst = self.alloc_val(ty);
         self.emit(Inst::BinOp { dst, op, lhs, rhs });
         dst
@@ -906,7 +940,13 @@ impl<'a> FnLowerCtx<'a> {
         dst
     }
 
-    pub(crate) fn emit_load(&mut self, addr: ValueId, offset: i32, width: MemWidth, ty: IrType) -> ValueId {
+    pub(crate) fn emit_load(
+        &mut self,
+        addr: ValueId,
+        offset: i32,
+        width: MemWidth,
+        ty: IrType,
+    ) -> ValueId {
         let dst = self.alloc_val(ty);
         self.emit(Inst::Load {
             dst,
@@ -954,7 +994,12 @@ impl<'a> FnLowerCtx<'a> {
         }
     }
 
-    pub(crate) fn offset_ptr_scaled(&mut self, base: ValueId, idx: ValueId, stride: i32) -> ValueId {
+    pub(crate) fn offset_ptr_scaled(
+        &mut self,
+        base: ValueId,
+        idx: ValueId,
+        stride: i32,
+    ) -> ValueId {
         let idx = if matches!(self.val_type(idx), IrType::I64 | IrType::U8 | IrType::Bool) {
             idx
         } else {
@@ -1305,8 +1350,8 @@ impl<'a> FnLowerCtx<'a> {
         let total = esize
             .checked_mul(count as i32)
             .ok_or_else(|| "lower: array repeat byte size overflow".to_string())?;
-        let scalar = !matches!(elem, Type::Slice(_))
-            && !self.mod_ctx.layouts.is_aggregate_type(elem);
+        let scalar =
+            !matches!(elem, Type::Slice(_)) && !self.mod_ctx.layouts.is_aggregate_type(elem);
         if scalar && self.try_const_i64(val_expr) == Some(0) {
             if total > 0 {
                 self.emit(Inst::MemZero {
@@ -1517,7 +1562,11 @@ impl<'a> FnLowerCtx<'a> {
         Ok(())
     }
 
-    pub(crate) fn lower_indexable_base(&mut self, expr: &Expr, arr_ty: &Type) -> Result<ValueId, String> {
+    pub(crate) fn lower_indexable_base(
+        &mut self,
+        expr: &Expr,
+        arr_ty: &Type,
+    ) -> Result<ValueId, String> {
         match arr_ty {
             Type::Slice(_) => {
                 let (ptr, _) = self.lower_slice_expr(expr)?;
@@ -1556,12 +1605,16 @@ impl<'a> FnLowerCtx<'a> {
                 self.lower_agg_as(expr, &Type::Enum(enum_name.clone()))
             }
             ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _) => {
-                let arr_ty = self.require_type(expr, "lower: cannot infer array type for aggregate literal")?;
+                let arr_ty = self
+                    .require_type(expr, "lower: cannot infer array type for aggregate literal")?;
                 self.lower_agg_as(expr, &arr_ty)
             }
             ExprKind::FieldAccess(_, _) => {
                 let (root, fields) = flatten_field_access(expr);
-                let root_ty = self.require_type(root, "lower: cannot infer base type of aggregate field access")?;
+                let root_ty = self.require_type(
+                    root,
+                    "lower: cannot infer base type of aggregate field access",
+                )?;
                 self.reject_droppable_temp(root, &root_ty)?;
                 let (total_off, _) = self
                     .mod_ctx
@@ -1571,7 +1624,10 @@ impl<'a> FnLowerCtx<'a> {
                 Ok(self.add_const_offset(root_addr, total_off))
             }
             ExprKind::Index(arr, idx) => {
-                let arr_ty = self.require_type(arr, "lower: cannot infer indexable type for aggregate index")?;
+                let arr_ty = self.require_type(
+                    arr,
+                    "lower: cannot infer indexable type for aggregate index",
+                )?;
                 let elem_ty = match &arr_ty {
                     Type::Array(e, _) | Type::Slice(e) => (**e).clone(),
                     _ => {
@@ -1646,7 +1702,8 @@ impl<'a> FnLowerCtx<'a> {
             }
             ExprKind::FieldAccess(_, _) => {
                 let (root, fields) = flatten_field_access(expr);
-                let root_ty = self.require_type(root, "lower: cannot infer base type of slice field access")?;
+                let root_ty =
+                    self.require_type(root, "lower: cannot infer base type of slice field access")?;
                 self.reject_droppable_temp(root, &root_ty)?;
                 let (total_off, final_ty) = self
                     .mod_ctx
@@ -1665,7 +1722,8 @@ impl<'a> FnLowerCtx<'a> {
                 Ok((ptr, len))
             }
             ExprKind::Index(arr, idx) => {
-                let arr_ty = self.require_type(arr, "lower: cannot infer array type for slice index")?;
+                let arr_ty =
+                    self.require_type(arr, "lower: cannot infer array type for slice index")?;
                 let elem_ty = self.element_type(&arr_ty)?;
                 self.expect_slice_type(&elem_ty, expr)?;
                 let base_ptr = self.lower_indexable_base(arr, &arr_ty)?;
@@ -1707,7 +1765,8 @@ impl<'a> FnLowerCtx<'a> {
                     Ok((ptr, len))
                 }
                 "slice.from_array" if args.len() == 3 => {
-                    let arr_ty = self.require_type(&args[0], "lower: slice.from_array requires array/slice")?;
+                    let arr_ty = self
+                        .require_type(&args[0], "lower: slice.from_array requires array/slice")?;
                     let esize = match &arr_ty {
                         Type::Array(elem, _) | Type::Slice(elem) => {
                             self.mod_ctx.layouts.type_size(elem)?
@@ -2240,8 +2299,6 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     fn is_string_or_slice_expr(&self, expr: &Expr) -> bool {
-        self.resolve_str_literal(expr).is_some()
-            || matches!(self.ty_of(expr), Some(Type::Slice(_)))
+        self.resolve_str_literal(expr).is_some() || matches!(self.ty_of(expr), Some(Type::Slice(_)))
     }
-
 }

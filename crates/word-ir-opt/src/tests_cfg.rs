@@ -216,7 +216,11 @@ fn swapping_loop() -> IrModule {
                 vec![bin(9, IrBinOp::Lt, 6, 5)],
                 branch(9, 2, &[], 4, &[]),
             ),
-            block(2, vec![constant(10, 1), bin(11, IrBinOp::Add, 6, 10)], jump(3, &[8, 7])),
+            block(
+                2,
+                vec![constant(10, 1), bin(11, IrBinOp::Add, 6, 10)],
+                jump(3, &[8, 7]),
+            ),
             param_block(3, &[(12, WORD), (13, WORD)], vec![], jump(1, &[11, 12, 13])),
             block(
                 4,
@@ -251,7 +255,7 @@ fn swapping_loop() -> IrModule {
 }
 
 #[test]
-fn merges_a_loop_latch_keeping_the_parallel_swap_on_the_back_edge() {
+fn merges_a_loop_latch_and_swaps_only_on_the_odd_tail() {
     let args = [
         [0, 1, 2],
         [1, 1, 2],
@@ -264,8 +268,11 @@ fn merges_a_loop_latch_keeping_the_parallel_swap_on_the_back_edge() {
     ];
     let slices: Vec<&[i64]> = args.iter().map(|a| &a[..]).collect();
     let opt = assert_same_behaviour(&swapping_loop(), &slices);
-    assert_eq!(opt.functions[0].blocks.len(), 4);
-    assert_eq!(jumps(&opt), vec![(1, vec![3, 1, 2]), (1, vec![11, 8, 7])]);
+    let edges = jumps(&opt);
+    assert!(
+        matches!(edges.as_slice(), [(1, start), (1, pair), (_, tail)]
+        if start == &[3] && pair.len() == 1 && tail.ends_with(&[2, 1]))
+    );
     assert_eq!(run(&opt, &[1, 1, 2]), scalar(21));
     assert_eq!(run(&opt, &[2, 1, 2]), scalar(12));
 }
@@ -287,7 +294,10 @@ fn drops_unreachable_blocks_and_remaps_branch_targets() {
     )]);
     let opt = check(&m, &unary_args(&EDGES));
     let blocks = &opt.functions[0].blocks;
-    assert_eq!(blocks.iter().map(|b| b.id.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+    assert_eq!(
+        blocks.iter().map(|b| b.id.0).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
     assert_eq!(blocks[0].term, branch(0, 1, &[], 2, &[]));
     assert_eq!(insts(&opt), vec![constant(3, 22), constant(4, 44)]);
     assert!(opt.used_intrinsics.is_empty());

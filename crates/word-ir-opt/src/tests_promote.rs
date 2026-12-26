@@ -67,8 +67,23 @@ fn sum_recurrence_has_three_parallel_back_edge_values_and_no_stack() {
     assert!(f.slots.is_empty());
     assert_eq!((loads(&opt), stores(&opt)), (0, 0));
     assert_eq!(f.blocks[1].params.len(), 3);
-    assert_eq!(f.blocks[2].term, jump(1, &[12, 20, 22]));
-    assert_eq!(f.blocks[2].insts.len(), 7);
+    let body = &f.blocks[2];
+    let args = body.term.uses();
+    assert_eq!(body.term.successors(), [f.blocks[1].id]);
+    assert_eq!(args.len(), 3);
+    assert!(args
+        .iter()
+        .all(|v| body.insts.iter().any(|i| i.defs().contains(v))));
+    let state = f.blocks[1].params[0].0;
+    assert_eq!(
+        body.insts
+            .iter()
+            .filter(|i| matches!(
+                i, Inst::BinOp { op: WrappingMul, lhs, .. } if *lhs == state
+            ))
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -199,24 +214,26 @@ fn narrow_stores_recanonicalize_noncanonical_registers() {
         (IrType::I32, MemWidth::I32),
         (IrType::U32, MemWidth::U32),
     ] {
-        let m = single(
-            &[ty],
-            ty,
-            &[width.bytes() as i32],
-            vec![
-                slot_addr(1),
-                store_at(1, 0, 0, width),
-                load_at(2, 1, 0, width),
-            ],
-            2,
-            vec![ty, PTR, ty],
-        );
-        let opt = check(&m, &unary_args(&[385, -1, 65536, i64::MAX, i64::MIN]));
-        assert!(opt.functions[0].slots.is_empty());
-        assert!(
-            matches!(insts(&opt).as_slice(), [Inst::Cast {from, to, ..}] if *from == ty && *to == ty)
-        );
-        assert_eq!(run(&opt, &[385]), scalar(word_ir::canonical_int(385, ty)));
+        for size in [width.bytes() as i32, 8] {
+            let m = single(
+                &[ty],
+                ty,
+                &[size],
+                vec![
+                    slot_addr(1),
+                    store_at(1, 0, 0, width),
+                    load_at(2, 1, 0, width),
+                ],
+                2,
+                vec![ty, PTR, ty],
+            );
+            let opt = check(&m, &unary_args(&[385, -1, 65536, i64::MAX, i64::MIN]));
+            assert!(opt.functions[0].slots.is_empty());
+            assert!(
+                matches!(insts(&opt).as_slice(), [Inst::Cast {from, to, ..}] if *from == ty && *to == ty)
+            );
+            assert_eq!(run(&opt, &[385]), scalar(word_ir::canonical_int(385, ty)));
+        }
     }
 }
 

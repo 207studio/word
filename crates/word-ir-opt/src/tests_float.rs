@@ -29,7 +29,11 @@ fn float_op(op: IrBinOp, ty: IrType, a: u64, b: u64) -> IrModule {
         &[],
         result,
         &[],
-        vec![float_const(0, a, ty), float_const(1, b, ty), bin(2, op, 0, 1)],
+        vec![
+            float_const(0, a, ty),
+            float_const(1, b, ty),
+            bin(2, op, 0, 1),
+        ],
         2,
         vec![ty, ty, result],
     )
@@ -51,7 +55,11 @@ fn assert_compares(ty: IrType, a: u64, b: u64, truth: [bool; 6]) {
 fn assert_folds_to_bits(op: IrBinOp, ty: IrType, a: u64, b: u64, expected: u64) {
     let m = float_op(op, ty, a, b);
     let opt = check(&m, &[vec![]]);
-    assert_eq!(insts(&opt), vec![float_const(2, expected, ty)], "{op:?} {a:#x} {b:#x}");
+    assert_eq!(
+        insts(&opt),
+        vec![float_const(2, expected, ty)],
+        "{op:?} {a:#x} {b:#x}"
+    );
     assert_eq!(run(&opt, &[]), scalar(expected as i64));
 }
 
@@ -88,7 +96,13 @@ fn folds_arithmetic_preserving_the_sign_of_zero() {
         (FMul, -5.0, -0.0, 0.0),
     ] {
         assert_folds_to_bits(op, IrType::F64, d(a), d(b), d(expected));
-        assert_folds_to_bits(op, IrType::F32, s(a as f32), s(b as f32), s(expected as f32));
+        assert_folds_to_bits(
+            op,
+            IrType::F32,
+            s(a as f32),
+            s(b as f32),
+            s(expected as f32),
+        );
     }
 }
 
@@ -101,7 +115,13 @@ fn folds_rounding_overflow_and_subnormals_bit_exactly() {
     assert_folds_to_bits(FAdd, IrType::F64, 1, 1, 2);
     assert_folds_to_bits(FAdd, IrType::F32, s(1.0), s(f32::EPSILON / 2.0), s(1.0));
     assert_folds_to_bits(FDiv, IrType::F32, s(1.0), s(3.0), 0x3EAA_AAAB);
-    assert_folds_to_bits(FMul, IrType::F32, s(f32::MAX), s(-2.0), s(f32::NEG_INFINITY));
+    assert_folds_to_bits(
+        FMul,
+        IrType::F32,
+        s(f32::MAX),
+        s(-2.0),
+        s(f32::NEG_INFINITY),
+    );
 }
 
 #[test]
@@ -128,7 +148,15 @@ fn leaves_nan_producing_arithmetic_to_the_runtime() {
 #[test]
 fn applies_no_algebraic_identity_to_float_operations() {
     use IrBinOp::{FAdd, FDiv, FEq, FLe, FMul, FNe, FSub};
-    let values = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0, -1.5, 1e308];
+    let values = [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0,
+        0.0,
+        -1.5,
+        1e308,
+    ];
     let args = unary_args(&values.map(|v| d(v) as i64));
     for (op, constant) in [
         (FAdd, Some(0.0)),
@@ -210,7 +238,11 @@ fn const_cast(bits: u64, from: IrType, to: IrType) -> IrModule {
 
 fn folded_cast(bits: u64, from: IrType, to: IrType) -> i64 {
     let opt = check(&const_cast(bits, from, to), &[vec![]]);
-    assert_eq!(count(&opt, |i| matches!(i, Inst::Cast { .. })), 0, "{from:?}->{to:?}");
+    assert_eq!(
+        count(&opt, |i| matches!(i, Inst::Cast { .. })),
+        0,
+        "{from:?}->{to:?}"
+    );
     match insts(&opt)[..] {
         [Inst::ConstInt { val, .. }] => val,
         [Inst::ConstFloat { bits, .. }] => bits as i64,
@@ -254,7 +286,10 @@ fn folds_float_to_int_casts_saturating_and_mapping_nan_to_zero() {
         }
     }
     assert_eq!(folded_cast(d(f64::NAN), IrType::F64, IrType::I64), 0);
-    assert_eq!(folded_cast(d(f64::INFINITY), IrType::F64, IrType::I32), i64::from(i32::MAX));
+    assert_eq!(
+        folded_cast(d(f64::INFINITY), IrType::F64, IrType::I32),
+        i64::from(i32::MAX)
+    );
     assert_eq!(folded_cast(d(-1.5), IrType::F64, IrType::U8), 0);
     assert_eq!(folded_cast(d(-1.5), IrType::F64, IrType::I64), -1);
     assert_eq!(folded_cast(d(300.7), IrType::F64, IrType::U8), 255);
@@ -264,21 +299,45 @@ fn folds_float_to_int_casts_saturating_and_mapping_nan_to_zero() {
 #[test]
 fn folds_int_to_float_casts_with_nearest_rounding_and_unsigned_sources() {
     let big = (1u64 << 53) + 1;
-    assert_eq!(folded_cast(big, IrType::I64, IrType::F64), d(9_007_199_254_740_992.0) as i64);
-    assert_eq!(folded_cast(u64::MAX, IrType::I64, IrType::F64), d(-1.0) as i64);
+    assert_eq!(
+        folded_cast(big, IrType::I64, IrType::F64),
+        d(9_007_199_254_740_992.0) as i64
+    );
+    assert_eq!(
+        folded_cast(u64::MAX, IrType::I64, IrType::F64),
+        d(-1.0) as i64
+    );
     for ty in [IrType::U64, IrType::Usize] {
-        assert_eq!(folded_cast(u64::MAX, ty, IrType::F64), d(18_446_744_073_709_551_615.0) as i64);
-        assert_eq!(folded_cast(u64::MAX, ty, IrType::F32), s(18_446_744_073_709_551_615.0) as i64);
+        assert_eq!(
+            folded_cast(u64::MAX, ty, IrType::F64),
+            d(18_446_744_073_709_551_615.0) as i64
+        );
+        assert_eq!(
+            folded_cast(u64::MAX, ty, IrType::F32),
+            s(18_446_744_073_709_551_615.0) as i64
+        );
     }
-    assert_eq!(folded_cast(16_777_217, IrType::I32, IrType::F32), s(16_777_216.0) as i64);
+    assert_eq!(
+        folded_cast(16_777_217, IrType::I32, IrType::F32),
+        s(16_777_216.0) as i64
+    );
 }
 
 #[test]
 fn folds_width_conversions_but_leaves_nan_payloads_to_the_runtime() {
     assert_eq!(folded_cast(d(0.1), IrType::F64, IrType::F32), 0x3DCC_CCCD);
-    assert_eq!(folded_cast(s(0.1), IrType::F32, IrType::F64), d(f64::from(0.1f32)) as i64);
-    assert_eq!(folded_cast(d(1e300), IrType::F64, IrType::F32), s(f32::INFINITY) as i64);
-    assert_eq!(folded_cast(d(-0.0), IrType::F64, IrType::F32), s(-0.0) as i64);
+    assert_eq!(
+        folded_cast(s(0.1), IrType::F32, IrType::F64),
+        d(f64::from(0.1f32)) as i64
+    );
+    assert_eq!(
+        folded_cast(d(1e300), IrType::F64, IrType::F32),
+        s(f32::INFINITY) as i64
+    );
+    assert_eq!(
+        folded_cast(d(-0.0), IrType::F64, IrType::F32),
+        s(-0.0) as i64
+    );
     for (bits, from, to) in [
         (0x7FF8_0000_0000_0001, IrType::F64, IrType::F32),
         (0x7FC0_0001, IrType::F32, IrType::F64),

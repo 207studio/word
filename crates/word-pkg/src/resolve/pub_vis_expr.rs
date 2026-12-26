@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
-use word_ast::ast::{Type, Expr, ExprKind, Span};
+use word_ast::ast::{Expr, ExprKind, Span, Type};
 
-use crate::manifest::CrateKind;
-use crate::{PkgError, PkgErrorCode};
 use super::errors::span_error;
 use super::pub_vis::PubItem;
+use crate::manifest::CrateKind;
+use crate::{PkgError, PkgErrorCode};
 
 impl PubItem<'_> {
     pub(super) fn check_expr(
@@ -29,7 +29,10 @@ impl PubItem<'_> {
         match &expr.kind {
             ExprKind::Cast(x, _) => self.check_expr(x, bound_locals, err_span),
             ExprKind::Int(_)
-            | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Unit => Ok(()),
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit => Ok(()),
             ExprKind::Var(name) => self.check_var(name, bound_locals, err_span),
             ExprKind::BinOp(_, _, _) => {
                 let mut stack = vec![expr];
@@ -43,7 +46,9 @@ impl PubItem<'_> {
                 }
                 Ok(())
             }
-            ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) => self.check_expr(x, bound_locals, err_span),
+            ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) => {
+                self.check_expr(x, bound_locals, err_span)
+            }
             ExprKind::Call { callee, args, .. } => {
                 self.check_call(callee, args, bound_locals, err_span)
             }
@@ -66,12 +71,8 @@ impl PubItem<'_> {
                 self.check_struct_lit(name, fields, bound_locals, err_span)
             }
             ExprKind::EnumVariant {
-                enum_name,
-                payload,
-                ..
-            } => {
-                self.check_enum_variant(enum_name, payload.as_deref(), bound_locals, err_span)
-            }
+                enum_name, payload, ..
+            } => self.check_enum_variant(enum_name, payload.as_deref(), bound_locals, err_span),
             ExprKind::NewResource { name, .. } => self.check_new_resource(name, err_span),
             ExprKind::MethodCall {
                 receiver,
@@ -120,7 +121,14 @@ impl PubItem<'_> {
         bound_locals: &BTreeSet<String>,
         err_span: Span,
     ) -> Result<(), PkgError> {
-        let PubItem { name: pub_item_name, kind: pub_item_kind, spec, const_vis, source_map, .. } = *self;
+        let PubItem {
+            name: pub_item_name,
+            kind: pub_item_kind,
+            spec,
+            const_vis,
+            source_map,
+            ..
+        } = *self;
         if bound_locals.contains(name) {
             return Ok(());
         }
@@ -152,7 +160,15 @@ impl PubItem<'_> {
         bound_locals: &BTreeSet<String>,
         err_span: Span,
     ) -> Result<(), PkgError> {
-        let PubItem { name: pub_item_name, kind: pub_item_kind, spec, local, fn_vis, source_map, .. } = *self;
+        let PubItem {
+            name: pub_item_name,
+            kind: pub_item_kind,
+            spec,
+            local,
+            fn_vis,
+            source_map,
+            ..
+        } = *self;
         for a in args {
             self.check_expr(a, bound_locals, err_span)?;
         }
@@ -166,7 +182,10 @@ impl PubItem<'_> {
                 &spec.name,
                 err_span,
                 source_map,
-                &format!("mark fn '{}' as `pub` or make '{}' private", callee, pub_item_name),
+                &format!(
+                    "mark fn '{}' as `pub` or make '{}' private",
+                    callee, pub_item_name
+                ),
             ));
         }
         if !word_hash::is_builtin_callee(callee) {
@@ -218,7 +237,14 @@ impl PubItem<'_> {
         bound_locals: &BTreeSet<String>,
         err_span: Span,
     ) -> Result<(), PkgError> {
-        let PubItem { name: pub_item_name, kind: pub_item_kind, spec, type_vis, source_map, .. } = *self;
+        let PubItem {
+            name: pub_item_name,
+            kind: pub_item_kind,
+            spec,
+            type_vis,
+            source_map,
+            ..
+        } = *self;
         if let Some((owner_crate, orig_name, is_pub, _)) = type_vis.get(name) {
             if !is_pub {
                 return Err(span_error(
@@ -250,7 +276,14 @@ impl PubItem<'_> {
         bound_locals: &BTreeSet<String>,
         err_span: Span,
     ) -> Result<(), PkgError> {
-        let PubItem { name: pub_item_name, kind: pub_item_kind, spec, type_vis, source_map, .. } = *self;
+        let PubItem {
+            name: pub_item_name,
+            kind: pub_item_kind,
+            spec,
+            type_vis,
+            source_map,
+            ..
+        } = *self;
         if let Some((owner_crate, orig_name, is_pub, _)) = type_vis.get(enum_name) {
             if !is_pub {
                 return Err(span_error(
@@ -275,12 +308,15 @@ impl PubItem<'_> {
         Ok(())
     }
 
-    fn check_new_resource(
-        &self,
-        name: &str,
-        err_span: Span,
-    ) -> Result<(), PkgError> {
-        let PubItem { name: pub_item_name, kind: pub_item_kind, spec, type_vis, source_map, .. } = *self;
+    fn check_new_resource(&self, name: &str, err_span: Span) -> Result<(), PkgError> {
+        let PubItem {
+            name: pub_item_name,
+            kind: pub_item_kind,
+            spec,
+            type_vis,
+            source_map,
+            ..
+        } = *self;
         if let Some((owner_crate, orig_name, is_pub, _)) = type_vis.get(name) {
             if !is_pub {
                 return Err(span_error(
@@ -303,7 +339,14 @@ impl PubItem<'_> {
     }
 
     fn check_repeat_const(&self, const_name: &str, err_span: Span) -> Result<(), PkgError> {
-        let PubItem { name: pub_item_name, kind: pub_item_kind, spec, const_vis, source_map, .. } = *self;
+        let PubItem {
+            name: pub_item_name,
+            kind: pub_item_kind,
+            spec,
+            const_vis,
+            source_map,
+            ..
+        } = *self;
         if let Some((owner_crate, orig_name, is_pub)) = const_vis.get(const_name) {
             if !is_pub {
                 return Err(span_error(

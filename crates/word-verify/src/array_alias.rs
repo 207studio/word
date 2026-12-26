@@ -60,7 +60,9 @@ impl Place {
             (Place::Anywhere, _) | (_, Place::Anywhere) => true,
             (Place::Path(a), Place::Path(b)) => paths_overlap(a, b),
             (Place::Within(a), Place::Within(b)) => a == b,
-            (Place::Within(a), Place::Path(b)) | (Place::Path(b), Place::Within(a)) => *a == root(b),
+            (Place::Within(a), Place::Path(b)) | (Place::Path(b), Place::Within(a)) => {
+                *a == root(b)
+            }
         }
     }
 }
@@ -117,20 +119,30 @@ impl<'s> Scan<'s> {
                 }
             }
             ExprKind::Index(..) | ExprKind::FieldAccess(..) => self.place(e, mode, stack),
-            ExprKind::BinOp(_, l, r) => stack.extend([Item::Expr(l, Mode::Read), Item::Expr(r, Mode::Read)]),
+            ExprKind::BinOp(_, l, r) => {
+                stack.extend([Item::Expr(l, Mode::Read), Item::Expr(r, Mode::Read)])
+            }
             ExprKind::UnOp(_, x) | ExprKind::Cast(x, _) => stack.push(Item::Expr(x, Mode::Read)),
             ExprKind::ArrayRepeat(x, _) | ExprKind::ArrayRepeatConst(x, _) | ExprKind::Try(x) => {
                 stack.push(Item::Expr(x, Mode::Value))
             }
             ExprKind::ArrayLit(es) => stack.extend(es.iter().map(|x| Item::Expr(x, Mode::Value))),
-            ExprKind::StructLit { fields, .. } => stack.extend(fields.iter().map(|(_, x)| Item::Expr(x, Mode::Value))),
-            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(Item::Expr(p, Mode::Value)),
+            ExprKind::StructLit { fields, .. } => {
+                stack.extend(fields.iter().map(|(_, x)| Item::Expr(x, Mode::Value)))
+            }
+            ExprKind::EnumVariant {
+                payload: Some(p), ..
+            } => stack.push(Item::Expr(p, Mode::Value)),
             ExprKind::MethodCall { receiver, args, .. } => {
                 for x in std::iter::once(receiver.as_ref()).chain(args) {
                     self.escape(x, stack);
                 }
             }
-            ExprKind::IfExpr { cond, then_body, else_body } => {
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 stack.push(Item::Expr(cond, Mode::Read));
                 stack.extend(then_body.iter().chain(else_body).map(Item::Stmt));
             }
@@ -170,7 +182,12 @@ impl<'s> Scan<'s> {
             StmtKind::Let { value, .. } | StmtKind::Return(value) | StmtKind::Expr(value) => {
                 stack.push(Item::Expr(value, Mode::Value))
             }
-            StmtKind::LetMatch { name, scrutinee, arms, .. } => {
+            StmtKind::LetMatch {
+                name,
+                scrutinee,
+                arms,
+                ..
+            } => {
                 self.rebound.insert(name);
                 stack.push(Item::Expr(scrutinee, Mode::Value));
                 self.arms(arms, stack);
@@ -183,11 +200,22 @@ impl<'s> Scan<'s> {
                 self.touch(target).written = true;
                 stack.push(Item::Expr(value, Mode::Value));
             }
-            StmtKind::IndexAssign { array, index, value } => {
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
                 self.touch(array).written = true;
-                stack.extend([Item::Expr(index, Mode::Read), Item::Expr(value, Mode::Value)]);
+                stack.extend([
+                    Item::Expr(index, Mode::Read),
+                    Item::Expr(value, Mode::Value),
+                ]);
             }
-            StmtKind::If { cond, then_body, else_body } => {
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 stack.push(Item::Expr(cond, Mode::Read));
                 stack.extend(then_body.iter().chain(else_body).map(Item::Stmt));
             }
@@ -205,18 +233,45 @@ impl<'s> Scan<'s> {
 }
 
 impl<'a> Verifier<'a> {
-    fn writes_position(&self, table: &WriteTable, target: &Callee, sig: &FnDecl, at: usize) -> bool {
-        if sig.params.get(at).is_some_and(|p| p.ownership == Ownership::View) {
+    fn writes_position(
+        &self,
+        table: &WriteTable,
+        target: &Callee,
+        sig: &FnDecl,
+        at: usize,
+    ) -> bool {
+        if sig
+            .params
+            .get(at)
+            .is_some_and(|p| p.ownership == Ownership::View)
+        {
             return false;
         }
         if !matches!(target, Callee::Direct(_)) {
             return true;
         }
-        table.get(&fn_canonical_key(sig)).and_then(|w| w.bits.get(at).copied()).unwrap_or(true)
+        table
+            .get(&fn_canonical_key(sig))
+            .and_then(|w| w.bits.get(at).copied())
+            .unwrap_or(true)
     }
 
-    fn scan_call<'s>(&self, f: &FnDecl, table: &WriteTable, call: &'s Expr, scan: &mut Scan<'s>, stack: &mut Vec<Item<'s>>) {
-        let ExprKind::Call { callee, args, type_args } = &call.kind else { return };
+    fn scan_call<'s>(
+        &self,
+        f: &FnDecl,
+        table: &WriteTable,
+        call: &'s Expr,
+        scan: &mut Scan<'s>,
+        stack: &mut Vec<Item<'s>>,
+    ) {
+        let ExprKind::Call {
+            callee,
+            args,
+            type_args,
+        } = &call.kind
+        else {
+            return;
+        };
         let target = self.callee_of(f, call, callee);
         let Some(sig) = self.target_sig(f, &target, callee, type_args) else {
             let reads = callee == "slice.len" || callee.starts_with("slice.load");
@@ -278,7 +333,10 @@ impl<'a> Verifier<'a> {
     fn may_carry_slice(&self, f: &FnDecl, ty: &Type) -> bool {
         match ty {
             Type::Slice(_) | Type::TypeParam(_) | Type::Generic { .. } => true,
-            Type::Struct(name) => !self.structs.contains_key(name) || self.types.contains_slice_or_tp(&f.crate_name, ty, 0),
+            Type::Struct(name) => {
+                !self.structs.contains_key(name)
+                    || self.types.contains_slice_or_tp(&f.crate_name, ty, 0)
+            }
             Type::Enum(_) => self.types.contains_slice_or_tp(&f.crate_name, ty, 0),
             Type::Array(elem, _) | Type::NamedArray(elem, _) => self.may_carry_slice(f, elem),
             _ => false,
@@ -287,7 +345,10 @@ impl<'a> Verifier<'a> {
 
     fn has_visible_body(&self, f: &FnDecl) -> bool {
         let root = &self.cap_policy.crate_name;
-        let stripped = f.body.is_empty() && !root.is_empty() && !f.crate_name.is_empty() && f.crate_name != *root;
+        let stripped = f.body.is_empty()
+            && !root.is_empty()
+            && !f.crate_name.is_empty()
+            && f.crate_name != *root;
         !f.is_extern_c && !stripped
     }
 
@@ -304,19 +365,34 @@ impl<'a> Verifier<'a> {
             .collect();
         let mut table = WriteTable::new();
         for f in &units {
-            let bits = f.params.iter().map(|p| p.ownership == Ownership::Inout).collect();
-            table.insert(fn_canonical_key(f), ParamWrites { bits, callees: BTreeSet::new() });
+            let bits = f
+                .params
+                .iter()
+                .map(|p| p.ownership == Ownership::Inout)
+                .collect();
+            table.insert(
+                fn_canonical_key(f),
+                ParamWrites {
+                    bits,
+                    callees: BTreeSet::new(),
+                },
+            );
         }
         let mut first = true;
         loop {
             let mut changed = false;
             for f in &units {
-                let borrowable = f.params.iter().any(|p| !scalar(&p.ty) && p.ownership != Ownership::View);
+                let borrowable = f
+                    .params
+                    .iter()
+                    .any(|p| !scalar(&p.ty) && p.ownership != Ownership::View);
                 if !first && !borrowable {
                     continue;
                 }
                 let scan = self.scan_body(f, &f.body, &table);
-                let Some(entry) = table.get_mut(&fn_canonical_key(f)) else { continue };
+                let Some(entry) = table.get_mut(&fn_canonical_key(f)) else {
+                    continue;
+                };
                 for (bit, p) in entry.bits.iter_mut().zip(&f.params) {
                     if *bit || p.ownership == Ownership::View || scalar(&p.ty) {
                         continue;
@@ -338,13 +414,25 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn param_writes_digest(&self, f: &FnDecl) -> String {
-        let Some(table) = &self.param_writes else { return String::new() };
+        let Some(table) = &self.param_writes else {
+            return String::new();
+        };
         let own = fn_canonical_key(f);
-        let callees = table.get(&own).map(|w| w.callees.iter()).into_iter().flatten();
+        let callees = table
+            .get(&own)
+            .map(|w| w.callees.iter())
+            .into_iter()
+            .flatten();
         let mut out = String::new();
         for key in std::iter::once(&own).chain(callees) {
-            let Some(writes) = table.get(key).filter(|w| w.bits.contains(&true)) else { continue };
-            let bits: String = writes.bits.iter().map(|b| if *b { '1' } else { '0' }).collect();
+            let Some(writes) = table.get(key).filter(|w| w.bits.contains(&true)) else {
+                continue;
+            };
+            let bits: String = writes
+                .bits
+                .iter()
+                .map(|b| if *b { '1' } else { '0' })
+                .collect();
             out.push_str(&format!("|w:{key}={bits}"));
         }
         out
@@ -352,7 +440,9 @@ impl<'a> Verifier<'a> {
 
     pub(crate) fn array_escapes(&mut self, f: &FnDecl, body: &[Stmt]) -> BTreeSet<String> {
         self.ensure_param_writes();
-        let Some(table) = self.param_writes.clone() else { return BTreeSet::new() };
+        let Some(table) = self.param_writes.clone() else {
+            return BTreeSet::new();
+        };
         let scan = self.scan_body(f, body, &table);
         let mut out: BTreeSet<String> = scan
             .touched
@@ -379,23 +469,41 @@ impl<'a> Verifier<'a> {
         out
     }
 
-    pub(crate) fn mark_written_arrays(&self, target: &Callee, sig: &FnDecl, args: &[Expr], out: &mut BTreeSet<String>) {
-        let Some(table) = &self.param_writes else { return };
+    pub(crate) fn mark_written_arrays(
+        &self,
+        target: &Callee,
+        sig: &FnDecl,
+        args: &[Expr],
+        out: &mut BTreeSet<String>,
+    ) {
+        let Some(table) = &self.param_writes else {
+            return;
+        };
         for (at, (param, arg)) in sig.params.iter().zip(args).enumerate() {
             let aggregate = flat_array(&param.ty) || matches!(param.ty, Type::TypeParam(_));
-            let writes = param.ownership == Ownership::Inout || (aggregate && self.writes_position(table, target, sig, at));
+            let writes = param.ownership == Ownership::Inout
+                || (aggregate && self.writes_position(table, target, sig, at));
             if let Some(root) = place_root_var(arg).filter(|_| writes) {
                 out.insert(written_marker(root));
             }
         }
     }
 
-    pub(crate) fn pass_array_args(&self, call: &UserCall<'_>, st: &VerifyState, subst: &mut HashMap<String, LinExpr>) {
-        let CallCx { args, arg_infos, .. } = *call.cx;
+    pub(crate) fn pass_array_args(
+        &self,
+        call: &UserCall<'_>,
+        st: &VerifyState,
+        subst: &mut HashMap<String, LinExpr>,
+    ) {
+        let CallCx {
+            args, arg_infos, ..
+        } = *call.cx;
         for (at, (param, arg)) in call.sig.params.iter().zip(args).enumerate() {
             let elements = match &arg.kind {
                 ExprKind::Var(name) => st.array_elements(name),
-                ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..) | ExprKind::ArrayRepeatConst(..) => {
+                ExprKind::ArrayLit(_)
+                | ExprKind::ArrayRepeat(..)
+                | ExprKind::ArrayRepeatConst(..) => {
                     arg_infos.get(at).and_then(|info| info.elements.clone())
                 }
                 _ => None,
@@ -409,18 +517,35 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn havoc_written_arrays(&self, call: &UserCall<'_>, st: &mut VerifyState, subst: &mut HashMap<String, LinExpr>) {
+    pub(crate) fn havoc_written_arrays(
+        &self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        subst: &mut HashMap<String, LinExpr>,
+    ) {
         let CallCx { args, target, .. } = *call.cx;
-        let Some(table) = self.param_writes.clone() else { return };
+        let Some(table) = self.param_writes.clone() else {
+            return;
+        };
         for (at, (param, arg)) in call.sig.params.iter().zip(args).enumerate() {
             let inout = param.ownership == Ownership::Inout;
-            let writes = inout || (!scalar(&param.ty) && self.writes_position(&table, target, call.sig, at));
-            let Some(root) = place_root_var(arg).filter(|root| writes && st.tracked(root).is_some()) else { continue };
+            let writes =
+                inout || (!scalar(&param.ty) && self.writes_position(&table, target, call.sig, at));
+            let Some(root) =
+                place_root_var(arg).filter(|root| writes && st.tracked(root).is_some())
+            else {
+                continue;
+            };
             self.havoc_array(st, root);
             if !inout || !matches!(arg.kind, ExprKind::Var(_)) {
                 continue;
             }
-            for (k, (lin, _)) in st.array_elements(root).iter().flat_map(|e| e.iter()).enumerate() {
+            for (k, (lin, _)) in st
+                .array_elements(root)
+                .iter()
+                .flat_map(|e| e.iter())
+                .enumerate()
+            {
                 if let Some(lin) = lin {
                     subst.insert(element_key(&param.name, k), lin.clone());
                 }
@@ -434,7 +559,9 @@ impl<'a> Verifier<'a> {
         }
         match &arg.kind {
             ExprKind::Index(..) | ExprKind::FieldAccess(..) => Some(match place_root_var(arg) {
-                Some(root) if !matches!(st.var_types.get(root), Some(Type::Slice(_))) => Place::Within(root.to_string()),
+                Some(root) if !matches!(st.var_types.get(root), Some(Type::Slice(_))) => {
+                    Place::Within(root.to_string())
+                }
                 _ => Place::Anywhere,
             }),
             ExprKind::Call { .. } => self
@@ -446,8 +573,18 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn check_array_aliases(&mut self, call: &UserCall<'_>, st: &VerifyState) {
-        let CallCx { f, expr, callee, args, arg_infos, target, .. } = *call.cx;
-        let Some(table) = self.param_writes.clone() else { return };
+        let CallCx {
+            f,
+            expr,
+            callee,
+            args,
+            arg_infos,
+            target,
+            ..
+        } = *call.cx;
+        let Some(table) = self.param_writes.clone() else {
+            return;
+        };
         let sites: Vec<(usize, Place, bool, bool)> = call
             .sig
             .params
@@ -457,8 +594,16 @@ impl<'a> Verifier<'a> {
             .filter(|(_, (param, _))| !scalar(&param.ty))
             .filter_map(|(at, (_, arg))| {
                 let place = self.argument_place(f, st, arg)?;
-                let flat = arg_infos.get(at).and_then(|i| i.ty.as_ref()).is_some_and(flat_array);
-                Some((at, place, flat, self.writes_position(&table, target, call.sig, at)))
+                let flat = arg_infos
+                    .get(at)
+                    .and_then(|i| i.ty.as_ref())
+                    .is_some_and(flat_array);
+                Some((
+                    at,
+                    place,
+                    flat,
+                    self.writes_position(&table, target, call.sig, at),
+                ))
             })
             .collect();
         for (n, (first, a, a_flat, a_writes)) in sites.iter().enumerate() {
@@ -467,7 +612,9 @@ impl<'a> Verifier<'a> {
                     continue;
                 }
                 let reported = self.diagnostics.iter().any(|d| {
-                    d.code == "E_ALIAS_CONFLICT" && d.function == f.name && d.span.line == expr.span.line
+                    d.code == "E_ALIAS_CONFLICT"
+                        && d.function == f.name
+                        && d.span.line == expr.span.line
                 });
                 if reported {
                     continue;

@@ -18,8 +18,16 @@ pub(crate) struct DropReach<'t, 'a> {
 }
 
 impl<'t, 'a> DropReach<'t, 'a> {
-    pub(crate) fn new(program: &'a Program, table: &'t TypeTable<'a>, glue: BTreeSet<String>) -> Self {
-        let mut reach = DropReach { table, glue, dropped_params: BTreeMap::new() };
+    pub(crate) fn new(
+        program: &'a Program,
+        table: &'t TypeTable<'a>,
+        glue: BTreeSet<String>,
+    ) -> Self {
+        let mut reach = DropReach {
+            table,
+            glue,
+            dropped_params: BTreeMap::new(),
+        };
         for d in &program.drops {
             let mut named = BTreeSet::new();
             for_each_type(&d.body, &mut |ty| named_params(ty, &mut named));
@@ -58,7 +66,8 @@ impl<'t, 'a> DropReach<'t, 'a> {
             Type::Array(e, _) | Type::NamedArray(e, _) => self.generic_keys(crate_name, e, visit),
             Type::Generic { name, args } => {
                 visit(self.table.type_key(crate_name, name));
-                args.iter().for_each(|a| self.generic_keys(crate_name, a, visit));
+                args.iter()
+                    .for_each(|a| self.generic_keys(crate_name, a, visit));
             }
             _ => {}
         }
@@ -66,7 +75,11 @@ impl<'t, 'a> DropReach<'t, 'a> {
 
     fn dropped_args<'x>(&self, key: &str, args: &'x [Type]) -> Vec<&'x Type> {
         let dropped = self.dropped_params.get(key);
-        dropped.into_iter().flatten().filter_map(|i| args.get(*i)).collect()
+        dropped
+            .into_iter()
+            .flatten()
+            .filter_map(|i| args.get(*i))
+            .collect()
     }
 
     fn exposed_params(&self, crate_name: &str, ty: &Type, out: &mut BTreeSet<String>) {
@@ -101,7 +114,12 @@ impl<'t, 'a> DropReach<'t, 'a> {
         }
     }
 
-    pub(crate) fn argument_targets(&self, f: &FnDecl, self_name: Option<&str>, drops: &[(String, Span)]) -> BTreeSet<String> {
+    pub(crate) fn argument_targets(
+        &self,
+        f: &FnDecl,
+        self_name: Option<&str>,
+        drops: &[(String, Span)],
+    ) -> BTreeSet<String> {
         let wanted: BTreeSet<&str> = drops
             .iter()
             .map(|(key, _)| key.as_str())
@@ -124,16 +142,24 @@ impl<'t, 'a> DropReach<'t, 'a> {
                 continue;
             };
             let key = self.table.type_key(&f.crate_name, name);
-            if wanted.contains(key.as_str()) && examined.insert(ty.display()) && self.drops_instance(f, self_name, &key, drops, &ty) {
+            if wanted.contains(key.as_str())
+                && examined.insert(ty.display())
+                && self.drops_instance(f, self_name, &key, drops, &ty)
+            {
                 for arg in self.dropped_args(&key, args) {
                     self.targets(&f.crate_name, arg, &mut out);
                 }
             }
-            pending.extend(args.iter().map(|a| (f.crate_name.clone(), a.clone(), false)));
+            pending.extend(
+                args.iter()
+                    .map(|a| (f.crate_name.clone(), a.clone(), false)),
+            );
             pending.push((f.crate_name.clone(), Type::Struct(name.clone()), false));
         }
         for_each_expr(&f.body, &mut |e| {
-            expr_types(e, &mut |ty| pending.push((f.crate_name.clone(), ty.clone(), false)));
+            expr_types(e, &mut |ty| {
+                pending.push((f.crate_name.clone(), ty.clone(), false))
+            });
             if let ExprKind::Call { callee, .. } = &e.kind {
                 if let Some(sig) = self.table.sig(&f.crate_name, callee) {
                     pending.push((f.crate_name.clone(), sig.ret_ty.clone(), true));
@@ -163,14 +189,22 @@ impl<'t, 'a> DropReach<'t, 'a> {
                     open |= foreign && !params.is_empty();
                 }
             }
-            pending.extend(args.iter().map(|a| (crate_name.clone(), a.clone(), foreign)));
+            pending.extend(
+                args.iter()
+                    .map(|a| (crate_name.clone(), a.clone(), foreign)),
+            );
             if expanded.insert(key) {
-                let owner = match (self.table.struct_decl(&crate_name, name), self.table.enum_decl(&crate_name, name)) {
+                let owner = match (
+                    self.table.struct_decl(&crate_name, name),
+                    self.table.enum_decl(&crate_name, name),
+                ) {
                     (Some(s), _) => s.crate_name.clone(),
                     (None, Some(e)) => e.crate_name.clone(),
                     (None, None) => continue,
                 };
-                let members = self.table.members(&crate_name, &Type::Struct(name.to_string()));
+                let members = self
+                    .table
+                    .members(&crate_name, &Type::Struct(name.to_string()));
                 pending.extend(members.into_iter().map(|m| (owner.clone(), m, true)));
             }
         }
@@ -180,10 +214,20 @@ impl<'t, 'a> DropReach<'t, 'a> {
         out
     }
 
-    fn drops_instance(&self, f: &FnDecl, self_name: Option<&str>, key: &str, drops: &[(String, Span)], instance: &Type) -> bool {
+    fn drops_instance(
+        &self,
+        f: &FnDecl,
+        self_name: Option<&str>,
+        key: &str,
+        drops: &[(String, Span)],
+        instance: &Type,
+    ) -> bool {
         let count = |drops: &[(String, Span)]| drops.iter().filter(|(k, _)| k == key).count();
         let mut without = f.clone();
-        without.params.iter_mut().for_each(|p| erase(&mut p.ty, instance));
+        without
+            .params
+            .iter_mut()
+            .for_each(|p| erase(&mut p.ty, instance));
         erase_lets(&mut without.body, instance);
         count(&analyze(self.table, &without, self_name).drops) < count(drops)
     }
@@ -203,10 +247,17 @@ fn erase_lets(stmts: &mut [Stmt], instance: &Type) {
             StmtKind::Let { ty, .. } => erase(ty, instance),
             StmtKind::LetMatch { ty, arms, .. } => {
                 erase(ty, instance);
-                arms.iter_mut().for_each(|a| erase_lets(&mut a.body, instance));
+                arms.iter_mut()
+                    .for_each(|a| erase_lets(&mut a.body, instance));
             }
-            StmtKind::Match { arms, .. } => arms.iter_mut().for_each(|a| erase_lets(&mut a.body, instance)),
-            StmtKind::If { then_body, else_body, .. } => {
+            StmtKind::Match { arms, .. } => arms
+                .iter_mut()
+                .for_each(|a| erase_lets(&mut a.body, instance)),
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
                 erase_lets(then_body, instance);
                 erase_lets(else_body, instance);
             }
@@ -227,13 +278,22 @@ fn definitions(program: &Program) -> Vec<Definition<'_>> {
         key: type_key(&e.crate_name, &e.name),
         crate_name: &e.crate_name,
         params: &e.type_params,
-        members: e.variants.iter().filter_map(|v| v.payload.as_ref()).collect(),
+        members: e
+            .variants
+            .iter()
+            .filter_map(|v| v.payload.as_ref())
+            .collect(),
     });
-    structs.chain(enums).filter(|d| !d.params.is_empty()).collect()
+    structs
+        .chain(enums)
+        .filter(|d| !d.params.is_empty())
+        .collect()
 }
 
 fn positions(params: &[String], named: &BTreeSet<String>) -> Vec<usize> {
-    (0..params.len()).filter(|i| named.contains(&params[*i])).collect()
+    (0..params.len())
+        .filter(|i| named.contains(&params[*i]))
+        .collect()
 }
 
 fn named_params(ty: &Type, out: &mut BTreeSet<String>) {
@@ -268,10 +328,20 @@ fn for_each_type(stmts: &[Stmt], visit: &mut dyn FnMut(&Type)) {
 
 fn expr_types(e: &Expr, visit: &mut dyn FnMut(&Type)) {
     match &e.kind {
-        ExprKind::Call { callee, type_args, .. } if callee != "mem.size_of" => type_args.iter().for_each(visit),
-        ExprKind::StructLit { name, type_args, .. } | ExprKind::EnumVariant { enum_name: name, type_args, .. } => {
-            visit(&Type::Generic { name: name.clone(), args: type_args.clone() })
+        ExprKind::Call {
+            callee, type_args, ..
+        } if callee != "mem.size_of" => type_args.iter().for_each(visit),
+        ExprKind::StructLit {
+            name, type_args, ..
         }
+        | ExprKind::EnumVariant {
+            enum_name: name,
+            type_args,
+            ..
+        } => visit(&Type::Generic {
+            name: name.clone(),
+            args: type_args.clone(),
+        }),
         _ => {}
     }
 }

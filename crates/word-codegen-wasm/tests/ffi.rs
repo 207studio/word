@@ -28,7 +28,8 @@ fn node(wasm: &[u8], env: &str, body: &str) -> Option<String> {
         return None;
     }
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("word_wasm_ffi_{}_{}.wasm", std::process::id(), id));
+    let path =
+        std::env::temp_dir().join(format!("word_wasm_ffi_{}_{}.wasm", std::process::id(), id));
     fs::write(&path, wasm).expect("write wasm");
     let script = format!(
         "const fs=require('fs');const log=[];let e;\
@@ -132,8 +133,16 @@ fn imported_functions_follow_the_c_abi_and_canonicalise_returns() {
     hosts.register("h_many", |_, a| {
         let d = f64::from_bits(a[3] as u64);
         let e = f64::from(f32::from_bits(a[4] as u32));
-        Ok(a[0] + 2 * a[1] + 3 * a[2] + (10.0 * d) as i64 + (100.0 * e) as i64 + a[5]
-            + a[6] + 5 * a[7] + 7 * a[8] + a[9])
+        Ok(a[0]
+            + 2 * a[1]
+            + 3 * a[2]
+            + (10.0 * d) as i64
+            + (100.0 * e) as i64
+            + a[5]
+            + a[6]
+            + 5 * a[7]
+            + 7 * a[8]
+            + a[9])
     });
     let env = "h_u8:()=>511,h_i8:()=>255,h_u16:()=>-1,h_i16:()=>65535,h_u32:()=>-1,h_i32:()=>-5,\
         h_usize:()=>-1,h_bool:()=>1,h_u64:x=>BigInt.asIntN(64,18446744073709551615n-BigInt.asUintN(64,x)),\
@@ -201,7 +210,11 @@ fn unit_externs_slices_strings_and_inout_pointers() {
         note:x=>{log.push(String(x));}";
     let expected = check_main(src, env, &hosts);
     let notes = seen.borrow().join(",");
-    if let Some(out) = node(&compile(src), env, "const v=e.main();console.log(v+'|'+log.join(','));") {
+    if let Some(out) = node(
+        &compile(src),
+        env,
+        "const v=e.main();console.log(v+'|'+log.join(','));",
+    ) {
         assert_eq!(out, format!("{}|{}", expected, notes));
     }
 }
@@ -323,7 +336,11 @@ fn imports_shift_function_indices_and_export_section_is_well_formed() {
         pub extern "C" fn root(x: f64) -> f64 eff { ffi } { ret sqrt(x); }
         fn main() -> i64 eff { ffi } { ret helper(10) + (root(81.0) as i64); }
     "#;
-    check_main(src, "labs:x=>x<0n?-x:x,sqrt:Math.sqrt", &HostRegistry::new());
+    check_main(
+        src,
+        "labs:x=>x<0n?-x:x,sqrt:Math.sqrt",
+        &HostRegistry::new(),
+    );
     let wasm = compile(src);
     if let Some(out) = node(
         &wasm,
@@ -332,7 +349,10 @@ fn imports_shift_function_indices_and_export_section_is_well_formed() {
          console.log(JSON.stringify([WebAssembly.Module.imports(m).map(i=>i.module+'.'+i.name),\
          Object.keys(e).sort(),String(e.api(4n)),e.root(16)]));",
     ) {
-        assert_eq!(out, r#"[["env.labs","env.sqrt"],["api","main","memory","root"],"10",4]"#);
+        assert_eq!(
+            out,
+            r#"[["env.labs","env.sqrt"],["api","main","memory","root"],"10",4]"#
+        );
     }
 }
 
@@ -357,7 +377,11 @@ fn scalar_imports_can_access_memory_even_without_stack_slots() {
 fn conflicting_export_names_are_rejected() {
     let program = parse("pub extern \"C\" fn memory(inout x: i64) { x = 1; }");
     let error = CodegenWasm::compile_to_wasm_bytes(&program).expect_err("duplicate export");
-    assert!(error.contains("duplicate export name 'memory'"), "{}", error);
+    assert!(
+        error.contains("duplicate export name 'memory'"),
+        "{}",
+        error
+    );
 }
 
 #[test]

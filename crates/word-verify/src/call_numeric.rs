@@ -1,22 +1,42 @@
 use crate::call::CallCx;
-use crate::smt_bridge::Obligation;
-use word_ast::ast::*;
-use word_smt::{Formula, LinExpr};
 use crate::numeric::fold_builtin;
+use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, VerifyState};
 use crate::Verifier;
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
 
 impl<'a> Verifier<'a> {
     pub(crate) fn judge_numeric_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, callee, args, arg_infos, arg_lins, .. } = *cx;
+        let CallCx {
+            f,
+            expr,
+            callee,
+            args,
+            arg_infos,
+            arg_lins,
+            ..
+        } = *cx;
         for (info, a) in arg_infos.iter().zip(args) {
             if info.ty.as_ref().is_some_and(Type::is_float) {
-                self.type_mismatch(f, &a.span, format!("`{}` does not accept the float `{}`", callee, a.to_source()));
+                self.type_mismatch(
+                    f,
+                    &a.span,
+                    format!("`{}` does not accept the float `{}`", callee, a.to_source()),
+                );
             }
         }
-        let ty = self.common_int_type(f, (&arg_infos[0], &args[0]), (&arg_infos[1], &args[1]), &expr.span);
+        let ty = self.common_int_type(
+            f,
+            (&arg_infos[0], &args[0]),
+            (&arg_infos[1], &args[1]),
+            &expr.span,
+        );
         let constant = |i: usize| arg_lins[i].as_ref().and_then(LinExpr::as_const);
-        if let Some(value) = constant(0).zip(constant(1)).and_then(|(a, b)| fold_builtin(callee, a, b, &ty)) {
+        if let Some(value) = constant(0)
+            .zip(constant(1))
+            .and_then(|(a, b)| fold_builtin(callee, a, b, &ty))
+        {
             return ExprInfo::with_lin(LinExpr::constant(value), ty);
         }
         let r = st.fresh(match callee {

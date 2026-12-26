@@ -29,11 +29,8 @@ fn ir(src: &str) -> IrModule {
 
 fn node(wasm: &[u8], body: &str) -> String {
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "word_wasm_rt_{}_{}.wasm",
-        std::process::id(),
-        id
-    ));
+    let path =
+        std::env::temp_dir().join(format!("word_wasm_rt_{}_{}.wasm", std::process::id(), id));
     fs::write(&path, wasm).expect("write wasm");
     let script = format!(
         "const fs = require('fs'); WebAssembly.instantiate(fs.readFileSync(process.argv[1])).then(r => {{ \
@@ -117,7 +114,9 @@ fn realloc_validates_sizes_and_lifetime_before_copying() {
         "let q = mem.realloc(p, 8, 16); mem.free(p, 8)",
         "mem.free(p, 8); let q = mem.realloc(p, 8, 16)",
     ] {
-        traps(&format!("fn main() -> i64 {{ let p = mem.alloc(8); {body}; ret 0 }}"));
+        traps(&format!(
+            "fn main() -> i64 {{ let p = mem.alloc(8); {body}; ret 0 }}"
+        ));
     }
 }
 

@@ -1,3 +1,4 @@
+use crate::DiagCause;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -7,14 +8,30 @@ use word_smt::{Formula, LinExpr};
 
 const MAX_TERM_DEPTH: usize = 128;
 
+#[derive(Debug)]
+pub(crate) struct Guard {
+    pub(crate) condition: Formula,
+    pub(crate) facts: Option<Formula>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Term {
     Input,
+    Contract,
     Linear(LinExpr),
-    Binary { op: BinOp, lhs: LinExpr, rhs: LinExpr, ty: Type },
-    Element { base: String, index: LinExpr, len: LinExpr },
+    Binary {
+        op: BinOp,
+        lhs: LinExpr,
+        rhs: LinExpr,
+        ty: Type,
+    },
+    Element {
+        base: String,
+        index: LinExpr,
+        len: LinExpr,
+    },
     Truth(Rc<(Formula, Formula)>),
-    Branch(Vec<(Rc<Formula>, LinExpr)>),
+    Branch(Vec<(Rc<Guard>, LinExpr)>),
 }
 
 #[derive(Debug)]
@@ -38,7 +55,11 @@ pub(crate) type Model = BTreeMap<String, i128>;
 
 impl Terms {
     pub(crate) fn issue(&mut self, name: &str) {
-        let fresh = if self.havocking { Slot::Known(Term::Input) } else { Slot::Opaque };
+        let fresh = if self.havocking {
+            Slot::Known(Term::Contract)
+        } else {
+            Slot::Opaque
+        };
         self.slots
             .entry(name.to_string())
             .and_modify(|slot| *slot = Slot::Unusable)
@@ -55,10 +76,10 @@ impl Terms {
                 vacant.insert(Slot::Known(term));
             }
             Entry::Occupied(mut occupied) => match (occupied.get(), term) {
-                (Slot::Opaque | Slot::Known(Term::Input), term) => {
+                (Slot::Known(_), Term::Input) => {}
+                (Slot::Opaque | Slot::Known(Term::Input | Term::Contract), term) => {
                     occupied.insert(Slot::Known(term));
                 }
-                (Slot::Known(_), Term::Input) => {}
                 _ => {
                     occupied.insert(Slot::Unusable);
                 }
@@ -79,7 +100,9 @@ impl Terms {
 
     pub(crate) fn binary_of(&self, name: &str) -> Option<(BinOp, LinExpr, LinExpr, Type)> {
         match self.slots.get(name) {
-            Some(Slot::Known(Term::Binary { op, lhs, rhs, ty })) => Some((*op, lhs.clone(), rhs.clone(), ty.clone())),
+            Some(Slot::Known(Term::Binary { op, lhs, rhs, ty })) => {
+                Some((*op, lhs.clone(), rhs.clone(), ty.clone()))
+            }
             _ => None,
         }
     }
@@ -100,16 +123,30 @@ pub(crate) struct Candidate<'a> {
     pub(crate) model: &'a Model,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replay {
+    Inputs,
+    Contracts,
+    LoopModel,
+}
+
 struct Exact<'a> {
     candidate: Candidate<'a>,
-    fall_back_to_model: bool,
+    replay: Replay,
+    read_contract: bool,
     values: HashMap<String, Option<i128>>,
     elements: HashMap<(String, i128), i128>,
 }
 
 impl<'a> Exact<'a> {
-    fn new(candidate: Candidate<'a>, fall_back_to_model: bool) -> Self {
-        Self { candidate, fall_back_to_model, values: HashMap::new(), elements: HashMap::new() }
+    fn new(candidate: Candidate<'a>, replay: Replay) -> Self {
+        Self {
+            candidate,
+            replay,
+            read_contract: false,
+            values: HashMap::new(),
+            elements: HashMap::new(),
+        }
     }
 
     fn input(&self, name: &str) -> Option<i128> {
@@ -138,10 +175,13 @@ impl<'a> Exact<'a> {
         let exact = match terms.slots.get(name) {
             Some(Slot::Known(term)) => self.term(name, term, depth + 1),
             Some(Slot::Opaque | Slot::Unusable) => None,
-            None => self.names_a_parameter(name).then(|| self.input(name)).flatten(),
+            None => self
+                .names_a_parameter(name)
+                .then(|| self.input(name))
+                .flatten(),
         };
         let value = match exact {
-            None if self.fall_back_to_model => self.candidate.model.get(name).copied(),
+            None if self.replay == Replay::LoopModel => self.candidate.model.get(name).copied(),
             exact => exact,
         };
         self.values.insert(name.to_string(), value);
@@ -151,6 +191,14 @@ impl<'a> Exact<'a> {
     fn term(&mut self, name: &str, term: &Term, depth: usize) -> Option<i128> {
         match term {
             Term::Input => self.input(name),
+            Term::Contract => {
+                self.read_contract = true;
+                if self.replay == Replay::Inputs {
+                    None
+                } else {
+                    self.input(name)
+                }
+            }
             Term::Linear(lin) => self.lin(lin, depth),
             Term::Binary { op, lhs, rhs, ty } => {
                 let a = self.lin(lhs, depth)?;
@@ -174,16 +222,24 @@ impl<'a> Exact<'a> {
                 }
             }
             Term::Branch(arms) => {
-                let (_, value) = arms.iter().find(|(guard, _)| self.formula(guard, depth) == Some(true))?;
+                let (_, value) = arms.iter().find(|(guard, _)| {
+                    let test = match self.replay {
+                        Replay::Inputs => &guard.condition,
+                        _ => guard.facts.as_ref().unwrap_or(&guard.condition),
+                    };
+                    self.formula(test, depth) == Some(true)
+                })?;
                 self.lin(value, depth)
             }
         }
     }
 
     fn lin(&mut self, lin: &LinExpr, depth: usize) -> Option<i128> {
-        lin.coeffs.iter().try_fold(lin.constant, |sum, (name, coeff)| {
-            sum.checked_add(self.value(name, depth)?.checked_mul(*coeff)?)
-        })
+        lin.coeffs
+            .iter()
+            .try_fold(lin.constant, |sum, (name, coeff)| {
+                sum.checked_add(self.value(name, depth)?.checked_mul(*coeff)?)
+            })
     }
 
     fn formula(&mut self, formula: &Formula, depth: usize) -> Option<bool> {
@@ -196,6 +252,11 @@ impl<'a> Exact<'a> {
             Formula::And(parts) => self.junction(parts, false, depth),
             Formula::Or(parts) => self.junction(parts, true, depth),
         }
+    }
+
+    fn falsifies(&mut self, guards: &[Formula], goal: &Formula) -> bool {
+        guards.iter().all(|g| self.formula(g, 0) == Some(true))
+            && self.formula(goal, 0) == Some(false)
     }
 
     fn junction(&mut self, parts: &[Formula], decisive: bool, depth: usize) -> Option<bool> {
@@ -217,7 +278,11 @@ fn apply(op: BinOp, a: i128, b: i128, ty: &Type) -> Option<i128> {
     if !fits(a) {
         return None;
     }
-    let shift = || u32::try_from(b).ok().filter(|k| ty.bit_width().is_some_and(|w| *k < w) && a >= 0);
+    let shift = || {
+        u32::try_from(b)
+            .ok()
+            .filter(|k| ty.bit_width().is_some_and(|w| *k < w) && a >= 0)
+    };
     let traps = b == 0 || (lo < 0 && a == lo && b == -1);
     let result = match op {
         BinOp::Mul => a.checked_mul(b),
@@ -237,25 +302,55 @@ pub(crate) fn falsifying_witness(
     candidate: Candidate<'_>,
     assumptions: &[Formula],
     ranges: &[Range],
+    guards: &[Formula],
     goal: &Formula,
-) -> Option<Model> {
+) -> Option<(DiagCause, Model)> {
     if candidate.terms.lost_assumption {
         return None;
     }
-    let mut exact = Exact::new(candidate, false);
-    let assumed = assumptions.iter().all(|fact| exact.formula(fact, 0) == Some(true));
+    let mut exact = Exact::new(candidate, Replay::Contracts);
+    let assumed = assumptions
+        .iter()
+        .all(|fact| exact.formula(fact, 0) == Some(true));
     let in_range = assumed
         && ranges
             .iter()
             .all(|(lin, lo, hi)| exact.lin(lin, 0).is_some_and(|v| v >= *lo && v <= *hi));
-    if !in_range || exact.formula(goal, 0) != Some(false) {
+    if !in_range || !exact.falsifies(guards, goal) {
         return None;
     }
     let mut witness = candidate.model.clone();
-    witness.extend(exact.values.into_iter().filter_map(|(name, value)| Some((name, value?))));
-    Some(witness)
+    witness.extend(
+        exact
+            .values
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?))),
+    );
+    if !exact.read_contract {
+        return Some((DiagCause::RealCounterexample, witness));
+    }
+    let mut direct = Exact::new(
+        Candidate {
+            model: &witness,
+            ..candidate
+        },
+        Replay::Inputs,
+    );
+    direct.elements = exact.elements;
+    if assumptions
+        .iter()
+        .any(|fact| direct.formula(fact, 0) == Some(false))
+    {
+        return None;
+    }
+    let cause = if direct.falsifies(guards, goal) {
+        DiagCause::RealCounterexample
+    } else {
+        DiagCause::ContractCounterexample
+    };
+    Some((cause, witness))
 }
 
 pub(crate) fn model_satisfies(candidate: Candidate<'_>, goal: &Formula) -> bool {
-    Exact::new(candidate, true).formula(goal, 0) == Some(true)
+    Exact::new(candidate, Replay::LoopModel).formula(goal, 0) == Some(true)
 }

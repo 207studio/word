@@ -78,7 +78,13 @@ impl<'a> Source<'a> {
                 _ => depth,
             })
             .collect();
-        let source = Self { text, tokens, spans, depths, lines };
+        let source = Self {
+            text,
+            tokens,
+            spans,
+            depths,
+            lines,
+        };
         source.parses(&[]).then_some(source)
     }
 
@@ -88,7 +94,10 @@ impl<'a> Source<'a> {
         for (i, token) in self.tokens.iter().enumerate() {
             if next.next_if_eq(&&i).is_some() {
                 for kind in [TokenKind::Import, TokenKind::Str(String::new())] {
-                    tokens.push(Token { kind, span: token.span });
+                    tokens.push(Token {
+                        kind,
+                        span: token.span,
+                    });
                 }
             }
             tokens.push(token.clone());
@@ -111,7 +120,9 @@ impl<'a> Source<'a> {
 
     fn item_starts(&self) -> Vec<usize> {
         let candidates: Vec<usize> = (0..self.tokens.len())
-            .filter(|&i| self.depths[i] == 0 && (i == 0 || self.tokens[i - 1].kind != TokenKind::Pub))
+            .filter(|&i| {
+                self.depths[i] == 0 && (i == 0 || self.tokens[i - 1].kind != TokenKind::Pub)
+            })
             .filter(|&i| match &self.tokens[i].kind {
                 TokenKind::Import
                 | TokenKind::Use
@@ -122,7 +133,10 @@ impl<'a> Source<'a> {
                 | TokenKind::Fn
                 | TokenKind::Type
                 | TokenKind::Resource => true,
-                TokenKind::Ident(word) => matches!(word.as_str(), "opaque" | "extern" | "drop" | "iface" | "impl"),
+                TokenKind::Ident(word) => matches!(
+                    word.as_str(),
+                    "opaque" | "extern" | "drop" | "iface" | "impl"
+                ),
                 _ => false,
             })
             .collect();
@@ -141,8 +155,14 @@ impl<'a> Source<'a> {
     fn split_before(&self, token: usize) -> (usize, usize) {
         let offset = self.spans[token].start;
         let line_start = self.lines[self.line_of(offset)];
-        let first = token.checked_sub(1).map_or(0, |previous| self.after_line_of(previous));
-        if first > line_start { (offset, offset) } else { (first, line_start) }
+        let first = token
+            .checked_sub(1)
+            .map_or(0, |previous| self.after_line_of(previous));
+        if first > line_start {
+            (offset, offset)
+        } else {
+            (first, line_start)
+        }
     }
 
     fn comments(&self, start: usize, end: usize, declaration_follows: bool) -> (Vec<Part>, usize) {
@@ -184,7 +204,10 @@ fn tight(tokens: &[Token], text: &str, spans: &[Range<usize>]) -> String {
     let mut out = String::new();
     for (token, span) in tokens.iter().zip(spans) {
         let word = |c: char| c.is_alphanumeric() || c == '_';
-        let joined = matches!(token.kind, TokenKind::Lt | TokenKind::Gt | TokenKind::Comma | TokenKind::ColonColon);
+        let joined = matches!(
+            token.kind,
+            TokenKind::Lt | TokenKind::Gt | TokenKind::Comma | TokenKind::ColonColon
+        );
         if !joined && out.ends_with(|c| word(c) || matches!(c, '>' | ',')) {
             out.push(' ');
         }
@@ -207,9 +230,13 @@ impl Document {
     fn opaque(text: &str) -> Self {
         let mut doc = Self::default();
         if !text.is_empty() {
-            let part = Part { lead: String::new(), code: text.to_string() };
+            let part = Part {
+                lead: String::new(),
+                code: text.to_string(),
+            };
             doc.order.push(Slot::Item("<file>".to_string()));
-            doc.items.insert("<file>".to_string(), Item { part, home: None });
+            doc.items
+                .insert("<file>".to_string(), Item { part, home: None });
         }
         doc
     }
@@ -219,7 +246,9 @@ impl Document {
         let starts = source.item_starts();
         let mut doc = Self::default();
         let eof = source.tokens.len() - 1;
-        let end_of_code = eof.checked_sub(1).map_or(0, |last| source.after_line_of(last));
+        let end_of_code = eof
+            .checked_sub(1)
+            .map_or(0, |last| source.after_line_of(last));
         let splits: Vec<(usize, usize)> = starts.iter().map(|&t| source.split_before(t)).collect();
         for (index, &token) in starts.iter().enumerate() {
             let (begin, code) = splits[index];
@@ -243,7 +272,11 @@ impl Document {
     ) -> usize {
         let (units, rest) = source.comments(region.0, region.1, declaration_follows);
         for part in units {
-            self.push_item(format!("{}{}", COMMENT, comment_norm(&part.lead)), part, home);
+            self.push_item(
+                format!("{}{}", COMMENT, comment_norm(&part.lead)),
+                part,
+                home,
+            );
         }
         rest
     }
@@ -251,14 +284,24 @@ impl Document {
     fn push_item(&mut self, key: String, part: Part, home: Option<&str>) {
         let key = unique(&self.items, key);
         match home {
-            Some(shell) => self.members.entry(shell.to_string()).or_default().push(key.clone()),
+            Some(shell) => self
+                .members
+                .entry(shell.to_string())
+                .or_default()
+                .push(key.clone()),
             None => self.order.push(Slot::Item(key.clone())),
         }
         let home = home.map(str::to_string);
         self.items.insert(key, Item { part, home });
     }
 
-    fn add(&mut self, source: &Source, token: usize, end_token: usize, span: (usize, usize, usize)) {
+    fn add(
+        &mut self,
+        source: &Source,
+        token: usize,
+        end_token: usize,
+        span: (usize, usize, usize),
+    ) {
         let (begin, code, end) = span;
         let mut at = token;
         while source.tokens[at].kind == TokenKind::Pub
@@ -291,7 +334,11 @@ impl Document {
                 let brace = (at..end_token)
                     .find(|&i| source.depths[i] == 0 && source.tokens[i].kind == TokenKind::LBrace)
                     .unwrap_or(at);
-                let header = tight(&source.tokens[at..brace], source.text, &source.spans[at..brace]);
+                let header = tight(
+                    &source.tokens[at..brace],
+                    source.text,
+                    &source.spans[at..brace],
+                );
                 return self.add_shell(source, at, end_token, span, Some(header));
             }
             TokenKind::Ident(word) => format!("{}:{}", word, source.name_after(at)),
@@ -332,14 +379,22 @@ impl Document {
         self.order.push(Slot::Shell(shell.clone()));
         self.members.entry(shell.clone()).or_default();
         for (index, &token) in starts.iter().enumerate() {
-            let fn_token = if source.tokens[token].kind == TokenKind::Pub { token + 1 } else { token };
+            let fn_token = if source.tokens[token].kind == TokenKind::Pub {
+                token + 1
+            } else {
+                token
+            };
             let method = source.name_after(fn_token);
             let key = match &header {
                 Some(header) => format!("{}::{}", header, method),
                 None => format!("extern:{}", method),
             };
             let begin = self.push_comments(source, splits[index], true, Some(&shell));
-            self.push_item(key, source.part(begin, splits[index].1, splits[index + 1].0), Some(&shell));
+            self.push_item(
+                key,
+                source.part(begin, splits[index].1, splits[index + 1].0),
+                Some(&shell),
+            );
         }
         let rest = self.push_comments(source, (close_begin, close_code), false, Some(&shell));
         self.shells.insert(
@@ -366,9 +421,21 @@ impl Document {
             items: self
                 .items
                 .into_iter()
-                .map(|(key, item)| (rename(key), Item { home: item.home.map(rename), ..item }))
+                .map(|(key, item)| {
+                    (
+                        rename(key),
+                        Item {
+                            home: item.home.map(rename),
+                            ..item
+                        },
+                    )
+                })
                 .collect(),
-            shells: self.shells.into_iter().map(|(key, shell)| (rename(key), shell)).collect(),
+            shells: self
+                .shells
+                .into_iter()
+                .map(|(key, shell)| (rename(key), shell))
+                .collect(),
             members: self
                 .members
                 .into_iter()
@@ -387,14 +454,21 @@ impl Document {
             .map(|key| ShellUnit {
                 key: key.clone(),
                 header: self.shells[key].header.clone(),
-                members: self.members[key].iter().filter(|k| !is_comment(k)).cloned().collect(),
+                members: self.members[key]
+                    .iter()
+                    .filter(|k| !is_comment(k))
+                    .cloned()
+                    .collect(),
             })
             .collect()
     }
 
     fn comment_units(&self) -> Vec<CommentUnit> {
         let outer: Vec<&String> = self.order.iter().map(Slot::key).collect();
-        let bodies = self.members.iter().map(|(shell, keys)| (Some(shell), keys.iter().collect()));
+        let bodies = self
+            .members
+            .iter()
+            .map(|(shell, keys)| (Some(shell), keys.iter().collect()));
         let mut units = Vec::new();
         for (home, keys) in bodies.chain([(None, outer)]) {
             let mut after: Option<&String> = None;
@@ -409,7 +483,9 @@ impl Document {
                         before: None,
                     });
                 } else {
-                    units[first..].iter_mut().for_each(|unit| unit.before = Some(key.clone()));
+                    units[first..]
+                        .iter_mut()
+                        .for_each(|unit| unit.before = Some(key.clone()));
                     first = units.len();
                     after = Some(key);
                 }
@@ -445,7 +521,11 @@ impl Unit for ShellUnit {
     }
 
     fn identity(&self) -> String {
-        let names: Vec<&str> = self.members.iter().filter_map(|m| m.rsplit(':').next()).collect();
+        let names: Vec<&str> = self
+            .members
+            .iter()
+            .filter_map(|m| m.rsplit(':').next())
+            .collect();
         format!("shell:{} {{{}}}", self.header, names.join(", "))
     }
 
@@ -486,7 +566,11 @@ impl Unit for CommentUnit {
     }
 }
 
-fn pairs(left: usize, right: usize, likeness: impl Fn(usize, usize) -> Option<usize>) -> Vec<Option<usize>> {
+fn pairs(
+    left: usize,
+    right: usize,
+    likeness: impl Fn(usize, usize) -> Option<usize>,
+) -> Vec<Option<usize>> {
     let mut candidates = Vec::new();
     for l in 0..left {
         candidates.extend((0..right).filter_map(|r| Some((Reverse(likeness(l, r)?), l, r))));
@@ -510,7 +594,9 @@ fn aligned<U: Unit>(docs: [Document; 3], units: fn(&Document) -> Vec<U>) -> [Doc
     docs.map(|doc| {
         let own = units(&doc);
         let in_base = *base.get_or_insert(own.len());
-        let matched = pairs(known.len(), own.len(), |l, r| known[l].1.likeness(&own[r], l < in_base));
+        let matched = pairs(known.len(), own.len(), |l, r| {
+            known[l].1.likeness(&own[r], l < in_base)
+        });
         let mut names = BTreeMap::new();
         for (unit, matched) in own.into_iter().zip(matched) {
             let name = match matched {
@@ -545,7 +631,11 @@ fn code_norm(text: &str) -> String {
 fn merge_text(base: &str, a: &str, b: &str, norm: fn(&str) -> String) -> Option<String> {
     let (nb, na, nbb) = (norm(base), norm(a), norm(b));
     let pick = if na == nbb {
-        if a != base { a } else { b }
+        if a != base {
+            a
+        } else {
+            b
+        }
     } else if na == nb {
         b
     } else if nbb == nb {
@@ -672,7 +762,11 @@ impl Writer {
     }
 
     fn unit(&mut self, key: &str, text: &str) {
-        if self.detached && !self.separate && !text.is_empty() && strip_blank_lines(text).len() == text.len() {
+        if self.detached
+            && !self.separate
+            && !text.is_empty()
+            && strip_blank_lines(text).len() == text.len()
+        {
             self.end_line();
             self.out.push('\n');
         }
@@ -718,13 +812,28 @@ pub struct WordSourceMergeResult {
     pub conflicts: Vec<String>,
 }
 
-pub fn three_way_merge_word_source(base_src: &str, a_src: &str, b_src: &str) -> WordSourceMergeResult {
-    let parsed = (Document::parse(base_src), Document::parse(a_src), Document::parse(b_src));
+pub fn three_way_merge_word_source(
+    base_src: &str,
+    a_src: &str,
+    b_src: &str,
+) -> WordSourceMergeResult {
+    let parsed = (
+        Document::parse(base_src),
+        Document::parse(a_src),
+        Document::parse(b_src),
+    );
     let docs = match parsed {
         (Some(base), Some(a), Some(b)) => [base, a, b],
-        _ => [Document::opaque(base_src), Document::opaque(a_src), Document::opaque(b_src)],
+        _ => [
+            Document::opaque(base_src),
+            Document::opaque(a_src),
+            Document::opaque(b_src),
+        ],
     };
-    let [base, a, b] = aligned(aligned(docs, Document::shell_units), Document::comment_units);
+    let [base, a, b] = aligned(
+        aligned(docs, Document::shell_units),
+        Document::comment_units,
+    );
     let mut conflicts = Vec::new();
 
     let mut items: BTreeMap<&str, Item> = BTreeMap::new();
@@ -738,13 +847,22 @@ pub fn three_way_merge_word_source(base_src: &str, a_src: &str, b_src: &str) -> 
                 let empty = Part::default();
                 let (part, clean) = match base {
                     Some(base) => merge_part(&base.part, &a.part, &b.part),
-                    None if code_norm(&a.part.code) == code_norm(&b.part.code) => {
-                        merge_part(&Part { lead: empty.lead, code: a.part.code.clone() }, &a.part, &b.part)
-                    }
+                    None if code_norm(&a.part.code) == code_norm(&b.part.code) => merge_part(
+                        &Part {
+                            lead: empty.lead,
+                            code: a.part.code.clone(),
+                        },
+                        &a.part,
+                        &b.part,
+                    ),
                     None => (a.part.clone(), false),
                 };
                 let moved_by_a = base.map(|i| &i.home) != Some(&a.home);
-                let home = if moved_by_a { a.home.clone() } else { b.home.clone() };
+                let home = if moved_by_a {
+                    a.home.clone()
+                } else {
+                    b.home.clone()
+                };
                 (Item { part, home }, clean)
             },
         );
@@ -766,13 +884,26 @@ pub fn three_way_merge_word_source(base_src: &str, a_src: &str, b_src: &str) -> 
             |base, a, b| {
                 let fallback = Shell {
                     header: a.header.clone(),
-                    open: Part { lead: String::new(), code: a.open.code.clone() },
-                    close: Part { lead: String::new(), code: a.close.code.clone() },
+                    open: Part {
+                        lead: String::new(),
+                        code: a.open.code.clone(),
+                    },
+                    close: Part {
+                        lead: String::new(),
+                        code: a.close.code.clone(),
+                    },
                 };
                 let base = base.unwrap_or(&fallback);
                 let (open, open_clean) = merge_part(&base.open, &a.open, &b.open);
                 let (close, close_clean) = merge_part(&base.close, &a.close, &b.close);
-                (Shell { header: a.header.clone(), open, close }, open_clean && close_clean)
+                (
+                    Shell {
+                        header: a.header.clone(),
+                        open,
+                        close,
+                    },
+                    open_clean && close_clean,
+                )
             },
         );
         if !clean {
@@ -791,7 +922,8 @@ pub fn three_way_merge_word_source(base_src: &str, a_src: &str, b_src: &str) -> 
         }
     }
 
-    let trailer = merge_text(&base.trailer, &a.trailer, &b.trailer, comment_norm).unwrap_or_default();
+    let trailer =
+        merge_text(&base.trailer, &a.trailer, &b.trailer, comment_norm).unwrap_or_default();
 
     let survives = |slot: &Slot| match slot {
         Slot::Item(k) => items.get(k.as_str()).is_some_and(|i| i.home.is_none()),
@@ -803,8 +935,12 @@ pub fn three_way_merge_word_source(base_src: &str, a_src: &str, b_src: &str) -> 
         .filter(|s| survives(s))
         .map(|s| (s.clone(), false))
         .collect();
-    let after_headers =
-        |order: &[(Slot, bool)]| order.iter().rposition(|(s, _)| is_header(s)).map_or_else(|| leading_comments(order, Slot::key), |i| i + 1);
+    let after_headers = |order: &[(Slot, bool)]| {
+        order
+            .iter()
+            .rposition(|(s, _)| is_header(s))
+            .map_or_else(|| leading_comments(order, Slot::key), |i| i + 1)
+    };
     let mut declaration_cursor = None;
     for slot in a.order.iter().chain(&b.order) {
         if is_comment(slot.key()) || !survives(slot) || position(&order, slot).is_some() {
@@ -895,8 +1031,17 @@ fn body(
     sides: [&[String]; 2],
     items: &BTreeMap<&str, Item>,
 ) -> Vec<(String, bool)> {
-    let here = |key: &String| items.get(key.as_str()).is_some_and(|i| i.home.as_deref() == Some(shell));
-    let known = base.members.get(shell).into_iter().flatten().filter(|k| here(k));
+    let here = |key: &String| {
+        items
+            .get(key.as_str())
+            .is_some_and(|i| i.home.as_deref() == Some(shell))
+    };
+    let known = base
+        .members
+        .get(shell)
+        .into_iter()
+        .flatten()
+        .filter(|k| here(k));
     let mut order: Vec<(String, bool)> = known.map(|k| (k.clone(), false)).collect();
     for member in sides.into_iter().flatten().filter(|k| !is_comment(k)) {
         if here(member) && position(&order, member).is_none() {

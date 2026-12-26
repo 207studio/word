@@ -1,19 +1,23 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
-use word_ast::ast::{Program, Type, Expr};
-use word_parse::parser::Parser;
+use word_ast::ast::{Expr, Program, Type};
 use word_ast::sourcemap::SourceMap;
+use word_parse::parser::Parser;
 
+use super::alias_budget::AliasScope;
+use super::aliases::{alias_decls, order_local_aliases, referenced_names, AliasDecl, AliasMap};
+use super::consts::{
+    module_const_scopes, names_negative_bound_length, unfoldable_const_error, ConstValues,
+};
+use super::errors::syntax_error;
+use super::imports::{
+    augment_known_types_for_file, build_base_known_types, build_file_scope, CrateTypes, KnownTypes,
+};
+use super::symbols::{FileScope, RawCatalog, ResolvedExports, TokenizedFile};
 use crate::builtins::reject_builtin_names;
 use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::{PkgError, PkgErrorCode};
-use super::symbols::{TokenizedFile, RawCatalog, FileScope, ResolvedExports};
-use super::imports::{build_file_scope, build_base_known_types, augment_known_types_for_file, CrateTypes, KnownTypes};
-use super::aliases::{AliasMap, AliasDecl, alias_decls, referenced_names, order_local_aliases};
-use super::consts::{ConstValues, module_const_scopes, names_negative_bound_length, unfoldable_const_error};
-use super::errors::syntax_error;
-use super::alias_budget::AliasScope;
 
 #[derive(Clone, Copy)]
 pub(super) struct CrateInput<'a> {
@@ -36,25 +40,26 @@ pub(super) struct FrontEnd {
 }
 
 pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
-    let CrateInput { cname, spec, graph, files, raw_catalogs, exports: crate_exports, source_map } = input;
+    let CrateInput {
+        cname,
+        spec,
+        graph,
+        files,
+        raw_catalogs,
+        exports: crate_exports,
+        source_map,
+    } = input;
     // 2a. Validate all `use` statements per file and construct each file's import scope.
     let mut file_scopes = Vec::with_capacity(files.len());
     for tf in files {
-        let scope = build_file_scope(
-            spec,
-            &tf.raw_uses,
-            graph,
-            raw_catalogs,
-            source_map,
-        )?;
+        let scope = build_file_scope(spec, &tf.raw_uses, graph, raw_catalogs, source_map)?;
         file_scopes.push(scope);
     }
 
     // 2b. Pre-parse intra-crate type aliases so multi-file crates can reference aliases
     // defined in any `src/*.word` file regardless of filename order.
     let mut crate_local_aliases: HashMap<String, (Type, Option<Expr>)> = HashMap::new();
-    let mut dep_pub_aliases_qualified: HashMap<String, (Type, Option<Expr>)> =
-        HashMap::new();
+    let mut dep_pub_aliases_qualified: HashMap<String, (Type, Option<Expr>)> = HashMap::new();
     for dep_name in &spec.deps {
         let dep_ident = &graph.crates[dep_name].ident;
         if let Some(exp) = crate_exports.get(dep_name) {
@@ -68,12 +73,8 @@ pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
     }
 
     // Build baseline known structs/enums shared across the crate.
-    let (base_structs, base_enums) = build_base_known_types(
-        spec,
-        graph,
-        raw_catalogs,
-        &dep_pub_aliases_qualified,
-    );
+    let (base_structs, base_enums) =
+        build_base_known_types(spec, graph, raw_catalogs, &dep_pub_aliases_qualified);
 
     let alias_decls: Vec<AliasDecl> = files
         .iter()
@@ -91,7 +92,12 @@ pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
     .expanded_sizes(files, &alias_decls)?;
     let mentioned: Vec<HashSet<String>> = files
         .iter()
-        .map(|tf| referenced_names(&tf.tokens).into_iter().map(|(name, _)| name).collect())
+        .map(|tf| {
+            referenced_names(&tf.tokens)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        })
         .collect();
 
     let (crate_consts, visible_consts) =
@@ -142,22 +148,15 @@ pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
         );
         parser.bind_module_consts(visible_consts[file_idx].clone());
         let prog = parser.parse_program_raw().map_err(|e| {
-            unfoldable_const_error(
-                &e,
-                spec,
-                files,
-                &file_scopes,
-                raw_catalogs,
-                source_map,
-            )
-            .unwrap_or_else(|| {
-                let mut error =
-                    syntax_error(&e, false, &spec.name, &tf.path.display().to_string());
-                if names_negative_bound_length(&e, &tf.tokens) {
-                    error.code = PkgErrorCode::ConstEval;
-                }
-                error
-            })
+            unfoldable_const_error(&e, spec, files, &file_scopes, raw_catalogs, source_map)
+                .unwrap_or_else(|| {
+                    let mut error =
+                        syntax_error(&e, false, &spec.name, &tf.path.display().to_string());
+                    if names_negative_bound_length(&e, &tf.tokens) {
+                        error.code = PkgErrorCode::ConstEval;
+                    }
+                    error
+                })
         })?;
         reject_builtin_names(&prog, &spec.name, source_map)?;
         for ta in &prog.type_aliases {

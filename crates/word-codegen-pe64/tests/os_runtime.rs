@@ -4,9 +4,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use word_ast::ast::Program;
+use word_codegen_pe64::compile_to_pe64_bytes;
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
-use word_codegen_pe64::compile_to_pe64_bytes;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -73,7 +73,14 @@ fn run(src: &str, env: &str) -> Option<Outcome> {
     let dir = TempDir::new();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/win_shim.c");
     let built = Command::new("zig")
-        .args(["cc", "-target", "x86_64-linux-musl", "-O1", "-fno-omit-frame-pointer", "-o"])
+        .args([
+            "cc",
+            "-target",
+            "x86_64-linux-musl",
+            "-O1",
+            "-fno-omit-frame-pointer",
+            "-o",
+        ])
         .arg(dir.0.join("win_shim"))
         .arg(source)
         .output();
@@ -99,7 +106,9 @@ fn run(src: &str, env: &str) -> Option<Outcome> {
         .args(["run", "--rm", "-i", "--network", "none", "--pull", "never"])
         .arg(&image)
         .args(["sh", "-c"])
-        .arg(format!("mkdir /w && cd /w && tar xf - && env {env} ./win_shim app.exe"))
+        .arg(format!(
+            "mkdir /w && cd /w && tar xf - && env {env} ./win_shim app.exe"
+        ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -200,7 +209,10 @@ fn assert_disassembles(pe: &[u8]) {
         .expect("objdump");
     assert!(out.status.success());
     let asm = String::from_utf8_lossy(&out.stdout);
-    assert!(!asm.contains("(bad)") && !asm.contains("<unknown>"), "{asm}");
+    assert!(
+        !asm.contains("(bad)") && !asm.contains("<unknown>"),
+        "{asm}"
+    );
 }
 
 const FS: &str = r#"
@@ -360,11 +372,7 @@ fn main() -> i64 eff { io, net, mem } {
 
 #[test]
 fn net_round_trip_over_winsock_imports() {
-    check(
-        NET,
-        "",
-        exited(0, "-10048\n4\n4\nPING\n0\n0\n0\n-10061\n"),
-    );
+    check(NET, "", exited(0, "-10048\n4\n4\nPING\n0\n0\n0\n-10061\n"));
     let pe = compile(NET);
     assert_eq!(
         imports(&pe)[1],
@@ -579,10 +587,7 @@ fn atomics_return_previous_values_and_wrap() {
         }
         "#,
         "",
-        exited(
-            0,
-            "5\n5\n5\n9223372036854775807\n-9223372036854775808\n0\n",
-        ),
+        exited(0, "5\n5\n5\n9223372036854775807\n-9223372036854775808\n0\n"),
     );
 }
 

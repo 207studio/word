@@ -1,12 +1,12 @@
-use crate::struct_ssa::StructTy;
+use crate::escape::StorePath;
 use crate::smt_bridge::Obligation;
+use crate::state::{ResourceStatus, VerifyState};
+use crate::struct_ssa::StructTy;
+use crate::summary::{field_path, place_root_var};
+use crate::Verifier;
 use std::collections::BTreeSet;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
-use crate::state::{ResourceStatus, VerifyState};
-use crate::summary::{field_path, place_root_var};
-use crate::escape::StorePath;
-use crate::Verifier;
 
 impl<'a> Verifier<'a> {
     #[inline(never)]
@@ -31,7 +31,10 @@ impl<'a> Verifier<'a> {
                         "linear resource leak: overwriting unconsumed `{}: {}@{}`",
                         name, old_r, old_s
                     ),
-                    Some(format!("linear resource {} consumed before assignment", name)),
+                    Some(format!(
+                        "linear resource {} consumed before assignment",
+                        name
+                    )),
                     format!("consume `{}` before reassigning it", name),
                 );
             }
@@ -62,15 +65,11 @@ impl<'a> Verifier<'a> {
                                 (sr.clone(), sown, ResourceStatus::Consumed(stmt.span.line)),
                             );
                         }
-                        st.linear_state.insert(
-                            name.clone(),
-                            (sr, target_own, ResourceStatus::Live(ss)),
-                        );
+                        st.linear_state
+                            .insert(name.clone(), (sr, target_own, ResourceStatus::Live(ss)));
                     } else {
-                        st.linear_state.insert(
-                            name.clone(),
-                            (sr, target_own, sstat),
-                        );
+                        st.linear_state
+                            .insert(name.clone(), (sr, target_own, sstat));
                     }
                 }
             } else if let Some(Type::Resource { name: rname, state }) = val_info.ty.as_ref() {
@@ -81,7 +80,11 @@ impl<'a> Verifier<'a> {
                     .unwrap_or(Ownership::Own);
                 st.linear_state.insert(
                     name.clone(),
-                    (rname.clone(), target_own, ResourceStatus::Live(state.clone())),
+                    (
+                        rname.clone(),
+                        target_own,
+                        ResourceStatus::Live(state.clone()),
+                    ),
                 );
             }
         }
@@ -165,7 +168,11 @@ impl<'a> Verifier<'a> {
             Some(Type::Struct(sname)) => {
                 self.bind_struct_value_ssa(f, st, name, sname, value, &val_info);
                 let mut embedded = BTreeSet::new();
-                crate::summary::collect_embedded_array_aliases(value, &st.array_slice_aliases, &mut embedded);
+                crate::summary::collect_embedded_array_aliases(
+                    value,
+                    &st.array_slice_aliases,
+                    &mut embedded,
+                );
                 for r in embedded {
                     if r != *name {
                         st.record_array_slice_alias(&r, name);
@@ -173,9 +180,20 @@ impl<'a> Verifier<'a> {
                 }
             }
             Some(Type::Generic { name: sname, args }) if self.structs.contains_key(sname) => {
-                self.bind_struct_value_ssa_generic(f, st, name, StructTy { name: sname, args }, value, &val_info);
+                self.bind_struct_value_ssa_generic(
+                    f,
+                    st,
+                    name,
+                    StructTy { name: sname, args },
+                    value,
+                    &val_info,
+                );
                 let mut embedded = BTreeSet::new();
-                crate::summary::collect_embedded_array_aliases(value, &st.array_slice_aliases, &mut embedded);
+                crate::summary::collect_embedded_array_aliases(
+                    value,
+                    &st.array_slice_aliases,
+                    &mut embedded,
+                );
                 for r in embedded {
                     if r != *name {
                         st.record_array_slice_alias(&r, name);
@@ -279,7 +297,12 @@ impl<'a> Verifier<'a> {
 
     #[inline(never)]
     pub(crate) fn field_assign(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState) -> bool {
-        let StmtKind::FieldAssign { target, fields, value } = &stmt.kind else {
+        let StmtKind::FieldAssign {
+            target,
+            fields,
+            value,
+        } = &stmt.kind
+        else {
             return false;
         };
         let full_path = if fields.is_empty() {
@@ -292,9 +315,15 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_VIEW_MUTATE",
                 &stmt.span,
-                format!("cannot mutate field `{}` through read-only `view` borrow", full_path),
+                format!(
+                    "cannot mutate field `{}` through read-only `view` borrow",
+                    full_path
+                ),
                 Some(format!("view {}", target)),
-                format!("remove `view` from parameter `{}` to allow field mutation", target),
+                format!(
+                    "remove `view` from parameter `{}` to allow field mutation",
+                    target
+                ),
             );
         }
 
@@ -306,14 +335,18 @@ impl<'a> Verifier<'a> {
                 match cur {
                     Type::Struct(ref sname) => {
                         if let Some(decl_fields) = self.structs.get(sname) {
-                            if let Some((_, fty, _)) = decl_fields.iter().find(|(n, _, _)| n == fld) {
+                            if let Some((_, fty, _)) = decl_fields.iter().find(|(n, _, _)| n == fld)
+                            {
                                 cur = fty.clone();
                             } else {
                                 self.emit_fn_diag(
                                     f,
                                     "E_UNKNOWN_FIELD",
                                     &stmt.span,
-                                    format!("struct `{}` has no field `{}` in assignment `{}`", sname, fld, full_path),
+                                    format!(
+                                        "struct `{}` has no field `{}` in assignment `{}`",
+                                        sname, fld, full_path
+                                    ),
                                     None,
                                     format!("check declared fields of struct `{}`", sname),
                                 );
@@ -325,7 +358,10 @@ impl<'a> Verifier<'a> {
                                 f,
                                 "E_UNKNOWN_STRUCT",
                                 &stmt.span,
-                                format!("unknown struct `{}` in field assignment `{}`", sname, full_path),
+                                format!(
+                                    "unknown struct `{}` in field assignment `{}`",
+                                    sname, full_path
+                                ),
                                 None,
                                 format!("declare `struct {}` before mutating its fields", sname),
                             );
@@ -335,14 +371,19 @@ impl<'a> Verifier<'a> {
                     }
                     Type::Generic { ref name, ref args } if self.structs.contains_key(name) => {
                         if let Some(decl_fields) = self.struct_fields_substituted(name, args) {
-                            if let Some((_, fty, _)) = decl_fields.into_iter().find(|(n, _, _)| n == fld) {
+                            if let Some((_, fty, _)) =
+                                decl_fields.into_iter().find(|(n, _, _)| n == fld)
+                            {
                                 cur = fty;
                             } else {
                                 self.emit_fn_diag(
                                     f,
                                     "E_UNKNOWN_FIELD",
                                     &stmt.span,
-                                    format!("struct `{}` has no field `{}` in assignment `{}`", name, fld, full_path),
+                                    format!(
+                                        "struct `{}` has no field `{}` in assignment `{}`",
+                                        name, fld, full_path
+                                    ),
                                     None,
                                     format!("check declared fields of struct `{}`", name),
                                 );
@@ -359,7 +400,12 @@ impl<'a> Verifier<'a> {
                             f,
                             "E_UNKNOWN_FIELD",
                             &stmt.span,
-                            format!("cannot access field `{}` on non-struct type `{}` in `{}`", fld, other.display(), full_path),
+                            format!(
+                                "cannot access field `{}` on non-struct type `{}` in `{}`",
+                                fld,
+                                other.display(),
+                                full_path
+                            ),
                             None,
                             format!("ensure `{}` has a struct type with field `{}`", target, fld),
                         );
@@ -368,7 +414,11 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
-            if ok { Some(cur) } else { None }
+            if ok {
+                Some(cur)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -376,7 +426,8 @@ impl<'a> Verifier<'a> {
         let expected = resolved_field_ty.clone().unwrap_or(Type::Infer);
         let mut val_info = self.verify_value(f, value, &expected, st);
 
-        if let (Some(Type::Slice(ref elem)), ExprKind::Str(lit)) = (&resolved_field_ty, &value.kind) {
+        if let (Some(Type::Slice(ref elem)), ExprKind::Str(lit)) = (&resolved_field_ty, &value.kind)
+        {
             if **elem == Type::U8 {
                 val_info.ty = Some(Type::Slice(Box::new(Type::U8)));
                 val_info.slice_len = Some(LinExpr::constant(lit.len() as i128));
@@ -393,9 +444,18 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_TYPE_MISMATCH",
                         &stmt.span,
-                        format!("cannot assign value of type `{}` to field `{}` of type `{}`", vty.display(), full_path, fty.display()),
+                        format!(
+                            "cannot assign value of type `{}` to field `{}` of type `{}`",
+                            vty.display(),
+                            full_path,
+                            fty.display()
+                        ),
                         None,
-                        format!("assign a value of type `{}` to `{}`", fty.display(), full_path),
+                        format!(
+                            "assign a value of type `{}` to `{}`",
+                            fty.display(),
+                            full_path
+                        ),
                     );
                 }
             }
@@ -443,8 +503,21 @@ impl<'a> Verifier<'a> {
             Some(Type::Struct(sub_sname)) => {
                 self.bind_struct_value_ssa(f, st, &full_path, sub_sname, value, &val_info);
             }
-            Some(Type::Generic { name: sub_sname, args }) if self.structs.contains_key(sub_sname) => {
-                self.bind_struct_value_ssa_generic(f, st, &full_path, StructTy { name: sub_sname, args }, value, &val_info);
+            Some(Type::Generic {
+                name: sub_sname,
+                args,
+            }) if self.structs.contains_key(sub_sname) => {
+                self.bind_struct_value_ssa_generic(
+                    f,
+                    st,
+                    &full_path,
+                    StructTy {
+                        name: sub_sname,
+                        args,
+                    },
+                    value,
+                    &val_info,
+                );
             }
             Some(Type::Enum(ename)) => {
                 self.assume_enum_range(st, &ssa, ename);
@@ -534,7 +607,12 @@ impl<'a> Verifier<'a> {
 
     #[inline(never)]
     pub(crate) fn index_assign(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState) -> bool {
-        let StmtKind::IndexAssign { array, index, value } = &stmt.kind else {
+        let StmtKind::IndexAssign {
+            array,
+            index,
+            value,
+        } = &stmt.kind
+        else {
             return false;
         };
         st.terms.borrow_mut().disturb(array);
@@ -550,7 +628,11 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_VIEW_MUTATE",
                 &stmt.span,
-                format!("cannot mutate element `{}[{}]` through read-only `view` borrow", array, index.to_source()),
+                format!(
+                    "cannot mutate element `{}[{}]` through read-only `view` borrow",
+                    array,
+                    index.to_source()
+                ),
                 Some(format!("view {}", array)),
                 format!("remove `view` from `{}` to allow indexed mutation", array),
             );
@@ -569,10 +651,20 @@ impl<'a> Verifier<'a> {
                         &bounds_goal,
                         Obligation {
                             code: "E_BOUNDS_UNPROVEN",
-                            msg: &format!("array write `{}[{}]` out-of-bounds (len = {})", array, index.to_source(), n),
+                            msg: &format!(
+                                "array write `{}[{}]` out-of-bounds (len = {})",
+                                array,
+                                index.to_source(),
+                                n
+                            ),
                             violated: Some(format!("0 <= {} < {}", index.to_source(), n)),
                             span: &stmt.span,
-                            hint: &format!("prove `0 <= {} && {} < {}` via `req`, `inv`, or `if` guard", index.to_source(), index.to_source(), n),
+                            hint: &format!(
+                                "prove `0 <= {} && {} < {}` via `req`, `inv`, or `if` guard",
+                                index.to_source(),
+                                index.to_source(),
+                                n
+                            ),
                         },
                     ) {
                         st.eliminated_bounds_checks += 1;
@@ -582,14 +674,19 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_BOUNDS_UNPROVEN",
                         &stmt.span,
-                        format!("non-linear array write index `{}` cannot be proven in bounds [0, {})", index.to_source(), n),
+                        format!(
+                            "non-linear array write index `{}` cannot be proven in bounds [0, {})",
+                            index.to_source(),
+                            n
+                        ),
                         Some(format!("0 <= {} < {}", index.to_source(), n)),
                         "mask or guard index with a decidable linear bound".to_string(),
                     );
                 }
                 self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
                 let writes_ro = val_info.is_view || !val_info.ro_struct_fields.is_empty();
-                let writes_stack = val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty();
+                let writes_stack =
+                    val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty();
                 if writes_ro {
                     st.ro_enum_vars.insert(array.clone());
                 }
@@ -626,7 +723,10 @@ impl<'a> Verifier<'a> {
                             array
                         ),
                         Some(format!("backing buffer of `{}` live", array)),
-                        format!("do not write to `{}` after freeing its backing buffer", array),
+                        format!(
+                            "do not write to `{}` after freeing its backing buffer",
+                            array
+                        ),
                     );
                 }
                 self.require_effect(f, "mem", "slice.store", &stmt.span);
@@ -655,8 +755,17 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_SLICE_BOUNDS",
                         &stmt.span,
-                        format!("non-linear slice write index `{}` cannot be proven in [0, {}.len)", index.to_source(), array),
-                        Some(format!("0 <= {} && {} < {}.len", index.to_source(), index.to_source(), array)),
+                        format!(
+                            "non-linear slice write index `{}` cannot be proven in [0, {}.len)",
+                            index.to_source(),
+                            array
+                        ),
+                        Some(format!(
+                            "0 <= {} && {} < {}.len",
+                            index.to_source(),
+                            index.to_source(),
+                            array
+                        )),
                         format!("guard index with `0 <= idx && idx < {}.len`", array),
                     );
                 }

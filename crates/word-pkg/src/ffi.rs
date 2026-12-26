@@ -24,7 +24,10 @@ fn param_signature(params: &[Param]) -> String {
                 "{:?} {} {}",
                 p.ownership,
                 p.ty.display(),
-                p.refinement.as_ref().map(Expr::to_source).unwrap_or_default()
+                p.refinement
+                    .as_ref()
+                    .map(Expr::to_source)
+                    .unwrap_or_default()
             )
         })
         .collect::<Vec<_>>()

@@ -12,36 +12,38 @@ mod call_os;
 mod call_post;
 mod call_user;
 mod carry;
+mod confirm;
 mod construct;
 mod consts;
 mod defaults;
-mod facts;
-mod float_order;
+pub mod diag;
 mod enum_eq;
 mod escape;
-pub mod diag;
 mod expr;
+mod facts;
+mod float_order;
 mod iface;
-mod loops;
 mod interval;
 mod intrinsics;
 mod invariant;
+mod loops;
+mod names;
 mod projection;
 mod prov;
 mod scope;
-mod names;
 mod shadow;
 mod shapes;
 mod shared;
 mod thread;
 mod typecheck;
-mod confirm;
 pub(crate) use word_cap::items;
 mod nonlinear;
 mod numeric;
 mod old;
 mod prove;
 pub(crate) use word_own as own;
+mod fn_checks;
+mod hir_view;
 mod slice;
 mod smt_bridge;
 mod state;
@@ -50,15 +52,13 @@ mod stmt_assign;
 mod stmt_branch;
 mod stmt_let;
 mod stmt_loop;
-mod fn_checks;
-mod hir_view;
 mod struct_ssa;
 mod summary;
 mod termination;
 
 pub use cap::{
-    audit_program_effects, audit_program_effects_sealed, effect_permitted_by_budget, CrateCapPolicy, CrateEffectAudit,
-    EffectAuditReport, EffectBudgetViolation,
+    audit_program_effects, audit_program_effects_sealed, effect_permitted_by_budget,
+    CrateCapPolicy, CrateEffectAudit, EffectAuditReport, EffectBudgetViolation,
 };
 pub use diag::{DiagCause, Diagnostic, VerifyReport};
 
@@ -71,10 +71,10 @@ use word_hash::{cap_policy_hash, CrateProofCache, ProgramIndex, ProofCache};
 
 use crate::cap::{compute_transitive_effects, fn_canonical_key};
 use crate::own::TypeTable;
-use word_ir::layout::TypeLayouts;
 use crate::state::ConstVal;
 use crate::summary::collect_all_struct_slice_fields;
 use crate::termination::CallGraph;
+use word_ir::layout::TypeLayouts;
 
 /// Maximum statically allowed slice/allocation length (256 MiB).
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
@@ -264,13 +264,26 @@ fn contract_digest(program: &Program) -> String {
                     format!("{}:{}", tp, names.join("+"))
                 })
                 .collect();
-            text.push_str(&format!("bounds {}::{}[{}];", f.crate_name, f.name, bs.join(",")));
+            text.push_str(&format!(
+                "bounds {}::{}[{}];",
+                f.crate_name,
+                f.name,
+                bs.join(",")
+            ));
         }
         if f.ret_ownership != Ownership::Copy {
-            text.push_str(&format!("{}::{} {:?};", f.crate_name, f.name, f.ret_ownership));
+            text.push_str(&format!(
+                "{}::{} {:?};",
+                f.crate_name, f.name, f.ret_ownership
+            ));
         } else if f.effects.is_empty() && f.requires.is_empty() && !f.ensures.is_empty() {
             let ensures: Vec<String> = f.ensures.iter().map(Expr::to_source).collect();
-            text.push_str(&format!("{}::{}={};", f.crate_name, f.name, ensures.join("&&")));
+            text.push_str(&format!(
+                "{}::{}={};",
+                f.crate_name,
+                f.name,
+                ensures.join("&&")
+            ));
         }
     }
     text
@@ -289,13 +302,20 @@ impl<'a> Verifier<'a> {
         Self::with_hir_source(program, Cow::Borrowed(hir), target)
     }
 
-    fn with_hir_source(program: &'a Program, hir: Cow<'a, word_hir::HirProgram>, target: &str) -> Self {
+    fn with_hir_source(
+        program: &'a Program,
+        hir: Cow<'a, word_hir::HirProgram>,
+        target: &str,
+    ) -> Self {
         let (items, item_diags) = items::build(program);
         let view = hir_view::HirView::new(program, &items.externs, hir);
         let mut resource_states = HashMap::new();
         resource_states.insert(
             thread::THREAD.to_string(),
-            ["Running", "Joined"].iter().map(|s| s.to_string()).collect(),
+            ["Running", "Joined"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         for r in builtin_os_resources() {
             let states: HashSet<String> = r.states.iter().cloned().collect();
@@ -377,7 +397,8 @@ impl<'a> Verifier<'a> {
                     word_hir::RoReturn::StructFields(fs) => fs.clone(),
                     word_hir::RoReturn::Whole => {
                         let mut sf = BTreeSet::new();
-                        if let Type::Struct(ref sn) | Type::Generic { name: ref sn, .. } = f.ret_ty {
+                        if let Type::Struct(ref sn) | Type::Generic { name: ref sn, .. } = f.ret_ty
+                        {
                             collect_all_struct_slice_fields(sn, "", &structs, &mut sf, &shapes);
                         }
                         sf
@@ -393,9 +414,13 @@ impl<'a> Verifier<'a> {
                         }
                         word_hir::RoWrite::Whole => {
                             if let Some(p) = f.params.get(pidx) {
-                                if let Type::Struct(ref sn) | Type::Generic { name: ref sn, .. } = p.ty {
+                                if let Type::Struct(ref sn) | Type::Generic { name: ref sn, .. } =
+                                    p.ty
+                                {
                                     let mut sf = BTreeSet::new();
-                                    collect_all_struct_slice_fields(sn, "", &structs, &mut sf, &shapes);
+                                    collect_all_struct_slice_fields(
+                                        sn, "", &structs, &mut sf, &shapes,
+                                    );
                                     if !sf.is_empty() {
                                         pw_map.insert(pidx, sf);
                                     }
@@ -532,8 +557,22 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn emit_diag_structured(&mut self, report: Report<'_>) {
-        let Report { code, cause, owner, span, message, violated_contract, counterexample, known, missing, hint } = report;
-        let Owner { function: fn_name, crate_hint } = owner;
+        let Report {
+            code,
+            cause,
+            owner,
+            span,
+            message,
+            violated_contract,
+            counterexample,
+            known,
+            missing,
+            hint,
+        } = report;
+        let Owner {
+            function: fn_name,
+            crate_hint,
+        } = owner;
         let (crate_name, file) = self.resolve_location(crate_hint, span);
         let owner_crate = if !crate_hint.is_empty() {
             crate_hint.to_string()
@@ -553,7 +592,9 @@ impl<'a> Verifier<'a> {
             span: *span,
             message: in_source_terms(message),
             violated_contract: violated_contract.map(in_source_terms),
-            counterexample: counterexample.map(in_source_witness).filter(|w| !w.is_empty()),
+            counterexample: counterexample
+                .map(in_source_witness)
+                .filter(|w| !w.is_empty()),
             known: known.into_iter().map(in_source_terms).collect(),
             missing: missing.map(in_source_terms),
             repair_hint: hint.clone(),
@@ -572,7 +613,10 @@ impl<'a> Verifier<'a> {
     ) {
         self.emit_diag(
             code,
-            Owner { function: &f.name, crate_hint: &f.crate_name },
+            Owner {
+                function: &f.name,
+                crate_hint: &f.crate_name,
+            },
             span,
             message,
             violated_contract,
@@ -591,7 +635,10 @@ impl<'a> Verifier<'a> {
     fn cap_hash_for_fn(&self, f: &FnDecl) -> String {
         let cname = self.owning_crate_for(f);
         let budget = cap_policy_hash(self.cap_policy.budget_for_crate(cname));
-        format!("{}|{}|{:?}|{}", RULES_VERSION, budget, self.cap_policy.sealed, self.contract_digest)
+        format!(
+            "{}|{}|{:?}|{}",
+            RULES_VERSION, budget, self.cap_policy.sealed, self.contract_digest
+        )
     }
 
     fn proof_hash_for_fn(&self, f: &FnDecl) -> String {
@@ -602,14 +649,9 @@ impl<'a> Verifier<'a> {
             }
         }
         cap_hash.push_str(&self.param_writes_digest(f));
-        self.program_index.proof_unit_hash_v2(
-            f,
-            &self.target,
-            &cap_hash,
-            &self.dep_abi_hashes,
-        )
+        self.program_index
+            .proof_unit_hash_v2(f, &self.target, &cap_hash, &self.dep_abi_hashes)
     }
-
 
     fn emit_item_diags(&mut self, only_crate: &str) {
         let mut diags = std::mem::take(&mut self.item_diags);
@@ -658,7 +700,10 @@ impl<'a> Verifier<'a> {
             {
                 self.emit_diag(
                     d.code,
-                    Owner { function: &d.item, crate_hint: &d.crate_name },
+                    Owner {
+                        function: &d.item,
+                        crate_hint: &d.crate_name,
+                    },
                     &d.span,
                     d.message.clone(),
                     None,
@@ -673,7 +718,11 @@ impl<'a> Verifier<'a> {
         self.ensure_consts_evaluated();
 
         self.emit_item_diags("");
-        if self.diagnostics.iter().any(|d| d.code == "E_RECURSIVE_TYPE") {
+        if self
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_RECURSIVE_TYPE")
+        {
             return VerifyReport {
                 total_functions: 0,
                 cached_hits: 0,
@@ -694,13 +743,19 @@ impl<'a> Verifier<'a> {
 
         let mut units: Vec<FnDecl> = self.program.functions.clone();
         let root = self.cap_policy.crate_name.clone();
-        units.extend(self.items.units.iter().map(|u| u.function.clone()).filter(|u| {
-            let stripped = u.body.is_empty()
-                && !root.is_empty()
-                && !u.crate_name.is_empty()
-                && u.crate_name != root;
-            !stripped
-        }));
+        units.extend(
+            self.items
+                .units
+                .iter()
+                .map(|u| u.function.clone())
+                .filter(|u| {
+                    let stripped = u.body.is_empty()
+                        && !root.is_empty()
+                        && !u.crate_name.is_empty()
+                        && u.crate_name != root;
+                    !stripped
+                }),
+        );
         let total_functions = units.len();
 
         self.ensure_placed();
@@ -708,7 +763,9 @@ impl<'a> Verifier<'a> {
             let phash = self.proof_hash_for_fn(f);
             proof_hashes.insert(fn_canonical_key(f), phash.clone());
             if !f.crate_name.is_empty() {
-                proof_hashes.entry(f.name.clone()).or_insert_with(|| phash.clone());
+                proof_hashes
+                    .entry(f.name.clone())
+                    .or_insert_with(|| phash.clone());
             }
 
             if use_cache && cache.is_verified(&phash) {
@@ -747,7 +804,11 @@ impl<'a> Verifier<'a> {
 
         let crate_name = cache.crate_name();
         self.emit_item_diags(crate_name);
-        if self.diagnostics.iter().any(|d| d.code == "E_RECURSIVE_TYPE") {
+        if self
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_RECURSIVE_TYPE")
+        {
             return VerifyReport {
                 total_functions: 0,
                 cached_hits: 0,
@@ -770,7 +831,9 @@ impl<'a> Verifier<'a> {
         units.extend(self.items.units.iter().map(|u| {
             let mut f = u.function.clone();
             let instance = self.program.drops.iter().any(|d| {
-                d.mono_origin.is_some() && d.type_name == u.type_name && d.crate_name == f.crate_name
+                d.mono_origin.is_some()
+                    && d.type_name == u.type_name
+                    && d.crate_name == f.crate_name
             });
             if instance {
                 f.mono_origin = Some(u.type_name.clone());
@@ -793,7 +856,9 @@ impl<'a> Verifier<'a> {
             let phash = self.proof_hash_for_fn(f);
             proof_hashes.insert(fn_canonical_key(f), phash.clone());
             if !f.crate_name.is_empty() {
-                proof_hashes.entry(f.name.clone()).or_insert_with(|| phash.clone());
+                proof_hashes
+                    .entry(f.name.clone())
+                    .or_insert_with(|| phash.clone());
             }
 
             if use_cache && cache.is_verified(&phash) {
@@ -895,7 +960,10 @@ impl<'a> Verifier<'a> {
                     "E_CAP_BUDGET_EXCEEDED",
                     span,
                     msg,
-                    Some(format!("crate `{}` allowed_effects permits `{}`", crate_display, eff)),
+                    Some(format!(
+                        "crate `{}` allowed_effects permits `{}`",
+                        crate_display, eff
+                    )),
                     hint,
                 );
             }
@@ -925,16 +993,16 @@ mod tests_p3b;
 mod tests_p3c;
 
 #[cfg(test)]
-mod tests_m1;
-#[cfg(test)]
-mod tests_witness;
-#[cfg(test)]
-mod tests_m2;
-#[cfg(test)]
 mod tests_hir;
 #[cfg(test)]
-mod tests_p4_int;
+mod tests_m1;
+#[cfg(test)]
+mod tests_m2;
 #[cfg(test)]
 mod tests_p4_arr;
 #[cfg(test)]
 mod tests_p4_float;
+#[cfg(test)]
+mod tests_p4_int;
+#[cfg(test)]
+mod tests_witness;

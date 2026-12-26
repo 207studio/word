@@ -3,6 +3,8 @@ use std::fmt::Write;
 
 use crate::{smtlib2, Formula, LinExpr, ProveErr, SatResult, Solver};
 
+pub mod theory;
+
 #[derive(Debug, Clone)]
 pub struct Rng {
     state: u64,
@@ -126,9 +128,13 @@ pub fn run_with(solver: &Solver, q: &Query) -> SatResult {
     }
 }
 
-pub fn query(seed: u64, id: u64) -> Query {
+fn query_rng(seed: u64, id: u64) -> Rng {
     let base = Rng::new(seed).next_u64();
-    let mut rng = Rng::new(base ^ id.wrapping_mul(0xD1B5_4A32_D192_ED03));
+    Rng::new(base ^ id.wrapping_mul(0xD1B5_4A32_D192_ED03))
+}
+
+pub fn query(seed: u64, id: u64) -> Query {
+    let mut rng = query_rng(seed, id);
     let family = Family::ALL[(id % Family::ALL.len() as u64) as usize];
     let mut goal = None;
     let assumptions = match family {
@@ -477,7 +483,10 @@ fn boundary(rng: &mut Rng) -> Vec<Formula> {
         _ => {
             let k = *rng.pick(&[MAX64, MAX64 - 1, 1 << 62]);
             vec![
-                Formula::eq(linear(&[("x", k), ("y", k)], 0), num(k + rng.range_i128(0, 1))),
+                Formula::eq(
+                    linear(&[("x", k), ("y", k)], 0),
+                    num(k + rng.range_i128(0, 1)),
+                ),
                 Formula::ge(x, num(0)),
                 Formula::ge(y, num(0)),
             ]
@@ -502,7 +511,10 @@ fn implication(rng: &mut Rng) -> (Vec<Formula>, Formula) {
         let mut combined = num(-rng.range_i128(0, 2));
         for p in &premises {
             let weight = rng.range_i128(0, 2);
-            if let Some(next) = p.checked_scale(weight).and_then(|s| combined.checked_add(&s)) {
+            if let Some(next) = p
+                .checked_scale(weight)
+                .and_then(|s| combined.checked_add(&s))
+            {
                 combined = next;
             }
         }

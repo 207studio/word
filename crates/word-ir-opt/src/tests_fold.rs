@@ -34,7 +34,10 @@ fn assert_folds_or_traps(
             assert_eq!(opt.functions[0].leaf_const_ret, Some(v), "{op:?} {a} {b}");
         }
         None => {
-            assert!(run(&m, &[]).is_err(), "{op:?} {operand:?} {a} {b} must trap");
+            assert!(
+                run(&m, &[]).is_err(),
+                "{op:?} {operand:?} {a} {b} must trap"
+            );
             assert_eq!(binops(&opt), vec![op], "{op:?} {a} {b} lost its trap");
             assert_eq!(opt.functions[0].leaf_const_ret, None);
         }
@@ -258,7 +261,11 @@ fn folds_every_integer_cast_with_sign_or_zero_extension() {
         for to in types {
             for raw in samples {
                 let v = canonical_int(raw, from);
-                assert_eq!(cast_of(v, from, to), canonical_int(v, to), "{v} {from:?}->{to:?}");
+                assert_eq!(
+                    cast_of(v, from, to),
+                    canonical_int(v, to),
+                    "{v} {from:?}->{to:?}"
+                );
             }
         }
     }
@@ -368,7 +375,10 @@ fn removes_every_algebraic_identity_on_unknown_operands() {
             }
             let m = with_unknown(op, ty, lhs, rhs);
             let opt = check(&m, &unary_args(&EDGES));
-            assert!(binops(&opt).is_empty(), "{op:?} {lhs:?} {rhs:?} {ty:?} survived");
+            assert!(
+                binops(&opt).is_empty(),
+                "{op:?} {lhs:?} {rhs:?} {ty:?} survived"
+            );
         }
     }
 }
@@ -393,7 +403,10 @@ fn does_not_simplify_operations_that_can_trap_or_change_the_value() {
         (Add, X, K(1)),
     ] {
         let m = with_unknown(op, WORD, lhs, rhs);
-        let opt = check(&m, &unary_args(&[0, 1, -1, 5, -5, 63, 64, i64::MIN, i64::MAX]));
+        let opt = check(
+            &m,
+            &unary_args(&[0, 1, -1, 5, -5, 63, 64, i64::MIN, i64::MAX]),
+        );
         assert_eq!(binops(&opt), vec![op], "{lhs:?} {rhs:?}");
     }
 }

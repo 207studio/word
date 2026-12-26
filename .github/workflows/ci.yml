@@ -9,6 +9,10 @@ on:
 jobs:
   test-and-verify:
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+      CARGO_BUILD_JOBS: "2"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
       - uses: 207studio-oss/houston@v1
@@ -16,20 +20,23 @@ jobs:
         with:
           node-version: 22
 
+      - name: Select Cargo toolchain
+        run: echo "HSTN_CARGO=$(rustup which cargo)" >> "$GITHUB_ENV"
+
+      - name: Rust formatting
+        run: hstn cargo fmt --all -- --check
+
       - name: Clippy (-D warnings)
-        env:
-          RUSTFLAGS: "-D warnings"
         run: hstn cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Workspace Unit & Integration Tests (-D warnings)
-        env:
-          RUSTFLAGS: "-D warnings"
         run: hstn cargo test --workspace --no-fail-fast
 
       - name: Release Build (-D warnings)
-        env:
-          RUSTFLAGS: "-D warnings"
         run: hstn cargo build --release --bin wordc
+
+      - name: Check benchmark runtime inputs in optimized IR
+        run: python3 bench/run_bench.py --wordc ./target/release/wordc --check-inputs
 
       - name: Install Z3
         run: |
@@ -37,8 +44,6 @@ jobs:
           z3 --version
 
       - name: Build SMT Oracle (-D warnings)
-        env:
-          RUSTFLAGS: "-D warnings"
         run: hstn cargo build --release --bin smt_oracle -p word-smt
 
       - name: SMT Soundness Cross-Check (word-smt vs Z3)
@@ -46,6 +51,9 @@ jobs:
 
       - name: Verify Soundness Regressions, Std, UI & Selfhost
         run: |
+          ./target/release/wordc fmt --check examples std/word-std std/word-ui bench/kernels selfhost
+          ./target/release/wordc inspect examples/collections_test.word --format=agent
+          ./target/release/wordc test examples/collections_test.word --std=std/word-std
           ./target/release/wordc verify examples/v2_1_showcase.word --no-cache
           ./target/release/wordc verify examples/verified_v1_showcase.word --no-cache
           ./target/release/wordc verify examples/http_loopback_demo.word --no-cache

@@ -17,7 +17,11 @@ use word_ir::ir::{
 const MAX_OPT_ITERS: usize = 64;
 
 fn single_threaded(module: &IrModule) -> bool {
-    if module.functions.iter().any(|f| f.is_extern_c) {
+    if module
+        .functions
+        .iter()
+        .any(|f| f.is_extern_c && f.blocks.iter().flat_map(|b| &b.insts).any(|i| !i.is_pure()))
+    {
         return false;
     }
     !module
@@ -38,7 +42,7 @@ fn single_threaded(module: &IrModule) -> bool {
 }
 
 pub fn optimize_module(module: &mut IrModule) {
-    let stable = single_threaded(module);
+    let mut stable = single_threaded(module);
     if module
         .functions
         .iter()
@@ -52,6 +56,7 @@ pub fn optimize_module(module: &mut IrModule) {
                 simplify(func, stable);
             }
         }
+        stable = stable || single_threaded(module);
         inline::run(module, stable);
     }
     for func in &mut module.functions {
@@ -74,7 +79,49 @@ fn optimize_func(func: &mut IrFunc, stable: bool) {
         }
     }
 
+    fold_widening_loads(func);
     func.leaf_const_ret = detect_leaf_const_ret(func);
+}
+
+fn fold_widening_loads(func: &mut IrFunc) {
+    if !func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|inst| matches!(inst, Inst::Cast { .. }))
+    {
+        return;
+    }
+    let uses = func.use_counts();
+    for block in &mut func.blocks {
+        let mut write = 0;
+        for read in 0..block.insts.len() {
+            if let Inst::Cast {
+                val,
+                dst,
+                from,
+                to: IrType::I64 | IrType::U64 | IrType::Usize,
+            } = block.insts[read]
+            {
+                if !from.is_float() && uses[val.0 as usize] == 1 {
+                    if let Some(Inst::Load {
+                        dst: loaded, width, ..
+                    }) = block.insts[..write].last_mut()
+                    {
+                        if *loaded == val && width.bytes() < 8 && width_matches(*width, from) {
+                            *loaded = dst;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if read != write {
+                block.insts.swap(read, write);
+            }
+            write += 1;
+        }
+        block.insts.truncate(write);
+    }
 }
 
 fn simplify(func: &mut IrFunc, stable: bool) -> bool {
@@ -111,7 +158,9 @@ fn simplify(func: &mut IrFunc, stable: bool) -> bool {
     if !pinned {
         promote::compact_slots(func);
         if !changed {
-            changed = thread::run(func, &cfg) || unroll::run(func, &cfg);
+            changed = thread::run(func, &cfg)
+                || unroll::run(func, &cfg)
+                || (stable && unroll::interleave::run(func, &cfg));
         }
     }
     changed
@@ -158,7 +207,8 @@ fn rewrite_inst_uses(inst: &mut Inst, alias: &BTreeMap<ValueId, ValueId>) -> boo
 
 fn visit_inst_uses(inst: &mut Inst, mut rw: impl FnMut(&mut ValueId)) {
     match inst {
-        Inst::ConstInt { .. }
+        Inst::SourceLine(_)
+        | Inst::ConstInt { .. }
         | Inst::StrPtr { .. }
         | Inst::SlotAddr { .. }
         | Inst::SRetAddr { .. }
@@ -597,9 +647,8 @@ fn fold_and_simplify_func(func: &mut IrFunc) -> bool {
                 }
                 Inst::BinOp { dst, op, lhs, rhs } if op.is_float() => {
                     let operands = float_map.get(&lhs).zip(float_map.get(&rhs));
-                    let folded = operands.and_then(|(&a, &b)| {
-                        fold_float(op, value_type(func, lhs)?, a, b)
-                    });
+                    let folded =
+                        operands.and_then(|(&a, &b)| fold_float(op, value_type(func, lhs)?, a, b));
                     match (folded, value_type(func, dst)) {
                         (Some(FoldedFloat::Bits(bits)), Some(ty)) => {
                             float_map.insert(dst, bits);
@@ -624,7 +673,11 @@ fn fold_and_simplify_func(func: &mut IrFunc) -> bool {
                     val,
                 } => match (float_map.get(&val).copied(), value_type(func, dst)) {
                     (Some(c), Some(ty)) => {
-                        let sign = if ty == IrType::F32 { 1u64 << 31 } else { 1u64 << 63 };
+                        let sign = if ty == IrType::F32 {
+                            1u64 << 31
+                        } else {
+                            1u64 << 63
+                        };
                         let bits = c ^ sign;
                         float_map.insert(dst, bits);
                         new_insts.push(Inst::ConstFloat { dst, bits, ty });
@@ -762,7 +815,9 @@ fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
             _ => continue,
         };
         let limit = i64::from(func.slots[slot.0 as usize].size);
-        let delta = constants.get_or_insert_with(|| collect_consts(func)).get(&offset);
+        let delta = constants
+            .get_or_insert_with(|| collect_consts(func))
+            .get(&offset);
         match (op, delta) {
             (IrBinOp::Add | IrBinOp::WrappingAdd, Some(&n)) if (0..limit).contains(&n) => {
                 remaining.insert(dst, (limit - n) as i32);
@@ -772,9 +827,11 @@ fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
     }
     let exceeds = |addr: &ValueId, offset: i32, size: i32| {
         let direct = val_to_slot.get(addr).map(|s| func.slots[s.0 as usize].size);
-        direct.or_else(|| remaining.get(addr).copied()).is_some_and(|limit| {
-            offset < 0 || size < 0 || i64::from(offset) + i64::from(size) > i64::from(limit)
-        })
+        direct
+            .or_else(|| remaining.get(addr).copied())
+            .is_some_and(|limit| {
+                offset < 0 || size < 0 || i64::from(offset) + i64::from(size) > i64::from(limit)
+            })
     };
     for block in &func.blocks {
         for inst in &block.insts {
@@ -890,7 +947,8 @@ fn forward_local_stores(func: &mut IrFunc) -> bool {
                     if let Some(&slot) = analysis.val_to_slot.get(&addr) {
                         if !analysis.escaped.contains(&slot) {
                             slot_state.retain(|&(s, existing_off), &mut (existing_w, _)| {
-                                s != slot || !ranges_overlap(existing_off, existing_w, offset, width)
+                                s != slot
+                                    || !ranges_overlap(existing_off, existing_w, offset, width)
                             });
                             slot_state.insert((slot, offset), (width, val));
                         } else {
@@ -1530,8 +1588,14 @@ mod tests {
 
     #[test]
     fn folds_wrapping_logical_shr_satsub_unop_and_mask() {
-        assert_eq!(fold_binop(IrBinOp::WrappingAdd, i64::MAX, 1), Some(i64::MIN));
-        assert_eq!(fold_binop(IrBinOp::WrappingSub, i64::MIN, 1), Some(i64::MAX));
+        assert_eq!(
+            fold_binop(IrBinOp::WrappingAdd, i64::MAX, 1),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            fold_binop(IrBinOp::WrappingSub, i64::MIN, 1),
+            Some(i64::MAX)
+        );
         assert_eq!(fold_binop(IrBinOp::WrappingMul, i64::MAX, 2), Some(-2));
         assert_eq!(fold_binop(IrBinOp::Shr, -1, 1), Some(i64::MAX));
         assert_eq!(fold_binop(IrBinOp::Shr, 16, -1), None);
@@ -2028,8 +2092,7 @@ mod tests {
         );
         let m = check(&empty_module(vec![f]), &[vec![]]);
         assert_eq!(m.functions[0].leaf_const_ret, None);
-        let loads = m.functions[0]
-            .blocks[0]
+        let loads = m.functions[0].blocks[0]
             .insts
             .iter()
             .filter(|i| matches!(i, Inst::Load { .. }))
@@ -2459,9 +2522,6 @@ mod tests {
                 Terminator::Unreachable
             )]
         );
-        assert_eq!(
-            m.used_intrinsics,
-            BTreeSet::from([IntrinsicKind::Trap])
-        );
+        assert_eq!(m.used_intrinsics, BTreeSet::from([IntrinsicKind::Trap]));
     }
 }

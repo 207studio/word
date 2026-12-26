@@ -15,17 +15,16 @@ mod typeck;
 mod types;
 mod visit;
 
-pub use const_eval::{eval_program_consts, ConstTable, ConstVal};
 pub use build::build_hir;
 pub use complete::{HirCompleteness, HirIssue, HirIssueKind};
+pub use const_eval::{eval_program_consts, ConstTable, ConstVal};
 pub use hir::{
-    HirCallTarget, HirDrop, HirEnum, HirError, HirExpr, HirExprKind, HirExternFn, HirFn, HirIface, HirIfaceMethod,
-    HirLocal, HirModel,
-    HirMatchArm, HirParam, HirProgram, HirResource, HirStmt, HirStmtKind, HirStruct, HirVarRef,
-    HirVariant, IntrinsicKind,
+    HirCallTarget, HirDrop, HirEnum, HirError, HirExpr, HirExprKind, HirExternFn, HirFn, HirIface,
+    HirIfaceMethod, HirLocal, HirMatchArm, HirModel, HirParam, HirProgram, HirResource, HirStmt,
+    HirStmtKind, HirStruct, HirVarRef, HirVariant, IntrinsicKind,
 };
-pub use index::HirNodeIndex;
 pub use ids::{canonical_key, CrateId, DefEntry, DefId, DefKind, DefTable, LocalId, Visibility};
+pub use index::HirNodeIndex;
 pub use memory::{MemoryFlow, MemorySource};
 pub use summary::{FnSummary, RoReturn, RoWrite, SummaryStore};
 pub use ty::HirTy;
@@ -48,10 +47,15 @@ mod tests {
 
     #[test]
     fn const_eval_folds_computed_named_array() {
-        let p = parse("const A: i64 = 2;\nconst B: i64 = A + 3;\nfn f(x: [i64; B]) -> i64 { ret x[0]; }\n");
+        let p = parse(
+            "const A: i64 = 2;\nconst B: i64 = A + 3;\nfn f(x: [i64; B]) -> i64 { ret x[0]; }\n",
+        );
         let hir = build_hir(&p);
         assert_eq!(hir.consts.get_usize("", "B"), Some(5));
-        assert_eq!(hir.fns[0].params[0].ty, HirTy::Array(Box::new(HirTy::I64), 5));
+        assert_eq!(
+            hir.fns[0].params[0].ty,
+            HirTy::Array(Box::new(HirTy::I64), 5)
+        );
     }
 
     #[test]
@@ -83,8 +87,18 @@ mod tests {
             "#,
         );
         let hrec = build_hir(&rec);
-        assert!(hrec.summaries.get_for_callee("", "a").unwrap().in_recursive_scc);
-        assert!(hrec.summaries.get_for_callee("", "b").unwrap().in_recursive_scc);
+        assert!(
+            hrec.summaries
+                .get_for_callee("", "a")
+                .unwrap()
+                .in_recursive_scc
+        );
+        assert!(
+            hrec.summaries
+                .get_for_callee("", "b")
+                .unwrap()
+                .in_recursive_scc
+        );
     }
 
     #[test]
@@ -98,12 +112,30 @@ mod tests {
             "#,
         );
         let hir = build_hir(&p);
-        let pub_s = HirTy::Struct(hir.defs.lookup(DefKind::Struct, "", "PubS").unwrap(), vec![]);
-        let priv_s = HirTy::Struct(hir.defs.lookup(DefKind::Struct, "", "PrivS").unwrap(), vec![]);
-        assert_eq!(hir::iface_impl_effective_visibility(true, &pub_s, &[], &hir.defs), Visibility::Public);
-        assert_eq!(hir::iface_impl_effective_visibility(true, &priv_s, &[], &hir.defs), Visibility::Private);
-        assert_eq!(hir::iface_impl_effective_visibility(false, &pub_s, &[], &hir.defs), Visibility::Private);
-        assert_eq!(hir::iface_impl_effective_visibility(true, &pub_s, &[priv_s], &hir.defs), Visibility::Private);
+        let pub_s = HirTy::Struct(
+            hir.defs.lookup(DefKind::Struct, "", "PubS").unwrap(),
+            vec![],
+        );
+        let priv_s = HirTy::Struct(
+            hir.defs.lookup(DefKind::Struct, "", "PrivS").unwrap(),
+            vec![],
+        );
+        assert_eq!(
+            hir::iface_impl_effective_visibility(true, &pub_s, &[], &hir.defs),
+            Visibility::Public
+        );
+        assert_eq!(
+            hir::iface_impl_effective_visibility(true, &priv_s, &[], &hir.defs),
+            Visibility::Private
+        );
+        assert_eq!(
+            hir::iface_impl_effective_visibility(false, &pub_s, &[], &hir.defs),
+            Visibility::Private
+        );
+        assert_eq!(
+            hir::iface_impl_effective_visibility(true, &pub_s, &[priv_s], &hir.defs),
+            Visibility::Private
+        );
     }
 
     #[test]
@@ -141,8 +173,18 @@ mod tests {
         let sx = hro.summaries.get_for_callee("", "via_let").unwrap();
         let sy = hro.summaries.get_for_callee("", "via_if").unwrap();
         assert_ne!(sx.canonical_bytes(), sy.canonical_bytes());
-        assert_eq!(sx.param_ro_writes.get(&0), Some(&RoWrite::StructFields(std::collections::BTreeSet::from(["x".to_string()]))));
-        assert_eq!(sy.param_ro_writes.get(&0), Some(&RoWrite::StructFields(std::collections::BTreeSet::from(["y".to_string()]))));
+        assert_eq!(
+            sx.param_ro_writes.get(&0),
+            Some(&RoWrite::StructFields(std::collections::BTreeSet::from([
+                "x".to_string()
+            ])))
+        );
+        assert_eq!(
+            sy.param_ro_writes.get(&0),
+            Some(&RoWrite::StructFields(std::collections::BTreeSet::from([
+                "y".to_string()
+            ])))
+        );
 
         let p_drop = parse(
             "struct Buf { ptr: Slice<u8> }\n\
@@ -160,7 +202,13 @@ mod tests {
         }
         deep.push_str("fn f2500() -> i64 { ret 0; }\n");
         let hdeep = build_hir(&parse(&deep));
-        assert!(!hdeep.summaries.get_for_callee("", "f0").unwrap().in_recursive_scc);
+        assert!(
+            !hdeep
+                .summaries
+                .get_for_callee("", "f0")
+                .unwrap()
+                .in_recursive_scc
+        );
     }
 }
 

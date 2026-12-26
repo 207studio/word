@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-use word_ast::ast::{Type, Span};
+use word_ast::ast::{Span, Type};
 use word_ast::sourcemap::SourceMap;
 
+use super::errors::span_error;
+use super::symbols::{LocalCrateSymbols, RawSymKind, SymVis, TypeVis};
 use crate::graph::CrateSpec;
 use crate::{PkgError, PkgErrorCode};
-use super::symbols::{RawSymKind, LocalCrateSymbols, TypeVis, SymVis};
-use super::errors::span_error;
 
 #[derive(Clone, Copy)]
 pub(super) struct PubItem<'a> {

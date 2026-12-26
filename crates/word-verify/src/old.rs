@@ -52,11 +52,7 @@ pub(crate) fn old_path(name: &str) -> Option<&str> {
     name.strip_prefix(PREFIX)
 }
 
-pub(crate) fn bind_old(
-    subst: &mut HashMap<String, LinExpr>,
-    path: &str,
-    value: LinExpr,
-) {
+pub(crate) fn bind_old(subst: &mut HashMap<String, LinExpr>, path: &str, value: LinExpr) {
     subst.insert(format!("{}{}", PREFIX, path), value);
 }
 
@@ -75,18 +71,29 @@ fn find_old<'e>(root: &'e Expr, out: &mut Vec<&'e Expr>) {
 fn stmt_exprs<'e>(stmts: &'e [Stmt], out: &mut Vec<&'e Expr>) {
     for s in stmts {
         match &s.kind {
-            StmtKind::Let { value, refinement, .. } => {
+            StmtKind::Let {
+                value, refinement, ..
+            } => {
                 out.push(value);
                 out.extend(refinement);
             }
-            StmtKind::LetMatch { scrutinee, arms, refinement, .. } => {
+            StmtKind::LetMatch {
+                scrutinee,
+                arms,
+                refinement,
+                ..
+            } => {
                 out.push(scrutinee);
                 out.extend(refinement);
                 arms.iter().for_each(|a| stmt_exprs(&a.body, out));
             }
             StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => out.push(value),
             StmtKind::IndexAssign { index, value, .. } => out.extend([index, value]),
-            StmtKind::If { cond, then_body, else_body } => {
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 out.push(cond);
                 stmt_exprs(then_body, out);
                 stmt_exprs(else_body, out);
@@ -95,7 +102,12 @@ fn stmt_exprs<'e>(stmts: &'e [Stmt], out: &mut Vec<&'e Expr>) {
                 out.push(scrutinee);
                 arms.iter().for_each(|a| stmt_exprs(&a.body, out));
             }
-            StmtKind::While { cond, invariants, decreases, body } => {
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
                 out.push(cond);
                 out.extend(invariants);
                 out.extend(decreases);
@@ -127,22 +139,31 @@ impl<'a> Verifier<'a> {
         outside.extend(f.params.iter().filter_map(|p| p.refinement.as_ref()));
         stmt_exprs(&f.body, &mut outside);
         let mut misplaced = Vec::new();
-        outside.into_iter().for_each(|e| find_old(e, &mut misplaced));
+        outside
+            .into_iter()
+            .for_each(|e| find_old(e, &mut misplaced));
         if !misplaced.is_empty() && self.resolve_callee_sig(f, "old").is_none() {
             for e in misplaced {
-                self.old_position(f, &e.span, format!("`{}` is only allowed in `ens`", e.to_source()));
+                self.old_position(
+                    f,
+                    &e.span,
+                    format!("`{}` is only allowed in `ens`", e.to_source()),
+                );
             }
         }
         let mut inside = Vec::new();
         f.ensures.iter().for_each(|e| find_old(e, &mut inside));
         for e in inside {
-            let ExprKind::Call { args, .. } = &e.kind else { continue };
+            let ExprKind::Call { args, .. } = &e.kind else {
+                continue;
+            };
             let valid = match args.as_slice() {
                 [arg] => field_path(arg).is_some_and(|path| {
                     let root = path.split('.').next().unwrap_or_default();
-                    let ty = self
-                        .resolve_ssa_key_type(st, &path)
-                        .or_else(|| self.resolve_model_path(st, None, &path, arg.span).map(|(t, _)| t));
+                    let ty = self.resolve_ssa_key_type(st, &path).or_else(|| {
+                        self.resolve_model_path(st, None, &path, arg.span)
+                            .map(|(t, _)| t)
+                    });
                     f.params.iter().any(|p| p.name == root)
                         && ty.is_some_and(|t| t.is_integer() || t == Type::Bool)
                 }),
@@ -152,7 +173,10 @@ impl<'a> Verifier<'a> {
                 self.old_position(
                     f,
                     &e.span,
-                    format!("`{}` needs one integer or bool path rooted in a parameter", e.to_source()),
+                    format!(
+                        "`{}` needs one integer or bool path rooted in a parameter",
+                        e.to_source()
+                    ),
                 );
             }
         }

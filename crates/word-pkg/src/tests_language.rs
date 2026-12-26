@@ -113,7 +113,10 @@ fn test_lexer_and_parser_errors_populate_line_col_and_fix_hint() {
     assert_eq!(err.line, Some(3));
     assert_eq!(err.col, Some(18));
     assert!(
-        err.fix_hint.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+        err.fix_hint
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false),
         "parser error must populate actionable fix_hint"
     );
 
@@ -381,13 +384,11 @@ fn main() -> i64 {
     make_ws(&td2, "u8");
     let ws2 = ResolvedWorkspace::load(td2.path()).expect("ws2 load");
     assert_ne!(
-        ws1.crates["ev"].crate_abi_hash,
-        ws2.crates["ev"].crate_abi_hash,
+        ws1.crates["ev"].crate_abi_hash, ws2.crates["ev"].crate_abi_hash,
         "changing struct type inside pub enum payload must change crate_abi_hash"
     );
     assert_ne!(
-        ws1.crates["bin-app"].crate_abi_hash,
-        ws2.crates["bin-app"].crate_abi_hash,
+        ws1.crates["bin-app"].crate_abi_hash, ws2.crates["bin-app"].crate_abi_hash,
         "downstream crate_abi_hash must reflect upstream payload enum ABI change"
     );
 
@@ -478,7 +479,8 @@ fn test_multi_file_reverse_order_type_aliases() {
     );
     td.write("crates/t/src/b.word", "pub type A = i64;\n");
 
-    let ws = ResolvedWorkspace::load(td.path()).expect("reverse-order multi-file aliases must resolve");
+    let ws =
+        ResolvedWorkspace::load(td.path()).expect("reverse-order multi-file aliases must resolve");
     let own = &ws.crates["t"].own_program;
     assert!(own.functions.iter().any(|f| f.name == "t__id"));
 }
@@ -678,10 +680,7 @@ fn main() -> i64
         .iter()
         .find(|f| f.name == "sys_lib__connect_res")
         .expect("sys_lib__connect_res");
-    assert_eq!(
-        connect_fn.ret_ty,
-        Type::Enum("TcpStreamResult".to_string())
-    );
+    assert_eq!(connect_fn.ret_ty, Type::Enum("TcpStreamResult".to_string()));
 
     let inspect_all = linked
         .functions
@@ -741,7 +740,10 @@ fn main() -> i64
     assert_eq!(stats.consts_after, 1);
     assert_eq!(stats.consts_removed, 1);
     assert!(linked.consts.iter().any(|c| c.name == "sys_lib__DEC_BASE"));
-    assert!(!linked.consts.iter().any(|c| c.name == "sys_lib__DEAD_CONST"));
+    assert!(!linked
+        .consts
+        .iter()
+        .any(|c| c.name == "sys_lib__DEAD_CONST"));
 
     let td_bad = TempDir::new("phase1_bad_os_handle");
     td_bad.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");

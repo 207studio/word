@@ -130,13 +130,7 @@ impl Mono<'_> {
         }
     }
 
-    fn unify_template(
-        &self,
-        pattern: &Type,
-        template: &Type,
-        crate_name: &str,
-        found: &mut Subst,
-    ) {
+    fn unify_template(&self, pattern: &Type, template: &Type, crate_name: &str, found: &mut Subst) {
         match (pattern, template) {
             (Type::TypeParam(p), t) if mentions_params(t) => {
                 found.entry(p.clone()).or_insert_with(|| t.clone());

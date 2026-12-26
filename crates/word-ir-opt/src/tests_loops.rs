@@ -61,9 +61,13 @@ fn invariant_expression_chain_moves_while_the_induction_update_stays() {
     let opt = check(&m, &binary_args(&[0, 1, 4], &EDGES));
     let blocks = &opt.functions[0].blocks;
     assert!(blocks[0].insts.contains(&bin(11, BitAnd, 1, 10)));
+    let index = blocks[1].params[0].0;
+    assert!(blocks[2].insts.iter().any(|inst| matches!(
+        inst, Inst::BinOp { op: WrappingAdd, lhs, .. } if *lhs == index
+    )));
     assert_eq!(
-        blocks[2].insts,
-        vec![bin(12, WrappingAdd, 5, 11), bin(9, Add, 5, 8)]
+        count(&opt, |inst| matches!(inst, Inst::BinOp { op: BitAnd, .. })),
+        1
     );
 }
 
@@ -73,6 +77,28 @@ fn a_guaranteed_header_load_moves_to_the_only_preheader() {
     let opt = check(&m, &binary_args(&[0, 1, 4], &EDGES));
     assert_eq!(load_blocks(&opt), vec![0]);
     assert_eq!(loads(&opt), 1);
+}
+
+#[test]
+fn only_exports_with_memory_access_can_invalidate_invariant_loads() {
+    for (body, expected) in [
+        (vec![cast(1, 0, WORD, WORD)], vec![0]),
+        (vec![load(1, 0)], vec![1]),
+    ] {
+        let mut m = loop_with(vec![], vec![load(10, 3)], 10);
+        let mut export = func(
+            &[WORD],
+            WORD,
+            &[],
+            vec![block(0, body, ret(1))],
+            vec![WORD, WORD],
+        );
+        export.is_extern_c = true;
+        export.export_name = Some("external".into());
+        m.functions.push(named(export, 1, "external"));
+        let opt = check(&empty_module(m.functions), &binary_args(&[0, 1, 4], &EDGES));
+        assert_eq!(load_blocks(&opt), expected);
+    }
 }
 
 #[test]

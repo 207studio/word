@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use word_ast::ast::*;
 
-use super::{strip_module_path};
+use super::strip_module_path;
 
 pub(super) fn collect_non_pod_types(program: &Program) -> (HashSet<String>, HashSet<String>) {
     let mut non_pod: HashSet<String> = HashSet::new();
@@ -18,7 +18,9 @@ pub(super) fn collect_non_pod_types(program: &Program) -> (HashSet<String>, Hash
         changed = false;
         for s in &program.structs {
             if !non_pod.contains(&s.name)
-                && s.fields.iter().any(|(_, ty)| !is_pod_hoistable_ty(ty, &non_pod))
+                && s.fields
+                    .iter()
+                    .any(|(_, ty)| !is_pod_hoistable_ty(ty, &non_pod))
             {
                 non_pod.insert(s.name.clone());
                 if s.name.contains("::") {
@@ -74,7 +76,8 @@ fn ty_has_slice_ref(ty: &Type, slice_carrying: &HashSet<String>) -> bool {
         Type::Array(e, _) | Type::NamedArray(e, _) => ty_has_slice_ref(e, slice_carrying),
         Type::Struct(n) | Type::Enum(n) => slice_carrying.contains(n),
         Type::Generic { name, args } => {
-            slice_carrying.contains(name) || args.iter().any(|a| ty_has_slice_ref(a, slice_carrying))
+            slice_carrying.contains(name)
+                || args.iter().any(|a| ty_has_slice_ref(a, slice_carrying))
         }
         _ => false,
     }
@@ -95,7 +98,11 @@ pub(super) fn is_pod_hoistable_ty(ty: &Type, non_pod: &HashSet<String>) -> bool 
     }
 }
 
-pub(super) fn is_copyable_ty(ty: &Type, non_pod: &HashSet<String>, copy_tps: &HashSet<String>) -> bool {
+pub(super) fn is_copyable_ty(
+    ty: &Type,
+    non_pod: &HashSet<String>,
+    copy_tps: &HashSet<String>,
+) -> bool {
     match ty {
         Type::TypeParam(tp) => copy_tps.contains(tp),
         Type::Array(e, _) | Type::NamedArray(e, _) => is_copyable_ty(e, non_pod, copy_tps),
@@ -106,6 +113,10 @@ pub(super) fn is_copyable_ty(ty: &Type, non_pod: &HashSet<String>, copy_tps: &Ha
     }
 }
 
-pub(super) fn is_pure_value_pod(ty: &Type, non_pod: &HashSet<String>, slice_carrying: &HashSet<String>) -> bool {
+pub(super) fn is_pure_value_pod(
+    ty: &Type,
+    non_pod: &HashSet<String>,
+    slice_carrying: &HashSet<String>,
+) -> bool {
     is_pod_hoistable_ty(ty, non_pod) && !ty_has_slice_ref(ty, slice_carrying)
 }

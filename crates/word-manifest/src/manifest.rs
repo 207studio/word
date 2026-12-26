@@ -557,7 +557,12 @@ fn expand_glob_pattern(
         .with_hint(format!("create directory {}", search_dir.display())));
     }
 
-    canonical_in_workspace(&search_dir, canon_root, "workspace member glob", &ws_manifest)?;
+    canonical_in_workspace(
+        &search_dir,
+        canon_root,
+        "workspace member glob",
+        &ws_manifest,
+    )?;
 
     let mut matched = Vec::new();
     let entries = fs::read_dir(&search_dir).map_err(|e| {
@@ -571,7 +576,11 @@ fn expand_glob_pattern(
         let entry = entry.map_err(|e| {
             PkgError::new(
                 PkgErrorCode::ManifestIo,
-                format!("failed to read directory entry in {}: {}", search_dir.display(), e),
+                format!(
+                    "failed to read directory entry in {}: {}",
+                    search_dir.display(),
+                    e
+                ),
             )
         })?;
         let path = entry.path();
@@ -1080,11 +1089,15 @@ impl<'a> TomlParser<'a> {
                         "keys must be bare identifiers or quoted strings",
                     ));
                 }
-                let s = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| self.err("invalid UTF-8 in key", "use valid UTF-8 in Word.toml"))?;
+                let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
+                    self.err("invalid UTF-8 in key", "use valid UTF-8 in Word.toml")
+                })?;
                 Ok(s.to_string())
             }
-            None => Err(self.err("unexpected end of file while parsing key", "check Word.toml syntax")),
+            None => Err(self.err(
+                "unexpected end of file while parsing key",
+                "check Word.toml syntax",
+            )),
         }
     }
 
@@ -1103,7 +1116,10 @@ impl<'a> TomlParser<'a> {
                 }
                 b'\\' => {
                     let esc = self.advance().ok_or_else(|| {
-                        self.err("unterminated escape sequence in string", "close the string with '\"'")
+                        self.err(
+                            "unterminated escape sequence in string",
+                            "close the string with '\"'",
+                        )
                     })?;
                     match esc {
                         b'"' => out.push(b'"'),
@@ -1129,7 +1145,11 @@ impl<'a> TomlParser<'a> {
                 other => out.push(other),
             }
         }
-        Err(self.err_at_line(start_line, "unterminated string literal", "close quoted string with '\"'"))
+        Err(self.err_at_line(
+            start_line,
+            "unterminated string literal",
+            "close quoted string with '\"'",
+        ))
     }
 
     fn parse_literal_string(&mut self) -> Result<String, PkgError> {
@@ -1140,8 +1160,9 @@ impl<'a> TomlParser<'a> {
         let start = self.pos;
         while let Some(b) = self.advance() {
             if b == b'\'' {
-                let s = std::str::from_utf8(&self.bytes[start..self.pos - 1])
-                    .map_err(|_| self.err("invalid UTF-8 in string", "use valid UTF-8 in Word.toml"))?;
+                let s = std::str::from_utf8(&self.bytes[start..self.pos - 1]).map_err(|_| {
+                    self.err("invalid UTF-8 in string", "use valid UTF-8 in Word.toml")
+                })?;
                 return Ok(s.to_string());
             }
             if b == b'\n' {
@@ -1259,33 +1280,33 @@ impl<'a> TomlParser<'a> {
                 self.skip_inline_ws();
                 if self.advance() != Some(b'=') {
                     return Err(self.err(
-                    format!("expected '=' after key '{}' in inline table", key),
-                    "use `{ path = \"../crate\" }`",
-                ));
-            }
-            let val = self.parse_value()?;
-            if tbl.insert(key.clone(), val).is_some() {
-                return Err(self.err(
-                    format!("duplicate key '{}' in inline table", key),
-                    "remove the duplicate key",
-                ));
-            }
-            self.skip_inline_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.advance();
-                }
-                Some(b'}') => {
-                    self.advance();
-                    return Ok(TomlValue::InlineTable(tbl));
-                }
-                _ => {
-                    return Err(self.err(
-                        "expected ',' or '}' in inline table",
-                        "close inline table with '}'",
+                        format!("expected '=' after key '{}' in inline table", key),
+                        "use `{ path = \"../crate\" }`",
                     ));
                 }
-            }
+                let val = self.parse_value()?;
+                if tbl.insert(key.clone(), val).is_some() {
+                    return Err(self.err(
+                        format!("duplicate key '{}' in inline table", key),
+                        "remove the duplicate key",
+                    ));
+                }
+                self.skip_inline_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.advance();
+                    }
+                    Some(b'}') => {
+                        self.advance();
+                        return Ok(TomlValue::InlineTable(tbl));
+                    }
+                    _ => {
+                        return Err(self.err(
+                            "expected ',' or '}' in inline table",
+                            "close inline table with '}'",
+                        ));
+                    }
+                }
             }
         })();
         self.depth -= 1;

@@ -1,11 +1,11 @@
-use std::rc::Rc;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use word_ast::ast::*;
-use word_smt::LinExpr;
-use word_ir::layout::join_element_types;
 use crate::array_ssa::{element_of, repeated, repeated_element, MAX_TRACKED_LEN};
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::{Verifier, MAX_SLICE_LEN};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
+use word_ast::ast::*;
+use word_ir::layout::join_element_types;
+use word_smt::LinExpr;
 
 pub(crate) struct VariantExpr<'a> {
     pub(crate) enum_name: &'a str,
@@ -16,9 +16,25 @@ pub(crate) struct VariantExpr<'a> {
 
 impl<'a> Verifier<'a> {
     #[inline(never)]
-    pub(crate) fn enum_variant(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState, named: VariantExpr<'_>) -> ExprInfo {
-        let VariantExpr { enum_name, variant, payload, type_args } = named;
-        if let Some(vdecl) = self.enums.get(enum_name).and_then(|m| m.get(variant)).cloned() {
+    pub(crate) fn enum_variant(
+        &mut self,
+        f: &FnDecl,
+        expr: &Expr,
+        st: &mut VerifyState,
+        named: VariantExpr<'_>,
+    ) -> ExprInfo {
+        let VariantExpr {
+            enum_name,
+            variant,
+            payload,
+            type_args,
+        } = named;
+        if let Some(vdecl) = self
+            .enums
+            .get(enum_name)
+            .and_then(|m| m.get(variant))
+            .cloned()
+        {
             let enum_decl_tps: Vec<String> = self
                 .types
                 .enum_decl(&f.crate_name, enum_name)
@@ -121,15 +137,22 @@ impl<'a> Verifier<'a> {
                     }
                     if pty.is_linear() {
                         if let ExprKind::Var(vname) = &pexpr.kind {
-                            if let Some((rname, own, status)) = st.linear_state.get(vname).cloned() {
+                            if let Some((rname, own, status)) = st.linear_state.get(vname).cloned()
+                            {
                                 if own == Ownership::View {
                                     self.emit_fn_diag(
                                         f,
                                         "E_VIEW_MOVE",
                                         &pexpr.span,
-                                        format!("cannot move `view` linear value '{}' into `{}::{}`", vname, enum_name, variant),
+                                        format!(
+                                            "cannot move `view` linear value '{}' into `{}::{}`",
+                                            vname, enum_name, variant
+                                        ),
                                         Some(format!("own {}", vname)),
-                                        format!("pass an `own` value to `{}::{}`", enum_name, variant),
+                                        format!(
+                                            "pass an `own` value to `{}::{}`",
+                                            enum_name, variant
+                                        ),
                                     );
                                 }
                                 if let ResourceStatus::Live(_) = status {
@@ -145,7 +168,11 @@ impl<'a> Verifier<'a> {
                     let payload_is_stack =
                         pinfo.is_stack_slice || !pinfo.stack_struct_fields.is_empty();
                     let disc = LinExpr::constant(vdecl.discriminant as i128);
-                    let resolved = if matches!(pty, Type::TypeParam(_)) { pinfo.ty.clone().unwrap_or(pty.clone()) } else { pty.clone() };
+                    let resolved = if matches!(pty, Type::TypeParam(_)) {
+                        pinfo.ty.clone().unwrap_or(pty.clone())
+                    } else {
+                        pty.clone()
+                    };
                     let value = if self.is_comparable_payload(&resolved) {
                         let handle = st.fresh("en");
                         st.equate(&handle, disc);
@@ -177,7 +204,12 @@ impl<'a> Verifier<'a> {
                             pty.display()
                         ),
                         None,
-                        format!("construct `{}::{}(<{}>)` with a payload", enum_name, variant, pty.display()),
+                        format!(
+                            "construct `{}::{}(<{}>)` with a payload",
+                            enum_name,
+                            variant,
+                            pty.display()
+                        ),
                     );
                     return ExprInfo::with_lin(
                         LinExpr::constant(vdecl.discriminant as i128),
@@ -220,7 +252,15 @@ impl<'a> Verifier<'a> {
     }
 
     #[inline(never)]
-    pub(crate) fn struct_lit(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState, sname: &str, fields: &[(String, Expr)], type_args: &[Type]) -> ExprInfo {
+    pub(crate) fn struct_lit(
+        &mut self,
+        f: &FnDecl,
+        expr: &Expr,
+        st: &mut VerifyState,
+        sname: &str,
+        fields: &[(String, Expr)],
+        type_args: &[Type],
+    ) -> ExprInfo {
         if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
             let mut provided_map: HashMap<&str, &Expr> = HashMap::new();
             for (fname, fexpr) in fields {
@@ -241,7 +281,10 @@ impl<'a> Verifier<'a> {
                         &fexpr.span,
                         format!("unknown field `{}` in struct literal `{}`", fname, sname),
                         None,
-                        format!("remove `{}` or check fields declared on `struct {}`", fname, sname),
+                        format!(
+                            "remove `{}` or check fields declared on `struct {}`",
+                            fname, sname
+                        ),
                     );
                 }
             }
@@ -266,16 +309,32 @@ impl<'a> Verifier<'a> {
                     self.consume_stored_linear(f, st, dfty, fexpr);
                     Some(finfo)
                 } else if let Some(def_expr) = default_opt {
-                    let finfo = self.default_field_value(f, st, (sname, type_args, dfname), dfty, def_expr, &expr.span);
+                    let finfo = self.default_field_value(
+                        f,
+                        st,
+                        (sname, type_args, dfname),
+                        dfty,
+                        def_expr,
+                        &expr.span,
+                    );
                     Some(finfo)
                 } else {
                     self.emit_fn_diag(
                         f,
                         "E_STRUCT_FIELDS",
                         &expr.span,
-                        format!("struct '{}' missing required field '{}' (no default value)", sname, dfname),
+                        format!(
+                            "struct '{}' missing required field '{}' (no default value)",
+                            sname, dfname
+                        ),
                         None,
-                        format!("add `{}: <{}>` to `{}` literal or define a default in `struct {}`", dfname, dfty.display(), sname, sname),
+                        format!(
+                            "add `{}: <{}>` to `{}` literal or define a default in `struct {}`",
+                            dfname,
+                            dfty.display(),
+                            sname,
+                            sname
+                        ),
                     );
                     None
                 };
@@ -285,10 +344,17 @@ impl<'a> Verifier<'a> {
                             unify_expr_ty(dfty, aty, &mut inferred_map);
                         }
                     }
-                    let source = provided_map.get(dfname.as_str()).copied().or(default_opt.as_ref());
+                    let source = provided_map
+                        .get(dfname.as_str())
+                        .copied()
+                        .or(default_opt.as_ref());
                     self.record_literal_field(st, dfname, dfty, source, &finfo, &mut field_ssas);
                     buf_origins.extend(finfo.buf_origins.iter().cloned());
-                    if let Some(Expr { kind: ExprKind::Var(bv), .. }) = source {
+                    if let Some(Expr {
+                        kind: ExprKind::Var(bv),
+                        ..
+                    }) = source
+                    {
                         if st.buf_caps.contains_key(bv) || st.freed_bufs.contains(bv) {
                             buf_origins.insert(bv.clone());
                         }
@@ -333,7 +399,10 @@ impl<'a> Verifier<'a> {
                                 );
                             }
                         }
-                        Type::Generic { name: sub_sname, args: sub_args } => {
+                        Type::Generic {
+                            name: sub_sname,
+                            args: sub_args,
+                        } => {
                             if self.structs.contains_key(sub_sname) {
                                 for sub_rel in &finfo.ro_struct_fields {
                                     ro_struct_fields.insert(format!("{}.{}", dfname, sub_rel));
@@ -375,11 +444,20 @@ impl<'a> Verifier<'a> {
                     name: sname.to_string(),
                     args: type_args.to_vec(),
                 }
-            } else if let Some(decl) = self.types.struct_decl(&f.crate_name, sname).filter(|d| !d.type_params.is_empty()) {
+            } else if let Some(decl) = self
+                .types
+                .struct_decl(&f.crate_name, sname)
+                .filter(|d| !d.type_params.is_empty())
+            {
                 let args: Vec<Type> = decl
                     .type_params
                     .iter()
-                    .map(|tp| inferred_map.get(tp).cloned().unwrap_or(Type::TypeParam(tp.clone())))
+                    .map(|tp| {
+                        inferred_map
+                            .get(tp)
+                            .cloned()
+                            .unwrap_or(Type::TypeParam(tp.clone()))
+                    })
                     .collect();
                 Type::Generic {
                     name: sname.to_string(),
@@ -420,7 +498,13 @@ impl<'a> Verifier<'a> {
     }
 
     #[inline(never)]
-    pub(crate) fn array_lit(&mut self, f: &FnDecl, st: &mut VerifyState, elems: &[Expr], span: &Span) -> ExprInfo {
+    pub(crate) fn array_lit(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        elems: &[Expr],
+        span: &Span,
+    ) -> ExprInfo {
         let mut infos = Vec::with_capacity(elems.len());
         let mut any_view = false;
         let mut any_stack = false;
@@ -442,14 +526,22 @@ impl<'a> Verifier<'a> {
         let joined = join_element_types(elems.iter().zip(&infos).map(|(e, i)| (e, i.ty.clone())));
         let disjoint = joined.is_none() && infos.iter().all(|i| i.ty.is_some());
         if disjoint {
-            let types: BTreeSet<String> = infos.iter().filter_map(|i| Some(i.ty.as_ref()?.display())).collect();
+            let types: BTreeSet<String> = infos
+                .iter()
+                .filter_map(|i| Some(i.ty.as_ref()?.display()))
+                .collect();
             self.type_mismatch(
                 f,
                 span,
-                format!("array elements have no common type: `{}`", types.into_iter().collect::<Vec<_>>().join("`, `")),
+                format!(
+                    "array elements have no common type: `{}`",
+                    types.into_iter().collect::<Vec<_>>().join("`, `")
+                ),
             );
         }
-        let elem_ty = joined.or_else(|| infos.iter().find_map(|i| i.ty.clone())).unwrap_or(Type::I64);
+        let elem_ty = joined
+            .or_else(|| infos.iter().find_map(|i| i.ty.clone()))
+            .unwrap_or(Type::I64);
         for (el, info) in elems.iter().zip(&infos).filter(|_| !disjoint) {
             self.check_element(f, st, &elem_ty, info, el);
         }
@@ -466,7 +558,13 @@ impl<'a> Verifier<'a> {
     }
 
     #[inline(never)]
-    pub(crate) fn array_repeat(&mut self, f: &FnDecl, st: &mut VerifyState, val: &Expr, n: usize) -> ExprInfo {
+    pub(crate) fn array_repeat(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        val: &Expr,
+        n: usize,
+    ) -> ExprInfo {
         let mut val_info = self.verify_expr_info(f, val, st);
         if let ExprKind::Str(lit) = &val.kind {
             val_info.ty = Some(Type::Slice(Box::new(Type::U8)));
@@ -489,7 +587,14 @@ impl<'a> Verifier<'a> {
     }
 
     #[inline(never)]
-    pub(crate) fn array_repeat_const(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState, val: &Expr, const_name: &str) -> ExprInfo {
+    pub(crate) fn array_repeat_const(
+        &mut self,
+        f: &FnDecl,
+        expr: &Expr,
+        st: &mut VerifyState,
+        val: &Expr,
+        const_name: &str,
+    ) -> ExprInfo {
         let mut val_info = self.verify_expr_info(f, val, st);
         if let ExprKind::Str(lit) = &val.kind {
             val_info.ty = Some(Type::Slice(Box::new(Type::U8)));
@@ -515,9 +620,15 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_UNRESOLVED_CONST",
                     &expr.span,
-                    format!("array repeat length const `{}` = {} must be in [0, {}]", const_name, n, MAX_SLICE_LEN),
+                    format!(
+                        "array repeat length const `{}` = {} must be in [0, {}]",
+                        const_name, n, MAX_SLICE_LEN
+                    ),
                     Some(format!("0 <= {} <= {}", const_name, MAX_SLICE_LEN)),
-                    format!("set `const {}` to a non-negative integer <= {}", const_name, MAX_SLICE_LEN),
+                    format!(
+                        "set `const {}` to a non-negative integer <= {}",
+                        const_name, MAX_SLICE_LEN
+                    ),
                 );
                 ExprInfo::none()
             }
@@ -526,9 +637,17 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_UNRESOLVED_CONST",
                     &expr.span,
-                    format!("unresolved constant `{}` in array repeat `[ {}; {} ]`", const_name, val.to_source(), const_name),
+                    format!(
+                        "unresolved constant `{}` in array repeat `[ {}; {} ]`",
+                        const_name,
+                        val.to_source(),
+                        const_name
+                    ),
                     None,
-                    format!("define `const {}: i64 = <N>` before using it in array repeat", const_name),
+                    format!(
+                        "define `const {}: i64 = <N>` before using it in array repeat",
+                        const_name
+                    ),
                 );
                 ExprInfo::none()
             }
@@ -544,9 +663,16 @@ fn unify_expr_ty(pat: &Type, actual: &Type, map: &mut HashMap<String, Type>) {
         (Type::Slice(a), Type::Slice(b))
         | (Type::Array(a, _), Type::Array(b, _))
         | (Type::NamedArray(a, _), Type::NamedArray(b, _)) => unify_expr_ty(a, b, map),
-        (Type::Generic { name: pa, args: pargs }, Type::Generic { name: aa, args: aargs })
-            if pa == aa && pargs.len() == aargs.len() =>
-        {
+        (
+            Type::Generic {
+                name: pa,
+                args: pargs,
+            },
+            Type::Generic {
+                name: aa,
+                args: aargs,
+            },
+        ) if pa == aa && pargs.len() == aargs.len() => {
             for (p, a) in pargs.iter().zip(aargs.iter()) {
                 unify_expr_ty(p, a, map);
             }

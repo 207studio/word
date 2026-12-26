@@ -19,7 +19,9 @@ pub fn ir_type_of(ty: &Type) -> IrType {
         Type::F64 => IrType::F64,
         Type::Bool => IrType::Bool,
         Type::Unit => IrType::Unit,
-        Type::Slice(_) | Type::Array(_, _) | Type::NamedArray(_, _) | Type::Struct(_) => IrType::Ptr,
+        Type::Slice(_) | Type::Array(_, _) | Type::NamedArray(_, _) | Type::Struct(_) => {
+            IrType::Ptr
+        }
         _ => IrType::I64,
     }
 }
@@ -422,17 +424,15 @@ fn builtin_ret(callee: &str) -> Option<BuiltinRet> {
     Some(match callee {
         "io.write_str" | "io.write_slice" | "io.write" | "io.print" | "io.println"
         | "io.print_i64" | "clock.now_ns" | "hw.in" | "hw.mmio_read64" | "hw.rdtsc"
-        | "slice.len" | "slice.ptr" | "slice.load_i64" | "str.ptr" | "str.len" | "mem.alloc" | "mem.realloc"
-        | "mem.load_i64" | "mem.load_u64" | "mem.size_of" | "atomic.load" | "atomic.cas"
-        | "atomic.fetch_add" | "thread.join" | "os.argc" | "os.env_len" | "os.exec_sh"
-        | "os.syscall6" | "fs.read" | "fs.write" | "fs.close" | "net.send" | "net.recv"
-        | "net.close" => BuiltinRet::Fixed,
+        | "slice.len" | "slice.ptr" | "slice.load_i64" | "str.ptr" | "str.len" | "mem.alloc"
+        | "mem.realloc" | "mem.load_i64" | "mem.load_u64" | "mem.size_of" | "atomic.load"
+        | "atomic.cas" | "atomic.fetch_add" | "thread.join" | "os.argc" | "os.env_len"
+        | "os.exec_sh" | "os.syscall6" | "fs.read" | "fs.write" | "fs.close" | "net.send"
+        | "net.recv" | "net.close" => BuiltinRet::Fixed,
         "slice.load_u8" | "mem.load_u8" => BuiltinRet::Fixed,
         "hw.out" | "hw.mmio_write64" | "slice.set" | "slice.store_u8" | "slice.store_i64"
         | "mem.free" | "mem.store_u8" | "mem.store_i64" | "mem.store_u64" | "mem.put"
-        | "mem.move_bytes" | "rt.trap" | "atomic.store" | "os.exit" => {
-            BuiltinRet::Fixed
-        }
+        | "mem.move_bytes" | "rt.trap" | "atomic.store" | "os.exit" => BuiltinRet::Fixed,
         "slice.from_buf" | "slice.from_str" | "os.argv" | "os.env" => BuiltinRet::Fixed,
         "slice.sub" | "slice.subslice" => BuiltinRet::SameAsFirst,
         "slice.get" => BuiltinRet::ElemOfFirst,
@@ -497,7 +497,8 @@ pub fn eval_program_consts(
         env.types.insert(c.name.clone(), c.ty.clone());
         match (&c.ty, val) {
             (Type::F32, ConstVal::Float(f)) => {
-                env.floats.insert(c.name.clone(), u64::from(f.to_f32().to_bits()));
+                env.floats
+                    .insert(c.name.clone(), u64::from(f.to_f32().to_bits()));
             }
             (Type::F64, ConstVal::Float(f)) => {
                 env.floats.insert(c.name.clone(), f.to_f64().to_bits());
@@ -614,9 +615,7 @@ impl ConstEval<'_, '_> {
             .owner
             .ty
             .int_bounds()
-            .map_or(i128::from(i64::MAX), |(_, hi)| {
-                hi.max(i128::from(i64::MAX))
-            });
+            .map_or(i128::from(i64::MAX), |(_, hi)| hi.max(i128::from(i64::MAX)));
         v.filter(|v| (i128::from(i64::MIN)..=hi).contains(v))
             .map(ConstVal::Int)
             .ok_or_else(|| {
@@ -637,7 +636,9 @@ impl ConstEval<'_, '_> {
 
     fn expr(&mut self, e: &Expr) -> Result<ConstVal, String> {
         match &e.kind {
-            ExprKind::Float(bits) => Ok(ConstVal::Float(ConstFloat::Literal(f64::from_bits(*bits)))),
+            ExprKind::Float(bits) => {
+                Ok(ConstVal::Float(ConstFloat::Literal(f64::from_bits(*bits))))
+            }
             ExprKind::Cast(x, to) => {
                 let v = self.expr(x)?;
                 self.cast(v, to)
@@ -697,7 +698,10 @@ impl ConstEval<'_, '_> {
                     "wrapping_add" => Ok(self.wrapped((a as u64).wrapping_add(b as u64))),
                     "wrapping_sub" => Ok(self.wrapped((a as u64).wrapping_sub(b as u64))),
                     "wrapping_mul" => Ok(self.wrapped((a as u64).wrapping_mul(b as u64))),
-                    _ => Err(format!("codegen: non-const call '{}' in const expr", callee)),
+                    _ => Err(format!(
+                        "codegen: non-const call '{}' in const expr",
+                        callee
+                    )),
                 }
             }
             ExprKind::Call { callee, args, .. } if callee == "str.len" && args.len() == 1 => {
@@ -706,10 +710,7 @@ impl ConstEval<'_, '_> {
                     _ => Err("codegen: str.len expects a string constant".to_string()),
                 }
             }
-            _ => Err(format!(
-                "codegen: non-const expression '{}'",
-                e.to_source()
-            )),
+            _ => Err(format!("codegen: non-const expression '{}'", e.to_source())),
         }
     }
 
@@ -887,8 +888,7 @@ where
             Some(Some(v)) => Some(v),
             Some(None) => None, // shadowed by runtime local/param
             None => consts.get_i64(name).filter(|v| {
-                *v >= 0
-                    || !matches!(consts.types.get(name), Some(Type::U64 | Type::Usize))
+                *v >= 0 || !matches!(consts.types.get(name), Some(Type::U64 | Type::Usize))
             }),
         },
         ExprKind::UnOp(UnOp::Neg, x) => {
@@ -1541,7 +1541,10 @@ mod tests {
             assert!(one(ty.clone(), neg(int(1))).is_err());
             assert!(one(ty.clone(), bin(BinOp::Mul, top(), top())).is_err());
             assert_eq!(one(ty.clone(), bin(BinOp::Shr, half(), int(63))), Ok(1));
-            assert_eq!(one(ty.clone(), bin(BinOp::Shl, int(1), int(63))), Ok(i64::MIN));
+            assert_eq!(
+                one(ty.clone(), bin(BinOp::Shl, int(1), int(63))),
+                Ok(i64::MIN)
+            );
             assert!(one(ty.clone(), bin(BinOp::Shl, int(1), int(64))).is_err());
             assert_eq!(one(ty.clone(), bin(BinOp::Div, top(), int(2))), Ok(max));
             assert_eq!(one(ty, bin(BinOp::Mod, top(), int(10))), Ok(5));
@@ -1636,18 +1639,30 @@ mod tests {
             ),
             ("cast operand", bin(Mul, third(), var("B")), t * B),
             ("two casts", bin(Add, third(), third()), t + t),
-            ("nested", bin(Add, ab(Mul), bin(Div, var("A"), third())), A * B + A / t),
+            (
+                "nested",
+                bin(Add, ab(Mul), bin(Div, var("A"), third())),
+                A * B + A / t,
+            ),
             (
                 "left to right",
                 bin(Sub, bin(Add, var("A"), float(1e8)), float(1e8)),
                 (A + 1e8) - 1e8,
             ),
-            ("integer cast rounds once", cast(int(9007199791611905), Type::F32), 9007199791611905i64 as f32),
+            (
+                "integer cast rounds once",
+                cast(int(9007199791611905), Type::F32),
+                9007199791611905i64 as f32,
+            ),
         ];
         for (what, e, expected) in cases {
             let bits = |ty| with_f32_operands(ty, e.clone()).floats["C"];
             assert_eq!(bits(Type::F32), u64::from(expected.to_bits()), "{what}");
-            assert_eq!(bits(Type::F64), f64::from(expected).to_bits(), "{what} widened");
+            assert_eq!(
+                bits(Type::F64),
+                f64::from(expected).to_bits(),
+                "{what} widened"
+            );
             let scaled = bin(Mul, e.clone(), float(1000.0));
             let truncated = with_f32_operands(Type::I64, cast(scaled, Type::I64)).ints["C"];
             assert_eq!(truncated, (expected * 1000.0) as i64, "{what} truncated");
@@ -1665,9 +1680,17 @@ mod tests {
         let wide = |x| cast(var(x), Type::F64);
         assert_eq!(to_int(bin(BinOp::Mul, wide("A"), wide("B"))), 6);
         let chain = consts(vec![
-            ("D", Type::I64, cast(bin(BinOp::Add, var("P"), var("A")), Type::I64)),
+            (
+                "D",
+                Type::I64,
+                cast(bin(BinOp::Add, var("P"), var("A")), Type::I64),
+            ),
             ("P", Type::F32, product()),
-            ("E", Type::I32, cast(bin(BinOp::Mul, var("P"), float(1.0)), Type::I32)),
+            (
+                "E",
+                Type::I32,
+                cast(bin(BinOp::Mul, var("P"), float(1.0)), Type::I32),
+            ),
             ("A", Type::F32, float(0.7)),
             ("B", Type::F32, float(10.0)),
         ])
@@ -1693,7 +1716,13 @@ mod tests {
 
     #[test]
     fn literal_float_expressions_round_once() {
-        let sum = || bin(BinOp::Sub, bin(BinOp::Add, float(16777216.0), float(1.0)), float(16777216.0));
+        let sum = || {
+            bin(
+                BinOp::Sub,
+                bin(BinOp::Add, float(16777216.0), float(1.0)),
+                float(16777216.0),
+            )
+        };
         assert_eq!((16777216.0f32 + 1.0) - 16777216.0, 0.0);
         for value in [sum(), cast(sum(), Type::F32)] {
             let env = with_f32_operands(Type::F32, value);

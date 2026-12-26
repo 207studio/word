@@ -1,14 +1,19 @@
 use std::collections::BTreeSet;
 
-use word_ast::ast::{Program, TypeAlias, ConstDecl, ResourceDecl, StructDecl, EnumDecl, IfaceDecl, IfaceImplDecl, FnDecl, ExternFnDecl, DropDecl};
+use word_ast::ast::{
+    ConstDecl, DropDecl, EnumDecl, ExternFnDecl, FnDecl, IfaceDecl, IfaceImplDecl, Program,
+    ResourceDecl, StructDecl, TypeAlias,
+};
 use word_ast::sourcemap::SourceMap;
 
+use super::errors::span_error;
+use super::pipeline::Globals;
+use super::symbols::{
+    check_raw_symbol, insert_sym_vis, insert_type_vis, mangle, LocalCrateSymbols, RawSymKind,
+};
 use crate::ffi::extern_signature;
 use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::{PkgError, PkgErrorCode};
-use super::symbols::{RawSymKind, LocalCrateSymbols, mangle, insert_type_vis, insert_sym_vis, check_raw_symbol};
-use super::errors::span_error;
-use super::pipeline::Globals;
 
 pub(super) struct RawDecls {
     pub(super) consts: Vec<(usize, ConstDecl)>,
@@ -60,7 +65,9 @@ pub(super) fn collect_declarations(
                     "give each struct, enum, resource, type alias, and interface a unique name within the crate",
                 ));
             }
-            local_symbols.ifaces.insert(iface.name.clone(), iface.is_pub);
+            local_symbols
+                .ifaces
+                .insert(iface.name.clone(), iface.is_pub);
             raw_ifaces.push((file_idx, iface));
         }
         for mut imp in prog.iface_impls {
@@ -69,7 +76,11 @@ pub(super) fn collect_declarations(
         }
         for mut c in prog.consts {
             c.crate_name = spec.name.clone();
-            if local_symbols.consts.insert(c.name.clone(), c.is_pub).is_some() {
+            if local_symbols
+                .consts
+                .insert(c.name.clone(), c.is_pub)
+                .is_some()
+            {
                 return Err(span_error(
                     PkgErrorCode::DuplicateSymbol,
                     format!("duplicate const '{}' in crate '{}'", c.name, spec.name),
@@ -94,7 +105,9 @@ pub(super) fn collect_declarations(
                 ));
             }
             let states: BTreeSet<String> = r.states.iter().cloned().collect();
-            local_symbols.resources.insert(r.name.clone(), (r.is_pub, states));
+            local_symbols
+                .resources
+                .insert(r.name.clone(), (r.is_pub, states));
             raw_resources.push((file_idx, r));
         }
         for mut s in prog.structs {
@@ -124,9 +137,10 @@ pub(super) fn collect_declarations(
                     "give each struct, enum, resource, and type alias a unique name within the crate",
                 ));
             }
-            let variants: BTreeSet<String> =
-                e.variants.iter().map(|v| v.name.clone()).collect();
-            local_symbols.enums.insert(e.name.clone(), (e.is_pub, variants));
+            let variants: BTreeSet<String> = e.variants.iter().map(|v| v.name.clone()).collect();
+            local_symbols
+                .enums
+                .insert(e.name.clone(), (e.is_pub, variants));
             raw_enums.push((file_idx, e));
         }
         for mut ta in prog.type_aliases {
@@ -141,7 +155,9 @@ pub(super) fn collect_declarations(
                     "give each struct, enum, resource, and type alias a unique name within the crate",
                 ));
             }
-            local_symbols.type_aliases.insert(ta.name.clone(), ta.is_pub);
+            local_symbols
+                .type_aliases
+                .insert(ta.name.clone(), ta.is_pub);
             raw_aliases.push((file_idx, ta));
         }
         for mut f in prog.functions {
@@ -178,7 +194,10 @@ pub(super) fn collect_declarations(
         if local_symbols.fns.insert(d.name.clone(), d.is_pub).is_some() {
             return Err(span_error(
                 PkgErrorCode::DuplicateSymbol,
-                format!("duplicate or conflicting function '{}' in crate '{}'", d.name, spec.name),
+                format!(
+                    "duplicate or conflicting function '{}' in crate '{}'",
+                    d.name, spec.name
+                ),
                 &spec.name,
                 d.span,
                 source_map,
@@ -211,7 +230,12 @@ pub(super) fn record_local_visibility(
     local_symbols: &LocalCrateSymbols,
     globals: &mut Globals,
 ) -> Result<(), PkgError> {
-    let Globals { type_vis: global_type_vis, const_vis: global_const_vis, fn_vis: global_fn_vis, .. } = globals;
+    let Globals {
+        type_vis: global_type_vis,
+        const_vis: global_const_vis,
+        fn_vis: global_fn_vis,
+        ..
+    } = globals;
     // Record authoritative crate-local mangled visibility entries for E_PRIVATE_IN_PUBLIC
     // and alias / anti-spoofing checking.
     for (sname, &is_pub) in &local_symbols.structs {

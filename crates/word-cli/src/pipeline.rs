@@ -14,13 +14,34 @@ const UNVERIFIED_GENERIC_MESSAGE: &str =
 
 fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) {
     const CODES: &[(&str, &str)] = &[
-        ("E_MONO_ARITY", "pass exactly as many type arguments as the generic declares"),
-        ("E_MONO_UNKNOWN", "declare or import the generic type or function before using it"),
-        ("E_MONO_INFER", "add explicit type arguments (`name::<T>(..)`) or a type annotation on the `let`"),
-        ("E_MONO_RECURSION", "break the polymorphic recursion so the set of instantiations is finite"),
-        ("E_MONO_COLLISION", "rename the declaration that collides with the mangled instance name"),
-        ("E_IFACE_NOT_IMPLEMENTED", "implement the required interface for this concrete type"),
-        ("E_IFACE_MISSING_METHOD", "implement all methods declared by the interface"),
+        (
+            "E_MONO_ARITY",
+            "pass exactly as many type arguments as the generic declares",
+        ),
+        (
+            "E_MONO_UNKNOWN",
+            "declare or import the generic type or function before using it",
+        ),
+        (
+            "E_MONO_INFER",
+            "add explicit type arguments (`name::<T>(..)`) or a type annotation on the `let`",
+        ),
+        (
+            "E_MONO_RECURSION",
+            "break the polymorphic recursion so the set of instantiations is finite",
+        ),
+        (
+            "E_MONO_COLLISION",
+            "rename the declaration that collides with the mangled instance name",
+        ),
+        (
+            "E_IFACE_NOT_IMPLEMENTED",
+            "implement the required interface for this concrete type",
+        ),
+        (
+            "E_IFACE_MISSING_METHOD",
+            "implement all methods declared by the interface",
+        ),
     ];
     CODES
         .iter()
@@ -37,11 +58,17 @@ pub struct Lowerable<'a> {
 
 impl<'a> Lowerable<'a> {
     pub fn unshared(program: &'a ast::Program) -> Self {
-        Self { program, verified_hir: None }
+        Self {
+            program,
+            verified_hir: None,
+        }
     }
 
-    pub fn verified(program: &'a ast::Program, hir: Option<&'a HirProgram>) -> Self {
-        Self { program, verified_hir: hir }
+    pub fn verified(program: &'a ast::Program, hir: &'a HirProgram) -> Self {
+        Self {
+            program,
+            verified_hir: Some(hir),
+        }
     }
 
     pub fn program(self) -> &'a ast::Program {

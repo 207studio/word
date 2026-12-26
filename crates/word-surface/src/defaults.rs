@@ -429,7 +429,10 @@ impl<'a> Defaults<'a> {
         let mut stack = vec![expr];
         while let Some(e) = stack.pop() {
             if locals.is_some() {
-                self.cost.add(Cost { fields: 0, nodes: 1 });
+                self.cost.add(Cost {
+                    fields: 0,
+                    nodes: 1,
+                });
             }
             match &mut e.kind {
                 ExprKind::Var(name) => {
@@ -475,12 +478,18 @@ impl<'a> Defaults<'a> {
                         else {
                             unreachable!()
                         };
-                        literal.add(Cost { fields: 1, nodes: 0 });
+                        literal.add(Cost {
+                            fields: 1,
+                            nodes: 0,
+                        });
                         literal.add(*cost);
                         if !control.present {
                             continue;
                         }
-                        expanded.add(Cost { fields: 1, nodes: 0 });
+                        expanded.add(Cost {
+                            fields: 1,
+                            nodes: 0,
+                        });
                         expanded.add(*cost);
                         materialized.join(*control);
                         if self.expand {

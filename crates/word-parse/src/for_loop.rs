@@ -69,36 +69,55 @@ fn bind(name: &str, ty: Type, value: Expr, span: Span) -> Stmt {
 
 fn assign(name: &str, value: Expr, span: Span) -> Stmt {
     Stmt {
-        kind: StmtKind::Assign { name: name.to_string(), value },
+        kind: StmtKind::Assign {
+            name: name.to_string(),
+            value,
+        },
         span,
     }
 }
 
 fn when(cond: Expr, then_body: Vec<Stmt>, span: Span) -> Stmt {
     Stmt {
-        kind: StmtKind::If { cond, then_body, else_body: Vec::new() },
+        kind: StmtKind::If {
+            cond,
+            then_body,
+            else_body: Vec::new(),
+        },
         span,
     }
 }
 
 fn push_operands<'a>(e: &'a Expr, out: &mut Vec<Node<'a>>) {
     match &e.kind {
-        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => out.extend([Node::Expr(l), Node::Expr(r)]),
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+            out.extend([Node::Expr(l), Node::Expr(r)])
+        }
         ExprKind::UnOp(_, x)
         | ExprKind::Cast(x, _)
         | ExprKind::FieldAccess(x, _)
         | ExprKind::Try(x)
         | ExprKind::ArrayRepeat(x, _)
         | ExprKind::ArrayRepeatConst(x, _) => out.push(Node::Expr(x)),
-        ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => out.extend(args.iter().map(Node::Expr)),
+        ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => {
+            out.extend(args.iter().map(Node::Expr))
+        }
         ExprKind::MethodCall { receiver, args, .. } => {
             out.push(Node::Expr(receiver));
             out.extend(args.iter().map(Node::Expr));
         }
         ExprKind::StructLit { fields, .. } => out.extend(fields.iter().map(|(_, v)| Node::Expr(v))),
         ExprKind::EnumVariant { payload, .. } => out.extend(payload.iter().map(|p| Node::Expr(p))),
-        ExprKind::IfExpr { cond, then_body, else_body } => {
-            out.extend([Node::Expr(cond), Node::Block(then_body), Node::Block(else_body)]);
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            out.extend([
+                Node::Expr(cond),
+                Node::Block(then_body),
+                Node::Block(else_body),
+            ]);
         }
         ExprKind::MatchExpr { scrutinee, arms } => {
             out.push(Node::Expr(scrutinee));
@@ -133,7 +152,11 @@ fn find_breaks(body: &[Stmt]) -> Breaks {
                     found.any = true;
                     found.in_value |= in_value;
                 }
-                StmtKind::If { cond, then_body, else_body } => stack.extend([
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => stack.extend([
                     (Node::Expr(cond), true),
                     (Node::Block(then_body), in_value),
                     (Node::Block(else_body), in_value),
@@ -142,7 +165,9 @@ fn find_breaks(body: &[Stmt]) -> Breaks {
                     stack.push((Node::Expr(scrutinee), true));
                     stack.extend(arms.iter().map(|a| (Node::Block(&a.body), in_value)));
                 }
-                StmtKind::LetMatch { scrutinee, arms, .. } => {
+                StmtKind::LetMatch {
+                    scrutinee, arms, ..
+                } => {
                     stack.push((Node::Expr(scrutinee), true));
                     stack.extend(arms.iter().map(|a| (Node::Block(&a.body), true)));
                 }
@@ -154,7 +179,8 @@ fn find_breaks(body: &[Stmt]) -> Breaks {
                 StmtKind::IndexAssign { index, value, .. } => {
                     stack.extend([(Node::Expr(index), true), (Node::Expr(value), true)]);
                 }
-                StmtKind::While { .. } | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::While { .. } | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {
+                }
             }
         }
     }
@@ -168,8 +194,15 @@ fn height(body: &[Stmt]) -> usize {
         deepest = deepest.max(level);
         for s in stmts {
             match &s.kind {
-                StmtKind::If { then_body, else_body, .. } => {
-                    stack.extend([(then_body.as_slice(), level + 1), (else_body.as_slice(), level + 1)]);
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    stack.extend([
+                        (then_body.as_slice(), level + 1),
+                        (else_body.as_slice(), level + 1),
+                    ]);
                 }
                 StmtKind::While { body, .. } => stack.push((body, level + 1)),
                 StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
@@ -184,22 +217,38 @@ fn height(body: &[Stmt]) -> usize {
 
 fn push_operands_mut<'a>(e: &'a mut Expr, out: &mut Vec<NodeMut<'a>>) {
     match &mut e.kind {
-        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => out.extend([NodeMut::Expr(l), NodeMut::Expr(r)]),
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+            out.extend([NodeMut::Expr(l), NodeMut::Expr(r)])
+        }
         ExprKind::UnOp(_, x)
         | ExprKind::Cast(x, _)
         | ExprKind::FieldAccess(x, _)
         | ExprKind::Try(x)
         | ExprKind::ArrayRepeat(x, _)
         | ExprKind::ArrayRepeatConst(x, _) => out.push(NodeMut::Expr(x)),
-        ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => out.extend(args.iter_mut().map(NodeMut::Expr)),
+        ExprKind::Call { args, .. } | ExprKind::ArrayLit(args) => {
+            out.extend(args.iter_mut().map(NodeMut::Expr))
+        }
         ExprKind::MethodCall { receiver, args, .. } => {
             out.push(NodeMut::Expr(receiver));
             out.extend(args.iter_mut().map(NodeMut::Expr));
         }
-        ExprKind::StructLit { fields, .. } => out.extend(fields.iter_mut().map(|(_, v)| NodeMut::Expr(v))),
-        ExprKind::EnumVariant { payload, .. } => out.extend(payload.iter_mut().map(|p| NodeMut::Expr(p))),
-        ExprKind::IfExpr { cond, then_body, else_body } => {
-            out.extend([NodeMut::Expr(cond), NodeMut::Block(then_body), NodeMut::Block(else_body)]);
+        ExprKind::StructLit { fields, .. } => {
+            out.extend(fields.iter_mut().map(|(_, v)| NodeMut::Expr(v)))
+        }
+        ExprKind::EnumVariant { payload, .. } => {
+            out.extend(payload.iter_mut().map(|p| NodeMut::Expr(p)))
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            out.extend([
+                NodeMut::Expr(cond),
+                NodeMut::Block(then_body),
+                NodeMut::Block(else_body),
+            ]);
         }
         ExprKind::MatchExpr { scrutinee, arms } => {
             out.push(NodeMut::Expr(scrutinee));
@@ -240,13 +289,20 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
         for s in stmts {
             let rebinds = binds(s, name);
             match &mut s.kind {
-                StmtKind::Let { value, refinement, .. } => {
+                StmtKind::Let {
+                    value, refinement, ..
+                } => {
                     stack.push(NodeMut::Expr(value));
                     if !rebinds && name != "v" {
                         stack.extend(refinement.iter_mut().map(NodeMut::Expr));
                     }
                 }
-                StmtKind::LetMatch { scrutinee, arms, refinement, .. } => {
+                StmtKind::LetMatch {
+                    scrutinee,
+                    arms,
+                    refinement,
+                    ..
+                } => {
                     stack.push(NodeMut::Expr(scrutinee));
                     stack.extend(arms.iter_mut().map(NodeMut::Arm));
                     if !rebinds && name != "v" {
@@ -257,22 +313,51 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                     stack.push(NodeMut::Expr(scrutinee));
                     stack.extend(arms.iter_mut().map(NodeMut::Arm));
                 }
-                StmtKind::If { cond, then_body, else_body } => {
-                    stack.extend([NodeMut::Expr(cond), NodeMut::Block(then_body), NodeMut::Block(else_body)]);
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    stack.extend([
+                        NodeMut::Expr(cond),
+                        NodeMut::Block(then_body),
+                        NodeMut::Block(else_body),
+                    ]);
                 }
-                StmtKind::While { cond, invariants, decreases, body } => {
-                    stack.extend(std::iter::once(cond).chain(invariants).chain(decreases).map(NodeMut::Expr));
+                StmtKind::While {
+                    cond,
+                    invariants,
+                    decreases,
+                    body,
+                } => {
+                    stack.extend(
+                        std::iter::once(cond)
+                            .chain(invariants)
+                            .chain(decreases)
+                            .map(NodeMut::Expr),
+                    );
                     stack.push(NodeMut::Block(body));
                 }
-                StmtKind::Assign { name: place, value } | StmtKind::FieldAssign { target: place, value, .. } => {
+                StmtKind::Assign { name: place, value }
+                | StmtKind::FieldAssign {
+                    target: place,
+                    value,
+                    ..
+                } => {
                     retarget(place, name, to);
                     stack.push(NodeMut::Expr(value));
                 }
-                StmtKind::IndexAssign { array, index, value } => {
+                StmtKind::IndexAssign {
+                    array,
+                    index,
+                    value,
+                } => {
                     retarget(array, name, to);
                     stack.extend([NodeMut::Expr(index), NodeMut::Expr(value)]);
                 }
-                StmtKind::Transition { var, .. } | StmtKind::Consume { var } => retarget(var, name, to),
+                StmtKind::Transition { var, .. } | StmtKind::Consume { var } => {
+                    retarget(var, name, to)
+                }
                 StmtKind::Return(value) | StmtKind::Expr(value) => stack.push(NodeMut::Expr(value)),
                 StmtKind::Break => {}
             }
@@ -293,8 +378,16 @@ fn separate_shadows(body: &mut [Stmt], name: &str, span: Span) {
     let mut rest = body;
     while let Some(at) = rest.iter().position(|s| binds(s, name)) {
         let (head, tail) = rest.split_at_mut(at + 1);
-        if let StmtKind::Let { name: bound, refinement, .. } | StmtKind::LetMatch { name: bound, refinement, .. } =
-            &mut head[at].kind
+        if let StmtKind::Let {
+            name: bound,
+            refinement,
+            ..
+        }
+        | StmtKind::LetMatch {
+            name: bound,
+            refinement,
+            ..
+        } = &mut head[at].kind
         {
             bound.clone_from(&inner);
             if let (Some(r), true) = (refinement, name != "v") {
@@ -328,12 +421,27 @@ fn assigns(body: &[Stmt], name: &str) -> bool {
                 | StmtKind::FieldAssign { value, .. }
                 | StmtKind::Return(value)
                 | StmtKind::Expr(value) => stack.push(Node::Expr(value)),
-                StmtKind::IndexAssign { index, value, .. } => stack.extend([Node::Expr(index), Node::Expr(value)]),
-                StmtKind::If { cond, then_body, else_body } => {
-                    stack.extend([Node::Expr(cond), Node::Block(then_body), Node::Block(else_body)]);
+                StmtKind::IndexAssign { index, value, .. } => {
+                    stack.extend([Node::Expr(index), Node::Expr(value)])
                 }
-                StmtKind::While { cond, body, .. } => stack.extend([Node::Expr(cond), Node::Block(body)]),
-                StmtKind::Match { scrutinee, arms } | StmtKind::LetMatch { scrutinee, arms, .. } => {
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    stack.extend([
+                        Node::Expr(cond),
+                        Node::Block(then_body),
+                        Node::Block(else_body),
+                    ]);
+                }
+                StmtKind::While { cond, body, .. } => {
+                    stack.extend([Node::Expr(cond), Node::Block(body)])
+                }
+                StmtKind::Match { scrutinee, arms }
+                | StmtKind::LetMatch {
+                    scrutinee, arms, ..
+                } => {
                     stack.push(Node::Expr(scrutinee));
                     stack.extend(arms.iter().map(|a| Node::Block(&a.body)));
                 }
@@ -379,8 +487,12 @@ fn is_linear(e: &Expr) -> bool {
                 l,
                 r,
             ) => stack.extend([&**l, &**r]),
-            ExprKind::BinOp(BinOp::Mul, l, r) if matches!(l.kind, ExprKind::Int(_)) => stack.push(r),
-            ExprKind::BinOp(BinOp::Mul, l, r) if matches!(r.kind, ExprKind::Int(_)) => stack.push(l),
+            ExprKind::BinOp(BinOp::Mul, l, r) if matches!(l.kind, ExprKind::Int(_)) => {
+                stack.push(r)
+            }
+            ExprKind::BinOp(BinOp::Mul, l, r) if matches!(r.kind, ExprKind::Int(_)) => {
+                stack.push(l)
+            }
             _ => return false,
         }
     }
@@ -406,10 +518,18 @@ fn guard_breaks(stmts: Vec<Stmt>, broke: &str, budget: usize) -> Option<Vec<Stmt
         let mut splits = false;
         match &mut s.kind {
             StmtKind::Break => {
-                segments.last_mut()?.push(assign(broke, expr(ExprKind::Bool(true), s.span), s.span));
+                segments.last_mut()?.push(assign(
+                    broke,
+                    expr(ExprKind::Bool(true), s.span),
+                    s.span,
+                ));
                 break;
             }
-            StmtKind::If { then_body, else_body, .. } => {
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
                 for branch in [then_body, else_body] {
                     if find_breaks(branch).any {
                         *branch = guard_breaks(std::mem::take(branch), broke, budget)?;
@@ -510,14 +630,18 @@ pub(crate) fn lower(mut f: ForLoop) -> Vec<Stmt> {
     let mut prelude = vec![bind(&at, Type::I64, lo_ref.clone(), f.var_span)];
     let mut body = std::mem::take(&mut f.body);
     separate_shadows(&mut body, &at, f.var_span);
-    let saved = assigns(&body, &at).then(|| format!("__for_at_{}_{}", f.id, at.trim_start_matches('_')));
+    let saved =
+        assigns(&body, &at).then(|| format!("__for_at_{}_{}", f.id, at.trim_start_matches('_')));
 
     let mut test = None;
     let (enter, cond) = if f.inclusive {
         let mut exit = compare(BinOp::Ge, &at_ref, &hi_ref);
         let breaks = find_breaks(&body);
         if breaks.any {
-            prelude.insert(0, bind(&broke, Type::Bool, expr(ExprKind::Bool(false), span), span));
+            prelude.insert(
+                0,
+                bind(&broke, Type::Bool, expr(ExprKind::Bool(false), span), span),
+            );
             invariants.push(not(var(&broke, span), span));
             exit = bin(BinOp::Or, var(&broke, span), exit, span);
             let budget = MAX_LOWERED_DEPTH.saturating_sub(f.enclosing);
@@ -526,9 +650,25 @@ pub(crate) fn lower(mut f: ForLoop) -> Vec<Stmt> {
             } else {
                 guard_breaks(copy_block(&body), &broke, budget).filter(|b| height(b) <= budget)
             };
-            body = guarded.unwrap_or_else(|| one_shot(body, &user_invariants, saved.as_deref(), &hi_ref, &broke, &f));
+            body = guarded.unwrap_or_else(|| {
+                one_shot(
+                    body,
+                    &user_invariants,
+                    saved.as_deref(),
+                    &hi_ref,
+                    &broke,
+                    &f,
+                )
+            });
         }
-        test = Some(when(exit, vec![Stmt { kind: StmtKind::Break, span }], span));
+        test = Some(when(
+            exit,
+            vec![Stmt {
+                kind: StmtKind::Break,
+                span,
+            }],
+            span,
+        ));
         (BinOp::Le, expr(ExprKind::Bool(true), span))
     } else {
         (BinOp::Lt, compare(BinOp::Lt, &at_ref, &hi_ref))
@@ -538,7 +678,11 @@ pub(crate) fn lower(mut f: ForLoop) -> Vec<Stmt> {
         body.push(assign(&at, var(saved, span), span));
     }
     body.extend(test);
-    body.push(assign(&at, bin(BinOp::Add, at_ref.clone(), int(1, span), span), span));
+    body.push(assign(
+        &at,
+        bin(BinOp::Add, at_ref.clone(), int(1, span), span),
+        span,
+    ));
     invariants.append(&mut user_invariants);
     let enter = compare(enter, &lo_ref, &hi_ref);
     prelude.push(Stmt {

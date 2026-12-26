@@ -1,58 +1,67 @@
 use std_collections::*;
 
-fn search(view s: Slice<i64>, key: i64) -> i64
-  ens ret >= 0 && ret <= slice.len(s)
+pub extern "C" fn bench_input(value: i64) -> i64
+    ens ret == value
 {
-  let lo: i64 = 0
-  let hi: i64 = slice.len(s)
-  while lo < hi
-    inv lo >= 0 && lo <= hi && hi <= slice.len(s)
-    dec hi - lo
-  {
-    let mid: i64 = lo + (hi - lo) / 2
-    if s[mid] < key {
-      lo = mid + 1
-    } else {
-      hi = mid
+    ret value
+}
+
+fn search(view s: Slice<i64>, key: i64) -> i64
+    ens ret >= 0 && ret <= slice.len(s)
+{
+    let lo: i64 = 0
+    let hi: i64 = slice.len(s)
+    while lo < hi
+        inv lo >= 0 && lo <= hi && hi <= slice.len(s)
+        dec hi - lo
+    {
+        let mid: i64 = lo + (hi - lo) / 2
+        if s[mid] < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
     }
-  }
-  ret lo
+    ret lo
 }
 
 fn kernel(view s: Slice<i64>, seed: i64, queries: i64) -> i64
-  req queries >= 0
+    req queries >= 0
 {
-  let state: i64 = seed
-  let acc: i64 = 0
-  let q: i64 = 0
-  while q < queries
-    inv q >= 0 && q <= queries
-    dec queries - q
-  {
-    state = wrapping_add(wrapping_mul(state, 6364136223846793005), 1442695040888963407)
-    let key: i64 = (state >> 33) & 4194303
-    acc = wrapping_add(wrapping_mul(acc, 31), search(s, key))
-    q = q + 1
-  }
-  ret acc
+    let state: i64 = seed
+    let acc: i64 = 0
+    let q: i64 = 0
+    while q < queries
+        inv q >= 0 && q <= queries
+        dec queries - q
+    {
+        state = wrapping_add(wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+        let key: i64 = (state >> 33) & 4194303
+        acc = wrapping_add(wrapping_mul(acc, 31), search(s, key))
+        q = q + 1
+    }
+    ret acc
 }
 
 fn main() -> i64
-  eff { io, clock, mem }
+    eff { io, clock, mem }
 {
-  let data: Vec<i64> = vec_new()
-  let i: i64 = 0
-  while i < 1048576
-    inv i >= 0 && i <= 1048576
-    dec 1048576 - i
-  {
-    vec_push(data, i * 4 + 1)
-    i = i + 1
-  }
-  let t0 = clock.now_ns()
-  let res = kernel(vec_as_slice(data), 12345, 1500000)
-  let t1 = clock.now_ns()
-  io.println(res)
-  io.println(wrapping_sub(t1, t0))
-  ret 0
+    let count = bench_input(1048576)
+    let seed = bench_input(12345)
+    let queries = bench_input(1500000)
+    let data: Vec<i64> = vec_new()
+    let i: i64 = 0
+    while i < count
+        inv i >= 0 && i <= count
+        dec count - i
+    {
+        vec_push(data, i * 4 + 1)
+        i = i + 1
+    }
+    let t0 = clock.now_ns()
+    let res = kernel(vec_as_slice(data), seed, queries)
+    let t1 = clock.now_ns()
+    io.println(res)
+    io.println(wrapping_sub(t1, t0))
+    ret 0
 }

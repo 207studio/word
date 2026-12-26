@@ -17,7 +17,6 @@ impl Drop for LockFileGuard {
     }
 }
 
-/// Persistent proof-certificate cache stored in `.wordcache/proofs.db`.
 pub struct ProofCache {
     pub(crate) path: String,
     verified_hashes: BTreeSet<String>,

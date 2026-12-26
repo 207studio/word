@@ -39,7 +39,13 @@ struct Machine {
 
 impl Machine {
     fn slot(&mut self, name: &str) -> &mut i64 {
-        &mut self.vars.iter_mut().rev().find(|(n, _)| n == name).expect(name).1
+        &mut self
+            .vars
+            .iter_mut()
+            .rev()
+            .find(|(n, _)| n == name)
+            .expect(name)
+            .1
     }
 
     fn eval(&mut self, e: &Expr) -> Result<i64, Flow> {
@@ -62,8 +68,16 @@ impl Machine {
                     other => panic!("unsupported operator {other:?}"),
                 }
             }
-            ExprKind::IfExpr { cond, then_body, else_body } => {
-                let taken = if self.eval(cond)? != 0 { then_body } else { else_body };
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let taken = if self.eval(cond)? != 0 {
+                    then_body
+                } else {
+                    else_body
+                };
                 return self.value_block(taken);
             }
             other => panic!("unsupported expression {other:?}"),
@@ -89,7 +103,10 @@ impl Machine {
 
     fn block(&mut self, stmts: &[Stmt]) -> Flow {
         let depth = self.vars.len();
-        let flow = stmts.iter().map(|s| self.step(s)).find(|f| *f != Flow::Next);
+        let flow = stmts
+            .iter()
+            .map(|s| self.step(s))
+            .find(|f| *f != Flow::Next);
         self.vars.truncate(depth);
         flow.unwrap_or(Flow::Next)
     }
@@ -105,7 +122,11 @@ impl Machine {
                 *self.slot(name) = v;
                 Flow::Next
             }),
-            StmtKind::If { cond, then_body, else_body } => self
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => self
                 .eval(cond)
                 .map(|c| self.block(if c != 0 { then_body } else { else_body })),
             StmtKind::While { cond, body, .. } => loop {
@@ -131,7 +152,10 @@ impl Machine {
 
 fn run(body: &str) -> i64 {
     let program = raw(&format!("fn main() -> i64 {{ {body} }}")).unwrap();
-    let mut machine = Machine { vars: Vec::new(), fuel: 200_000 };
+    let mut machine = Machine {
+        vars: Vec::new(),
+        fuel: 200_000,
+    };
     match machine.block(&program.functions[0].body) {
         Flow::Return(n) => n,
         flow => panic!("main ended with {flow:?}"),
@@ -142,7 +166,11 @@ fn nesting(stmts: &[Stmt]) -> usize {
     1 + stmts
         .iter()
         .map(|s| match &s.kind {
-            StmtKind::If { then_body, else_body, .. } => nesting(then_body).max(nesting(else_body)),
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => nesting(then_body).max(nesting(else_body)),
             StmtKind::While { body, .. } => nesting(body),
             StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
                 arms.iter().map(|a| nesting(&a.body)).max().unwrap_or(0)
@@ -154,12 +182,23 @@ fn nesting(stmts: &[Stmt]) -> usize {
 }
 
 fn body_nesting(body: &str) -> usize {
-    nesting(&raw(&format!("fn main() -> i64 {{ {body} }}")).unwrap().functions[0].body)
+    nesting(
+        &raw(&format!("fn main() -> i64 {{ {body} }}"))
+            .unwrap()
+            .functions[0]
+            .body,
+    )
 }
 
 #[test]
 fn loop_variable_is_a_per_iteration_binding() {
-    for (range, trips) in [("0..=2", 3), ("0..3", 3), ("5..=5", 1), ("5..5", 0), ("3..=1", 0)] {
+    for (range, trips) in [
+        ("0..=2", 3),
+        ("0..3", 3),
+        ("5..=5", 1),
+        ("5..5", 0),
+        ("3..=1", 0),
+    ] {
         for disturb in [
             "let i: i64 = 100;",
             "let i: i64 = 0 - 100;",
@@ -173,16 +212,30 @@ fn loop_variable_is_a_per_iteration_binding() {
             "if s > 50 { break; } i = 0 - 9; let i: i64 = 60; if i < s { break; }",
             "while i < 40 dec 40 - i { i = i + 1; }",
         ] {
-            let got = run(&format!("let s: i64 = 0; for i in {range} {{ {disturb} s = s + 1; }} ret s;"));
+            let got = run(&format!(
+                "let s: i64 = 0; for i in {range} {{ {disturb} s = s + 1; }} ret s;"
+            ));
             assert_eq!(got, trips, "{range} {disturb}");
         }
     }
-    assert_eq!(run("let s: i64 = 0; for i in 1..=4 { s = s + i; i = 9; } ret s;"), 10);
-    assert_eq!(run("let s: i64 = 0; for i in 1..=4 { s = s + i; let i: i64 = i + 10; s = s + i; } ret s;"), 60);
+    assert_eq!(
+        run("let s: i64 = 0; for i in 1..=4 { s = s + i; i = 9; } ret s;"),
+        10
+    );
+    assert_eq!(
+        run("let s: i64 = 0; for i in 1..=4 { s = s + i; let i: i64 = i + 10; s = s + i; } ret s;"),
+        60
+    );
     assert_eq!(run("let s: i64 = 0; for i in 1..=4 { let q: i64 = if i == 3 { break; } else { i }; i = 50; s = s + q; } ret s;"), 3);
-    assert_eq!(run("let i: i64 = 2; let s: i64 = 0; for i in i..=4 { s = s + i; } ret s + i;"), 11);
+    assert_eq!(
+        run("let i: i64 = 2; let s: i64 = 0; for i in i..=4 { s = s + i; } ret s + i;"),
+        11
+    );
     assert_eq!(run("let s: i64 = 0; for i in 0..=2 { for i in 0..=1 { s = s + 1; } if i == 1 { break; } } ret s;"), 4);
-    assert_eq!(run("let n: i64 = 2; let s: i64 = 0; for i in 0..=n { n = 0; s = s + 1; } ret s;"), 3);
+    assert_eq!(
+        run("let n: i64 = 2; let s: i64 = 0; for i in 0..=n { n = 0; s = s + 1; } ret s;"),
+        3
+    );
     assert_eq!(
         run("let s: i64 = 0; for i in 9223372036854775806..=9223372036854775807 { s = s + 1; } ret s;"),
         2
@@ -213,8 +266,17 @@ fn long_break_chains_keep_constant_nesting() {
             "if s == 900 { break; } let q: i64 = s; ",
             "if s == 900 { s = 0; } else { if s == 901 { break; } } let q: i64 = s; ",
         ] {
-            let chain = |n: usize| format!("let s: i64 = 0; for i in 0..=3 {{ {} s = s + 1; }} ret s;", link.repeat(n));
-            assert_eq!(body_nesting(&chain(2000)), body_nesting(&chain(100)), "{link}");
+            let chain = |n: usize| {
+                format!(
+                    "let s: i64 = 0; for i in 0..=3 {{ {} s = s + 1; }} ret s;",
+                    link.repeat(n)
+                )
+            };
+            assert_eq!(
+                body_nesting(&chain(2000)),
+                body_nesting(&chain(100)),
+                "{link}"
+            );
             for n in [1, 10, 70, 80, 2000] {
                 let nested = body_nesting(&chain(n));
                 assert!(nested <= 82, "{link} x{n}: {nested}");
@@ -226,7 +288,11 @@ fn long_break_chains_keep_constant_nesting() {
             "if i == 6 { break; } let q: i64 = s; ".repeat(300)
         );
         assert_eq!(run(&hit), 6);
-        let nested = format!("let s: i64 = 0; {}s = s + 1; {} ret s;", "for i in 0..=0 { if s > 9 { break; } ".repeat(15), "}".repeat(15));
+        let nested = format!(
+            "let s: i64 = 0; {}s = s + 1; {} ret s;",
+            "for i in 0..=0 { if s > 9 { break; } ".repeat(15),
+            "}".repeat(15)
+        );
         assert_eq!(run(&nested), 1);
         let wide = format!(
             "let s: i64 = 0; for i in 0..=1 {{ s = (if i == 9 {{ break; }} else {{ 1 }}){}; }} ret s;",
@@ -243,7 +309,11 @@ fn user_loops<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Stmt>) {
                 out.push(s);
                 user_loops(body, out);
             }
-            StmtKind::If { then_body, else_body, .. } => {
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
                 user_loops(then_body, out);
                 user_loops(else_body, out);
             }
@@ -273,15 +343,50 @@ fn loop_obligations_name_the_users_variable() {
             let program = raw(&src).unwrap();
             let mut loops = Vec::new();
             user_loops(&program.functions[0].body, &mut loops);
-            let StmtKind::While { invariants, decreases, body: lowered, .. } = &loops[0].kind else { panic!() };
-            let shown: Vec<String> = invariants.iter().chain(decreases).map(Expr::to_source).collect();
-            assert!(shown.iter().any(|text| text == "((s <= i) && (g(i, h.i) > 0))"), "{range} {body}: {shown:?}");
-            assert!(shown.iter().any(|text| text == "((i + 1) > 0)"), "{range} {body}: {shown:?}");
-            assert!(shown.iter().any(|text| text == "(i <= __for_hi_0)"), "{range} {body}: {shown:?}");
-            assert!(shown.iter().any(|text| text == "(__for_hi_0 - i)"), "{range} {body}: {shown:?}");
-            assert!(shown.iter().all(|text| !text.contains("__for_at")), "{range} {body}: {shown:?}");
-            let StmtKind::Assign { name, value } = &lowered.last().unwrap().kind else { panic!() };
-            assert_eq!((name.as_str(), value.to_source()), ("i", "(i + 1)".into()), "{range} {body}");
+            let StmtKind::While {
+                invariants,
+                decreases,
+                body: lowered,
+                ..
+            } = &loops[0].kind
+            else {
+                panic!()
+            };
+            let shown: Vec<String> = invariants
+                .iter()
+                .chain(decreases)
+                .map(Expr::to_source)
+                .collect();
+            assert!(
+                shown
+                    .iter()
+                    .any(|text| text == "((s <= i) && (g(i, h.i) > 0))"),
+                "{range} {body}: {shown:?}"
+            );
+            assert!(
+                shown.iter().any(|text| text == "((i + 1) > 0)"),
+                "{range} {body}: {shown:?}"
+            );
+            assert!(
+                shown.iter().any(|text| text == "(i <= __for_hi_0)"),
+                "{range} {body}: {shown:?}"
+            );
+            assert!(
+                shown.iter().any(|text| text == "(__for_hi_0 - i)"),
+                "{range} {body}: {shown:?}"
+            );
+            assert!(
+                shown.iter().all(|text| !text.contains("__for_at")),
+                "{range} {body}: {shown:?}"
+            );
+            let StmtKind::Assign { name, value } = &lowered.last().unwrap().kind else {
+                panic!()
+            };
+            assert_eq!(
+                (name.as_str(), value.to_source()),
+                ("i", "(i + 1)".into()),
+                "{range} {body}"
+            );
         }
     }
 }
@@ -292,20 +397,51 @@ fn a_shadowing_binding_is_told_apart_from_the_loop_variable() {
     let program = raw(src).unwrap();
     let mut loops = Vec::new();
     user_loops(&program.functions[0].body, &mut loops);
-    let StmtKind::While { body, .. } = &loops[0].kind else { panic!() };
-    let [first, inner, choice, set, store, step] = body.as_slice() else { panic!("{body:?}") };
+    let StmtKind::While { body, .. } = &loops[0].kind else {
+        panic!()
+    };
+    let [first, inner, choice, set, store, step] = body.as_slice() else {
+        panic!("{body:?}")
+    };
     assert!(matches!(&first.kind, StmtKind::Let { value, .. } if value.to_source() == "i"));
-    let StmtKind::Let { name, refinement: Some(own), value, .. } = &inner.kind else { panic!() };
-    assert_eq!((name.as_str(), own.to_source(), value.to_source()), ("i~0", "(v > i~0)".into(), "(i + 1)".into()));
-    let StmtKind::Let { refinement: Some(other), value, .. } = &choice.kind else { panic!() };
+    let StmtKind::Let {
+        name,
+        refinement: Some(own),
+        value,
+        ..
+    } = &inner.kind
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (name.as_str(), own.to_source(), value.to_source()),
+        ("i~0", "(v > i~0)".into(), "(i + 1)".into())
+    );
+    let StmtKind::Let {
+        refinement: Some(other),
+        value,
+        ..
+    } = &choice.kind
+    else {
+        panic!()
+    };
     assert_eq!(other.to_source(), "(v > i~0)");
-    let ExprKind::IfExpr { cond, then_body, else_body } = &value.kind else { panic!() };
+    let ExprKind::IfExpr {
+        cond,
+        then_body,
+        else_body,
+    } = &value.kind
+    else {
+        panic!()
+    };
     assert_eq!(cond.to_source(), "(a > i~0)");
     assert!(matches!(&then_body[0].kind, StmtKind::Expr(e) if e.to_source() == "i~0"));
     assert!(matches!(&else_body[1].kind, StmtKind::Expr(e) if e.to_source() == "i"));
     assert!(matches!(&set.kind, StmtKind::Assign { name, .. } if name == "i~0"));
-    assert!(matches!(&store.kind, StmtKind::IndexAssign { index, value, .. }
-        if index.to_source() == "i~0" && value.to_source() == "i~0"));
+    assert!(
+        matches!(&store.kind, StmtKind::IndexAssign { index, value, .. }
+        if index.to_source() == "i~0" && value.to_source() == "i~0")
+    );
     assert!(matches!(&step.kind, StmtKind::Assign { name, .. } if name == "i"));
 }
 
@@ -343,36 +479,54 @@ fn every_depth_limit_fits_half_a_worker_stack() {
         ("if a > 0 { ", " }"),
         ("if a > 0 { } else ", ""),
         ("for i in 0..=2 { if i == a { break; } ", " }"),
-        ("for i in 0..=2 { let q: i64 = if a == i { break; } else { 1 }; i = 3; ", " }"),
+        (
+            "for i in 0..=2 { let q: i64 = if a == i { break; } else { 1 }; i = 3; ",
+            " }",
+        ),
         ("while a > 0 dec a { ", " }"),
         ("match a { 1 => { ", " } _ => { } }"),
         ("match a { 1 => ", ", _ => { } }"),
         ("let q: i64 = match a { 1 => { ", " 1 } _ => { 2 } };"),
         ("ret match a { 1 => { ", " 1 } _ => { 2 } };"),
     ] {
-        inputs.push(format!("fn f(a: i64) {{ {}{} }}", open.repeat(4_000), close.repeat(4_000)));
+        inputs.push(format!(
+            "fn f(a: i64) {{ {}{} }}",
+            open.repeat(4_000),
+            close.repeat(4_000)
+        ));
     }
     for (open, close) in [("B<", ">"), ("[", "; 1]"), ("Slice<", ">")] {
         let ty = format!("{}i64{}", open.repeat(4_000), close.repeat(4_000));
         inputs.push(format!("struct B<T> {{ v: T }} fn f(a: {ty}) {{ }}"));
     }
     for (token, tail) in [("-", "1"), ("!", "true"), ("a > 0 => ", "true")] {
-        inputs.push(format!("fn f(a: i64) req {}{tail} {{ }}", token.repeat(4_000)));
+        inputs.push(format!(
+            "fn f(a: i64) req {}{tail} {{ }}",
+            token.repeat(4_000)
+        ));
     }
     for link in [".b", "[1]", "?", " as i64", ".m()"] {
-        inputs.push(format!("fn f(a: i64) {{ let z = a{}; }}", link.repeat(4_000)));
+        inputs.push(format!(
+            "fn f(a: i64) {{ let z = a{}; }}",
+            link.repeat(4_000)
+        ));
     }
     on_stack(WORKER_STACK / 2, move || {
         for src in &inputs {
             let err = raw(src).unwrap_err();
-            assert!(err.contains("depth exceeds maximum limit"), "{err}: {}", &src[..120]);
+            assert!(
+                err.contains("depth exceeds maximum limit"),
+                "{err}: {}",
+                &src[..120]
+            );
         }
     });
 }
 
 #[test]
 fn iterative_type_walks_agree_with_the_ast() {
-    let src = "struct B<T> { v: T } struct P<A, C> { a: A, c: C } resource H[Open] const K: i64 = 3; \
+    let src =
+        "struct B<T> { v: T } struct P<A, C> { a: A, c: C } resource H[Open] const K: i64 = 3; \
                fn f(a: P<B<[i64; K]>, Slice<P<u8, [B<bool>; N]>>>, b: H@Open, c: B<()>) { }";
     let program = raw(src).unwrap();
     for p in &program.functions[0].params {
@@ -381,8 +535,14 @@ fn iterative_type_walks_agree_with_the_ast() {
     }
     let program = raw("struct B<T> { v: T } struct P<A, C> { a: A, c: C } impl P<B<[i64; 2]>, Slice<bool>> { fn m(view self) { } }").unwrap();
     let method = &program.functions[0];
-    assert_eq!(method.method_of.as_deref(), Some("P<B<[i64; 2]>, Slice<bool>>"));
-    assert_eq!(method.name, "P__a_19tB__g_11tArr2__3ti64_13tSlice__4tbool__m_m");
+    assert_eq!(
+        method.method_of.as_deref(),
+        Some("P<B<[i64; 2]>, Slice<bool>>")
+    );
+    assert_eq!(
+        method.name,
+        "P__a_19tB__g_11tArr2__3ti64_13tSlice__4tbool__m_m"
+    );
 }
 
 #[test]
@@ -393,7 +553,10 @@ fn copies_are_faithful() {
         x = [0; 4][k()?]; y.z = (); y[x] = [0; N]; while x > 0 inv x >= 0 dec x { break; } transition t -> Done; consume t; \
         match x { E::V(q) => { ret q; } _ => { new H@Open; } } }";
     let body = raw(src).unwrap().functions.remove(0).body;
-    assert_eq!(format!("{:?}", crate::copy::copy_block(&body)), format!("{body:?}"));
+    assert_eq!(
+        format!("{:?}", crate::copy::copy_block(&body)),
+        format!("{body:?}")
+    );
 }
 
 #[test]
@@ -419,7 +582,10 @@ fn the_longest_accepted_chains_fit_half_a_worker_stack() {
         let nested = |wrap: &str| {
             let mut src = String::from("struct B<T> { v: T }\ntype T0 = i64;\n");
             for i in 1..=2_047 {
-                src.push_str(&format!("type T{i} = {};\n", wrap.replace('@', &format!("T{}", i - 1))));
+                src.push_str(&format!(
+                    "type T{i} = {};\n",
+                    wrap.replace('@', &format!("T{}", i - 1))
+                ));
             }
             src + "fn f(a: B<T2047>) { let q: T2047 = g<T2047>(a); let r = B<T2047> { v: a }; } fn g<T>(x: T) { } \
                    impl T2047 { fn m(view self, o: Self) -> Self { let q: Self = o; ret q; } } drop B<T>(self) { }"
@@ -467,13 +633,21 @@ fn leading_double_underscore_is_reserved_everywhere() {
     ] {
         for parsed in [raw(src), syntax(src)] {
             let err = parsed.expect_err(src);
-            assert!(err.contains("E_RESERVED_IDENT") && err.starts_with("line 1:"), "{src}: {err}");
+            assert!(
+                err.contains("E_RESERVED_IDENT") && err.starts_with("line 1:"),
+                "{src}: {err}"
+            );
         }
     }
     raw("fn _f(_a: i64, a__b: i64, trailing__: i64) -> i64 { let _ = a__b; ret trailing__; } const S: i64 = 1; fn s() -> Slice<u8> { ret \"__x\"; }").unwrap();
 }
 
-fn load(file_id: u32, src: &str, known: &Parser, consts: &[(&str, ExprKind)]) -> (Parser, Result<Program, String>) {
+fn load(
+    file_id: u32,
+    src: &str,
+    known: &Parser,
+    consts: &[(&str, ExprKind)],
+) -> (Parser, Result<Program, String>) {
     let mut aliases = HashMap::new();
     for name in ["Pos", "Small", "Id", "Buf"] {
         if let Some(bound) = known.bound_alias(name) {
@@ -481,7 +655,8 @@ fn load(file_id: u32, src: &str, known: &Parser, consts: &[(&str, ExprKind)]) ->
         }
     }
     let tokens = tokenize_with_file(src, file_id).unwrap();
-    let mut parser = Parser::with_known_types_and_file(tokens, aliases, HashSet::new(), HashSet::new(), file_id);
+    let mut parser =
+        Parser::with_known_types_and_file(tokens, aliases, HashSet::new(), HashSet::new(), file_id);
     parser.bind_module_consts(consts.iter().map(|(n, v)| (n.to_string(), v.clone())));
     let parsed = parser.parse_program_raw();
     (parser, parsed)
@@ -508,11 +683,19 @@ fn a_different_declaration_of_an_imported_name_is_an_error() {
         ("fn f() { }\nconst LIM: u8 = 10;", "LIM"),
     ] {
         let err = load(0, src, &lib, &lim).1.expect_err(src);
-        assert!(err.starts_with("line 2:") && err.contains(&format!("'{name}': already declared")), "{src}: {err}");
+        assert!(
+            err.starts_with("line 2:") && err.contains(&format!("'{name}': already declared")),
+            "{src}: {err}"
+        );
         assert!(err.contains("imported source file"), "{src}: {err}");
     }
-    let err = load(0, "type Pos = i64 { v > 100 }", &lib, &[]).1.unwrap_err();
-    assert!(err.contains("at line 1:20 of imported source file #1"), "{err}");
+    let err = load(0, "type Pos = i64 { v > 100 }", &lib, &[])
+        .1
+        .unwrap_err();
+    assert!(
+        err.contains("at line 1:20 of imported source file #1"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -527,13 +710,19 @@ fn one_declaration_reached_along_two_paths_is_accepted() {
     let main = "fn main(a: Pos, b: Small, c: Buf) { }\nconst OTHER: i64 = LIM + 1;";
     let program = load(0, main, &left, &lim).1.unwrap();
     let params = &program.functions[0].params;
-    assert_eq!(params[1].refinement.as_ref().unwrap().to_source(), "((v >= 0) && (v < 10))");
+    assert_eq!(
+        params[1].refinement.as_ref().unwrap().to_source(),
+        "((v >= 0) && (v < 10))"
+    );
 }
 
 #[test]
 fn one_file_defines_each_type_and_const_once() {
     for (src, first) in [
-        ("type T = i64 { v > 0 }\ntype T = i64 { v > 100 }", "at line 1:1"),
+        (
+            "type T = i64 { v > 0 }\ntype T = i64 { v > 100 }",
+            "at line 1:1",
+        ),
         ("type T = i64;\ntype T = i64;", "at line 1:1"),
         ("struct T { a: i64 }\ntype T = i64;", "at line 1:1"),
         ("type T = i64;\nenum T { A }", "at line 1:1"),
@@ -543,7 +732,10 @@ fn one_file_defines_each_type_and_const_once() {
     ] {
         for parsed in [raw(src), syntax(src)] {
             let err = parsed.expect_err(src);
-            assert!(err.starts_with("line 2:1: duplicate declaration") && err.ends_with(first), "{src}: {err}");
+            assert!(
+                err.starts_with("line 2:1: duplicate declaration") && err.ends_with(first),
+                "{src}: {err}"
+            );
         }
     }
     raw("const T: i64 = 1; type T = i64; fn T() { }").unwrap();
@@ -561,22 +753,37 @@ fn generic_argument_scan_is_iterative_and_linear() {
             assert!(err.starts_with("line 1:"), "{err}");
         }
         let chain = format!("fn f(a: i64) -> bool {{ ret {}a; }}", "a<".repeat(12_000));
-        assert!(raw(&chain).unwrap_err().contains("depth exceeds maximum limit"));
+        assert!(raw(&chain)
+            .unwrap_err()
+            .contains("depth exceeds maximum limit"));
         for (open, close) in [("B<", ">"), ("[", "; 1]")] {
             let ty = format!("{}i64{}", open.repeat(12_000), close.repeat(12_000));
             let src = format!("struct B<T> {{ v: T }} fn g<T>() {{ }} fn f() {{ g<{ty}>(); }}");
-            assert!(raw(&src).unwrap_err().contains("nesting depth exceeds maximum limit (48)"), "{open}");
+            assert!(
+                raw(&src)
+                    .unwrap_err()
+                    .contains("nesting depth exceeds maximum limit (48)"),
+                "{open}"
+            );
         }
         let start = Instant::now();
-        let wide = format!("fn f(a: i64, b: i64) {{ g([{}]); }}", "a < b, ".repeat(20_000));
+        let wide = format!(
+            "fn f(a: i64, b: i64) {{ g([{}]); }}",
+            "a < b, ".repeat(20_000)
+        );
         raw(&wide).unwrap();
-        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
     });
 }
 
 #[test]
 fn generic_argument_scan_keeps_its_verdicts() {
-    let prelude = "struct B<T> { v: T } struct P<A, B> { a: A, b: B } fn g<T>(x: i64) -> i64 { ret x }";
+    let prelude =
+        "struct B<T> { v: T } struct P<A, B> { a: A, b: B } fn g<T>(x: i64) -> i64 { ret x }";
     for (src, want) in [
         ("g<B<i64>>(1)", "g::<B<i64>>(1)"),
         ("g<[B<i64>; 4]>(1)", "g::<[B<i64>; 4]>(1)"),
@@ -585,8 +792,13 @@ fn generic_argument_scan_keeps_its_verdicts() {
         ("a < b >> 1", "(a < (b >> 1))"),
         ("[a < b, b > (a)]", "[(a < b), (b > a)]"),
     ] {
-        let program = raw(&format!("{prelude} fn f(a: i64, b: i64) {{ let z = {src}; }}")).unwrap();
-        let StmtKind::Let { value, .. } = &program.functions[1].body[0].kind else { panic!() };
+        let program = raw(&format!(
+            "{prelude} fn f(a: i64, b: i64) {{ let z = {src}; }}"
+        ))
+        .unwrap();
+        let StmtKind::Let { value, .. } = &program.functions[1].body[0].kind else {
+            panic!()
+        };
         assert_eq!(value.to_source(), want, "{src}");
     }
 }
@@ -597,7 +809,10 @@ fn alias_chains_and_expansion_are_bounded() {
         for (wrap, want) in [("[@; 1]", "nesting depth"), ("Slice<@>", "nesting depth")] {
             let mut src = String::from("type T0 = i64;\n");
             for i in 1..3000 {
-                src.push_str(&format!("type T{i} = {};\n", wrap.replace('@', &format!("T{}", i - 1))));
+                src.push_str(&format!(
+                    "type T{i} = {};\n",
+                    wrap.replace('@', &format!("T{}", i - 1))
+                ));
             }
             let err = raw(&src).unwrap_err();
             assert!(err.contains(want), "{err}");
@@ -625,7 +840,11 @@ fn index_statements_parse_their_subtree_once() {
     for depth in [12, 14] {
         raw(&index_tower("", depth)).unwrap();
     }
-    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
@@ -643,7 +862,10 @@ fn index_statements_and_expressions_agree() {
         "x[i] => y",
         "x[S { a: 1 }.a]",
     ] {
-        let program = raw(&format!("struct S {{ a: i64 }} fn f() {{ {tail}; ({tail}); }}")).unwrap();
+        let program = raw(&format!(
+            "struct S {{ a: i64 }} fn f() {{ {tail}; ({tail}); }}"
+        ))
+        .unwrap();
         let body = &program.functions[0].body;
         let [StmtKind::Expr(bare), StmtKind::Expr(paren)] = [&body[0].kind, &body[1].kind] else {
             panic!("{tail}: {body:?}");
@@ -651,10 +873,23 @@ fn index_statements_and_expressions_agree() {
         assert_eq!(bare.to_source(), paren.to_source(), "{tail}");
     }
     let program = raw("fn f() { x[i + 1] = x[i] - 1; x[g(1)][2]; }").unwrap();
-    let StmtKind::IndexAssign { array, index, value } = &program.functions[0].body[0].kind else { panic!() };
-    assert_eq!((array.as_str(), index.to_source(), value.to_source()), ("x", "(i + 1)".into(), "(x[i] - 1)".into()));
+    let StmtKind::IndexAssign {
+        array,
+        index,
+        value,
+    } = &program.functions[0].body[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (array.as_str(), index.to_source(), value.to_source()),
+        ("x", "(i + 1)".into(), "(x[i] - 1)".into())
+    );
     assert!(raw("fn f() { x[; }").unwrap_err().starts_with("line 1:12"));
-    assert_eq!(raw("fn f() { x[1 = 2; }").unwrap_err(), "line 1:14: expected ']', found '='");
+    assert_eq!(
+        raw("fn f() { x[1 = 2; }").unwrap_err(),
+        "line 1:14: expected ']', found '='"
+    );
     let deep = format!("fn f() {{ x[{}1{}]; }}", "(".repeat(100), ")".repeat(100));
     assert!(raw(&deep).unwrap_err().contains("nesting depth exceeds"));
 }
@@ -671,7 +906,10 @@ fn folded(consts: &str, name: &str) -> ExprKind {
 #[test]
 fn float_constants_fold_in_their_operand_type() {
     let decls = "const A: f32 = 0.7; const B: f32 = 10.0; type Real = f32; const R: Real = 0.7; const BIG: f32 = 16777216.0; const ONE: f32 = 1.0; const D: f64 = 0.7; const N: i64 = 16777217;";
-    let (a, b) = (std::hint::black_box(0.7_f32), std::hint::black_box(10.0_f32));
+    let (a, b) = (
+        std::hint::black_box(0.7_f32),
+        std::hint::black_box(10.0_f32),
+    );
     for (expr, want) in [
         ("(A * B) as i64", (a * b) as i64),
         ("(B * A) as i64", 7),
@@ -683,21 +921,44 @@ fn float_constants_fold_in_their_operand_type() {
         ("(BIG + 1.0 + 1.0) as i64", 16_777_216),
         ("(N as f32) as i64", 16_777_216),
         ("(9007199791611905 as f32) as i64", 9_007_200_328_482_816),
-        ("(0.7 * 10.0) as i64", (std::hint::black_box(0.7_f64) * 10.0) as i64),
-        ("(D * 10.0) as i64", (std::hint::black_box(0.7_f64) * 10.0) as i64),
+        (
+            "(0.7 * 10.0) as i64",
+            (std::hint::black_box(0.7_f64) * 10.0) as i64,
+        ),
+        (
+            "(D * 10.0) as i64",
+            (std::hint::black_box(0.7_f64) * 10.0) as i64,
+        ),
         ("(16777216.0 + 1.0 + 1.0) as i64", 16_777_218),
         ("((A as f64) * 10.0) as i64", (f64::from(a) * 10.0) as i64),
     ] {
         let value = folded(&format!("{decls} const X: i64 = {expr};"), "X");
-        assert!(matches!(value, ExprKind::Int(n) if n == want), "{expr}: {value:?} != {want}");
+        assert!(
+            matches!(value, ExprKind::Int(n) if n == want),
+            "{expr}: {value:?} != {want}"
+        );
     }
-    for (expr, want) in [("ONE / B", 1.0_f32 / b), ("0.1 + 0.2", (0.1_f64 + 0.2_f64) as f32)] {
+    for (expr, want) in [
+        ("ONE / B", 1.0_f32 / b),
+        ("0.1 + 0.2", (0.1_f64 + 0.2_f64) as f32),
+    ] {
         let value = folded(&format!("{decls} const X: f32 = {expr};"), "X");
-        assert!(matches!(value, ExprKind::Float(bits) if bits == f64::from(want).to_bits()), "{expr}: {value:?}");
+        assert!(
+            matches!(value, ExprKind::Float(bits) if bits == f64::from(want).to_bits()),
+            "{expr}: {value:?}"
+        );
     }
-    for (expr, want) in [("A == 0.7", true), ("D == 0.7", true), ("A * B == 7.0", true), ("A * B > 6.9999999", false)] {
+    for (expr, want) in [
+        ("A == 0.7", true),
+        ("D == 0.7", true),
+        ("A * B == 7.0", true),
+        ("A * B > 6.9999999", false),
+    ] {
         let value = folded(&format!("{decls} const X: bool = {expr};"), "X");
-        assert!(matches!(value, ExprKind::Bool(got) if got == want), "{expr}: {value:?}");
+        assert!(
+            matches!(value, ExprKind::Bool(got) if got == want),
+            "{expr}: {value:?}"
+        );
     }
 }
 
@@ -711,7 +972,11 @@ fn reversed_const_chains_parse_each_initializer_once() {
     src.push_str("const C400: i64 = 1;\n");
     let start = Instant::now();
     assert!(matches!(folded(&src, "C0"), ExprKind::Int(401)));
-    assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
@@ -733,16 +998,29 @@ fn syntax_mode_accepts_names_only_resolution_can_know() {
         syntax(src).unwrap_or_else(|e| panic!("{src}: {e}"));
     }
     let program = syntax("fn area(view r: Rect, o: Opt<Rect>) { }").unwrap();
-    assert_eq!(program.functions[0].params[0].ty, Type::Struct("Rect".into()));
-    assert!(matches!(&program.functions[0].params[1].ty, Type::Generic { name, .. } if name == "Opt"));
-    for src in ["fn f(r: Rect) { }", "type Small = i64 { v < LIM }", "fn f() { let r = Rect { w: 1 }; }"] {
+    assert_eq!(
+        program.functions[0].params[0].ty,
+        Type::Struct("Rect".into())
+    );
+    assert!(
+        matches!(&program.functions[0].params[1].ty, Type::Generic { name, .. } if name == "Opt")
+    );
+    for src in [
+        "fn f(r: Rect) { }",
+        "type Small = i64 { v < LIM }",
+        "fn f() { let r = Rect { w: 1 }; }",
+    ] {
         assert!(raw(src).is_err(), "{src}");
     }
 }
 
 #[test]
 fn syntax_mode_still_rejects_real_errors() {
-    let deep = format!("fn f() -> i64 {{ ret {}1{}; }}", "(".repeat(60), ")".repeat(60));
+    let deep = format!(
+        "fn f() -> i64 {{ ret {}1{}; }}",
+        "(".repeat(60),
+        ")".repeat(60)
+    );
     for src in [
         "fn f(r: Rect { }",
         "fn f() { let x = ; }",
@@ -777,7 +1055,9 @@ fn syntax_mode_accepts_every_std_file() {
     let std_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std");
     let mut files = Vec::new();
     walk(&std_root, &mut files);
-    assert!(files.iter().any(|f| f.starts_with(std_root.join("word-std"))));
+    assert!(files
+        .iter()
+        .any(|f| f.starts_with(std_root.join("word-std"))));
     for file in files {
         let src = std::fs::read_to_string(&file).unwrap();
         syntax(&src).unwrap_or_else(|e| panic!("{}: {e}", file.display()));

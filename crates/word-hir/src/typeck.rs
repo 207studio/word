@@ -143,8 +143,14 @@ pub(crate) fn is_boolean(op: BinOp) -> bool {
 
 pub(crate) fn literal_of(e: &HirExpr) -> Literal {
     match &e.kind {
-        HirExprKind::Int(_) => Literal { numeric: true, float: false },
-        HirExprKind::Float(_) => Literal { numeric: true, float: true },
+        HirExprKind::Int(_) => Literal {
+            numeric: true,
+            float: false,
+        },
+        HirExprKind::Float(_) => Literal {
+            numeric: true,
+            float: true,
+        },
         HirExprKind::UnOp(UnOp::Neg, x) => literal_of(x),
         HirExprKind::BinOp(op, l, r) if is_arithmetic(*op) => {
             let (a, b) = (literal_of(l), literal_of(r));
@@ -334,9 +340,7 @@ fn mixes_bool(e: &HirExpr) -> bool {
                     _,
                 ),
             args,
-        } => {
-            matches!(args.as_slice(), [a, b] if mixed(a, b)) || args.iter().any(mixes_bool)
-        }
+        } => matches!(args.as_slice(), [a, b] if mixed(a, b)) || args.iter().any(mixes_bool),
         _ => false,
     }
 }
@@ -397,9 +401,7 @@ pub(crate) fn join_elements(elems: &[HirExpr]) -> Option<HirTy> {
 
 fn joins_into(from: &HirTy, to: &HirTy, untyped: bool, preferred: &HirTy) -> bool {
     match (from, to) {
-        (HirTy::Array(a, n), HirTy::Array(b, m)) => {
-            n == m && joins_into(a, b, untyped, preferred)
-        }
+        (HirTy::Array(a, n), HirTy::Array(b, m)) => n == m && joins_into(a, b, untyped, preferred),
         _ if untyped && is_integer(from) && is_float(to) => true,
         _ => can_widen(from, to) && (!can_widen(to, from) || to == preferred),
     }
@@ -504,7 +506,12 @@ impl<'a> Solver<'a> {
     pub(crate) fn args(&self) -> Vec<HirTy> {
         self.params
             .iter()
-            .map(|p| self.found.get(p).cloned().unwrap_or_else(|| unknown(p.clone())))
+            .map(|p| {
+                self.found
+                    .get(p)
+                    .cloned()
+                    .unwrap_or_else(|| unknown(p.clone()))
+            })
             .collect()
     }
 }

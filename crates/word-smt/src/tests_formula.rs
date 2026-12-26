@@ -45,8 +45,14 @@ fn eval_reports_arithmetic_overflow_as_undetermined() {
     let m = model(&[("x", 2)]);
     assert_eq!(over.eval(&m), None);
     assert_eq!(Formula::negation(over.clone()).eval(&m), None);
-    assert_eq!(Formula::Or(vec![over.clone(), Formula::True]).eval(&m), Some(true));
-    assert_eq!(Formula::And(vec![over, Formula::False]).eval(&m), Some(false));
+    assert_eq!(
+        Formula::Or(vec![over.clone(), Formula::True]).eval(&m),
+        Some(true)
+    );
+    assert_eq!(
+        Formula::And(vec![over, Formula::False]).eval(&m),
+        Some(false)
+    );
 }
 
 #[test]
@@ -125,7 +131,11 @@ fn nnf_preserves_meaning_on_generated_formulas() {
         let nnf = wrapped.to_nnf();
         assert!(!contains_negation(&nnf), "{nnf:?}");
         for point in box_points(&wrapped, -3, 3) {
-            assert_eq!(wrapped.eval(&point), nnf.eval(&point), "{point:?} {wrapped:?}");
+            assert_eq!(
+                wrapped.eval(&point),
+                nnf.eval(&point),
+                "{point:?} {wrapped:?}"
+            );
         }
         checked += 1;
     }
@@ -181,7 +191,12 @@ fn unknown_assumption_never_manufactures_a_proof() {
         without.push(Formula::negation(goal.clone()));
         match outcome {
             Ok(()) => {
-                assert_eq!(check_sat(&Formula::And(without)), SatResult::Unsat, "id={}", q.id);
+                assert_eq!(
+                    check_sat(&Formula::And(without)),
+                    SatResult::Unsat,
+                    "id={}",
+                    q.id
+                );
                 proofs += 1;
             }
             Err(ProveErr::Counterexample(m)) => {

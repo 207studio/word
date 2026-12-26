@@ -1,4 +1,8 @@
+#ifdef WORD_BENCH_COMPACT_MAP
+#include "compact_map.h"
+#else
 #include "std_mirror.h"
+#endif
 
 static int64_t kernel(int64_t count, int64_t rounds) {
     Vec keys = {0, 0, 0};
@@ -7,7 +11,7 @@ static int64_t kernel(int64_t count, int64_t rounds) {
         vec_push(&keys, wadd(wmul(i, 6364136223846793005LL), 1442695040888963407LL));
         i = i + 1;
     }
-    Map m = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
+    Map m = {0};
     int64_t acc = 0;
     int64_t j = 0;
     while (j < count) {
@@ -41,8 +45,9 @@ static int64_t kernel(int64_t count, int64_t rounds) {
 
 int main(void) {
     volatile int64_t count = 200000, rounds = 16;
+    int64_t n = count, passes = rounds;
     int64_t t0 = now_ns();
-    int64_t res = kernel(count, rounds);
+    int64_t res = kernel(n, passes);
     int64_t t1 = now_ns();
     printf("%lld\n%lld\n", (long long)res, (long long)(t1 - t0));
     return 0;

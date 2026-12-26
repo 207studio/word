@@ -1,14 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use word_ast::ast::*;
-use word_smt::{Formula, LinExpr, ProveErr};
 use crate::array_ssa::{element_key, source_name, written_marker};
 use crate::cap::fn_canonical_key;
 use crate::confirm::{falsifying_witness, model_satisfies, Candidate, Model};
 use crate::enum_eq::link_payload_equalities;
 use crate::facts::Facts;
 use crate::state::{single_var, ConstVal, VerifyState};
-use crate::summary::{field_path, scan_stmts_loop_stack_taint, scan_stmts_loop_uaf_escape, RoSummaryCtx};
+use crate::summary::{
+    field_path, scan_stmts_loop_stack_taint, scan_stmts_loop_uaf_escape, RoSummaryCtx,
+};
 use crate::{Owner, Report, Verifier};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr, ProveErr};
 
 pub(crate) fn comparison(op: BinOp, a: LinExpr, b: LinExpr) -> Option<Formula> {
     match op {
@@ -29,7 +31,9 @@ fn summarize_known_bounds(f: &FnDecl, st: &VerifyState) -> Vec<String> {
             break;
         }
         let ssa = st.current_ssa(&p.name);
-        if let Some((lo, hi)) = crate::interval::extract_lin_bounds(&st.path_conds, &LinExpr::var(&ssa)) {
+        if let Some((lo, hi)) =
+            crate::interval::extract_lin_bounds(&st.path_conds, &LinExpr::var(&ssa))
+        {
             if lo > i64::MIN as i128 || hi < i64::MAX as i128 {
                 out.push(format!("{} <= {} && {} <= {}", lo, p.name, p.name, hi));
             }
@@ -37,7 +41,9 @@ fn summarize_known_bounds(f: &FnDecl, st: &VerifyState) -> Vec<String> {
         if matches!(p.ty, Type::Slice(_)) {
             let len_key = format!("{}.len", p.name);
             let len_ssa = st.current_ssa(&len_key);
-            if let Some((lo, hi)) = crate::interval::extract_lin_bounds(&st.path_conds, &LinExpr::var(&len_ssa)) {
+            if let Some((lo, hi)) =
+                crate::interval::extract_lin_bounds(&st.path_conds, &LinExpr::var(&len_ssa))
+            {
                 out.push(format!("{} <= {} && {} <= {}", lo, len_key, len_key, hi));
             }
         }
@@ -56,7 +62,8 @@ pub(crate) struct Obligation<'a> {
 const UNCONFIRMED_REASON: &str =
     "the solver's candidate model could not be confirmed as a violation under exact evaluation; theory over-approximation";
 
-const UNCONFIRMED_HINT: &str = "unproven, not refuted: the condition may be valid, so check it before changing code; \
+const UNCONFIRMED_HINT: &str =
+    "unproven, not refuted: the condition may be valid, so check it before changing code; \
 state the missing fact as a `req`, an invariant, or a helper function's `ens`";
 
 fn source_model(f: &FnDecl, st: &VerifyState, model: Model) -> Model {
@@ -97,7 +104,11 @@ pub(crate) fn formula_size(f: &Formula) -> usize {
     n
 }
 
-pub(crate) fn bool_equality(op: BinOp, a: (Formula, Formula), b: (Formula, Formula)) -> (Formula, Formula) {
+pub(crate) fn bool_equality(
+    op: BinOp,
+    a: (Formula, Formula),
+    b: (Formula, Formula),
+) -> (Formula, Formula) {
     let is_true = |(y, n): &(Formula, Formula)| matches!((y, n), (Formula::True, Formula::False));
     let is_false = |(y, n): &(Formula, Formula)| matches!((y, n), (Formula::False, Formula::True));
     if is_true(&b) {
@@ -116,7 +127,10 @@ pub(crate) fn bool_equality(op: BinOp, a: (Formula, Formula), b: (Formula, Formu
         Formula::And(vec![a.0.clone(), b.0.clone()]),
         Formula::And(vec![a.1.clone(), b.1.clone()]),
     ]);
-    let differ = Formula::Or(vec![Formula::And(vec![a.0, b.1]), Formula::And(vec![a.1, b.0])]);
+    let differ = Formula::Or(vec![
+        Formula::And(vec![a.0, b.1]),
+        Formula::And(vec![a.1, b.0]),
+    ]);
     if op == BinOp::Eq {
         (same, differ)
     } else {
@@ -126,7 +140,10 @@ pub(crate) fn bool_equality(op: BinOp, a: (Formula, Formula), b: (Formula, Formu
 
 impl<'a> Verifier<'a> {
     pub(crate) fn require_effect(&mut self, f: &FnDecl, eff: &str, callee: &str, span: &Span) {
-        let declared = f.effects.iter().any(|e| e == eff || (eff == "io" && e == "io.out"));
+        let declared = f
+            .effects
+            .iter()
+            .any(|e| e == eff || (eff == "io" && e == "io.out"));
         if !declared {
             self.emit_fn_diag(
                 f,
@@ -152,18 +169,25 @@ impl<'a> Verifier<'a> {
         model: Model,
     ) -> (crate::DiagCause, Option<Model>) {
         let terms = st.terms.borrow();
-        let candidate = Candidate { terms: &terms, params: &f.params, model: &model };
+        let candidate = Candidate {
+            terms: &terms,
+            params: &f.params,
+            model: &model,
+        };
         if !st.active_loop_invs.is_empty() {
             let refuted = model_satisfies(candidate, goal);
-            return (crate::DiagCause::InsufficientInvariant, (!refuted).then_some(model));
+            return (
+                crate::DiagCause::InsufficientInvariant,
+                (!refuted).then_some(model),
+            );
         }
         let facts = st.path_conds.to_vec();
         let facts = link_payload_equalities(&facts, goal).unwrap_or(facts);
         let witness = (!self.unmodeled_assumption)
-            .then(|| falsifying_witness(candidate, &facts, &st.ranges, goal))
+            .then(|| falsifying_witness(candidate, &facts, &st.ranges, &st.witness_guards, goal))
             .flatten();
         match witness {
-            Some(witness) => (crate::DiagCause::RealCounterexample, Some(witness)),
+            Some((cause, witness)) => (cause, Some(witness)),
             None => (crate::DiagCause::UnconfirmedCounterexample, None),
         }
     }
@@ -175,10 +199,19 @@ impl<'a> Verifier<'a> {
         goal: &Formula,
         obligation: Obligation<'_>,
     ) -> bool {
-        let Obligation { code, msg, violated, span, hint } = obligation;
+        let Obligation {
+            code,
+            msg,
+            violated,
+            span,
+            hint,
+        } = obligation;
         let outcome = match self.prove(&st.path_conds, goal) {
             Err(ProveErr::Counterexample(_)) if self.mentions_float_atom(&st.path_conds, goal) => {
-                Err(ProveErr::Unknown("counterexamples over floats cannot be confirmed by exact evaluation".to_string()))
+                Err(ProveErr::Unknown(
+                    "counterexamples over floats cannot be confirmed by exact evaluation"
+                        .to_string(),
+                ))
             }
             other => other,
         };
@@ -190,20 +223,26 @@ impl<'a> Verifier<'a> {
             Err(ProveErr::Counterexample(raw_model)) => {
                 let (cause, model) = self.classify_model(f, st, goal, raw_model);
                 let clean_ce = model.map(|m| source_model(f, st, m));
-                let (message, hint) = if cause == crate::DiagCause::UnconfirmedCounterexample {
-                    (
+                let (message, hint) = match cause {
+                    crate::DiagCause::UnconfirmedCounterexample => (
                         format!("unconfirmed: {} ({})", msg, UNCONFIRMED_REASON),
                         UNCONFIRMED_HINT.to_string(),
-                    )
-                } else {
-                    (msg.to_string(), hint.to_string())
+                    ),
+                    crate::DiagCause::ContractCounterexample => (
+                        format!("a callee contract permits this violation: {msg}"),
+                        "check the callee's `ens` and the caller's assumptions before changing the implementation".to_string(),
+                    ),
+                    _ => (msg.to_string(), hint.to_string()),
                 };
                 let known = summarize_known_bounds(f, st);
                 let missing = violated.clone();
                 self.emit_diag_structured(Report {
                     code,
                     cause,
-                    owner: Owner { function: &f.name, crate_hint: &f.crate_name },
+                    owner: Owner {
+                        function: &f.name,
+                        crate_hint: &f.crate_name,
+                    },
                     span,
                     message,
                     violated_contract: violated,
@@ -225,14 +264,18 @@ impl<'a> Verifier<'a> {
                 self.emit_diag_structured(Report {
                     code: "E_PROOF_UNKNOWN",
                     cause,
-                    owner: Owner { function: &f.name, crate_hint: &f.crate_name },
+                    owner: Owner {
+                        function: &f.name,
+                        crate_hint: &f.crate_name,
+                    },
                     span,
                     message: format!("{} (solver returned Unknown: {})", msg, reason),
                     violated_contract: violated,
                     counterexample: None,
                     known,
                     missing,
-                    hint: "simplify constraint or split into smaller verified helper functions".to_string(),
+                    hint: "simplify constraint or split into smaller verified helper functions"
+                        .to_string(),
                 });
                 false
             }
@@ -261,7 +304,9 @@ impl<'a> Verifier<'a> {
         match &e.kind {
             ExprKind::Int(n) => Some(LinExpr::constant(*n as i128)),
             ExprKind::Bool(b) => Some(LinExpr::constant(if *b { 1 } else { 0 })),
-            ExprKind::EnumVariant { enum_name, variant, .. } => {
+            ExprKind::EnumVariant {
+                enum_name, variant, ..
+            } => {
                 let tag = self.enums.get(enum_name)?.get(variant)?.discriminant;
                 Some(LinExpr::constant(tag as i128))
             }
@@ -289,7 +334,10 @@ impl<'a> Verifier<'a> {
                 if !to.is_integer() {
                     return None;
                 }
-                if let Some(c) = self.expr_to_lin_depth(x, st, subst, depth + 1).and_then(|l| l.as_const()) {
+                if let Some(c) = self
+                    .expr_to_lin_depth(x, st, subst, depth + 1)
+                    .and_then(|l| l.as_const())
+                {
                     let (lo, hi) = to.int_bounds()?;
                     return (c >= lo && c <= hi).then(|| LinExpr::constant(c));
                 }
@@ -303,7 +351,9 @@ impl<'a> Verifier<'a> {
                     }
                     ExprKind::Cast(_, t) => t.clone(),
                     ExprKind::Index(base, _) => match &base.kind {
-                        ExprKind::Var(name) if !subst.contains_key(name) => st.element_type(&element_key(name, 0))?,
+                        ExprKind::Var(name) if !subst.contains_key(name) => {
+                            st.element_type(&element_key(name, 0))?
+                        }
                         _ => return None,
                     },
                     _ => return None,
@@ -333,13 +383,16 @@ impl<'a> Verifier<'a> {
                     if let ExprKind::Str(s) = &args[0].kind {
                         return Some(LinExpr::constant(s.len() as i128));
                     }
-                } else if let Some(definition) = self.definition_of(&st.crate_name, callee, args, 0) {
+                } else if let Some(definition) = self.definition_of(&st.crate_name, callee, args, 0)
+                {
                     return self.expr_to_lin_depth(&definition, st, subst, depth + 1);
                 }
                 None
             }
             ExprKind::Index(base, index) => {
-                let at = self.expr_to_lin_depth(index, st, subst, depth + 1)?.as_const()?;
+                let at = self
+                    .expr_to_lin_depth(index, st, subst, depth + 1)?
+                    .as_const()?;
                 st.contract_element(base, at, subst)
             }
             ExprKind::Var(name) => {
@@ -360,9 +413,9 @@ impl<'a> Verifier<'a> {
                     Some(LinExpr::var(st.current_ssa(name)))
                 }
             }
-            ExprKind::UnOp(UnOp::Neg, inner) => {
-                self.expr_to_lin_depth(inner, st, subst, depth + 1)?.checked_scale(-1)
-            }
+            ExprKind::UnOp(UnOp::Neg, inner) => self
+                .expr_to_lin_depth(inner, st, subst, depth + 1)?
+                .checked_scale(-1),
             ExprKind::BinOp(BinOp::Add | BinOp::Sub, _, _) => {
                 let mut cur = e;
                 let mut steps = Vec::new();
@@ -393,7 +446,13 @@ impl<'a> Verifier<'a> {
                 }
             }
             ExprKind::BinOp(
-                op @ (BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::Div | BinOp::Mod),
+                op @ (BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::Div
+                | BinOp::Mod),
                 l,
                 r,
             ) => {
@@ -410,14 +469,33 @@ impl<'a> Verifier<'a> {
         match &e.kind {
             ExprKind::Bool(_) | ExprKind::UnOp(UnOp::Not, _) => true,
             ExprKind::BinOp(op, ..) => {
-                matches!(op, BinOp::And | BinOp::Or | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                matches!(
+                    op,
+                    BinOp::And
+                        | BinOp::Or
+                        | BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                )
             }
-            ExprKind::Var(name) if !subst.contains_key(name) && !st.var_types.contains_key(name) => {
-                matches!(self.const_value(&st.crate_name, name), Some(ConstVal::Bool(_)))
-                    || st.bool_ssas.contains(&st.current_ssa(name))
+            ExprKind::Var(name)
+                if !subst.contains_key(name) && !st.var_types.contains_key(name) =>
+            {
+                matches!(
+                    self.const_value(&st.crate_name, name),
+                    Some(ConstVal::Bool(_))
+                ) || st.bool_ssas.contains(&st.current_ssa(name))
             }
-            ExprKind::Var(name) if !subst.contains_key(name) => st.var_types.get(name) == Some(&Type::Bool),
-            ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Index(..) | ExprKind::Call { .. } => self
+            ExprKind::Var(name) if !subst.contains_key(name) => {
+                st.var_types.get(name) == Some(&Type::Bool)
+            }
+            ExprKind::Var(_)
+            | ExprKind::FieldAccess(..)
+            | ExprKind::Index(..)
+            | ExprKind::Call { .. } => self
                 .expr_to_lin(e, st, subst)
                 .is_some_and(|l| single_var(&l).is_some_and(|v| st.bool_ssas.contains(v))),
             _ => false,
@@ -435,7 +513,10 @@ impl<'a> Verifier<'a> {
         match &e.kind {
             ExprKind::Bool(true) => Some((Formula::True, Formula::False)),
             ExprKind::Bool(false) => Some((Formula::False, Formula::True)),
-            ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Index(..) | ExprKind::Call { .. } => {
+            ExprKind::Var(_)
+            | ExprKind::FieldAccess(..)
+            | ExprKind::Index(..)
+            | ExprKind::Call { .. } => {
                 if !self.is_bool_expr(e, st, subst) {
                     return None;
                 }
@@ -455,7 +536,8 @@ impl<'a> Verifier<'a> {
                 let (mut yes, mut no) = self.bool_meaning_of(cur, st, subst)?;
                 for (op, r) in steps.into_iter().rev() {
                     let (ry, rn) = self.bool_meaning_of(r, st, subst)?;
-                    if crate::prove::same_formula(&ry, &yes) && crate::prove::same_formula(&rn, &no) {
+                    if crate::prove::same_formula(&ry, &yes) && crate::prove::same_formula(&rn, &no)
+                    {
                         continue;
                     }
                     if op == BinOp::And {
@@ -468,10 +550,14 @@ impl<'a> Verifier<'a> {
                 }
                 Some((yes, no))
             }
-            ExprKind::BinOp(op, l, r) if self.enum_comparison_meaning(*op, l, r, st, subst).is_some() => {
+            ExprKind::BinOp(op, l, r)
+                if self.enum_comparison_meaning(*op, l, r, st, subst).is_some() =>
+            {
                 self.enum_comparison_meaning(*op, l, r, st, subst).flatten()
             }
-            ExprKind::BinOp(op, l, r) if self.is_float_expr(l, st, subst) || self.is_float_expr(r, st, subst) => {
+            ExprKind::BinOp(op, l, r)
+                if self.is_float_expr(l, st, subst) || self.is_float_expr(r, st, subst) =>
+            {
                 self.float_atom(*op, l, r, st, subst).map(negated)
             }
             ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), l, r)
@@ -527,13 +613,20 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn collect_assigned_vars_deep(&self, f: &FnDecl, stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    pub(crate) fn collect_assigned_vars_deep(
+        &self,
+        f: &FnDecl,
+        stmts: &[Stmt],
+        out: &mut BTreeSet<String>,
+    ) {
         for s in stmts {
             match &s.kind {
                 StmtKind::Let { value, .. } => {
                     self.collect_expr_mutated_structs(f, value, out);
                 }
-                StmtKind::LetMatch { scrutinee, arms, .. } => {
+                StmtKind::LetMatch {
+                    scrutinee, arms, ..
+                } => {
                     self.collect_expr_mutated_structs(f, scrutinee, out);
                     for a in arms {
                         self.collect_assigned_vars_deep(f, &a.body, out);
@@ -543,7 +636,11 @@ impl<'a> Verifier<'a> {
                     out.insert(name.clone());
                     self.collect_expr_mutated_structs(f, value, out);
                 }
-                StmtKind::FieldAssign { target, fields, value } => {
+                StmtKind::FieldAssign {
+                    target,
+                    fields,
+                    value,
+                } => {
                     let key = if fields.is_empty() {
                         target.clone()
                     } else {
@@ -552,12 +649,20 @@ impl<'a> Verifier<'a> {
                     out.insert(key);
                     self.collect_expr_mutated_structs(f, value, out);
                 }
-                StmtKind::IndexAssign { array, index, value } => {
+                StmtKind::IndexAssign {
+                    array,
+                    index,
+                    value,
+                } => {
                     out.insert(written_marker(array));
                     self.collect_expr_mutated_structs(f, index, out);
                     self.collect_expr_mutated_structs(f, value, out);
                 }
-                StmtKind::If { cond, then_body, else_body } => {
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
                     self.collect_expr_mutated_structs(f, cond, out);
                     self.collect_assigned_vars_deep(f, then_body, out);
                     self.collect_assigned_vars_deep(f, else_body, out);
@@ -580,7 +685,12 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn collect_expr_mutated_structs(&self, f: &FnDecl, e: &Expr, out: &mut BTreeSet<String>) {
+    pub(crate) fn collect_expr_mutated_structs(
+        &self,
+        f: &FnDecl,
+        e: &Expr,
+        out: &mut BTreeSet<String>,
+    ) {
         match &e.kind {
             ExprKind::BinOp(_, l, r) => {
                 self.collect_expr_mutated_structs(f, l, out);
@@ -607,7 +717,9 @@ impl<'a> Verifier<'a> {
                     self.collect_expr_mutated_structs(f, fe, out);
                 }
             }
-            ExprKind::Call { args, type_args, .. } => {
+            ExprKind::Call {
+                args, type_args, ..
+            } => {
                 for a in args {
                     self.collect_expr_mutated_structs(f, a, out);
                 }
@@ -641,12 +753,23 @@ impl<'a> Verifier<'a> {
                         match &eff_ty {
                             Type::Struct(sname) if param.ownership != Ownership::View => {
                                 if let Some(arg_path) = field_path(arg) {
-                                    self.collect_struct_field_keys_generic(&arg_path, sname, &[], out, 0);
+                                    self.collect_struct_field_keys_generic(
+                                        &arg_path,
+                                        sname,
+                                        &[],
+                                        out,
+                                        0,
+                                    );
                                 }
                             }
-                            Type::Generic { name: sname, args: targs } if param.ownership != Ownership::View => {
+                            Type::Generic {
+                                name: sname,
+                                args: targs,
+                            } if param.ownership != Ownership::View => {
                                 if let Some(arg_path) = field_path(arg) {
-                                    self.collect_struct_field_keys_generic(&arg_path, sname, targs, out, 0);
+                                    self.collect_struct_field_keys_generic(
+                                        &arg_path, sname, targs, out, 0,
+                                    );
                                 }
                             }
                             Type::TypeParam(_) if param.ownership != Ownership::View => {
@@ -659,7 +782,9 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
-            ExprKind::EnumVariant { payload: Some(p), .. } => {
+            ExprKind::EnumVariant {
+                payload: Some(p), ..
+            } => {
                 self.collect_expr_mutated_structs(f, p, out);
             }
             _ => {}
@@ -758,7 +883,8 @@ impl<'a> Verifier<'a> {
 
         // Pass 2: Loop-local UAF escape (slice derived from any `freed_in_loop` buffer escaping to an outer var/field)
         if !freed_in_loop.is_empty() {
-            let mut origins: BTreeMap<String, BTreeSet<String>> = outer_st.slice_buf_origin.clone().into_inner();
+            let mut origins: BTreeMap<String, BTreeSet<String>> =
+                outer_st.slice_buf_origin.clone().into_inner();
             let mut tainted: BTreeSet<String> = outer_st.freed_slices.clone().into_inner();
             for (k, origs) in &origins {
                 if origs.iter().any(|b| freed_in_loop.contains(b)) {
@@ -822,20 +948,35 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn collect_freed_bufs_deep(&self, f: &FnDecl, stmts: &[Stmt], out: &mut BTreeSet<String>, resized: &mut BTreeSet<String>) {
+    pub(crate) fn collect_freed_bufs_deep(
+        &self,
+        f: &FnDecl,
+        stmts: &[Stmt],
+        out: &mut BTreeSet<String>,
+        resized: &mut BTreeSet<String>,
+    ) {
         for s in stmts {
             match &s.kind {
                 StmtKind::Let { value, .. } => {
                     self.collect_expr_freed_bufs(f, value, out);
                 }
-                StmtKind::LetMatch { scrutinee, arms, .. } => {
+                StmtKind::LetMatch {
+                    scrutinee, arms, ..
+                } => {
                     self.collect_expr_freed_bufs(f, scrutinee, out);
                     for a in arms {
                         self.collect_freed_bufs_deep(f, &a.body, out, resized);
                     }
                 }
-                StmtKind::Assign { name, value: Expr { kind: ExprKind::Call { callee, args, .. }, .. } }
-                    if callee == "mem.realloc" && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Var(ptr)) if ptr == name) =>
+                StmtKind::Assign {
+                    name,
+                    value:
+                        Expr {
+                            kind: ExprKind::Call { callee, args, .. },
+                            ..
+                        },
+                } if callee == "mem.realloc"
+                    && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Var(ptr)) if ptr == name) =>
                 {
                     resized.insert(name.clone());
                     for arg in args {
@@ -849,7 +990,11 @@ impl<'a> Verifier<'a> {
                     self.collect_expr_freed_bufs(f, index, out);
                     self.collect_expr_freed_bufs(f, value, out);
                 }
-                StmtKind::If { cond, then_body, else_body } => {
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
                     self.collect_expr_freed_bufs(f, cond, out);
                     self.collect_freed_bufs_deep(f, then_body, out, resized);
                     self.collect_freed_bufs_deep(f, else_body, out, resized);
@@ -904,7 +1049,11 @@ impl<'a> Verifier<'a> {
                     self.collect_expr_freed_bufs(f, a, out);
                 }
                 if matches!(callee.as_str(), "mem.free" | "mem.realloc") {
-                    if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.first() {
+                    if let Some(Expr {
+                        kind: ExprKind::Var(bname),
+                        ..
+                    }) = args.first()
+                    {
                         out.insert(bname.clone());
                     }
                 } else if let Some(sig) = self.resolve_call_sig(f, e) {
@@ -915,14 +1064,20 @@ impl<'a> Verifier<'a> {
                             if replaces.is_some_and(|r| r.contains(&idx)) {
                                 continue;
                             }
-                            if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.get(idx) {
+                            if let Some(Expr {
+                                kind: ExprKind::Var(bname),
+                                ..
+                            }) = args.get(idx)
+                            {
                                 out.insert(bname.clone());
                             }
                         }
                     }
                 }
             }
-            ExprKind::EnumVariant { payload: Some(p), .. } => {
+            ExprKind::EnumVariant {
+                payload: Some(p), ..
+            } => {
                 self.collect_expr_freed_bufs(f, p, out);
             }
             _ => {}

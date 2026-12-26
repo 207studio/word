@@ -1,12 +1,18 @@
+use super::{struct_visit_key, StructTy};
+use crate::state::VerifyState;
+use crate::Verifier;
 use std::collections::{BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::LinExpr;
-use crate::state::VerifyState;
-use crate::Verifier;
-use super::{struct_visit_key, StructTy};
 
 impl<'a> Verifier<'a> {
-    pub(crate) fn havoc_struct_fields(&self, st: &mut VerifyState, prefix: &str, sname: &str, depth: usize) {
+    pub(crate) fn havoc_struct_fields(
+        &self,
+        st: &mut VerifyState,
+        prefix: &str,
+        sname: &str,
+        depth: usize,
+    ) {
         self.havoc_struct_fields_generic(st, prefix, sname, &[], depth);
     }
 
@@ -106,7 +112,9 @@ impl<'a> Verifier<'a> {
                         self.collect_struct_field_keys_generic_inner(&key, sub, &[], out, visiting);
                     }
                     Type::Generic { name: sub, args } => {
-                        self.collect_struct_field_keys_generic_inner(&key, sub, args, out, visiting);
+                        self.collect_struct_field_keys_generic_inner(
+                            &key, sub, args, out, visiting,
+                        );
                     }
                     Type::Slice(_) => {
                         out.insert(format!("{}.len", key));
@@ -128,7 +136,17 @@ impl<'a> Verifier<'a> {
         ens_subst: &mut HashMap<String, LinExpr>,
     ) {
         let mut visiting = Vec::new();
-        self.havoc_struct_fields_with_subst_inner(st, arg_prefix, param_prefix, StructTy { name: sname, args: type_args }, ens_subst, &mut visiting);
+        self.havoc_struct_fields_with_subst_inner(
+            st,
+            arg_prefix,
+            param_prefix,
+            StructTy {
+                name: sname,
+                args: type_args,
+            },
+            ens_subst,
+            &mut visiting,
+        );
     }
 
     pub(super) fn havoc_struct_fields_with_subst_inner(
@@ -140,7 +158,10 @@ impl<'a> Verifier<'a> {
         ens_subst: &mut HashMap<String, LinExpr>,
         visiting: &mut Vec<String>,
     ) {
-        let StructTy { name: sname, args: type_args } = ty;
+        let StructTy {
+            name: sname,
+            args: type_args,
+        } = ty;
         let tkey = struct_visit_key(sname, type_args);
         if visiting.contains(&tkey) {
             return;
@@ -158,10 +179,27 @@ impl<'a> Verifier<'a> {
                 let pkey = format!("{}.{}", param_prefix, fname);
                 match &fty {
                     Type::Struct(sub) => {
-                        self.havoc_struct_fields_with_subst_inner(st, &akey, &pkey, StructTy { name: sub, args: &[] }, ens_subst, visiting);
+                        self.havoc_struct_fields_with_subst_inner(
+                            st,
+                            &akey,
+                            &pkey,
+                            StructTy {
+                                name: sub,
+                                args: &[],
+                            },
+                            ens_subst,
+                            visiting,
+                        );
                     }
                     Type::Generic { name: sub, args } => {
-                        self.havoc_struct_fields_with_subst_inner(st, &akey, &pkey, StructTy { name: sub, args }, ens_subst, visiting);
+                        self.havoc_struct_fields_with_subst_inner(
+                            st,
+                            &akey,
+                            &pkey,
+                            StructTy { name: sub, args },
+                            ens_subst,
+                            visiting,
+                        );
                     }
                     Type::Slice(_) => {
                         let alen = format!("{}.len", akey);
@@ -205,7 +243,17 @@ impl<'a> Verifier<'a> {
         subst: &mut HashMap<String, LinExpr>,
     ) {
         let mut visiting = Vec::new();
-        self.bind_struct_arg_subst_inner(st, arg_prefix, param_prefix, StructTy { name: sname, args: type_args }, subst, &mut visiting);
+        self.bind_struct_arg_subst_inner(
+            st,
+            arg_prefix,
+            param_prefix,
+            StructTy {
+                name: sname,
+                args: type_args,
+            },
+            subst,
+            &mut visiting,
+        );
     }
 
     pub(super) fn bind_struct_arg_subst_inner(
@@ -217,7 +265,10 @@ impl<'a> Verifier<'a> {
         subst: &mut HashMap<String, LinExpr>,
         visiting: &mut Vec<String>,
     ) {
-        let StructTy { name: sname, args: type_args } = ty;
+        let StructTy {
+            name: sname,
+            args: type_args,
+        } = ty;
         let tkey = struct_visit_key(sname, type_args);
         if visiting.contains(&tkey) {
             return;
@@ -233,10 +284,27 @@ impl<'a> Verifier<'a> {
                 let to_key = format!("{}.{}", param_prefix, fname);
                 match &fty {
                     Type::Struct(sub) => {
-                        self.bind_struct_arg_subst_inner(st, &from_key, &to_key, StructTy { name: sub, args: &[] }, subst, visiting);
+                        self.bind_struct_arg_subst_inner(
+                            st,
+                            &from_key,
+                            &to_key,
+                            StructTy {
+                                name: sub,
+                                args: &[],
+                            },
+                            subst,
+                            visiting,
+                        );
                     }
                     Type::Generic { name: sub, args } => {
-                        self.bind_struct_arg_subst_inner(st, &from_key, &to_key, StructTy { name: sub, args }, subst, visiting);
+                        self.bind_struct_arg_subst_inner(
+                            st,
+                            &from_key,
+                            &to_key,
+                            StructTy { name: sub, args },
+                            subst,
+                            visiting,
+                        );
                     }
                     Type::Slice(_) => {
                         let flen = format!("{}.len", from_key);

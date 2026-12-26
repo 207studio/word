@@ -151,7 +151,7 @@ fn candidates(
                 continue;
             }
             let size = func.slots[slot.0 as usize].size;
-            let scalar = offset == 0 && size == width.bytes() as i32;
+            let scalar = offset == 0 && size <= 8 && size >= width.bytes() as i32;
             let field = size >= 16 && offset % 8 == 0 && width.bytes() == 8;
             let ty = func.value_types[value.0 as usize];
             let local = locals.entry(Field(slot, offset)).or_default();

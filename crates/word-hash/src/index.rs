@@ -150,18 +150,18 @@ impl<'a> ProgramIndex<'a> {
                     .or_default()
                     .push(iface);
             }
-            let short = iface
-                .name
-                .rsplit("::")
-                .next()
-                .unwrap_or(&iface.name);
+            let short = iface.name.rsplit("::").next().unwrap_or(&iface.name);
             let short = short.rsplit_once("__").map_or(short, |(_, t)| t);
             if short != iface.name {
                 iface_map.entry(short.to_string()).or_default().push(iface);
             }
         }
         for decls in iface_map.values_mut() {
-            decls.sort_by(|a, b| a.crate_name.cmp(&b.crate_name).then_with(|| a.name.cmp(&b.name)));
+            decls.sort_by(|a, b| {
+                a.crate_name
+                    .cmp(&b.crate_name)
+                    .then_with(|| a.name.cmp(&b.name))
+            });
             decls.dedup_by(|a, b| std::ptr::eq(*a, *b));
         }
 

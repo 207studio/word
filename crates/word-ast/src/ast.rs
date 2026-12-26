@@ -551,9 +551,7 @@ fn stmts_have_generics(stmts: &[Stmt]) -> bool {
             then_body,
             else_body,
         } => {
-            cond.has_generics()
-                || stmts_have_generics(then_body)
-                || stmts_have_generics(else_body)
+            cond.has_generics() || stmts_have_generics(then_body) || stmts_have_generics(else_body)
         }
         StmtKind::Match { scrutinee, arms } => scrutinee.has_generics() || arms_have(arms),
         StmtKind::While {
@@ -814,7 +812,11 @@ impl Expr {
                 args,
                 type_args,
                 ..
-            } => !type_args.is_empty() || receiver.has_generics() || args.iter().any(Expr::has_generics),
+            } => {
+                !type_args.is_empty()
+                    || receiver.has_generics()
+                    || args.iter().any(Expr::has_generics)
+            }
             ExprKind::Try(inner) => inner.has_generics(),
             ExprKind::IfExpr {
                 cond,
@@ -880,11 +882,21 @@ impl Expr {
                 type_args,
             } => {
                 let a: Vec<String> = args.iter().map(|x| x.to_source()).collect();
-                format!("{}.{}{}({})", receiver.to_source(), method, turbofish(type_args), a.join(", "))
+                format!(
+                    "{}.{}{}({})",
+                    receiver.to_source(),
+                    method,
+                    turbofish(type_args),
+                    a.join(", ")
+                )
             }
             ExprKind::Try(inner) => format!("{}?", inner.to_source()),
-            ExprKind::IfExpr { cond, .. } => format!("if {} {{ ... }} else {{ ... }}", cond.to_source()),
-            ExprKind::MatchExpr { scrutinee, .. } => format!("match {} {{ ... }}", scrutinee.to_source()),
+            ExprKind::IfExpr { cond, .. } => {
+                format!("if {} {{ ... }} else {{ ... }}", cond.to_source())
+            }
+            ExprKind::MatchExpr { scrutinee, .. } => {
+                format!("match {} {{ ... }}", scrutinee.to_source())
+            }
             ExprKind::ArrayLit(elems) => {
                 let a: Vec<String> = elems.iter().map(|x| x.to_source()).collect();
                 format!("[{}]", a.join(", "))
@@ -897,7 +909,10 @@ impl Expr {
                 fields,
                 type_args,
             } => {
-                let fs: Vec<String> = fields.iter().map(|(k, v)| format!("{}: {}", k, v.to_source())).collect();
+                let fs: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k, v.to_source()))
+                    .collect();
                 format!("{}{} {{ {} }}", name, turbofish(type_args), fs.join(", "))
             }
             ExprKind::FieldAccess(base, field) => format!("{}.{}", base.to_source(), field),
@@ -1042,7 +1057,10 @@ impl DropInfo {
                 &e.crate_name,
                 &e.name,
                 &e.type_params,
-                e.variants.iter().filter_map(|v| v.payload.clone()).collect(),
+                e.variants
+                    .iter()
+                    .filter_map(|v| v.payload.clone())
+                    .collect(),
             );
         }
         info

@@ -127,11 +127,7 @@ impl Builder<'_, '_> {
     }
 
     fn const_ty(&self, id: DefId) -> HirTy {
-        self.env
-            .const_types
-            .get(&id)
-            .cloned()
-            .unwrap_or(HirTy::I64)
+        self.env.const_types.get(&id).cloned().unwrap_or(HirTy::I64)
     }
 
     fn binop_chain(&mut self, root: &Expr, want: Option<&HirTy>) -> HirExpr {
@@ -187,13 +183,11 @@ impl Builder<'_, '_> {
                 self.computes_in_word(l) || typeck::needs_context(l) && !typeck::needs_context(r)
             }
             ExprKind::BinOp(op, l, r) => {
-                typeck::is_arithmetic(*op)
-                    && (self.computes_in_word(l) || self.computes_in_word(r))
+                typeck::is_arithmetic(*op) && (self.computes_in_word(l) || self.computes_in_word(r))
             }
             ExprKind::Call { callee, args, .. } => {
                 self.env.defs.lookup_fn(self.crate_name, callee).is_none()
-                    && intrinsics::lookup(callee)
-                        .is_some_and(|i| i.result == ResultRule::Numeric)
+                    && intrinsics::lookup(callee).is_some_and(|i| i.result == ResultRule::Numeric)
                     && (args.iter().all(typeck::needs_context)
                         || args.iter().any(|a| self.computes_in_word(a)))
             }
@@ -281,7 +275,10 @@ impl Builder<'_, '_> {
             }
         }
         let len = values.len();
-        (HirExprKind::ArrayLit(values), HirTy::Array(Box::new(elem), len))
+        (
+            HirExprKind::ArrayLit(values),
+            HirTy::Array(Box::new(elem), len),
+        )
     }
 
     fn repeated(&mut self, value: &Expr, want: Option<&HirTy>) -> (Box<HirExpr>, HirTy) {

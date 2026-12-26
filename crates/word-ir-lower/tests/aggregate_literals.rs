@@ -69,13 +69,17 @@ fn generic_calls_receive_the_instantiated_layout() {
 #[test]
 fn nested_array_arguments_use_the_parameter_layout() {
     assert_eq!(
-        run("fn f(a: [[i32; 2]; 2]) -> i64 { ret (a[0][1] * 10 + a[1][1]) as i64; } \
-             fn main() -> i64 { ret f([[1, 2], [3, 4]]); }"),
+        run(
+            "fn f(a: [[i32; 2]; 2]) -> i64 { ret (a[0][1] * 10 + a[1][1]) as i64; } \
+             fn main() -> i64 { ret f([[1, 2], [3, 4]]); }"
+        ),
         24
     );
     assert_eq!(
-        run("fn f(a: [[i64; 2]; 2]) -> i64 { ret a[1][0] * 10 + a[1][1]; } \
-             fn main() -> i64 { let x: i16 = 7; ret f([[x, x], [x, 4]]); }"),
+        run(
+            "fn f(a: [[i64; 2]; 2]) -> i64 { ret a[1][0] * 10 + a[1][1]; } \
+             fn main() -> i64 { let x: i16 = 7; ret f([[x, x], [x, 4]]); }"
+        ),
         74
     );
 }

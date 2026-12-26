@@ -1,8 +1,8 @@
-use std::collections::HashMap;
-use word_ast::ast::*;
+use super::{subst_inv_ty, unify_inv_ty};
 use crate::state::VerifyState;
 use crate::Verifier;
-use super::{subst_inv_ty, unify_inv_ty};
+use std::collections::HashMap;
+use word_ast::ast::*;
 
 impl<'a> Verifier<'a> {
     pub(super) fn infer_contract_expr_ty(
@@ -29,7 +29,11 @@ impl<'a> Verifier<'a> {
                     _ => None,
                 }
             }
-            ExprKind::StructLit { name, fields, type_args } => {
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } => {
                 if !type_args.is_empty() {
                     Some(Type::Generic {
                         name: name.clone(),
@@ -62,7 +66,12 @@ impl<'a> Verifier<'a> {
                     Some(Type::Struct(name.clone()))
                 }
             }
-            ExprKind::EnumVariant { enum_name, variant, payload, type_args } => {
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                type_args,
+            } => {
                 if !type_args.is_empty() {
                     Some(Type::Generic {
                         name: enum_name.clone(),
@@ -80,7 +89,9 @@ impl<'a> Verifier<'a> {
                                 .find(|v| v.name == *variant)
                                 .and_then(|v| v.payload.as_ref()),
                         ) {
-                            if let Some(aty) = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, pexpr) {
+                            if let Some(aty) =
+                                self.infer_contract_expr_ty(f, st, ret_ty, v_ty, pexpr)
+                            {
                                 unify_inv_ty(pty, &aty, &mut map);
                             }
                         }
@@ -108,11 +119,17 @@ impl<'a> Verifier<'a> {
             ExprKind::ArrayRepeatConst(e, c) => self
                 .infer_contract_expr_ty(f, st, ret_ty, v_ty, e)
                 .map(|t| Type::NamedArray(Box::new(t), c.clone())),
-            ExprKind::Try(inner) => match self.infer_contract_expr_ty(f, st, ret_ty, v_ty, inner)? {
-                Type::Generic { args, .. } => args.into_iter().next(),
-                _ => None,
-            },
-            ExprKind::Call { callee, args, type_args } => {
+            ExprKind::Try(inner) => {
+                match self.infer_contract_expr_ty(f, st, ret_ty, v_ty, inner)? {
+                    Type::Generic { args, .. } => args.into_iter().next(),
+                    _ => None,
+                }
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
                 if callee == "old" {
                     return args
                         .first()
@@ -143,14 +160,23 @@ impl<'a> Verifier<'a> {
                 }
                 Some(subst_inv_ty(&sig.ret_ty, &map))
             }
-            ExprKind::IfExpr { then_body, else_body, .. } => self
+            ExprKind::IfExpr {
+                then_body,
+                else_body,
+                ..
+            } => self
                 .infer_contract_block_ty(f, st, ret_ty, v_ty, then_body)
                 .or_else(|| self.infer_contract_block_ty(f, st, ret_ty, v_ty, else_body)),
             ExprKind::MatchExpr { scrutinee, arms } => {
                 let scr_ty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, scrutinee);
                 arms.iter().find_map(|a| {
                     let mut arm_st = st.clone();
-                    self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
+                    self.bind_contract_arm_payload(
+                        &f.crate_name,
+                        &mut arm_st.var_types,
+                        scr_ty.as_ref(),
+                        a,
+                    );
                     self.infer_contract_block_ty(f, &arm_st, ret_ty, v_ty, &a.body)
                 })
             }
@@ -162,12 +188,8 @@ impl<'a> Verifier<'a> {
                     _ => return None,
                 };
                 let decl = self.types.struct_decl(&f.crate_name, &sname)?;
-                let map: HashMap<String, Type> = decl
-                    .type_params
-                    .iter()
-                    .cloned()
-                    .zip(targs)
-                    .collect();
+                let map: HashMap<String, Type> =
+                    decl.type_params.iter().cloned().zip(targs).collect();
                 if let Some(m) = decl.models.iter().find(|m| m.name == *seg) {
                     return Some(subst_inv_ty(&m.ty, &map));
                 }
@@ -190,7 +212,13 @@ impl<'a> Verifier<'a> {
         let (Some(bname), Some(pat)) = (&arm.binding, &arm.pattern) else {
             return;
         };
-        let ExprKind::EnumVariant { enum_name, variant, type_args, .. } = &pat.kind else {
+        let ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            type_args,
+            ..
+        } = &pat.kind
+        else {
             return;
         };
         let (ename, targs) = match scr_ty {
@@ -201,12 +229,7 @@ impl<'a> Verifier<'a> {
         let Some(decl) = self.types.enum_decl(crate_name, ename) else {
             return;
         };
-        let map: HashMap<String, Type> = decl
-            .type_params
-            .iter()
-            .cloned()
-            .zip(targs)
-            .collect();
+        let map: HashMap<String, Type> = decl.type_params.iter().cloned().zip(targs).collect();
         if let Some(pty) = decl
             .variants
             .iter()
@@ -235,7 +258,9 @@ impl<'a> Verifier<'a> {
                 return None;
             }
             match &s.kind {
-                StmtKind::Let { name, ty, value, .. } => {
+                StmtKind::Let {
+                    name, ty, value, ..
+                } => {
                     let eff = if *ty == Type::Infer {
                         self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, value)
                             .unwrap_or(Type::Infer)
@@ -244,13 +269,25 @@ impl<'a> Verifier<'a> {
                     };
                     local_st.var_types.insert(name.clone(), eff);
                 }
-                StmtKind::LetMatch { name, ty, scrutinee, arms, .. } => {
+                StmtKind::LetMatch {
+                    name,
+                    ty,
+                    scrutinee,
+                    arms,
+                    ..
+                } => {
                     let eff = if *ty == Type::Infer {
-                        let scr_ty = self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, scrutinee);
+                        let scr_ty =
+                            self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, scrutinee);
                         arms.iter()
                             .find_map(|a| {
                                 let mut arm_st = local_st.clone();
-                                self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
+                                self.bind_contract_arm_payload(
+                                    &f.crate_name,
+                                    &mut arm_st.var_types,
+                                    scr_ty.as_ref(),
+                                    a,
+                                );
                                 self.infer_contract_block_ty(f, &arm_st, ret_ty, v_ty, &a.body)
                             })
                             .unwrap_or(Type::Infer)
@@ -283,7 +320,11 @@ impl<'a> Verifier<'a> {
                 Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => Some(*e),
                 _ => None,
             },
-            ExprKind::StructLit { name, fields, type_args } => {
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } => {
                 if !type_args.is_empty() {
                     Some(Type::Generic {
                         name: name.clone(),
@@ -316,7 +357,12 @@ impl<'a> Verifier<'a> {
                     Some(Type::Struct(name.clone()))
                 }
             }
-            ExprKind::EnumVariant { enum_name, variant, payload, type_args } => {
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                type_args,
+            } => {
                 if !type_args.is_empty() {
                     Some(Type::Generic {
                         name: enum_name.clone(),
@@ -366,7 +412,11 @@ impl<'a> Verifier<'a> {
                 Type::Generic { args, .. } => args.into_iter().next(),
                 _ => None,
             },
-            ExprKind::Call { callee, args, type_args } => {
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => {
                 if callee == "old" {
                     return args
                         .first()
@@ -397,14 +447,23 @@ impl<'a> Verifier<'a> {
                 }
                 Some(subst_inv_ty(&sig.ret_ty, &map))
             }
-            ExprKind::IfExpr { then_body, else_body, .. } => self
+            ExprKind::IfExpr {
+                then_body,
+                else_body,
+                ..
+            } => self
                 .infer_struct_block_ty(owner, locals, then_body)
                 .or_else(|| self.infer_struct_block_ty(owner, locals, else_body)),
             ExprKind::MatchExpr { scrutinee, arms } => {
                 let scr_ty = self.infer_struct_expr_ty(owner, locals, scrutinee);
                 arms.iter().find_map(|a| {
                     let mut arm_locals = locals.clone();
-                    self.bind_contract_arm_payload(&owner.crate_name, &mut arm_locals, scr_ty.as_ref(), a);
+                    self.bind_contract_arm_payload(
+                        &owner.crate_name,
+                        &mut arm_locals,
+                        scr_ty.as_ref(),
+                        a,
+                    );
                     self.infer_struct_block_ty(owner, &arm_locals, &a.body)
                 })
             }
@@ -416,12 +475,8 @@ impl<'a> Verifier<'a> {
                     _ => return None,
                 };
                 let decl = self.types.struct_decl(&owner.crate_name, &sname)?;
-                let map: HashMap<String, Type> = decl
-                    .type_params
-                    .iter()
-                    .cloned()
-                    .zip(targs)
-                    .collect();
+                let map: HashMap<String, Type> =
+                    decl.type_params.iter().cloned().zip(targs).collect();
                 if let Some(m) = decl.models.iter().find(|m| m.name == *seg) {
                     return Some(subst_inv_ty(&m.ty, &map));
                 }
@@ -450,7 +505,9 @@ impl<'a> Verifier<'a> {
                 return None;
             }
             match &s.kind {
-                StmtKind::Let { name, ty, value, .. } => {
+                StmtKind::Let {
+                    name, ty, value, ..
+                } => {
                     let eff = if *ty == Type::Infer {
                         self.infer_struct_expr_ty(owner, &local, value)
                             .unwrap_or(Type::Infer)
@@ -459,13 +516,24 @@ impl<'a> Verifier<'a> {
                     };
                     local.insert(name.clone(), eff);
                 }
-                StmtKind::LetMatch { name, ty, scrutinee, arms, .. } => {
+                StmtKind::LetMatch {
+                    name,
+                    ty,
+                    scrutinee,
+                    arms,
+                    ..
+                } => {
                     let eff = if *ty == Type::Infer {
                         let scr_ty = self.infer_struct_expr_ty(owner, &local, scrutinee);
                         arms.iter()
                             .find_map(|a| {
                                 let mut arm_locals = local.clone();
-                                self.bind_contract_arm_payload(&owner.crate_name, &mut arm_locals, scr_ty.as_ref(), a);
+                                self.bind_contract_arm_payload(
+                                    &owner.crate_name,
+                                    &mut arm_locals,
+                                    scr_ty.as_ref(),
+                                    a,
+                                );
                                 self.infer_struct_block_ty(owner, &arm_locals, &a.body)
                             })
                             .unwrap_or(Type::Infer)

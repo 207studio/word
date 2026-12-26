@@ -1,4 +1,4 @@
-use crate::{SCHEMA_VERSION, Sha256};
+use crate::{Sha256, SCHEMA_VERSION};
 
 /// Domain-separated, length-prefixed SHA-256 structured hasher.
 pub(crate) struct DomainHasher {

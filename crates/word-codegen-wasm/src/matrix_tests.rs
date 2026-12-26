@@ -190,7 +190,12 @@ fn run_matrix(tag: &str, mut cases: Vec<Case>) {
                 calls.push_str(&format!(" {}", a));
             }
             calls.push('\n');
-            expected.push((v, case.float_result, case.func.blocks[0].insts.clone(), args));
+            expected.push((
+                v,
+                case.float_result,
+                case.func.blocks[0].insts.clone(),
+                args,
+            ));
         }
     }
     assert!(!expected.is_empty());
@@ -199,7 +204,8 @@ fn run_matrix(tag: &str, mut cases: Vec<Case>) {
         eprintln!("SKIP {}: node is not installed", tag);
         return;
     }
-    let base = std::env::temp_dir().join(format!("word_wasm_matrix_{}_{}", std::process::id(), tag));
+    let base =
+        std::env::temp_dir().join(format!("word_wasm_matrix_{}_{}", std::process::id(), tag));
     let wasm_path = base.with_extension("wasm");
     let calls_path = base.with_extension("calls");
     fs::write(&wasm_path, wasm).expect("write wasm");
@@ -265,8 +271,28 @@ fn casts_between_every_scalar_type_match_interpreter() {
 fn binary_and_unary_operators_match_interpreter() {
     use IrBinOp::*;
     let int_ops = [
-        Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor, Shl, Shr, Eq, Ne, Lt, Gt, Le, Ge, Min, Max,
-        SatSub, WrappingAdd, WrappingSub, WrappingMul,
+        Add,
+        Sub,
+        Mul,
+        Div,
+        Mod,
+        BitAnd,
+        BitOr,
+        BitXor,
+        Shl,
+        Shr,
+        Eq,
+        Ne,
+        Lt,
+        Gt,
+        Le,
+        Ge,
+        Min,
+        Max,
+        SatSub,
+        WrappingAdd,
+        WrappingSub,
+        WrappingMul,
     ];
     let float_ops = [FAdd, FSub, FMul, FDiv, FEq, FNe, FLt, FLe, FGt, FGe];
     let pairs = |ty: IrType| -> Vec<Vec<i64>> {
@@ -437,7 +463,11 @@ fn malformed_ir_fails_closed() {
         )
     };
     let error = compile_ir_module(&single(call(), Vec::new())).expect_err("unresolved");
-    assert!(error.contains("unresolved extern symbol 'missing'"), "{}", error);
+    assert!(
+        error.contains("unresolved extern symbol 'missing'"),
+        "{}",
+        error
+    );
 
     let wrong = word_ir::IrExtern {
         name: "missing".to_string(),

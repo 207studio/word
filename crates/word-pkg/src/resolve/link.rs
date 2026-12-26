@@ -1,13 +1,13 @@
 use std::collections::BTreeSet;
 
-use word_ast::ast::{Program, Expr, ExprKind, Stmt, StmtKind};
+use word_ast::ast::{Expr, ExprKind, Program, Stmt, StmtKind};
 
+use super::symbols::mangle;
+use super::verify::extend_consts;
+use super::ResolvedWorkspace;
 use crate::dce::{eliminate_dead_code, DceStats};
 use crate::ffi::unify_foreign_symbols;
 use crate::{PkgError, PkgErrorCode};
-use super::ResolvedWorkspace;
-use super::symbols::mangle;
-use super::verify::extend_consts;
 
 impl ResolvedWorkspace {
     /// Merges `bin_crate` and all of its transitive dependencies into a single linked [`Program`]

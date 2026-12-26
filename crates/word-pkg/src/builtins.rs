@@ -13,7 +13,12 @@ pub fn reject_builtin_names(
         .functions
         .iter()
         .map(|f| ("function", f.name.as_str(), f.span))
-        .chain(program.extern_fns.iter().map(|d| ("C symbol", d.name.as_str(), d.span)));
+        .chain(
+            program
+                .extern_fns
+                .iter()
+                .map(|d| ("C symbol", d.name.as_str(), d.span)),
+        );
     for (what, name, span) in declared {
         reject_builtin_name(what, name, crate_name, span, source_map)?;
     }

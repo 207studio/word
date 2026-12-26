@@ -1,16 +1,16 @@
 use std::collections::{BTreeMap, HashSet};
 
-use word_ast::ast::{Program, Expr, ExprKind, ConstDecl};
+use word_ast::ast::{ConstDecl, Expr, ExprKind, Program};
 use word_ast::sourcemap::SourceMap;
 
+use super::errors::span_error;
+use super::link::rename_fn_in_program;
+use super::symbols::mangle;
+use super::ResolvedCrate;
 use crate::dce::{reachable, retain_live};
 use crate::ffi::unify_foreign_symbols;
 use crate::graph::WorkspaceGraph;
 use crate::{opaque, PkgError, PkgErrorCode};
-use super::ResolvedCrate;
-use super::symbols::mangle;
-use super::errors::span_error;
-use super::link::rename_fn_in_program;
 
 pub(super) fn extend_consts(into: &mut Vec<ConstDecl>, more: Vec<ConstDecl>) {
     let seen: HashSet<String> = into.iter().map(|c| c.name.clone()).collect();
@@ -23,6 +23,7 @@ pub(super) fn build_verify_program(
     graph: &WorkspaceGraph,
     resolved_crates: &BTreeMap<String, ResolvedCrate>,
     source_map: &SourceMap,
+    linked_root: bool,
 ) -> Result<(Program, Program), PkgError> {
     let closure = graph.transitive_closure(target_crate)?;
     let mut upstream = Program::default();
@@ -39,14 +40,54 @@ pub(super) fn build_verify_program(
         }
 
         let public = |is_pub: bool, name: &String| is_pub.then(|| name.clone());
-        roots.extend(dep_own.consts.iter().filter_map(|c| public(c.is_pub, &c.name)));
-        roots.extend(dep_own.resources.iter().filter_map(|r| public(r.is_pub, &r.name)));
-        roots.extend(dep_own.structs.iter().filter_map(|x| public(x.is_pub, &x.name)));
-        roots.extend(dep_own.enums.iter().filter_map(|e| public(e.is_pub, &e.name)));
-        roots.extend(dep_own.type_aliases.iter().filter_map(|t| public(t.is_pub, &t.name)));
-        roots.extend(dep_own.ifaces.iter().filter_map(|i| public(i.is_pub, &i.name)));
-        roots.extend(dep_own.functions.iter().filter_map(|f| public(f.is_pub, &f.name)));
-        roots.extend(dep_own.extern_fns.iter().filter_map(|f| public(f.is_pub, &f.name)));
+        roots.extend(
+            dep_own
+                .consts
+                .iter()
+                .filter_map(|c| public(c.is_pub, &c.name)),
+        );
+        roots.extend(
+            dep_own
+                .resources
+                .iter()
+                .filter_map(|r| public(r.is_pub, &r.name)),
+        );
+        roots.extend(
+            dep_own
+                .structs
+                .iter()
+                .filter_map(|x| public(x.is_pub, &x.name)),
+        );
+        roots.extend(
+            dep_own
+                .enums
+                .iter()
+                .filter_map(|e| public(e.is_pub, &e.name)),
+        );
+        roots.extend(
+            dep_own
+                .type_aliases
+                .iter()
+                .filter_map(|t| public(t.is_pub, &t.name)),
+        );
+        roots.extend(
+            dep_own
+                .ifaces
+                .iter()
+                .filter_map(|i| public(i.is_pub, &i.name)),
+        );
+        roots.extend(
+            dep_own
+                .functions
+                .iter()
+                .filter_map(|f| public(f.is_pub || (linked_root && f.is_extern_c), &f.name)),
+        );
+        roots.extend(
+            dep_own
+                .extern_fns
+                .iter()
+                .filter_map(|f| public(f.is_pub, &f.name)),
+        );
 
         extend_consts(&mut upstream.consts, dep_own.consts);
         upstream.resources.extend(dep_own.resources);
@@ -87,6 +128,7 @@ pub(super) fn build_verify_program(
     let own_imports = own_program
         .extern_fns
         .iter()
+        .filter(|_| !linked_root)
         .map(|f| f.name.clone())
         .collect();
     unify_foreign_symbols(&mut prog, &own_imports)?;
@@ -218,14 +260,20 @@ pub(super) fn check_resolved_expr_pub_calls(
                 }
             }
             for a in args {
-                check_resolved_expr_pub_calls(a, crate_name, item_kind, item_name, fn_vis, source_map)?;
+                check_resolved_expr_pub_calls(
+                    a, crate_name, item_kind, item_name, fn_vis, source_map,
+                )?;
             }
             Ok(())
         }
         ExprKind::MethodCall { receiver, args, .. } => {
-            check_resolved_expr_pub_calls(receiver, crate_name, item_kind, item_name, fn_vis, source_map)?;
+            check_resolved_expr_pub_calls(
+                receiver, crate_name, item_kind, item_name, fn_vis, source_map,
+            )?;
             for a in args {
-                check_resolved_expr_pub_calls(a, crate_name, item_kind, item_name, fn_vis, source_map)?;
+                check_resolved_expr_pub_calls(
+                    a, crate_name, item_kind, item_name, fn_vis, source_map,
+                )?;
             }
             Ok(())
         }
@@ -237,12 +285,7 @@ pub(super) fn check_resolved_expr_pub_calls(
                     stack.push(l);
                 } else {
                     check_resolved_expr_pub_calls(
-                        cur,
-                        crate_name,
-                        item_kind,
-                        item_name,
-                        fn_vis,
-                        source_map,
+                        cur, crate_name, item_kind, item_name, fn_vis, source_map,
                     )?;
                 }
             }
@@ -262,19 +305,23 @@ pub(super) fn check_resolved_expr_pub_calls(
         }
         ExprKind::ArrayLit(xs) => {
             for x in xs {
-                check_resolved_expr_pub_calls(x, crate_name, item_kind, item_name, fn_vis, source_map)?;
+                check_resolved_expr_pub_calls(
+                    x, crate_name, item_kind, item_name, fn_vis, source_map,
+                )?;
             }
             Ok(())
         }
         ExprKind::StructLit { fields, .. } => {
             for (_, v) in fields {
-                check_resolved_expr_pub_calls(v, crate_name, item_kind, item_name, fn_vis, source_map)?;
+                check_resolved_expr_pub_calls(
+                    v, crate_name, item_kind, item_name, fn_vis, source_map,
+                )?;
             }
             Ok(())
         }
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
-            check_resolved_expr_pub_calls(p, crate_name, item_kind, item_name, fn_vis, source_map)
-        }
+        ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } => check_resolved_expr_pub_calls(p, crate_name, item_kind, item_name, fn_vis, source_map),
         _ => Ok(()),
     }
 }

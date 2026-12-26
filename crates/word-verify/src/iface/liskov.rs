@@ -1,12 +1,12 @@
+use super::{rename_vars_in_expr, subst_type};
+use crate::confirm::Term;
+use crate::old::{bind_old, rewrite_old};
 use crate::smt_bridge::Obligation;
+use crate::state::VerifyState;
+use crate::Verifier;
 use std::collections::{BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::LinExpr;
-use crate::confirm::Term;
-use crate::old::{bind_old, rewrite_old};
-use crate::state::VerifyState;
-use crate::Verifier;
-use super::{rename_vars_in_expr, subst_type};
 
 #[derive(Clone, Copy)]
 struct LiskovCx<'a> {
@@ -38,13 +38,18 @@ impl<'a> Verifier<'a> {
         impl_fn: &FnDecl,
         ty_subst: &HashMap<String, Type>,
     ) {
-        let cx = LiskovCx { iface, im, imp, impl_fn };
+        let cx = LiskovCx {
+            iface,
+            im,
+            imp,
+            impl_fn,
+        };
         let Some((param_rename, actual_ret)) = self.check_liskov_signature(&cx, ty_subst) else {
             return;
         };
 
-        let has_req_checks = !impl_fn.requires.is_empty()
-            || impl_fn.params.iter().any(|p| p.refinement.is_some());
+        let has_req_checks =
+            !impl_fn.requires.is_empty() || impl_fn.params.iter().any(|p| p.refinement.is_some());
         let has_ens_checks = !im.ensures.is_empty() || im.ret_refinement.is_some();
         let has_im_contracts = !im.requires.is_empty()
             || !im.ensures.is_empty()
@@ -56,7 +61,11 @@ impl<'a> Verifier<'a> {
         }
 
         self.unmodeled_assumption = false;
-        let LiskovEntry { mut st, pre_subst, param_tys } = self.liskov_entry_state(impl_fn);
+        let LiskovEntry {
+            mut st,
+            pre_subst,
+            param_tys,
+        } = self.liskov_entry_state(impl_fn);
 
         if has_im_contracts {
             self.check_liskov_contract_privacy(&cx, &st, &actual_ret, &param_rename);
@@ -71,12 +80,26 @@ impl<'a> Verifier<'a> {
             return;
         }
 
-        let exit = LiskovExit { actual_ret, param_rename, pre_subst, param_tys };
+        let exit = LiskovExit {
+            actual_ret,
+            param_rename,
+            pre_subst,
+            param_tys,
+        };
         self.check_liskov_postconditions(&cx, &mut st, exit);
     }
 
-    fn check_liskov_signature(&mut self, cx: &LiskovCx<'_>, ty_subst: &HashMap<String, Type>) -> Option<(HashMap<String, String>, Type)> {
-        let LiskovCx { iface, im, imp, impl_fn } = *cx;
+    fn check_liskov_signature(
+        &mut self,
+        cx: &LiskovCx<'_>,
+        ty_subst: &HashMap<String, Type>,
+    ) -> Option<(HashMap<String, String>, Type)> {
+        let LiskovCx {
+            iface,
+            im,
+            imp,
+            impl_fn,
+        } = *cx;
         if impl_fn.params.len() != im.params.len() {
             self.emit_fn_diag(
                 impl_fn,
@@ -91,7 +114,10 @@ impl<'a> Verifier<'a> {
                     impl_fn.params.len()
                 ),
                 None,
-                format!("match the parameter count declared in `iface {}`", iface.name),
+                format!(
+                    "match the parameter count declared in `iface {}`",
+                    iface.name
+                ),
             );
             return None;
         }
@@ -105,12 +131,8 @@ impl<'a> Verifier<'a> {
                 &impl_fn.span,
             );
             let expected_ty = self.normalize_liskov_ty(&expected_res);
-            let actual_res = self.resolve_type(
-                &fp.ty,
-                &impl_fn.name,
-                &impl_fn.crate_name,
-                &fp.span,
-            );
+            let actual_res =
+                self.resolve_type(&fp.ty, &impl_fn.name, &impl_fn.crate_name, &fp.span);
             let actual_ty = self.normalize_liskov_ty(&actual_res);
             if ip.ownership != fp.ownership
                 || !self.liskov_types_equal(&impl_fn.crate_name, &expected_ty, &actual_ty)
@@ -206,12 +228,7 @@ impl<'a> Verifier<'a> {
         let mut param_tys: Vec<(String, Ownership, Type)> = Vec::new();
 
         for p in &impl_fn.params {
-            let p_res = self.resolve_type(
-                &p.ty,
-                &impl_fn.name,
-                &impl_fn.crate_name,
-                &p.span,
-            );
+            let p_res = self.resolve_type(&p.ty, &impl_fn.name, &impl_fn.crate_name, &p.span);
             let p_ty = self.normalize_liskov_ty(&p_res);
             st.var_types.insert(p.name.clone(), p_ty.clone());
             st.var_ownership.insert(p.name.clone(), p.ownership);
@@ -247,10 +264,20 @@ impl<'a> Verifier<'a> {
             param_tys.push((p.name.clone(), p.ownership, p_ty));
         }
 
-        LiskovEntry { st, pre_subst, param_tys }
+        LiskovEntry {
+            st,
+            pre_subst,
+            param_tys,
+        }
     }
 
-    fn check_liskov_contract_privacy(&mut self, cx: &LiskovCx<'_>, st: &VerifyState, actual_ret: &Type, param_rename: &HashMap<String, String>) {
+    fn check_liskov_contract_privacy(
+        &mut self,
+        cx: &LiskovCx<'_>,
+        st: &VerifyState,
+        actual_ret: &Type,
+        param_rename: &HashMap<String, String>,
+    ) {
         let LiskovCx { im, impl_fn, .. } = *cx;
         for (ip, fp) in im.params.iter().zip(impl_fn.params.iter()) {
             if let Some(ref r) = ip.refinement {
@@ -289,8 +316,18 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn check_liskov_preconditions(&mut self, cx: &LiskovCx<'_>, st: &mut VerifyState, param_rename: &HashMap<String, String>) {
-        let LiskovCx { iface, im, imp, impl_fn } = *cx;
+    fn check_liskov_preconditions(
+        &mut self,
+        cx: &LiskovCx<'_>,
+        st: &mut VerifyState,
+        param_rename: &HashMap<String, String>,
+    ) {
+        let LiskovCx {
+            iface,
+            im,
+            imp,
+            impl_fn,
+        } = *cx;
         for (ip, fp) in im.params.iter().zip(impl_fn.params.iter()) {
             if let Some(ref pref) = ip.refinement {
                 let mut ref_map = param_rename.clone();
@@ -377,21 +414,40 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn check_liskov_postconditions(&mut self, cx: &LiskovCx<'_>, st: &mut VerifyState, exit: LiskovExit) {
-        let LiskovCx { iface, im, imp, impl_fn } = *cx;
-        let LiskovExit { actual_ret, param_rename, pre_subst, param_tys } = exit;
+    fn check_liskov_postconditions(
+        &mut self,
+        cx: &LiskovCx<'_>,
+        st: &mut VerifyState,
+        exit: LiskovExit,
+    ) {
+        let LiskovCx {
+            iface,
+            im,
+            imp,
+            impl_fn,
+        } = *cx;
+        let LiskovExit {
+            actual_ret,
+            param_rename,
+            pre_subst,
+            param_tys,
+        } = exit;
+        st.terms.borrow_mut().set_havocking(true);
         for (pname, own, p_ty) in &param_tys {
             let is_mutable_non_view = *own != Ownership::View
-                && matches!(p_ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_));
+                && matches!(
+                    p_ty,
+                    Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_)
+                );
             if *own == Ownership::Inout || is_mutable_non_view {
-                let post_ssa = st.fresh_input(&format!("{}_post", pname));
+                let post_ssa = st.fresh(&format!("{}_post", pname));
                 st.bind_ssa(pname.clone(), post_ssa.clone());
                 if *own == Ownership::Inout {
                     if p_ty.is_numeric() || *p_ty == Type::Bool {
                         self.assume_range_for_type(st, p_ty, &post_ssa);
                     } else if matches!(p_ty, Type::Slice(_)) {
                         let len_key = format!("{}.len", pname);
-                        let post_len = st.fresh_input(&format!("{}_post.len", pname));
+                        let post_len = st.fresh(&format!("{}_post.len", pname));
                         st.bind_ssa(len_key, post_len.clone());
                         st.assume_slice_len_range(&post_len);
                     }
@@ -408,20 +464,30 @@ impl<'a> Verifier<'a> {
 
         st.var_types.insert("ret".to_string(), actual_ret.clone());
         st.bind_ssa("ret".to_string(), "ret".to_string());
-        st.define("ret", Term::Input);
+        st.define("ret", Term::Contract);
         if actual_ret.is_numeric() || actual_ret == Type::Bool {
             self.assume_range_for_type(st, &actual_ret, "ret");
         } else if matches!(actual_ret, Type::Slice(_)) {
             st.bind_ssa("ret.len".to_string(), "ret.len".to_string());
             st.slice_len_keys.insert("ret.len".to_string());
+            st.define("ret.len", Term::Contract);
             st.assume_slice_len_range("ret.len");
-        } else if let Type::Struct(ref sname) = actual_ret {
-            self.register_struct_fields_ssa_generic(st, "ret", sname, &[], 0);
-            self.assume_invariants_at(st, "ret", sname, 0);
-        } else if let Type::Generic { ref name, ref args } = actual_ret {
+        } else if let Type::Struct(ref name) | Type::Generic { ref name, .. } = actual_ret {
+            let args = match &actual_ret {
+                Type::Generic { args, .. } => args.as_slice(),
+                _ => &[],
+            };
             self.register_struct_fields_ssa_generic(st, "ret", name, args, 0);
+            let mut fields = BTreeSet::new();
+            self.collect_struct_field_keys_generic("ret", name, args, &mut fields, 0);
+            for field in fields {
+                if let Some(ssa) = st.ssa_map.get(&field) {
+                    st.define(ssa, Term::Contract);
+                }
+            }
             self.assume_invariants_at_generic(st, "ret", name, args);
         }
+        st.terms.borrow_mut().set_havocking(false);
 
         if let Some(ref rref) = impl_fn.ret_refinement {
             let mut vmap = HashMap::new();
@@ -438,7 +504,8 @@ impl<'a> Verifier<'a> {
             let rewritten = rewrite_old(impl_ens, &mut old_paths);
             let mut ens_subst = HashMap::new();
             for path in &old_paths {
-                let before = self.resolve_pre_old_lin(st, &actual_ret, &pre_subst, path, impl_ens.span);
+                let before =
+                    self.resolve_pre_old_lin(st, &actual_ret, &pre_subst, path, impl_ens.span);
                 if let Some(b) = before {
                     bind_old(&mut ens_subst, path, b);
                 }
@@ -485,7 +552,8 @@ impl<'a> Verifier<'a> {
             let rewritten = rewrite_old(&renamed, &mut old_paths);
             let mut ens_subst = HashMap::new();
             for path in &old_paths {
-                let before = self.resolve_pre_old_lin(st, &actual_ret, &pre_subst, path, iface_ens.span);
+                let before =
+                    self.resolve_pre_old_lin(st, &actual_ret, &pre_subst, path, iface_ens.span);
                 if let Some(b) = before {
                     bind_old(&mut ens_subst, path, b);
                 }

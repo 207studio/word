@@ -3,11 +3,11 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use word_ast::ast::Program;
-use word_parse::lexer::tokenize;
-use word_parse::parser::Parser;
 use word_codegen_x64::CodegenX64;
 use word_ir::*;
 use word_ir_lower::{compile_to_ir, LowerOptions};
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 
 const SIGILL_STATUS: i32 = 132;
 const SIGSEGV_STATUS: i32 = 139;
@@ -98,7 +98,16 @@ fn module_of(body: &str) -> IrModule {
 
 fn run_elf(exe: &[u8], script: &str) -> Option<(i32, String)> {
     let mut child = Command::new("docker")
-        .args(["run", "--rm", "-i", "--init", "--pull=never", "--network", "none", "alpine"])
+        .args([
+            "run",
+            "--rm",
+            "-i",
+            "--init",
+            "--pull=never",
+            "--network",
+            "none",
+            "alpine",
+        ])
         .args(["sh", "-c"])
         .arg(format!("cat >/tmp/t && chmod +x /tmp/t && {}", script))
         .stdin(Stdio::piped())
@@ -427,7 +436,11 @@ fn objects_reject_initial_stack_use_and_threads_beside_c_calls() {
 #[test]
 fn wrong_intrinsic_arity_is_rejected() {
     let mut module = module_of("fn main() -> i64 eff { ffi } { ret t_load(8); }");
-    for inst in module.functions.iter_mut().flat_map(|f| f.blocks.iter_mut().flat_map(|b| b.insts.iter_mut())) {
+    for inst in module
+        .functions
+        .iter_mut()
+        .flat_map(|f| f.blocks.iter_mut().flat_map(|b| b.insts.iter_mut()))
+    {
         if let Inst::Intrinsic { args, .. } = inst {
             args.clear();
         }

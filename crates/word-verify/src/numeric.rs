@@ -8,8 +8,8 @@ use word_smt::{Formula, LinExpr};
 
 use crate::enum_eq::PayloadValue;
 use crate::float_order::{arithmetic, compare};
-use crate::smt_bridge::{bool_equality, comparison, formula_size};
 use crate::interval::extract_lin_bounds;
+use crate::smt_bridge::{bool_equality, comparison, formula_size};
 use crate::state::{ConstVal, ExprInfo, VerifyState};
 use crate::summary::field_path;
 use crate::Verifier;
@@ -17,7 +17,14 @@ use crate::Verifier;
 pub(crate) fn is_comparison(op: BinOp) -> bool {
     matches!(
         op,
-        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or
+        BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or
     )
 }
 
@@ -82,7 +89,8 @@ struct DivSyntax<'a> {
 }
 
 fn bounds_of(ty: &Type) -> (i128, i128) {
-    ty.int_bounds().unwrap_or((i64::MIN as i128, i64::MAX as i128))
+    ty.int_bounds()
+        .unwrap_or((i64::MIN as i128, i64::MAX as i128))
 }
 
 /// Replaces a term the path conditions fix to one value, so `let k = 8; n * k` stays linear.
@@ -137,7 +145,12 @@ impl<'a> Verifier<'a> {
         lin: Option<&LinExpr>,
         narrowing: Narrowing<'_>,
     ) {
-        let Narrowing { ty, expr, span, code } = narrowing;
+        let Narrowing {
+            ty,
+            expr,
+            span,
+            code,
+        } = narrowing;
         let (lo, hi) = bounds_of(ty);
         let src = expr.to_source();
         let name = ty.display();
@@ -147,13 +160,18 @@ impl<'a> Verifier<'a> {
                 f,
                 code,
                 span,
-                format!("cannot prove non-linear expression `{}` fits in `{}` [{}, {}]", src, name, lo, hi),
+                format!(
+                    "cannot prove non-linear expression `{}` fits in `{}` [{}, {}]",
+                    src, name, lo, hi
+                ),
                 Some(violated),
                 format!("bind a proven `{}` value before converting `{}`", name, src),
             );
             return;
         };
-        if lin.as_const().is_some_and(|c| c >= lo && c <= hi) {
+        if extract_lin_bounds(&st.path_conds, lin)
+            .is_some_and(|(lower, upper)| lower >= lo && upper <= hi)
+        {
             st.proven_obligations += 1;
             return;
         }
@@ -167,10 +185,16 @@ impl<'a> Verifier<'a> {
             &goal,
             Obligation {
                 code,
-                msg: &format!("narrowing `{}` to `{}` requires proof of `{} <= val && val <= {}`", src, name, lo, hi),
+                msg: &format!(
+                    "narrowing `{}` to `{}` requires proof of `{} <= val && val <= {}`",
+                    src, name, lo, hi
+                ),
                 violated: Some(violated),
                 span,
-                hint: &format!("guard `{} <= {1} && {1} <= {2}` via `req`/`if`", lo, src, hi),
+                hint: &format!(
+                    "guard `{} <= {1} && {1} <= {2}` via `req`/`if`",
+                    lo, src, hi
+                ),
             },
         );
         st.ranges.push((lin.clone(), lo, hi));
@@ -189,12 +213,17 @@ impl<'a> Verifier<'a> {
         let payload_as_number = target.is_numeric()
             && matches!(src, Some(Type::Enum(n)) if self.enums.get(n).is_some_and(|v| v.values().any(|d| d.payload.is_some())));
         if payload_as_number
-            || self.known_type(f, info, expr)
-                .is_some_and(|v| *target != Type::Infer && !self.assignable_in_crate(&f.crate_name, target, &v))
+            || self.known_type(f, info, expr).is_some_and(|v| {
+                *target != Type::Infer && !self.assignable_in_crate(&f.crate_name, target, &v)
+            })
         {
             let message = match src {
                 Some(Type::Unit) => format!("`{}` has no value", expr.to_source()),
-                _ => format!("`{}` cannot be used as `{}`", expr.to_source(), target.display()),
+                _ => format!(
+                    "`{}` cannot be used as `{}`",
+                    expr.to_source(),
+                    target.display()
+                ),
             };
             self.type_mismatch(f, span, message);
             return;
@@ -206,24 +235,42 @@ impl<'a> Verifier<'a> {
             self.type_mismatch(
                 f,
                 span,
-                format!("array `{}` is not a `{}`; take a slice with `slice.from_array`", expr.to_source(), target.display()),
+                format!(
+                    "array `{}` is not a `{}`; take a slice with `slice.from_array`",
+                    expr.to_source(),
+                    target.display()
+                ),
             );
             return;
         }
-        if let (Type::Array(..) | Type::Slice(_), Some(value @ (Type::Array(..) | Type::Slice(_)))) = (target, src) {
+        if let (
+            Type::Array(..) | Type::Slice(_),
+            Some(value @ (Type::Array(..) | Type::Slice(_))),
+        ) = (target, src)
+        {
             if let Some((a, b)) = element_conflict(target, value) {
                 self.type_mismatch(
                     f,
                     span,
-                    format!("`{}` has element type `{}`, expected `{}`", expr.to_source(), b.display(), a.display()),
+                    format!(
+                        "`{}` has element type `{}`, expected `{}`",
+                        expr.to_source(),
+                        b.display(),
+                        a.display()
+                    ),
                 );
             }
             return;
         }
         let base = |n: &str| n.rsplit("::").next().unwrap_or(n).to_string();
         let wrong_nominal = match (target, src) {
-            (Type::Struct(a) | Type::Enum(a), Some(Type::Struct(b) | Type::Enum(b))) => base(a) != base(b),
-            (Type::Struct(_) | Type::Enum(_) | Type::Resource { .. } | Type::Unit | Type::Infer, _) => false,
+            (Type::Struct(a) | Type::Enum(a), Some(Type::Struct(b) | Type::Enum(b))) => {
+                base(a) != base(b)
+            }
+            (
+                Type::Struct(_) | Type::Enum(_) | Type::Resource { .. } | Type::Unit | Type::Infer,
+                _,
+            ) => false,
             (_, Some(s @ (Type::Struct(_) | Type::Enum(_)))) => self.drop_info.is_move_only(s),
             _ => false,
         };
@@ -231,18 +278,28 @@ impl<'a> Verifier<'a> {
             self.type_mismatch(
                 f,
                 span,
-                format!("`{}` cannot be used as `{}`", expr.to_source(), target.display()),
+                format!(
+                    "`{}` cannot be used as `{}`",
+                    expr.to_source(),
+                    target.display()
+                ),
             );
             return;
         }
         let src_is_float = src.is_some_and(Type::is_float);
         if target.is_float() {
-            let ok = src.is_some_and(|s| s.is_float() && (s.can_widen_to(target) || is_numeric_literal(expr)));
+            let ok = src.is_some_and(|s| {
+                s.is_float() && (s.can_widen_to(target) || is_numeric_literal(expr))
+            });
             if !ok {
                 self.type_mismatch(
                     f,
                     span,
-                    format!("`{}` cannot be used as `{}` without `as`", expr.to_source(), target.display()),
+                    format!(
+                        "`{}` cannot be used as `{}` without `as`",
+                        expr.to_source(),
+                        target.display()
+                    ),
                 );
             }
             return;
@@ -252,7 +309,11 @@ impl<'a> Verifier<'a> {
                 self.type_mismatch(
                     f,
                     span,
-                    format!("float `{}` cannot be used as `{}` without `as`", expr.to_source(), target.display()),
+                    format!(
+                        "float `{}` cannot be used as `{}` without `as`",
+                        expr.to_source(),
+                        target.display()
+                    ),
                 );
             }
             return;
@@ -263,7 +324,17 @@ impl<'a> Verifier<'a> {
         let widens = src.is_some_and(|s| s.is_integer() && s.can_widen_to(target));
         if *target == Type::I64 {
             if src.is_some_and(|s| s.is_integer() && !widens) {
-                self.prove_range(f, st, info.lin.as_ref(), Narrowing { ty: target, expr, span, code: "E_INT_OVERFLOW" });
+                self.prove_range(
+                    f,
+                    st,
+                    info.lin.as_ref(),
+                    Narrowing {
+                        ty: target,
+                        expr,
+                        span,
+                        code: "E_INT_OVERFLOW",
+                    },
+                );
             }
             return;
         }
@@ -275,17 +346,41 @@ impl<'a> Verifier<'a> {
             self.type_mismatch(
                 f,
                 span,
-                format!("`{}` cannot be used as `{}`", expr.to_source(), target.display()),
+                format!(
+                    "`{}` cannot be used as `{}`",
+                    expr.to_source(),
+                    target.display()
+                ),
             );
             return;
         }
-        self.prove_range(f, st, info.lin.as_ref(), Narrowing { ty: target, expr, span, code: "E_INT_OVERFLOW" });
+        self.prove_range(
+            f,
+            st,
+            info.lin.as_ref(),
+            Narrowing {
+                ty: target,
+                expr,
+                span,
+                code: "E_INT_OVERFLOW",
+            },
+        );
     }
 
-    pub(crate) fn check_element(&mut self, f: &FnDecl, st: &mut VerifyState, target: &Type, info: &ExprInfo, expr: &Expr) {
+    pub(crate) fn check_element(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        target: &Type,
+        info: &ExprInfo,
+        expr: &Expr,
+    ) {
         let leaves: Vec<&Expr> = match (&expr.kind, target) {
             (ExprKind::ArrayLit(leaves), Type::Array(..)) => leaves.iter().collect(),
-            (ExprKind::ArrayRepeat(leaf, _) | ExprKind::ArrayRepeatConst(leaf, _), Type::Array(..)) => vec![&**leaf],
+            (
+                ExprKind::ArrayRepeat(leaf, _) | ExprKind::ArrayRepeatConst(leaf, _),
+                Type::Array(..),
+            ) => vec![&**leaf],
             _ => return self.check_flow(f, st, target, info, expr, &expr.span),
         };
         let Type::Array(elem, _) = target else { return };
@@ -313,7 +408,9 @@ impl<'a> Verifier<'a> {
             ExprKind::ArrayLit(es) => (es.iter().collect(), es.len()),
             ExprKind::ArrayRepeat(v, n) => (vec![&**v], *n),
             ExprKind::ArrayRepeatConst(v, c) => match self.const_value(&f.crate_name, c) {
-                Some(ConstVal::Int(n)) if (0..=crate::MAX_SLICE_LEN).contains(&n) => (vec![&**v], n as usize),
+                Some(ConstVal::Int(n)) if (0..=crate::MAX_SLICE_LEN).contains(&n) => {
+                    (vec![&**v], n as usize)
+                }
                 _ => return self.verify_expr_info(f, expr, st),
             },
             _ => return self.verify_expr_info(f, expr, st),
@@ -372,18 +469,29 @@ impl<'a> Verifier<'a> {
     ) -> Option<LinExpr> {
         let (lo, hi) = bounds_of(ty);
         let (label, range) = if *ty == Type::I64 {
-            ("64-bit signed integer".to_string(), format!("INT64_MIN <= {} <= INT64_MAX", expr.to_source()))
+            (
+                "64-bit signed integer".to_string(),
+                format!("INT64_MIN <= {} <= INT64_MAX", expr.to_source()),
+            )
         } else {
-            (format!("`{}` integer", ty.display()), format!("{} <= {} <= {}", lo, expr.to_source(), hi))
+            (
+                format!("`{}` integer", ty.display()),
+                format!("{} <= {} <= {}", lo, expr.to_source(), hi),
+            )
         };
         let Some(e) = res else {
             self.emit_fn_diag(
                 f,
                 "E_INT_OVERFLOW",
                 &expr.span,
-                format!("{} overflow in `{}` (exceeds i128 linear range)", label, expr.to_source()),
+                format!(
+                    "{} overflow in `{}` (exceeds i128 linear range)",
+                    label,
+                    expr.to_source()
+                ),
                 Some(range),
-                "add range preconditions or use `wrapping_add`/`wrapping_sub`/`wrapping_mul`".to_string(),
+                "add range preconditions or use `wrapping_add`/`wrapping_sub`/`wrapping_mul`"
+                    .to_string(),
             );
             return None;
         };
@@ -424,7 +532,11 @@ impl<'a> Verifier<'a> {
             (Some(mut a), Some(mut b)) => {
                 let (llit, rlit) = (is_numeric_literal(l), is_numeric_literal(r));
                 if llit != rlit {
-                    let (lit, lit_expr, other) = if llit { (li, l, b.clone()) } else { (ri, r, a.clone()) };
+                    let (lit, lit_expr, other) = if llit {
+                        (li, l, b.clone())
+                    } else {
+                        (ri, r, a.clone())
+                    };
                     let value = lit.lin.as_ref().and_then(LinExpr::as_const);
                     if value.is_some_and(|c| within(c, &other)) {
                         a = other.clone();
@@ -434,9 +546,16 @@ impl<'a> Verifier<'a> {
                             f,
                             "E_INT_OVERFLOW",
                             &lit_expr.span,
-                            format!("literal `{}` does not fit in `{}`", lit_expr.to_source(), other.display()),
+                            format!(
+                                "literal `{}` does not fit in `{}`",
+                                lit_expr.to_source(),
+                                other.display()
+                            ),
                             None,
-                            format!("use a value of type `{}` or widen with `as`", other.display()),
+                            format!(
+                                "use a value of type `{}` or widen with `as`",
+                                other.display()
+                            ),
                         );
                         return other;
                     }
@@ -451,7 +570,11 @@ impl<'a> Verifier<'a> {
                     self.type_mismatch(
                         f,
                         span,
-                        format!("mixed integer types `{}` and `{}` need an explicit `as`", a.display(), b.display()),
+                        format!(
+                            "mixed integer types `{}` and `{}` need an explicit `as`",
+                            a.display(),
+                            b.display()
+                        ),
                     );
                     Type::I64
                 }
@@ -459,7 +582,11 @@ impl<'a> Verifier<'a> {
             (Some(a), None) | (None, Some(a)) => {
                 let other = if int(li).is_none() { &li.ty } else { &ri.ty };
                 if other.is_some() && !matches!(a, Type::I64 | Type::U8) {
-                    self.type_mismatch(f, span, format!("`{}` cannot be combined with a non-integer", a.display()));
+                    self.type_mismatch(
+                        f,
+                        span,
+                        format!("`{}` cannot be combined with a non-integer", a.display()),
+                    );
                 }
                 legacy(a)
             }
@@ -494,17 +621,28 @@ impl<'a> Verifier<'a> {
             self.type_mismatch(
                 f,
                 &expr.span,
-                format!("`{}` mixes float and non-float or different float operands", expr.to_source()),
+                format!(
+                    "`{}` mixes float and non-float or different float operands",
+                    expr.to_source()
+                ),
             );
         }
         if is_comparison(op) {
-            let meaning = li.float_value.as_ref().zip(ri.float_value.as_ref()).and_then(|(a, b)| compare(op, a, b));
+            let meaning = li
+                .float_value
+                .as_ref()
+                .zip(ri.float_value.as_ref())
+                .and_then(|(a, b)| compare(op, a, b));
             let meaning = meaning.map(|yes| (yes.clone(), Formula::negation(yes)));
             let lin = self.fresh_bool(st, meaning);
             return ExprInfo::with_lin(lin, Type::Bool);
         }
         if !is_arithmetic(op) {
-            self.type_mismatch(f, &expr.span, format!("operator `{}` is not defined on floats", op.sym()));
+            self.type_mismatch(
+                f,
+                &expr.span,
+                format!("operator `{}` is not defined on floats", op.sym()),
+            );
         }
         let float_value = li
             .float_value
@@ -512,7 +650,10 @@ impl<'a> Verifier<'a> {
             .zip(ri.float_value.as_ref())
             .filter(|_| is_arithmetic(op))
             .and_then(|(a, b)| arithmetic(op, a, b));
-        ExprInfo { float_value, ..ExprInfo::with_ty(ty.unwrap_or(Type::F64)) }
+        ExprInfo {
+            float_value,
+            ..ExprInfo::with_ty(ty.unwrap_or(Type::F64))
+        }
     }
 
     pub(crate) fn verify_binop(
@@ -538,24 +679,34 @@ impl<'a> Verifier<'a> {
         (li, l): (ExprInfo, &Expr),
         (ri, r): (ExprInfo, &Expr),
     ) -> ExprInfo {
-        if li.ty.as_ref().is_some_and(Type::is_float) || ri.ty.as_ref().is_some_and(Type::is_float) {
+        if li.ty.as_ref().is_some_and(Type::is_float) || ri.ty.as_ref().is_some_and(Type::is_float)
+        {
             return self.float_binop(f, st, op, expr, (&li, l), (&ri, r));
         }
         self.check_operands(f, op, expr, (&li, l), (&ri, r));
         if is_comparison(op) {
-            if li.ty.as_ref().is_some_and(Type::is_integer) && ri.ty.as_ref().is_some_and(Type::is_integer) {
+            if li.ty.as_ref().is_some_and(Type::is_integer)
+                && ri.ty.as_ref().is_some_and(Type::is_integer)
+            {
                 self.common_int_type(f, (&li, l), (&ri, r), &expr.span);
             }
             let (lc, rc) = (self.payload_enum_ctor(l), self.payload_enum_ctor(r));
             let meaning = match (&li.lin, &ri.lin) {
                 (Some(a), Some(b)) if lc.is_some() || rc.is_some() => {
-                    let has_args = [lc, rc].iter().any(|c| matches!(c, Some((_, _, Some(_), _))));
-                    let side = |ctor: Option<(&str, &str, Option<&Expr>, &[Type])>, lin: &LinExpr| {
+                    let has_args = [lc, rc]
+                        .iter()
+                        .any(|c| matches!(c, Some((_, _, Some(_), _))));
+                    let side = |ctor: Option<(&str, &str, Option<&Expr>, &[Type])>,
+                                lin: &LinExpr| {
                         let tag = ctor
                             .and_then(|(e, v, _, _)| self.enums.get(e).and_then(|m| m.get(v)))
-                            .map_or_else(|| lin.clone(), |v| LinExpr::constant(v.discriminant as i128));
+                            .map_or_else(
+                                || lin.clone(),
+                                |v| LinExpr::constant(v.discriminant as i128),
+                            );
                         let payload = if has_args {
-                            crate::enum_eq::payload_var(lin).map_or(PayloadValue::Unknown, PayloadValue::Int)
+                            crate::enum_eq::payload_var(lin)
+                                .map_or(PayloadValue::Unknown, PayloadValue::Int)
                         } else {
                             PayloadValue::Unused
                         };
@@ -563,7 +714,11 @@ impl<'a> Verifier<'a> {
                     };
                     matches!(op, BinOp::Eq | BinOp::Ne).then(|| {
                         let (same, differ) = self.enum_equality(side(lc, a), side(rc, b));
-                        if op == BinOp::Eq { (same, differ) } else { (differ, same) }
+                        if op == BinOp::Eq {
+                            (same, differ)
+                        } else {
+                            (differ, same)
+                        }
                     })
                 }
                 (Some(a), Some(b)) if li.ty == Some(Type::Bool) && ri.ty == Some(Type::Bool) => {
@@ -572,18 +727,27 @@ impl<'a> Verifier<'a> {
                         let mb = st.bool_meaning(b);
                         if crate::prove::same_meaning(&ma, &mb) {
                             let always = (Formula::True, Formula::False);
-                            return if op == BinOp::Eq { always } else { (always.1, always.0) };
+                            return if op == BinOp::Eq {
+                                always
+                            } else {
+                                (always.1, always.0)
+                            };
                         }
                         if formula_size(&ma.0) + formula_size(&mb.0) > 64 {
                             let same = Formula::eq(a.clone(), b.clone());
                             let differ = Formula::negation(same.clone());
-                            if op == BinOp::Eq { (same, differ) } else { (differ, same) }
+                            if op == BinOp::Eq {
+                                (same, differ)
+                            } else {
+                                (differ, same)
+                            }
                         } else {
                             bool_equality(op, ma, mb)
                         }
                     })
                 }
-                (Some(a), Some(b)) => comparison(op, a.clone(), b.clone()).map(|yes| (yes.clone(), Formula::negation(yes))),
+                (Some(a), Some(b)) => comparison(op, a.clone(), b.clone())
+                    .map(|yes| (yes.clone(), Formula::negation(yes))),
                 _ => self
                     .expr_to_formula(expr, st, &HashMap::new())
                     .map(|yes| (yes.clone(), Formula::negation(yes))),
@@ -592,7 +756,10 @@ impl<'a> Verifier<'a> {
         }
         if is_numeric_literal(l) && is_numeric_literal(r) {
             let operand = |i: &ExprInfo| i.lin.as_ref().and_then(LinExpr::as_const);
-            if let Some(value) = operand(&li).zip(operand(&ri)).and_then(|(a, b)| fold_literal(op, a, b)) {
+            if let Some(value) = operand(&li)
+                .zip(operand(&ri))
+                .and_then(|(a, b)| fold_literal(op, a, b))
+            {
                 st.proven_obligations += 1;
                 return ExprInfo::with_lin(LinExpr::constant(value), Type::I64);
             }
@@ -627,24 +794,43 @@ impl<'a> Verifier<'a> {
                 }
                 _ => None,
             },
-            BinOp::Div | BinOp::Mod => {
-                let re = re.map(|x| pinned(st, x));
-                Some(self.div_mod(f, st, &ty, DivOperands { op, le, re }, DivSyntax { expr, l, r }))
+            BinOp::Div | BinOp::Mod => Some(self.div_mod(
+                f,
+                st,
+                &ty,
+                DivOperands { op, le, re },
+                DivSyntax { expr, l, r },
+            )),
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                Some(self.bit_value(st, op, &ty, le, re))
             }
-            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => Some(self.bit_value(st, op, &ty, le, re)),
             BinOp::Shl | BinOp::Shr => {
                 Some(self.shift_binop(f, st, &ty, ShiftSyntax { op, expr, r }, (le, re)))
             }
             _ => None,
         };
-        ExprInfo { lin, ty: Some(ty), ..ExprInfo::none() }
+        ExprInfo {
+            lin,
+            ty: Some(ty),
+            ..ExprInfo::none()
+        }
     }
 
     pub(crate) fn is_nonneg(&self, st: &mut VerifyState, e: &LinExpr) -> bool {
-        if e.constant >= 0 && e.coeffs.iter().all(|(v, c)| *c >= 0 && st.nonneg.contains(v)) {
+        if e.constant >= 0
+            && e.coeffs
+                .iter()
+                .all(|(v, c)| *c >= 0 && st.nonneg.contains(v))
+        {
             return true;
         }
-        if self.prove(&st.path_conds, &Formula::ge(e.clone(), LinExpr::constant(0))).is_err() {
+        if self
+            .prove(
+                &st.path_conds,
+                &Formula::ge(e.clone(), LinExpr::constant(0)),
+            )
+            .is_err()
+        {
             return false;
         }
         if let (0, 1, Some((v, 1))) = (e.constant, e.coeffs.len(), e.coeffs.iter().next()) {
@@ -679,17 +865,36 @@ impl<'a> Verifier<'a> {
             } else {
                 Formula::And(vec![nz, Formula::ne(denom.clone(), LinExpr::constant(-1))])
             };
-            let min_name = if *ty == Type::I64 { "INT64_MIN".to_string() } else { format!("{}::MIN", ty.display()) };
+            let min_name = if *ty == Type::I64 {
+                "INT64_MIN".to_string()
+            } else {
+                format!("{}::MIN", ty.display())
+            };
             if self.check_obligation(
                 f,
                 st,
                 &safe_trap,
                 Obligation {
                     code: "E_DIV_BY_ZERO",
-                    msg: &format!("division/modulo trap possible (divisor == 0 or {} / -1) for `{}`", min_name, r.to_source()),
-                    violated: Some(format!("{} != 0 && !({} == {} && {} == -1)", r.to_source(), l.to_source(), min_name, r.to_source())),
+                    msg: &format!(
+                        "division/modulo trap possible (divisor == 0 or {} / -1) for `{}`",
+                        min_name,
+                        r.to_source()
+                    ),
+                    violated: Some(format!(
+                        "{} != 0 && !({} == {} && {} == -1)",
+                        r.to_source(),
+                        l.to_source(),
+                        min_name,
+                        r.to_source()
+                    )),
                     span: &expr.span,
-                    hint: &format!("add precondition `req {} > 0` or guard `{} != 0` and avoid `{} / -1`", r.to_source(), r.to_source(), min_name),
+                    hint: &format!(
+                        "add precondition `req {} > 0` or guard `{} != 0` and avoid `{} / -1`",
+                        r.to_source(),
+                        r.to_source(),
+                        min_name
+                    ),
                 },
             ) {
                 st.eliminated_div_checks += 1;
@@ -732,7 +937,17 @@ impl<'a> Verifier<'a> {
                 None
             } else {
                 if from_int && !widens {
-                    self.prove_range(f, st, info.lin.as_ref(), Narrowing { ty: to, expr: inner, span: &expr.span, code: "E_CAST_RANGE" });
+                    self.prove_range(
+                        f,
+                        st,
+                        info.lin.as_ref(),
+                        Narrowing {
+                            ty: to,
+                            expr: inner,
+                            span: &expr.span,
+                            code: "E_CAST_RANGE",
+                        },
+                    );
                 }
                 info.lin
             };
@@ -766,22 +981,37 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn is_float_expr(&self, e: &Expr, st: &VerifyState, subst: &HashMap<String, LinExpr>) -> bool {
+    pub(crate) fn is_float_expr(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> bool {
         match &e.kind {
             ExprKind::Float(_) => true,
             ExprKind::Cast(_, t) => t.is_float(),
             ExprKind::UnOp(UnOp::Neg, x) => self.is_float_expr(x, st, subst),
             ExprKind::BinOp(op, l, r) => {
-                !is_comparison(*op) && (self.is_float_expr(l, st, subst) || self.is_float_expr(r, st, subst))
+                !is_comparison(*op)
+                    && (self.is_float_expr(l, st, subst) || self.is_float_expr(r, st, subst))
             }
             ExprKind::Var(_) | ExprKind::FieldAccess(..) => {
-                let Some(key) = field_path(e) else { return false };
+                let Some(key) = field_path(e) else {
+                    return false;
+                };
                 match subst.get(&key) {
                     Some(lin) => Self::single_var(lin).is_some_and(|v| st.floats.contains_key(v)),
-                    None if st.var_types.contains_key(&key) || st.ssa_map.contains_key(&key) || key.contains('.') => {
-                        self.resolve_ssa_key_type(st, &key).is_some_and(|t| t.is_float())
+                    None if st.var_types.contains_key(&key)
+                        || st.ssa_map.contains_key(&key)
+                        || key.contains('.') =>
+                    {
+                        self.resolve_ssa_key_type(st, &key)
+                            .is_some_and(|t| t.is_float())
                     }
-                    None => self.const_types.get(&self.const_slot(&st.crate_name, &key)).is_some_and(Type::is_float),
+                    None => self
+                        .const_types
+                        .get(&self.const_slot(&st.crate_name, &key))
+                        .is_some_and(Type::is_float),
                 }
             }
             _ => false,

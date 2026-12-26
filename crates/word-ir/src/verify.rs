@@ -354,14 +354,13 @@ fn check_use_defined(
     }
 }
 
-fn verify_inst(
-    module: &IrModule,
-    func: &IrFunc,
-    inst: &Inst,
-    ctx: &str,
-    errors: &mut Vec<String>,
-) {
+fn verify_inst(module: &IrModule, func: &IrFunc, inst: &Inst, ctx: &str, errors: &mut Vec<String>) {
     match inst {
+        Inst::SourceLine(source) => {
+            if source.line == 0 {
+                errors.push(format!("{ctx}: invalid source line 0"));
+            }
+        }
         Inst::StrPtr { str_id, .. } => {
             if (str_id.0 as usize) >= module.strings.len() {
                 errors.push(format!(
@@ -581,7 +580,9 @@ fn verify_inst(
                 }
             }
             if dst.is_some() == (*ret_ty == IrType::Unit)
-                || dst.and_then(|d| type_of(func, d)).is_some_and(|t| t != *ret_ty)
+                || dst
+                    .and_then(|d| type_of(func, d))
+                    .is_some_and(|t| t != *ret_ty)
             {
                 errors.push(format!(
                     "{}: extern '{}' result does not match ret_ty {:?}",
@@ -802,9 +803,7 @@ fn def_dominates(site: DefSite, use_bb: usize, use_inst_idx: usize, cfg: &Contro
     match site {
         DefSite::FuncParam => true,
         DefSite::Inst { block, inst_idx } if block == use_bb => inst_idx < use_inst_idx,
-        DefSite::BlockParam { block } | DefSite::Inst { block, .. } => {
-            cfg.dominates(block, use_bb)
-        }
+        DefSite::BlockParam { block } | DefSite::Inst { block, .. } => cfg.dominates(block, use_bb),
     }
 }
 
@@ -1151,7 +1150,9 @@ mod tests {
             size: 16,
         });
         sret_fn.value_types = vec![IrType::Ptr, IrType::Ptr];
-        sret_fn.blocks[0].insts.push(Inst::SRetAddr { dst: ValueId(1) });
+        sret_fn.blocks[0]
+            .insts
+            .push(Inst::SRetAddr { dst: ValueId(1) });
 
         let mut caller = base_func(1, "caller", IrRetTy::Unit);
         caller.slots.push(StackSlot {
@@ -1261,9 +1262,15 @@ mod tests {
         m.functions.push(f);
 
         let errs = verify_module(&m).unwrap_err();
-        assert!(errs.iter().any(|e| e.contains("bb2 inst 0: use of v1 not dominated")));
-        assert!(errs.iter().any(|e| e.contains("bb2 inst 0: use of v3 not dominated")));
-        assert!(errs.iter().any(|e| e.contains("bb3 term: use of v2 not dominated")));
+        assert!(errs
+            .iter()
+            .any(|e| e.contains("bb2 inst 0: use of v1 not dominated")));
+        assert!(errs
+            .iter()
+            .any(|e| e.contains("bb2 inst 0: use of v3 not dominated")));
+        assert!(errs
+            .iter()
+            .any(|e| e.contains("bb3 term: use of v2 not dominated")));
     }
 
     fn single_block(insts: Vec<Inst>, value_types: Vec<IrType>) -> IrModule {
@@ -1299,7 +1306,12 @@ mod tests {
         }
     }
 
-    fn intrinsic_module(kind: IntrinsicKind, argc: u32, dst: Option<IrType>, len: bool) -> IrModule {
+    fn intrinsic_module(
+        kind: IntrinsicKind,
+        argc: u32,
+        dst: Option<IrType>,
+        len: bool,
+    ) -> IrModule {
         let mut insts: Vec<Inst> = (0..argc).map(word_const).collect();
         let mut types = vec![IrType::I64; argc as usize];
         let dst_id = dst.map(|t| {
@@ -1338,10 +1350,18 @@ mod tests {
             (K::OsSyscall6, 7, w, false),
         ];
         for (kind, argc, dst, len) in table {
-            assert_eq!(verify_module(&intrinsic_module(kind, argc, dst, len)), Ok(()));
+            assert_eq!(
+                verify_module(&intrinsic_module(kind, argc, dst, len)),
+                Ok(())
+            );
             let rejects = |m: IrModule, what: &str| {
                 let errs = verify_module(&m).unwrap_err();
-                assert!(errs.iter().any(|e| e.contains(what)), "{:?}: {:?}", kind, errs);
+                assert!(
+                    errs.iter().any(|e| e.contains(what)),
+                    "{:?}: {:?}",
+                    kind,
+                    errs
+                );
             };
             rejects(intrinsic_module(kind, argc + 1, dst, len), "args, expected");
             let flipped = if dst.is_some() { None } else { w };

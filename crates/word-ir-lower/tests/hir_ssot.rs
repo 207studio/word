@@ -77,7 +77,10 @@ fn text(hir: &HirProgram, program: &Program) -> Result<String, String> {
 
 fn run(src: &str) -> i64 {
     let module = compile_to_ir(&parse(src), OPTS).unwrap_or_else(|e| panic!("{src}: {e}"));
-    match interpret_entry(&module).unwrap_or_else(|e| panic!("{src}: {e}")).ret {
+    match interpret_entry(&module)
+        .unwrap_or_else(|e| panic!("{src}: {e}"))
+        .ret
+    {
         InterpVal::Scalar(v) => v,
         other => panic!("{src}: {other:?}"),
     }
@@ -88,8 +91,13 @@ fn lower_program_is_the_hir_path() {
     for (src, want) in PROGRAMS {
         let source = parse(src);
         let (program, hir) = built(src);
-        let through_ast = format_module(&lower_program(&source, OPTS).unwrap_or_else(|e| panic!("{src}: {e}")));
-        assert_eq!(text(&hir, &program).as_deref(), Ok(through_ast.as_str()), "{src}");
+        let through_ast =
+            format_module(&lower_program(&source, OPTS).unwrap_or_else(|e| panic!("{src}: {e}")));
+        assert_eq!(
+            text(&hir, &program).as_deref(),
+            Ok(through_ast.as_str()),
+            "{src}"
+        );
         for level in [OptLevel::Fast, OptLevel::Release] {
             let a = compile_to_ir_with_opt(&source, OPTS, level).unwrap();
             let b = compile_hir_to_ir_with_opt(&hir, &program, OPTS, level).unwrap();
@@ -105,8 +113,14 @@ fn a_hir_of_another_program_is_rejected() {
                 fn one() -> i64 { ret 1; } fn main() -> i64 { let x = one(); ret x; }";
     let (program, _) = built(base);
     let others = [
-        base.replace("fn one() -> i64 { ret 1; }", "fn one() -> i64 { ret 1; } fn two() {}"),
-        base.replace("fn one() -> i64 { ret 1; }", "fn one() -> i64 { let y = 1; ret y; }"),
+        base.replace(
+            "fn one() -> i64 { ret 1; }",
+            "fn one() -> i64 { ret 1; } fn two() {}",
+        ),
+        base.replace(
+            "fn one() -> i64 { ret 1; }",
+            "fn one() -> i64 { let y = 1; ret y; }",
+        ),
         base.replace("let x = one(); ret x;", "let x = 1 + 1; ret x;"),
         base.replace("one", "uno"),
         base.replace("labs", "llabs"),
@@ -155,7 +169,10 @@ fn an_edited_scalar_let_type_is_never_silently_ignored() {
     edit_let(&mut float, "n", HirTy::F64);
     let err = text(&float, &program).expect_err("i64 value under an f64 local");
     if cfg!(debug_assertions) {
-        assert!(err.starts_with("lower: internal: HIR/IR type disagreement for 'let n'"), "{err}");
+        assert!(
+            err.starts_with("lower: internal: HIR/IR type disagreement for 'let n'"),
+            "{err}"
+        );
     }
 }
 
@@ -240,8 +257,15 @@ fn builtin_calls_without_a_result_type_stop_before_lowering() {
     for name in names.split_whitespace() {
         assert_eq!(call(name, true, vec![Type::I32]), Ok(()), "{name}");
     }
-    assert!(call("os.nope", false, vec![]).unwrap_err().contains("E_UNKNOWN_FN"));
+    assert!(call("os.nope", false, vec![])
+        .unwrap_err()
+        .contains("E_UNKNOWN_FN"));
     for name in ["mem.take", "slice.get"] {
-        assert!(call(name, false, vec![]).unwrap_err().contains("E_ARITY_MISMATCH"), "{name}");
+        assert!(
+            call(name, false, vec![])
+                .unwrap_err()
+                .contains("E_ARITY_MISMATCH"),
+            "{name}"
+        );
     }
 }

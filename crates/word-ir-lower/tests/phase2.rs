@@ -1,13 +1,11 @@
 use word_ast::ast::Program;
-use word_parse::lexer::tokenize;
-use word_parse::parser::Parser;
 use word_c_abi::c_header;
 use word_ir::*;
-use word_ir_interp::{
-    interpret_entry, interpret_entry_with_hosts, HostRegistry, InterpVal,
-};
+use word_ir_interp::{interpret_entry, interpret_entry_with_hosts, HostRegistry, InterpVal};
 use word_ir_lower::{lower_program, LowerOptions};
 use word_ir_opt::optimize_module;
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))
@@ -505,7 +503,8 @@ fn incompatible_integer_mix_fails_closed() {
 
 #[test]
 fn mixed_float_widths_fail_closed() {
-    let e = lower_err("fn main() -> i64 { let a: f32 = 1.0; let b: f64 = 2.0; let c = a + b; ret 0; }");
+    let e =
+        lower_err("fn main() -> i64 { let a: f32 = 1.0; let b: f64 = 2.0; let c = a + b; ret 0; }");
     assert!(e.contains("E_TYPE_MISMATCH"), "{e}");
 }
 
@@ -589,10 +588,9 @@ fn typed_and_float_constants() {
 
 #[test]
 fn optimizer_folds_floats_bit_exactly_and_keeps_signed_zero() {
-    let mut m = lower(
-        "fn main() -> i64 { let a: f64 = 0.0; if 1.0 / (a * -1.0) < 0.0 { ret 1; } ret 0; }",
-    )
-    .unwrap();
+    let mut m =
+        lower("fn main() -> i64 { let a: f64 = 0.0; if 1.0 / (a * -1.0) < 0.0 { ret 1; } ret 0; }")
+            .unwrap();
     optimize_module(&mut m);
     verify_module(&m).unwrap();
     assert_eq!(interpret_entry(&m).unwrap().ret, InterpVal::Scalar(1));
@@ -605,7 +603,10 @@ fn optimizer_folds_casts() {
         &HostRegistry::new(),
     );
     assert_eq!(ret, InterpVal::Scalar(255));
-    assert_eq!(m.functions[m.entry.unwrap().0 as usize].leaf_const_ret, Some(255));
+    assert_eq!(
+        m.functions[m.entry.unwrap().0 as usize].leaf_const_ret,
+        Some(255)
+    );
 }
 
 #[test]
@@ -649,7 +650,11 @@ fn extern_pointer_and_slice_arguments() {
         Ok(0)
     });
     hosts.register("total", |ctx, a| {
-        Ok(ctx.read(a[0], a[1] as usize)?.iter().map(|&b| b as i64).sum())
+        Ok(ctx
+            .read(a[0], a[1] as usize)?
+            .iter()
+            .map(|&b| b as i64)
+            .sum())
     });
     hosts.register("flip", |ctx, a| {
         let b = ctx.read(a[0], 1)?[0];
@@ -680,8 +685,8 @@ fn extern_pointer_and_slice_arguments() {
 
 #[test]
 fn unknown_extern_is_a_clear_interpreter_error() {
-    let m = lower(r#"extern "C" fn nope(); fn main() -> i64 eff { ffi } { nope(); ret 0; }"#)
-        .unwrap();
+    let m =
+        lower(r#"extern "C" fn nope(); fn main() -> i64 eff { ffi } { nope(); ret 0; }"#).unwrap();
     let e = interpret_entry(&m).unwrap_err();
     assert!(e.contains("nope"), "{e}");
 }
@@ -722,8 +727,20 @@ fn exported_functions_are_roots_with_c_abi_params() {
     let f = &m.functions[m.fn_index["get"].0 as usize];
     assert!(f.is_extern_c);
     assert_eq!(f.export_name.as_deref(), Some("get"));
-    assert!(matches!(f.params[0], IrParam::Scalar { ty: IrType::Ptr, .. }));
-    assert!(matches!(f.params[1], IrParam::Scalar { ty: IrType::Ptr, .. }));
+    assert!(matches!(
+        f.params[0],
+        IrParam::Scalar {
+            ty: IrType::Ptr,
+            ..
+        }
+    ));
+    assert!(matches!(
+        f.params[1],
+        IrParam::Scalar {
+            ty: IrType::Ptr,
+            ..
+        }
+    ));
     assert!(matches!(f.params[2], IrParam::Slice { .. }));
     assert!(format_module(&m).contains("extern \"C\" fn @get"));
 }
@@ -796,7 +813,11 @@ fn verifier_rejects_class_mixing_and_extern_mismatch() {
     verify_module(&base).unwrap();
 
     let mut mixed = base.clone();
-    for inst in mixed.functions[0].blocks.iter_mut().flat_map(|b| &mut b.insts) {
+    for inst in mixed.functions[0]
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.insts)
+    {
         if let Inst::BinOp { op, .. } = inst {
             if *op == IrBinOp::FAdd {
                 *op = IrBinOp::Add;

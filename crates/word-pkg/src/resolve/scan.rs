@@ -1,8 +1,8 @@
 use word_ast::ast::UseDecl;
 use word_parse::lexer::{Token, TokenKind};
 
-use super::symbols::{RawSymKind, RawCatalog};
 use super::scan_impl::scan_impl_block;
+use super::symbols::{RawCatalog, RawSymKind};
 
 /// Scans top-level declarations and `use` imports from a token stream at brace depth 0.
 pub(super) fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog) -> Vec<UseDecl> {
@@ -183,7 +183,12 @@ fn scan_iface(tokens: &[Token], mut i: usize, is_pub: bool, catalog: &mut RawCat
     i
 }
 
-fn record_decl(tokens: &[Token], i: usize, is_pub: bool, catalog: &mut RawCatalog) -> Option<usize> {
+fn record_decl(
+    tokens: &[Token],
+    i: usize,
+    is_pub: bool,
+    catalog: &mut RawCatalog,
+) -> Option<usize> {
     let decl_kind = match tokens[i].kind {
         TokenKind::Fn => Some(RawSymKind::Fn),
         TokenKind::Struct => Some(RawSymKind::Struct),

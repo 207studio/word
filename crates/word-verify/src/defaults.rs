@@ -38,7 +38,11 @@ fn exposed_names(info: &ExprInfo) -> Vec<String> {
     let mut out: Vec<String> = info.struct_field_ssas.values().cloned().collect();
     for lin in [&info.lin, &info.slice_len].into_iter().flatten() {
         out.extend(lin.coeffs.keys().cloned());
-        out.extend(crate::enum_eq::payload_var(lin).into_iter().flat_map(|p| p.coeffs.into_keys()));
+        out.extend(
+            crate::enum_eq::payload_var(lin)
+                .into_iter()
+                .flat_map(|p| p.coeffs.into_keys()),
+        );
     }
     out
 }
@@ -48,13 +52,19 @@ fn keep_shallow_fields(info: &mut ExprInfo) {
     if info.struct_field_ssas.len() <= limit {
         return;
     }
-    let mut fields: Vec<(String, String)> = std::mem::take(&mut info.struct_field_ssas).into_iter().collect();
+    let mut fields: Vec<(String, String)> = std::mem::take(&mut info.struct_field_ssas)
+        .into_iter()
+        .collect();
     fields.sort_by_key(|(path, _)| path.matches('.').count());
     fields.truncate(limit);
     info.struct_field_ssas = fields.into_iter().collect();
 }
 
-fn reachable_facts(conds: &Facts, info: &ExprInfo, st: &VerifyState) -> (Vec<Formula>, BTreeSet<String>) {
+fn reachable_facts(
+    conds: &Facts,
+    info: &ExprInfo,
+    st: &VerifyState,
+) -> (Vec<Formula>, BTreeSet<String>) {
     let mut reached: BTreeSet<String> = exposed_names(info).into_iter().collect();
     let mut kept = vec![false; conds.len()];
     let (mut count, mut size) = (0, 0);
@@ -65,7 +75,11 @@ fn reachable_facts(conds: &Facts, info: &ExprInfo, st: &VerifyState) -> (Vec<For
                 let mut vars = Vec::new();
                 formula_vars(yes, &mut vars);
                 formula_vars(no, &mut vars);
-                grown.extend(vars.into_iter().filter(|v| !reached.contains(*v)).map(str::to_string));
+                grown.extend(
+                    vars.into_iter()
+                        .filter(|v| !reached.contains(*v))
+                        .map(str::to_string),
+                );
             }
         }
         for (cond, kept) in conds.iter().zip(&mut kept) {
@@ -78,7 +92,11 @@ fn reachable_facts(conds: &Facts, info: &ExprInfo, st: &VerifyState) -> (Vec<For
                 *kept = true;
                 count += 1;
                 size += formula_size(cond);
-                grown.extend(vars.into_iter().filter(|v| !reached.contains(*v)).map(str::to_string));
+                grown.extend(
+                    vars.into_iter()
+                        .filter(|v| !reached.contains(*v))
+                        .map(str::to_string),
+                );
             }
         }
         if grown.is_empty() {
@@ -86,7 +104,12 @@ fn reachable_facts(conds: &Facts, info: &ExprInfo, st: &VerifyState) -> (Vec<For
         }
         reached.extend(grown);
     }
-    let facts = conds.iter().zip(kept).filter(|(_, k)| *k).map(|(c, _)| c.clone()).collect();
+    let facts = conds
+        .iter()
+        .zip(kept)
+        .filter(|(_, k)| *k)
+        .map(|(c, _)| c.clone())
+        .collect();
     (facts, reached)
 }
 
@@ -97,8 +120,13 @@ struct Renaming<'s> {
 
 impl Renaming<'_> {
     fn name(&mut self, name: &str) -> String {
-        let Some(at) = name.rfind('#') else { return name.to_string() };
-        let digits = name[at + 1..].bytes().take_while(u8::is_ascii_digit).count();
+        let Some(at) = name.rfind('#') else {
+            return name.to_string();
+        };
+        let digits = name[at + 1..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
         let (stem, suffix) = name.split_at(at + 1 + digits);
         if let Some(renamed) = self.names.get(stem) {
             return format!("{}{}", renamed, suffix);
@@ -110,7 +138,11 @@ impl Renaming<'_> {
 
     fn lin(&mut self, lin: &LinExpr) -> LinExpr {
         LinExpr {
-            coeffs: lin.coeffs.iter().map(|(name, c)| (self.name(name), *c)).collect(),
+            coeffs: lin
+                .coeffs
+                .iter()
+                .map(|(name, c)| (self.name(name), *c))
+                .collect(),
             constant: lin.constant,
         }
     }
@@ -140,7 +172,10 @@ impl DefaultValue {
             st.bool_defs.extend(self.meanings.iter().cloned());
             return self.info.clone();
         }
-        let mut renaming = Renaming { st, names: HashMap::new() };
+        let mut renaming = Renaming {
+            st,
+            names: HashMap::new(),
+        };
         let mut info = self.info.clone();
         info.lin = info.lin.as_ref().map(|l| renaming.lin(l));
         info.slice_len = info.slice_len.as_ref().map(|l| renaming.lin(l));
@@ -186,7 +221,10 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_RECURSION_NON_TOTAL",
                     span,
-                    format!("default value of `{}.{}` constructs `{}` with the same default", sname, field, sname),
+                    format!(
+                        "default value of `{}.{}` constructs `{}` with the same default",
+                        sname, field, sname
+                    ),
                     Some("a default value that does not depend on itself".to_string()),
                     format!("provide `{}` explicitly inside its own default", field),
                 );
@@ -209,7 +247,14 @@ impl<'a> Verifier<'a> {
         ExprInfo::with_lin(LinExpr::var(ssa), ty.clone())
     }
 
-    fn verify_default(&mut self, f: &FnDecl, st: &mut VerifyState, ty: &Type, default: &Expr, span: &Span) -> DefaultValue {
+    fn verify_default(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        ty: &Type,
+        default: &Expr,
+        span: &Span,
+    ) -> DefaultValue {
         let mut own = VerifyState::new();
         own.crate_name = st.crate_name.clone();
         own.fn_dec_entry = st.fn_dec_entry.clone();
@@ -232,8 +277,15 @@ impl<'a> Verifier<'a> {
         keep_shallow_fields(&mut info);
         let (facts, reached) = reachable_facts(&own.path_conds, &info, &own);
         DefaultValue {
-            bools: reached.iter().filter(|n| own.bool_ssas.contains(*n)).cloned().collect(),
-            meanings: reached.iter().filter_map(|n| Some((n.clone(), own.bool_defs.get(n)?.clone()))).collect(),
+            bools: reached
+                .iter()
+                .filter(|n| own.bool_ssas.contains(*n))
+                .cloned()
+                .collect(),
+            meanings: reached
+                .iter()
+                .filter_map(|n| Some((n.clone(), own.bool_defs.get(n)?.clone())))
+                .collect(),
             info,
             facts,
             volatile,

@@ -30,76 +30,76 @@
 //  16: brk_count   (i64)
 
 fn st_get(st: i64, idx: i64) -> i64
-  req idx >= 0 && idx < 32
-  eff { raw_mem }
+    req idx >= 0 && idx < 32
+    eff { raw_mem }
 {
-  ret mem.load_i64(st, idx * 8)
+    ret mem.load_i64(st, idx * 8)
 }
 
 fn st_set(st: i64, idx: i64, val: i64) -> i64
-  req idx >= 0 && idx < 32
-  eff { raw_mem }
+    req idx >= 0 && idx < 32
+    eff { raw_mem }
 {
-  mem.store_i64(st, idx * 8, val)
-  ret 0
+    mem.store_i64(st, idx * 8, val)
+    ret 0
 }
 
 fn emit_u8(st: i64, b: i64) -> i64
-  ens ret >= 0 && ret <= 262100
-  eff { raw_mem }
+    ens ret >= 0 && ret <= 262100
+    eff { raw_mem }
 {
-  let p = st_get(st, 13)
-  if p >= 0 && p < 262100 {
-    mem.store_u8(st_get(st, 12), p, b & 255)
-    st_set(st, 13, p + 1)
-    ret p
-  }
-  st_set(st, 14, 4)
-  ret 0
+    let p = st_get(st, 13)
+    if p >= 0 && p < 262100 {
+        mem.store_u8(st_get(st, 12), p, b & 255)
+        st_set(st, 13, p + 1)
+        ret p
+    }
+    st_set(st, 14, 4)
+    ret 0
 }
 
 fn emit_u32(st: i64, v: i64) -> i64
-  ens ret >= 0 && ret <= 262100
-  eff { raw_mem }
+    ens ret >= 0 && ret <= 262100
+    eff { raw_mem }
 {
-  let p = st_get(st, 13)
-  if p >= 0 && p < 262090 {
-    let buf = st_get(st, 12)
-    mem.store_u8(buf, p, v & 255)
-    mem.store_u8(buf, p + 1, (v >> 8) & 255)
-    mem.store_u8(buf, p + 2, (v >> 16) & 255)
-    mem.store_u8(buf, p + 3, (v >> 24) & 255)
-    st_set(st, 13, p + 4)
-    ret p
-  }
-  st_set(st, 14, 4)
-  ret 0
+    let p = st_get(st, 13)
+    if p >= 0 && p < 262090 {
+        let buf = st_get(st, 12)
+        mem.store_u8(buf, p, v & 255)
+        mem.store_u8(buf, p + 1, (v >> 8) & 255)
+        mem.store_u8(buf, p + 2, (v >> 16) & 255)
+        mem.store_u8(buf, p + 3, (v >> 24) & 255)
+        st_set(st, 13, p + 4)
+        ret p
+    }
+    st_set(st, 14, 4)
+    ret 0
 }
 
 fn patch_u32(buf: i64, pos: i64, v: i64) -> i64
-  req pos >= 0 && pos < 262100
-  eff { raw_mem }
+    req pos >= 0 && pos < 262100
+    eff { raw_mem }
 {
-  mem.store_u8(buf, pos, v & 255)
-  mem.store_u8(buf, pos + 1, (v >> 8) & 255)
-  mem.store_u8(buf, pos + 2, (v >> 16) & 255)
-  mem.store_u8(buf, pos + 3, (v >> 24) & 255)
-  ret 0
+    mem.store_u8(buf, pos, v & 255)
+    mem.store_u8(buf, pos + 1, (v >> 8) & 255)
+    mem.store_u8(buf, pos + 2, (v >> 16) & 255)
+    mem.store_u8(buf, pos + 3, (v >> 24) & 255)
+    ret 0
 }
 
 fn emit_u64_to(buf: i64, off: i64, v: i64) -> i64
-  req off >= 0 && off < 266000
-  eff { raw_mem }
+    req off >= 0 && off < 266000
+    eff { raw_mem }
 {
-  mem.store_u8(buf, off, v & 255)
-  mem.store_u8(buf, off + 1, (v >> 8) & 255)
-  mem.store_u8(buf, off + 2, (v >> 16) & 255)
-  mem.store_u8(buf, off + 3, (v >> 24) & 255)
-  mem.store_u8(buf, off + 4, (v >> 32) & 255)
-  mem.store_u8(buf, off + 5, (v >> 40) & 255)
-  mem.store_u8(buf, off + 6, (v >> 48) & 255)
-  mem.store_u8(buf, off + 7, (v >> 56) & 255)
-  ret off + 8
+    mem.store_u8(buf, off, v & 255)
+    mem.store_u8(buf, off + 1, (v >> 8) & 255)
+    mem.store_u8(buf, off + 2, (v >> 16) & 255)
+    mem.store_u8(buf, off + 3, (v >> 24) & 255)
+    mem.store_u8(buf, off + 4, (v >> 32) & 255)
+    mem.store_u8(buf, off + 5, (v >> 40) & 255)
+    mem.store_u8(buf, off + 6, (v >> 48) & 255)
+    mem.store_u8(buf, off + 7, (v >> 56) & 255)
+    ret off + 8
 }
 
 // ============================================================================
@@ -108,172 +108,172 @@ fn emit_u64_to(buf: i64, off: i64, v: i64) -> i64
 
 fn is_digit(ch: i64) -> i64
 {
-  if ch >= '0' && ch <= '9' { ret 1 }
-  ret 0
+    if ch >= '0' && ch <= '9' { ret 1 }
+    ret 0
 }
 
 fn is_hex(ch: i64) -> i64
 {
-  if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') { ret 1 }
-  ret 0
+    if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') { ret 1 }
+    ret 0
 }
 
 fn hex_val(ch: i64) -> i64
 {
-  if ch >= '0' && ch <= '9' { ret ch - '0' }
-  if ch >= 'a' && ch <= 'f' { ret ch - 'a' + 10 }
-  if ch >= 'A' && ch <= 'F' { ret ch - 'A' + 10 }
-  ret 0
+    if ch >= '0' && ch <= '9' { ret ch - '0' }
+    if ch >= 'a' && ch <= 'f' { ret ch - 'a' + 10 }
+    if ch >= 'A' && ch <= 'F' { ret ch - 'A' + 10 }
+    ret 0
 }
 
 fn is_alpha(ch: i64) -> i64
 {
-  if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' { ret 1 }
-  ret 0
+    if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' { ret 1 }
+    ret 0
 }
 
 fn is_space(ch: i64) -> i64
 {
-  if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { ret 1 }
-  ret 0
+    if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { ret 1 }
+    ret 0
 }
 
 fn hash_step(h: i64, ch: i64) -> i64
 {
-  ret wrapping_mul(h ^ ch, 16777619)
+    ret wrapping_mul(h ^ ch, 16777619)
 }
 
 fn hash_2(a: i64, b: i64) -> i64
 {
-  let h = hash_step(2166136261, a)
-  ret hash_step(h, b)
+    let h = hash_step(2166136261, a)
+    ret hash_step(h, b)
 }
 
 fn hash_3(a: i64, b: i64, c: i64) -> i64
 {
-  let h = hash_2(a, b)
-  ret hash_step(h, c)
+    let h = hash_2(a, b)
+    ret hash_step(h, c)
 }
 
 fn hash_4(a: i64, b: i64, c: i64, d: i64) -> i64
 {
-  let h = hash_3(a, b, c)
-  ret hash_step(h, d)
+    let h = hash_3(a, b, c)
+    ret hash_step(h, d)
 }
 
 fn hash_main() -> i64
 {
-  ret hash_4('m', 'a', 'i', 'n')
+    ret hash_4('m', 'a', 'i', 'n')
 }
 
 fn hash_eff() -> i64
 {
-  ret hash_3('e', 'f', 'f')
+    ret hash_3('e', 'f', 'f')
 }
 
 fn hash_mem() -> i64
 {
-  ret hash_3('m', 'e', 'm')
+    ret hash_3('m', 'e', 'm')
 }
 
 fn hash_os() -> i64
 {
-  ret hash_2('o', 's')
+    ret hash_2('o', 's')
 }
 
 fn hash_alloc() -> i64
 {
-  let h = hash_4('a', 'l', 'l', 'o')
-  ret hash_step(h, 'c')
+    let h = hash_4('a', 'l', 'l', 'o')
+    ret hash_step(h, 'c')
 }
 
 fn hash_load_u8() -> i64
 {
-  let h = hash_4('l', 'o', 'a', 'd')
-  h = hash_step(h, '_')
-  h = hash_step(h, 'u')
-  ret hash_step(h, '8')
+    let h = hash_4('l', 'o', 'a', 'd')
+    h = hash_step(h, '_')
+    h = hash_step(h, 'u')
+    ret hash_step(h, '8')
 }
 
 fn hash_store_u8() -> i64
 {
-  let h = hash_4('s', 't', 'o', 'r')
-  h = hash_step(h, 'e')
-  h = hash_step(h, '_')
-  h = hash_step(h, 'u')
-  ret hash_step(h, '8')
+    let h = hash_4('s', 't', 'o', 'r')
+    h = hash_step(h, 'e')
+    h = hash_step(h, '_')
+    h = hash_step(h, 'u')
+    ret hash_step(h, '8')
 }
 
 fn hash_load_i64() -> i64
 {
-  let h = hash_4('l', 'o', 'a', 'd')
-  h = hash_step(h, '_')
-  h = hash_step(h, 'i')
-  h = hash_step(h, '6')
-  ret hash_step(h, '4')
+    let h = hash_4('l', 'o', 'a', 'd')
+    h = hash_step(h, '_')
+    h = hash_step(h, 'i')
+    h = hash_step(h, '6')
+    ret hash_step(h, '4')
 }
 
 fn hash_store_i64() -> i64
 {
-  let h = hash_4('s', 't', 'o', 'r')
-  h = hash_step(h, 'e')
-  h = hash_step(h, '_')
-  h = hash_step(h, 'i')
-  h = hash_step(h, '6')
-  ret hash_step(h, '4')
+    let h = hash_4('s', 't', 'o', 'r')
+    h = hash_step(h, 'e')
+    h = hash_step(h, '_')
+    h = hash_step(h, 'i')
+    h = hash_step(h, '6')
+    ret hash_step(h, '4')
 }
 
 fn hash_argc() -> i64
 {
-  ret hash_4('a', 'r', 'g', 'c')
+    ret hash_4('a', 'r', 'g', 'c')
 }
 
 fn hash_argv() -> i64
 {
-  ret hash_4('a', 'r', 'g', 'v')
+    ret hash_4('a', 'r', 'g', 'v')
 }
 
 fn hash_syscall6() -> i64
 {
-  let h = hash_4('s', 'y', 's', 'c')
-  h = hash_step(h, 'a')
-  h = hash_step(h, 'l')
-  h = hash_step(h, 'l')
-  ret hash_step(h, '6')
+    let h = hash_4('s', 'y', 's', 'c')
+    h = hash_step(h, 'a')
+    h = hash_step(h, 'l')
+    h = hash_step(h, 'l')
+    ret hash_step(h, '6')
 }
 
 fn hash_wrapping_prefix() -> i64
 {
-  let h = hash_4('w', 'r', 'a', 'p')
-  h = hash_step(h, 'p')
-  h = hash_step(h, 'i')
-  h = hash_step(h, 'n')
-  h = hash_step(h, 'g')
-  ret hash_step(h, '_')
+    let h = hash_4('w', 'r', 'a', 'p')
+    h = hash_step(h, 'p')
+    h = hash_step(h, 'i')
+    h = hash_step(h, 'n')
+    h = hash_step(h, 'g')
+    ret hash_step(h, '_')
 }
 
 fn hash_wrapping_add() -> i64
 {
-  let h = hash_wrapping_prefix()
-  h = hash_step(h, 'a')
-  h = hash_step(h, 'd')
-  ret hash_step(h, 'd')
+    let h = hash_wrapping_prefix()
+    h = hash_step(h, 'a')
+    h = hash_step(h, 'd')
+    ret hash_step(h, 'd')
 }
 
 fn hash_wrapping_sub() -> i64
 {
-  let h = hash_wrapping_prefix()
-  h = hash_step(h, 's')
-  h = hash_step(h, 'u')
-  ret hash_step(h, 'b')
+    let h = hash_wrapping_prefix()
+    h = hash_step(h, 's')
+    h = hash_step(h, 'u')
+    ret hash_step(h, 'b')
 }
 
 fn hash_wrapping_mul() -> i64
 {
-  let h = hash_wrapping_prefix()
-  h = hash_step(h, 'm')
-  h = hash_step(h, 'u')
-  ret hash_step(h, 'l')
+    let h = hash_wrapping_prefix()
+    h = hash_step(h, 'm')
+    h = hash_step(h, 'u')
+    ret hash_step(h, 'l')
 }
 
 // ============================================================================
@@ -287,170 +287,170 @@ fn hash_wrapping_mul() -> i64
 // ============================================================================
 
 fn push_tok(st: i64, k: i64, val: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  let n = st_get(st, 2)
-  if n >= 0 && n < 32760 {
-    let off = n * 8
-    mem.store_i64(st_get(st, 0), off, k)
-    mem.store_i64(st_get(st, 1), off, val)
-    st_set(st, 2, n + 1)
-  } else {
-    st_set(st, 14, 4)
-  }
-  ret 0
+    let n = st_get(st, 2)
+    if n >= 0 && n < 32760 {
+        let off = n * 8
+        mem.store_i64(st_get(st, 0), off, k)
+        mem.store_i64(st_get(st, 1), off, val)
+        st_set(st, 2, n + 1)
+    } else {
+        st_set(st, 14, 4)
+    }
+    ret 0
 }
 
 fn hash_5(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64
 {
-  let h = hash_4(a, b, c, d)
-  ret hash_step(h, e)
+    let h = hash_4(a, b, c, d)
+    ret hash_step(h, e)
 }
 
 fn lex_one_tok(st: i64, src: i64, slen: i64, i: i64) -> i64
-  req i >= 0 && i < slen && slen <= 131050
-  ens ret > i && ret <= slen
-  eff { raw_mem }
+    req i >= 0 && i < slen && slen <= 131050
+    ens ret > i && ret <= slen
+    eff { raw_mem }
 {
-  let ch = mem.load_u8(src, i)
-  if is_space(ch) == 1 { ret i + 1 }
-  if ch == '/' && i + 1 < slen && mem.load_u8(src, i + 1) == '/' {
-    let j = i + 2
-    while j < slen
-      inv j >= i + 2 && j <= slen
-      dec slen - j
-    {
-      if mem.load_u8(src, j) == '\n' { ret j + 1 }
-      j = j + 1
+    let ch = mem.load_u8(src, i)
+    if is_space(ch) == 1 { ret i + 1 }
+    if ch == '/' && i + 1 < slen && mem.load_u8(src, i + 1) == '/' {
+        let j = i + 2
+        while j < slen
+            inv j >= i + 2 && j <= slen
+            dec slen - j
+        {
+            if mem.load_u8(src, j) == '\n' { ret j + 1 }
+            j = j + 1
+        }
+        ret j
     }
-    ret j
-  }
-  // Character literal: 'a', '\n', '\t', '\r', '\\', '\''
-  if ch == '\'' && i + 2 < slen {
-    let c1 = mem.load_u8(src, i + 1)
-    if c1 == '\\' && i + 3 < slen {
-      let esc = mem.load_u8(src, i + 2)
-      let cv = esc
-      if esc == 'n' { cv = 10 }
-      else if esc == 'r' { cv = 13 }
-      else if esc == 't' { cv = 9 }
-      else if esc == '0' { cv = 0 }
-      else if esc == '\\' { cv = 92 }
-      else if esc == '\'' { cv = 39 }
-      push_tok(st, 11, cv)
-      ret i + 4
+    // Character literal: 'a', '\n', '\t', '\r', '\\', '\''
+    if ch == '\'' && i + 2 < slen {
+        let c1 = mem.load_u8(src, i + 1)
+        if c1 == '\\' && i + 3 < slen {
+            let esc = mem.load_u8(src, i + 2)
+            let cv = esc
+            if esc == 'n' { cv = 10 }
+            else if esc == 'r' { cv = 13 }
+            else if esc == 't' { cv = 9 }
+            else if esc == '0' { cv = 0 }
+            else if esc == '\\' { cv = 92 }
+            else if esc == '\'' { cv = 39 }
+            push_tok(st, 11, cv)
+            ret i + 4
+        }
+        push_tok(st, 11, c1)
+        ret i + 3
     }
-    push_tok(st, 11, c1)
-    ret i + 3
-  }
-  // Hex literal: 0x...
-  if ch == '0' && i + 1 < slen && (mem.load_u8(src, i + 1) == 'x' || mem.load_u8(src, i + 1) == 'X') {
-    let num = 0
-    let j = i + 2
-    while j < slen
-      inv j >= i + 2 && j <= slen
-      dec slen - j
-    {
-      let d = mem.load_u8(src, j)
-      if is_hex(d) == 0 { break }
-      num = wrapping_add(wrapping_mul(num, 16), hex_val(d))
-      j = j + 1
+    // Hex literal: 0x...
+    if ch == '0' && i + 1 < slen && (mem.load_u8(src, i + 1) == 'x' || mem.load_u8(src, i + 1) == 'X') {
+        let num = 0
+        let j = i + 2
+        while j < slen
+            inv j >= i + 2 && j <= slen
+            dec slen - j
+        {
+            let d = mem.load_u8(src, j)
+            if is_hex(d) == 0 { break }
+            num = wrapping_add(wrapping_mul(num, 16), hex_val(d))
+            j = j + 1
+        }
+        push_tok(st, 11, num)
+        ret j
     }
-    push_tok(st, 11, num)
-    ret j
-  }
-  // Decimal literal
-  if is_digit(ch) == 1 {
-    let num = ch - '0'
-    let j = i + 1
-    while j < slen
-      inv j >= i + 1 && j <= slen
-      dec slen - j
-    {
-      let d = mem.load_u8(src, j)
-      if is_digit(d) == 0 { break }
-      num = wrapping_add(wrapping_mul(num, 10), d - '0')
-      j = j + 1
+    // Decimal literal
+    if is_digit(ch) == 1 {
+        let num = ch - '0'
+        let j = i + 1
+        while j < slen
+            inv j >= i + 1 && j <= slen
+            dec slen - j
+        {
+            let d = mem.load_u8(src, j)
+            if is_digit(d) == 0 { break }
+            num = wrapping_add(wrapping_mul(num, 10), d - '0')
+            j = j + 1
+        }
+        push_tok(st, 11, num)
+        ret j
     }
-    push_tok(st, 11, num)
-    ret j
-  }
-  // Identifier or keyword
-  if is_alpha(ch) == 1 {
-    let h = hash_step(2166136261, ch)
-    let j = i + 1
-    while j < slen
-      inv j >= i + 1 && j <= slen
-      dec slen - j
-    {
-      let a = mem.load_u8(src, j)
-      if is_alpha(a) == 0 && is_digit(a) == 0 { break }
-      h = hash_step(h, a)
-      j = j + 1
+    // Identifier or keyword
+    if is_alpha(ch) == 1 {
+        let h = hash_step(2166136261, ch)
+        let j = i + 1
+        while j < slen
+            inv j >= i + 1 && j <= slen
+            dec slen - j
+        {
+            let a = mem.load_u8(src, j)
+            if is_alpha(a) == 0 && is_digit(a) == 0 { break }
+            h = hash_step(h, a)
+            j = j + 1
+        }
+        if h == hash_2('f', 'n') { push_tok(st, 1, 0) }
+        else if h == hash_3('l', 'e', 't') { push_tok(st, 2, 0) }
+        else if h == hash_3('r', 'e', 't') { push_tok(st, 3, 0) }
+        else if h == hash_2('i', 'f') { push_tok(st, 4, 0) }
+        else if h == hash_4('e', 'l', 's', 'e') { push_tok(st, 5, 0) }
+        else if h == hash_5('w', 'h', 'i', 'l', 'e') { push_tok(st, 6, 0) }
+        else if h == hash_5('b', 'r', 'e', 'a', 'k') { push_tok(st, 7, 0) }
+        else if h == hash_3('i', 'n', 'v') { push_tok(st, 8, 0) }
+        else if h == hash_3('d', 'e', 'c') { push_tok(st, 9, 0) }
+        else { push_tok(st, 10, h) }
+        ret j
     }
-    if h == hash_2('f', 'n') { push_tok(st, 1, 0) }
-    else if h == hash_3('l', 'e', 't') { push_tok(st, 2, 0) }
-    else if h == hash_3('r', 'e', 't') { push_tok(st, 3, 0) }
-    else if h == hash_2('i', 'f') { push_tok(st, 4, 0) }
-    else if h == hash_4('e', 'l', 's', 'e') { push_tok(st, 5, 0) }
-    else if h == hash_5('w', 'h', 'i', 'l', 'e') { push_tok(st, 6, 0) }
-    else if h == hash_5('b', 'r', 'e', 'a', 'k') { push_tok(st, 7, 0) }
-    else if h == hash_3('i', 'n', 'v') { push_tok(st, 8, 0) }
-    else if h == hash_3('d', 'e', 'c') { push_tok(st, 9, 0) }
-    else { push_tok(st, 10, h) }
-    ret j
-  }
-  // Two-character operators
-  if i + 1 < slen {
-    let nx = mem.load_u8(src, i + 1)
-    if ch == '-' && nx == '>' { push_tok(st, 38, 0) ret i + 2 }
-    if ch == '=' && nx == '=' { push_tok(st, 18, 0) ret i + 2 }
-    if ch == '!' && nx == '=' { push_tok(st, 19, 0) ret i + 2 }
-    if ch == '<' && nx == '=' { push_tok(st, 21, 0) ret i + 2 }
-    if ch == '>' && nx == '=' { push_tok(st, 23, 0) ret i + 2 }
-    if ch == '&' && nx == '&' { push_tok(st, 24, 0) ret i + 2 }
-    if ch == '|' && nx == '|' { push_tok(st, 25, 0) ret i + 2 }
-    if ch == '<' && nx == '<' { push_tok(st, 29, 0) ret i + 2 }
-    if ch == '>' && nx == '>' { push_tok(st, 30, 0) ret i + 2 }
-  }
-  // Single-character punctuation & operators
-  if ch == '+' { push_tok(st, 12, 0) }
-  else if ch == '-' { push_tok(st, 13, 0) }
-  else if ch == '*' { push_tok(st, 14, 0) }
-  else if ch == '/' { push_tok(st, 15, 0) }
-  else if ch == '%' { push_tok(st, 16, 0) }
-  else if ch == '=' { push_tok(st, 17, 0) }
-  else if ch == '<' { push_tok(st, 20, 0) }
-  else if ch == '>' { push_tok(st, 22, 0) }
-  else if ch == '&' { push_tok(st, 26, 0) }
-  else if ch == '|' { push_tok(st, 27, 0) }
-  else if ch == '^' { push_tok(st, 28, 0) }
-  else if ch == '!' { push_tok(st, 31, 0) }
-  else if ch == '(' { push_tok(st, 32, 0) }
-  else if ch == ')' { push_tok(st, 33, 0) }
-  else if ch == '{' { push_tok(st, 34, 0) }
-  else if ch == '}' { push_tok(st, 35, 0) }
-  else if ch == ',' { push_tok(st, 36, 0) }
-  else if ch == ':' { push_tok(st, 37, 0) }
-  else if ch == '.' { push_tok(st, 39, 0) }
-  else if ch == ';' { push_tok(st, 40, 0) }
-  else { push_tok(st, 41, ch) }
-  ret i + 1
+    // Two-character operators
+    if i + 1 < slen {
+        let nx = mem.load_u8(src, i + 1)
+        if ch == '-' && nx == '>' { push_tok(st, 38, 0) ret i + 2 }
+        if ch == '=' && nx == '=' { push_tok(st, 18, 0) ret i + 2 }
+        if ch == '!' && nx == '=' { push_tok(st, 19, 0) ret i + 2 }
+        if ch == '<' && nx == '=' { push_tok(st, 21, 0) ret i + 2 }
+        if ch == '>' && nx == '=' { push_tok(st, 23, 0) ret i + 2 }
+        if ch == '&' && nx == '&' { push_tok(st, 24, 0) ret i + 2 }
+        if ch == '|' && nx == '|' { push_tok(st, 25, 0) ret i + 2 }
+        if ch == '<' && nx == '<' { push_tok(st, 29, 0) ret i + 2 }
+        if ch == '>' && nx == '>' { push_tok(st, 30, 0) ret i + 2 }
+    }
+    // Single-character punctuation & operators
+    if ch == '+' { push_tok(st, 12, 0) }
+    else if ch == '-' { push_tok(st, 13, 0) }
+    else if ch == '*' { push_tok(st, 14, 0) }
+    else if ch == '/' { push_tok(st, 15, 0) }
+    else if ch == '%' { push_tok(st, 16, 0) }
+    else if ch == '=' { push_tok(st, 17, 0) }
+    else if ch == '<' { push_tok(st, 20, 0) }
+    else if ch == '>' { push_tok(st, 22, 0) }
+    else if ch == '&' { push_tok(st, 26, 0) }
+    else if ch == '|' { push_tok(st, 27, 0) }
+    else if ch == '^' { push_tok(st, 28, 0) }
+    else if ch == '!' { push_tok(st, 31, 0) }
+    else if ch == '(' { push_tok(st, 32, 0) }
+    else if ch == ')' { push_tok(st, 33, 0) }
+    else if ch == '{' { push_tok(st, 34, 0) }
+    else if ch == '}' { push_tok(st, 35, 0) }
+    else if ch == ',' { push_tok(st, 36, 0) }
+    else if ch == ':' { push_tok(st, 37, 0) }
+    else if ch == '.' { push_tok(st, 39, 0) }
+    else if ch == ';' { push_tok(st, 40, 0) }
+    else { push_tok(st, 41, ch) }
+    ret i + 1
 }
 
 fn tokenize_source(st: i64, src: i64, slen: i64) -> i64
-  req slen >= 0 && slen <= 131050
-  eff { raw_mem }
+    req slen >= 0 && slen <= 131050
+    eff { raw_mem }
 {
-  let i = 0
-  while i < slen
-    inv i >= 0 && i <= slen
-    dec slen - i
-  {
-    i = lex_one_tok(st, src, slen, i)
-  }
-  push_tok(st, 0, 0)
-  ret st_get(st, 2)
+    let i = 0
+    while i < slen
+        inv i >= 0 && i <= slen
+        dec slen - i
+    {
+        i = lex_one_tok(st, src, slen, i)
+    }
+    push_tok(st, 0, 0)
+    ret st_get(st, 2)
 }
 
 // ============================================================================
@@ -458,181 +458,181 @@ fn tokenize_source(st: i64, src: i64, slen: i64) -> i64
 // ============================================================================
 
 fn peek_kind(st: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  let p = st_get(st, 3)
-  let n = st_get(st, 2)
-  if p >= 0 && p < n && p < 32760 {
-    ret mem.load_i64(st_get(st, 0), p * 8)
-  }
-  ret 0
+    let p = st_get(st, 3)
+    let n = st_get(st, 2)
+    if p >= 0 && p < n && p < 32760 {
+        ret mem.load_i64(st_get(st, 0), p * 8)
+    }
+    ret 0
 }
 
 fn peek_kind_next(st: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  let p = st_get(st, 3)
-  let n = st_get(st, 2)
-  if p >= 0 && p < 32759 && p + 1 < n {
-    ret mem.load_i64(st_get(st, 0), (p + 1) * 8)
-  }
-  ret 0
+    let p = st_get(st, 3)
+    let n = st_get(st, 2)
+    if p >= 0 && p < 32759 && p + 1 < n {
+        ret mem.load_i64(st_get(st, 0), (p + 1) * 8)
+    }
+    ret 0
 }
 
 fn peek_val(st: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  let p = st_get(st, 3)
-  let n = st_get(st, 2)
-  if p >= 0 && p < n && p < 32760 {
-    ret mem.load_i64(st_get(st, 1), p * 8)
-  }
-  ret 0
+    let p = st_get(st, 3)
+    let n = st_get(st, 2)
+    if p >= 0 && p < n && p < 32760 {
+        ret mem.load_i64(st_get(st, 1), p * 8)
+    }
+    ret 0
 }
 
 fn advance(st: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  let p = st_get(st, 3)
-  if p >= 0 && p < 32760 { st_set(st, 3, p + 1) }
-  ret p
+    let p = st_get(st, 3)
+    if p >= 0 && p < 32760 { st_set(st, 3, p + 1) }
+    ret p
 }
 
 fn register_fn(st: i64, h: i64, off: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  let n = st_get(st, 8)
-  if n >= 0 && n < 256 {
-    mem.store_i64(st_get(st, 6), n * 8, h)
-    mem.store_i64(st_get(st, 7), n * 8, off)
-    st_set(st, 8, n + 1)
-  } else {
-    st_set(st, 14, 4)
-  }
-  ret 0
+    let n = st_get(st, 8)
+    if n >= 0 && n < 256 {
+        mem.store_i64(st_get(st, 6), n * 8, h)
+        mem.store_i64(st_get(st, 7), n * 8, off)
+        st_set(st, 8, n + 1)
+    } else {
+        st_set(st, 14, 4)
+    }
+    ret 0
 }
 
 fn find_fn_off(st: i64, h: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  let n = st_get(st, 8)
-  if n < 0 || n > 256 { ret -1 }
-  let fhash = st_get(st, 6)
-  let foff = st_get(st, 7)
-  let i = 0
-  while i < n
-    inv i >= 0 && i <= n && n <= 256
-    dec n - i
-  {
-    if mem.load_i64(fhash, i * 8) == h {
-      ret mem.load_i64(foff, i * 8)
+    let n = st_get(st, 8)
+    if n < 0 || n > 256 { ret -1 }
+    let fhash = st_get(st, 6)
+    let foff = st_get(st, 7)
+    let i = 0
+    while i < n
+        inv i >= 0 && i <= n && n <= 256
+        dec n - i
+    {
+        if mem.load_i64(fhash, i * 8) == h {
+            ret mem.load_i64(foff, i * 8)
+        }
+        i = i + 1
     }
-    i = i + 1
-  }
-  ret -1
+    ret -1
 }
 
 fn record_call_patch(st: i64, patch_pos: i64, target_h: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  let n = st_get(st, 11)
-  if n >= 0 && n < 4096 {
-    mem.store_i64(st_get(st, 9), n * 8, patch_pos)
-    mem.store_i64(st_get(st, 10), n * 8, target_h)
-    st_set(st, 11, n + 1)
-  } else {
-    st_set(st, 14, 4)
-  }
-  ret 0
+    let n = st_get(st, 11)
+    if n >= 0 && n < 4096 {
+        mem.store_i64(st_get(st, 9), n * 8, patch_pos)
+        mem.store_i64(st_get(st, 10), n * 8, target_h)
+        st_set(st, 11, n + 1)
+    } else {
+        st_set(st, 14, 4)
+    }
+    ret 0
 }
 
 fn patch_all_calls(st: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  let n = st_get(st, 11)
-  if n < 0 || n > 4096 { ret 1 }
-  let cpos_arr = st_get(st, 9)
-  let chash_arr = st_get(st, 10)
-  let cbuf = st_get(st, 12)
-  let i = 0
-  while i < n
-    inv i >= 0 && i <= n && n <= 4096
-    dec n - i
-  {
-    let ppos = mem.load_i64(cpos_arr, i * 8)
-    let th = mem.load_i64(chash_arr, i * 8)
-    let toff = find_fn_off(st, th)
-    if toff < 0 || toff > 262100 || ppos < 0 || ppos >= 262090 {
-      st_set(st, 14, 3)
-      ret 1
+    let n = st_get(st, 11)
+    if n < 0 || n > 4096 { ret 1 }
+    let cpos_arr = st_get(st, 9)
+    let chash_arr = st_get(st, 10)
+    let cbuf = st_get(st, 12)
+    let i = 0
+    while i < n
+        inv i >= 0 && i <= n && n <= 4096
+        dec n - i
+    {
+        let ppos = mem.load_i64(cpos_arr, i * 8)
+        let th = mem.load_i64(chash_arr, i * 8)
+        let toff = find_fn_off(st, th)
+        if toff < 0 || toff > 262100 || ppos < 0 || ppos >= 262090 {
+            st_set(st, 14, 3)
+            ret 1
+        }
+        let rel = toff - (ppos + 4)
+        patch_u32(cbuf, ppos, rel)
+        i = i + 1
     }
-    let rel = toff - (ppos + 4)
-    patch_u32(cbuf, ppos, rel)
-    i = i + 1
-  }
-  ret 0
+    ret 0
 }
 
 fn lookup_or_add_local(st: i64, h: i64) -> i64
-  ens ret >= 0 && ret <= 32
-  eff { raw_mem }
+    ens ret >= 0 && ret <= 32
+    eff { raw_mem }
 {
-  let n = st_get(st, 5)
-  if n < 0 || n > 32 { ret 0 }
-  let sh = st_get(st, 4)
-  let i = 0
-  while i < n
-    inv i >= 0 && i <= n && n <= 32
-    dec n - i
-  {
-    if mem.load_i64(sh, i * 8) == h {
-      ret i + 1
+    let n = st_get(st, 5)
+    if n < 0 || n > 32 { ret 0 }
+    let sh = st_get(st, 4)
+    let i = 0
+    while i < n
+        inv i >= 0 && i <= n && n <= 32
+        dec n - i
+    {
+        if mem.load_i64(sh, i * 8) == h {
+            ret i + 1
+        }
+        i = i + 1
     }
-    i = i + 1
-  }
-  if n < 32 {
-    mem.store_i64(sh, n * 8, h)
-    st_set(st, 5, n + 1)
-    ret n + 1
-  }
-  st_set(st, 14, 4)
-  ret 0
+    if n < 32 {
+        mem.store_i64(sh, n * 8, h)
+        st_set(st, 5, n + 1)
+        ret n + 1
+    }
+    st_set(st, 14, 4)
+    ret 0
 }
 
 fn push_brk(st: i64, pos: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  let n = st_get(st, 16)
-  if n >= 0 && n < 256 {
-    mem.store_i64(st_get(st, 15), n * 8, pos)
-    st_set(st, 16, n + 1)
-  } else {
-    st_set(st, 14, 4)
-  }
-  ret 0
+    let n = st_get(st, 16)
+    if n >= 0 && n < 256 {
+        mem.store_i64(st_get(st, 15), n * 8, pos)
+        st_set(st, 16, n + 1)
+    } else {
+        st_set(st, 14, 4)
+    }
+    ret 0
 }
 
 fn patch_brks(st: i64, start_idx: i64, target: i64) -> i64
-  req target >= 0 && target <= 262100
-  eff { raw_mem }
+    req target >= 0 && target <= 262100
+    eff { raw_mem }
 {
-  let n = st_get(st, 16)
-  if start_idx < 0 || n < start_idx || n > 256 { ret 0 }
-  let bpos = st_get(st, 15)
-  let cbuf = st_get(st, 12)
-  let i = start_idx
-  while i < n
-    inv i >= start_idx && i <= n && n <= 256
-    dec n - i
-  {
-    let p = mem.load_i64(bpos, i * 8)
-    if p >= 0 && p < 262090 {
-      patch_u32(cbuf, p, target - (p + 4))
+    let n = st_get(st, 16)
+    if start_idx < 0 || n < start_idx || n > 256 { ret 0 }
+    let bpos = st_get(st, 15)
+    let cbuf = st_get(st, 12)
+    let i = start_idx
+    while i < n
+        inv i >= start_idx && i <= n && n <= 256
+        dec n - i
+    {
+        let p = mem.load_i64(bpos, i * 8)
+        if p >= 0 && p < 262090 {
+            patch_u32(cbuf, p, target - (p + 4))
+        }
+        i = i + 1
     }
-    i = i + 1
-  }
-  st_set(st, 16, start_idx)
-  ret 0
+    st_set(st, 16, start_idx)
+    ret 0
 }
 
 // ============================================================================
@@ -640,92 +640,92 @@ fn patch_brks(st: i64, start_idx: i64, target: i64) -> i64
 // ============================================================================
 
 fn emit_mov_rax_imm(st: i64, v: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  if v == 0 {
-    emit_u8(st, 0x31)
-    emit_u8(st, 0xc0)
-    ret 0
-  }
-  if v > 0 && v <= 2147483647 {
+    if v == 0 {
+        emit_u8(st, 0x31)
+        emit_u8(st, 0xc0)
+        ret 0
+    }
+    if v > 0 && v <= 2147483647 {
+        emit_u8(st, 0xb8)
+        emit_u32(st, v)
+        ret 0
+    }
+    emit_u8(st, 0x48)
     emit_u8(st, 0xb8)
-    emit_u32(st, v)
+    emit_u32(st, v & 0xffffffff)
+    emit_u32(st, (v >> 32) & 0xffffffff)
     ret 0
-  }
-  emit_u8(st, 0x48)
-  emit_u8(st, 0xb8)
-  emit_u32(st, v & 0xffffffff)
-  emit_u32(st, (v >> 32) & 0xffffffff)
-  ret 0
 }
 
 fn emit_load_local(st: i64, slot: i64) -> i64
-  req slot >= 1 && slot <= 32
-  eff { raw_mem }
+    req slot >= 1 && slot <= 32
+    eff { raw_mem }
 {
-  emit_u8(st, 0x48)
-  emit_u8(st, 0x8b)
-  emit_u8(st, 0x85)
-  emit_u32(st, 0 - (slot * 8))
-  ret 0
+    emit_u8(st, 0x48)
+    emit_u8(st, 0x8b)
+    emit_u8(st, 0x85)
+    emit_u32(st, 0 - (slot * 8))
+    ret 0
 }
 
 fn emit_store_local(st: i64, slot: i64) -> i64
-  req slot >= 1 && slot <= 32
-  eff { raw_mem }
+    req slot >= 1 && slot <= 32
+    eff { raw_mem }
 {
-  emit_u8(st, 0x48)
-  emit_u8(st, 0x89)
-  emit_u8(st, 0x85)
-  emit_u32(st, 0 - (slot * 8))
-  ret 0
+    emit_u8(st, 0x48)
+    emit_u8(st, 0x89)
+    emit_u8(st, 0x85)
+    emit_u32(st, 0 - (slot * 8))
+    ret 0
 }
 
 fn emit_store_param_reg(st: i64, idx: i64, slot: i64) -> i64
-  req idx >= 0 && idx < 6 && slot >= 1 && slot <= 32
-  eff { raw_mem }
+    req idx >= 0 && idx < 6 && slot >= 1 && slot <= 32
+    eff { raw_mem }
 {
-  let disp = 0 - (slot * 8)
-  if idx == 0 {
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0xbd)
-  } else if idx == 1 {
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0xb5)
-  } else if idx == 2 {
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0x95)
-  } else if idx == 3 {
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0x8d)
-  } else if idx == 4 {
-    emit_u8(st, 0x4c)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0x85)
-  } else {
-    emit_u8(st, 0x4c)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0x8d)
-  }
-  emit_u32(st, disp)
-  ret 0
+    let disp = 0 - (slot * 8)
+    if idx == 0 {
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0xbd)
+    } else if idx == 1 {
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0xb5)
+    } else if idx == 2 {
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0x95)
+    } else if idx == 3 {
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0x8d)
+    } else if idx == 4 {
+        emit_u8(st, 0x4c)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0x85)
+    } else {
+        emit_u8(st, 0x4c)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0x8d)
+    }
+    emit_u32(st, disp)
+    ret 0
 }
 
 fn emit_pop_arg_reg(st: i64, idx: i64) -> i64
-  req idx >= 0 && idx < 6
-  eff { raw_mem }
+    req idx >= 0 && idx < 6
+    eff { raw_mem }
 {
-  if idx == 0 { emit_u8(st, 0x5f) }
-  else if idx == 1 { emit_u8(st, 0x5e) }
-  else if idx == 2 { emit_u8(st, 0x5a) }
-  else if idx == 3 { emit_u8(st, 0x59) }
-  else if idx == 4 { emit_u8(st, 0x41) emit_u8(st, 0x58) }
-  else { emit_u8(st, 0x41) emit_u8(st, 0x59) }
-  ret 0
+    if idx == 0 { emit_u8(st, 0x5f) }
+    else if idx == 1 { emit_u8(st, 0x5e) }
+    else if idx == 2 { emit_u8(st, 0x5a) }
+    else if idx == 3 { emit_u8(st, 0x59) }
+    else if idx == 4 { emit_u8(st, 0x41) emit_u8(st, 0x58) }
+    else { emit_u8(st, 0x41) emit_u8(st, 0x59) }
+    ret 0
 }
 
 // ============================================================================
@@ -733,587 +733,587 @@ fn emit_pop_arg_reg(st: i64, idx: i64) -> i64
 // ============================================================================
 
 fn parse_intrinsic(st: i64, mod_h: i64, fn_h: i64, depth: i64) -> i64
-  req depth >= 0 && depth < 64
-  dec (64 - depth) * 12
-  eff { raw_mem }
+    req depth >= 0 && depth < 64
+    dec (64 - depth) * 12
+    eff { raw_mem }
 {
-  if peek_kind(st) == 32 { advance(st) }
-  if mod_h == hash_mem() {
-    if fn_h == hash_alloc() {
-      parse_or(st, depth + 1)
-      if peek_kind(st) == 33 { advance(st) }
-      // mmap(NULL, rax, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=0x22, -1, 0)
-      emit_u8(st, 0x48)
-      emit_u8(st, 0x89)
-      emit_u8(st, 0xc6) // mov rsi, rax
-      emit_u8(st, 0x31)
-      emit_u8(st, 0xff) // xor edi, edi
-      emit_u8(st, 0xba)
-      emit_u32(st, 3)   // mov edx, 3
-      emit_u8(st, 0x41)
-      emit_u8(st, 0xba)
-      emit_u32(st, 34)  // mov r10d, 34
-      emit_u8(st, 0x49)
-      emit_u8(st, 0xc7)
-      emit_u8(st, 0xc0)
-      emit_u32(st, -1)  // mov r8, -1
-      emit_u8(st, 0x45)
-      emit_u8(st, 0x31)
-      emit_u8(st, 0xc9) // xor r9d, r9d
-      emit_u8(st, 0xb8)
-      emit_u32(st, 9)   // mov eax, 9 (SYS_mmap)
-      emit_u8(st, 0x0f)
-      emit_u8(st, 0x05) // syscall
-      ret 0
+    if peek_kind(st) == 32 { advance(st) }
+    if mod_h == hash_mem() {
+        if fn_h == hash_alloc() {
+            parse_or(st, depth + 1)
+            if peek_kind(st) == 33 { advance(st) }
+            // mmap(NULL, rax, PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=0x22, -1, 0)
+            emit_u8(st, 0x48)
+            emit_u8(st, 0x89)
+            emit_u8(st, 0xc6) // mov rsi, rax
+            emit_u8(st, 0x31)
+            emit_u8(st, 0xff) // xor edi, edi
+            emit_u8(st, 0xba)
+            emit_u32(st, 3) // mov edx, 3
+            emit_u8(st, 0x41)
+            emit_u8(st, 0xba)
+            emit_u32(st, 34) // mov r10d, 34
+            emit_u8(st, 0x49)
+            emit_u8(st, 0xc7)
+            emit_u8(st, 0xc0)
+            emit_u32(st, -1) // mov r8, -1
+            emit_u8(st, 0x45)
+            emit_u8(st, 0x31)
+            emit_u8(st, 0xc9) // xor r9d, r9d
+            emit_u8(st, 0xb8)
+            emit_u32(st, 9) // mov eax, 9 (SYS_mmap)
+            emit_u8(st, 0x0f)
+            emit_u8(st, 0x05) // syscall
+            ret 0
+        }
+        if fn_h == hash_load_u8() {
+            parse_or(st, depth + 1)
+            emit_u8(st, 0x50) // push base
+            if peek_kind(st) == 36 { advance(st) }
+            parse_or(st, depth + 1)
+            if peek_kind(st) == 33 { advance(st) }
+            emit_u8(st, 0x59) // pop rcx
+            emit_u8(st, 0x48)
+            emit_u8(st, 0x0f)
+            emit_u8(st, 0xb6)
+            emit_u8(st, 0x04)
+            emit_u8(st, 0x01) // movzx rax, byte ptr [rcx + rax]
+            ret 0
+        }
+        if fn_h == hash_store_u8() {
+            parse_or(st, depth + 1)
+            emit_u8(st, 0x50) // push base
+            if peek_kind(st) == 36 { advance(st) }
+            parse_or(st, depth + 1)
+            emit_u8(st, 0x50) // push off
+            if peek_kind(st) == 36 { advance(st) }
+            parse_or(st, depth + 1)
+            if peek_kind(st) == 33 { advance(st) }
+            emit_u8(st, 0x59) // pop rcx (off)
+            emit_u8(st, 0x5a) // pop rdx (base)
+            emit_u8(st, 0x88)
+            emit_u8(st, 0x04)
+            emit_u8(st, 0x0a) // mov byte ptr [rdx + rcx], al
+            ret 0
+        }
+        if fn_h == hash_load_i64() {
+            parse_or(st, depth + 1)
+            emit_u8(st, 0x50) // push base
+            if peek_kind(st) == 36 { advance(st) }
+            parse_or(st, depth + 1)
+            if peek_kind(st) == 33 { advance(st) }
+            emit_u8(st, 0x59) // pop rcx
+            emit_u8(st, 0x48)
+            emit_u8(st, 0x8b)
+            emit_u8(st, 0x04)
+            emit_u8(st, 0x01) // mov rax, qword ptr [rcx + rax]
+            ret 0
+        }
+        if fn_h == hash_store_i64() {
+            parse_or(st, depth + 1)
+            emit_u8(st, 0x50) // push base
+            if peek_kind(st) == 36 { advance(st) }
+            parse_or(st, depth + 1)
+            emit_u8(st, 0x50) // push off
+            if peek_kind(st) == 36 { advance(st) }
+            parse_or(st, depth + 1)
+            if peek_kind(st) == 33 { advance(st) }
+            emit_u8(st, 0x59) // pop rcx (off)
+            emit_u8(st, 0x5a) // pop rdx (base)
+            emit_u8(st, 0x48)
+            emit_u8(st, 0x89)
+            emit_u8(st, 0x04)
+            emit_u8(st, 0x0a) // mov qword ptr [rdx + rcx], rax
+            ret 0
+        }
     }
-    if fn_h == hash_load_u8() {
-      parse_or(st, depth + 1)
-      emit_u8(st, 0x50) // push base
-      if peek_kind(st) == 36 { advance(st) }
-      parse_or(st, depth + 1)
-      if peek_kind(st) == 33 { advance(st) }
-      emit_u8(st, 0x59) // pop rcx
-      emit_u8(st, 0x48)
-      emit_u8(st, 0x0f)
-      emit_u8(st, 0xb6)
-      emit_u8(st, 0x04)
-      emit_u8(st, 0x01) // movzx rax, byte ptr [rcx + rax]
-      ret 0
+    if mod_h == hash_os() {
+        if fn_h == hash_argc() {
+            if peek_kind(st) == 33 { advance(st) }
+            emit_u8(st, 0x49)
+            emit_u8(st, 0x8b)
+            emit_u8(st, 0x07) // mov rax, [r15]
+            ret 0
+        }
+        if fn_h == hash_argv() {
+            parse_or(st, depth + 1)
+            if peek_kind(st) == 33 { advance(st) }
+            emit_u8(st, 0x49)
+            emit_u8(st, 0x8b)
+            emit_u8(st, 0x44)
+            emit_u8(st, 0xc7)
+            emit_u8(st, 0x08) // mov rax, [r15 + rax*8 + 8]
+            ret 0
+        }
+        if fn_h == hash_syscall6() {
+            let ac = 0
+            while ac < 7
+                inv ac >= 0 && ac <= 7
+                dec 7 - ac
+            {
+                parse_or(st, depth + 1)
+                emit_u8(st, 0x50) // push rax
+                if peek_kind(st) == 36 { advance(st) }
+                ac = ac + 1
+            }
+            if peek_kind(st) == 33 { advance(st) }
+            emit_u8(st, 0x41)
+            emit_u8(st, 0x59) // pop r9
+            emit_u8(st, 0x41)
+            emit_u8(st, 0x58) // pop r8
+            emit_u8(st, 0x41)
+            emit_u8(st, 0x5a) // pop r10
+            emit_u8(st, 0x5a) // pop rdx
+            emit_u8(st, 0x5e) // pop rsi
+            emit_u8(st, 0x5f) // pop rdi
+            emit_u8(st, 0x58) // pop rax
+            emit_u8(st, 0x0f)
+            emit_u8(st, 0x05) // syscall
+            ret 0
+        }
     }
-    if fn_h == hash_store_u8() {
-      parse_or(st, depth + 1)
-      emit_u8(st, 0x50) // push base
-      if peek_kind(st) == 36 { advance(st) }
-      parse_or(st, depth + 1)
-      emit_u8(st, 0x50) // push off
-      if peek_kind(st) == 36 { advance(st) }
-      parse_or(st, depth + 1)
-      if peek_kind(st) == 33 { advance(st) }
-      emit_u8(st, 0x59) // pop rcx (off)
-      emit_u8(st, 0x5a) // pop rdx (base)
-      emit_u8(st, 0x88)
-      emit_u8(st, 0x04)
-      emit_u8(st, 0x0a) // mov byte ptr [rdx + rcx], al
-      ret 0
-    }
-    if fn_h == hash_load_i64() {
-      parse_or(st, depth + 1)
-      emit_u8(st, 0x50) // push base
-      if peek_kind(st) == 36 { advance(st) }
-      parse_or(st, depth + 1)
-      if peek_kind(st) == 33 { advance(st) }
-      emit_u8(st, 0x59) // pop rcx
-      emit_u8(st, 0x48)
-      emit_u8(st, 0x8b)
-      emit_u8(st, 0x04)
-      emit_u8(st, 0x01) // mov rax, qword ptr [rcx + rax]
-      ret 0
-    }
-    if fn_h == hash_store_i64() {
-      parse_or(st, depth + 1)
-      emit_u8(st, 0x50) // push base
-      if peek_kind(st) == 36 { advance(st) }
-      parse_or(st, depth + 1)
-      emit_u8(st, 0x50) // push off
-      if peek_kind(st) == 36 { advance(st) }
-      parse_or(st, depth + 1)
-      if peek_kind(st) == 33 { advance(st) }
-      emit_u8(st, 0x59) // pop rcx (off)
-      emit_u8(st, 0x5a) // pop rdx (base)
-      emit_u8(st, 0x48)
-      emit_u8(st, 0x89)
-      emit_u8(st, 0x04)
-      emit_u8(st, 0x0a) // mov qword ptr [rdx + rcx], rax
-      ret 0
-    }
-  }
-  if mod_h == hash_os() {
-    if fn_h == hash_argc() {
-      if peek_kind(st) == 33 { advance(st) }
-      emit_u8(st, 0x49)
-      emit_u8(st, 0x8b)
-      emit_u8(st, 0x07) // mov rax, [r15]
-      ret 0
-    }
-    if fn_h == hash_argv() {
-      parse_or(st, depth + 1)
-      if peek_kind(st) == 33 { advance(st) }
-      emit_u8(st, 0x49)
-      emit_u8(st, 0x8b)
-      emit_u8(st, 0x44)
-      emit_u8(st, 0xc7)
-      emit_u8(st, 0x08) // mov rax, [r15 + rax*8 + 8]
-      ret 0
-    }
-    if fn_h == hash_syscall6() {
-      let ac = 0
-      while ac < 7
-        inv ac >= 0 && ac <= 7
-        dec 7 - ac
-      {
-        parse_or(st, depth + 1)
-        emit_u8(st, 0x50) // push rax
-        if peek_kind(st) == 36 { advance(st) }
-        ac = ac + 1
-      }
-      if peek_kind(st) == 33 { advance(st) }
-      emit_u8(st, 0x41)
-      emit_u8(st, 0x59) // pop r9
-      emit_u8(st, 0x41)
-      emit_u8(st, 0x58) // pop r8
-      emit_u8(st, 0x41)
-      emit_u8(st, 0x5a) // pop r10
-      emit_u8(st, 0x5a) // pop rdx
-      emit_u8(st, 0x5e) // pop rsi
-      emit_u8(st, 0x5f) // pop rdi
-      emit_u8(st, 0x58) // pop rax
-      emit_u8(st, 0x0f)
-      emit_u8(st, 0x05) // syscall
-      ret 0
-    }
-  }
-  st_set(st, 14, 3)
-  ret 0
+    st_set(st, 14, 3)
+    ret 0
 }
 
 fn parse_atom(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 64
-  dec (64 - depth) * 12 + 1
-  eff { raw_mem }
+    req depth >= 0 && depth <= 64
+    dec (64 - depth) * 12 + 1
+    eff { raw_mem }
 {
-  let k = peek_kind(st)
-  if k == 11 {
-    let v = peek_val(st)
-    advance(st)
-    emit_mov_rax_imm(st, v)
-    ret 0
-  }
-  if k == 10 {
-    let h = peek_val(st)
-    advance(st)
-    // Module intrinsic: `mem.*(...)` or `os.*(...)`
-    if peek_kind(st) == 39 && depth < 64 {
-      advance(st)
-      let fn_h = peek_val(st)
-      advance(st)
-      ret parse_intrinsic(st, h, fn_h, depth)
+    let k = peek_kind(st)
+    if k == 11 {
+        let v = peek_val(st)
+        advance(st)
+        emit_mov_rax_imm(st, v)
+        ret 0
     }
-    // Function call or wrapping_* builtin
-    if peek_kind(st) == 32 && depth < 64 {
-      if h == hash_wrapping_add() || h == hash_wrapping_sub() || h == hash_wrapping_mul() {
+    if k == 10 {
+        let h = peek_val(st)
+        advance(st)
+        // Module intrinsic: `mem.*(...)` or `os.*(...)`
+        if peek_kind(st) == 39 && depth < 64 {
+            advance(st)
+            let fn_h = peek_val(st)
+            advance(st)
+            ret parse_intrinsic(st, h, fn_h, depth)
+        }
+        // Function call or wrapping_* builtin
+        if peek_kind(st) == 32 && depth < 64 {
+            if h == hash_wrapping_add() || h == hash_wrapping_sub() || h == hash_wrapping_mul() {
+                advance(st)
+                parse_or(st, depth + 1)
+                emit_u8(st, 0x50)
+                if peek_kind(st) == 36 { advance(st) }
+                parse_or(st, depth + 1)
+                if peek_kind(st) == 33 { advance(st) }
+                emit_u8(st, 0x48)
+                emit_u8(st, 0x89)
+                emit_u8(st, 0xc1) // mov rcx, rax
+                emit_u8(st, 0x58) // pop rax
+                if h == hash_wrapping_add() {
+                    emit_u8(st, 0x48)
+                    emit_u8(st, 0x01)
+                    emit_u8(st, 0xc8) // add rax, rcx
+                } else if h == hash_wrapping_sub() {
+                    emit_u8(st, 0x48)
+                    emit_u8(st, 0x29)
+                    emit_u8(st, 0xc8) // sub rax, rcx
+                } else {
+                    emit_u8(st, 0x48)
+                    emit_u8(st, 0x0f)
+                    emit_u8(st, 0xaf)
+                    emit_u8(st, 0xc1) // imul rax, rcx
+                }
+                ret 0
+            }
+            advance(st)
+            let argc = 0
+            if peek_kind(st) != 33 {
+                while argc < 6
+                    inv argc >= 0 && argc <= 6
+                    dec 6 - argc
+                {
+                    parse_or(st, depth + 1)
+                    emit_u8(st, 0x50) // push rax
+                    argc = argc + 1
+                    if peek_kind(st) == 36 {
+                        advance(st)
+                    } else {
+                        break
+                    }
+                }
+            }
+            if peek_kind(st) == 33 { advance(st) }
+            if argc > 0 && argc <= 6 {
+                let pi = argc - 1
+                while pi >= 0
+                    inv pi >= -1 && pi < 6
+                    dec pi + 1
+                {
+                    emit_pop_arg_reg(st, pi)
+                    pi = pi - 1
+                }
+            }
+            emit_u8(st, 0xe8) // call rel32
+            let cpos = emit_u32(st, 0)
+            record_call_patch(st, cpos, h)
+            ret 0
+        }
+        let slot = lookup_or_add_local(st, h)
+        if slot >= 1 && slot <= 32 { emit_load_local(st, slot) }
+        ret 0
+    }
+    if k == 32 && depth < 64 {
         advance(st)
         parse_or(st, depth + 1)
-        emit_u8(st, 0x50)
-        if peek_kind(st) == 36 { advance(st) }
-        parse_or(st, depth + 1)
-        if peek_kind(st) == 33 { advance(st) }
+        if peek_kind(st) == 33 { advance(st) } else { st_set(st, 14, 2) }
+        ret 0
+    }
+    st_set(st, 14, 2)
+    ret 0
+}
+
+fn parse_unary(st: i64, depth: i64) -> i64
+    req depth >= 0 && depth <= 64
+    dec (64 - depth) * 12 + 2
+    eff { raw_mem }
+{
+    let k = peek_kind(st)
+    if k == 13 && depth < 64 {
+        advance(st)
+        parse_unary(st, depth + 1)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0xf7)
+        emit_u8(st, 0xd8) // neg rax
+        ret 0
+    }
+    if k == 31 && depth < 64 {
+        advance(st)
+        parse_unary(st, depth + 1)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x85)
+        emit_u8(st, 0xc0) // test rax, rax
+        emit_u8(st, 0x0f)
+        emit_u8(st, 0x94)
+        emit_u8(st, 0xc0) // sete al
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x0f)
+        emit_u8(st, 0xb6)
+        emit_u8(st, 0xc0) // movzx rax, al
+        ret 0
+    }
+    ret parse_atom(st, depth)
+}
+
+fn parse_mul(st: i64, depth: i64) -> i64
+    req depth >= 0 && depth <= 64
+    dec (64 - depth) * 12 + 3
+    eff { raw_mem }
+{
+    parse_unary(st, depth)
+    let guard = 0
+    while guard < 64
+        inv guard >= 0 && guard <= 64
+        dec 64 - guard
+    {
+        let op = peek_kind(st)
+        if op != 14 && op != 15 && op != 16 { break }
+        advance(st)
+        if (op == 15 || op == 16) && peek_kind(st) == 11 && peek_val(st) == 0 {
+            st_set(st, 14, 1)
+            ret 1
+        }
+        emit_u8(st, 0x50) // push rax
+        parse_unary(st, depth)
         emit_u8(st, 0x48)
         emit_u8(st, 0x89)
         emit_u8(st, 0xc1) // mov rcx, rax
         emit_u8(st, 0x58) // pop rax
-        if h == hash_wrapping_add() {
-          emit_u8(st, 0x48)
-          emit_u8(st, 0x01)
-          emit_u8(st, 0xc8) // add rax, rcx
-        } else if h == hash_wrapping_sub() {
-          emit_u8(st, 0x48)
-          emit_u8(st, 0x29)
-          emit_u8(st, 0xc8) // sub rax, rcx
+        if op == 14 {
+            emit_u8(st, 0x48)
+            emit_u8(st, 0x0f)
+            emit_u8(st, 0xaf)
+            emit_u8(st, 0xc1) // imul rax, rcx
         } else {
-          emit_u8(st, 0x48)
-          emit_u8(st, 0x0f)
-          emit_u8(st, 0xaf)
-          emit_u8(st, 0xc1) // imul rax, rcx
+            emit_u8(st, 0x48)
+            emit_u8(st, 0x99) // cqo
+            emit_u8(st, 0x48)
+            emit_u8(st, 0xf7)
+            emit_u8(st, 0xf9) // idiv rcx
+            if op == 16 {
+                emit_u8(st, 0x48)
+                emit_u8(st, 0x89)
+                emit_u8(st, 0xd0) // mov rax, rdx
+            }
         }
-        ret 0
-      }
-      advance(st)
-      let argc = 0
-      if peek_kind(st) != 33 {
-        while argc < 6
-          inv argc >= 0 && argc <= 6
-          dec 6 - argc
-        {
-          parse_or(st, depth + 1)
-          emit_u8(st, 0x50) // push rax
-          argc = argc + 1
-          if peek_kind(st) == 36 {
-            advance(st)
-          } else {
-            break
-          }
-        }
-      }
-      if peek_kind(st) == 33 { advance(st) }
-      if argc > 0 && argc <= 6 {
-        let pi = argc - 1
-        while pi >= 0
-          inv pi >= -1 && pi < 6
-          dec pi + 1
-        {
-          emit_pop_arg_reg(st, pi)
-          pi = pi - 1
-        }
-      }
-      emit_u8(st, 0xe8) // call rel32
-      let cpos = emit_u32(st, 0)
-      record_call_patch(st, cpos, h)
-      ret 0
+        guard = guard + 1
     }
-    let slot = lookup_or_add_local(st, h)
-    if slot >= 1 && slot <= 32 { emit_load_local(st, slot) }
     ret 0
-  }
-  if k == 32 && depth < 64 {
-    advance(st)
-    parse_or(st, depth + 1)
-    if peek_kind(st) == 33 { advance(st) } else { st_set(st, 14, 2) }
-    ret 0
-  }
-  st_set(st, 14, 2)
-  ret 0
-}
-
-fn parse_unary(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 64
-  dec (64 - depth) * 12 + 2
-  eff { raw_mem }
-{
-  let k = peek_kind(st)
-  if k == 13 && depth < 64 {
-    advance(st)
-    parse_unary(st, depth + 1)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0xf7)
-    emit_u8(st, 0xd8) // neg rax
-    ret 0
-  }
-  if k == 31 && depth < 64 {
-    advance(st)
-    parse_unary(st, depth + 1)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x85)
-    emit_u8(st, 0xc0) // test rax, rax
-    emit_u8(st, 0x0f)
-    emit_u8(st, 0x94)
-    emit_u8(st, 0xc0) // sete al
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x0f)
-    emit_u8(st, 0xb6)
-    emit_u8(st, 0xc0) // movzx rax, al
-    ret 0
-  }
-  ret parse_atom(st, depth)
-}
-
-fn parse_mul(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 64
-  dec (64 - depth) * 12 + 3
-  eff { raw_mem }
-{
-  parse_unary(st, depth)
-  let guard = 0
-  while guard < 64
-    inv guard >= 0 && guard <= 64
-    dec 64 - guard
-  {
-    let op = peek_kind(st)
-    if op != 14 && op != 15 && op != 16 { break }
-    advance(st)
-    if (op == 15 || op == 16) && peek_kind(st) == 11 && peek_val(st) == 0 {
-      st_set(st, 14, 1)
-      ret 1
-    }
-    emit_u8(st, 0x50) // push rax
-    parse_unary(st, depth)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0xc1) // mov rcx, rax
-    emit_u8(st, 0x58) // pop rax
-    if op == 14 {
-      emit_u8(st, 0x48)
-      emit_u8(st, 0x0f)
-      emit_u8(st, 0xaf)
-      emit_u8(st, 0xc1) // imul rax, rcx
-    } else {
-      emit_u8(st, 0x48)
-      emit_u8(st, 0x99) // cqo
-      emit_u8(st, 0x48)
-      emit_u8(st, 0xf7)
-      emit_u8(st, 0xf9) // idiv rcx
-      if op == 16 {
-        emit_u8(st, 0x48)
-        emit_u8(st, 0x89)
-        emit_u8(st, 0xd0) // mov rax, rdx
-      }
-    }
-    guard = guard + 1
-  }
-  ret 0
 }
 
 fn parse_add(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 64
-  dec (64 - depth) * 12 + 4
-  eff { raw_mem }
+    req depth >= 0 && depth <= 64
+    dec (64 - depth) * 12 + 4
+    eff { raw_mem }
 {
-  parse_mul(st, depth)
-  let guard = 0
-  while guard < 64
-    inv guard >= 0 && guard <= 64
-    dec 64 - guard
-  {
-    let op = peek_kind(st)
-    if op != 12 && op != 13 { break }
-    advance(st)
-    emit_u8(st, 0x50) // push rax
     parse_mul(st, depth)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0xc1) // mov rcx, rax
-    emit_u8(st, 0x58) // pop rax
-    if op == 12 {
-      emit_u8(st, 0x48)
-      emit_u8(st, 0x01)
-      emit_u8(st, 0xc8) // add rax, rcx
-    } else {
-      emit_u8(st, 0x48)
-      emit_u8(st, 0x29)
-      emit_u8(st, 0xc8) // sub rax, rcx
+    let guard = 0
+    while guard < 64
+        inv guard >= 0 && guard <= 64
+        dec 64 - guard
+    {
+        let op = peek_kind(st)
+        if op != 12 && op != 13 { break }
+        advance(st)
+        emit_u8(st, 0x50) // push rax
+        parse_mul(st, depth)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0xc1) // mov rcx, rax
+        emit_u8(st, 0x58) // pop rax
+        if op == 12 {
+            emit_u8(st, 0x48)
+            emit_u8(st, 0x01)
+            emit_u8(st, 0xc8) // add rax, rcx
+        } else {
+            emit_u8(st, 0x48)
+            emit_u8(st, 0x29)
+            emit_u8(st, 0xc8) // sub rax, rcx
+        }
+        guard = guard + 1
     }
-    guard = guard + 1
-  }
-  ret 0
+    ret 0
 }
 
 fn parse_shift(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 64
-  dec (64 - depth) * 12 + 5
-  eff { raw_mem }
+    req depth >= 0 && depth <= 64
+    dec (64 - depth) * 12 + 5
+    eff { raw_mem }
 {
-  parse_add(st, depth)
-  let guard = 0
-  while guard < 64
-    inv guard >= 0 && guard <= 64
-    dec 64 - guard
-  {
-    let op = peek_kind(st)
-    if op != 29 && op != 30 { break }
-    advance(st)
-    emit_u8(st, 0x50)
     parse_add(st, depth)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0xc1) // mov rcx, rax
-    emit_u8(st, 0x58) // pop rax
-    emit_u8(st, 0x48)
-    emit_u8(st, 0xd3)
-    if op == 29 { emit_u8(st, 0xe0) } // shl rax, cl
-    else { emit_u8(st, 0xf8) }        // sar rax, cl
-    guard = guard + 1
-  }
-  ret 0
+    let guard = 0
+    while guard < 64
+        inv guard >= 0 && guard <= 64
+        dec 64 - guard
+    {
+        let op = peek_kind(st)
+        if op != 29 && op != 30 { break }
+        advance(st)
+        emit_u8(st, 0x50)
+        parse_add(st, depth)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0xc1) // mov rcx, rax
+        emit_u8(st, 0x58) // pop rax
+        emit_u8(st, 0x48)
+        emit_u8(st, 0xd3)
+        if op == 29 { emit_u8(st, 0xe0) } // shl rax, cl
+        else { emit_u8(st, 0xf8) } // sar rax, cl
+        guard = guard + 1
+    }
+    ret 0
 }
 
 fn parse_bitand(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 64
-  dec (64 - depth) * 12 + 6
-  eff { raw_mem }
+    req depth >= 0 && depth <= 64
+    dec (64 - depth) * 12 + 6
+    eff { raw_mem }
 {
-  parse_shift(st, depth)
-  let guard = 0
-  while guard < 64
-    inv guard >= 0 && guard <= 64
-    dec 64 - guard
-  {
-    if peek_kind(st) != 26 { break }
-    advance(st)
-    emit_u8(st, 0x50)
     parse_shift(st, depth)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0xc1)
-    emit_u8(st, 0x58)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x21)
-    emit_u8(st, 0xc8) // and rax, rcx
-    guard = guard + 1
-  }
-  ret 0
+    let guard = 0
+    while guard < 64
+        inv guard >= 0 && guard <= 64
+        dec 64 - guard
+    {
+        if peek_kind(st) != 26 { break }
+        advance(st)
+        emit_u8(st, 0x50)
+        parse_shift(st, depth)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0xc1)
+        emit_u8(st, 0x58)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x21)
+        emit_u8(st, 0xc8) // and rax, rcx
+        guard = guard + 1
+    }
+    ret 0
 }
 
 fn parse_bitxor(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 64
-  dec (64 - depth) * 12 + 7
-  eff { raw_mem }
+    req depth >= 0 && depth <= 64
+    dec (64 - depth) * 12 + 7
+    eff { raw_mem }
 {
-  parse_bitand(st, depth)
-  let guard = 0
-  while guard < 64
-    inv guard >= 0 && guard <= 64
-    dec 64 - guard
-  {
-    if peek_kind(st) != 28 { break }
-    advance(st)
-    emit_u8(st, 0x50)
     parse_bitand(st, depth)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0xc1)
-    emit_u8(st, 0x58)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x31)
-    emit_u8(st, 0xc8) // xor rax, rcx
-    guard = guard + 1
-  }
-  ret 0
+    let guard = 0
+    while guard < 64
+        inv guard >= 0 && guard <= 64
+        dec 64 - guard
+    {
+        if peek_kind(st) != 28 { break }
+        advance(st)
+        emit_u8(st, 0x50)
+        parse_bitand(st, depth)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0xc1)
+        emit_u8(st, 0x58)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x31)
+        emit_u8(st, 0xc8) // xor rax, rcx
+        guard = guard + 1
+    }
+    ret 0
 }
 
 fn parse_bitor(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 64
-  dec (64 - depth) * 12 + 8
-  eff { raw_mem }
+    req depth >= 0 && depth <= 64
+    dec (64 - depth) * 12 + 8
+    eff { raw_mem }
 {
-  parse_bitxor(st, depth)
-  let guard = 0
-  while guard < 64
-    inv guard >= 0 && guard <= 64
-    dec 64 - guard
-  {
-    if peek_kind(st) != 27 { break }
-    advance(st)
-    emit_u8(st, 0x50)
     parse_bitxor(st, depth)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0xc1)
-    emit_u8(st, 0x58)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x09)
-    emit_u8(st, 0xc8) // or rax, rcx
-    guard = guard + 1
-  }
-  ret 0
+    let guard = 0
+    while guard < 64
+        inv guard >= 0 && guard <= 64
+        dec 64 - guard
+    {
+        if peek_kind(st) != 27 { break }
+        advance(st)
+        emit_u8(st, 0x50)
+        parse_bitxor(st, depth)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0xc1)
+        emit_u8(st, 0x58)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x09)
+        emit_u8(st, 0xc8) // or rax, rcx
+        guard = guard + 1
+    }
+    ret 0
 }
 
 fn parse_cmp(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 64
-  dec (64 - depth) * 12 + 9
-  eff { raw_mem }
+    req depth >= 0 && depth <= 64
+    dec (64 - depth) * 12 + 9
+    eff { raw_mem }
 {
-  parse_bitor(st, depth)
-  let op = peek_kind(st)
-  if op >= 18 && op <= 23 {
-    advance(st)
-    emit_u8(st, 0x50)
     parse_bitor(st, depth)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x89)
-    emit_u8(st, 0xc1) // mov rcx, rax
-    emit_u8(st, 0x58) // pop rax
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x39)
-    emit_u8(st, 0xc8) // cmp rax, rcx
-    emit_u8(st, 0x0f)
-    if op == 18 { emit_u8(st, 0x94) }      // sete
-    else if op == 19 { emit_u8(st, 0x95) } // setne
-    else if op == 20 { emit_u8(st, 0x9c) } // setl
-    else if op == 21 { emit_u8(st, 0x9e) } // setle
-    else if op == 22 { emit_u8(st, 0x9f) } // setg
-    else { emit_u8(st, 0x9d) }             // setge
-    emit_u8(st, 0xc0)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x0f)
-    emit_u8(st, 0xb6)
-    emit_u8(st, 0xc0) // movzx rax, al
-  }
-  ret 0
+    let op = peek_kind(st)
+    if op >= 18 && op <= 23 {
+        advance(st)
+        emit_u8(st, 0x50)
+        parse_bitor(st, depth)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x89)
+        emit_u8(st, 0xc1) // mov rcx, rax
+        emit_u8(st, 0x58) // pop rax
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x39)
+        emit_u8(st, 0xc8) // cmp rax, rcx
+        emit_u8(st, 0x0f)
+        if op == 18 { emit_u8(st, 0x94) } // sete
+        else if op == 19 { emit_u8(st, 0x95) } // setne
+        else if op == 20 { emit_u8(st, 0x9c) } // setl
+        else if op == 21 { emit_u8(st, 0x9e) } // setle
+        else if op == 22 { emit_u8(st, 0x9f) } // setg
+        else { emit_u8(st, 0x9d) } // setge
+        emit_u8(st, 0xc0)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x0f)
+        emit_u8(st, 0xb6)
+        emit_u8(st, 0xc0) // movzx rax, al
+    }
+    ret 0
 }
 
 fn parse_and(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 64
-  dec (64 - depth) * 12 + 10
-  eff { raw_mem }
+    req depth >= 0 && depth <= 64
+    dec (64 - depth) * 12 + 10
+    eff { raw_mem }
 {
-  parse_cmp(st, depth)
-  let guard = 0
-  while guard < 64
-    inv guard >= 0 && guard <= 64
-    dec 64 - guard
-  {
-    if peek_kind(st) != 24 { break }
-    advance(st)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x85)
-    emit_u8(st, 0xc0) // test rax, rax
-    emit_u8(st, 0x0f)
-    emit_u8(st, 0x84) // jz short_false
-    let jz_pos = emit_u32(st, 0)
     parse_cmp(st, depth)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x85)
-    emit_u8(st, 0xc0)
-    emit_u8(st, 0x0f)
-    emit_u8(st, 0x95)
-    emit_u8(st, 0xc0) // setne al
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x0f)
-    emit_u8(st, 0xb6)
-    emit_u8(st, 0xc0) // movzx rax, al
-    let end_pos = st_get(st, 13)
-    if jz_pos < 262090 && end_pos >= jz_pos + 4 && end_pos <= 262100 {
-      patch_u32(st_get(st, 12), jz_pos, end_pos - (jz_pos + 4))
+    let guard = 0
+    while guard < 64
+        inv guard >= 0 && guard <= 64
+        dec 64 - guard
+    {
+        if peek_kind(st) != 24 { break }
+        advance(st)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x85)
+        emit_u8(st, 0xc0) // test rax, rax
+        emit_u8(st, 0x0f)
+        emit_u8(st, 0x84) // jz short_false
+        let jz_pos = emit_u32(st, 0)
+        parse_cmp(st, depth)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x85)
+        emit_u8(st, 0xc0)
+        emit_u8(st, 0x0f)
+        emit_u8(st, 0x95)
+        emit_u8(st, 0xc0) // setne al
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x0f)
+        emit_u8(st, 0xb6)
+        emit_u8(st, 0xc0) // movzx rax, al
+        let end_pos = st_get(st, 13)
+        if jz_pos < 262090 && end_pos >= jz_pos + 4 && end_pos <= 262100 {
+            patch_u32(st_get(st, 12), jz_pos, end_pos - (jz_pos + 4))
+        }
+        guard = guard + 1
     }
-    guard = guard + 1
-  }
-  ret 0
+    ret 0
 }
 
 fn parse_or(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 64
-  dec (64 - depth) * 12 + 11
-  eff { raw_mem }
+    req depth >= 0 && depth <= 64
+    dec (64 - depth) * 12 + 11
+    eff { raw_mem }
 {
-  parse_and(st, depth)
-  let guard = 0
-  while guard < 64
-    inv guard >= 0 && guard <= 64
-    dec 64 - guard
-  {
-    if peek_kind(st) != 25 { break }
-    advance(st)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x85)
-    emit_u8(st, 0xc0) // test rax, rax
-    emit_u8(st, 0x0f)
-    emit_u8(st, 0x85) // jnz short_true
-    let jnz_pos = emit_u32(st, 0)
     parse_and(st, depth)
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x85)
-    emit_u8(st, 0xc0)
-    emit_u8(st, 0x0f)
-    emit_u8(st, 0x95)
-    emit_u8(st, 0xc0) // setne al
-    emit_u8(st, 0x48)
-    emit_u8(st, 0x0f)
-    emit_u8(st, 0xb6)
-    emit_u8(st, 0xc0) // movzx rax, al
-    emit_u8(st, 0xe9) // jmp end_pos
-    let jmp_pos = emit_u32(st, 0)
-    let true_pos = st_get(st, 13)
-    if jnz_pos < 262090 && true_pos >= jnz_pos + 4 && true_pos <= 262100 {
-      patch_u32(st_get(st, 12), jnz_pos, true_pos - (jnz_pos + 4))
+    let guard = 0
+    while guard < 64
+        inv guard >= 0 && guard <= 64
+        dec 64 - guard
+    {
+        if peek_kind(st) != 25 { break }
+        advance(st)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x85)
+        emit_u8(st, 0xc0) // test rax, rax
+        emit_u8(st, 0x0f)
+        emit_u8(st, 0x85) // jnz short_true
+        let jnz_pos = emit_u32(st, 0)
+        parse_and(st, depth)
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x85)
+        emit_u8(st, 0xc0)
+        emit_u8(st, 0x0f)
+        emit_u8(st, 0x95)
+        emit_u8(st, 0xc0) // setne al
+        emit_u8(st, 0x48)
+        emit_u8(st, 0x0f)
+        emit_u8(st, 0xb6)
+        emit_u8(st, 0xc0) // movzx rax, al
+        emit_u8(st, 0xe9) // jmp end_pos
+        let jmp_pos = emit_u32(st, 0)
+        let true_pos = st_get(st, 13)
+        if jnz_pos < 262090 && true_pos >= jnz_pos + 4 && true_pos <= 262100 {
+            patch_u32(st_get(st, 12), jnz_pos, true_pos - (jnz_pos + 4))
+        }
+        emit_u8(st, 0xb8)
+        emit_u32(st, 1) // mov eax, 1
+        let end_pos = st_get(st, 13)
+        if jmp_pos < 262090 && end_pos >= jmp_pos + 4 && end_pos <= 262100 {
+            patch_u32(st_get(st, 12), jmp_pos, end_pos - (jmp_pos + 4))
+        }
+        guard = guard + 1
     }
-    emit_u8(st, 0xb8)
-    emit_u32(st, 1) // mov eax, 1
-    let end_pos = st_get(st, 13)
-    if jmp_pos < 262090 && end_pos >= jmp_pos + 4 && end_pos <= 262100 {
-      patch_u32(st_get(st, 12), jmp_pos, end_pos - (jmp_pos + 4))
-    }
-    guard = guard + 1
-  }
-  ret 0
+    ret 0
 }
 
 // ============================================================================
@@ -1321,222 +1321,222 @@ fn parse_or(st: i64, depth: i64) -> i64
 // ============================================================================
 
 fn parse_if(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth < 32
-  dec (32 - depth) * 2
-  eff { raw_mem }
+    req depth >= 0 && depth < 32
+    dec (32 - depth) * 2
+    eff { raw_mem }
 {
-  advance(st) // skip `if`
-  parse_or(st, 0)
-  if peek_kind(st) == 34 { advance(st) }
-  emit_u8(st, 0x48)
-  emit_u8(st, 0x85)
-  emit_u8(st, 0xc0) // test rax, rax
-  emit_u8(st, 0x0f)
-  emit_u8(st, 0x84) // jz rel32
-  let jz_patch = emit_u32(st, 0)
-  parse_block(st, depth + 1)
-  if peek_kind(st) == 35 { advance(st) }
-  if peek_kind(st) == 5 {
-    advance(st) // skip `else`
-    emit_u8(st, 0xe9) // jmp rel32
-    let jmp_patch = emit_u32(st, 0)
-    let else_target = st_get(st, 13)
-    if jz_patch < 262090 && else_target >= jz_patch + 4 && else_target <= 262100 {
-      patch_u32(st_get(st, 12), jz_patch, else_target - (jz_patch + 4))
-    }
-    if peek_kind(st) == 4 && depth + 1 < 32 {
-      parse_if(st, depth + 1)
+    advance(st) // skip `if`
+    parse_or(st, 0)
+    if peek_kind(st) == 34 { advance(st) }
+    emit_u8(st, 0x48)
+    emit_u8(st, 0x85)
+    emit_u8(st, 0xc0) // test rax, rax
+    emit_u8(st, 0x0f)
+    emit_u8(st, 0x84) // jz rel32
+    let jz_patch = emit_u32(st, 0)
+    parse_block(st, depth + 1)
+    if peek_kind(st) == 35 { advance(st) }
+    if peek_kind(st) == 5 {
+        advance(st) // skip `else`
+        emit_u8(st, 0xe9) // jmp rel32
+        let jmp_patch = emit_u32(st, 0)
+        let else_target = st_get(st, 13)
+        if jz_patch < 262090 && else_target >= jz_patch + 4 && else_target <= 262100 {
+            patch_u32(st_get(st, 12), jz_patch, else_target - (jz_patch + 4))
+        }
+        if peek_kind(st) == 4 && depth + 1 < 32 {
+            parse_if(st, depth + 1)
+        } else {
+            if peek_kind(st) == 34 { advance(st) }
+            parse_block(st, depth + 1)
+            if peek_kind(st) == 35 { advance(st) }
+        }
+        let end_target = st_get(st, 13)
+        if jmp_patch < 262090 && end_target >= jmp_patch + 4 && end_target <= 262100 {
+            patch_u32(st_get(st, 12), jmp_patch, end_target - (jmp_patch + 4))
+        }
     } else {
-      if peek_kind(st) == 34 { advance(st) }
-      parse_block(st, depth + 1)
-      if peek_kind(st) == 35 { advance(st) }
+        let after_target = st_get(st, 13)
+        if jz_patch < 262090 && after_target >= jz_patch + 4 && after_target <= 262100 {
+            patch_u32(st_get(st, 12), jz_patch, after_target - (jz_patch + 4))
+        }
     }
-    let end_target = st_get(st, 13)
-    if jmp_patch < 262090 && end_target >= jmp_patch + 4 && end_target <= 262100 {
-      patch_u32(st_get(st, 12), jmp_patch, end_target - (jmp_patch + 4))
-    }
-  } else {
-    let after_target = st_get(st, 13)
-    if jz_patch < 262090 && after_target >= jz_patch + 4 && after_target <= 262100 {
-      patch_u32(st_get(st, 12), jz_patch, after_target - (jz_patch + 4))
-    }
-  }
-  ret 0
+    ret 0
 }
 
 fn parse_block(st: i64, depth: i64) -> i64
-  req depth >= 0 && depth <= 32
-  dec (32 - depth) * 2 + 1
-  eff { raw_mem }
+    req depth >= 0 && depth <= 32
+    dec (32 - depth) * 2 + 1
+    eff { raw_mem }
 {
-  let guard = 0
-  while guard < 512
-    inv guard >= 0 && guard <= 512
-    dec 512 - guard
-  {
-    let k = peek_kind(st)
-    if k == 35 || k == 0 || st_get(st, 14) != 0 { break }
-    if k == 40 {
-      advance(st)
-    } else if k == 2 {
-      // let name [: Type] = expr
-      advance(st)
-      let name_h = peek_val(st)
-      advance(st)
-      if peek_kind(st) == 37 {
-        advance(st)
-        advance(st)
-      }
-      if peek_kind(st) == 17 { advance(st) }
-      parse_or(st, 0)
-      let slot = lookup_or_add_local(st, name_h)
-      if slot >= 1 && slot <= 32 { emit_store_local(st, slot) }
-    } else if k == 10 && peek_kind_next(st) == 17 {
-      // name = expr
-      let name_h = peek_val(st)
-      advance(st)
-      advance(st)
-      parse_or(st, 0)
-      let slot = lookup_or_add_local(st, name_h)
-      if slot >= 1 && slot <= 32 { emit_store_local(st, slot) }
-    } else if k == 3 {
-      // ret expr
-      advance(st)
-      parse_or(st, 0)
-      emit_u8(st, 0xc9) // leave
-      emit_u8(st, 0xc3) // ret
-    } else if k == 7 {
-      // break
-      advance(st)
-      emit_u8(st, 0xe9)
-      let bpos = emit_u32(st, 0)
-      push_brk(st, bpos)
-    } else if k == 4 && depth < 32 {
-      parse_if(st, depth)
-    } else if k == 6 && depth < 32 {
-      // while cond [inv ...]* [dec ...] { body }
-      advance(st)
-      let loop_start = st_get(st, 13)
-      parse_or(st, 0)
-      // Skip optional `inv ...` and `dec ...` clauses until `{`
-      let sk = 0
-      while sk < 256
-        inv sk >= 0 && sk <= 256
-        dec 256 - sk
-      {
-        let pk = peek_kind(st)
-        if pk == 34 || pk == 0 { break }
-        advance(st)
-        sk = sk + 1
-      }
-      if peek_kind(st) == 34 { advance(st) }
-      emit_u8(st, 0x48)
-      emit_u8(st, 0x85)
-      emit_u8(st, 0xc0) // test rax, rax
-      emit_u8(st, 0x0f)
-      emit_u8(st, 0x84) // jz exit
-      let exit_patch = emit_u32(st, 0)
-      let old_brk = st_get(st, 16)
-      parse_block(st, depth + 1)
-      if peek_kind(st) == 35 { advance(st) }
-      emit_u8(st, 0xe9) // jmp loop_start
-      let back_patch = emit_u32(st, 0)
-      if loop_start >= 0 && loop_start <= 262100 && back_patch < 262090 {
-        patch_u32(st_get(st, 12), back_patch, loop_start - (back_patch + 4))
-      }
-      let exit_target = st_get(st, 13)
-      if exit_patch < 262090 && exit_target >= exit_patch + 4 && exit_target <= 262100 {
-        patch_u32(st_get(st, 12), exit_patch, exit_target - (exit_patch + 4))
-      }
-      if exit_target >= 0 && exit_target <= 262100 {
-        patch_brks(st, old_brk, exit_target)
-      }
-    } else {
-      parse_or(st, 0)
+    let guard = 0
+    while guard < 512
+        inv guard >= 0 && guard <= 512
+        dec 512 - guard
+    {
+        let k = peek_kind(st)
+        if k == 35 || k == 0 || st_get(st, 14) != 0 { break }
+        if k == 40 {
+            advance(st)
+        } else if k == 2 {
+            // let name [: Type] = expr
+            advance(st)
+            let name_h = peek_val(st)
+            advance(st)
+            if peek_kind(st) == 37 {
+                advance(st)
+                advance(st)
+            }
+            if peek_kind(st) == 17 { advance(st) }
+            parse_or(st, 0)
+            let slot = lookup_or_add_local(st, name_h)
+            if slot >= 1 && slot <= 32 { emit_store_local(st, slot) }
+        } else if k == 10 && peek_kind_next(st) == 17 {
+            // name = expr
+            let name_h = peek_val(st)
+            advance(st)
+            advance(st)
+            parse_or(st, 0)
+            let slot = lookup_or_add_local(st, name_h)
+            if slot >= 1 && slot <= 32 { emit_store_local(st, slot) }
+        } else if k == 3 {
+            // ret expr
+            advance(st)
+            parse_or(st, 0)
+            emit_u8(st, 0xc9) // leave
+            emit_u8(st, 0xc3) // ret
+        } else if k == 7 {
+            // break
+            advance(st)
+            emit_u8(st, 0xe9)
+            let bpos = emit_u32(st, 0)
+            push_brk(st, bpos)
+        } else if k == 4 && depth < 32 {
+            parse_if(st, depth)
+        } else if k == 6 && depth < 32 {
+            // while cond [inv ...]* [dec ...] { body }
+            advance(st)
+            let loop_start = st_get(st, 13)
+            parse_or(st, 0)
+            // Skip optional `inv ...` and `dec ...` clauses until `{`
+            let sk = 0
+            while sk < 256
+                inv sk >= 0 && sk <= 256
+                dec 256 - sk
+            {
+                let pk = peek_kind(st)
+                if pk == 34 || pk == 0 { break }
+                advance(st)
+                sk = sk + 1
+            }
+            if peek_kind(st) == 34 { advance(st) }
+            emit_u8(st, 0x48)
+            emit_u8(st, 0x85)
+            emit_u8(st, 0xc0) // test rax, rax
+            emit_u8(st, 0x0f)
+            emit_u8(st, 0x84) // jz exit
+            let exit_patch = emit_u32(st, 0)
+            let old_brk = st_get(st, 16)
+            parse_block(st, depth + 1)
+            if peek_kind(st) == 35 { advance(st) }
+            emit_u8(st, 0xe9) // jmp loop_start
+            let back_patch = emit_u32(st, 0)
+            if loop_start >= 0 && loop_start <= 262100 && back_patch < 262090 {
+                patch_u32(st_get(st, 12), back_patch, loop_start - (back_patch + 4))
+            }
+            let exit_target = st_get(st, 13)
+            if exit_patch < 262090 && exit_target >= exit_patch + 4 && exit_target <= 262100 {
+                patch_u32(st_get(st, 12), exit_patch, exit_target - (exit_patch + 4))
+            }
+            if exit_target >= 0 && exit_target <= 262100 {
+                patch_brks(st, old_brk, exit_target)
+            }
+        } else {
+            parse_or(st, 0)
+        }
+        guard = guard + 1
     }
-    guard = guard + 1
-  }
-  ret 0
+    ret 0
 }
 
 fn parse_fn_decl(st: i64) -> i64
-  eff { raw_mem }
+    eff { raw_mem }
 {
-  advance(st) // skip `fn`
-  let fn_h = peek_val(st)
-  advance(st) // fn name
-  st_set(st, 5, 0) // reset local sym_count
-  let fn_entry = st_get(st, 13)
-  register_fn(st, fn_h, fn_entry)
+    advance(st) // skip `fn`
+    let fn_h = peek_val(st)
+    advance(st) // fn name
+    st_set(st, 5, 0) // reset local sym_count
+    let fn_entry = st_get(st, 13)
+    register_fn(st, fn_h, fn_entry)
 
-  // Prologue: push rbp; mov rbp, rsp; sub rsp, 256
-  emit_u8(st, 0x55)
-  emit_u8(st, 0x48)
-  emit_u8(st, 0x89)
-  emit_u8(st, 0xe5)
-  emit_u8(st, 0x48)
-  emit_u8(st, 0x81)
-  emit_u8(st, 0xec)
-  emit_u32(st, 256)
+    // Prologue: push rbp; mov rbp, rsp; sub rsp, 256
+    emit_u8(st, 0x55)
+    emit_u8(st, 0x48)
+    emit_u8(st, 0x89)
+    emit_u8(st, 0xe5)
+    emit_u8(st, 0x48)
+    emit_u8(st, 0x81)
+    emit_u8(st, 0xec)
+    emit_u32(st, 256)
 
-  if peek_kind(st) == 32 { advance(st) }
-  let pidx = 0
-  while pidx < 6
-    inv pidx >= 0 && pidx <= 6
-    dec 6 - pidx
-  {
-    if peek_kind(st) == 33 || peek_kind(st) == 0 { break }
-    let ph = peek_val(st)
-    advance(st)
-    let slot = lookup_or_add_local(st, ph)
-    if slot >= 1 && slot <= 32 {
-      emit_store_param_reg(st, pidx, slot)
-    }
-    if peek_kind(st) == 37 {
-      advance(st)
-      advance(st)
-    }
-    if peek_kind(st) == 36 { advance(st) }
-    pidx = pidx + 1
-  }
-  // Skip `)`, `-> Type`, `req ...`, `ens ...`, and `eff { ... }` until body `{`
-  let skip = 0
-  while skip < 256
-    inv skip >= 0 && skip <= 256
-    dec 256 - skip
-  {
-    let kk = peek_kind(st)
-    if kk == 34 || kk == 0 { break }
-    if kk == 10 && peek_val(st) == hash_eff() {
-      advance(st)
-      if peek_kind(st) == 34 {
+    if peek_kind(st) == 32 { advance(st) }
+    let pidx = 0
+    while pidx < 6
+        inv pidx >= 0 && pidx <= 6
+        dec 6 - pidx
+    {
+        if peek_kind(st) == 33 || peek_kind(st) == 0 { break }
+        let ph = peek_val(st)
         advance(st)
-        let esk = 0
-        while esk < 64
-          inv esk >= 0 && esk <= 64
-          dec 64 - esk
-        {
-          let ek = peek_kind(st)
-          if ek == 35 || ek == 0 { break }
-          advance(st)
-          esk = esk + 1
+        let slot = lookup_or_add_local(st, ph)
+        if slot >= 1 && slot <= 32 {
+            emit_store_param_reg(st, pidx, slot)
         }
-        if peek_kind(st) == 35 { advance(st) }
-      }
-    } else {
-      advance(st)
+        if peek_kind(st) == 37 {
+            advance(st)
+            advance(st)
+        }
+        if peek_kind(st) == 36 { advance(st) }
+        pidx = pidx + 1
     }
-    skip = skip + 1
-  }
-  if peek_kind(st) == 34 { advance(st) }
-  parse_block(st, 0)
-  if peek_kind(st) == 35 { advance(st) }
-  // Fallback return 0: xor eax, eax; leave; ret
-  emit_u8(st, 0x31)
-  emit_u8(st, 0xc0)
-  emit_u8(st, 0xc9)
-  emit_u8(st, 0xc3)
-  ret 0
+    // Skip `)`, `-> Type`, `req ...`, `ens ...`, and `eff { ... }` until body `{`
+    let skip = 0
+    while skip < 256
+        inv skip >= 0 && skip <= 256
+        dec 256 - skip
+    {
+        let kk = peek_kind(st)
+        if kk == 34 || kk == 0 { break }
+        if kk == 10 && peek_val(st) == hash_eff() {
+            advance(st)
+            if peek_kind(st) == 34 {
+                advance(st)
+                let esk = 0
+                while esk < 64
+                    inv esk >= 0 && esk <= 64
+                    dec 64 - esk
+                {
+                    let ek = peek_kind(st)
+                    if ek == 35 || ek == 0 { break }
+                    advance(st)
+                    esk = esk + 1
+                }
+                if peek_kind(st) == 35 { advance(st) }
+            }
+        } else {
+            advance(st)
+        }
+        skip = skip + 1
+    }
+    if peek_kind(st) == 34 { advance(st) }
+    parse_block(st, 0)
+    if peek_kind(st) == 35 { advance(st) }
+    // Fallback return 0: xor eax, eax; leave; ret
+    emit_u8(st, 0x31)
+    emit_u8(st, 0xc0)
+    emit_u8(st, 0xc9)
+    emit_u8(st, 0xc3)
+    ret 0
 }
 
 // ============================================================================
@@ -1544,82 +1544,82 @@ fn parse_fn_decl(st: i64) -> i64
 // ============================================================================
 
 fn write_pie_wx_elf64(elf_buf: i64, code_buf: i64, code_len: i64) -> i64
-  req code_len >= 0 && code_len <= 262144
-  ens ret == 176 + code_len
-  eff { raw_mem }
+    req code_len >= 0 && code_len <= 262144
+    ens ret == 176 + code_len
+    eff { raw_mem }
 {
-  let header_sz = 176
-  let total_sz = header_sz + code_len
-  mem.store_u8(elf_buf, 0, 0x7f)
-  mem.store_u8(elf_buf, 1, 'E')
-  mem.store_u8(elf_buf, 2, 'L')
-  mem.store_u8(elf_buf, 3, 'F')
-  mem.store_u8(elf_buf, 4, 2)
-  mem.store_u8(elf_buf, 5, 1)
-  mem.store_u8(elf_buf, 6, 1)
-  let z = 7
-  while z < 16
-    inv z >= 7 && z <= 16
-    dec 16 - z
-  {
-    mem.store_u8(elf_buf, z, 0)
-    z = z + 1
-  }
-  mem.store_u8(elf_buf, 16, 3)  // ET_DYN Static PIE
-  mem.store_u8(elf_buf, 17, 0)
-  mem.store_u8(elf_buf, 18, 62) // EM_X86_64
-  mem.store_u8(elf_buf, 19, 0)
-  mem.store_u8(elf_buf, 20, 1)
-  mem.store_u8(elf_buf, 21, 0)
-  mem.store_u8(elf_buf, 22, 0)
-  mem.store_u8(elf_buf, 23, 0)
-  emit_u64_to(elf_buf, 24, header_sz)
-  emit_u64_to(elf_buf, 32, 64)
-  emit_u64_to(elf_buf, 40, 0)
-  mem.store_u8(elf_buf, 48, 0)
-  mem.store_u8(elf_buf, 49, 0)
-  mem.store_u8(elf_buf, 50, 0)
-  mem.store_u8(elf_buf, 51, 0)
-  mem.store_u8(elf_buf, 52, 64)
-  mem.store_u8(elf_buf, 53, 0)
-  mem.store_u8(elf_buf, 54, 56)
-  mem.store_u8(elf_buf, 55, 0)
-  mem.store_u8(elf_buf, 56, 2)
-  mem.store_u8(elf_buf, 57, 0)
-  mem.store_u8(elf_buf, 58, 0)
-  mem.store_u8(elf_buf, 59, 0)
-  mem.store_u8(elf_buf, 60, 0)
-  mem.store_u8(elf_buf, 61, 0)
-  mem.store_u8(elf_buf, 62, 0)
-  mem.store_u8(elf_buf, 63, 0)
+    let header_sz = 176
+    let total_sz = header_sz + code_len
+    mem.store_u8(elf_buf, 0, 0x7f)
+    mem.store_u8(elf_buf, 1, 'E')
+    mem.store_u8(elf_buf, 2, 'L')
+    mem.store_u8(elf_buf, 3, 'F')
+    mem.store_u8(elf_buf, 4, 2)
+    mem.store_u8(elf_buf, 5, 1)
+    mem.store_u8(elf_buf, 6, 1)
+    let z = 7
+    while z < 16
+        inv z >= 7 && z <= 16
+        dec 16 - z
+    {
+        mem.store_u8(elf_buf, z, 0)
+        z = z + 1
+    }
+    mem.store_u8(elf_buf, 16, 3) // ET_DYN Static PIE
+    mem.store_u8(elf_buf, 17, 0)
+    mem.store_u8(elf_buf, 18, 62) // EM_X86_64
+    mem.store_u8(elf_buf, 19, 0)
+    mem.store_u8(elf_buf, 20, 1)
+    mem.store_u8(elf_buf, 21, 0)
+    mem.store_u8(elf_buf, 22, 0)
+    mem.store_u8(elf_buf, 23, 0)
+    emit_u64_to(elf_buf, 24, header_sz)
+    emit_u64_to(elf_buf, 32, 64)
+    emit_u64_to(elf_buf, 40, 0)
+    mem.store_u8(elf_buf, 48, 0)
+    mem.store_u8(elf_buf, 49, 0)
+    mem.store_u8(elf_buf, 50, 0)
+    mem.store_u8(elf_buf, 51, 0)
+    mem.store_u8(elf_buf, 52, 64)
+    mem.store_u8(elf_buf, 53, 0)
+    mem.store_u8(elf_buf, 54, 56)
+    mem.store_u8(elf_buf, 55, 0)
+    mem.store_u8(elf_buf, 56, 2)
+    mem.store_u8(elf_buf, 57, 0)
+    mem.store_u8(elf_buf, 58, 0)
+    mem.store_u8(elf_buf, 59, 0)
+    mem.store_u8(elf_buf, 60, 0)
+    mem.store_u8(elf_buf, 61, 0)
+    mem.store_u8(elf_buf, 62, 0)
+    mem.store_u8(elf_buf, 63, 0)
 
-  // PHDR 0: PT_LOAD R-X
-  emit_u64_to(elf_buf, 64, 1 | (5 << 32))
-  emit_u64_to(elf_buf, 72, 0)
-  emit_u64_to(elf_buf, 80, 0)
-  emit_u64_to(elf_buf, 88, 0)
-  emit_u64_to(elf_buf, 96, total_sz)
-  emit_u64_to(elf_buf, 104, total_sz)
-  emit_u64_to(elf_buf, 112, 4096)
+    // PHDR 0: PT_LOAD R-X
+    emit_u64_to(elf_buf, 64, 1 | (5 << 32))
+    emit_u64_to(elf_buf, 72, 0)
+    emit_u64_to(elf_buf, 80, 0)
+    emit_u64_to(elf_buf, 88, 0)
+    emit_u64_to(elf_buf, 96, total_sz)
+    emit_u64_to(elf_buf, 104, total_sz)
+    emit_u64_to(elf_buf, 112, 4096)
 
-  // PHDR 1: PT_GNU_STACK RW- (NX)
-  emit_u64_to(elf_buf, 120, 0x6474e551 | (6 << 32))
-  emit_u64_to(elf_buf, 128, 0)
-  emit_u64_to(elf_buf, 136, 0)
-  emit_u64_to(elf_buf, 144, 0)
-  emit_u64_to(elf_buf, 152, 0)
-  emit_u64_to(elf_buf, 160, 0)
-  emit_u64_to(elf_buf, 168, 16)
+    // PHDR 1: PT_GNU_STACK RW- (NX)
+    emit_u64_to(elf_buf, 120, 0x6474e551 | (6 << 32))
+    emit_u64_to(elf_buf, 128, 0)
+    emit_u64_to(elf_buf, 136, 0)
+    emit_u64_to(elf_buf, 144, 0)
+    emit_u64_to(elf_buf, 152, 0)
+    emit_u64_to(elf_buf, 160, 0)
+    emit_u64_to(elf_buf, 168, 16)
 
-  let k = 0
-  while k < code_len
-    inv k >= 0 && k <= code_len
-    dec code_len - k
-  {
-    mem.store_u8(elf_buf, header_sz + k, mem.load_u8(code_buf, k))
-    k = k + 1
-  }
-  ret total_sz
+    let k = 0
+    while k < code_len
+        inv k >= 0 && k <= code_len
+        dec code_len - k
+    {
+        mem.store_u8(elf_buf, header_sz + k, mem.load_u8(code_buf, k))
+        k = k + 1
+    }
+    ret total_sz
 }
 
 // ============================================================================
@@ -1627,115 +1627,115 @@ fn write_pie_wx_elf64(elf_buf: i64, code_buf: i64, code_len: i64) -> i64
 // ============================================================================
 
 fn main() -> i64
-  eff { os, mem, raw_mem }
+    eff { os, mem, raw_mem }
 {
-  let argc = os.argc()
-  if argc < 3 { ret 2 }
-  let in_path = os.argv(1)
-  let out_path = os.argv(2)
+    let argc = os.argc()
+    if argc < 3 { ret 2 }
+    let in_path = os.argv(1)
+    let out_path = os.argv(2)
 
-  let fd = os.syscall6(2, in_path, 0, 0, 0, 0, 0)
-  if fd < 0 { ret 1 }
-  let src = mem.alloc(131072)
-  let nread = 0
-  let rguard = 0
-  while nread < 131050 && rguard < 128
-    inv nread >= 0 && nread <= 131050 && rguard >= 0 && rguard <= 128
-    dec 128 - rguard
-  {
-    let got = os.syscall6(0, fd, wrapping_add(src, nread), 131050 - nread, 0, 0, 0)
-    if got <= 0 || got > 131050 - nread { break }
-    nread = nread + got
-    rguard = rguard + 1
-  }
-  os.syscall6(3, fd, 0, 0, 0, 0, 0)
-  if nread <= 0 || nread > 131050 { ret 1 }
-
-  let st = mem.alloc(256)
-  st_set(st, 0, mem.alloc(262144))  // tk_kind
-  st_set(st, 1, mem.alloc(262144))  // tk_val
-  st_set(st, 2, 0)                  // tk_count
-  st_set(st, 3, 0)                  // pos
-  st_set(st, 4, mem.alloc(256))     // sym_hash
-  st_set(st, 5, 0)                  // sym_count
-  st_set(st, 6, mem.alloc(2048))    // fn_hash
-  st_set(st, 7, mem.alloc(2048))    // fn_off
-  st_set(st, 8, 0)                  // fn_count
-  st_set(st, 9, mem.alloc(32768))   // call_pos
-  st_set(st, 10, mem.alloc(32768))  // call_hash
-  st_set(st, 11, 0)                 // call_count
-  st_set(st, 12, mem.alloc(262144)) // code_buf
-  st_set(st, 13, 0)                 // code_len
-  st_set(st, 14, 0)                 // err
-  st_set(st, 15, mem.alloc(2048))   // brk_pos
-  st_set(st, 16, 0)                 // brk_count
-
-  // Phase 1: Lex full source
-  tokenize_source(st, src, nread)
-
-  // Phase 2: Emit `_start`:
-  //   mov r15, rsp; and rsp, -16; call main; mov rdi, rax; mov eax, 231; syscall
-  emit_u8(st, 0x49)
-  emit_u8(st, 0x89)
-  emit_u8(st, 0xe7) // mov r15, rsp
-  emit_u8(st, 0x48)
-  emit_u8(st, 0x83)
-  emit_u8(st, 0xe4)
-  emit_u8(st, 0xf0) // and rsp, -16
-  emit_u8(st, 0xe8) // call main
-  let main_call_pos = emit_u32(st, 0)
-  record_call_patch(st, main_call_pos, hash_main())
-  emit_u8(st, 0x48)
-  emit_u8(st, 0x89)
-  emit_u8(st, 0xc7) // mov rdi, rax
-  emit_u8(st, 0xb8)
-  emit_u32(st, 231) // mov eax, 231 (SYS_exit_group)
-  emit_u8(st, 0x0f)
-  emit_u8(st, 0x05) // syscall
-
-  // Phase 3: Compile all top-level functions
-  let fn_guard = 0
-  while fn_guard < 256
-    inv fn_guard >= 0 && fn_guard <= 256
-    dec 256 - fn_guard
-  {
-    let k = peek_kind(st)
-    if k == 0 || st_get(st, 14) != 0 { break }
-    if k == 1 {
-      parse_fn_decl(st)
-    } else {
-      advance(st)
+    let fd = os.syscall6(2, in_path, 0, 0, 0, 0, 0)
+    if fd < 0 { ret 1 }
+    let src = mem.alloc(131072)
+    let nread = 0
+    let rguard = 0
+    while nread < 131050 && rguard < 128
+        inv nread >= 0 && nread <= 131050 && rguard >= 0 && rguard <= 128
+        dec 128 - rguard
+    {
+        let got = os.syscall6(0, fd, wrapping_add(src, nread), 131050 - nread, 0, 0, 0)
+        if got <= 0 || got > 131050 - nread { break }
+        nread = nread + got
+        rguard = rguard + 1
     }
-    fn_guard = fn_guard + 1
-  }
+    os.syscall6(3, fd, 0, 0, 0, 0, 0)
+    if nread <= 0 || nread > 131050 { ret 1 }
 
-  let err_code = st_get(st, 14)
-  if err_code != 0 { ret err_code }
+    let st = mem.alloc(256)
+    st_set(st, 0, mem.alloc(262144)) // tk_kind
+    st_set(st, 1, mem.alloc(262144)) // tk_val
+    st_set(st, 2, 0) // tk_count
+    st_set(st, 3, 0) // pos
+    st_set(st, 4, mem.alloc(256)) // sym_hash
+    st_set(st, 5, 0) // sym_count
+    st_set(st, 6, mem.alloc(2048)) // fn_hash
+    st_set(st, 7, mem.alloc(2048)) // fn_off
+    st_set(st, 8, 0) // fn_count
+    st_set(st, 9, mem.alloc(32768)) // call_pos
+    st_set(st, 10, mem.alloc(32768)) // call_hash
+    st_set(st, 11, 0) // call_count
+    st_set(st, 12, mem.alloc(262144)) // code_buf
+    st_set(st, 13, 0) // code_len
+    st_set(st, 14, 0) // err
+    st_set(st, 15, mem.alloc(2048)) // brk_pos
+    st_set(st, 16, 0) // brk_count
 
-  // Phase 4: Link all `call rel32` targets
-  patch_all_calls(st)
-  if st_get(st, 14) != 0 { ret st_get(st, 14) }
+    // Phase 1: Lex full source
+    tokenize_source(st, src, nread)
 
-  // Phase 5: Emit Static PIE W^X ELF64 executable
-  let clen = st_get(st, 13)
-  if clen < 0 || clen > 262144 { ret 4 }
-  let elf_buf = mem.alloc(266240)
-  let elf_len = write_pie_wx_elf64(elf_buf, st_get(st, 12), clen)
+    // Phase 2: Emit `_start`:
+    //   mov r15, rsp; and rsp, -16; call main; mov rdi, rax; mov eax, 231; syscall
+    emit_u8(st, 0x49)
+    emit_u8(st, 0x89)
+    emit_u8(st, 0xe7) // mov r15, rsp
+    emit_u8(st, 0x48)
+    emit_u8(st, 0x83)
+    emit_u8(st, 0xe4)
+    emit_u8(st, 0xf0) // and rsp, -16
+    emit_u8(st, 0xe8) // call main
+    let main_call_pos = emit_u32(st, 0)
+    record_call_patch(st, main_call_pos, hash_main())
+    emit_u8(st, 0x48)
+    emit_u8(st, 0x89)
+    emit_u8(st, 0xc7) // mov rdi, rax
+    emit_u8(st, 0xb8)
+    emit_u32(st, 231) // mov eax, 231 (SYS_exit_group)
+    emit_u8(st, 0x0f)
+    emit_u8(st, 0x05) // syscall
 
-  let out_fd = os.syscall6(2, out_path, 577, 493, 0, 0, 0)
-  if out_fd < 0 { ret 1 }
-  let written = 0
-  let wguard = 0
-  while written < elf_len && wguard < 128
-    inv written >= 0 && written <= elf_len && wguard >= 0 && wguard <= 128
-    dec 128 - wguard
-  {
-    let nw = os.syscall6(1, out_fd, wrapping_add(elf_buf, written), elf_len - written, 0, 0, 0)
-    if nw <= 0 || nw > elf_len - written { break }
-    written = written + nw
-    wguard = wguard + 1
-  }
-  os.syscall6(3, out_fd, 0, 0, 0, 0, 0)
-  if written != elf_len { ret 1 }
-  ret 0
+    // Phase 3: Compile all top-level functions
+    let fn_guard = 0
+    while fn_guard < 256
+        inv fn_guard >= 0 && fn_guard <= 256
+        dec 256 - fn_guard
+    {
+        let k = peek_kind(st)
+        if k == 0 || st_get(st, 14) != 0 { break }
+        if k == 1 {
+            parse_fn_decl(st)
+        } else {
+            advance(st)
+        }
+        fn_guard = fn_guard + 1
+    }
+
+    let err_code = st_get(st, 14)
+    if err_code != 0 { ret err_code }
+
+    // Phase 4: Link all `call rel32` targets
+    patch_all_calls(st)
+    if st_get(st, 14) != 0 { ret st_get(st, 14) }
+
+    // Phase 5: Emit Static PIE W^X ELF64 executable
+    let clen = st_get(st, 13)
+    if clen < 0 || clen > 262144 { ret 4 }
+    let elf_buf = mem.alloc(266240)
+    let elf_len = write_pie_wx_elf64(elf_buf, st_get(st, 12), clen)
+
+    let out_fd = os.syscall6(2, out_path, 577, 493, 0, 0, 0)
+    if out_fd < 0 { ret 1 }
+    let written = 0
+    let wguard = 0
+    while written < elf_len && wguard < 128
+        inv written >= 0 && written <= elf_len && wguard >= 0 && wguard <= 128
+        dec 128 - wguard
+    {
+        let nw = os.syscall6(1, out_fd, wrapping_add(elf_buf, written), elf_len - written, 0, 0, 0)
+        if nw <= 0 || nw > elf_len - written { break }
+        written = written + nw
+        wguard = wguard + 1
+    }
+    os.syscall6(3, out_fd, 0, 0, 0, 0, 0)
+    if written != elf_len { ret 1 }
+    ret 0
 }

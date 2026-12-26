@@ -18,7 +18,9 @@ fn std_root_error(dir: &Path, origin: &str) -> PkgError {
 }
 
 pub fn std_root(start: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>, PkgError> {
-    let env_dir = env::var_os("WORD_STD").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let env_dir = env::var_os("WORD_STD")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let chosen = explicit
         .map(|d| (d.to_path_buf(), "--std directory"))
         .or_else(|| env_dir.map(|d| (d, "WORD_STD directory")));
@@ -27,7 +29,11 @@ pub fn std_root(start: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>
             return Err(std_root_error(&dir, origin));
         }
     }
-    let start = if start.as_os_str().is_empty() { Path::new(".") } else { start };
+    let start = if start.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        start
+    };
     Ok(find_std_root(start, explicit).map(|d| fs::canonicalize(&d).unwrap_or(d)))
 }
 
@@ -41,22 +47,23 @@ fn std_used(ws: &ResolvedWorkspace, root: Option<&Path>) -> Option<String> {
     ws.graph
         .crates
         .values()
-        .any(|spec| {
-            fs::canonicalize(&spec.root_dir).is_ok_and(|dir| dir.starts_with(root))
-        })
+        .any(|spec| fs::canonicalize(&spec.root_dir).is_ok_and(|dir| dir.starts_with(root)))
         .then(|| root.display().to_string())
 }
 
-pub fn workspace(dir: &Path, target: &str, explicit: Option<&Path>) -> Result<LoadedWorkspace, PkgError> {
+pub fn workspace(
+    dir: &Path,
+    target: &str,
+    explicit: Option<&Path>,
+) -> Result<LoadedWorkspace, PkgError> {
     let root = std_root(dir, explicit)?;
     let ws = ResolvedWorkspace::load_for_target(dir, target, root.as_deref())?;
     let std_used = std_used(&ws, root.as_deref());
     Ok(LoadedWorkspace { ws, std_used })
 }
 
-fn entry_uses(entry: &Path) -> Option<(Vec<String>, bool)> {
-    let src = source::read(entry).ok()?;
-    let tokens = lexer::tokenize_with_file(&src, 0).ok()?;
+fn entry_uses(src: &str) -> Option<(Vec<String>, bool)> {
+    let tokens = lexer::tokenize_with_file(src, 0).ok()?;
     let uses = tokens
         .windows(2)
         .filter(|w| w[0].kind == TokenKind::Use)
@@ -83,8 +90,22 @@ pub fn single_file(
     target: &str,
     explicit: Option<&Path>,
 ) -> Result<Option<LoadedWorkspace>, PkgError> {
+    single_input(file, target, explicit, None)
+}
+
+pub fn single_input(
+    file: &str,
+    target: &str,
+    explicit: Option<&Path>,
+    replacement: Option<&str>,
+) -> Result<Option<LoadedWorkspace>, PkgError> {
     let entry = Path::new(file);
-    let Some((uses, has_import)) = entry_uses(entry) else {
+    let original = if replacement.is_none() {
+        source::read(entry).ok()
+    } else {
+        None
+    };
+    let Some((uses, has_import)) = replacement.or(original.as_deref()).and_then(entry_uses) else {
         return Ok(None);
     };
     if uses.is_empty() {
@@ -106,7 +127,7 @@ pub fn single_file(
     if !uses.iter().any(|u| std_names.contains(u)) {
         return Ok(None);
     }
-    let (entry, spool) = source::reopenable(entry)
+    let (entry, spool) = source::reopenable(entry, replacement)
         .map_err(|e| PkgError::new(PkgErrorCode::ManifestIo, e).with_file(file))?;
     let mut ws = ResolvedWorkspace::from_single_file(&entry, target, &root)?;
     if spool.is_some() {
@@ -119,6 +140,17 @@ pub fn single_file(
     let std_used = std_used(&ws, Some(&root));
     ws.graph.root_dir = PathBuf::from(".");
     Ok(Some(LoadedWorkspace { ws, std_used }))
+}
+
+pub fn declarations(
+    file: &str,
+    target: &str,
+    explicit: Option<&Path>,
+) -> Result<word_ast::Program, crate::LoadError> {
+    match single_file(file, target, explicit).map_err(crate::LoadError::pkg)? {
+        Some(mut loaded) => Ok(loaded.ws.crates.remove("root").unwrap().resolved_program),
+        None => crate::load_program_with_imports(file).map(|(program, _)| program),
+    }
 }
 
 pub fn sealed_sets(ws: &ResolvedWorkspace) -> BTreeMap<String, BTreeSet<String>> {

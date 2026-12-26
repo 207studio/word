@@ -18,12 +18,23 @@ fn var(name: &str) -> Expr {
 }
 
 fn call(callee: &str, args: Vec<Expr>, type_args: Vec<Type>) -> Expr {
-    expr(ExprKind::Call { callee: callee.to_string(), args, type_args })
+    expr(ExprKind::Call {
+        callee: callee.to_string(),
+        args,
+        type_args,
+    })
 }
 
 fn literal(name: &str, fields: Vec<(&str, Expr)>) -> Expr {
-    let fields = fields.into_iter().map(|(f, e)| (f.to_string(), e)).collect();
-    expr(ExprKind::StructLit { name: name.to_string(), fields, type_args: Vec::new() })
+    let fields = fields
+        .into_iter()
+        .map(|(f, e)| (f.to_string(), e))
+        .collect();
+    expr(ExprKind::StructLit {
+        name: name.to_string(),
+        fields,
+        type_args: Vec::new(),
+    })
 }
 
 fn field(base: Expr, name: &str) -> Expr {
@@ -47,7 +58,10 @@ fn named(name: &str) -> Type {
 }
 
 fn of(name: &str, args: Vec<Type>) -> Type {
-    Type::Generic { name: name.to_string(), args }
+    Type::Generic {
+        name: name.to_string(),
+        args,
+    }
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -64,7 +78,10 @@ fn structure(owner: &str, name: &str, params: &[&str], fields: Vec<(&str, Type)>
         crate_name: owner.to_string(),
         name: name.to_string(),
         defaults: fields.iter().map(|_| None).collect(),
-        fields: fields.into_iter().map(|(f, t)| (f.to_string(), t)).collect(),
+        fields: fields
+            .into_iter()
+            .map(|(f, t)| (f.to_string(), t))
+            .collect(),
         is_opaque: false,
         models: Vec::new(),
         invariants: Vec::new(),
@@ -75,7 +92,11 @@ fn structure(owner: &str, name: &str, params: &[&str], fields: Vec<(&str, Type)>
 }
 
 fn enumeration(owner: &str, name: &str, params: &[&str], payload: Type) -> EnumDecl {
-    let variant = |name: &str, discriminant, payload| EnumVariantDecl { name: name.to_string(), discriminant, payload };
+    let variant = |name: &str, discriminant, payload| EnumVariantDecl {
+        name: name.to_string(),
+        discriminant,
+        payload,
+    };
     EnumDecl {
         is_pub: true,
         crate_name: owner.to_string(),
@@ -87,7 +108,13 @@ fn enumeration(owner: &str, name: &str, params: &[&str], payload: Type) -> EnumD
     }
 }
 
-fn drop_of(owner: &str, name: &str, params: &[&str], effects: &[&str], body: Vec<Stmt>) -> DropDecl {
+fn drop_of(
+    owner: &str,
+    name: &str,
+    params: &[&str],
+    effects: &[&str],
+    body: Vec<Stmt>,
+) -> DropDecl {
     DropDecl {
         crate_name: owner.to_string(),
         type_name: name.to_string(),
@@ -100,14 +127,26 @@ fn drop_of(owner: &str, name: &str, params: &[&str], effects: &[&str], body: Vec
     }
 }
 
-fn function(owner: &str, name: &str, params: Vec<(&str, Ownership, Type)>, ret_ty: Type, body: Vec<Stmt>) -> FnDecl {
+fn function(
+    owner: &str,
+    name: &str,
+    params: Vec<(&str, Ownership, Type)>,
+    ret_ty: Type,
+    body: Vec<Stmt>,
+) -> FnDecl {
     FnDecl {
         is_pub: true,
         crate_name: owner.to_string(),
         name: name.to_string(),
         params: params
             .into_iter()
-            .map(|(n, ownership, ty)| Param { name: n.to_string(), ownership, ty, refinement: None, span: at() })
+            .map(|(n, ownership, ty)| Param {
+                name: n.to_string(),
+                ownership,
+                ty,
+                refinement: None,
+                span: at(),
+            })
             .collect(),
         ret_ty,
         ret_ownership: Ownership::Copy,
@@ -128,11 +167,21 @@ fn function(owner: &str, name: &str, params: Vec<(&str, Ownership, Type)>, ret_t
 }
 
 fn consumer(ty: Type) -> FnDecl {
-    function("app", "f", vec![("h", Ownership::Own, ty)], Type::I64, vec![ret(int(1))])
+    function(
+        "app",
+        "f",
+        vec![("h", Ownership::Own, ty)],
+        Type::I64,
+        vec![ret(int(1))],
+    )
 }
 
 fn library() -> Program {
-    let take = call("mem.take", vec![field(var("self"), "p"), int(0)], vec![param()]);
+    let take = call(
+        "mem.take",
+        vec![field(var("self"), "p"), int(0)],
+        vec![param()],
+    );
     let keep = stmt(StmtKind::Let {
         name: "v".to_string(),
         ownership: Ownership::Copy,
@@ -141,7 +190,11 @@ fn library() -> Program {
         value: take,
     });
     let size = call("mem.size_of", Vec::new(), vec![param()]);
-    let free = stmt(StmtKind::Expr(call("mem.free", vec![field(var("self"), "p"), size], Vec::new())));
+    let free = stmt(StmtKind::Expr(call(
+        "mem.free",
+        vec![field(var("self"), "p"), size],
+        Vec::new(),
+    )));
     Program {
         structs: vec![
             structure("lib", "G", &["T"], vec![("v", param())]),
@@ -176,13 +229,18 @@ fn reached_by_dropping(extra: Vec<StructDecl>, ty: Type) -> BTreeSet<String> {
 #[test]
 fn generic_struct_field_contributes_its_drop() {
     let holder = structure("app", "H", &["T"], vec![("g", of("G", vec![param()]))]);
-    assert_eq!(reached_by_dropping(vec![holder], of("H", vec![param()])), set(&["io"]));
+    assert_eq!(
+        reached_by_dropping(vec![holder], of("H", vec![param()])),
+        set(&["io"])
+    );
 }
 
 #[test]
 fn generic_enum_payload_contributes_its_drop() {
     let mut program = library();
-    program.enums.push(enumeration("app", "O", &["T"], of("G", vec![param()])));
+    program
+        .enums
+        .push(enumeration("app", "O", &["T"], of("G", vec![param()])));
     program.functions.push(consumer(of("O", vec![param()])));
     assert_eq!(reached(&program, "f"), set(&["io"]));
 }
@@ -191,25 +249,51 @@ fn generic_enum_payload_contributes_its_drop() {
 fn array_fields_of_generics_contribute_their_drop() {
     let cells = Type::Array(Box::new(of("G", vec![param()])), 2);
     let holder = structure("app", "H", &["T"], vec![("g", cells)]);
-    assert_eq!(reached_by_dropping(vec![holder], of("H", vec![param()])), set(&["io"]));
+    assert_eq!(
+        reached_by_dropping(vec![holder], of("H", vec![param()])),
+        set(&["io"])
+    );
 }
 
 #[test]
 fn type_arguments_dropped_by_a_container_are_charged() {
     let loud = || named("Loud");
-    assert_eq!(reached_by_dropping(Vec::new(), of("Own", vec![loud()])), set(&["io"]));
-    assert_eq!(reached_by_dropping(Vec::new(), of("Cell", vec![loud()])), set(&["io", "mem", "raw_mem"]));
+    assert_eq!(
+        reached_by_dropping(Vec::new(), of("Own", vec![loud()])),
+        set(&["io"])
+    );
+    assert_eq!(
+        reached_by_dropping(Vec::new(), of("Cell", vec![loud()])),
+        set(&["io", "mem", "raw_mem"])
+    );
     let nested = of("Cell", vec![of("Own", vec![loud()])]);
-    assert_eq!(reached_by_dropping(Vec::new(), nested), set(&["io", "mem", "raw_mem"]));
-    let holder = structure("app", "W", &["T"], vec![("c", of("Cell", vec![loud()])), ("t", param())]);
-    assert_eq!(reached_by_dropping(vec![holder], of("W", vec![param()])), set(&["io", "mem", "raw_mem"]));
+    assert_eq!(
+        reached_by_dropping(Vec::new(), nested),
+        set(&["io", "mem", "raw_mem"])
+    );
+    let holder = structure(
+        "app",
+        "W",
+        &["T"],
+        vec![("c", of("Cell", vec![loud()])), ("t", param())],
+    );
+    assert_eq!(
+        reached_by_dropping(vec![holder], of("W", vec![param()])),
+        set(&["io", "mem", "raw_mem"])
+    );
 }
 
 #[test]
 fn type_arguments_that_are_never_dropped_are_free() {
     let loud = || named("Loud");
-    assert_eq!(reached_by_dropping(Vec::new(), of("Tag", vec![loud()])), set(&[]));
-    assert_eq!(reached_by_dropping(Vec::new(), of("Raw", vec![loud()])), set(&["mem", "raw_mem"]));
+    assert_eq!(
+        reached_by_dropping(Vec::new(), of("Tag", vec![loud()])),
+        set(&[])
+    );
+    assert_eq!(
+        reached_by_dropping(Vec::new(), of("Raw", vec![loud()])),
+        set(&["mem", "raw_mem"])
+    );
 }
 
 #[test]
@@ -217,12 +301,27 @@ fn an_instance_that_is_moved_out_is_not_charged_for_a_dropped_sibling() {
     let mut program = library();
     let params = |swap: bool| {
         let (a, b) = if swap { ("k", "h") } else { ("h", "k") };
-        vec![(a, Ownership::Own, of("Cell", vec![named("Loud")])), (b, Ownership::Own, of("Cell", vec![Type::I64]))]
+        vec![
+            (a, Ownership::Own, of("Cell", vec![named("Loud")])),
+            (b, Ownership::Own, of("Cell", vec![Type::I64])),
+        ]
     };
     let loud = of("Cell", vec![named("Loud")]);
-    program.functions.push(function("app", "keeps", params(false), loud, vec![ret(var("h"))]));
+    program.functions.push(function(
+        "app",
+        "keeps",
+        params(false),
+        loud,
+        vec![ret(var("h"))],
+    ));
     let quiet = of("Cell", vec![Type::I64]);
-    program.functions.push(function("app", "loses", params(true), quiet, vec![ret(var("h"))]));
+    program.functions.push(function(
+        "app",
+        "loses",
+        params(true),
+        quiet,
+        vec![ret(var("h"))],
+    ));
     assert_eq!(reached(&program, "keeps"), set(&["mem", "raw_mem"]));
     assert_eq!(reached(&program, "loses"), set(&["io", "mem", "raw_mem"]));
 }
@@ -233,15 +332,36 @@ fn shared_and_recursive_generic_types_are_walked_once() {
     let mut extra: Vec<StructDecl> = (0..levels)
         .map(|i| {
             let next = || of(&format!("D{}", i + 1), vec![param()]);
-            structure("app", &format!("D{}", i), &["T"], vec![("a", next()), ("b", next()), ("c", next())])
+            structure(
+                "app",
+                &format!("D{}", i),
+                &["T"],
+                vec![("a", next()), ("b", next()), ("c", next())],
+            )
         })
         .collect();
-    extra.push(structure("app", &format!("D{}", levels), &["T"], vec![("g", of("G", vec![param()]))]));
+    extra.push(structure(
+        "app",
+        &format!("D{}", levels),
+        &["T"],
+        vec![("g", of("G", vec![param()]))],
+    ));
     let start = Instant::now();
-    assert_eq!(reached_by_dropping(extra, of("D0", vec![param()])), set(&["io"]));
+    assert_eq!(
+        reached_by_dropping(extra, of("D0", vec![param()])),
+        set(&["io"])
+    );
     let wrapped = of("R", vec![of("Own", vec![param()])]);
-    let looped = structure("app", "R", &["T"], vec![("next", wrapped), ("g", of("G", vec![param()]))]);
-    assert_eq!(reached_by_dropping(vec![looped], of("R", vec![param()])), set(&["io"]));
+    let looped = structure(
+        "app",
+        "R",
+        &["T"],
+        vec![("next", wrapped), ("g", of("G", vec![param()]))],
+    );
+    assert_eq!(
+        reached_by_dropping(vec![looped], of("R", vec![param()])),
+        set(&["io"])
+    );
     assert!(start.elapsed() < Duration::from_secs(5));
 }
 
@@ -250,15 +370,30 @@ fn long_generic_chains_propagate_in_one_visit_per_definition() {
     let levels = 1500;
     let name = |i: usize| format!("C{:05}", i);
     let mut extra: Vec<StructDecl> = (0..levels)
-        .map(|i| structure("app", &name(i), &["T"], vec![("a", of(&name(i + 1), vec![param()]))]))
+        .map(|i| {
+            structure(
+                "app",
+                &name(i),
+                &["T"],
+                vec![("a", of(&name(i + 1), vec![param()]))],
+            )
+        })
         .collect();
-    extra.push(structure("app", &name(levels), &["T"], vec![("g", of("G", vec![param()]))]));
+    extra.push(structure(
+        "app",
+        &name(levels),
+        &["T"],
+        vec![("g", of("G", vec![param()]))],
+    ));
     let mut program = library();
     program.structs.extend(extra);
-    program.functions.push(consumer(of(&name(0), vec![param()])));
+    program
+        .functions
+        .push(consumer(of(&name(0), vec![param()])));
     let (items, _) = crate::items::build(&program);
     let start = Instant::now();
-    let (_, effects) = compute_transitive_effects(&items.shadow, &BTreeMap::new(), "", &items.generics);
+    let (_, effects) =
+        compute_transitive_effects(&items.shadow, &BTreeMap::new(), "", &items.generics);
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(effects["app::f"].keys().any(|s| s.effect == "io"));
 }
@@ -285,7 +420,13 @@ fn with_iface(callee: &str, body: Vec<Stmt>) -> Program {
         }],
         span: at(),
     });
-    program.functions.push(function("app", "f", vec![("t", Ownership::View, param())], Type::I64, body));
+    program.functions.push(function(
+        "app",
+        "f",
+        vec![("t", Ownership::View, param())],
+        Type::I64,
+        body,
+    ));
     program
 }
 
@@ -293,13 +434,21 @@ fn with_iface(callee: &str, body: Vec<Stmt>) -> Program {
 fn a_bound_method_call_contributes_the_declared_effects() {
     let bound = || call("__iface::Z::z", vec![var("t")], vec![param()]);
     let looped = stmt(StmtKind::While {
-        cond: expr(ExprKind::BinOp(BinOp::Lt, Box::new(int(0)), Box::new(bound()))),
+        cond: expr(ExprKind::BinOp(
+            BinOp::Lt,
+            Box::new(int(0)),
+            Box::new(bound()),
+        )),
         invariants: Vec::new(),
         decreases: None,
         body: vec![stmt(StmtKind::Break)],
     });
     let argument = call("wrapping_add", vec![int(1), bound()], Vec::new());
-    for body in [vec![ret(bound())], vec![looped, ret(int(0))], vec![ret(argument)]] {
+    for body in [
+        vec![ret(bound())],
+        vec![looped, ret(int(0))],
+        vec![ret(argument)],
+    ] {
         let program = with_iface("Z::z", body);
         assert_eq!(reached(&program, "f"), set(&["io"]));
         let budgets = BTreeMap::from([("app".to_string(), BTreeSet::new())]);
@@ -311,14 +460,34 @@ fn a_bound_method_call_contributes_the_declared_effects() {
 
 #[test]
 fn a_bound_method_effect_crosses_generic_callers_and_defaults() {
-    let mut program = with_iface("Z::z", vec![ret(call("__iface::Z::z", vec![var("t")], vec![param()]))]);
+    let mut program = with_iface(
+        "Z::z",
+        vec![ret(call("__iface::Z::z", vec![var("t")], vec![param()]))],
+    );
     let mut holder = structure("app", "S", &[], vec![("v", Type::I64)]);
     holder.defaults = vec![Some(call("f", vec![int(1)], Vec::new()))];
     program.structs.push(holder);
-    let outer = |name: &str, body| function("app", name, vec![("t", Ownership::View, param())], Type::I64, body);
-    program.functions.push(outer("outer", vec![ret(call("f", vec![var("t")], Vec::new()))]));
-    program.functions.push(outer("defaulted", vec![ret(field(literal("S", Vec::new()), "v"))]));
-    program.functions.push(outer("provided", vec![ret(field(literal("S", vec![("v", int(1))]), "v"))]));
+    let outer = |name: &str, body| {
+        function(
+            "app",
+            name,
+            vec![("t", Ownership::View, param())],
+            Type::I64,
+            body,
+        )
+    };
+    program.functions.push(outer(
+        "outer",
+        vec![ret(call("f", vec![var("t")], Vec::new()))],
+    ));
+    program.functions.push(outer(
+        "defaulted",
+        vec![ret(field(literal("S", Vec::new()), "v"))],
+    ));
+    program.functions.push(outer(
+        "provided",
+        vec![ret(field(literal("S", vec![("v", int(1))]), "v"))],
+    ));
     assert_eq!(reached(&program, "outer"), set(&["io"]));
     assert_eq!(reached(&program, "defaulted"), set(&["io"]));
     assert_eq!(reached(&program, "provided"), set(&[]));
@@ -326,7 +495,10 @@ fn a_bound_method_effect_crosses_generic_callers_and_defaults() {
 
 #[test]
 fn a_bound_method_effect_respects_the_owning_crates_seal() {
-    let program = with_iface("Z::z", vec![ret(call("__iface::Z::z", vec![var("t")], vec![param()]))]);
+    let program = with_iface(
+        "Z::z",
+        vec![ret(call("__iface::Z::z", vec![var("t")], vec![param()]))],
+    );
     let budgets = BTreeMap::from([("app".to_string(), BTreeSet::new())]);
     let sealed = BTreeMap::from([("lib".to_string(), set(&["io"]))]);
     assert!(audit_program_effects_sealed(&program, &budgets, &sealed).is_clean());
@@ -336,13 +508,25 @@ fn a_bound_method_effect_respects_the_owning_crates_seal() {
 #[test]
 fn a_template_caller_is_charged_through_instances_of_its_callee() {
     let mut program = library();
-    let mut instance = function("lib", "g__i64", vec![("t", Ownership::View, Type::I64)], Type::I64, vec![ret(int(1))]);
+    let mut instance = function(
+        "lib",
+        "g__i64",
+        vec![("t", Ownership::View, Type::I64)],
+        Type::I64,
+        vec![ret(int(1))],
+    );
     instance.type_params = Vec::new();
     instance.mono_origin = Some("g".to_string());
     instance.effects = strings(&["io"]);
     program.functions.push(instance);
     let body = vec![ret(call("g", vec![var("t")], Vec::new()))];
-    program.functions.push(function("app", "f", vec![("t", Ownership::View, param())], Type::I64, body));
+    program.functions.push(function(
+        "app",
+        "f",
+        vec![("t", Ownership::View, param())],
+        Type::I64,
+        body,
+    ));
     assert_eq!(reached(&program, "f"), set(&["io"]));
 }
 
@@ -351,7 +535,11 @@ fn nested_default(level: usize, depth: usize) -> Expr {
     match (level == depth, level % 3) {
         (true, _) => call("clock.now_ns", Vec::new(), Vec::new()),
         (_, 0) => call("add", vec![inner(), inner()], Vec::new()),
-        (_, 1) => expr(ExprKind::BinOp(BinOp::Add, Box::new(inner()), Box::new(call("noisy", vec![inner()], Vec::new())))),
+        (_, 1) => expr(ExprKind::BinOp(
+            BinOp::Add,
+            Box::new(inner()),
+            Box::new(call("noisy", vec![inner()], Vec::new())),
+        )),
         _ => field(literal("Pair", vec![("a", inner()), ("b", inner())]), "a"),
     }
 }
@@ -361,14 +549,25 @@ fn materialized(e: &Expr, depth: usize) -> Expr {
     expr(match &e.kind {
         ExprKind::StructLit { name, fields, .. } if fields.is_empty() => {
             let level: usize = name[1..].parse().expect("level");
-            return literal(name, vec![("v", materialized(&nested_default(level, depth), depth))]);
+            return literal(
+                name,
+                vec![("v", materialized(&nested_default(level, depth), depth))],
+            );
         }
-        ExprKind::StructLit { name, fields, type_args } => ExprKind::StructLit {
+        ExprKind::StructLit {
+            name,
+            fields,
+            type_args,
+        } => ExprKind::StructLit {
             name: name.clone(),
             fields: fields.iter().map(|(f, x)| (f.clone(), *deep(x))).collect(),
             type_args: type_args.clone(),
         },
-        ExprKind::Call { callee, args, type_args } => ExprKind::Call {
+        ExprKind::Call {
+            callee,
+            args,
+            type_args,
+        } => ExprKind::Call {
             callee: callee.clone(),
             args: args.iter().map(|a| *deep(a)).collect(),
             type_args: type_args.clone(),
@@ -380,17 +579,39 @@ fn materialized(e: &Expr, depth: usize) -> Expr {
 }
 
 fn defaults_program(depth: usize, body: Expr) -> Program {
-    let mut structs = vec![structure("app", "Pair", &[], vec![("a", Type::I64), ("b", Type::I64)])];
+    let mut structs = vec![structure(
+        "app",
+        "Pair",
+        &[],
+        vec![("a", Type::I64), ("b", Type::I64)],
+    )];
     for level in 0..=depth {
         let mut s = structure("app", &format!("S{}", level), &[], vec![("v", Type::I64)]);
         s.defaults = vec![Some(nested_default(level, depth))];
         structs.push(s);
     }
-    let mut noisy = function("app", "noisy", vec![("x", Ownership::Copy, Type::I64)], Type::I64, vec![ret(var("x"))]);
+    let mut noisy = function(
+        "app",
+        "noisy",
+        vec![("x", Ownership::Copy, Type::I64)],
+        Type::I64,
+        vec![ret(var("x"))],
+    );
     noisy.effects = strings(&["io"]);
-    let pair = vec![("a", Ownership::Copy, Type::I64), ("b", Ownership::Copy, Type::I64)];
+    let pair = vec![
+        ("a", Ownership::Copy, Type::I64),
+        ("b", Ownership::Copy, Type::I64),
+    ];
     let add = function("app", "add", pair, Type::I64, vec![ret(var("a"))]);
-    Program { structs, functions: vec![noisy, add, function("app", "f", Vec::new(), Type::I64, vec![ret(body)])], ..Program::default() }
+    Program {
+        structs,
+        functions: vec![
+            noisy,
+            add,
+            function("app", "f", Vec::new(), Type::I64, vec![ret(body)]),
+        ],
+        ..Program::default()
+    }
 }
 
 #[test]
@@ -413,11 +634,20 @@ fn nested_defaults_cost_one_visit_per_definition() {
 }
 
 fn bind(name: &str, value: Expr) -> Stmt {
-    stmt(StmtKind::Let { name: name.to_string(), ownership: Ownership::Copy, ty: Type::Infer, refinement: None, value })
+    stmt(StmtKind::Let {
+        name: name.to_string(),
+        ownership: Ownership::Copy,
+        ty: Type::Infer,
+        refinement: None,
+        value,
+    })
 }
 
 fn assign(name: &str, value: Expr) -> Stmt {
-    stmt(StmtKind::Assign { name: name.to_string(), value })
+    stmt(StmtKind::Assign {
+        name: name.to_string(),
+        value,
+    })
 }
 
 fn run(callee: &str, args: Vec<Expr>) -> Stmt {
@@ -433,11 +663,20 @@ fn free(name: &str) -> Stmt {
 }
 
 fn when(then_body: Vec<Stmt>, else_body: Vec<Stmt>) -> Stmt {
-    stmt(StmtKind::If { cond: var("c"), then_body, else_body })
+    stmt(StmtKind::If {
+        cond: var("c"),
+        then_body,
+        else_body,
+    })
 }
 
 fn repeat(body: Vec<Stmt>) -> Stmt {
-    stmt(StmtKind::While { cond: var("c"), invariants: Vec::new(), decreases: None, body })
+    stmt(StmtKind::While {
+        cond: var("c"),
+        invariants: Vec::new(),
+        decreases: None,
+        body,
+    })
 }
 
 fn variant(name: &str) -> Option<Expr> {
@@ -450,11 +689,18 @@ fn variant(name: &str) -> Option<Expr> {
 }
 
 fn arm(pattern: Option<Expr>, body: Vec<Stmt>) -> MatchArm {
-    MatchArm { pattern, binding: None, body }
+    MatchArm {
+        pattern,
+        binding: None,
+        body,
+    }
 }
 
 fn matching(arms: Vec<MatchArm>) -> Stmt {
-    stmt(StmtKind::Match { scrutinee: var("s"), arms })
+    stmt(StmtKind::Match {
+        scrutinee: var("s"),
+        arms,
+    })
 }
 
 fn let_matching(name: &str, arms: Vec<MatchArm>) -> Stmt {
@@ -472,7 +718,11 @@ fn direct_effects(body: Vec<Stmt>) -> BTreeSet<String> {
     let mut status = enumeration("app", "Status", &[], Type::I64);
     status.variants[0].name = "Ok".to_string();
     status.variants[1].name = "Err".to_string();
-    let params = vec![("c", Ownership::Copy, Type::Bool), ("s", Ownership::Copy, Type::I64), ("q", Ownership::Copy, Type::I64)];
+    let params = vec![
+        ("c", Ownership::Copy, Type::Bool),
+        ("s", Ownership::Copy, Type::I64),
+        ("q", Ownership::Copy, Type::I64),
+    ];
     let program = Program {
         enums: vec![status],
         functions: vec![function("app", "f", params, Type::I64, body)],
@@ -483,7 +733,10 @@ fn direct_effects(body: Vec<Stmt>) -> BTreeSet<String> {
 
 fn assert_owned(label: &str, body: Vec<Stmt>) {
     let effects = direct_effects(body);
-    assert!(effects.contains("mem") && !effects.contains("raw_mem"), "{label}: {effects:?}");
+    assert!(
+        effects.contains("mem") && !effects.contains("raw_mem"),
+        "{label}: {effects:?}"
+    );
 }
 
 fn assert_raw(label: &str, body: Vec<Stmt>) {
@@ -494,7 +747,10 @@ fn assert_raw(label: &str, body: Vec<Stmt>) {
 #[test]
 fn resize_is_a_raw_memory_operation_even_for_a_tracked_allocation() {
     let resize = call("mem.realloc", vec![var("p"), int(8), int(16)], Vec::new());
-    assert_eq!(direct_effects(vec![bind("p", alloc()), bind("q", resize)]), set(&["mem", "raw_mem"]));
+    assert_eq!(
+        direct_effects(vec![bind("p", alloc()), bind("q", resize)]),
+        set(&["mem", "raw_mem"])
+    );
 }
 
 #[test]
@@ -505,7 +761,10 @@ fn error_branch_that_frees_and_returns_keeps_the_buffer_tracked() {
         vec![
             bind("p", alloc()),
             bind("chunk", chunk),
-            bind("got", call("net.recv", vec![var("s"), var("chunk")], Vec::new())),
+            bind(
+                "got",
+                call("net.recv", vec![var("s"), var("chunk")], Vec::new()),
+            ),
             when(vec![free("p"), ret(var("got"))], Vec::new()),
             when(vec![run("consume", vec![var("chunk")])], Vec::new()),
             free("p"),
@@ -514,25 +773,60 @@ fn error_branch_that_frees_and_returns_keeps_the_buffer_tracked() {
     );
     assert_owned(
         "else exits",
-        vec![bind("p", alloc()), when(Vec::new(), vec![free("p"), ret(int(1))]), free("p")],
+        vec![
+            bind("p", alloc()),
+            when(Vec::new(), vec![free("p"), ret(int(1))]),
+            free("p"),
+        ],
     );
 }
 
 #[test]
 fn diverging_and_nested_exits_leave_the_merge() {
     for callee in ["rt.trap", "os.exit"] {
-        assert_owned(callee, vec![bind("p", alloc()), when(vec![free("p"), run(callee, Vec::new())], Vec::new()), free("p")]);
+        assert_owned(
+            callee,
+            vec![
+                bind("p", alloc()),
+                when(vec![free("p"), run(callee, Vec::new())], Vec::new()),
+                free("p"),
+            ],
+        );
     }
     let nested = when(vec![ret(int(1))], vec![run("rt.trap", Vec::new())]);
-    assert_owned("nested if", vec![bind("p", alloc()), when(vec![free("p"), nested], Vec::new()), free("p")]);
-    let both = matching(vec![arm(variant("Ok"), vec![ret(int(1))]), arm(variant("Err"), vec![ret(int(2))])]);
-    assert_owned("nested match", vec![bind("p", alloc()), when(vec![free("p"), both], Vec::new()), free("p")]);
+    assert_owned(
+        "nested if",
+        vec![
+            bind("p", alloc()),
+            when(vec![free("p"), nested], Vec::new()),
+            free("p"),
+        ],
+    );
+    let both = matching(vec![
+        arm(variant("Ok"), vec![ret(int(1))]),
+        arm(variant("Err"), vec![ret(int(2))]),
+    ]);
+    assert_owned(
+        "nested match",
+        vec![
+            bind("p", alloc()),
+            when(vec![free("p"), both], Vec::new()),
+            free("p"),
+        ],
+    );
     let value = stmt(StmtKind::Expr(expr(ExprKind::IfExpr {
         cond: Box::new(var("c")),
         then_body: vec![ret(int(1))],
         else_body: vec![run("rt.trap", Vec::new())],
     })));
-    assert_owned("tail if value", vec![bind("p", alloc()), when(vec![free("p"), value], Vec::new()), free("p")]);
+    assert_owned(
+        "tail if value",
+        vec![
+            bind("p", alloc()),
+            when(vec![free("p"), value], Vec::new()),
+            free("p"),
+        ],
+    );
 }
 
 #[test]
@@ -540,25 +834,60 @@ fn returning_match_arms_leave_the_merge() {
     let failing = || arm(variant("Err"), vec![free("p"), ret(int(1))]);
     assert_owned(
         "match",
-        vec![bind("p", alloc()), matching(vec![arm(variant("Ok"), Vec::new()), failing()]), free("p")],
+        vec![
+            bind("p", alloc()),
+            matching(vec![arm(variant("Ok"), Vec::new()), failing()]),
+            free("p"),
+        ],
     );
     let value = arm(variant("Ok"), vec![stmt(StmtKind::Expr(int(2)))]);
-    assert_owned("let match", vec![bind("p", alloc()), let_matching("n", vec![value, failing()]), free("p")]);
+    assert_owned(
+        "let match",
+        vec![
+            bind("p", alloc()),
+            let_matching("n", vec![value, failing()]),
+            free("p"),
+        ],
+    );
 }
 
 #[test]
 fn freeing_on_a_path_that_falls_through_still_requires_raw_mem() {
-    assert_raw("if", vec![bind("p", alloc()), when(vec![free("p")], Vec::new()), free("p")]);
+    assert_raw(
+        "if",
+        vec![
+            bind("p", alloc()),
+            when(vec![free("p")], Vec::new()),
+            free("p"),
+        ],
+    );
     assert_raw(
         "conditional return",
-        vec![bind("p", alloc()), when(vec![free("p"), when(vec![ret(int(1))], Vec::new())], Vec::new()), free("p")],
+        vec![
+            bind("p", alloc()),
+            when(
+                vec![free("p"), when(vec![ret(int(1))], Vec::new())],
+                Vec::new(),
+            ),
+            free("p"),
+        ],
     );
-    let arms = vec![arm(variant("Ok"), vec![free("p")]), arm(variant("Err"), vec![ret(int(1))])];
+    let arms = vec![
+        arm(variant("Ok"), vec![free("p")]),
+        arm(variant("Err"), vec![ret(int(1))]),
+    ];
     assert_raw("match", vec![bind("p", alloc()), matching(arms), free("p")]);
-    assert_raw("double free", vec![bind("p", alloc()), free("p"), free("p")]);
+    assert_raw(
+        "double free",
+        vec![bind("p", alloc()), free("p"), free("p")],
+    );
     assert_raw(
         "use after free",
-        vec![bind("p", alloc()), free("p"), run("mem.load_u8", vec![var("p")])],
+        vec![
+            bind("p", alloc()),
+            free("p"),
+            run("mem.load_u8", vec![var("p")]),
+        ],
     );
 }
 
@@ -566,9 +895,26 @@ fn freeing_on_a_path_that_falls_through_still_requires_raw_mem() {
 fn freeing_a_pointer_that_is_not_a_direct_allocation_requires_raw_mem() {
     let exit = || when(vec![ret(int(1))], Vec::new());
     assert_raw("parameter", vec![exit(), free("q")]);
-    assert_raw("alias", vec![bind("p", alloc()), bind("alias", var("p")), exit(), free("alias")]);
-    assert_raw("reassigned", vec![bind("p", alloc()), assign("p", var("q")), exit(), free("p")]);
-    assert_raw("branch local", vec![when(vec![bind("q", alloc()), free("q")], vec![ret(int(1))]), free("q")]);
+    assert_raw(
+        "alias",
+        vec![
+            bind("p", alloc()),
+            bind("alias", var("p")),
+            exit(),
+            free("alias"),
+        ],
+    );
+    assert_raw(
+        "reassigned",
+        vec![bind("p", alloc()), assign("p", var("q")), exit(), free("p")],
+    );
+    assert_raw(
+        "branch local",
+        vec![
+            when(vec![bind("q", alloc()), free("q")], vec![ret(int(1))]),
+            free("q"),
+        ],
+    );
 }
 
 #[test]
@@ -576,21 +922,43 @@ fn a_match_that_can_fall_through_keeps_the_state_before_it() {
     let partial = vec![arm(variant("Ok"), vec![assign("q", alloc())])];
     assert_raw("partial", vec![matching(partial), free("q")]);
     let returning = vec![arm(variant("Ok"), vec![ret(int(1))])];
-    assert_owned("partial exit", vec![bind("p", alloc()), matching(returning), free("p")]);
-    let total = vec![arm(variant("Ok"), vec![assign("q", alloc())]), arm(None, vec![ret(int(1))])];
+    assert_owned(
+        "partial exit",
+        vec![bind("p", alloc()), matching(returning), free("p")],
+    );
+    let total = vec![
+        arm(variant("Ok"), vec![assign("q", alloc())]),
+        arm(None, vec![ret(int(1))]),
+    ];
     assert_owned("wildcard", vec![matching(total), free("q")]);
 }
 
 #[test]
 fn loop_exits_are_still_observed_after_the_loop() {
     let leave = when(vec![free("p"), stmt(StmtKind::Break)], Vec::new());
-    assert_raw("break", vec![bind("p", alloc()), repeat(vec![leave]), free("p")]);
+    assert_raw(
+        "break",
+        vec![bind("p", alloc()), repeat(vec![leave]), free("p")],
+    );
     let fail = when(vec![free("p"), ret(int(1))], Vec::new());
-    assert_owned("return", vec![bind("p", alloc()), repeat(vec![fail]), free("p")]);
-    assert_raw("body always returns", vec![repeat(vec![assign("q", alloc()), ret(int(1))]), free("q")]);
-    assert_raw("body local", vec![repeat(vec![bind("q", alloc()), free("q")]), free("q")]);
+    assert_owned(
+        "return",
+        vec![bind("p", alloc()), repeat(vec![fail]), free("p")],
+    );
+    assert_raw(
+        "body always returns",
+        vec![repeat(vec![assign("q", alloc()), ret(int(1))]), free("q")],
+    );
+    assert_raw(
+        "body local",
+        vec![repeat(vec![bind("q", alloc()), free("q")]), free("q")],
+    );
     let view = call("slice.from_str", vec![var("s")], Vec::new());
-    let write = stmt(StmtKind::IndexAssign { array: "q".to_string(), index: int(0), value: int(1) });
+    let write = stmt(StmtKind::IndexAssign {
+        array: "q".to_string(),
+        index: int(0),
+        value: int(1),
+    });
     let escape = when(vec![assign("q", view), stmt(StmtKind::Break)], Vec::new());
     assert!(direct_effects(vec![repeat(vec![escape]), write]).contains("mem"));
 }
@@ -599,20 +967,37 @@ fn loop_exits_are_still_observed_after_the_loop() {
 fn shadowing_a_freed_buffer_in_a_branch_still_requires_raw_mem() {
     assert_raw(
         "if free then shadow",
-        vec![bind("p", alloc()), when(vec![free("p"), bind("p", alloc())], Vec::new()), free("p")],
+        vec![
+            bind("p", alloc()),
+            when(vec![free("p"), bind("p", alloc())], Vec::new()),
+            free("p"),
+        ],
     );
     let arms = vec![
         arm(variant("Ok"), vec![free("p"), bind("p", alloc())]),
         arm(variant("Err"), Vec::new()),
     ];
-    assert_raw("match free then shadow", vec![bind("p", alloc()), matching(arms), free("p")]);
+    assert_raw(
+        "match free then shadow",
+        vec![bind("p", alloc()), matching(arms), free("p")],
+    );
     let lm_arms = vec![
-        arm(variant("Ok"), vec![free("p"), bind("p", alloc()), stmt(StmtKind::Expr(int(1)))]),
+        arm(
+            variant("Ok"),
+            vec![free("p"), bind("p", alloc()), stmt(StmtKind::Expr(int(1)))],
+        ),
         arm(variant("Err"), vec![stmt(StmtKind::Expr(int(2)))]),
     ];
-    assert_raw("let_match free then shadow", vec![bind("p", alloc()), let_matching("n", lm_arms), free("p")]);
+    assert_raw(
+        "let_match free then shadow",
+        vec![bind("p", alloc()), let_matching("n", lm_arms), free("p")],
+    );
     assert_owned(
         "harmless shadow without freeing outer",
-        vec![bind("p", alloc()), when(vec![bind("p", alloc()), free("p")], Vec::new()), free("p")],
+        vec![
+            bind("p", alloc()),
+            when(vec![bind("p", alloc()), free("p")], Vec::new()),
+            free("p"),
+        ],
     );
 }

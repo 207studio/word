@@ -1,6 +1,6 @@
 use word_ir::{Inst, IrFunc, IrModule, IrParam, IrRetTy, IrType, ValueId};
 
-use super::{CodegenX64, FrameLayout, Operand, Reg, ABI_ARG_REGS, RAX};
+use super::{CodegenX64, FrameLayout, Operand, Reg, ABI_ARG_REGS, RAX, XMM0};
 
 const XMM_ARG_COUNT: u8 = 8;
 
@@ -54,11 +54,7 @@ fn param_types(func: &IrFunc) -> Vec<IrType> {
 }
 
 impl CodegenX64 {
-    pub(super) fn emit_params(
-        &mut self,
-        func: &IrFunc,
-        frame: &FrameLayout,
-    ) -> Result<(), String> {
+    pub(super) fn emit_params(&mut self, func: &IrFunc, frame: &FrameLayout) -> Result<(), String> {
         let tys = param_types(func);
         let mut destinations = Vec::with_capacity(tys.len());
         destinations.extend(frame.sret_disp.map(Operand::Stack));
@@ -80,12 +76,7 @@ impl CodegenX64 {
                 Loc::Gpr(reg) => Operand::Reg(reg),
                 Loc::Stack(i) => Operand::Stack(16 + (i as i32) * 8),
                 Loc::Xmm(x) => {
-                    if ty == IrType::F32 {
-                        self.emit_movd_eax_xmm(x);
-                        self.emit_write(dst, RAX);
-                    } else {
-                        self.emit_movq_rbp_xmm(dst.float_disp()?, x);
-                    }
+                    self.emit_float_result(dst.float()?, Reg::new(x), ty);
                     continue;
                 }
             };
@@ -115,6 +106,10 @@ impl CodegenX64 {
             if matches!(loc, Loc::Stack(_)) {
                 match frame.value(arg)? {
                     Operand::Reg(reg) => self.emit_push_pop(reg, 0x50),
+                    Operand::Xmm(reg) => {
+                        self.emit_xmm_to_gpr(RAX, reg, true);
+                        self.emit_push_pop(RAX, 0x50);
+                    }
                     Operand::Stack(disp) => {
                         self.emit(&[0xff]);
                         self.emit_rbp_operand(6, disp);
@@ -130,7 +125,7 @@ impl CodegenX64 {
         for (&arg, loc) in args.iter().zip(&locs) {
             match *loc {
                 Loc::Gpr(reg) => self.emit_read(reg, frame.value(arg)?),
-                Loc::Xmm(x) => self.emit_movq_xmm_rbp(x, frame.value(arg)?.float_disp()?),
+                Loc::Xmm(x) => self.emit_xmm_read(Reg::new(x), frame.value(arg)?.float()?),
                 Loc::Stack(_) => {}
             }
         }
@@ -186,7 +181,9 @@ impl CodegenX64 {
                 if let Some(d) = dst {
                     let dst = frame.value(*d)?;
                     match callee_fn.ret_ty {
-                        IrRetTy::Scalar(ty) if ty.is_float() => self.emit_float_result(dst, ty)?,
+                        IrRetTy::Scalar(ty) if ty.is_float() => {
+                            self.emit_float_result(dst.float()?, XMM0, ty)
+                        }
                         _ => self.emit_write(dst, RAX),
                     }
                 }
@@ -215,7 +212,7 @@ impl CodegenX64 {
                 if let Some(d) = dst {
                     let dst = frame.value(*d)?;
                     if ret_ty.is_float() {
-                        self.emit_float_result(dst, *ret_ty)?;
+                        self.emit_float_result(dst.float()?, XMM0, *ret_ty);
                     } else if *ret_ty == IrType::Bool {
                         self.emit(&[0x84, 0xc0]);
                         self.emit_setcc(dst.output(), 0x95);

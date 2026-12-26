@@ -68,14 +68,22 @@ impl HirTy {
             Type::F64 => HirTy::F64,
             Type::Bool => HirTy::Bool,
             Type::Unit => HirTy::Unit,
-            Type::Array(e, n) => HirTy::Array(Box::new(Self::from_ast(e, context_crate, defs, consts)?), *n),
+            Type::Array(e, n) => HirTy::Array(
+                Box::new(Self::from_ast(e, context_crate, defs, consts)?),
+                *n,
+            ),
             Type::NamedArray(e, name) => {
                 let len = consts
                     .get_usize(context_crate, name)
                     .ok_or_else(|| format!("unresolved array length constant `{}`", name))?;
-                HirTy::Array(Box::new(Self::from_ast(e, context_crate, defs, consts)?), len)
+                HirTy::Array(
+                    Box::new(Self::from_ast(e, context_crate, defs, consts)?),
+                    len,
+                )
             }
-            Type::Slice(e) => HirTy::Slice(Box::new(Self::from_ast(e, context_crate, defs, consts)?)),
+            Type::Slice(e) => {
+                HirTy::Slice(Box::new(Self::from_ast(e, context_crate, defs, consts)?))
+            }
             Type::Struct(name) => match defs.lookup(DefKind::Struct, context_crate, name) {
                 Some(id) => HirTy::Struct(id, Vec::new()),
                 None => match defs.lookup(DefKind::Enum, context_crate, name) {
@@ -87,13 +95,15 @@ impl HirTy {
                 Some(id) => HirTy::Enum(id, Vec::new()),
                 None => HirTy::Unknown(name.clone()),
             },
-            Type::Resource { name, state } => match defs.lookup(DefKind::Resource, context_crate, name) {
-                Some(def) => HirTy::Resource {
-                    def,
-                    state: state.clone(),
-                },
-                None => HirTy::Unknown(format!("{}@{}", name, state)),
-            },
+            Type::Resource { name, state } => {
+                match defs.lookup(DefKind::Resource, context_crate, name) {
+                    Some(def) => HirTy::Resource {
+                        def,
+                        state: state.clone(),
+                    },
+                    None => HirTy::Unknown(format!("{}@{}", name, state)),
+                }
+            }
             Type::Generic { name, args } => {
                 let mut hargs = Vec::with_capacity(args.len());
                 for a in args {
@@ -176,9 +186,14 @@ impl HirTy {
         }
         match self {
             HirTy::Slice(_) | HirTy::TypeParam(_) => true,
-            HirTy::Array(e, _) => e.contains_slice_or_tp(program, defs, consts, visiting, depth + 1),
+            HirTy::Array(e, _) => {
+                e.contains_slice_or_tp(program, defs, consts, visiting, depth + 1)
+            }
             HirTy::Struct(id, args) => {
-                if args.iter().any(|a| a.contains_slice_or_tp(program, defs, consts, visiting, depth + 1)) {
+                if args
+                    .iter()
+                    .any(|a| a.contains_slice_or_tp(program, defs, consts, visiting, depth + 1))
+                {
                     return true;
                 }
                 if !visiting.insert(*id) {
@@ -192,7 +207,15 @@ impl HirTy {
                     .is_some_and(|s| {
                         s.fields.iter().any(|(_, ft)| {
                             HirTy::from_ast(ft, &s.crate_name, defs, consts)
-                                .map(|ht| ht.contains_slice_or_tp(program, defs, consts, visiting, depth + 1))
+                                .map(|ht| {
+                                    ht.contains_slice_or_tp(
+                                        program,
+                                        defs,
+                                        consts,
+                                        visiting,
+                                        depth + 1,
+                                    )
+                                })
                                 .unwrap_or(true)
                         })
                     });
@@ -200,7 +223,10 @@ impl HirTy {
                 hit
             }
             HirTy::Enum(id, args) => {
-                if args.iter().any(|a| a.contains_slice_or_tp(program, defs, consts, visiting, depth + 1)) {
+                if args
+                    .iter()
+                    .any(|a| a.contains_slice_or_tp(program, defs, consts, visiting, depth + 1))
+                {
                     return true;
                 }
                 if !visiting.insert(*id) {
@@ -212,11 +238,22 @@ impl HirTy {
                     .iter()
                     .find(|e| e.name == entry.name && e.crate_name == entry.crate_name)
                     .is_some_and(|e| {
-                        e.variants.iter().filter_map(|v| v.payload.as_ref()).any(|pt| {
-                            HirTy::from_ast(pt, &e.crate_name, defs, consts)
-                                .map(|ht| ht.contains_slice_or_tp(program, defs, consts, visiting, depth + 1))
-                                .unwrap_or(true)
-                        })
+                        e.variants
+                            .iter()
+                            .filter_map(|v| v.payload.as_ref())
+                            .any(|pt| {
+                                HirTy::from_ast(pt, &e.crate_name, defs, consts)
+                                    .map(|ht| {
+                                        ht.contains_slice_or_tp(
+                                            program,
+                                            defs,
+                                            consts,
+                                            visiting,
+                                            depth + 1,
+                                        )
+                                    })
+                                    .unwrap_or(true)
+                            })
                     });
                 visiting.remove(id);
                 hit

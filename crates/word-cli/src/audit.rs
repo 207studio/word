@@ -53,7 +53,9 @@ fn substitute(ty: &Type, subst: &Subst) -> Type {
     match ty {
         Type::TypeParam(name) => subst.get(name).unwrap_or(ty).clone(),
         Type::Array(elem, len) => Type::Array(Box::new(substitute(elem, subst)), *len),
-        Type::NamedArray(elem, len) => Type::NamedArray(Box::new(substitute(elem, subst)), len.clone()),
+        Type::NamedArray(elem, len) => {
+            Type::NamedArray(Box::new(substitute(elem, subst)), len.clone())
+        }
         Type::Slice(elem) => Type::Slice(Box::new(substitute(elem, subst))),
         Type::Generic { name, args } => Type::Generic {
             name: name.clone(),
@@ -66,11 +68,20 @@ fn substitute(ty: &Type, subst: &Subst) -> Type {
 fn plain_params(params: &[ast::Param], subst: &Subst) -> Vec<ast::Param> {
     params
         .iter()
-        .map(|p| ast::Param { ty: substitute(&p.ty, subst), refinement: None, ..p.clone() })
+        .map(|p| ast::Param {
+            ty: substitute(&p.ty, subst),
+            refinement: None,
+            ..p.clone()
+        })
         .collect()
 }
 
-fn function(template: &ast::FnDecl, name: String, params: Vec<ast::Param>, ret_ty: Type) -> ast::FnDecl {
+fn function(
+    template: &ast::FnDecl,
+    name: String,
+    params: Vec<ast::Param>,
+    ret_ty: Type,
+) -> ast::FnDecl {
     ast::FnDecl {
         is_pub: false,
         crate_name: template.crate_name.clone(),
@@ -94,7 +105,11 @@ fn function(template: &ast::FnDecl, name: String, params: Vec<ast::Param>, ret_t
     }
 }
 
-fn instantiation(declared: &ast::Program, template: &ast::FnDecl, index: usize) -> Option<ast::Program> {
+fn instantiation(
+    declared: &ast::Program,
+    template: &ast::FnDecl,
+    index: usize,
+) -> Option<ast::Program> {
     let mut out = ast::Program::default();
     let mut subst = Subst::new();
     for (at, param) in template.type_params.iter().enumerate() {
@@ -114,13 +129,24 @@ fn instantiation(declared: &ast::Program, template: &ast::FnDecl, index: usize) 
             span: template.span,
         });
     }
-    let bounds = template.type_bounds.iter().flat_map(|(param, bs)| bs.iter().map(move |b| (param, b)));
+    let bounds = template
+        .type_bounds
+        .iter()
+        .flat_map(|(param, bs)| bs.iter().map(move |b| (param, b)));
     for (at, (param, bound)) in bounds.filter(|(_, b)| b.iface != "Copy").enumerate() {
         let mangled = bound.iface.replace("::", "__");
-        let iface = declared.ifaces.iter().find(|i| i.name == bound.iface || i.name == mangled)?;
+        let iface = declared
+            .ifaces
+            .iter()
+            .find(|i| i.name == bound.iface || i.name == mangled)?;
         let target_ty = subst.get(param)?.clone();
         let iface_args: Vec<Type> = bound.args.iter().map(|a| substitute(a, &subst)).collect();
-        let mut names: Subst = iface.type_params.iter().cloned().zip(iface_args.iter().cloned()).collect();
+        let mut names: Subst = iface
+            .type_params
+            .iter()
+            .cloned()
+            .zip(iface_args.iter().cloned())
+            .collect();
         names.insert("Self".to_string(), target_ty.clone());
         let mut method_fns = Vec::new();
         for method in &iface.methods {
@@ -144,22 +170,42 @@ fn instantiation(declared: &ast::Program, template: &ast::FnDecl, index: usize) 
             span: template.span,
         });
     }
-    let expr = |kind| ast::Expr { kind, span: template.span };
+    let expr = |kind| ast::Expr {
+        kind,
+        span: template.span,
+    };
     let params = plain_params(&template.params, &subst);
     let call = expr(ExprKind::Call {
         callee: template.name.clone(),
-        args: params.iter().map(|p| expr(ExprKind::Var(p.name.clone()))).collect(),
-        type_args: template.type_params.iter().map(|p| subst[p].clone()).collect(),
+        args: params
+            .iter()
+            .map(|p| expr(ExprKind::Var(p.name.clone())))
+            .collect(),
+        type_args: template
+            .type_params
+            .iter()
+            .map(|p| subst[p].clone())
+            .collect(),
     });
-    let mut caller = function(template, format!("{}{}", PLACEHOLDER, index), params, Type::Unit);
-    caller.body.push(ast::Stmt { kind: StmtKind::Expr(call), span: template.span });
+    let mut caller = function(
+        template,
+        format!("{}{}", PLACEHOLDER, index),
+        params,
+        Type::Unit,
+    );
+    caller.body.push(ast::Stmt {
+        kind: StmtKind::Expr(call),
+        span: template.span,
+    });
     out.functions.push(caller);
     Some(out)
 }
 
 fn instantiated(declared: &ast::Program, calls: &[ast::Program]) -> Vec<ast::Program> {
     let mut program = declared.clone();
-    calls.iter().for_each(|call| append(&mut program, call.clone()));
+    calls
+        .iter()
+        .for_each(|call| append(&mut program, call.clone()));
     match word_mono::monomorphize_program(&program) {
         Ok(mono) => vec![mono],
         Err(_) if calls.len() < 2 => Vec::new(),
@@ -172,9 +218,17 @@ fn instantiated(declared: &ast::Program, calls: &[ast::Program]) -> Vec<ast::Pro
     }
 }
 
-fn add_missing<T>(into: &mut Vec<T>, from: Vec<T>, key: impl Fn(&T) -> (String, String), keep: impl Fn(&T) -> bool) {
+fn add_missing<T>(
+    into: &mut Vec<T>,
+    from: Vec<T>,
+    key: impl Fn(&T) -> (String, String),
+    keep: impl Fn(&T) -> bool,
+) {
     let mut seen: BTreeSet<(String, String)> = into.iter().map(&key).collect();
-    into.extend(from.into_iter().filter(|item| keep(item) && seen.insert(key(item))));
+    into.extend(
+        from.into_iter()
+            .filter(|item| keep(item) && seen.insert(key(item))),
+    );
 }
 
 fn audited(declared: &ast::Program) -> Result<ast::Program, String> {
@@ -190,17 +244,40 @@ fn audited(declared: &ast::Program) -> Result<ast::Program, String> {
         for expanded in instantiated(declared, &calls) {
             let named = |crate_name: &str, name: &str| (crate_name.to_string(), name.to_string());
             let written = |name: &str| !name.starts_with(PLACEHOLDER);
-            add_missing(&mut program.functions, expanded.functions, |f| named(&f.crate_name, &f.name), |f| written(&f.name));
-            add_missing(&mut program.structs, expanded.structs, |s| named(&s.crate_name, &s.name), |_| true);
-            add_missing(&mut program.enums, expanded.enums, |e| named(&e.crate_name, &e.name), |_| true);
-            add_missing(&mut program.drops, expanded.drops, |d| named(&d.crate_name, &d.type_name), |_| true);
+            add_missing(
+                &mut program.functions,
+                expanded.functions,
+                |f| named(&f.crate_name, &f.name),
+                |f| written(&f.name),
+            );
+            add_missing(
+                &mut program.structs,
+                expanded.structs,
+                |s| named(&s.crate_name, &s.name),
+                |_| true,
+            );
+            add_missing(
+                &mut program.enums,
+                expanded.enums,
+                |e| named(&e.crate_name, &e.name),
+                |_| true,
+            );
+            add_missing(
+                &mut program.drops,
+                expanded.drops,
+                |d| named(&d.crate_name, &d.type_name),
+                |_| true,
+            );
         }
     }
     append(&mut program, templates(declared));
     Ok(program)
 }
 
-pub fn report(ws: &ResolvedWorkspace, budgets: &BTreeMap<String, BTreeSet<String>>) -> Result<EffectAuditReport, String> {
+pub fn report(
+    ws: &ResolvedWorkspace,
+    budgets: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<EffectAuditReport, String> {
     let declared = declarations(ws, &ws.graph.topo_order);
     let program = audited(&declared)?;
     let mut report = audit_program_effects_sealed(&program, budgets, &sealed_sets(ws));
@@ -208,10 +285,20 @@ pub fn report(ws: &ResolvedWorkspace, budgets: &BTreeMap<String, BTreeSet<String
         Some(at) => name[..at].trim_end_matches('_').to_string(),
         None => name.to_string(),
     };
-    let lists = report.crates.values_mut().map(|c| &mut c.violations).chain([&mut report.violations]);
+    let lists = report
+        .crates
+        .values_mut()
+        .map(|c| &mut c.violations)
+        .chain([&mut report.violations]);
     for violations in lists {
-        let place = |v: &word_verify::EffectBudgetViolation| (v.crate_name.clone(), v.effect.clone(), v.span);
-        let mut seen: Vec<_> = violations.iter().filter(|v| !v.fn_name.contains(PLACEHOLDER)).map(place).collect();
+        let place = |v: &word_verify::EffectBudgetViolation| {
+            (v.crate_name.clone(), v.effect.clone(), v.span)
+        };
+        let mut seen: Vec<_> = violations
+            .iter()
+            .filter(|v| !v.fn_name.contains(PLACEHOLDER))
+            .map(place)
+            .collect();
         violations.retain_mut(|v| {
             if !v.fn_name.contains(PLACEHOLDER) {
                 return true;

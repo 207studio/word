@@ -5,7 +5,7 @@ use std::process::{self, Command};
 
 use word_ir_interp::{interpret_entry_with_hosts, HostRegistry, InterpVal};
 
-use crate::json::{emit_error, emit_human_diag, emit_pkg_error, diag_to_json, wants_agent_format};
+use crate::json::{diag_to_json, emit_error, emit_human_diag, emit_pkg_error, wants_agent_format};
 use crate::link::{
     host_target, link_object, linked_target_program, take_std_flag, LinkError, TempDir, LINK_HINT,
 };
@@ -47,7 +47,13 @@ pub fn interpret(unit: Lowerable<'_>, steps: u64, leak_check: bool, agent_fmt: b
     };
     let mut out = std::io::stdout();
     if let Err(e) = out.write_all(&result.stdout).and_then(|()| out.flush()) {
-        fail(agent_fmt, "E_IO", &format!("failed to write stdout: {}", e), None, 4);
+        fail(
+            agent_fmt,
+            "E_IO",
+            &format!("failed to write stdout: {}", e),
+            None,
+            4,
+        );
     }
     let code = match result.ret {
         InterpVal::Scalar(v) => (v & 255) as i32,
@@ -88,12 +94,24 @@ pub fn cmd_ws_run(args: &[String]) {
         } else if arg == "--crate" {
             match iter.next() {
                 Some(c) => crate_filter = Some(c),
-                None => fail(agent_fmt, "E_CLI_USAGE", "missing value for `--crate`", Some(USAGE), 2),
+                None => fail(
+                    agent_fmt,
+                    "E_CLI_USAGE",
+                    "missing value for `--crate`",
+                    Some(USAGE),
+                    2,
+                ),
             }
         } else if let Some(j) = arg.strip_prefix("--jobs=") {
             match j.parse::<usize>() {
                 Ok(n) if n >= 1 => jobs = n,
-                _ => fail(agent_fmt, "E_CLI_USAGE", "invalid --jobs value", Some(USAGE), 2),
+                _ => fail(
+                    agent_fmt,
+                    "E_CLI_USAGE",
+                    "invalid --jobs value",
+                    Some(USAGE),
+                    2,
+                ),
             }
         } else if arg == "--no-cache" {
             use_cache = false;
@@ -112,7 +130,13 @@ pub fn cmd_ws_run(args: &[String]) {
     }
 
     let Some(target) = host_target() else {
-        fail(agent_fmt, "E_TARGET_UNSUPPORTED", "`ws run` is not supported on this host", None, 2);
+        fail(
+            agent_fmt,
+            "E_TARGET_UNSUPPORTED",
+            "`ws run` is not supported on this host",
+            None,
+            2,
+        );
     };
     let dir = Path::new(dir.unwrap_or("."));
     let ws = match load::workspace(dir, target, std_dir.as_deref()) {
@@ -142,7 +166,13 @@ pub fn cmd_ws_run(args: &[String]) {
             ),
         },
         None if bins.len() == 1 => bins[0].to_string(),
-        None => fail(agent_fmt, "E_CLI_USAGE", "`ws run` needs `--crate=<bin>`", Some(USAGE), 2),
+        None => fail(
+            agent_fmt,
+            "E_CLI_USAGE",
+            "`ws run` needs `--crate=<bin>`",
+            Some(USAGE),
+            2,
+        ),
     };
 
     let closure = match ws.graph.transitive_closure(&bin) {
@@ -152,11 +182,17 @@ pub fn cmd_ws_run(args: &[String]) {
             process::exit(2);
         }
     };
-    if let Some(dep) = closure.iter().find(|c| !ws.graph.crate_supports_target(c, target)) {
+    if let Some(dep) = closure
+        .iter()
+        .find(|c| !ws.graph.crate_supports_target(c, target))
+    {
         fail(
             agent_fmt,
             "E_TARGET_UNSUPPORTED",
-            &format!("crate '{}' does not support the host target '{}'", dep, target),
+            &format!(
+                "crate '{}' does not support the host target '{}'",
+                dep, target
+            ),
             None,
             2,
         );
@@ -213,6 +249,12 @@ pub fn cmd_ws_run(args: &[String]) {
     drop(temp);
     match status {
         Ok(st) => process::exit(exit_code_of(st)),
-        Err(e) => fail(agent_fmt, "E_EXEC", &format!("failed to execute: {}", e), None, 4),
+        Err(e) => fail(
+            agent_fmt,
+            "E_EXEC",
+            &format!("failed to execute: {}", e),
+            None,
+            4,
+        ),
     }
 }

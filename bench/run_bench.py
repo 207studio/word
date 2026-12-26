@@ -16,7 +16,19 @@ from pathlib import Path
 
 BENCH = Path(__file__).resolve().parent
 ROOT = BENCH.parent
-KERNELS = ("sum", "bsearch", "collections")
+INPUTS = {
+    "sum": (12345, 150000000),
+    "bsearch": (1048576, 12345, 1500000),
+    "collections": (200000, 16),
+    "hash_churn": (200000, 4),
+}
+EXPECTED = {
+    "sum": "379213923212553708",
+    "bsearch": "311071555929346233",
+    "collections": "-3404350292748359104",
+    "hash_churn": "-4012820092227209216",
+}
+KERNELS = tuple(INPUTS)
 DEFAULT_VARIANTS = ("word-fast", "word", "cc-O0", "cc-O2")
 SPREAD_LIMIT = 0.20
 
@@ -54,6 +66,48 @@ def find_blood(explicit):
     return [vein, "blood"] if vein else [path.resolve()]
 
 
+def input_graph(ir, kernel, expected):
+    main = ir.partition("fn @main(")[2].partition("\n}")[0]
+    setup, clock, _ = main.partition("intrinsic clock_now_ns()")
+    literal = r"(?m)^[ \t]*(v\d+): i64 = const\.i64 (-?\d+)\n"
+    constants = dict(re.findall(literal, main))
+    calls = re.findall(r"(v\d+): i64 = call @bench_input\((v\d+)\)", setup)
+    inputs = tuple(int(constants[arg]) for _, arg in calls if arg in constants)
+    if not clock or inputs != expected or len(calls) != len(inputs):
+        sys.exit(f"FAIL: {kernel} expected opaque inputs {expected}, found {inputs}")
+    for value, arg in calls:
+        if not re.search(rf"(?:\blt |\bjmp bb|\bcall @)[^\n]*\b{value}\b", main):
+            sys.exit(f"FAIL: {kernel} bypasses the opaque input for {constants[arg]}")
+    names = {}
+
+    def operand(match):
+        name = match[0]
+        if name in constants:
+            return f"i64({constants[name]})"
+        return names.setdefault(name, f"v{len(names)}")
+
+    body = re.sub(literal, "", main)
+    body = re.sub(r"call @bench_input\(v\d+\)", "call @bench_input()", body)
+    return re.sub(r"\bv\d+\b", operand, body)
+
+
+def check_inputs(wordc, kernel):
+    def graph(path, values):
+        ir = capture([wordc, "ir", path, "--target=macos-arm64", f"--std={ROOT / 'std' / 'word-std'}"])
+        return input_graph(ir, kernel, values)
+
+    source = BENCH / "kernels" / f"{kernel}.word"
+    expected = INPUTS[kernel]
+    original = graph(source, expected)
+    changed = re.sub(r"\bbench_input\((\d+)\)", lambda m: f"bench_input({int(m[1]) + 1})", source.read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = Path(tmp) / source.name
+        probe.write_text(changed)
+        if graph(probe, tuple(x + 1 for x in expected)) != original:
+            sys.exit(f"FAIL: {kernel} optimized computation depends on constant input values")
+    return expected
+
+
 def build(wordc, blood, variants, out, baseline=None):
     binaries = {}
     build_times = {}
@@ -76,7 +130,8 @@ def build(wordc, blood, variants, out, baseline=None):
                 cmd = [*blood, "build", "--" + variant[6:], f"bench_kernels.{kernel}.main", "-o", binary]
                 cwd = blood_dir
             else:
-                cmd = ["cc", variant[2:], "-Wall", "-Wextra", "-Werror", BENCH / "kernels" / f"{kernel}.c", "-o", binary]
+                flags = ["-O2", "-DWORD_BENCH_COMPACT_MAP"] if variant == "cc-compact-O2" else [variant[2:]]
+                cmd = ["cc", *flags, "-Wall", "-Wextra", "-Werror", BENCH / "kernels" / f"{kernel}.c", "-o", binary]
             t0 = time.perf_counter()
             capture(cmd, cwd=cwd)
             build_times[f"{kernel}-{variant}"] = time.perf_counter() - t0
@@ -116,9 +171,12 @@ def measure(binaries, kernels, variants, runs):
     samples = {c: ([], [], []) for c in cells}
     results = {k: set() for k in kernels}
     for i in range(runs):
-        shift = i % len(cells)
-        for cell in cells[shift:] + cells[:shift]:
+        shift = i % len(variants)
+        order = variants[shift:] + variants[:shift]
+        for cell in ((k, v) for k in kernels for v in order):
             result, inner, wall, rss = run_once(binaries[cell])
+            if result != EXPECTED[cell[0]]:
+                sys.exit(f"FAIL: {cell} returned {result}, expected {EXPECTED[cell[0]]}")
             results[cell[0]].add((cell[1], result))
             samples[cell][0].append(inner)
             samples[cell][1].append(wall)
@@ -160,8 +218,14 @@ def main():
     parser.add_argument("--baseline-wordc", help="interleave the same WORD variants built by a previous compiler")
     parser.add_argument("--blood", help="prebuilt blood compiler path")
     parser.add_argument("--include-blood", action="store_true", help="include blood-release variant")
-    parser.add_argument("--variants", help="comma-separated variants override")
+    parser.add_argument("--check-inputs", action="store_true", help="check optimized WORD input dependencies without timing")
+    parser.add_argument("--variants", help="comma-separated builds, including cc-compact-O2 for the compact collections map")
     args = parser.parse_args()
+    if args.check_inputs:
+        wordc = find_wordc(args.wordc)
+        for kernel in KERNELS:
+            print(f"{kernel} runtime inputs {check_inputs(wordc, kernel)}")
+        return
     if args.runs < 3 or args.attempts < 1:
         parser.error("--runs must be >= 3 and --attempts >= 1")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
@@ -191,6 +255,8 @@ def main():
     report = {"date": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
               "machine": machine(), "runs": args.runs, "variants": list(variants)}
     wordc = find_wordc(args.wordc)
+    if "word" in variants:
+        report["opaque_inputs"] = {name: check_inputs(wordc, name) for name in KERNELS}
     report["wordc"] = {"path": str(wordc), "bytes": wordc.stat().st_size,
                        "sha256": hashlib.sha256(wordc.read_bytes()).hexdigest(),
                        "git_head": capture(["git", "rev-parse", "HEAD"], cwd=ROOT).strip(),
@@ -204,8 +270,10 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         binaries, build_times = build(wordc, blood, variants, Path(tmp), baseline)
         sizes = {f"{k}-{v}": {"file": b.stat().st_size, "text": text_bytes(b)} for (k, v), b in binaries.items()}
-        for binary in binaries.values():
-            run_once(binary)
+        for (kernel, variant), binary in binaries.items():
+            checksum = run_once(binary)[0]
+            if checksum != EXPECTED[kernel]:
+                sys.exit(f"FAIL: {kernel} {variant} warmup checksum {checksum}, expected {EXPECTED[kernel]}")
         load_before = os.getloadavg()[0]
         first = measure(binaries, KERNELS, variants, args.runs)
         kernels = {}

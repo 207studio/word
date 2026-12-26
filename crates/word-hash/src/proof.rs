@@ -2,15 +2,15 @@ use std::collections::{BTreeMap, HashMap};
 
 use word_ast::ast::{FnDecl, Program};
 
-use crate::DOMAIN_PROOF_V2;
 use crate::builtins::is_builtin_callee;
 use crate::contract::contract_hash;
 use crate::expand::Closure;
 use crate::hasher::DomainHasher;
 use crate::index::ProgramIndex;
-use crate::refs::{SymbolRefs, collect_fn_sig_refs};
+use crate::refs::{collect_fn_sig_refs, SymbolRefs};
 use crate::sealed;
 use crate::stmt::hash_stmt;
+use crate::DOMAIN_PROOF_V2;
 
 /// Context passed to [`proof_unit_hash`].
 ///

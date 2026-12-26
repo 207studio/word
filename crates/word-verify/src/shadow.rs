@@ -17,7 +17,9 @@ impl Renamer {
 
     fn declare(&mut self, name: &mut String) {
         let enclosing = self.scopes.len().saturating_sub(1);
-        let shadows = self.scopes[..enclosing].iter().any(|s| s.contains_key(name.as_str()));
+        let shadows = self.scopes[..enclosing]
+            .iter()
+            .any(|s| s.contains_key(name.as_str()));
         let to = if shadows {
             self.fresh += 1;
             format!("{}~{}", name, self.fresh)
@@ -84,14 +86,25 @@ impl Renamer {
 
     fn stmt(&mut self, s: &mut Stmt) {
         match &mut s.kind {
-            StmtKind::Let { name, value, refinement, .. } => {
+            StmtKind::Let {
+                name,
+                value,
+                refinement,
+                ..
+            } => {
                 self.expr(value);
                 self.declare(name);
                 if let Some(r) = refinement {
                     self.expr(r);
                 }
             }
-            StmtKind::LetMatch { name, scrutinee, arms, refinement, .. } => {
+            StmtKind::LetMatch {
+                name,
+                scrutinee,
+                arms,
+                refinement,
+                ..
+            } => {
                 self.expr(scrutinee);
                 self.arms(arms);
                 self.declare(name);
@@ -111,19 +124,35 @@ impl Renamer {
                 self.expr(value);
                 self.resolve(target);
             }
-            StmtKind::IndexAssign { array, index, value } => {
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
                 self.expr(index);
                 self.expr(value);
                 self.resolve(array);
             }
-            StmtKind::If { cond, then_body, else_body } => {
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 self.expr(cond);
                 self.block(then_body);
                 self.block(else_body);
             }
-            StmtKind::While { cond, invariants, decreases, body } => {
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
                 self.expr(cond);
-                invariants.iter_mut().chain(decreases.iter_mut()).for_each(|e| self.expr(e));
+                invariants
+                    .iter_mut()
+                    .chain(decreases.iter_mut())
+                    .for_each(|e| self.expr(e));
                 self.block(body);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => self.expr(e),
@@ -134,8 +163,15 @@ impl Renamer {
 }
 
 pub(crate) fn rename_shadowed(f: &FnDecl) -> Vec<Stmt> {
-    let params = f.params.iter().map(|p| (p.name.clone(), p.name.clone())).collect();
-    let mut renamer = Renamer { scopes: vec![params], fresh: 0 };
+    let params = f
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), p.name.clone()))
+        .collect();
+    let mut renamer = Renamer {
+        scopes: vec![params],
+        fresh: 0,
+    };
     let mut body = f.body.clone();
     renamer.block(&mut body);
     body

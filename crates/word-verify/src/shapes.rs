@@ -41,17 +41,30 @@ impl Shapes {
         self.walk(name, args, source, &mut Vec::new())
     }
 
-    fn walk(&self, name: &str, args: &[Type], source: &ShapeSource<'_>, active: &mut Vec<String>) -> Shape {
+    fn walk(
+        &self,
+        name: &str,
+        args: &[Type],
+        source: &ShapeSource<'_>,
+        active: &mut Vec<String>,
+    ) -> Shape {
         let key = type_key(name, args);
         if let Some(shape) = self.0.borrow().get(&key) {
             return *shape;
         }
         if active.iter().filter(|n| *n == name).count() >= SAME_NAME_NESTING_LIMIT {
-            return Shape { paths: u64::MAX, slice_paths: 1, invariants: true };
+            return Shape {
+                paths: u64::MAX,
+                slice_paths: 1,
+                invariants: true,
+            };
         }
         active.push(name.to_string());
         self.0.borrow_mut().insert(key.clone(), Shape::default());
-        let mut shape = Shape { invariants: (source.invariants)(name), ..Shape::default() };
+        let mut shape = Shape {
+            invariants: (source.invariants)(name),
+            ..Shape::default()
+        };
         for ty in (source.fields)(name, args).unwrap_or_default() {
             let field = self.field(&ty, source, active);
             shape.paths = shape.paths.saturating_add(field.paths.saturating_add(1));
@@ -64,15 +77,24 @@ impl Shapes {
     }
 
     fn field(&self, ty: &Type, source: &ShapeSource<'_>, active: &mut Vec<String>) -> Shape {
-        let carrier = Shape { slice_paths: 1, ..Shape::default() };
+        let carrier = Shape {
+            slice_paths: 1,
+            ..Shape::default()
+        };
         match ty {
             Type::Slice(_) | Type::Enum(_) | Type::TypeParam(_) => carrier,
             Type::Array(e, _) | Type::NamedArray(e, _) => {
                 let element = self.field(e, source, active);
-                Shape { paths: 0, slice_paths: element.slice_paths.min(1), invariants: element.invariants }
+                Shape {
+                    paths: 0,
+                    slice_paths: element.slice_paths.min(1),
+                    invariants: element.invariants,
+                }
             }
             Type::Struct(sub) => self.walk(sub, &[], source, active),
-            Type::Generic { name, args } if (source.fields)(name, args).is_some() => self.walk(name, args, source, active),
+            Type::Generic { name, args } if (source.fields)(name, args).is_some() => {
+                self.walk(name, args, source, active)
+            }
             Type::Generic { .. } => carrier,
             _ => Shape::default(),
         }
@@ -82,10 +104,22 @@ impl Shapes {
 impl<'a> Verifier<'a> {
     pub(crate) fn struct_shape(&self, name: &str, args: &[Type]) -> Shape {
         let fields = |n: &str, a: &[Type]| {
-            self.struct_fields_substituted(n, a).map(|fs| fs.into_iter().map(|(_, t, _)| t).collect())
+            self.struct_fields_substituted(n, a)
+                .map(|fs| fs.into_iter().map(|(_, t, _)| t).collect())
         };
-        let invariants = |n: &str| self.types.struct_decl("", n).is_some_and(|d| !d.invariants.is_empty());
-        self.shapes.of(name, args, &ShapeSource { fields: &fields, invariants: &invariants })
+        let invariants = |n: &str| {
+            self.types
+                .struct_decl("", n)
+                .is_some_and(|d| !d.invariants.is_empty())
+        };
+        self.shapes.of(
+            name,
+            args,
+            &ShapeSource {
+                fields: &fields,
+                invariants: &invariants,
+            },
+        )
     }
 
     pub(crate) fn expands(&self, name: &str, args: &[Type]) -> bool {
@@ -107,7 +141,10 @@ impl<'a> Verifier<'a> {
         self.program
             .structs
             .iter()
-            .filter(|s| s.type_params.is_empty() && self.struct_shape(&s.name, &[]).slice_paths > SLICE_PATH_LIMIT)
+            .filter(|s| {
+                s.type_params.is_empty()
+                    && self.struct_shape(&s.name, &[]).slice_paths > SLICE_PATH_LIMIT
+            })
             .map(|s| (s.name.clone(), s.crate_name.clone(), s.span))
             .collect()
     }
@@ -115,6 +152,7 @@ impl<'a> Verifier<'a> {
 
 pub(crate) fn hidden_by_truncation(subst: &HashMap<String, LinExpr>, path: &str) -> bool {
     subst.keys().any(|k| {
-        k.strip_suffix('*').is_some_and(|prefix| path.starts_with(prefix))
+        k.strip_suffix('*')
+            .is_some_and(|prefix| path.starts_with(prefix))
     })
 }

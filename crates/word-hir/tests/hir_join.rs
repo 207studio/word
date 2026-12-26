@@ -104,7 +104,10 @@ fn every_integer_pair_joins_the_same_way_in_any_order() {
 #[test]
 fn the_join_is_the_widest_of_all_elements() {
     let params = "a: i8, b: u8, c: i16";
-    assert_eq!(every_order(params, &["a", "b", "c"]), Some(arr(HirTy::I16, 3)));
+    assert_eq!(
+        every_order(params, &["a", "b", "c"]),
+        Some(arr(HirTy::I16, 3))
+    );
     assert_eq!(
         every_order(params, &["[a, 1]", "[b, 1]", "[c, 1]"]),
         Some(arr(arr(HirTy::I16, 2), 3))
@@ -177,7 +180,9 @@ fn aggregate_elements_need_equal_types() {
         );
         (!unknown(&ty)).then_some(ty)
     };
-    assert!(matches!(joined(&["S {}", "s"]), Some(HirTy::Array(e, 2)) if matches!(*e, HirTy::Struct(..))));
+    assert!(
+        matches!(joined(&["S {}", "s"]), Some(HirTy::Array(e, 2)) if matches!(*e, HirTy::Struct(..)))
+    );
     for elems in [
         ["S {}", "T {}"],
         ["S {}", "1"],
@@ -240,7 +245,11 @@ fn the_verifier_join_matches_the_hir_join() {
             match verifier {
                 Some(t) => {
                     joined += 1;
-                    assert_eq!(lowered.to_ast(&hir.defs), word_ast::ast::Type::Array(Box::new(t), 2), "{src}");
+                    assert_eq!(
+                        lowered.to_ast(&hir.defs),
+                        word_ast::ast::Type::Array(Box::new(t), 2),
+                        "{src}"
+                    );
                 }
                 None => assert!(unknown(&lowered), "{src}: {lowered:?}"),
             }
@@ -261,7 +270,13 @@ fn builtin_results_follow_the_operand_and_type_arguments() {
         of("mem.slice::<u16>(n, n)"),
         HirTy::Slice(Box::new(HirTy::U16))
     );
-    for value in ["os.nope()", "slice.get(q, 0)", "[os.nope()]", "-os.nope()", "os.nope() + 1"] {
+    for value in [
+        "os.nope()",
+        "slice.get(q, 0)",
+        "[os.nope()]",
+        "-os.nope()",
+        "os.nope() + 1",
+    ] {
         assert!(unknown(&of(value)), "{value}");
     }
 }

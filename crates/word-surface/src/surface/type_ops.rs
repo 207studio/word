@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use word_ast::ast::*;
 
-use super::{MethodImpl, collect_ident_names_expr};
+use super::{collect_ident_names_expr, MethodImpl};
 
 pub(super) fn strip_module_path(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
@@ -180,16 +180,9 @@ pub(super) fn unify_type_params(pat: &Type, actual: &Type, subst: &mut HashMap<S
         (Type::Slice(a), Type::Slice(b))
         | (Type::Array(a, _), Type::Array(b, _))
         | (Type::NamedArray(a, _), Type::NamedArray(b, _)) => unify_type_params(a, b, subst),
-        (
-            Type::Generic {
-                name: n1,
-                args: a1,
-            },
-            Type::Generic {
-                name: n2,
-                args: a2,
-            },
-        ) if strip_qualifier(n1) == strip_qualifier(n2) && a1.len() == a2.len() => {
+        (Type::Generic { name: n1, args: a1 }, Type::Generic { name: n2, args: a2 })
+            if strip_qualifier(n1) == strip_qualifier(n2) && a1.len() == a2.len() =>
+        {
             for (x, y) in a1.iter().zip(a2.iter()) {
                 unify_type_params(x, y, subst);
             }

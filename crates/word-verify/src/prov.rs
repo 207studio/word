@@ -67,7 +67,10 @@ fn may_match(a: &str, b: &str) -> bool {
 }
 
 fn same_start(a: &str, b: &str) -> bool {
-    a.bytes().zip(b.bytes()).take_while(|(x, y)| *x != b'[' && *y != b'[').all(|(x, y)| x == y)
+    a.bytes()
+        .zip(b.bytes())
+        .take_while(|(x, y)| *x != b'[' && *y != b'[')
+        .all(|(x, y)| x == y)
 }
 
 fn covers(killed: &[&str], path: &[&str]) -> bool {
@@ -82,7 +85,10 @@ pub(crate) fn is_exact(path: &str) -> bool {
 
 impl Ids {
     pub(crate) fn new() -> Self {
-        Ids { sources: vec![Source::Zero], index: HashMap::from([(Source::Zero, 0)]) }
+        Ids {
+            sources: vec![Source::Zero],
+            index: HashMap::from([(Source::Zero, 0)]),
+        }
     }
 
     pub(crate) fn id(&mut self, source: Source) -> Origin {
@@ -157,10 +163,18 @@ impl Ids {
     pub(crate) fn covered_by(&self, killed: Origin) -> Origins {
         let (root, path) = self.split(killed);
         let at = segments(path);
-        let below = self.sources.iter().enumerate().filter_map(|(i, s)| match s {
-            Source::Field(r, p) if *r == root && same_start(path, p) && covers(&at, &segments(p)) => Some((i, false)),
-            _ => None,
-        });
+        let below = self
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                Source::Field(r, p)
+                    if *r == root && same_start(path, p) && covers(&at, &segments(p)) =>
+                {
+                    Some((i, false))
+                }
+                _ => None,
+            });
         std::iter::once(killed).chain(below).collect()
     }
 
@@ -170,7 +184,9 @@ impl Ids {
             return None;
         }
         let (at, path) = (segments(at), segments(path));
-        let rest = path.get(at.len()..).filter(|rest| path.starts_with(&at) && !rest.is_empty())?;
+        let rest = path
+            .get(at.len()..)
+            .filter(|rest| path.starts_with(&at) && !rest.is_empty())?;
         (!rest.contains(&"*")).then(|| rest.concat())
     }
 
@@ -186,7 +202,13 @@ impl Ids {
         out
     }
 
-    pub(crate) fn project(&mut self, paths: &Paths, rel: &str, freed: &Freed, sweep: Mask) -> Paths {
+    pub(crate) fn project(
+        &mut self,
+        paths: &Paths,
+        rel: &str,
+        freed: &Freed,
+        sweep: Mask,
+    ) -> Paths {
         if rel.is_empty() {
             return paths.clone();
         }
@@ -197,13 +219,22 @@ impl Ids {
         for k in paths.keys() {
             let have = segments(k);
             let n = have.len().min(want.len());
-            if !have[..n].iter().zip(&want[..n]).all(|(a, b)| may_match(a, b)) {
+            if !have[..n]
+                .iter()
+                .zip(&want[..n])
+                .all(|(a, b)| may_match(a, b))
+            {
                 continue;
             }
             let same = have[..n] == want[..n];
             if have.len() >= want.len() {
                 let rest: String = have[n..].concat();
-                join_slot(if same { &mut exact } else { &mut near }.entry(rest).or_default(), &paths[k]);
+                join_slot(
+                    if same { &mut exact } else { &mut near }
+                        .entry(rest)
+                        .or_default(),
+                    &paths[k],
+                );
             } else if parent.is_none_or(|(len, s, _)| (n, same) > (len, s)) {
                 parent = Some((n, same, k));
             }
@@ -268,7 +299,9 @@ pub(crate) fn single(o: Origin) -> Paths {
 }
 
 pub(crate) fn is_zero(paths: &Paths) -> bool {
-    paths.get("").is_some_and(|s| s.len() == 1 && s.contains_key(&ZERO))
+    paths
+        .get("")
+        .is_some_and(|s| s.len() == 1 && s.contains_key(&ZERO))
 }
 
 pub(crate) fn embed(dst: &mut Paths, rel: &str, src: &Paths) {
@@ -303,7 +336,8 @@ pub(crate) fn write(dst: &mut Paths, rel: &str, src: &Paths, strong: bool) {
 }
 
 fn mentions(text: &str, name: &str) -> bool {
-    text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|t| t == name)
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|t| t == name)
 }
 
 pub(crate) fn names_in(e: &Expr, out: &mut BTreeSet<String>) -> bool {
@@ -313,7 +347,9 @@ pub(crate) fn names_in(e: &Expr, out: &mut BTreeSet<String>) -> bool {
             out.insert(n.clone());
             true
         }
-        ExprKind::FieldAccess(b, _) | ExprKind::Cast(b, _) | ExprKind::UnOp(_, b) => names_in(b, out),
+        ExprKind::FieldAccess(b, _) | ExprKind::Cast(b, _) | ExprKind::UnOp(_, b) => {
+            names_in(b, out)
+        }
         ExprKind::BinOp(_, l, r) => names_in(l, out) && names_in(r, out),
         ExprKind::Call { callee, .. } => callee == "mem.size_of",
         _ => false,
@@ -330,7 +366,11 @@ pub(crate) fn index_key(e: &Expr) -> String {
             ExprKind::Int(n) => return format!("[|{}]", offset.wrapping_add(*n)),
             ExprKind::BinOp(op @ (BinOp::Add | BinOp::Sub), l, r) => match (&l.kind, &r.kind) {
                 (_, ExprKind::Int(n)) => {
-                    offset = if *op == BinOp::Add { offset.wrapping_add(*n) } else { offset.wrapping_sub(*n) };
+                    offset = if *op == BinOp::Add {
+                        offset.wrapping_add(*n)
+                    } else {
+                        offset.wrapping_sub(*n)
+                    };
                     base = l;
                 }
                 (ExprKind::Int(n), _) if *op == BinOp::Add => {
@@ -342,7 +382,11 @@ pub(crate) fn index_key(e: &Expr) -> String {
             _ => break,
         }
     }
-    format!("[{}|{}]", base.to_source().replace(['[', ']', '|'], "_"), offset)
+    format!(
+        "[{}|{}]",
+        base.to_source().replace(['[', ']', '|'], "_"),
+        offset
+    )
 }
 
 pub(crate) fn reindexed(path: &str, name: &str, step: Option<i64>) -> Option<String> {
@@ -356,7 +400,9 @@ pub(crate) fn reindexed(path: &str, name: &str, step: Option<i64>) -> Option<Str
             Some((base, offset)) if mentions(base, name) => {
                 changed = true;
                 match (step, offset.parse::<i64>()) {
-                    (Some(by), Ok(at)) if base == name => format!("[{base}|{}]", at.wrapping_sub(by)),
+                    (Some(by), Ok(at)) if base == name => {
+                        format!("[{base}|{}]", at.wrapping_sub(by))
+                    }
                     _ => ANY_INDEX.to_string(),
                 }
             }
@@ -397,7 +443,12 @@ pub(crate) struct Placement {
 impl Placement {
     pub(crate) fn coarsen(&mut self) {
         while self.kills.len() > KILL_LIMIT {
-            let deepest = self.kills.keys().map(|(_, p)| segments(p).len()).max().unwrap_or(0);
+            let deepest = self
+                .kills
+                .keys()
+                .map(|(_, p)| segments(p).len())
+                .max()
+                .unwrap_or(0);
             if deepest == 0 {
                 return;
             }

@@ -51,9 +51,19 @@ fn assert_sound(seed: u64, q: &Query) -> SatResult {
                 assert_eq!(a.eval(m), Some(true), "bad model {m:?}\n{}", context());
             }
             if let Some(goal) = &q.goal {
-                assert_eq!(goal.eval(m), Some(false), "bad counterexample {m:?}\n{}", context());
+                assert_eq!(
+                    goal.eval(m),
+                    Some(false),
+                    "bad counterexample {m:?}\n{}",
+                    context()
+                );
             }
-            assert_eq!(formula.eval(m), Some(true), "bad model {m:?}\n{}", context());
+            assert_eq!(
+                formula.eval(m),
+                Some(true),
+                "bad model {m:?}\n{}",
+                context()
+            );
         }
         SatResult::Unknown(_) => {}
     }
@@ -154,11 +164,17 @@ fn run_seed(seed: u64) {
         boxed.record(&q, &result);
     }
 
-    assert!(tally.formulas + boxed.formulas >= 600, "{tally:?} {boxed:?}");
+    assert!(
+        tally.formulas + boxed.formulas >= 600,
+        "{tally:?} {boxed:?}"
+    );
     assert!(tally.sat >= 100 && tally.unsat >= 100, "vacuous: {tally:?}");
     assert!(tally.unknown * 20 <= tally.formulas, "undecided: {tally:?}");
     assert_eq!(boxed.formulas, PER_SEED_SMALL_BOX);
-    assert!(boxed.unknown * 20 <= boxed.formulas, "completeness floor: {boxed:?}");
+    assert!(
+        boxed.unknown * 20 <= boxed.formulas,
+        "completeness floor: {boxed:?}"
+    );
     assert!(boxed.sat >= 50 && boxed.unsat >= 50, "vacuous: {boxed:?}");
 }
 
@@ -213,7 +229,10 @@ fn boundary_queries_are_never_unsat_when_an_edge_witness_exists() {
             );
         }
     }
-    assert!(witnessed >= 200, "only {witnessed} witnessed boundary queries");
+    assert!(
+        witnessed >= 200,
+        "only {witnessed} witnessed boundary queries"
+    );
 }
 
 fn collect_constants(f: &Formula, out: &mut Vec<i128>) {

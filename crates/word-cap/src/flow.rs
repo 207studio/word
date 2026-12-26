@@ -15,7 +15,10 @@ pub(crate) fn enum_variants(program: &Program) -> EnumVariants {
             keys.push(format!("{}::{}", e.crate_name, e.name));
         }
         for key in keys {
-            variants.entry(key).or_default().extend(e.variants.iter().map(|v| v.name.clone()));
+            variants
+                .entry(key)
+                .or_default()
+                .extend(e.variants.iter().map(|v| v.name.clone()));
         }
     }
     variants
@@ -31,8 +34,14 @@ impl Exits<'_> {
         stmts.iter().any(|s| match &s.kind {
             StmtKind::Return(_) | StmtKind::Break => true,
             StmtKind::Expr(e) | StmtKind::Let { value: e, .. } => self.expr_exits(e),
-            StmtKind::If { then_body, else_body, .. } => self.both_exit(then_body, else_body),
-            StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => self.all_arms_exit(arms),
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => self.both_exit(then_body, else_body),
+            StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
+                self.all_arms_exit(arms)
+            }
             _ => false,
         })
     }
@@ -42,11 +51,17 @@ impl Exits<'_> {
     }
 
     pub(crate) fn is_exhaustive(&self, arms: &[MatchArm]) -> bool {
-        let patterns = || arms.iter().filter_map(|a| a.pattern.as_ref().map(|p| &p.kind));
+        let patterns = || {
+            arms.iter()
+                .filter_map(|a| a.pattern.as_ref().map(|p| &p.kind))
+        };
         if arms.iter().any(|a| a.pattern.is_none()) {
             return true;
         }
-        if [true, false].iter().all(|b| patterns().any(|p| matches!(p, ExprKind::Bool(v) if v == b))) {
+        if [true, false]
+            .iter()
+            .all(|b| patterns().any(|p| matches!(p, ExprKind::Bool(v) if v == b)))
+        {
             return true;
         }
         let covered: BTreeSet<&str> = patterns()
@@ -67,7 +82,11 @@ impl Exits<'_> {
 
     fn expr_exits(&self, e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::IfExpr { then_body, else_body, .. } => self.both_exit(then_body, else_body),
+            ExprKind::IfExpr {
+                then_body,
+                else_body,
+                ..
+            } => self.both_exit(then_body, else_body),
             ExprKind::MatchExpr { arms, .. } => self.all_arms_exit(arms),
             _ => diverges(e),
         }
@@ -100,7 +119,11 @@ fn may_break(stmts: &[Stmt]) -> bool {
             for_each_stmt_expr(s, &mut |e| exprs.push(e));
             while let Some(e) = exprs.pop() {
                 match &e.kind {
-                    ExprKind::IfExpr { cond, then_body, else_body } => {
+                    ExprKind::IfExpr {
+                        cond,
+                        then_body,
+                        else_body,
+                    } => {
                         exprs.push(cond);
                         blocks.extend([then_body.as_slice(), else_body]);
                     }

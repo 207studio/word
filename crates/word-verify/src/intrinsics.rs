@@ -1,5 +1,5 @@
-use crate::struct_ssa::RetFields;
 use crate::smt_bridge::Obligation;
+use crate::struct_ssa::RetFields;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
@@ -85,13 +85,23 @@ impl<'a> Verifier<'a> {
                 span,
                 format!("`{}` is not supported on target `{}`", callee, self.target),
                 Some(format!("target {} provides {}", self.target, callee)),
-                format!("restrict `{}` to a target that provides it, or pass the data in as arguments", callee),
+                format!(
+                    "restrict `{}` to a target that provides it, or pass the data in as arguments",
+                    callee
+                ),
             );
         }
     }
 
     fn intrinsic_error(&mut self, f: &FnDecl, code: &'static str, span: &Span, message: String) {
-        self.emit_fn_diag(f, code, span, message, None, "see the intrinsic reference".to_string());
+        self.emit_fn_diag(
+            f,
+            code,
+            span,
+            message,
+            None,
+            "see the intrinsic reference".to_string(),
+        );
     }
 
     fn linear_exposed(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
@@ -104,7 +114,10 @@ impl<'a> Verifier<'a> {
                 if self.types.info.decl(n).is_some() || !seen.insert(n.clone()) {
                     return false;
                 }
-                self.types.members("", ty).iter().any(|m| self.linear_exposed(m, seen))
+                self.types
+                    .members("", ty)
+                    .iter()
+                    .any(|m| self.linear_exposed(m, seen))
             }
             _ => false,
         }
@@ -120,7 +133,11 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_STACK_ESCAPE",
                 span,
-                format!("`{}::<{}>` would hide a borrowed slice in raw memory", callee, ty.display()),
+                format!(
+                    "`{}::<{}>` would hide a borrowed slice in raw memory",
+                    callee,
+                    ty.display()
+                ),
             );
         }
         if self.linear_exposed(&ty, &mut HashSet::new()) {
@@ -144,7 +161,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_TYPE_INV",
                 &arg.span,
-                format!("cannot track type invariants through `inout {}`", arg.to_source()),
+                format!(
+                    "cannot track type invariants through `inout {}`",
+                    arg.to_source()
+                ),
             );
         }
     }
@@ -157,7 +177,11 @@ impl<'a> Verifier<'a> {
         lin: &Option<LinExpr>,
         rule: ArgRule<'_>,
     ) {
-        let ArgRule { bounds, code, callee } = rule;
+        let ArgRule {
+            bounds,
+            code,
+            callee,
+        } = rule;
         let (lo, hi) = bounds;
         let want = match hi {
             Some(hi) => format!("{} <= {} <= {}", lo, arg.to_source(), hi),
@@ -165,7 +189,14 @@ impl<'a> Verifier<'a> {
         };
         let message = format!("`{}`: cannot prove `{}`", callee, want);
         let Some(lin) = lin else {
-            self.emit_fn_diag(f, code, &arg.span, message, Some(want), "bound the value with linear arithmetic".to_string());
+            self.emit_fn_diag(
+                f,
+                code,
+                &arg.span,
+                message,
+                Some(want),
+                "bound the value with linear arithmetic".to_string(),
+            );
             return;
         };
         let mut goal = vec![Formula::ge(lin.clone(), LinExpr::constant(lo))];
@@ -173,7 +204,18 @@ impl<'a> Verifier<'a> {
             goal.push(Formula::le(lin.clone(), LinExpr::constant(hi)));
         }
         let goal = Formula::And(goal);
-        if self.check_obligation(f, st, &goal, Obligation { code, msg: &message, violated: Some(want), span: &arg.span, hint: "add a `req` or guard with `if`" }) {
+        if self.check_obligation(
+            f,
+            st,
+            &goal,
+            Obligation {
+                code,
+                msg: &message,
+                violated: Some(want),
+                span: &arg.span,
+                hint: "add a `req` or guard with `if`",
+            },
+        ) {
             st.eliminated_bounds_checks += 1;
         }
     }
@@ -185,7 +227,10 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_USE_AFTER_FREE",
                     &arg.span,
-                    format!("use-after-free: buffer `{}` was freed before `{}`", name, callee),
+                    format!(
+                        "use-after-free: buffer `{}` was freed before `{}`",
+                        name, callee
+                    ),
                 );
             }
         }
@@ -200,7 +245,16 @@ impl<'a> Verifier<'a> {
             Type::Struct(sname) => {
                 let mut subst = HashMap::new();
                 let mut fields = BTreeMap::new();
-                self.create_ret_struct_field_ssas(st, RetFields { ret_var: &name, ens_subst: &mut subst, out_field_ssas: &mut fields }, "", sname);
+                self.create_ret_struct_field_ssas(
+                    st,
+                    RetFields {
+                        ret_var: &name,
+                        ens_subst: &mut subst,
+                        out_field_ssas: &mut fields,
+                    },
+                    "",
+                    sname,
+                );
                 self.assume_invariants_of(st, sname, &fields);
                 info.struct_field_ssas = fields;
             }
@@ -215,8 +269,12 @@ impl<'a> Verifier<'a> {
         }
         let name = format!("sizeof${}", ty.display());
         let value = LinExpr::var(&name);
-        st.path_conds.push(Formula::ge(value.clone(), LinExpr::constant(1)));
-        st.path_conds.push(Formula::le(value.clone(), LinExpr::constant(i64::MAX as i128)));
+        st.path_conds
+            .push(Formula::ge(value.clone(), LinExpr::constant(1)));
+        st.path_conds.push(Formula::le(
+            value.clone(),
+            LinExpr::constant(i64::MAX as i128),
+        ));
         value
     }
 
@@ -228,12 +286,24 @@ impl<'a> Verifier<'a> {
         call: CallArgs<'_>,
         st: &mut VerifyState,
     ) -> Option<ExprInfo> {
-        let CallArgs { callee, args, infos, lins } = call;
+        let CallArgs {
+            callee,
+            args,
+            infos,
+            lins,
+        } = call;
         let span = &expr.span;
         let Some((arity, type_arity)) = arity_of(callee) else {
             let module = callee.split('.').next().unwrap_or_default();
-            if matches!(module, "mem" | "os" | "rt" | "atomic" | "thread") && !is_known_elsewhere(callee) {
-                self.intrinsic_error(f, "E_UNKNOWN_FN", span, format!("unknown or unsupported intrinsic `{}`", callee));
+            if matches!(module, "mem" | "os" | "rt" | "atomic" | "thread")
+                && !is_known_elsewhere(callee)
+            {
+                self.intrinsic_error(
+                    f,
+                    "E_UNKNOWN_FN",
+                    span,
+                    format!("unknown or unsupported intrinsic `{}`", callee),
+                );
                 return Some(ExprInfo::none());
             }
             return None;
@@ -268,12 +338,27 @@ impl<'a> Verifier<'a> {
 
         for (i, (info, arg)) in infos.iter().zip(args).enumerate() {
             // A byte slice passed to a raw syscall is its address.
-            let address = callee == "os.syscall6" && info.ty == Some(Type::Slice(Box::new(Type::U8)));
-            let is_value = address || (callee == "mem.put" && i == 2) || matches!(callee, "os.env" | "os.env_len");
+            let address =
+                callee == "os.syscall6" && info.ty == Some(Type::Slice(Box::new(Type::U8)));
+            let is_value = address
+                || (callee == "mem.put" && i == 2)
+                || matches!(callee, "os.env" | "os.env_len");
             if callee == "mem.realloc" && info.ty.as_ref() != Some(&Type::I64) {
-                self.type_mismatch(f, &arg.span, format!("`{}` argument `{}` must be i64", callee, arg.to_source()));
+                self.type_mismatch(
+                    f,
+                    &arg.span,
+                    format!("`{}` argument `{}` must be i64", callee, arg.to_source()),
+                );
             } else if !is_value && info.ty.as_ref().is_some_and(|t| !t.is_integer()) {
-                self.type_mismatch(f, &arg.span, format!("`{}` argument `{}` must be an integer", callee, arg.to_source()));
+                self.type_mismatch(
+                    f,
+                    &arg.span,
+                    format!(
+                        "`{}` argument `{}` must be an integer",
+                        callee,
+                        arg.to_source()
+                    ),
+                );
             }
         }
         let max = MAX_SLICE_LEN;
@@ -287,7 +372,17 @@ impl<'a> Verifier<'a> {
             _ => Vec::new(),
         };
         for (i, bounds) in offsets {
-            self.prove_arg(f, st, &args[i], &lins[i], ArgRule { bounds, code: "E_MEM_BOUNDS_UNPROVEN", callee });
+            self.prove_arg(
+                f,
+                st,
+                &args[i],
+                &lins[i],
+                ArgRule {
+                    bounds,
+                    code: "E_MEM_BOUNDS_UNPROVEN",
+                    callee,
+                },
+            );
         }
         if callee.starts_with("mem.") && arity > 0 {
             self.check_live_ptr(f, st, &args[0], callee);
@@ -302,7 +397,9 @@ impl<'a> Verifier<'a> {
         Some(match callee {
             "mem.realloc" => {
                 if let ExprKind::Var(name) = &args[0].kind {
-                    if let (Some(cap), Some(old)) = (st.buf_caps.get(name).cloned(), lins[1].clone()) {
+                    if let (Some(cap), Some(old)) =
+                        (st.buf_caps.get(name).cloned(), lins[1].clone())
+                    {
                         self.check_obligation(
                             f,
                             st,
@@ -312,7 +409,8 @@ impl<'a> Verifier<'a> {
                                 msg: "mem.realloc requires the exact previous allocation size",
                                 violated: Some(format!("{} == cap({name})", args[1].to_source())),
                                 span,
-                                hint: "pass the allocation capacity in bytes, including unused space",
+                                hint:
+                                    "pass the allocation capacity in bytes, including unused space",
                             },
                         );
                     }
@@ -320,7 +418,8 @@ impl<'a> Verifier<'a> {
                 }
                 let mut result = self.value_of_type(st, &Type::I64, "realloc");
                 if let Some(ptr) = &result.lin {
-                    st.path_conds.push(Formula::ge(ptr.clone(), LinExpr::constant(1)));
+                    st.path_conds
+                        .push(Formula::ge(ptr.clone(), LinExpr::constant(1)));
                 }
                 result.alloc_bytes = lins[2].clone();
                 result
@@ -337,7 +436,10 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_COPY_MOVE_ONLY",
                         span,
-                        format!("`mem.copy` cannot duplicate the move-only type `{}`; use `mem.take`", ty.display()),
+                        format!(
+                            "`mem.copy` cannot duplicate the move-only type `{}`; use `mem.take`",
+                            ty.display()
+                        ),
                     );
                 }
                 self.value_of_type(st, &ty, "load")
@@ -370,24 +472,43 @@ impl<'a> Verifier<'a> {
                     ExprKind::Str(lit) => Some(LinExpr::constant(lit.len() as i128)),
                     _ => {
                         if infos[0].ty.as_ref() != Some(&bytes) {
-                            self.type_mismatch(f, &args[0].span, format!("`{}` key must be a `Slice<u8>`", callee));
+                            self.type_mismatch(
+                                f,
+                                &args[0].span,
+                                format!("`{}` key must be a `Slice<u8>`", callee),
+                            );
                         }
                         if infos[0].is_freed_slice {
                             self.intrinsic_error(
                                 f,
                                 "E_USE_AFTER_FREE",
                                 &args[0].span,
-                                format!("use-after-free: `{}` passed to `{}`", args[0].to_source(), callee),
+                                format!(
+                                    "use-after-free: `{}` passed to `{}`",
+                                    args[0].to_source(),
+                                    callee
+                                ),
                             );
                         }
                         infos[0].slice_len.clone()
                     }
                 };
-                self.prove_arg(f, st, &args[0], &key_len, ArgRule { bounds: (1, Some(255)), code: "E_SLICE_BOUNDS", callee });
+                self.prove_arg(
+                    f,
+                    st,
+                    &args[0],
+                    &key_len,
+                    ArgRule {
+                        bounds: (1, Some(255)),
+                        code: "E_SLICE_BOUNDS",
+                        callee,
+                    },
+                );
                 if callee == "os.env_len" {
                     let info = self.value_of_type(st, &Type::I64, "env_len");
                     if let Some(l) = &info.lin {
-                        st.path_conds.push(Formula::ge(l.clone(), LinExpr::constant(-1)));
+                        st.path_conds
+                            .push(Formula::ge(l.clone(), LinExpr::constant(-1)));
                     }
                     info
                 } else {

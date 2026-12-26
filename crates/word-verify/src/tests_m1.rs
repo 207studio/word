@@ -1,6 +1,6 @@
+use word_hash::ProofCache;
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
-use word_hash::ProofCache;
 
 use crate::{DiagCause, Diagnostic, Verifier};
 
@@ -8,7 +8,9 @@ fn verify(src: &str) -> Vec<Diagnostic> {
     let tokens = tokenize(src).expect("tokenize");
     let prog = Parser::new(tokens).parse_program().expect("parse");
     let mut cache = ProofCache::load("/tmp/word_m1_unused_cache");
-    Verifier::new(&prog).verify_program(&mut cache, false).diagnostics
+    Verifier::new(&prog)
+        .verify_program(&mut cache, false)
+        .diagnostics
 }
 
 #[test]
@@ -119,7 +121,10 @@ fn m1b_structured_diag_includes_cause_known_and_missing() {
     assert!(diags[0].missing.is_some());
     assert!(!diags[0].known.is_empty());
     let json = diags[0].to_json();
-    assert!(json.contains("\"cause\": \"real_counterexample\""), "json: {json}");
+    assert!(
+        json.contains("\"cause\": \"real_counterexample\""),
+        "json: {json}"
+    );
     assert!(json.contains("\"known\": ["), "json: {json}");
     assert!(json.contains("\"missing\": \""), "json: {json}");
 }
@@ -169,14 +174,20 @@ fn m1c_positive_nominal_rejects_cross_crate_homonym_and_slice_mismatch() {
     p_app.structs.extend(p_a.structs);
     p_app.structs.extend(p_b.structs);
     let mut cache = ProofCache::load("/tmp/word_m1c_unused_cache");
-    let diags = Verifier::new(&p_app).verify_program(&mut cache, false).diagnostics;
+    let diags = Verifier::new(&p_app)
+        .verify_program(&mut cache, false)
+        .diagnostics;
     assert!(
-        diags.iter().any(|d| d.function == "mix" && d.code == "E_TYPE_MISMATCH"),
+        diags
+            .iter()
+            .any(|d| d.function == "mix" && d.code == "E_TYPE_MISMATCH"),
         "expected cross-crate nominal mismatch, got {:?}",
         diags
     );
     assert!(
-        diags.iter().any(|d| d.function == "bad_slice" && d.code == "E_TYPE_MISMATCH"),
+        diags
+            .iter()
+            .any(|d| d.function == "bad_slice" && d.code == "E_TYPE_MISMATCH"),
         "expected slice mismatch, got {:?}",
         diags
     );
@@ -184,14 +195,13 @@ fn m1c_positive_nominal_rejects_cross_crate_homonym_and_slice_mismatch() {
 
 #[test]
 fn m1c_diverge_cannot_be_sealed_across_crates() {
-    use std::collections::{BTreeMap, BTreeSet};
     use crate::CrateCapPolicy;
+    use std::collections::{BTreeMap, BTreeSet};
 
-    let mut lib = Parser::new(
-        tokenize("pub fn spin() eff { diverge } { while true inv true {} }").unwrap(),
-    )
-    .parse_program()
-    .unwrap();
+    let mut lib =
+        Parser::new(tokenize("pub fn spin() eff { diverge } { while true inv true {} }").unwrap())
+            .parse_program()
+            .unwrap();
     for f in &mut lib.functions {
         f.crate_name = "alloc".to_string();
     }
@@ -213,7 +223,9 @@ fn m1c_diverge_cannot_be_sealed_across_crates() {
         .verify_program(&mut cache, false)
         .diagnostics;
     assert!(
-        diags.iter().any(|d| d.function == "caller" && d.code == "E_EFFECT_DENIED"),
+        diags
+            .iter()
+            .any(|d| d.function == "caller" && d.code == "E_EFFECT_DENIED"),
         "expected diverge to leak out of seal, got {:?}",
         diags
     );
@@ -292,8 +304,14 @@ fn m1d_opaque_model_fields_verify_and_hide_private_fields_across_crates() {
     app_ok.functions.extend(lib.functions.clone());
 
     let mut cache = ProofCache::load("/tmp/word_m1d_ok_cache");
-    let diags_ok = Verifier::new(&app_ok).verify_program(&mut cache, false).diagnostics;
-    assert!(diags_ok.is_empty(), "expected model contract to pass, got {:?}", diags_ok);
+    let diags_ok = Verifier::new(&app_ok)
+        .verify_program(&mut cache, false)
+        .diagnostics;
+    assert!(
+        diags_ok.is_empty(),
+        "expected model contract to pass, got {:?}",
+        diags_ok
+    );
 
     let mut app_bad = Parser::with_known_types(
         tokenize(
@@ -320,7 +338,9 @@ fn m1d_opaque_model_fields_verify_and_hide_private_fields_across_crates() {
     app_bad.functions.extend(lib.functions);
 
     let mut cache2 = ProofCache::load("/tmp/word_m1d_bad_cache");
-    let diags_bad = Verifier::new(&app_bad).verify_program(&mut cache2, false).diagnostics;
+    let diags_bad = Verifier::new(&app_bad)
+        .verify_program(&mut cache2, false)
+        .diagnostics;
     assert!(
         diags_bad
             .iter()

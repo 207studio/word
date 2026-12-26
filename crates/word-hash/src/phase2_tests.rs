@@ -8,7 +8,7 @@ use word_parse::parser::Parser;
 use crate::contract::fn_body_hash;
 use crate::expr::hash_expr;
 use crate::hasher::DomainHasher;
-use crate::refs::{SymbolRefs, collect_expr_refs};
+use crate::refs::{collect_expr_refs, SymbolRefs};
 
 fn parse(src: &str) -> Program {
     word_parse::lexer::tokenize(src)
@@ -260,10 +260,7 @@ fn opacity_and_invariants_change_unit_and_abi_hashes() {
         "pub opaque struct S { a: i64, b: i64 } inv a >= 0 inv a <= b",
     ];
     let user = "fn main(view s: S) { let x = s.a; }";
-    let units: Vec<String> = decls
-        .iter()
-        .map(|d| unit(&format!("{d} {user}")))
-        .collect();
+    let units: Vec<String> = decls.iter().map(|d| unit(&format!("{d} {user}"))).collect();
     assert_all_distinct(&units);
     let abis: Vec<String> = decls.iter().map(|d| abi(d)).collect();
     assert_all_distinct(&abis);
@@ -434,7 +431,10 @@ fn iface_bounds_and_impls_invalidate_contract_abi_and_proof_hashes() {
     };
     let p_ord = parse(&bound_src("Ord"));
     let p_eq = parse(&bound_src("Eq"));
-    assert_ne!(contract_hash(&p_ord.functions[0]), contract_hash(&p_eq.functions[0]));
+    assert_ne!(
+        contract_hash(&p_ord.functions[0]),
+        contract_hash(&p_eq.functions[0])
+    );
     assert_ne!(
         crate_abi_hash("", &p_ord, &BTreeMap::new(), None),
         crate_abi_hash("", &p_eq, &BTreeMap::new(), None)
@@ -461,7 +461,9 @@ fn iface_bounds_and_impls_invalidate_contract_abi_and_proof_hashes() {
     };
     assert_ne!(
         abi(&impl_src("")),
-        abi(&impl_src("impl Ord for i64 { fn cmp(view self, view o: i64) -> i64 { ret 0; } }"))
+        abi(&impl_src(
+            "impl Ord for i64 { fn cmp(view self, view o: i64) -> i64 { ret 0; } }"
+        ))
     );
 }
 
@@ -496,12 +498,18 @@ fn gate_v7_callee_summary_and_ifexpr_local_hash_invalidation() {
     );
 
     let p_if1 = Parser::new(
-        word_parse::lexer::tokenize("fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; y } else { 0 }; }").unwrap(),
+        word_parse::lexer::tokenize(
+            "fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; y } else { 0 }; }",
+        )
+        .unwrap(),
     )
     .parse_program_raw()
     .unwrap();
     let p_if2 = Parser::new(
-        word_parse::lexer::tokenize("fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; a } else { 0 }; }").unwrap(),
+        word_parse::lexer::tokenize(
+            "fn f(c: bool) -> i64 { let a = 1; ret if c { let y = 2; a } else { 0 }; }",
+        )
+        .unwrap(),
     )
     .parse_program_raw()
     .unwrap();

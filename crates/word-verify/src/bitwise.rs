@@ -103,8 +103,11 @@ pub(crate) fn bit_bounds(
     let a = a.filter(|_| a_nonneg);
     let b = b.filter(|_| b_nonneg);
     if op == BinOp::BitAnd {
-        let bounds: Vec<Formula> =
-            [b, a].into_iter().flatten().map(|side| Formula::le(t.clone(), side.clone())).collect();
+        let bounds: Vec<Formula> = [b, a]
+            .into_iter()
+            .flatten()
+            .map(|side| Formula::le(t.clone(), side.clone()))
+            .collect();
         return (!bounds.is_empty()).then_some(bounds);
     }
     let (a, b) = a.zip(b)?;
@@ -121,10 +124,14 @@ pub(crate) fn bit_bounds(
 
 pub(crate) fn shr_bounds(t: &LinExpr, x: &LinExpr, amount: Option<u32>) -> Vec<Formula> {
     let mut bounds = vec![Formula::le(t.clone(), x.clone())];
-    let Some(k) = amount.filter(|k| *k < 64) else { return bounds };
+    let Some(k) = amount.filter(|k| *k < 64) else {
+        return bounds;
+    };
     let unit = 1i128 << k;
     let scaled = t.checked_scale(unit);
-    let top = scaled.as_ref().and_then(|s| s.checked_add(&LinExpr::constant(unit - 1)));
+    let top = scaled
+        .as_ref()
+        .and_then(|s| s.checked_add(&LinExpr::constant(unit - 1)));
     if let (Some(scaled), Some(top)) = (scaled, top) {
         bounds.push(Formula::le(scaled, x.clone()));
         bounds.push(Formula::le(x.clone(), top));
@@ -138,7 +145,11 @@ impl<'a> Verifier<'a> {
         for _ in 0..MAX_ALIAS_HOPS {
             let alias = single_var(&current).and_then(|v| st.terms.borrow().alias_of(v));
             match alias {
-                Some(next) if self.prove(&st.path_conds, &Formula::eq(current.clone(), next.clone())).is_ok() => {
+                Some(next)
+                    if self
+                        .prove(&st.path_conds, &Formula::eq(current.clone(), next.clone()))
+                        .is_ok() =>
+                {
                     current = next;
                 }
                 _ => break,
@@ -147,21 +158,40 @@ impl<'a> Verifier<'a> {
         crate::numeric::pinned(st, current)
     }
 
-    fn xor_leaves(&self, st: &VerifyState, value: &LinExpr, ty: &Type, depth: usize, out: &mut Vec<LinExpr>) -> bool {
+    fn xor_leaves(
+        &self,
+        st: &VerifyState,
+        value: &LinExpr,
+        ty: &Type,
+        depth: usize,
+        out: &mut Vec<LinExpr>,
+    ) -> bool {
         let value = self.resolve_operand(st, value);
         let parts = single_var(&value)
             .filter(|_| depth < MAX_XOR_DEPTH)
             .and_then(|v| st.terms.borrow().binary_of(v))
             .filter(|(op, _, _, at)| *op == BinOp::BitXor && at == ty);
         if let Some((_, lhs, rhs, _)) = parts {
-            return self.xor_leaves(st, &lhs, ty, depth + 1, out) && self.xor_leaves(st, &rhs, ty, depth + 1, out);
+            return self.xor_leaves(st, &lhs, ty, depth + 1, out)
+                && self.xor_leaves(st, &rhs, ty, depth + 1, out);
         }
         out.push(value);
         out.len() <= MAX_XOR_LEAVES
     }
 
-    fn absorbed(&self, st: &VerifyState, op: BinOp, ty: &Type, kept: &LinExpr, other: &LinExpr) -> bool {
-        let dual = if op == BinOp::BitAnd { BinOp::BitOr } else { BinOp::BitAnd };
+    fn absorbed(
+        &self,
+        st: &VerifyState,
+        op: BinOp,
+        ty: &Type,
+        kept: &LinExpr,
+        other: &LinExpr,
+    ) -> bool {
+        let dual = if op == BinOp::BitAnd {
+            BinOp::BitOr
+        } else {
+            BinOp::BitAnd
+        };
         single_var(other)
             .and_then(|v| st.terms.borrow().binary_of(v))
             .filter(|(inner, _, _, at)| *inner == dual && at == ty)
@@ -193,7 +223,9 @@ impl<'a> Verifier<'a> {
         if op == BinOp::BitXor {
             let (a, b) = (a?, b?);
             let mut leaves = Vec::new();
-            if !(self.xor_leaves(st, &a, ty, 0, &mut leaves) && self.xor_leaves(st, &b, ty, 0, &mut leaves)) {
+            if !(self.xor_leaves(st, &a, ty, 0, &mut leaves)
+                && self.xor_leaves(st, &b, ty, 0, &mut leaves))
+            {
                 leaves = vec![a, b];
             }
             let (mut kept, constant) = cancel_xor(leaves);
@@ -208,7 +240,10 @@ impl<'a> Verifier<'a> {
                 }
             });
         }
-        let consts = (a.as_ref().and_then(LinExpr::as_const), b.as_ref().and_then(LinExpr::as_const));
+        let consts = (
+            a.as_ref().and_then(LinExpr::as_const),
+            b.as_ref().and_then(LinExpr::as_const),
+        );
         let same = a.is_some() && a == b;
         let rewritten = match bit_identity(op, same, consts.0, consts.1, all_ones(ty)) {
             Some(BitRewrite::Constant(c)) => Some(LinExpr::constant(c)),
@@ -231,7 +266,13 @@ impl<'a> Verifier<'a> {
         Some(Simplified::Operands(operands))
     }
 
-    pub(crate) fn find_op(&self, st: &VerifyState, op: BinOp, ty: &Type, operands: &[LinExpr]) -> Option<LinExpr> {
+    pub(crate) fn find_op(
+        &self,
+        st: &VerifyState,
+        op: BinOp,
+        ty: &Type,
+        operands: &[LinExpr],
+    ) -> Option<LinExpr> {
         let typed = matches!(op, BinOp::Shl | BinOp::Shr);
         st.op_terms
             .iter()
@@ -239,9 +280,21 @@ impl<'a> Verifier<'a> {
             .map(|t| t.value.clone())
     }
 
-    pub(crate) fn record_op(&self, st: &mut VerifyState, op: BinOp, ty: &Type, operands: Vec<LinExpr>, value: &LinExpr) {
+    pub(crate) fn record_op(
+        &self,
+        st: &mut VerifyState,
+        op: BinOp,
+        ty: &Type,
+        operands: Vec<LinExpr>,
+        value: &LinExpr,
+    ) {
         if st.op_terms.len() < MAX_OP_TERMS && self.find_op(st, op, ty, &operands).is_none() {
-            st.op_terms.push(OpTerm { op, ty: ty.clone(), operands, value: value.clone() });
+            st.op_terms.push(OpTerm {
+                op,
+                ty: ty.clone(),
+                operands,
+                value: value.clone(),
+            });
         }
     }
 
@@ -286,9 +339,12 @@ impl<'a> Verifier<'a> {
             }
             None => {
                 let base = if op == BinOp::BitAnd { "band" } else { "bit" };
-                let term = defined
-                    .clone()
-                    .map(|(lhs, rhs)| Term::Binary { op, lhs, rhs, ty: ty.clone() });
+                let term = defined.clone().map(|(lhs, rhs)| Term::Binary {
+                    op,
+                    lhs,
+                    rhs,
+                    ty: ty.clone(),
+                });
                 self.fresh_op(st, base, ty, term)
             }
         };
@@ -303,7 +359,9 @@ impl<'a> Verifier<'a> {
         for (a, b) in pairs {
             let a_nonneg = a.as_ref().is_some_and(|x| self.is_nonneg(st, x));
             let b_nonneg = b.as_ref().is_some_and(|x| self.is_nonneg(st, x));
-            if let Some(bounds) = bit_bounds(op, &tv, (a.as_ref(), a_nonneg), (b.as_ref(), b_nonneg)) {
+            if let Some(bounds) =
+                bit_bounds(op, &tv, (a.as_ref(), a_nonneg), (b.as_ref(), b_nonneg))
+            {
                 st.assume_nonneg(&name);
                 st.path_conds.extend(bounds);
             }
@@ -337,7 +395,12 @@ impl<'a> Verifier<'a> {
                 let term = x
                     .clone()
                     .zip(amount.clone())
-                    .map(|(lhs, rhs)| Term::Binary { op, lhs, rhs, ty: ty.clone() });
+                    .map(|(lhs, rhs)| Term::Binary {
+                        op,
+                        lhs,
+                        rhs,
+                        ty: ty.clone(),
+                    });
                 self.fresh_op(st, "bit", ty, term)
             }
         };
@@ -396,10 +459,25 @@ impl<'a> Verifier<'a> {
                 &goal,
                 Obligation {
                     code: "E_SHIFT_OVERFLOW",
-                    msg: &format!("shift amount `{}` out of bounds [0, {}) in `{}`", r.to_source(), width, expr.to_source()),
-                    violated: Some(format!("0 <= {} && {} < {}", r.to_source(), r.to_source(), width)),
+                    msg: &format!(
+                        "shift amount `{}` out of bounds [0, {}) in `{}`",
+                        r.to_source(),
+                        width,
+                        expr.to_source()
+                    ),
+                    violated: Some(format!(
+                        "0 <= {} && {} < {}",
+                        r.to_source(),
+                        r.to_source(),
+                        width
+                    )),
                     span: &expr.span,
-                    hint: &format!("add `req {0} >= 0 && {0} < {1}` or mask shift amount with `({0} & {2})`", r.to_source(), width, width - 1),
+                    hint: &format!(
+                        "add `req {0} >= 0 && {0} < {1}` or mask shift amount with `({0} & {2})`",
+                        r.to_source(),
+                        width,
+                        width - 1
+                    ),
                 },
             );
         } else {
@@ -407,9 +485,22 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_SHIFT_OVERFLOW",
                 &expr.span,
-                format!("cannot prove non-linear shift amount `{}` is in [0, {})", r.to_source(), width),
-                Some(format!("0 <= {} && {} < {}", r.to_source(), r.to_source(), width)),
-                format!("mask shift amount with `({} & {})`", r.to_source(), width - 1),
+                format!(
+                    "cannot prove non-linear shift amount `{}` is in [0, {})",
+                    r.to_source(),
+                    width
+                ),
+                Some(format!(
+                    "0 <= {} && {} < {}",
+                    r.to_source(),
+                    r.to_source(),
+                    width
+                )),
+                format!(
+                    "mask shift amount with `({} & {})`",
+                    r.to_source(),
+                    width - 1
+                ),
             );
         }
         let le = le.map(|a| crate::numeric::pinned(st, a));
@@ -454,7 +545,9 @@ impl<'a> Verifier<'a> {
             BinOp::Div | BinOp::Mod => {
                 let (x, c) = (self.resolve_operand(st, &a), self.resolve_operand(st, &b));
                 let (_, hi) = ty.int_bounds()?;
-                if !c.as_const().is_some_and(|c| c > 0 && c <= hi) || !self.in_type_range(st, &x, ty) {
+                if !c.as_const().is_some_and(|c| c > 0 && c <= hi)
+                    || !self.in_type_range(st, &x, ty)
+                {
                     return None;
                 }
                 (vec![x.clone(), c.clone()], (x, c))
@@ -463,7 +556,12 @@ impl<'a> Verifier<'a> {
         };
         let found = self.find_op(st, op, ty, &lookup);
         if found.is_none() {
-            self.want(Wanted { op, ty: ty.clone(), a: wanted.0, b: wanted.1 });
+            self.want(Wanted {
+                op,
+                ty: ty.clone(),
+                a: wanted.0,
+                b: wanted.1,
+            });
         }
         found
     }

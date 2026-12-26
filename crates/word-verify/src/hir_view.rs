@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use word_ast::ast::*;
 use word_hir::{
-    canonical_key, DefId, DefTable, HirCallTarget, HirExprKind, HirMatchArm, HirNodeIndex, HirProgram,
-    HirStmtKind, HirTy,
+    canonical_key, DefId, DefTable, HirCallTarget, HirExprKind, HirMatchArm, HirNodeIndex,
+    HirProgram, HirStmtKind, HirTy,
 };
 
 use crate::state::ConstVal;
@@ -36,7 +36,9 @@ fn stmt_nodes(body: &[Stmt]) -> impl Iterator<Item = Node<'_>> {
 
 fn expr_children<'n>(e: &'n Expr, out: &mut Vec<Node<'n>>) {
     match &e.kind {
-        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => out.extend([Node::Expr(l), Node::Expr(r)]),
+        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+            out.extend([Node::Expr(l), Node::Expr(r)])
+        }
         ExprKind::UnOp(_, x)
         | ExprKind::Cast(x, _)
         | ExprKind::FieldAccess(x, _)
@@ -48,7 +50,11 @@ fn expr_children<'n>(e: &'n Expr, out: &mut Vec<Node<'n>>) {
             out.push(Node::Expr(receiver));
             out.extend(args.iter().map(Node::Expr));
         }
-        ExprKind::IfExpr { cond, then_body, else_body } => {
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
             out.push(Node::Expr(cond));
             out.extend(stmt_nodes(then_body));
             out.extend(stmt_nodes(else_body));
@@ -72,18 +78,33 @@ fn expr_children<'n>(e: &'n Expr, out: &mut Vec<Node<'n>>) {
 
 fn stmt_children<'n>(s: &'n Stmt, out: &mut Vec<Node<'n>>) {
     match &s.kind {
-        StmtKind::Let { refinement, value, .. } => {
+        StmtKind::Let {
+            refinement, value, ..
+        } => {
             out.extend(refinement.iter().map(Node::Expr));
             out.push(Node::Expr(value));
         }
-        StmtKind::LetMatch { refinement, scrutinee, arms, .. } => {
+        StmtKind::LetMatch {
+            refinement,
+            scrutinee,
+            arms,
+            ..
+        } => {
             out.extend(refinement.iter().map(Node::Expr));
             out.push(Node::Expr(scrutinee));
             out.extend(arms.iter().map(Node::Arm));
         }
-        StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => out.push(Node::Expr(value)),
-        StmtKind::IndexAssign { index, value, .. } => out.extend([Node::Expr(index), Node::Expr(value)]),
-        StmtKind::If { cond, then_body, else_body } => {
+        StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+            out.push(Node::Expr(value))
+        }
+        StmtKind::IndexAssign { index, value, .. } => {
+            out.extend([Node::Expr(index), Node::Expr(value)])
+        }
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
             out.push(Node::Expr(cond));
             out.extend(stmt_nodes(then_body));
             out.extend(stmt_nodes(else_body));
@@ -92,7 +113,12 @@ fn stmt_children<'n>(s: &'n Stmt, out: &mut Vec<Node<'n>>) {
             out.push(Node::Expr(scrutinee));
             out.extend(arms.iter().map(Node::Arm));
         }
-        StmtKind::While { cond, invariants, decreases, body } => {
+        StmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            body,
+        } => {
             out.push(Node::Expr(cond));
             out.extend(invariants.iter().chain(decreases.iter()).map(Node::Expr));
             out.extend(stmt_nodes(body));
@@ -115,12 +141,26 @@ fn children<'n>(node: Node<'n>, out: &mut Vec<Node<'n>>) {
 
 fn declared_nodes(f: &FnDecl) -> Vec<Node<'_>> {
     let refinements = f.params.iter().filter_map(|p| p.refinement.as_ref());
-    let contracts = f.requires.iter().chain(&f.ensures).chain(&f.decreases).chain(&f.ret_refinement);
-    refinements.chain(contracts).map(Node::Expr).chain(stmt_nodes(&f.body)).collect()
+    let contracts = f
+        .requires
+        .iter()
+        .chain(&f.ensures)
+        .chain(&f.decreases)
+        .chain(&f.ret_refinement);
+    refinements
+        .chain(contracts)
+        .map(Node::Expr)
+        .chain(stmt_nodes(&f.body))
+        .collect()
 }
 
 impl FnFacts {
-    fn record<'n>(&mut self, index: &HirNodeIndex<'_>, source: Vec<Node<'n>>, walked: Vec<Node<'n>>) {
+    fn record<'n>(
+        &mut self,
+        index: &HirNodeIndex<'_>,
+        source: Vec<Node<'n>>,
+        walked: Vec<Node<'n>>,
+    ) {
         let mut pending: Vec<(Node<'n>, Node<'n>)> = source.into_iter().zip(walked).collect();
         let (mut ours, mut theirs) = (Vec::new(), Vec::new());
         while let Some((from, to)) = pending.pop() {
@@ -136,22 +176,31 @@ impl FnFacts {
     }
 
     fn record_expr(&mut self, index: &HirNodeIndex<'_>, source: &Expr, walked: &Expr) {
-        let Some(hir) = index.expr(source) else { return };
+        let Some(hir) = index.expr(source) else {
+            return;
+        };
         for key in [address(source), address(walked)] {
             self.exprs.insert(key, hir.ty.clone());
-            if let HirExprKind::Call { target, .. } | HirExprKind::MethodCall { target, .. } = &hir.kind {
+            if let HirExprKind::Call { target, .. } | HirExprKind::MethodCall { target, .. } =
+                &hir.kind
+            {
                 self.calls.insert(key, target.clone());
             }
         }
-        if let (ExprKind::MatchExpr { arms, .. }, ExprKind::MatchExpr { arms: other, .. }, HirExprKind::Match { arms: typed, .. }) =
-            (&source.kind, &walked.kind, &hir.kind)
+        if let (
+            ExprKind::MatchExpr { arms, .. },
+            ExprKind::MatchExpr { arms: other, .. },
+            HirExprKind::Match { arms: typed, .. },
+        ) = (&source.kind, &walked.kind, &hir.kind)
         {
             self.record_payloads(arms, other, typed);
         }
     }
 
     fn record_stmt(&mut self, index: &HirNodeIndex<'_>, source: &Stmt, walked: &Stmt) {
-        let Some(hir) = index.stmt(source) else { return };
+        let Some(hir) = index.stmt(source) else {
+            return;
+        };
         if let HirStmtKind::Let { ty, .. } | HirStmtKind::LetMatch { ty, .. } = &hir.kind {
             for key in [address(source), address(walked)] {
                 self.bindings.insert(key, ty.clone());
@@ -203,7 +252,13 @@ impl<'a> HirView<'a> {
             sigs.insert(hir.def_id, Rc::new(f.clone()));
             fns.insert((f.crate_name.clone(), f.name.clone(), f.span), i);
         }
-        Self { program, sigs, fns, facts: FnFacts::default(), fallbacks: 0 }
+        Self {
+            program,
+            sigs,
+            fns,
+            facts: FnFacts::default(),
+            fallbacks: 0,
+        }
     }
 
     pub(crate) fn sig_named(&self, crate_name: &str, callee: &str) -> Option<Rc<FnDecl>> {
@@ -228,19 +283,30 @@ impl<'a> HirView<'a> {
     }
 
     fn function_facts(&self, f: &FnDecl, walked: &[Stmt]) -> Option<FnFacts> {
-        let at = *self.fns.get(&(f.crate_name.clone(), f.name.clone(), f.span))?;
+        let at = *self
+            .fns
+            .get(&(f.crate_name.clone(), f.name.clone(), f.span))?;
         let index = HirNodeIndex::for_fn(f, self.program.fns.get(at)?).ok()?;
         let mut facts = FnFacts::default();
         facts.record(&index, declared_nodes(f), declared_nodes(f));
-        facts.record(&index, stmt_nodes(&f.body).collect(), stmt_nodes(walked).collect());
+        facts.record(
+            &index,
+            stmt_nodes(&f.body).collect(),
+            stmt_nodes(walked).collect(),
+        );
         Some(facts)
     }
 
-    fn drop_facts(&self, source: &Program, type_name: &str, unit: &FnDecl, walked: &[Stmt]) -> Option<FnFacts> {
-        let at = source
-            .drops
-            .iter()
-            .position(|d| d.span == unit.span && d.crate_name == unit.crate_name && d.type_name == type_name);
+    fn drop_facts(
+        &self,
+        source: &Program,
+        type_name: &str,
+        unit: &FnDecl,
+        walked: &[Stmt],
+    ) -> Option<FnFacts> {
+        let at = source.drops.iter().position(|d| {
+            d.span == unit.span && d.crate_name == unit.crate_name && d.type_name == type_name
+        });
         let Some(at) = at else {
             return unit.body.is_empty().then(FnFacts::default);
         };
@@ -248,7 +314,11 @@ impl<'a> HirView<'a> {
         let index = HirNodeIndex::for_drop(decl, self.program.drops.get(at)?).ok()?;
         let mut facts = FnFacts::default();
         for body in [&unit.body[..], walked] {
-            facts.record(&index, stmt_nodes(&decl.body).collect(), stmt_nodes(body).collect());
+            facts.record(
+                &index,
+                stmt_nodes(&decl.body).collect(),
+                stmt_nodes(body).collect(),
+            );
         }
         Some(facts)
     }
@@ -264,14 +334,24 @@ impl<'a> Verifier<'a> {
         &self.view.program
     }
 
+    pub fn into_hir(self) -> HirProgram {
+        self.view.program.into_owned()
+    }
+
     pub fn hir_fallbacks(&self) -> usize {
         self.view.fallbacks
     }
 
     pub(crate) fn enter_hir(&mut self, f: &FnDecl, walked: &[Stmt]) {
-        let unit = self.items.units.iter().find(|u| u.function.name == f.name && u.function.crate_name == f.crate_name);
+        let unit = self
+            .items
+            .units
+            .iter()
+            .find(|u| u.function.name == f.name && u.function.crate_name == f.crate_name);
         let facts = match unit {
-            Some(unit) => self.view.drop_facts(self.program, &unit.type_name, f, walked),
+            Some(unit) => self
+                .view
+                .drop_facts(self.program, &unit.type_name, f, walked),
             None => self.view.function_facts(f, walked),
         };
         if facts.is_none() {
@@ -286,18 +366,34 @@ impl<'a> Verifier<'a> {
 
     pub(crate) fn callee_of(&self, f: &FnDecl, call: &Expr, callee: &str) -> Callee {
         match self.view.call_target(call) {
-            Some(HirCallTarget::Direct(def, _)) => self.view.sigs.get(def).cloned().map_or(Callee::Unresolved, Callee::Direct),
+            Some(HirCallTarget::Direct(def, _)) => self
+                .view
+                .sigs
+                .get(def)
+                .cloned()
+                .map_or(Callee::Unresolved, Callee::Direct),
             Some(HirCallTarget::Iface { .. }) => Callee::Iface,
             Some(HirCallTarget::Intrinsic(..)) => Callee::Builtin,
             Some(HirCallTarget::Unresolved(..)) => Callee::Unresolved,
-            None => self.view.sig_named(&f.crate_name, callee).map_or(Callee::Unresolved, Callee::Direct),
+            None => self
+                .view
+                .sig_named(&f.crate_name, callee)
+                .map_or(Callee::Unresolved, Callee::Direct),
         }
     }
 
-    pub(crate) fn target_sig(&self, f: &FnDecl, target: &Callee, callee: &str, type_args: &[Type]) -> Option<Rc<FnDecl>> {
+    pub(crate) fn target_sig(
+        &self,
+        f: &FnDecl,
+        target: &Callee,
+        callee: &str,
+        type_args: &[Type],
+    ) -> Option<Rc<FnDecl>> {
         match target {
             Callee::Direct(sig) => Some(Rc::clone(sig)),
-            Callee::Iface | Callee::Builtin | Callee::Unresolved => self.iface_method_sig_for_fn(f, callee, type_args),
+            Callee::Iface | Callee::Builtin | Callee::Unresolved => {
+                self.iface_method_sig_for_fn(f, callee, type_args)
+            }
         }
     }
 
@@ -306,7 +402,12 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn resolve_call_sig(&self, f: &FnDecl, call: &Expr) -> Option<Rc<FnDecl>> {
-        let ExprKind::Call { callee, type_args, .. } = &call.kind else { return None };
+        let ExprKind::Call {
+            callee, type_args, ..
+        } = &call.kind
+        else {
+            return None;
+        };
         self.target_sig(f, &self.callee_of(f, call, callee), callee, type_args)
     }
 }
@@ -319,7 +420,8 @@ impl<'a> Verifier<'a> {
             span,
             format!("the verifier and the typed program disagree on {what}"),
             None,
-            "this is an internal compiler inconsistency; the program cannot be certified".to_string(),
+            "this is an internal compiler inconsistency; the program cannot be certified"
+                .to_string(),
         );
     }
 
@@ -335,7 +437,10 @@ impl<'a> Verifier<'a> {
             let theirs = self.view.program.consts.values.get(&key);
             if theirs != Some(&ours) {
                 let what = format!("const `{}`", c.name);
-                let owner = Owner { function: &format!("const {}", c.name), crate_hint: &c.crate_name };
+                let owner = Owner {
+                    function: &format!("const {}", c.name),
+                    crate_hint: &c.crate_name,
+                };
                 self.report_hir_disagreement(owner, &c.span, what);
             }
         }
@@ -352,10 +457,16 @@ fn concrete(ty: &HirTy) -> bool {
 }
 
 impl<'a> Verifier<'a> {
-    pub(crate) fn backend_type(&self, crate_name: &str, ours: Option<&Type>, hir: Option<&HirTy>) -> Option<Type> {
+    pub(crate) fn backend_type(
+        &self,
+        crate_name: &str,
+        ours: Option<&Type>,
+        hir: Option<&HirTy>,
+    ) -> Option<Type> {
         let hir = hir.filter(|t| concrete(t))?;
         let view = &self.view.program;
-        let lowered = ours.and_then(|t| HirTy::from_ast(t, crate_name, &view.defs, &view.consts).ok());
+        let lowered =
+            ours.and_then(|t| HirTy::from_ast(t, crate_name, &view.defs, &view.consts).ok());
         match ours {
             Some(ty) if lowered.as_ref() == Some(hir) => Some(ty.clone()),
             _ => Some(hir.to_ast(&view.defs)),

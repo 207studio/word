@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use word_ast::ast::{
-    builtin_os_result_enums, DropDecl, EnumDecl, ExternFnDecl, FnDecl,
-    IfaceImplDecl, Param, Program, Span, StructDecl, Type, TypeBound,
+    builtin_os_result_enums, DropDecl, EnumDecl, ExternFnDecl, FnDecl, IfaceImplDecl, Param,
+    Program, Span, StructDecl, Type, TypeBound,
 };
 use word_hir::ConstTable;
 
@@ -54,7 +54,8 @@ impl<T> Index<T> {
             .or_default()
             .push(self.items.len());
         if !crate_name.is_empty() && !name.contains("::") {
-            self.canonical_names.insert(format!("{}::{}", crate_name, name));
+            self.canonical_names
+                .insert(format!("{}::{}", crate_name, name));
         }
         self.canonical_names.insert(name.to_string());
         self.items.push(Entry {
@@ -543,7 +544,13 @@ impl<'a> Mono<'a> {
         let origin = self.types.items[i].name.clone();
         match self.types.items[i].decl {
             TypeDecl::Struct(s) => {
-                self.enter(&s.crate_name, s.span, inst.rec_depth, inst.ancestors.clone(), subst.clone());
+                self.enter(
+                    &s.crate_name,
+                    s.span,
+                    inst.rec_depth,
+                    inst.ancestors.clone(),
+                    subst.clone(),
+                );
                 let mut out = s.clone();
                 for (j, (_, ty)) in out.fields.iter_mut().enumerate() {
                     *ty = self.concrete_here(ty)?;
@@ -565,7 +572,13 @@ impl<'a> Mono<'a> {
                     .insert(name.to_string(), out);
             }
             TypeDecl::Enum(e) => {
-                self.enter(&e.crate_name, e.span, inst.rec_depth, inst.ancestors.clone(), subst.clone());
+                self.enter(
+                    &e.crate_name,
+                    e.span,
+                    inst.rec_depth,
+                    inst.ancestors.clone(),
+                    subst.clone(),
+                );
                 let mut out = e.clone();
                 for v in &mut out.variants {
                     if let Some(p) = &v.payload {
@@ -589,7 +602,13 @@ impl<'a> Mono<'a> {
         }
         for (slot, d) in self.drops_of(i) {
             let drop_subst = zip_subst(&d.type_params, &inst.args);
-            self.enter(&d.crate_name, d.span, inst.rec_depth, inst.ancestors.clone(), drop_subst);
+            self.enter(
+                &d.crate_name,
+                d.span,
+                inst.rec_depth,
+                inst.ancestors.clone(),
+                drop_subst,
+            );
             let params = self.type_params(i);
             if !d.type_params.is_empty() && d.type_params.len() != params.len() {
                 return self.fail(
@@ -628,7 +647,13 @@ impl<'a> Mono<'a> {
             return Ok(());
         };
         let subst = zip_subst(&f.type_params, &inst.args);
-        self.enter(&f.crate_name, f.span, inst.rec_depth, inst.ancestors, subst.clone());
+        self.enter(
+            &f.crate_name,
+            f.span,
+            inst.rec_depth,
+            inst.ancestors,
+            subst.clone(),
+        );
         self.check_type_bounds(&f.type_bounds, &subst, &f.crate_name, f.span)?;
         let mut out = self.function(f)?;
         out.name = name.to_string();
@@ -704,7 +729,11 @@ impl<'a> Mono<'a> {
         match concrete {
             Type::Struct(cn) | Type::Enum(cn) => {
                 if let Some(inst) = self.instance(cn) {
-                    let Type::Generic { name: pn, args: pargs } = pattern else {
+                    let Type::Generic {
+                        name: pn,
+                        args: pargs,
+                    } = pattern
+                    else {
                         return false;
                     };
                     if self.types.find(pn, imp_crate) != Some(inst.template)
@@ -718,7 +747,10 @@ impl<'a> Mono<'a> {
                 }
                 match pattern {
                     Type::Struct(pn) | Type::Enum(pn) => {
-                        match (self.types.find(pn, imp_crate), self.types.find(cn, &self.crate_name)) {
+                        match (
+                            self.types.find(pn, imp_crate),
+                            self.types.find(cn, &self.crate_name),
+                        ) {
                             (Some(a), Some(b)) => a == b,
                             _ => pn == cn,
                         }
@@ -726,8 +758,15 @@ impl<'a> Mono<'a> {
                     _ => false,
                 }
             }
-            Type::Generic { name: cn, args: cargs } => {
-                let Type::Generic { name: pn, args: pargs } = pattern else {
+            Type::Generic {
+                name: cn,
+                args: cargs,
+            } => {
+                let Type::Generic {
+                    name: pn,
+                    args: pargs,
+                } = pattern
+                else {
                     return false;
                 };
                 if pargs.len() != cargs.len() {
@@ -768,15 +807,19 @@ impl<'a> Mono<'a> {
                 {
                     self.match_type_pattern(pe, ce, imp_crate, imp_tps, bindings)
                 }
-                Type::Array(pe, pn)
-                    if self.const_ints.get(cn).copied() == Some(*pn as i64) =>
-                {
+                Type::Array(pe, pn) if self.const_ints.get(cn).copied() == Some(*pn as i64) => {
                     self.match_type_pattern(pe, ce, imp_crate, imp_tps, bindings)
                 }
                 _ => false,
             },
-            Type::Resource { name: cn, state: cs } => match pattern {
-                Type::Resource { name: pn, state: ps } => pn == cn && ps == cs,
+            Type::Resource {
+                name: cn,
+                state: cs,
+            } => match pattern {
+                Type::Resource {
+                    name: pn,
+                    state: ps,
+                } => pn == cn && ps == cs,
                 _ => false,
             },
             other => pattern == other,
@@ -814,7 +857,13 @@ impl<'a> Mono<'a> {
                 .iter()
                 .zip(concrete_iface_args)
                 .all(|(pa, ca)| {
-                    self.match_type_pattern(pa, ca, &imp.crate_name, &imp.type_params, &mut bindings)
+                    self.match_type_pattern(
+                        pa,
+                        ca,
+                        &imp.crate_name,
+                        &imp.type_params,
+                        &mut bindings,
+                    )
                 });
             if args_ok {
                 return Some((imp, bindings));
@@ -909,8 +958,7 @@ impl<'a> Mono<'a> {
                     let iface_disp = if concrete_args.is_empty() {
                         b.iface.clone()
                     } else {
-                        let args_s: Vec<String> =
-                            concrete_args.iter().map(Type::display).collect();
+                        let args_s: Vec<String> = concrete_args.iter().map(Type::display).collect();
                         format!("{}<{}>", b.iface, args_s.join(", "))
                     };
                     return Err(Self::error(
@@ -952,7 +1000,10 @@ impl<'a> Mono<'a> {
             Type::Slice(e) => Type::Slice(Box::new(Self::subst_type_pure(e, subst))),
             Type::Generic { name, args } => Type::Generic {
                 name: name.clone(),
-                args: args.iter().map(|a| Self::subst_type_pure(a, subst)).collect(),
+                args: args
+                    .iter()
+                    .map(|a| Self::subst_type_pure(a, subst))
+                    .collect(),
             },
             other => other.clone(),
         }
@@ -997,13 +1048,19 @@ impl<'a> Mono<'a> {
                         match self.types.items[i].decl {
                             TypeDecl::Struct(s) => {
                                 for (_, fty) in &s.fields {
-                                    stack.push((Self::subst_type_pure(fty, &subst), decl_crate.clone()));
+                                    stack.push((
+                                        Self::subst_type_pure(fty, &subst),
+                                        decl_crate.clone(),
+                                    ));
                                 }
                             }
                             TypeDecl::Enum(e) => {
                                 for v in &e.variants {
                                     if let Some(pty) = &v.payload {
-                                        stack.push((Self::subst_type_pure(pty, &subst), decl_crate.clone()));
+                                        stack.push((
+                                            Self::subst_type_pure(pty, &subst),
+                                            decl_crate.clone(),
+                                        ));
                                     }
                                 }
                             }

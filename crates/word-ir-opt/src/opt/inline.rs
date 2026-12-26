@@ -324,7 +324,7 @@ fn remap_defs(inst: &mut Inst, remap: impl Fn(&mut ValueId)) {
         Inst::Call { dst, dst_len, .. } | Inst::Intrinsic { dst, dst_len, .. } => {
             dst.iter_mut().chain(dst_len).for_each(remap);
         }
-        Inst::Store { .. } | Inst::MemCopy { .. } | Inst::MemZero { .. } => {}
+        Inst::SourceLine(_) | Inst::Store { .. } | Inst::MemCopy { .. } | Inst::MemZero { .. } => {}
     }
 }
 

@@ -10,15 +10,82 @@ use word_ast::ast::*;
 use word_ir::{build_scalar_enum_map, eval_program_consts, ConstEnv};
 
 const C_KEYWORDS: &[&str] = &[
-    "alignas", "alignof", "asm", "auto", "bool", "break", "case", "catch", "char", "class",
-    "const", "constexpr", "continue", "decltype", "default", "delete", "do", "double", "else",
-    "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto", "if",
-    "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "nullptr", "operator",
-    "private", "protected", "public", "register", "restrict", "return", "short", "signed",
-    "sizeof", "static", "struct", "switch", "template", "this", "throw", "true", "try",
-    "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void", "volatile",
-    "while", "NULL", "size_t", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t",
-    "uint16_t", "uint32_t", "uint64_t", "word_slice_t",
+    "alignas",
+    "alignof",
+    "asm",
+    "auto",
+    "bool",
+    "break",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "constexpr",
+    "continue",
+    "decltype",
+    "default",
+    "delete",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "explicit",
+    "export",
+    "extern",
+    "false",
+    "float",
+    "for",
+    "friend",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "mutable",
+    "namespace",
+    "new",
+    "noexcept",
+    "nullptr",
+    "operator",
+    "private",
+    "protected",
+    "public",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "template",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typedef",
+    "typeid",
+    "typename",
+    "union",
+    "unsigned",
+    "using",
+    "virtual",
+    "void",
+    "volatile",
+    "while",
+    "NULL",
+    "size_t",
+    "int8_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "word_slice_t",
 ];
 
 /// Turns a WORD name (possibly `crate::Name`) into a valid C identifier.
@@ -121,16 +188,10 @@ fn emit_header(prog: &Program, guard_name: &str) -> String {
         }
     }
     // Transitively include structs/enums referenced by fields of needed structs and payload enums.
-    let struct_by_name: BTreeMap<&str, &StructDecl> = prog
-        .structs
-        .iter()
-        .map(|s| (s.name.as_str(), s))
-        .collect();
-    let enum_by_name: BTreeMap<&str, &EnumDecl> = prog
-        .enums
-        .iter()
-        .map(|e| (e.name.as_str(), e))
-        .collect();
+    let struct_by_name: BTreeMap<&str, &StructDecl> =
+        prog.structs.iter().map(|s| (s.name.as_str(), s)).collect();
+    let enum_by_name: BTreeMap<&str, &EnumDecl> =
+        prog.enums.iter().map(|e| (e.name.as_str(), e)).collect();
     let mut changed = true;
     while changed {
         changed = false;
@@ -328,11 +389,7 @@ fn sanitize_guard(raw: &str) -> String {
     s
 }
 
-fn collect_type_deps(
-    ty: &Type,
-    structs: &mut BTreeSet<String>,
-    enums: &mut BTreeSet<String>,
-) {
+fn collect_type_deps(ty: &Type, structs: &mut BTreeSet<String>, enums: &mut BTreeSet<String>) {
     match ty {
         Type::Struct(name) => {
             structs.insert(name.clone());
@@ -787,11 +844,8 @@ mod tests {
     }
 
     fn cc_syntax_check(tag: &str, hdr: &str) -> Option<bool> {
-        let path = std::env::temp_dir().join(format!(
-            "word_c_abi_{}_{}.c",
-            tag,
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("word_c_abi_{}_{}.c", tag, std::process::id()));
         fs::write(&path, hdr).expect("write probe");
         let res = Command::new("cc")
             .args(["-std=c11", "-Wall", "-Werror", "-fsyntax-only"])
@@ -887,7 +941,9 @@ mod tests {
         "#,
         );
         assert!(
-            hdr.contains("typedef struct Span {\n    int64_t start;\n    int64_t len;\n    int64_t open"),
+            hdr.contains(
+                "typedef struct Span {\n    int64_t start;\n    int64_t len;\n    int64_t open"
+            ),
             "{}",
             hdr
         );

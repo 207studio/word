@@ -2,18 +2,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use word_ast::ast::*;
 
-use crate::DOMAIN_ABI_V2;
 use crate::contract::{contract_hash, extern_contract_hash, fn_body_hash};
 use crate::decls::{
     hash_const_decl, hash_enum_decl, hash_iface_decl, hash_iface_impl_decl, hash_resource_decl,
     hash_struct_decl, hash_type_alias,
 };
-use crate::expand::{Closure, expand_and_hash_symbol_refs};
+use crate::expand::{expand_and_hash_symbol_refs, Closure};
 use crate::hasher::DomainHasher;
 use crate::refs::{
-    SymbolRefs, collect_expr_refs, collect_extern_sig_refs, collect_fn_sig_refs, collect_iface_refs,
-    collect_type_bound_refs, collect_type_refs,
+    collect_expr_refs, collect_extern_sig_refs, collect_fn_sig_refs, collect_iface_refs,
+    collect_type_bound_refs, collect_type_refs, SymbolRefs,
 };
+use crate::DOMAIN_ABI_V2;
 
 /// Computes the domain-separated SHA-256 hash of a capability / effect allowlist policy.
 /// `None` (unrestricted) is strictly distinguished from `Some({})` (pure-only).
@@ -222,7 +222,10 @@ pub fn crate_abi_hash(
     let mut pub_ifaces: BTreeMap<&str, Vec<&IfaceDecl>> = BTreeMap::new();
     for iface in &prog.ifaces {
         if iface.is_pub && belongs_to_crate(&iface.crate_name, crate_name) {
-            pub_ifaces.entry(iface.name.as_str()).or_default().push(iface);
+            pub_ifaces
+                .entry(iface.name.as_str())
+                .or_default()
+                .push(iface);
             collect_iface_refs(iface, &mut abi_refs);
         }
     }

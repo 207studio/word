@@ -658,11 +658,13 @@ fn recursive_containers_through_opaque_pointers_terminate() {
 
 #[test]
 fn gate_v7_mono_regressions() {
-    let bare_mismatch = parse(
-        "struct Pair<A, B> { a: A, b: B }\nfn main() -> i64 { let p: Pair = 42; ret 0; }",
-    );
+    let bare_mismatch =
+        parse("struct Pair<A, B> { a: A, b: B }\nfn main() -> i64 { let p: Pair = 42; ret 0; }");
     let err = monomorphize_program(&bare_mismatch).unwrap_err();
-    assert!(err.contains("E_TYPE_MISMATCH"), "bare generic template mismatch must fail: {err}");
+    assert!(
+        err.contains("E_TYPE_MISMATCH"),
+        "bare generic template mismatch must fail: {err}"
+    );
 
     let non_term_copy = parse(
         "struct Bad<T> { x: Bad<Bad<T>> }\n\
@@ -977,14 +979,30 @@ const INTS: [&str; 9] = [
 
 const JOINED: [[&str; 9]; 9] = [
     ["i8", "i16", "i32", "i64", "i64", "i64", "i64", "i64", "i64"],
-    ["i16", "i16", "i32", "i64", "i16", "i64", "i64", "i64", "i64"],
-    ["i32", "i32", "i32", "i64", "i32", "i32", "i64", "i64", "i64"],
-    ["i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64"],
-    ["i64", "i16", "i32", "i64", "i64", "u16", "u32", "u64", "usize"],
-    ["i64", "i64", "i32", "i64", "u16", "u16", "u32", "u64", "usize"],
-    ["i64", "i64", "i64", "i64", "u32", "u32", "u32", "u64", "usize"],
-    ["i64", "i64", "i64", "i64", "u64", "u64", "u64", "u64", "usize"],
-    ["i64", "i64", "i64", "i64", "usize", "usize", "usize", "u64", "usize"],
+    [
+        "i16", "i16", "i32", "i64", "i16", "i64", "i64", "i64", "i64",
+    ],
+    [
+        "i32", "i32", "i32", "i64", "i32", "i32", "i64", "i64", "i64",
+    ],
+    [
+        "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64",
+    ],
+    [
+        "i64", "i16", "i32", "i64", "i64", "u16", "u32", "u64", "usize",
+    ],
+    [
+        "i64", "i64", "i32", "i64", "u16", "u16", "u32", "u64", "usize",
+    ],
+    [
+        "i64", "i64", "i64", "i64", "u32", "u32", "u32", "u64", "usize",
+    ],
+    [
+        "i64", "i64", "i64", "i64", "u64", "u64", "u64", "u64", "usize",
+    ],
+    [
+        "i64", "i64", "i64", "i64", "usize", "usize", "usize", "u64", "usize",
+    ],
 ];
 
 const JOINING_BUILTINS: [&str; 6] = [
@@ -1038,9 +1056,15 @@ fn integer_builtins_give_literals_the_other_operand_type() {
     for f in JOINING_BUILTINS {
         assert_eq!(instance_of_id("", &format!("{f}(2, 3)")), "i64");
         assert_eq!(instance_of_id("a: i32", &format!("{f}(-a, -1)")), "i32");
-        assert_eq!(instance_of_id("n: i64, a: i32", &format!("{f}(1 << n, a)")), "i64");
         assert_eq!(
-            instance_of_id("a: i16, b: u16", &format!("{f}({f}(a, 1), {f}(b, 1) as i32)")),
+            instance_of_id("n: i64, a: i32", &format!("{f}(1 << n, a)")),
+            "i64"
+        );
+        assert_eq!(
+            instance_of_id(
+                "a: i16, b: u16",
+                &format!("{f}({f}(a, 1), {f}(b, 1) as i32)")
+            ),
             "i32"
         );
     }
@@ -1066,8 +1090,14 @@ fn integer_builtins_drive_struct_enum_and_let_inference() {
 
 #[test]
 fn only_undeclared_two_operand_builtins_are_typed() {
-    fail(&format!("{ID}fn f(a: i32) {{ id(min(a)); }}"), "E_MONO_INFER");
-    fail(&format!("{ID}fn f(a: i32) {{ id(mystery(a, a)); }}"), "E_MONO_INFER");
+    fail(
+        &format!("{ID}fn f(a: i32) {{ id(min(a)); }}"),
+        "E_MONO_INFER",
+    );
+    fail(
+        &format!("{ID}fn f(a: i32) {{ id(mystery(a, a)); }}"),
+        "E_MONO_INFER",
+    );
     let out = mono(&format!(
         "{ID}fn min(a: i32, b: i32) -> bool {{ ret a < b; }}
          fn f(a: i32) {{ id(min(a, a)); }}"
@@ -1114,11 +1144,17 @@ fn generic_and_plain_bodies_emit_the_same_let_types() {
         ("let h = h16; let k = h + 1; let a = [b, b];", 3),
         ("let r = [b; 4]; let q = r[1];", 2),
         ("let v = if h16 > 3 { b } else { b }; v = 999;", 1),
-        ("let o = Option::Some(b); let g = match o { Option::Some(i) => i, Option::None => 0 };", 2),
+        (
+            "let o = Option::Some(b); let g = match o { Option::Some(i) => i, Option::None => 0 };",
+            2,
+        ),
         ("let i = 0; while i < 3 { let t = b; i = i + 1; }", 2),
         ("if h16 > 3 { let t = b; } else { let t = h16; }", 2),
         ("let f = p.r; let j = id(p.r); let u = id(b);", 3),
-        ("let f = id::<u8>(b); let g = b as u8; let k = P { l: x, r: b }; let q = k.r;", 4),
+        (
+            "let f = id::<u8>(b); let g = b as u8; let k = P { l: x, r: b }; let q = k.r;",
+            4,
+        ),
     ];
     for ty in ["u8", "i32", "u16", "i64", "bool"] {
         for (body, count) in bodies {
@@ -1224,7 +1260,15 @@ fn drop_bodies_keep_field_parameter_types() {
 
 #[test]
 fn expected_type_settles_widened_parameter_arithmetic() {
-    for value in ["x + 1", "x & 7", "x >> 1", "-x", "min(x, x)", "wrapping_add(x, 1)", "(x + 1) * 2"] {
+    for value in [
+        "x + 1",
+        "x & 7",
+        "x >> 1",
+        "-x",
+        "min(x, x)",
+        "wrapping_add(x, 1)",
+        "(x + 1) * 2",
+    ] {
         for ty in ["u8", "i32"] {
             let out = mono(&format!(
                 "{ID}fn g<T>(x: T) -> T {{ let y = {value}; ret id(y); }}
@@ -1281,7 +1325,11 @@ fn literal_operands_take_the_other_operand_type() {
                 format!("2 {op} 3 {op} x"),
                 format!("(2 << 1) {op} x"),
             ] {
-                assert_eq!(instance_of_id(&format!("x: {ty}"), &arg), want, "{arg}: {ty}");
+                assert_eq!(
+                    instance_of_id(&format!("x: {ty}"), &arg),
+                    want,
+                    "{arg}: {ty}"
+                );
             }
         }
     }

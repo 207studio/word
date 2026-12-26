@@ -1,16 +1,22 @@
-use crate::smt_bridge::Obligation;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use word_ast::ast::*;
-use word_smt::LinExpr;
 use crate::borrow;
-use crate::old::{bind_old, rewrite_old};
 use crate::cap::fn_canonical_key;
+use crate::old::{bind_old, rewrite_old};
+use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::field_path;
 use crate::Verifier;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use word_ast::ast::*;
+use word_smt::LinExpr;
 
 impl<'a> Verifier<'a> {
-    pub(crate) fn check_no_leaks(&mut self, f: &FnDecl, st: &VerifyState, returned_var: Option<&str>, span: &Span) {
+    pub(crate) fn check_no_leaks(
+        &mut self,
+        f: &FnDecl,
+        st: &VerifyState,
+        returned_var: Option<&str>,
+        span: &Span,
+    ) {
         let mut leaked: Vec<(String, String, String)> = Vec::new();
         for (var, (rname, own, status)) in &st.linear_state {
             if Some(var.as_str()) == returned_var {
@@ -28,9 +34,15 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_RESOURCE_LEAK",
                 span,
-                format!("linear resource leak: `{}: {}@{}` was never consumed or returned", var, rname, cur_s),
+                format!(
+                    "linear resource leak: `{}: {}@{}` was never consumed or returned",
+                    var, rname, cur_s
+                ),
                 Some(format!("linear resource {} consumed exactly once", var)),
-                format!("call a closing/consuming function on `{}` or `consume {}` before returning", var, var),
+                format!(
+                    "call a closing/consuming function on `{}` or `consume {}` before returning",
+                    var, var
+                ),
             );
         }
     }
@@ -59,8 +71,14 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_RESOURCE_LEAK",
                 span,
-                format!("scoped linear resource leak: `{}: {}@{}` went out of scope unconsumed", var, rname, cur_s),
-                Some(format!("linear resource {} consumed before scope exit", var)),
+                format!(
+                    "scoped linear resource leak: `{}: {}@{}` went out of scope unconsumed",
+                    var, rname, cur_s
+                ),
+                Some(format!(
+                    "linear resource {} consumed before scope exit",
+                    var
+                )),
                 format!("consume `{}` before leaving this block/branch/loop", var),
             );
         }
@@ -80,7 +98,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_TYPE_MISMATCH",
                 &f.span,
-                format!("`{}` still has generic types; monomorphise before verification", f.name),
+                format!(
+                    "`{}` still has generic types; monomorphise before verification",
+                    f.name
+                ),
                 None,
                 "run `monomorphize_program` and verify the instantiated program".to_string(),
             );
@@ -90,7 +111,9 @@ impl<'a> Verifier<'a> {
 
     pub(crate) fn report_ownership(&mut self, f: &FnDecl) {
         let key = fn_canonical_key(f);
-        let Some(report) = self.items.own.get(&key) else { return };
+        let Some(report) = self.items.own.get(&key) else {
+            return;
+        };
         let diags: Vec<_> = report
             .diags
             .iter()
@@ -133,7 +156,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_RECURSION_NON_TOTAL",
                 &f.span,
-                format!("`{}` recurses through an implicit drop, which has no termination measure", f.name),
+                format!(
+                    "`{}` recurses through an implicit drop, which has no termination measure",
+                    f.name
+                ),
                 None,
                 "move the value out of the cycle or declare `eff { diverge }`".to_string(),
             );
@@ -145,7 +171,9 @@ impl<'a> Verifier<'a> {
             return;
         }
         let owner = self.owning_crate_for(f).to_string();
-        let Some(sealed) = self.cap_policy.sealed.get(&owner) else { return };
+        let Some(sealed) = self.cap_policy.sealed.get(&owner) else {
+            return;
+        };
         let key = fn_canonical_key(f);
         let sources = self.fn_effects.get(&key);
         let hidden = f
@@ -162,7 +190,8 @@ impl<'a> Verifier<'a> {
             .cloned();
         // Dependents see only the signature of a non-generic item, so foreign effects under a
         // sealed name would be hidden along with the crate's own.
-        let foreign = if f.mono_origin.is_some() || self.items.generics.instances.contains_key(&key) {
+        let foreign = if f.mono_origin.is_some() || self.items.generics.instances.contains_key(&key)
+        {
             None
         } else {
             sources
@@ -205,7 +234,11 @@ impl<'a> Verifier<'a> {
         }
         let root = self.cap_policy.crate_name.as_str();
         let stub = |f: &FnDecl| {
-            f.is_extern_c || f.body.is_empty() && !root.is_empty() && !f.crate_name.is_empty() && f.crate_name != root
+            f.is_extern_c
+                || f.body.is_empty()
+                    && !root.is_empty()
+                    && !f.crate_name.is_empty()
+                    && f.crate_name != root
         };
         let mut bodies = BTreeMap::new();
         for f in self.program.functions.iter().filter(|f| !stub(f)) {
@@ -225,7 +258,9 @@ impl<'a> Verifier<'a> {
                 explicit: &self.fn_explicit_frees,
                 placements: &BTreeMap::new(),
                 drops: &drops,
-                track: bodies.values().any(|(f, _)| f.effects.iter().any(|e| e == "raw_mem")),
+                track: bodies
+                    .values()
+                    .any(|(f, _)| f.effects.iter().any(|e| e == "raw_mem")),
             },
             &bodies,
         );
@@ -235,7 +270,11 @@ impl<'a> Verifier<'a> {
     pub(crate) fn report_borrows(&mut self, f: &FnDecl) {
         self.ensure_placed();
         let key = fn_canonical_key(f);
-        let known = self.placed.as_ref().and_then(|p| p.reports.get(&key)).cloned();
+        let known = self
+            .placed
+            .as_ref()
+            .and_then(|p| p.reports.get(&key))
+            .cloned();
         let report = known.unwrap_or_default();
         self.untracked = report.untracked;
         for (span, message) in report.diags {
@@ -252,7 +291,12 @@ impl<'a> Verifier<'a> {
 
     pub(crate) fn seed_drop_fields(&mut self, f: &FnDecl, st: &mut VerifyState) {
         let key = fn_canonical_key(f);
-        let Some(unit) = self.items.units.iter().find(|u| fn_canonical_key(&u.function) == key) else {
+        let Some(unit) = self
+            .items
+            .units
+            .iter()
+            .find(|u| fn_canonical_key(&u.function) == key)
+        else {
             return;
         };
         let Some(self_name) = unit.function.params.first().map(|p| p.name.clone()) else {
@@ -264,14 +308,17 @@ impl<'a> Verifier<'a> {
             st.var_ownership.insert(name.clone(), Ownership::Own);
             st.bind_ssa(name.clone(), name.clone());
             let entry = match &ty {
-                Type::Resource { name: r, state } => (r.clone(), ResourceStatus::Live(state.clone())),
+                Type::Resource { name: r, state } => {
+                    (r.clone(), ResourceStatus::Live(state.clone()))
+                }
                 Type::Enum(e) => {
                     self.assume_enum_range(st, &name, e);
                     (e.clone(), ResourceStatus::Live("Pending".to_string()))
                 }
                 _ => continue,
             };
-            st.linear_state.insert(name, (entry.0, Ownership::Own, entry.1));
+            st.linear_state
+                .insert(name, (entry.0, Ownership::Own, entry.1));
         }
     }
 
@@ -284,85 +331,98 @@ impl<'a> Verifier<'a> {
         expr: &Expr,
         span: &Span,
     ) {
-                let mut subst = HashMap::new();
-                if fn_ret_ty.is_float() {
-                    let value = ret_info.float_value.as_ref();
-                    if let Some(bound) = value.and_then(|v| st.float_input("ret", fn_ret_ty, v)) {
-                        subst.insert("ret".to_string(), bound.clone());
-                        subst.insert("v".to_string(), bound);
-                    }
-                } else if let Some(ref ret_e) = ret_info.lin {
-                    subst.insert("ret".to_string(), ret_e.clone());
-                    subst.insert("v".to_string(), ret_e.clone());
+        let mut subst = HashMap::new();
+        if fn_ret_ty.is_float() {
+            let value = ret_info.float_value.as_ref();
+            if let Some(bound) = value.and_then(|v| st.float_input("ret", fn_ret_ty, v)) {
+                subst.insert("ret".to_string(), bound.clone());
+                subst.insert("v".to_string(), bound);
+            }
+        } else if let Some(ref ret_e) = ret_info.lin {
+            subst.insert("ret".to_string(), ret_e.clone());
+            subst.insert("v".to_string(), ret_e.clone());
+        }
+        if let Some(ref rlen) = ret_info.slice_len {
+            subst.insert("ret.len".to_string(), rlen.clone());
+            subst.insert("v.len".to_string(), rlen.clone());
+        }
+        if let Some(path) = field_path(expr) {
+            match self.resolve_ssa_key_type(st, &path) {
+                Some(Type::Struct(sname)) => {
+                    self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst);
+                    self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst);
                 }
-                if let Some(ref rlen) = ret_info.slice_len {
-                    subst.insert("ret.len".to_string(), rlen.clone());
-                    subst.insert("v.len".to_string(), rlen.clone());
+                Some(Type::Generic { name: sname, args }) if self.structs.contains_key(&sname) => {
+                    self.bind_struct_arg_subst_generic(st, &path, "ret", &sname, &args, &mut subst);
+                    self.bind_struct_arg_subst_generic(st, &path, "v", &sname, &args, &mut subst);
                 }
-                if let Some(path) = field_path(expr) {
-                    match self.resolve_ssa_key_type(st, &path) {
-                        Some(Type::Struct(sname)) => {
-                            self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst);
-                            self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst);
-                        }
-                        Some(Type::Generic { name: sname, args }) if self.structs.contains_key(&sname) => {
-                            self.bind_struct_arg_subst_generic(st, &path, "ret", &sname, &args, &mut subst);
-                            self.bind_struct_arg_subst_generic(st, &path, "v", &sname, &args, &mut subst);
-                        }
-                        _ => {}
-                    }
-                } else if let ExprKind::StructLit { name, fields, type_args } = &expr.kind {
-                    if ret_info.struct_field_ssas.is_empty() {
-                        let targs = if !type_args.is_empty() {
-                            type_args.as_slice()
-                        } else if let Type::Generic { args, .. } = fn_ret_ty {
-                            args.as_slice()
-                        } else {
-                            &[]
-                        };
-                        self.bind_struct_lit_subst_generic(st, "ret", name, targs, fields, &mut subst);
-                        self.bind_struct_lit_subst_generic(st, "v", name, targs, fields, &mut subst);
-                    } else {
-                        for (rel_key, fssa) in &ret_info.struct_field_ssas {
-                            subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
-                            subst.insert(format!("v.{}", rel_key), LinExpr::var(fssa));
-                        }
-                    }
-                } else if !ret_info.struct_field_ssas.is_empty() {
-                    for (rel_key, fssa) in &ret_info.struct_field_ssas {
-                        subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
-                        subst.insert(format!("v.{}", rel_key), LinExpr::var(fssa));
-                    }
+                _ => {}
+            }
+        } else if let ExprKind::StructLit {
+            name,
+            fields,
+            type_args,
+        } = &expr.kind
+        {
+            if ret_info.struct_field_ssas.is_empty() {
+                let targs = if !type_args.is_empty() {
+                    type_args.as_slice()
+                } else if let Type::Generic { args, .. } = fn_ret_ty {
+                    args.as_slice()
+                } else {
+                    &[]
+                };
+                self.bind_struct_lit_subst_generic(st, "ret", name, targs, fields, &mut subst);
+                self.bind_struct_lit_subst_generic(st, "v", name, targs, fields, &mut subst);
+            } else {
+                for (rel_key, fssa) in &ret_info.struct_field_ssas {
+                    subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
+                    subst.insert(format!("v.{}", rel_key), LinExpr::var(fssa));
                 }
+            }
+        } else if !ret_info.struct_field_ssas.is_empty() {
+            for (rel_key, fssa) in &ret_info.struct_field_ssas {
+                subst.insert(format!("ret.{}", rel_key), LinExpr::var(fssa));
+                subst.insert(format!("v.{}", rel_key), LinExpr::var(fssa));
+            }
+        }
 
-                if !f.params.iter().any(|p| p.name == "v") {
-                    st.arrays.remove("v");
+        if !f.params.iter().any(|p| p.name == "v") {
+            st.arrays.remove("v");
+        }
+        let has_verifiable_ret = !subst.is_empty() || *fn_ret_ty == Type::Unit;
+        for p in &f.params {
+            if p.ownership != Ownership::Inout
+                && !matches!(
+                    p.ty,
+                    Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_)
+                )
+            {
+                let len_key = format!("{}.len", p.name);
+                subst
+                    .entry(p.name.clone())
+                    .or_insert_with(|| LinExpr::var(&p.name));
+                st.entry_elements(&p.name, &self.entry_ssa, &mut subst);
+                if matches!(p.ty, Type::Slice(_)) {
+                    subst
+                        .entry(len_key.clone())
+                        .or_insert_with(|| LinExpr::var(len_key));
                 }
-                let has_verifiable_ret = !subst.is_empty() || *fn_ret_ty == Type::Unit;
-                for p in &f.params {
-                    if p.ownership != Ownership::Inout
-                        && !matches!(p.ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_))
-                    {
-                        let len_key = format!("{}.len", p.name);
-                        subst.entry(p.name.clone()).or_insert_with(|| LinExpr::var(&p.name));
-                        st.entry_elements(&p.name, &self.entry_ssa, &mut subst);
-                        if matches!(p.ty, Type::Slice(_)) {
-                            subst.entry(len_key.clone()).or_insert_with(|| LinExpr::var(len_key));
-                        }
-                    }
-                }
-                if has_verifiable_ret {
-                    let mut post_roots: HashSet<String> =
-                        f.params.iter().map(|p| p.name.clone()).collect();
-                    post_roots.insert("ret".to_string());
-                    post_roots.insert("v".to_string());
-                    let mut post_st = st.scoped_for_contract(&post_roots);
-                    post_st.var_types.insert("ret".to_string(), fn_ret_ty.clone());
+            }
+        }
+        if has_verifiable_ret {
+            let mut post_roots: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+            post_roots.insert("ret".to_string());
+            post_roots.insert("v".to_string());
+            let mut post_st = st.scoped_for_contract(&post_roots);
+            post_st
+                .var_types
+                .insert("ret".to_string(), fn_ret_ty.clone());
 
-                    if let Some(ref_expr) = &f.ret_refinement {
-                        match self.contract_formula_in(ref_expr, st, &mut post_st, &subst) {
-                            Some(goal) => {
-                                self.check_obligation(
+            if let Some(ref_expr) = &f.ret_refinement {
+                match self.contract_formula_in(ref_expr, st, &mut post_st, &subst) {
+                    Some(goal) => {
+                        self.check_obligation(
                                     f,
                                     st,
                                     &goal,
@@ -374,75 +434,82 @@ impl<'a> Verifier<'a> {
                                         hint: "ensure returned expression satisfies return type refinement or strengthen `req`",
                                     },
                                 );
-                            }
-                            None => self.push_undecidable(f, ref_expr),
-                        }
                     }
-
-                    st.var_types.insert("ret".to_string(), fn_ret_ty.clone());
-                    let has_v_param = f.params.iter().any(|p| p.name == "v");
-                    let entry_subst: HashMap<String, LinExpr> = self
-                        .entry_ssa
-                        .iter()
-                        .map(|(k, v)| (k.clone(), LinExpr::var(v)))
-                        .collect();
-                    for ens in &f.ensures {
-                        let mut old_paths = Vec::new();
-                        let rewritten = rewrite_old(ens, &mut old_paths);
-                        let mut ens_subst = subst.clone();
-                        if has_v_param {
-                            ens_subst.remove("v");
-                            ens_subst.remove("v.len");
-                            ens_subst.retain(|k, _| !k.starts_with("v."));
-                            if let Some(vp) = f.params.iter().find(|p| p.name == "v") {
-                                if vp.ownership != Ownership::Inout
-                                    && !matches!(vp.ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_))
-                                {
-                                    ens_subst.insert("v".to_string(), LinExpr::var("v"));
-                                    if matches!(vp.ty, Type::Slice(_)) {
-                                        ens_subst.insert("v.len".to_string(), LinExpr::var("v.len"));
-                                    }
-                                }
-                            }
-                        }
-                        for path in &old_paths {
-                            let val = if let Some((_, expanded)) =
-                                self.resolve_model_path(&post_st, Some(fn_ret_ty), path, *span)
-                            {
-                                self.expr_to_lin(&expanded, &post_st, &entry_subst)
-                                    .unwrap_or_else(|| LinExpr::var(self.entry_ssa.get(path).unwrap_or(path)))
-                            } else {
-                                LinExpr::var(self.entry_ssa.get(path).unwrap_or(path))
-                            };
-                            bind_old(&mut ens_subst, path, val);
-                        }
-                        match self.contract_formula_in(&rewritten, st, &mut post_st, &ens_subst) {
-                            Some(goal) => {
-                                self.check_obligation(
-                                    f,
-                                    st,
-                                    &goal,
-                                    Obligation {
-                                        code: "E_POSTCOND_FAIL",
-                                        msg: &format!("postcondition `ens {}` violated", ens.to_source()),
-                                        violated: Some(format!("ens {}", ens.to_source())),
-                                        span,
-                                        hint: "fix implementation logic or add missing precondition `req`",
-                                    },
-                                );
-                            }
-                            None => self.push_undecidable(f, ens),
-                        }
-                    }
-                } else if !f.ensures.is_empty() || f.ret_refinement.is_some() {
-                    self.emit_fn_diag(
-                        f,
-                        "E_POSTCOND_UNPROVEN",
-                        span,
-                        "return value is non-linear/opaque and cannot prove declared postconditions".to_string(),
-                        f.ensures.first().map(|e| e.to_source()),
-                        "return a verifiable expression or bind intermediate variable with contract".to_string(),
-                    );
+                    None => self.push_undecidable(f, ref_expr),
                 }
+            }
+
+            st.var_types.insert("ret".to_string(), fn_ret_ty.clone());
+            let has_v_param = f.params.iter().any(|p| p.name == "v");
+            let entry_subst: HashMap<String, LinExpr> = self
+                .entry_ssa
+                .iter()
+                .map(|(k, v)| (k.clone(), LinExpr::var(v)))
+                .collect();
+            for ens in &f.ensures {
+                let mut old_paths = Vec::new();
+                let rewritten = rewrite_old(ens, &mut old_paths);
+                let mut ens_subst = subst.clone();
+                if has_v_param {
+                    ens_subst.remove("v");
+                    ens_subst.remove("v.len");
+                    ens_subst.retain(|k, _| !k.starts_with("v."));
+                    if let Some(vp) = f.params.iter().find(|p| p.name == "v") {
+                        if vp.ownership != Ownership::Inout
+                            && !matches!(
+                                vp.ty,
+                                Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_)
+                            )
+                        {
+                            ens_subst.insert("v".to_string(), LinExpr::var("v"));
+                            if matches!(vp.ty, Type::Slice(_)) {
+                                ens_subst.insert("v.len".to_string(), LinExpr::var("v.len"));
+                            }
+                        }
+                    }
+                }
+                for path in &old_paths {
+                    let val = if let Some((_, expanded)) =
+                        self.resolve_model_path(&post_st, Some(fn_ret_ty), path, *span)
+                    {
+                        self.expr_to_lin(&expanded, &post_st, &entry_subst)
+                            .unwrap_or_else(|| {
+                                LinExpr::var(self.entry_ssa.get(path).unwrap_or(path))
+                            })
+                    } else {
+                        LinExpr::var(self.entry_ssa.get(path).unwrap_or(path))
+                    };
+                    bind_old(&mut ens_subst, path, val);
+                }
+                match self.contract_formula_in(&rewritten, st, &mut post_st, &ens_subst) {
+                    Some(goal) => {
+                        self.check_obligation(
+                            f,
+                            st,
+                            &goal,
+                            Obligation {
+                                code: "E_POSTCOND_FAIL",
+                                msg: &format!("postcondition `ens {}` violated", ens.to_source()),
+                                violated: Some(format!("ens {}", ens.to_source())),
+                                span,
+                                hint: "fix implementation logic or add missing precondition `req`",
+                            },
+                        );
+                    }
+                    None => self.push_undecidable(f, ens),
+                }
+            }
+        } else if !f.ensures.is_empty() || f.ret_refinement.is_some() {
+            self.emit_fn_diag(
+                f,
+                "E_POSTCOND_UNPROVEN",
+                span,
+                "return value is non-linear/opaque and cannot prove declared postconditions"
+                    .to_string(),
+                f.ensures.first().map(|e| e.to_source()),
+                "return a verifiable expression or bind intermediate variable with contract"
+                    .to_string(),
+            );
+        }
     }
 }

@@ -5,7 +5,7 @@ use word_ast::ast::{Expr, ExprKind, FnDecl, UnOp};
 use crate::builtins::spawn_target;
 use crate::canon::{hash_type, hash_types, hash_var_ref};
 use crate::hasher::DomainHasher;
-use crate::refs::{SymbolRefs, collect_type_refs};
+use crate::refs::{collect_type_refs, SymbolRefs};
 use crate::stmt::hash_stmt;
 
 pub(crate) fn hash_expr(h: &mut DomainHasher, e: &Expr, env: &HashMap<String, String>) {

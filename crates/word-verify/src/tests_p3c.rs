@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
+use word_hash::ProofCache;
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
-use word_hash::ProofCache;
 
 use crate::{audit_program_effects_sealed, CrateCapPolicy, Diagnostic, Verifier};
 
 fn parse(src: &str) -> Program {
     let tokens = tokenize(src).expect("tokenize");
-    Parser::new(tokens).parse_program().unwrap_or_else(|e| panic!("parse: {e}\n{src}"))
+    Parser::new(tokens)
+        .parse_program()
+        .unwrap_or_else(|e| panic!("parse: {e}\n{src}"))
 }
 
 fn set(effects: &[&str]) -> BTreeSet<String> {
@@ -65,18 +67,28 @@ fn sealed() -> BTreeMap<String, BTreeSet<String>> {
 
 fn run(crates: &[(&str, &str)], app_budget: Option<&[&str]>) -> Vec<Diagnostic> {
     let program = workspace(crates);
-    let mut policy = CrateCapPolicy { sealed: sealed(), ..CrateCapPolicy::default() };
+    let mut policy = CrateCapPolicy {
+        sealed: sealed(),
+        ..CrateCapPolicy::default()
+    };
     if let Some(budget) = app_budget {
         policy.crate_budgets.insert("app".to_string(), set(budget));
     }
-    policy.crate_budgets.insert("alloc".to_string(), set(&["mem", "raw_mem", "sync"]));
+    policy
+        .crate_budgets
+        .insert("alloc".to_string(), set(&["mem", "raw_mem", "sync"]));
     let dir = std::env::temp_dir().join(format!("word_verify_p3c_unused_{}", std::process::id()));
     let mut cache = ProofCache::load(&dir.to_string_lossy());
-    Verifier::new(&program).with_cap_policy(policy).verify_program(&mut cache, false).diagnostics
+    Verifier::new(&program)
+        .with_cap_policy(policy)
+        .verify_program(&mut cache, false)
+        .diagnostics
 }
 
 fn summary(d: &[Diagnostic]) -> Vec<(&'static str, &str, &str)> {
-    d.iter().map(|x| (x.code, x.function.as_str(), x.message.as_str())).collect()
+    d.iter()
+        .map(|x| (x.code, x.function.as_str(), x.message.as_str()))
+        .collect()
 }
 
 fn app(src: &str) -> Vec<Diagnostic> {
@@ -87,7 +99,9 @@ fn denied(d: &[Diagnostic], function: &str, effect: &str) -> bool {
     let needle = format!("`{effect}`");
     let needle_eff = format!("eff {{ {effect} }}");
     d.iter().any(|x| {
-        x.code == "E_EFFECT_DENIED" && x.function == function && (x.message.contains(&needle) || x.message.contains(&needle_eff))
+        x.code == "E_EFFECT_DENIED"
+            && x.function == function
+            && (x.message.contains(&needle) || x.message.contains(&needle_eff))
     })
 }
 
@@ -96,8 +110,17 @@ fn a_seal_does_not_hide_the_drop_of_a_type_argument() {
     let src = "fn main() eff { mem } { let c = cell_new::<Bomb>(bomb()); }";
     let d = app(src);
     assert!(denied(&d, "main", "raw_mem"), "{:?}", summary(&d));
-    let budgeted = run(&[("alloc", BOXES), ("evil", EVIL), ("app", src)], Some(&["mem"]));
-    assert!(budgeted.iter().any(|x| x.code == "E_CAP_BUDGET_EXCEEDED" && x.function == "main"), "{:?}", summary(&budgeted));
+    let budgeted = run(
+        &[("alloc", BOXES), ("evil", EVIL), ("app", src)],
+        Some(&["mem"]),
+    );
+    assert!(
+        budgeted
+            .iter()
+            .any(|x| x.code == "E_CAP_BUDGET_EXCEEDED" && x.function == "main"),
+        "{:?}",
+        summary(&budgeted)
+    );
     let honest = app("fn main() eff { mem, raw_mem } { let c = cell_new::<Bomb>(bomb()); }");
     assert!(honest.is_empty(), "{:?}", summary(&honest));
 }
@@ -113,7 +136,11 @@ fn argument_drop_effects_are_inherited_through_the_container() {
     let src = "fn main() eff { mem } { let c = cell_new::<Counter>(counter_new()); }";
     let d = app(src);
     assert!(denied(&d, "main", "sync"), "{:?}", summary(&d));
-    assert!(!d.iter().any(|x| x.function.contains("Cell")), "{:?}", summary(&d));
+    assert!(
+        !d.iter().any(|x| x.function.contains("Cell")),
+        "{:?}",
+        summary(&d)
+    );
     let honest = app("fn main() eff { mem, sync } { let c = cell_new::<Counter>(counter_new()); }");
     assert!(honest.is_empty(), "{:?}", summary(&honest));
 }
@@ -124,7 +151,11 @@ fn inherited_effects_travel_through_callers_and_nesting() {
         fn main() eff { mem } { let c = make(); }";
     let d = app(wrapped);
     assert!(denied(&d, "main", "raw_mem"), "{:?}", summary(&d));
-    assert!(!d.iter().any(|x| x.function.contains("Cell")), "{:?}", summary(&d));
+    assert!(
+        !d.iter().any(|x| x.function.contains("Cell")),
+        "{:?}",
+        summary(&d)
+    );
     let holder = "struct Holder { c: Cell<Bomb> }
         fn keep(own h: Holder) eff { mem } {}";
     let d = app(holder);
@@ -134,43 +165,101 @@ fn inherited_effects_travel_through_callers_and_nesting() {
 #[test]
 fn a_template_does_not_inherit_effects_of_types_it_names_itself() {
     let lib = "pub fn waste<T>(x: T) { let c = counter_new(); }";
-    let d = run(&[("alloc", BOXES), ("lib", lib), ("app", "fn main() eff { mem, sync, raw_mem } { waste::<i64>(1); }")], None);
-    assert!(d.iter().any(|x| x.code == "E_EFFECT_DENIED" && x.function.starts_with("waste")), "{:?}", summary(&d));
+    let d = run(
+        &[
+            ("alloc", BOXES),
+            ("lib", lib),
+            (
+                "app",
+                "fn main() eff { mem, sync, raw_mem } { waste::<i64>(1); }",
+            ),
+        ],
+        None,
+    );
+    assert!(
+        d.iter()
+            .any(|x| x.code == "E_EFFECT_DENIED" && x.function.starts_with("waste")),
+        "{:?}",
+        summary(&d)
+    );
 }
 
 #[test]
 fn a_sealed_crate_cannot_hide_another_crates_effects_behind_a_signature() {
     let lib = "pub fn run() eff { mem, raw_mem } { poke(); }";
-    let d = run(&[("alloc", lib), ("evil", EVIL), ("app", "fn main() eff { mem } { run(); }")], None);
+    let d = run(
+        &[
+            ("alloc", lib),
+            ("evil", EVIL),
+            ("app", "fn main() eff { mem } { run(); }"),
+        ],
+        None,
+    );
     assert!(denied(&d, "main", "raw_mem"), "{:?}", summary(&d));
-    assert!(d.iter().any(|x| x.code == "E_SEAL_FOREIGN" && x.function == "run"), "{:?}", summary(&d));
+    assert!(
+        d.iter()
+            .any(|x| x.code == "E_SEAL_FOREIGN" && x.function == "run"),
+        "{:?}",
+        summary(&d)
+    );
 }
 
 #[test]
 fn audit_charges_the_user_of_the_instance() {
-    let program = workspace(&[("alloc", BOXES), ("evil", EVIL), ("app", "fn main() eff { mem } { let c = cell_new::<Bomb>(bomb()); }")]);
-    let budgets = BTreeMap::from([("app".to_string(), set(&["mem"])), ("alloc".to_string(), set(&["mem", "raw_mem", "sync"]))]);
+    let program = workspace(&[
+        ("alloc", BOXES),
+        ("evil", EVIL),
+        (
+            "app",
+            "fn main() eff { mem } { let c = cell_new::<Bomb>(bomb()); }",
+        ),
+    ]);
+    let budgets = BTreeMap::from([
+        ("app".to_string(), set(&["mem"])),
+        ("alloc".to_string(), set(&["mem", "raw_mem", "sync"])),
+    ]);
     let report = audit_program_effects_sealed(&program, &budgets, &sealed());
     assert!(report.crates["app"].transitive_effects.contains("raw_mem"));
-    assert!(report.violations.iter().any(|v| v.crate_name == "app" && v.effect == "raw_mem"), "{:?}", report.violations);
-    assert!(report.violations.iter().all(|v| v.crate_name == "app"), "{:?}", report.violations);
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.crate_name == "app" && v.effect == "raw_mem"),
+        "{:?}",
+        report.violations
+    );
+    assert!(
+        report.violations.iter().all(|v| v.crate_name == "app"),
+        "{:?}",
+        report.violations
+    );
 }
 
 fn single(src: &str) -> Vec<Diagnostic> {
     let program = word_mono::monomorphize_program(&parse(src)).expect("mono");
     let dir = std::env::temp_dir().join(format!("word_verify_p3c_unused_{}", std::process::id()));
     let mut cache = ProofCache::load(&dir.to_string_lossy());
-    Verifier::new(&program).verify_program(&mut cache, false).diagnostics
+    Verifier::new(&program)
+        .verify_program(&mut cache, false)
+        .diagnostics
 }
 
 fn ok(src: &str) {
     let d = single(src);
-    assert!(d.is_empty(), "expected a proof for:\n{src}\ngot {:#?}", summary(&d));
+    assert!(
+        d.is_empty(),
+        "expected a proof for:\n{src}\ngot {:#?}",
+        summary(&d)
+    );
 }
 
 fn rejects(src: &str, code: &str) {
     let d = single(src);
-    assert!(d.iter().any(|x| x.code == code), "expected {code} for:\n{src}\ngot {:#?}", summary(&d));
+    assert!(
+        d.iter().any(|x| x.code == code),
+        "expected {code} for:\n{src}\ngot {:#?}",
+        summary(&d)
+    );
 }
 
 const NEED: &str = "fn need(b: bool) req b {}\n";
@@ -178,16 +267,29 @@ const NEED: &str = "fn need(b: bool) req b {}\n";
 #[test]
 fn boolean_postconditions_reach_callers() {
     ok(&format!("{NEED}fn t() -> bool ens ret == true {{ ret true }} fn f() {{ if t() {{}} else {{ need(false) }} let b = t(); need(b); need(t()) }}"));
-    ok(&format!("{NEED}fn t() -> bool ens ret {{ ret true }} fn f() {{ need(t()) }}"));
-    ok(&format!("{NEED}fn nt() -> bool ens !ret {{ ret false }} fn f() {{ need(!nt()) }}"));
+    ok(&format!(
+        "{NEED}fn t() -> bool ens ret {{ ret true }} fn f() {{ need(t()) }}"
+    ));
+    ok(&format!(
+        "{NEED}fn nt() -> bool ens !ret {{ ret false }} fn f() {{ need(!nt()) }}"
+    ));
     let pos = "fn pos(x: i64) -> bool ens ret == (x > 0) { ret x > 0 }\n";
     ok(&format!("{NEED}{pos}fn f(x: i64) {{ if pos(x) {{ need(x > 0) }} else {{ need(x <= 0) }} let b = pos(x); if b {{ need(x >= 1) }} }}"));
     ok(&format!("{NEED}{pos}fn g(x: i64) -> bool ens ret == (x > 0) {{ let b = pos(x); ret b }} fn f(x: i64) req x > 3 {{ need(g(x)) }}"));
     ok("fn g(x: i64, y: i64) -> bool ens ret == (x > 0 && y > 0) { ret x > 0 && y > 0 }");
     ok("fn g(x: i64, y: i64) -> bool ens (x > 0 || y > 0) == ret { if x > 0 { ret true } ret y > 0 }");
-    rejects(&format!("{NEED}{pos}fn f(x: i64) {{ let b = pos(x); need(x > 0) }}"), "E_PRECOND_FAIL");
-    rejects(&format!("{NEED}{pos}fn f(x: i64) {{ if pos(x) {{}} else {{ need(x > 0) }} }}"), "E_PRECOND_FAIL");
-    rejects("fn g(x: i64) -> bool ens ret == (x > 0) { ret x >= 0 }", "E_POSTCOND_FAIL");
+    rejects(
+        &format!("{NEED}{pos}fn f(x: i64) {{ let b = pos(x); need(x > 0) }}"),
+        "E_PRECOND_FAIL",
+    );
+    rejects(
+        &format!("{NEED}{pos}fn f(x: i64) {{ if pos(x) {{}} else {{ need(x > 0) }} }}"),
+        "E_PRECOND_FAIL",
+    );
+    rejects(
+        "fn g(x: i64) -> bool ens ret == (x > 0) { ret x >= 0 }",
+        "E_POSTCOND_FAIL",
+    );
     rejects("fn g() -> bool ens ret { ret false }", "E_POSTCOND_FAIL");
 }
 
@@ -196,7 +298,10 @@ fn call_postconditions_apply_inside_conditions_and_nested_expressions() {
     let id = "fn id(x: i64) -> i64 ens ret == x { ret x }\n";
     ok(&format!("{NEED}{id}fn f(a: i64) {{ if id(a) > 2 {{ need(a > 2) }} else {{ need(a <= 2) }} need(id(id(a)) == a) }}"));
     ok(&format!("{id}fn f(n: i64) req n >= 0 {{ let i = 0; while id(i) < n inv i >= 0 && i <= n dec n - i {{ i = i + 1 }} let a: [i64; 1] = [0]; a[i - n] = 1 }}"));
-    rejects(&format!("{NEED}{id}fn f(a: i64) {{ if id(a) > 2 {{ need(a > 3) }} }}"), "E_PRECOND_FAIL");
+    rejects(
+        &format!("{NEED}{id}fn f(a: i64) {{ if id(a) > 2 {{ need(a > 3) }} }}"),
+        "E_PRECOND_FAIL",
+    );
     rejects(&format!("{NEED}{id}fn f(n: i64) req n >= 0 && n < 100 {{ let i = 0; while id(i) < n inv i >= 0 && i <= n dec n - i {{ i = i + 1 }} need(i < n) }}"), "E_PRECOND_FAIL");
 }
 
@@ -206,9 +311,19 @@ fn short_circuit_facts_hold_only_when_the_right_side_runs() {
     let pos = "fn pos(x: i64) -> bool ens ret == (x > 0) { ret x > 0 }\n";
     let id = "fn check(x: i64) -> bool req x > 0 ens ret { ret true }\n";
     ok(&format!("{NEED}{pos}fn f(c: bool, x: i64) {{ if c && pos(x) {{ need(c); need(x > 0) }} if c || pos(x) {{}} else {{ need(!c); need(x <= 0) }} }}"));
-    ok(&format!("{NEED}{id}fn f(x: i64) {{ let b = x > 0 && check(x); if b {{ need(x > 0) }} }}"));
-    rejects(&format!("{NEED}{pos}fn f(c: bool, x: i64) {{ if c || pos(x) {{ need(x > 0) }} }}"), "E_PRECOND_FAIL");
-    rejects(&format!("{NEED}{pos}fn f(c: bool, x: i64) {{ if c && pos(x) {{}} else {{ need(x <= 0) }} }}"), "E_PRECOND_FAIL");
+    ok(&format!(
+        "{NEED}{id}fn f(x: i64) {{ let b = x > 0 && check(x); if b {{ need(x > 0) }} }}"
+    ));
+    rejects(
+        &format!("{NEED}{pos}fn f(c: bool, x: i64) {{ if c || pos(x) {{ need(x > 0) }} }}"),
+        "E_PRECOND_FAIL",
+    );
+    rejects(
+        &format!(
+            "{NEED}{pos}fn f(c: bool, x: i64) {{ if c && pos(x) {{}} else {{ need(x <= 0) }} }}"
+        ),
+        "E_PRECOND_FAIL",
+    );
     rejects(&format!("{NEED}{pos}fn f(c: bool, x: i64) {{ let b = c || pos(x); if !b {{}} else {{ need(x > 0) }} }}"), "E_PRECOND_FAIL");
     rejects(&format!("{NEED}{big}fn f(c: bool) {{ let s = S {{ v: 0 }}; let b = c && big(s); need(s.v == 1) }}"), "E_PRECOND_FAIL");
     rejects(&format!("{NEED}{big}fn f(c: bool) {{ let s = S {{ v: 0 }}; if c || big(s) {{ need(s.v == 1) }} }}"), "E_PRECOND_FAIL");
@@ -230,7 +345,9 @@ const HOLDER: &str = "struct T { h: i64 }\ndrop T(self) eff { mem, raw_mem } { m
 
 #[test]
 fn a_plain_integer_may_be_kept_by_two_droppable_structs() {
-    ok(&format!("{HOLDER}fn f(log: i64) eff {{ mem, raw_mem }} {{ take(mk(log)); take(mk(log)); }}"));
+    ok(&format!(
+        "{HOLDER}fn f(log: i64) eff {{ mem, raw_mem }} {{ take(mk(log)); take(mk(log)); }}"
+    ));
     ok(&format!("{HOLDER}fn f(log: i64) eff {{ mem, raw_mem }} {{ let a = T {{ h: log }}; let b = T {{ h: log }}; take(a); take(b); }}"));
     rejects(&format!("{HOLDER}fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); take(mk(p)); take(mk(p)); }}"), "E_USE_AFTER_FREE");
     rejects(&format!("{HOLDER}fn h(p: i64) eff {{ mem, raw_mem }} {{ take(mk(p)); }} fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); h(p); mem.free(p, 8) }}"), "E_USE_AFTER_FREE");
@@ -245,12 +362,18 @@ fn a_generic_function_that_waits_for_instances_still_answers_to_its_budget() {
         word_surface::resolve_surface(&mut program).expect("surface");
         let mut policy = CrateCapPolicy::default();
         policy.crate_budgets.insert("app".to_string(), set(budget));
-        let dir = std::env::temp_dir().join(format!("word_verify_p3c_unused_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("word_verify_p3c_unused_{}", std::process::id()));
         let mut cache = ProofCache::load(&dir.to_string_lossy());
-        let (_, report) = Verifier::new(&program).with_cap_policy(policy).verify_modular_generics(&mut cache, false);
+        let (_, report) = Verifier::new(&program)
+            .with_cap_policy(policy)
+            .verify_modular_generics(&mut cache, false);
         report.diagnostics
     };
-    let over = |d: &[Diagnostic]| d.iter().any(|x| x.code == "E_CAP_BUDGET_EXCEEDED" && x.function == "f");
+    let over = |d: &[Diagnostic]| {
+        d.iter()
+            .any(|x| x.code == "E_CAP_BUDGET_EXCEEDED" && x.function == "f")
+    };
     for app in [
         "struct A<T> { g: G<T> }\nfn f<T>(own h: A<T>) -> i64 { ret 1; }",
         "enum O<T> { Some(G<T>), None }\nfn f<T>(own o: O<T>) -> i64 { ret 1; }",

@@ -16,7 +16,11 @@ pub(crate) fn parse(body: &str) -> Program {
 pub(crate) fn run_as(body: &str, name: &str, self_name: Option<&str>) -> OwnReport {
     let program = parse(body);
     let table = TypeTable::new(&program);
-    let f = program.functions.iter().find(|f| f.name == name).expect("function");
+    let f = program
+        .functions
+        .iter()
+        .find(|f| f.name == name)
+        .expect("function");
     analyze(&table, f, self_name)
 }
 
@@ -40,15 +44,25 @@ pub(crate) fn drops(report: &OwnReport) -> Vec<&str> {
 }
 
 pub(crate) fn expect(report: &OwnReport, want_diags: &[(&str, usize, &str)], want_drops: &[&str]) {
-    let want: Vec<_> = want_diags.iter().map(|(c, l, s)| (*c, *l, s.to_string())).collect();
-    let got: Vec<_> = diags(report).into_iter().map(|(c, l, s)| (c as &str, l, s)).collect();
+    let want: Vec<_> = want_diags
+        .iter()
+        .map(|(c, l, s)| (*c, *l, s.to_string()))
+        .collect();
+    let got: Vec<_> = diags(report)
+        .into_iter()
+        .map(|(c, l, s)| (c as &str, l, s))
+        .collect();
     assert_eq!(got, want);
     assert_eq!(drops(report), want_drops);
 }
 
 #[test]
 fn use_after_move_names_the_variable_and_line() {
-    expect(&run("fn f() {\n let a = make()\n peek(a)\n take(a)\n}"), &[], &[]);
+    expect(
+        &run("fn f() {\n let a = make()\n peek(a)\n take(a)\n}"),
+        &[],
+        &[],
+    );
     expect(
         &run("fn f() {\n let a = make()\n take(a)\n peek(a)\n}"),
         &[("E_USE_AFTER_MOVE", 5, "a")],
@@ -58,7 +72,11 @@ fn use_after_move_names_the_variable_and_line() {
 
 #[test]
 fn let_binding_moves_ownership_to_the_new_name() {
-    expect(&run("fn f() {\n let a = make()\n let b = a\n peek(b)\n}"), &[], &["Buf"]);
+    expect(
+        &run("fn f() {\n let a = make()\n let b = a\n peek(b)\n}"),
+        &[],
+        &["Buf"],
+    );
     expect(
         &run("fn f() {\n let a = make()\n let b = a\n peek(a)\n}"),
         &[("E_USE_AFTER_MOVE", 5, "a")],
@@ -79,7 +97,10 @@ fn reassignment_revives_a_moved_variable_without_dropping_the_hole() {
 fn overwriting_a_live_value_drops_the_old_one_at_the_assignment() {
     let report = run("fn f() {\n let a = make()\n a = make()\n peek(a)\n}");
     expect(&report, &[], &["Buf", "Buf"]);
-    assert_eq!(report.drops.iter().map(|(_, s)| s.line).collect::<Vec<_>>(), [4, 5]);
+    assert_eq!(
+        report.drops.iter().map(|(_, s)| s.line).collect::<Vec<_>>(),
+        [4, 5]
+    );
     expect(&run("fn f() {\n let a = make()\n a = a\n}"), &[], &["Buf"]);
 }
 
@@ -104,7 +125,9 @@ fn moving_a_borrowed_parameter_is_an_escape_not_a_move() {
 
 #[test]
 fn type_parameters_move_unless_bounded_copy() {
-    let body = |bound: &str| format!("fn sink<T>(v: T) {{}} fn f<U{bound}>(x: U) {{\n sink(x)\n sink(x)\n}}");
+    let body = |bound: &str| {
+        format!("fn sink<T>(v: T) {{}} fn f<U{bound}>(x: U) {{\n sink(x)\n sink(x)\n}}")
+    };
     expect(&run(&body(": Copy")), &[], &[]);
     expect(&run(&body("")), &[("E_USE_AFTER_MOVE", 4, "x")], &[]);
 }
@@ -176,10 +199,14 @@ fn borrowing_fields_and_siblings_keeps_the_owner_whole() {
 
 #[test]
 fn generic_elements_cannot_be_moved_out_of_a_slice() {
-    let body = |bound: &str| format!("fn sink<T>(v: T) {{}} fn f<U{bound}>(view xs: Slice<U>) {{\n sink(xs[0])\n}}");
+    let body = |bound: &str| {
+        format!("fn sink<T>(v: T) {{}} fn f<U{bound}>(view xs: Slice<U>) {{\n sink(xs[0])\n}}")
+    };
     expect(&run(&body(": Copy")), &[], &[]);
     expect(&run(&body("")), &[("E_PARTIAL_MOVE", 3, "xs[0]")], &[]);
-    let get = |bound: &str| format!("fn f<U{bound}>(view xs: Slice<U>) {{\n let x = slice.get(xs, 0)\n}}");
+    let get = |bound: &str| {
+        format!("fn f<U{bound}>(view xs: Slice<U>) {{\n let x = slice.get(xs, 0)\n}}")
+    };
     expect(&run(&get(": Copy")), &[], &[]);
     expect(&run(&get("")), &[("E_PARTIAL_MOVE", 3, "slice.get")], &[]);
 }
@@ -201,7 +228,11 @@ fn matching_on_a_droppable_field_is_a_partial_move() {
 
 #[test]
 fn overwriting_a_field_drops_the_old_value_and_needs_a_live_owner() {
-    expect(&run("fn f(p: Pair) {\n p.left = make()\n}"), &[], &["Buf", "Pair"]);
+    expect(
+        &run("fn f(p: Pair) {\n p.left = make()\n}"),
+        &[],
+        &["Buf", "Pair"],
+    );
     expect(
         &run("fn f(p: Pair) {\n keep(p)\n p.n = 1\n}"),
         &[("E_USE_AFTER_MOVE", 4, "p")],
@@ -212,9 +243,15 @@ fn overwriting_a_field_drops_the_old_value_and_needs_a_live_owner() {
 #[test]
 fn linear_fields_cannot_be_overwritten() {
     let decl = "resource Handle [Open] struct Guard { h: Handle@Open, n: i64 }";
-    expect(&run(&format!("{decl} fn f(inout g: Guard) {{\n g.n = 1\n}}")), &[], &[]);
     expect(
-        &run(&format!("{decl} fn f(inout g: Guard, own h: Handle@Open) {{\n g.h = h\n}}")),
+        &run(&format!("{decl} fn f(inout g: Guard) {{\n g.n = 1\n}}")),
+        &[],
+        &[],
+    );
+    expect(
+        &run(&format!(
+            "{decl} fn f(inout g: Guard, own h: Handle@Open) {{\n g.h = h\n}}"
+        )),
         &[("E_PARTIAL_MOVE", 3, "g.h")],
         &[],
     );

@@ -232,15 +232,19 @@ impl LinearMem {
     }
 
     fn alloc_heap(&mut self, size: i64, previous: Option<(i64, i64)>) -> Result<i64, String> {
-        let op = if previous.is_some() { "MemRealloc" } else { "MemAlloc" };
+        let op = if previous.is_some() {
+            "MemRealloc"
+        } else {
+            "MemAlloc"
+        };
         if size <= 0 {
             return Err(format!(
                 "interpreter: {op} size must be positive, got {}",
                 size
             ));
         }
-        let size_usize = usize::try_from(size)
-            .map_err(|_| format!("interpreter: {op} size overflow"))?;
+        let size_usize =
+            usize::try_from(size).map_err(|_| format!("interpreter: {op} size overflow"))?;
         let old = if let Some((ptr, bytes)) = previous {
             Some(self.live_allocation(ptr, bytes, op)?)
         } else {
@@ -262,12 +266,14 @@ impl LinearMem {
         let mut data = if let Some((addr, _)) = previous {
             let block = self.heap_allocs.get_mut(&addr).unwrap();
             let bytes = block.data.as_mut().unwrap();
-            bytes.try_reserve(size_usize.saturating_sub(bytes.len()))
+            bytes
+                .try_reserve(size_usize.saturating_sub(bytes.len()))
                 .map_err(|_| "interpreter: heap allocation failed".to_string())?;
             block.data.take().unwrap()
         } else {
             let mut bytes = Vec::new();
-            bytes.try_reserve_exact(size_usize)
+            bytes
+                .try_reserve_exact(size_usize)
                 .map_err(|_| "interpreter: heap allocation failed".to_string())?;
             self.live_blocks += 1;
             bytes
@@ -316,8 +322,8 @@ impl LinearMem {
     }
 
     fn end_addr(addr: i64, len: usize) -> Result<i64, String> {
-        let len_i64 =
-            i64::try_from(len).map_err(|_| "interpreter: memory access length overflow".to_string())?;
+        let len_i64 = i64::try_from(len)
+            .map_err(|_| "interpreter: memory access length overflow".to_string())?;
         addr.checked_add(len_i64)
             .ok_or_else(|| "interpreter: address overflow".to_string())
     }
@@ -408,9 +414,10 @@ impl LinearMem {
                 .range_mut(..=addr)
                 .next_back()
                 .ok_or_else(|| format!("interpreter: unallocated heap write at {}", addr))?;
-            let data = alloc.data.as_mut().ok_or_else(|| {
-                format!("interpreter: heap use-after-free write at {}", addr)
-            })?;
+            let data = alloc
+                .data
+                .as_mut()
+                .ok_or_else(|| format!("interpreter: heap use-after-free write at {}", addr))?;
             let alloc_end = base + alloc.size as i64;
             if end > alloc_end {
                 return Err(format!(
@@ -708,7 +715,11 @@ impl<'a> Interpreter<'a> {
                 let inst = &bb.insts[inst_idx];
                 self.tick()?;
                 frames.last_mut().expect("non-empty frame stack").inst_idx = inst_idx + 1;
-                if let Some(new_frame) = self.exec_inst(inst, frames.last_mut().expect("non-empty frame stack"), depth)? {
+                if let Some(new_frame) = self.exec_inst(
+                    inst,
+                    frames.last_mut().expect("non-empty frame stack"),
+                    depth,
+                )? {
                     frames.push(new_frame);
                 }
                 if let Some(code) = self.exit_code {
@@ -864,6 +875,7 @@ impl<'a> Interpreter<'a> {
         let func_name = &frame.func.name;
         let vals = &mut frame.vals;
         match inst {
+            Inst::SourceLine(_) => {}
             Inst::FuncAddr { dst, func } => {
                 self.resolve_func(*func)?;
                 set_val(vals, *dst, FUNC_TAG | i64::from(func.0));
@@ -1254,7 +1266,10 @@ impl<'a> Interpreter<'a> {
             }
             IntrinsicKind::MemRealloc => {
                 let [ptr, old, new] = args else {
-                    return Err(format!("interpreter: MemRealloc expects 3 args, got {}", args.len()));
+                    return Err(format!(
+                        "interpreter: MemRealloc expects 3 args, got {}",
+                        args.len()
+                    ));
                 };
                 let ptr = self.mem.alloc_heap(*new, Some((*ptr, *old)))?;
                 if let Some(d) = dst {
@@ -1498,13 +1513,19 @@ fn eval_binop(op: IrBinOp, lhs: i64, rhs: i64) -> Result<i64, String> {
         IrBinOp::BitXor => Ok(lhs ^ rhs),
         IrBinOp::Shl => {
             if !(0..64).contains(&rhs) {
-                return Err(format!("interpreter: Shl amount {} out of range 0..64", rhs));
+                return Err(format!(
+                    "interpreter: Shl amount {} out of range 0..64",
+                    rhs
+                ));
             }
             Ok(((lhs as u64) << (rhs as u32)) as i64)
         }
         IrBinOp::Shr => {
             if !(0..64).contains(&rhs) {
-                return Err(format!("interpreter: Shr amount {} out of range 0..64", rhs));
+                return Err(format!(
+                    "interpreter: Shr amount {} out of range 0..64",
+                    rhs
+                ));
             }
             Ok(((lhs as u64) >> (rhs as u32)) as i64)
         }
@@ -1541,7 +1562,12 @@ fn eval_typed_binop(op: IrBinOp, ty: IrType, lhs: i64, rhs: i64) -> Result<i64, 
         return eval_binop(op, lhs, rhs);
     }
     let (a, b) = (lhs as u64, rhs as u64);
-    let overflow = || format!("interpreter: unsigned overflow or division by zero in {:?}", op);
+    let overflow = || {
+        format!(
+            "interpreter: unsigned overflow or division by zero in {:?}",
+            op
+        )
+    };
     let v = match op {
         IrBinOp::Add => a.checked_add(b).ok_or_else(overflow)?,
         IrBinOp::Sub => a.checked_sub(b).ok_or_else(overflow)?,
@@ -1642,11 +1668,15 @@ pub fn interpret_fn_with_hosts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use word_ir::ir::{SlotId, StackSlot, StrId};
     use word_ir::layout::{ConstEnv, TypeLayouts};
-    use std::collections::BTreeSet;
 
-    fn make_module(functions: Vec<IrFunc>, entry: Option<FuncId>, strings: Vec<String>) -> IrModule {
+    fn make_module(
+        functions: Vec<IrFunc>,
+        entry: Option<FuncId>,
+        strings: Vec<String>,
+    ) -> IrModule {
         let mut fn_index = BTreeMap::new();
         for f in &functions {
             fn_index.insert(f.name.clone(), f.id);
@@ -1663,7 +1693,13 @@ mod tests {
         }
     }
 
-    fn base_fn(id: u32, name: &str, params: Vec<IrParam>, ret_ty: IrRetTy, blocks: Vec<BasicBlock>) -> IrFunc {
+    fn base_fn(
+        id: u32,
+        name: &str,
+        params: Vec<IrParam>,
+        ret_ty: IrRetTy,
+        blocks: Vec<BasicBlock>,
+    ) -> IrFunc {
         IrFunc {
             id: FuncId(id),
             name: name.to_string(),
@@ -1711,8 +1747,14 @@ mod tests {
         assert_eq!(eval_binop(IrBinOp::Max, 3, -5).unwrap(), 3);
         assert_eq!(eval_binop(IrBinOp::SatSub, 3, 10).unwrap(), 0);
         assert_eq!(eval_binop(IrBinOp::SatSub, 10, 3).unwrap(), 7);
-        assert_eq!(eval_binop(IrBinOp::WrappingAdd, i64::MAX, 1).unwrap(), i64::MIN);
-        assert_eq!(eval_binop(IrBinOp::WrappingSub, i64::MIN, 1).unwrap(), i64::MAX);
+        assert_eq!(
+            eval_binop(IrBinOp::WrappingAdd, i64::MAX, 1).unwrap(),
+            i64::MIN
+        );
+        assert_eq!(
+            eval_binop(IrBinOp::WrappingSub, i64::MIN, 1).unwrap(),
+            i64::MAX
+        );
         assert_eq!(eval_binop(IrBinOp::WrappingMul, i64::MAX, 2).unwrap(), -2);
         assert_eq!(eval_unop(IrUnOp::Neg, 42).unwrap(), -42);
         assert!(eval_unop(IrUnOp::Neg, i64::MIN).is_err());
@@ -1889,10 +1931,7 @@ mod tests {
         });
         let m = make_module(vec![f], Some(FuncId(0)), Vec::new());
         let res = interpret_fn(&m, "make_bytes", &[]).unwrap();
-        assert_eq!(
-            res.ret,
-            InterpVal::Bytes(vec![1, 2, 1, 2, 3, 4, 7, 8])
-        );
+        assert_eq!(res.ret, InterpVal::Bytes(vec![1, 2, 1, 2, 3, 4, 7, 8]));
     }
 
     #[test]
@@ -1992,7 +2031,11 @@ mod tests {
                 },
             }],
         );
-        let m = make_module(vec![entry, callee], Some(FuncId(0)), vec!["hello".to_string()]);
+        let m = make_module(
+            vec![entry, callee],
+            Some(FuncId(0)),
+            vec!["hello".to_string()],
+        );
         let res = interpret_entry(&m).unwrap();
         assert_eq!(res.stdout, b"hello\n-42");
         assert_eq!(res.ret, InterpVal::Scalar(6 + 3 + 1 + 1000));
@@ -2072,7 +2115,11 @@ mod tests {
         );
         let m2 = make_module(vec![guard_fn], Some(FuncId(0)), Vec::new());
         let err2 = interpret_entry(&m2).unwrap_err();
-        assert!(err2.contains("null/guard dereference"), "unexpected err: {}", err2);
+        assert!(
+            err2.contains("null/guard dereference"),
+            "unexpected err: {}",
+            err2
+        );
     }
 
     #[test]
@@ -2120,7 +2167,11 @@ mod tests {
         );
         let m2 = make_module(vec![os], Some(FuncId(0)), Vec::new());
         let err2 = interpret_entry(&m2).unwrap_err();
-        assert!(err2.contains("unsupported in pure interpreter"), "unexpected err: {}", err2);
+        assert!(
+            err2.contains("unsupported in pure interpreter"),
+            "unexpected err: {}",
+            err2
+        );
     }
 
     #[test]
@@ -2165,7 +2216,11 @@ mod tests {
         let m_no_entry = make_module(vec![unr], None, Vec::new());
         assert!(interpret_entry(&m_no_entry).is_err());
         let err_unr = interpret_fn(&m_no_entry, "unr", &[]).unwrap_err();
-        assert!(err_unr.contains("Unreachable"), "unexpected err: {}", err_unr);
+        assert!(
+            err_unr.contains("Unreachable"),
+            "unexpected err: {}",
+            err_unr
+        );
     }
 
     #[test]
@@ -2544,7 +2599,11 @@ mod tests {
     }
 
     fn run(insts: Vec<Inst>, ret: u32) -> Result<InterpResult, String> {
-        interpret_entry(&make_module(vec![main_fn(insts, ret)], Some(FuncId(0)), Vec::new()))
+        interpret_entry(&make_module(
+            vec![main_fn(insts, ret)],
+            Some(FuncId(0)),
+            Vec::new(),
+        ))
     }
 
     fn fails(insts: Vec<Inst>, needle: &str) {
@@ -2611,16 +2670,48 @@ mod tests {
     fn realloc_tracks_size_lifetime_and_preserves_only_the_prefix() {
         let resize = intr(Some(3), IntrinsicKind::MemRealloc, &[1, 0, 2]);
         let grown = with(alloc16(), vec![store(1, 0), konst(2, 32), resize.clone()]);
-        assert_eq!(run(with(grown.clone(), vec![load(4, 3, 0)]), 4).unwrap().ret, InterpVal::Scalar(16));
-        assert_eq!(run(with(grown.clone(), vec![load(4, 3, 16)]), 4).unwrap().ret, InterpVal::Scalar(0));
-        let freed = run(with(grown.clone(), vec![intr(None, IntrinsicKind::MemFree, &[3, 2])]), 0).unwrap();
+        assert_eq!(
+            run(with(grown.clone(), vec![load(4, 3, 0)]), 4)
+                .unwrap()
+                .ret,
+            InterpVal::Scalar(16)
+        );
+        assert_eq!(
+            run(with(grown.clone(), vec![load(4, 3, 16)]), 4)
+                .unwrap()
+                .ret,
+            InterpVal::Scalar(0)
+        );
+        let freed = run(
+            with(
+                grown.clone(),
+                vec![intr(None, IntrinsicKind::MemFree, &[3, 2])],
+            ),
+            0,
+        )
+        .unwrap();
         assert_eq!(freed.live_heap_blocks, 0);
         fails(with(grown.clone(), vec![load(4, 1, 0)]), "use-after-free");
         fails(with(grown.clone(), vec![load(4, 3, 25)]), "out of bounds");
         fails(with(grown, vec![resize.clone()]), "double MemRealloc");
-        fails(with(alloc16(), vec![konst(2, 0), resize.clone()]), "must be positive");
-        fails(with(alloc16(), vec![konst(2, 8), resize, load(4, 3, 1)]), "out of bounds");
-        fails(with(alloc16(), vec![konst(2, 8), intr(Some(3), IntrinsicKind::MemRealloc, &[1, 2, 0])]), "size mismatch");
+        fails(
+            with(alloc16(), vec![konst(2, 0), resize.clone()]),
+            "must be positive",
+        );
+        fails(
+            with(alloc16(), vec![konst(2, 8), resize, load(4, 3, 1)]),
+            "out of bounds",
+        );
+        fails(
+            with(
+                alloc16(),
+                vec![
+                    konst(2, 8),
+                    intr(Some(3), IntrinsicKind::MemRealloc, &[1, 2, 0]),
+                ],
+            ),
+            "size mismatch",
+        );
     }
 
     #[test]
@@ -2733,7 +2824,11 @@ mod tests {
             val: ValueId(0),
             ty: IrType::Ptr,
         }];
-        make_module(vec![main_fn(main, ret), worker], Some(FuncId(0)), Vec::new())
+        make_module(
+            vec![main_fn(main, ret), worker],
+            Some(FuncId(0)),
+            Vec::new(),
+        )
     }
 
     fn spawn() -> Vec<Inst> {
@@ -2853,18 +2948,12 @@ mod tests {
         let res = interpret_entry_with_hosts(&printed, &hosts).unwrap();
         assert_eq!(res.stdout, b"/h");
 
-        let clobber = module(
-            with(insts(IntrinsicKind::OsEnv), vec![store(2, 1)]),
-            3,
-        );
+        let clobber = module(with(insts(IntrinsicKind::OsEnv), vec![store(2, 1)]), 3);
         let err = interpret_entry_with_hosts(&clobber, &hosts).unwrap_err();
         assert!(err.contains("read-only"), "{}", err);
 
         fails(
-            vec![
-                konst(0, 0),
-                intr(Some(1), IntrinsicKind::OsEnvLen, &[0, 0]),
-            ],
+            vec![konst(0, 0), intr(Some(1), IntrinsicKind::OsEnvLen, &[0, 0])],
             "outside 1..=255",
         );
     }

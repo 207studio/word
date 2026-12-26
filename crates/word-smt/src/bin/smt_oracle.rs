@@ -7,6 +7,7 @@ struct Options {
     seed: u64,
     queries: usize,
     family: Option<fuzz::Family>,
+    mixed: bool,
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -14,9 +15,14 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
         seed: 2026,
         queries: 1000,
         family: None,
+        mixed: false,
     };
     let mut args = args;
     while let Some(arg) = args.next() {
+        if arg == "--mixed" {
+            options.mixed = true;
+            continue;
+        }
         let (flag, inline) = match arg.split_once('=') {
             Some((flag, value)) => (flag.to_string(), Some(value.to_string())),
             None => (arg.clone(), None),
@@ -34,6 +40,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
             _ => options.family = Some(fuzz::Family::from_name(&value).ok_or_else(bad)?),
         }
     }
+    if options.mixed && options.family.is_some() {
+        return Err("--mixed cannot be combined with --family".into());
+    }
     Ok(options)
 }
 
@@ -44,12 +53,25 @@ fn emit(options: &Options) -> io::Result<()> {
         .and_then(|family| fuzz::Family::ALL.iter().position(|&f| f == family));
     let mut out = BufWriter::new(io::stdout().lock());
     let (mut sat, mut unsat, mut unknown) = (0usize, 0usize, 0usize);
+    let mut theories = 0;
     for k in 0..options.queries as u64 {
+        if options.mixed && k % 5 == 4 {
+            writeln!(
+                out,
+                "{}",
+                fuzz::theory::json_line(options.seed, k, theories)
+            )?;
+            theories += 1;
+            continue;
+        }
         let id = match offset {
             Some(offset) => k.wrapping_mul(stride).wrapping_add(offset as u64),
-            None => k,
+            None => k - theories,
         };
-        let query = fuzz::query(options.seed, id);
+        let mut query = fuzz::query(options.seed, id);
+        if options.mixed {
+            query.id = k;
+        }
         let result = fuzz::run(&query);
         match result {
             SatResult::Sat(_) => sat += 1,
@@ -60,7 +82,7 @@ fn emit(options: &Options) -> io::Result<()> {
     }
     out.flush()?;
     eprintln!(
-        "smt_oracle: queries={} sat={sat} unsat={unsat} unknown={unknown} seed={}",
+        "smt_oracle: queries={} sat={sat} unsat={unsat} unknown={unknown} seed={} wordc_cases={theories}",
         options.queries, options.seed
     );
     Ok(())

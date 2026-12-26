@@ -148,9 +148,15 @@ fn temporaries_avoid_names_in_every_spec_and_item_position() {
     };
     type Edit<'a> = Box<dyn Fn(&mut Program) + 'a>;
     let cases: Vec<(&str, Edit)> = vec![
-        ("req", Box::new(|p| p.functions[0].requires.push(mentions()))),
+        (
+            "req",
+            Box::new(|p| p.functions[0].requires.push(mentions())),
+        ),
         ("ens", Box::new(|p| p.functions[0].ensures.push(mentions()))),
-        ("dec", Box::new(|p| p.functions[0].decreases = Some(var(TAKEN)))),
+        (
+            "dec",
+            Box::new(|p| p.functions[0].decreases = Some(var(TAKEN))),
+        ),
         (
             "return refinement",
             Box::new(|p| p.functions[0].ret_refinement = Some(mentions())),
@@ -173,7 +179,11 @@ fn temporaries_avoid_names_in_every_spec_and_item_position() {
         ),
         (
             "loop measure",
-            Box::new(|p| p.functions[0].body.push(while_loop(vec![], Some(var(TAKEN))))),
+            Box::new(|p| {
+                p.functions[0]
+                    .body
+                    .push(while_loop(vec![], Some(var(TAKEN))))
+            }),
         ),
         (
             "let refinement",
@@ -216,13 +226,18 @@ fn temporaries_avoid_names_in_every_spec_and_item_position() {
         (
             "array repeat length",
             Box::new(|p| {
-                p.functions[0].body.push(tail(expr(ExprKind::ArrayRepeatConst(
-                    boxed(int(0)),
-                    TAKEN.into(),
-                ))))
+                p.functions[0]
+                    .body
+                    .push(tail(expr(ExprKind::ArrayRepeatConst(
+                        boxed(int(0)),
+                        TAKEN.into(),
+                    ))))
             }),
         ),
-        ("alias refinement", Box::new(|p| p.type_aliases.push(alias(mentions())))),
+        (
+            "alias refinement",
+            Box::new(|p| p.type_aliases.push(alias(mentions()))),
+        ),
         (
             "struct default",
             Box::new(|p| {
@@ -249,7 +264,10 @@ fn temporaries_avoid_names_in_every_spec_and_item_position() {
             "constant value",
             Box::new(|p| p.consts.push(constant("K", Type::I64, var(TAKEN)))),
         ),
-        ("interface contract", Box::new(|p| p.ifaces.push(iface(mentions())))),
+        (
+            "interface contract",
+            Box::new(|p| p.ifaces.push(iface(mentions()))),
+        ),
         (
             "function name",
             Box::new(|p| {
@@ -342,7 +360,11 @@ fn index_base_is_read_before_the_index_for_every_indexable_place() {
             Type::Array(Box::new(slice()), 2),
             index(var("s"), int(0)),
         ),
-        ("generic array", Type::Array(Box::new(copy_param), 2), var("s")),
+        (
+            "generic array",
+            Type::Array(Box::new(copy_param), 2),
+            var("s"),
+        ),
         ("unknown", Type::Infer, var("s")),
     ];
     for (kind, ty, base) in cases {
@@ -353,11 +375,15 @@ fn index_base_is_read_before_the_index_for_every_indexable_place() {
         );
         resolve_surface(&mut p).unwrap();
         let body = &p.functions[0].body;
-        let snapshot = position(body, |k| {
-            matches!(k, StmtKind::Let { value, .. } if value.to_source() == source)
-        });
+        let snapshot = position(
+            body,
+            |k| matches!(k, StmtKind::Let { value, .. } if value.to_source() == source),
+        );
         let effect = position(body, |k| matches!(k, StmtKind::LetMatch { .. }));
-        assert!(snapshot < effect, "{kind}: base is read after the index runs");
+        assert!(
+            snapshot < effect,
+            "{kind}: base is read after the index runs"
+        );
         let StmtKind::Let { name, .. } = &body[snapshot].kind else {
             panic!()
         };
@@ -416,7 +442,10 @@ fn slice_store_writes_through_the_base_read_before_index_and_value() {
     }
     for write in stores() {
         let array = Type::Array(Box::new(Type::I64), 2);
-        let mut p = with_params(vec![param("s", array.clone()), param("t", array)], vec![write]);
+        let mut p = with_params(
+            vec![param("s", array.clone()), param("t", array)],
+            vec![write],
+        );
         resolve_surface(&mut p).unwrap();
         assert_eq!(store_target(&p), "s");
     }
@@ -426,7 +455,10 @@ fn slice_store_writes_through_the_base_read_before_index_and_value() {
             vec![bind("s", call("mystery", vec![], vec![])), write],
         );
         let error = resolve_surface(&mut p).unwrap_err();
-        assert!(error.contains("`s`") && error.contains("type annotation"), "{error}");
+        assert!(
+            error.contains("`s`") && error.contains("type annotation"),
+            "{error}"
+        );
     }
 }
 
@@ -462,14 +494,25 @@ fn method(
 }
 
 fn getter(crate_name: &str, owner: &str, tps: &[&str], self_ty: Type) -> FnDecl {
-    method(crate_name, owner, "mk", tps, vec![param("self", self_ty)], Type::I64)
+    method(
+        crate_name,
+        owner,
+        "mk",
+        tps,
+        vec![param("self", self_ty)],
+        Type::I64,
+    )
 }
 
 fn type_param() -> Type {
     Type::TypeParam("T".into())
 }
 
-fn resolve_call(impls: Vec<FnDecl>, arg_ty: Type, site: Expr) -> Result<(String, Vec<Type>), String> {
+fn resolve_call(
+    impls: Vec<FnDecl>,
+    arg_ty: Type,
+    site: Expr,
+) -> Result<(String, Vec<Type>), String> {
     let mut p = with_params(vec![param("b", arg_ty)], vec![tail(site)]);
     for name in ["Bx", "Wrap"] {
         let mut decl = holder();
@@ -546,7 +589,11 @@ fn non_overlapping_and_invisible_impls_do_not_compete() {
     let mut hidden = narrow.clone();
     hidden.is_pub = false;
     for site in syntaxes(Type::I64) {
-        let found = resolve_call(vec![wide.clone(), hidden.clone()], bx(Type::I64), site.clone());
+        let found = resolve_call(
+            vec![wide.clone(), hidden.clone()],
+            bx(Type::I64),
+            site.clone(),
+        );
         assert_eq!(found.unwrap().0, wide.name, "{}", site.to_source());
         let found = resolve_call(vec![narrow.clone()], bx(Type::I64), site.clone());
         assert_eq!(found.unwrap().0, narrow.name, "{}", site.to_source());
@@ -562,7 +609,14 @@ fn non_overlapping_and_invisible_impls_do_not_compete() {
 #[test]
 fn bare_static_path_takes_its_owner_from_the_argument() {
     let make = |crate_name, owner, tps: &[&str], arg: Type| {
-        method(crate_name, owner, "mk", tps, vec![param("v", arg.clone())], bx(arg))
+        method(
+            crate_name,
+            owner,
+            "mk",
+            tps,
+            vec![param("v", arg.clone())],
+            bx(arg),
+        )
     };
     let impls = || {
         vec![
@@ -657,7 +711,16 @@ fn shadowing_binding_of_unknown_type_never_keeps_the_outer_type() {
         ),
     ];
     let owner = Type::Struct("W".into());
-    let impl_m = || method("", "W", "m", &[], vec![param("self", owner.clone())], Type::I64);
+    let impl_m = || {
+        method(
+            "",
+            "W",
+            "m",
+            &[],
+            vec![param("self", owner.clone())],
+            Type::I64,
+        )
+    };
     for (site, body) in cases {
         let mut p = with_params(vec![param("e", owner.clone())], body);
         p.functions.push(impl_m());
@@ -677,8 +740,14 @@ fn let_refinement_value_has_the_type_of_the_binding() {
         vec![param("v", Type::I64), param("w", refined.clone())],
         vec![typed_let("x", refined.clone(), refinement, var("w"))],
     );
-    p.functions
-        .push(method("", "W", "m", &[], vec![param("self", refined)], Type::Bool));
+    p.functions.push(method(
+        "",
+        "W",
+        "m",
+        &[],
+        vec![param("self", refined)],
+        Type::Bool,
+    ));
     p.functions.push(method(
         "",
         "i64",
@@ -689,7 +758,8 @@ fn let_refinement_value_has_the_type_of_the_binding() {
     ));
     resolve_surface(&mut p).unwrap();
     let StmtKind::Let {
-        refinement: Some(r), ..
+        refinement: Some(r),
+        ..
     } = &p.functions[0].body[0].kind
     else {
         panic!()
@@ -706,12 +776,7 @@ fn doubling_defaults(levels: usize, leaf: Expr, body: Vec<Stmt>) -> Program {
     p.structs.push(structure("S0", Type::I64, leaf));
     for level in 1..=levels {
         let inner = format!("S{}", level - 1);
-        let read = || {
-            expr(ExprKind::FieldAccess(
-                boxed(literal(&inner)),
-                "a".into(),
-            ))
-        };
+        let read = || expr(ExprKind::FieldAccess(boxed(literal(&inner)), "a".into()));
         p.structs.push(structure(
             &format!("S{level}"),
             Type::I64,
@@ -779,7 +844,10 @@ fn short_circuit() -> Expr {
     binop(
         BinOp::And,
         expr(ExprKind::Bool(true)),
-        branch(vec![tail(expr(ExprKind::Bool(true)))], expr(ExprKind::Bool(false))),
+        branch(
+            vec![tail(expr(ExprKind::Bool(true)))],
+            expr(ExprKind::Bool(false)),
+        ),
     )
 }
 
@@ -807,7 +875,12 @@ fn control_shapes() -> [(&'static str, Expr, Step, usize); 5] {
         ("match", selection(), same, 1),
         ("short circuit", short_circuit(), same, 2),
         ("nested arms", control_leaf(), nested, 1),
-        ("prefix calls", call("f", vec![call("h", vec![], vec![]), control_leaf()], vec![]), same, 1),
+        (
+            "prefix calls",
+            call("f", vec![call("h", vec![], vec![]), control_leaf()], vec![]),
+            same,
+            1,
+        ),
     ]
 }
 
@@ -902,7 +975,11 @@ fn plain_nested_defaults_ignore_the_control_budget() {
 
         let mut control = call_doubling(control_leaf(), |sum| sum);
         control.functions[0].body = site();
-        assert_eq!(resolve_surface(&mut control).is_ok(), levels == 10, "{levels}");
+        assert_eq!(
+            resolve_surface(&mut control).is_ok(),
+            levels == 10,
+            "{levels}"
+        );
     }
 }
 

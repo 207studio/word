@@ -66,9 +66,9 @@ impl Heap {
 pub(crate) fn param_count(kind: IntrinsicKind) -> Option<usize> {
     match kind {
         IntrinsicKind::MemAlloc | IntrinsicKind::AtomicLoad => Some(1),
-        IntrinsicKind::MemFree
-        | IntrinsicKind::AtomicStore
-        | IntrinsicKind::AtomicFetchAdd => Some(2),
+        IntrinsicKind::MemFree | IntrinsicKind::AtomicStore | IntrinsicKind::AtomicFetchAdd => {
+            Some(2)
+        }
         IntrinsicKind::MemMove | IntrinsicKind::MemRealloc | IntrinsicKind::AtomicCas => Some(3),
         _ => None,
     }
@@ -278,7 +278,8 @@ fn release(o: &mut Vec<u8>, heap: &Heap, class: u32, block: u32) {
 }
 
 fn realloc(o: &mut Vec<u8>, heap: &Heap) {
-    let (ptr, old, new, class, block, new_class, new_block, end, fresh) = (0, 1, 2, 3, 4, 5, 6, 7, 8);
+    let (ptr, old, new, class, block, new_class, new_block, end, fresh) =
+        (0, 1, 2, 3, 4, 5, 6, 7, 8);
     check_block(o, heap, class, block);
     alloc(o, heap, new, new_class, new_block, end);
     emit_local_tee(o, fresh);

@@ -1,27 +1,34 @@
-fn kernel(seed: i64, iters: i64) -> i64
-  req iters >= 0
+pub extern "C" fn bench_input(value: i64) -> i64
+    ens ret == value
 {
-  let state: i64 = seed
-  let acc: i64 = 0
-  let i: i64 = 0
-  while i < iters
-    inv i >= 0 && i <= iters
-    dec iters - i
-  {
-    state = wrapping_add(wrapping_mul(state, 6364136223846793005), 1442695040888963407)
-    acc = wrapping_add(acc, (state >> 33) ^ (acc >> 7))
-    i = i + 1
-  }
-  ret acc
+    ret value
+}
+
+fn kernel(seed: i64, iters: i64) -> i64
+{
+    let state: i64 = seed
+    let acc: i64 = 0
+    let i: i64 = 0
+    while i < iters
+        inv i >= 0
+        dec iters - i
+    {
+        state = wrapping_add(wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+        acc = wrapping_add(acc, (state >> 33) ^ (acc >> 7))
+        i = i + 1
+    }
+    ret acc
 }
 
 fn main() -> i64
-  eff { io, clock }
+    eff { io, clock }
 {
-  let t0 = clock.now_ns()
-  let res = kernel(12345, 150000000)
-  let t1 = clock.now_ns()
-  io.println(res)
-  io.println(wrapping_sub(t1, t0))
-  ret 0
+    let seed = bench_input(12345)
+    let iters = bench_input(150000000)
+    let t0 = clock.now_ns()
+    let res = kernel(seed, iters)
+    let t1 = clock.now_ns()
+    io.println(res)
+    io.println(wrapping_sub(t1, t0))
+    ret 0
 }

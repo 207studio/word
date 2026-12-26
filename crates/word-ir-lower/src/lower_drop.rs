@@ -1,15 +1,13 @@
 use word_ast::ast::*;
 use word_hir::HirMatchArm;
 
+use crate::hir_types::BodyTypes;
+use crate::lower::{Binding, Droppable, FnLowerCtx, ModuleLowerCtx, Place};
+use crate::lower_ext::{check_projection_positions, is_diverging_call};
 use word_ir::ir::{
     FuncId, Inst, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, MemWidth, SlotId, Terminator, ValueId,
 };
-use word_ir::layout::{
-    is_numeric_literal, mem_width_of, EnumLayout,
-};
-use crate::lower_ext::{check_projection_positions, is_diverging_call};
-use crate::hir_types::BodyTypes;
-use crate::lower::{Binding, Droppable, FnLowerCtx, ModuleLowerCtx, Place};
+use word_ir::layout::{is_numeric_literal, mem_width_of, EnumLayout};
 
 fn is_diverging_stmt(stmt: &Stmt) -> bool {
     matches!(&stmt.kind, StmtKind::Expr(e) if is_diverging_call(e))
@@ -144,6 +142,7 @@ impl<'a> FnLowerCtx<'a> {
             args: vec![addr],
             sret: None,
         });
+        self.emit_line();
         Ok(())
     }
 
@@ -336,12 +335,18 @@ impl<'a> FnLowerCtx<'a> {
             return true;
         }
         if scrut_ty == Some(&Type::Bool) {
-            let has_true = arms
-                .iter()
-                .any(|a| matches!(a.pattern.as_ref().map(|p| &p.kind), Some(ExprKind::Bool(true))));
-            let has_false = arms
-                .iter()
-                .any(|a| matches!(a.pattern.as_ref().map(|p| &p.kind), Some(ExprKind::Bool(false))));
+            let has_true = arms.iter().any(|a| {
+                matches!(
+                    a.pattern.as_ref().map(|p| &p.kind),
+                    Some(ExprKind::Bool(true))
+                )
+            });
+            let has_false = arms.iter().any(|a| {
+                matches!(
+                    a.pattern.as_ref().map(|p| &p.kind),
+                    Some(ExprKind::Bool(false))
+                )
+            });
             return has_true && has_false;
         }
         let Some(Type::Enum(name)) = scrut_ty else {
@@ -496,7 +501,10 @@ impl<'a> FnLowerCtx<'a> {
             return Ok(());
         };
         let (layout, _) = self.arm_payload(arm).ok_or_else(|| {
-            format!("lower: internal: match arm binds '{}' without a payload", bname)
+            format!(
+                "lower: internal: match arm binds '{}' without a payload",
+                bname
+            )
         })?;
         let slot = self.alloc_slot_for_type(&bty)?;
         let dst = self.emit_slot_addr(slot);
@@ -672,8 +680,7 @@ pub(crate) fn lower_drop_fn<'a>(
     }
     let mut ctx = FnLowerCtx::new(mod_ctx, types, Type::Unit, IrRetTy::Unit);
     let ptr = ctx.alloc_val(IrType::Ptr);
-    let self_name = decl
-        .map_or_else(|| "self".to_string(), |d| d.self_name.clone());
+    let self_name = decl.map_or_else(|| "self".to_string(), |d| d.self_name.clone());
     ctx.params.push(IrParam::AggPtr {
         name: self_name.clone(),
         ptr,
@@ -682,10 +689,8 @@ pub(crate) fn lower_drop_fn<'a>(
     if let Some(decl) = decl {
         let epilogue = ctx.new_block();
         ctx.epilogue = Some(epilogue);
-        ctx.vars.insert(
-            self_name,
-            Binding::new(Place::Ptr(ptr), ty.clone(), true),
-        );
+        ctx.vars
+            .insert(self_name, Binding::new(Place::Ptr(ptr), ty.clone(), true));
         ctx.lower_block(&decl.body)?;
         ctx.terminate(Terminator::Jump {
             target: epilogue,
@@ -698,5 +703,11 @@ pub(crate) fn lower_drop_fn<'a>(
     ctx.emit_member_drops(ptr, ty)?;
     ctx.emit_return(None, None);
     types.check_mirrored()?;
-    Ok(ctx.finish(id, drop_fn_name(&type_name), false, crate_name.to_string(), false))
+    Ok(ctx.finish(
+        id,
+        drop_fn_name(&type_name),
+        false,
+        crate_name.to_string(),
+        false,
+    ))
 }

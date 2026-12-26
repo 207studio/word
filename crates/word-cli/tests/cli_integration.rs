@@ -194,7 +194,11 @@ fn test_version_and_unknown_flag_fail_closed_exit_2() {
     assert_eq!(bad_ws.status.code(), Some(2));
     let out_ws = String::from_utf8_lossy(&bad_ws.stdout);
     assert!(out_ws.contains("\"ok\": false"), "got: {}", out_ws);
-    assert!(out_ws.contains("\"code\": \"E_CLI_USAGE\""), "got: {}", out_ws);
+    assert!(
+        out_ws.contains("\"code\": \"E_CLI_USAGE\""),
+        "got: {}",
+        out_ws
+    );
 }
 
 #[test]
@@ -218,12 +222,26 @@ fn main() -> i64 {
 
     // verify --format=agent
     let v = Command::new(wordc_bin())
-        .args(["verify", valid.to_str().unwrap(), "--format=agent", "--no-cache"])
+        .args([
+            "verify",
+            valid.to_str().unwrap(),
+            "--format=agent",
+            "--no-cache",
+        ])
         .output()
         .expect("run verify");
-    assert_eq!(v.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&v.stderr));
+    assert_eq!(
+        v.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&v.stderr)
+    );
     let v_out = String::from_utf8_lossy(&v.stdout);
-    assert!(v_out.contains("\"ok\": true") && v_out.contains("\"status\": \"proven\""), "got: {}", v_out);
+    assert!(
+        v_out.contains("\"ok\": true") && v_out.contains("\"status\": \"proven\""),
+        "got: {}",
+        v_out
+    );
 
     // build --release --target=linux-x64 + execute
     let elf = dir.join("ok_bin");
@@ -240,11 +258,23 @@ fn main() -> i64 {
         ])
         .output()
         .expect("run build");
-    assert_eq!(b.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&b.stderr));
+    assert_eq!(
+        b.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&b.stderr)
+    );
     let b_out = String::from_utf8_lossy(&b.stdout);
-    assert!(b_out.contains("\"status\": \"built\"") && b_out.contains("\"sha256\":"), "got: {}", b_out);
+    assert!(
+        b_out.contains("\"status\": \"built\"") && b_out.contains("\"sha256\":"),
+        "got: {}",
+        b_out
+    );
     let elf_bytes = fs::read(&elf).expect("read built elf");
-    assert!(elf_bytes.starts_with(b"\x7fELF"), "expected ELF magic header");
+    assert!(
+        elf_bytes.starts_with(b"\x7fELF"),
+        "expected ELF magic header"
+    );
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         let run_elf = Command::new(&elf).status().expect("exec built elf");
@@ -265,7 +295,12 @@ fn main() -> i64 {
         .args(["inspect", dir.to_str().unwrap(), "--format=agent"])
         .output()
         .expect("run inspect dir");
-    assert_eq!(ins.status.code(), Some(2), "stdout: {}", String::from_utf8_lossy(&ins.stdout));
+    assert_eq!(
+        ins.status.code(),
+        Some(2),
+        "stdout: {}",
+        String::from_utf8_lossy(&ins.stdout)
+    );
     let ins_out = String::from_utf8_lossy(&ins.stdout);
     assert!(ins_out.contains("\"ok\": false"), "got: {}", ins_out);
     assert!(ins_out.contains("\"parse_errors\": [{"), "got: {}", ins_out);
@@ -289,10 +324,20 @@ fn test_ws_verify_cache_reuse_and_abi_isolation() {
         ])
         .output()
         .expect("run cold ws verify");
-    assert_eq!(cold.status.code(), Some(0), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&cold.stdout), String::from_utf8_lossy(&cold.stderr));
+    assert_eq!(
+        cold.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cold.stdout),
+        String::from_utf8_lossy(&cold.stderr)
+    );
     let cold_out = String::from_utf8_lossy(&cold.stdout);
     assert!(cold_out.contains("\"ok\": true"), "got: {}", cold_out);
-    assert!(cold_out.contains("\"crates_verified\": 4"), "got: {}", cold_out);
+    assert!(
+        cold_out.contains("\"crates_verified\": 4"),
+        "got: {}",
+        cold_out
+    );
     assert!(cold_out.contains("\"cache_hits\": 0"), "got: {}", cold_out);
 
     // Warm ws verify -> 100% cache hits!
@@ -308,7 +353,11 @@ fn test_ws_verify_cache_reuse_and_abi_isolation() {
         .expect("run warm ws verify");
     assert_eq!(warm.status.code(), Some(0));
     let warm_out = String::from_utf8_lossy(&warm.stdout);
-    assert!(warm_out.contains("\"functions_verified\": 6"), "got: {}", warm_out);
+    assert!(
+        warm_out.contains("\"functions_verified\": 6"),
+        "got: {}",
+        warm_out
+    );
     assert!(warm_out.contains("\"cache_hits\": 6"), "got: {}", warm_out);
 
     // Edit private function body in core-types WITHOUT changing its public ABI!
@@ -357,8 +406,16 @@ pub fn bump_sum(x: i64, y: i64) -> i64
         .expect("run incremental ws verify");
     assert_eq!(inc.status.code(), Some(0));
     let inc_out = String::from_utf8_lossy(&inc.stdout);
-    assert!(inc_out.contains("\"functions_verified\": 6"), "got: {}", inc_out);
-    assert!(inc_out.contains("\"cache_hits\": 5"), "expected 5/6 cache hits after private body edit, got: {}", inc_out);
+    assert!(
+        inc_out.contains("\"functions_verified\": 6"),
+        "got: {}",
+        inc_out
+    );
+    assert!(
+        inc_out.contains("\"cache_hits\": 5"),
+        "expected 5/6 cache hits after private body edit, got: {}",
+        inc_out
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -395,13 +452,24 @@ fn test_ws_build_multi_target_fanout_and_dce() {
     assert!(out.contains("\"ok\": true"), "got: {}", out);
     assert!(out.contains("\"target\": \"linux-x64\""), "got: {}", out);
     assert!(out.contains("\"target\": \"wasm32\""), "got: {}", out);
-    assert!(out.contains("\"target\": \"baremetal-x64\""), "got: {}", out);
-    assert!(out.contains("\"dce_removed_fns\": 1"), "expected unused_dead_helper removed by DCE, got: {}", out);
+    assert!(
+        out.contains("\"target\": \"baremetal-x64\""),
+        "got: {}",
+        out
+    );
+    assert!(
+        out.contains("\"dce_removed_fns\": 1"),
+        "expected unused_dead_helper removed by DCE, got: {}",
+        out
+    );
     assert!(out.contains("\"sha256\":"), "got: {}", out);
 
     let elf_path = out_dir.join("uni-app");
     let elf_bytes = fs::read(&elf_path).expect("read uni-app elf");
-    assert!(elf_bytes.starts_with(b"\x7fELF"), "expected ELF magic header");
+    assert!(
+        elf_bytes.starts_with(b"\x7fELF"),
+        "expected ELF magic header"
+    );
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         let status = Command::new(&elf_path).status().expect("exec uni-app elf");
@@ -425,15 +493,29 @@ fn test_ws_inspect_compact_no_duplicated_imports() {
     create_sample_workspace(&dir);
 
     let ins = Command::new(wordc_bin())
-        .args(["ws", "inspect", dir.to_str().unwrap(), "--compact", "--format=agent"])
+        .args([
+            "ws",
+            "inspect",
+            dir.to_str().unwrap(),
+            "--compact",
+            "--format=agent",
+        ])
         .output()
         .expect("run ws inspect --compact");
     assert_eq!(ins.status.code(), Some(0));
     let out = String::from_utf8_lossy(&ins.stdout);
-    assert!(out.contains("\"mode\": \"workspace_dag_compact\""), "got: {}", out);
+    assert!(
+        out.contains("\"mode\": \"workspace_dag_compact\""),
+        "got: {}",
+        out
+    );
     assert!(out.contains("\"abi_hash\":"), "got: {}", out);
     // `private_bump` is private and MUST NOT appear in public inspect projection!
-    assert!(!out.contains("private_bump"), "private fn leaked into ws inspect: {}", out);
+    assert!(
+        !out.contains("private_bump"),
+        "private fn leaked into ws inspect: {}",
+        out
+    );
     // `bump_sum` should appear ONLY ONCE (in core-types, NOT duplicated into math-lib or uni-app!)
     assert_eq!(out.matches("pub fn bump_sum").count(), 1, "got: {}", out);
 
@@ -450,9 +532,18 @@ fn test_ws_audit_clean_and_violation_exit_3() {
         .args(["ws", "audit", dir.to_str().unwrap(), "--format=agent"])
         .output()
         .expect("run clean ws audit");
-    assert_eq!(ok_audit.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&ok_audit.stdout));
+    assert_eq!(
+        ok_audit.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&ok_audit.stdout)
+    );
     let ok_out = String::from_utf8_lossy(&ok_audit.stdout);
-    assert!(ok_out.contains("\"ok\": true") && ok_out.contains("\"pure\": true"), "got: {}", ok_out);
+    assert!(
+        ok_out.contains("\"ok\": true") && ok_out.contains("\"pure\": true"),
+        "got: {}",
+        ok_out
+    );
 
     // Violate capability budget: pure `math-lib` calls `io.println`!
     write_file(
@@ -484,11 +575,21 @@ pub fn compute_score(x: i64, y: i64) -> i64
         String::from_utf8_lossy(&bad_audit.stdout)
     );
     let bad_out = String::from_utf8_lossy(&bad_audit.stdout);
-    assert!(bad_out.contains("\"ok\": false") && bad_out.contains("E_CAP_BUDGET_EXCEEDED"), "got: {}", bad_out);
+    assert!(
+        bad_out.contains("\"ok\": false") && bad_out.contains("E_CAP_BUDGET_EXCEEDED"),
+        "got: {}",
+        bad_out
+    );
 
     // `ws verify` MUST ALSO exit 3 on capability budget violation!
     let bad_ver = Command::new(wordc_bin())
-        .args(["ws", "verify", dir.to_str().unwrap(), "--no-cache", "--format=agent"])
+        .args([
+            "ws",
+            "verify",
+            dir.to_str().unwrap(),
+            "--no-cache",
+            "--format=agent",
+        ])
         .output()
         .expect("run failing ws verify");
     assert_eq!(
@@ -498,7 +599,11 @@ pub fn compute_score(x: i64, y: i64) -> i64
         String::from_utf8_lossy(&bad_ver.stdout)
     );
     let ver_out = String::from_utf8_lossy(&bad_ver.stdout);
-    assert!(ver_out.contains("E_CAP_BUDGET_EXCEEDED"), "got: {}", ver_out);
+    assert!(
+        ver_out.contains("E_CAP_BUDGET_EXCEEDED"),
+        "got: {}",
+        ver_out
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -599,7 +704,11 @@ pub fn unused_dead_helper(z: i64) -> i64
         String::from_utf8_lossy(&ok_merge.stderr)
     );
     let ok_out = String::from_utf8_lossy(&ok_merge.stdout);
-    assert!(ok_out.contains("\"status\": \"merged_and_proven\""), "got: {}", ok_out);
+    assert!(
+        ok_out.contains("\"status\": \"merged_and_proven\""),
+        "got: {}",
+        ok_out
+    );
     assert!(merged.join("crates/core-types/src/extra.word").is_file());
     let merged_math = fs::read_to_string(merged.join("crates/math-lib/src/lib.word")).unwrap();
     assert!(merged_math.contains("agent_a_fn") && merged_math.contains("ret z + 2"));
@@ -642,7 +751,11 @@ pub fn unused_dead_helper(z: i64) -> i64
         .expect("run conflicting ws parallel-merge");
     assert_eq!(conflict.status.code(), Some(1));
     let c_out = String::from_utf8_lossy(&conflict.stdout);
-    assert!(c_out.contains("\"code\": \"E_MERGE_CONFLICT\""), "got: {}", c_out);
+    assert!(
+        c_out.contains("\"code\": \"E_MERGE_CONFLICT\""),
+        "got: {}",
+        c_out
+    );
     assert!(
         c_out.contains("crates/math-lib/src/lib.word:unused_dead_helper"),
         "expected file:symbol in conflicts, got: {}",
@@ -725,9 +838,18 @@ fn f2(y: i64) -> i64
         ])
         .output()
         .expect("run single-file parallel-merge");
-    assert_eq!(m.status.code(), Some(0), "stdout: {}", String::from_utf8_lossy(&m.stdout));
+    assert_eq!(
+        m.status.code(),
+        Some(0),
+        "stdout: {}",
+        String::from_utf8_lossy(&m.stdout)
+    );
     let m_out = String::from_utf8_lossy(&m.stdout);
-    assert!(m_out.contains("\"status\": \"merged_and_proven\""), "got: {}", m_out);
+    assert!(
+        m_out.contains("\"status\": \"merged_and_proven\""),
+        "got: {}",
+        m_out
+    );
 
     // Parse error -> exit 2 with RFC 8259 escaped JSON
     let parse_bad = dir.join("bad_syntax.word");
@@ -738,21 +860,38 @@ fn f2(y: i64) -> i64
         .expect("run parse error verify");
     assert_eq!(p_res.status.code(), Some(2));
     let p_out = String::from_utf8_lossy(&p_res.stdout);
-    assert!(p_out.contains("\"ok\": false") && p_out.contains("\"code\": \"E_PARSE\""), "got: {}", p_out);
+    assert!(
+        p_out.contains("\"ok\": false") && p_out.contains("\"code\": \"E_PARSE\""),
+        "got: {}",
+        p_out
+    );
     // Ensure zero raw unescaped control chars in single-line JSON output
     let trimmed = p_out.trim();
-    assert!(!trimmed.chars().any(|c| (c as u32) < 0x20), "unescaped control char in JSON: {:?}", trimmed);
+    assert!(
+        !trimmed.chars().any(|c| (c as u32) < 0x20),
+        "unescaped control char in JSON: {:?}",
+        trimmed
+    );
 
     // Proof error -> exit 1
     let proof_bad = dir.join("bad_proof.word");
     write_file(&proof_bad, "fn bad_div(x: i64) -> i64 { ret 10 / x }");
     let pr_res = Command::new(wordc_bin())
-        .args(["verify", proof_bad.to_str().unwrap(), "--format=agent", "--no-cache"])
+        .args([
+            "verify",
+            proof_bad.to_str().unwrap(),
+            "--format=agent",
+            "--no-cache",
+        ])
         .output()
         .expect("run proof error verify");
     assert_eq!(pr_res.status.code(), Some(1));
     let pr_out = String::from_utf8_lossy(&pr_res.stdout);
-    assert!(pr_out.contains("\"ok\": false") && pr_out.contains("E_DIV_BY_ZERO"), "got: {}", pr_out);
+    assert!(
+        pr_out.contains("\"ok\": false") && pr_out.contains("E_DIV_BY_ZERO"),
+        "got: {}",
+        pr_out
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -776,7 +915,11 @@ fn test_ws_verify_single_crate_filter_and_transitive_audit_violation() {
         .expect("run ws verify --crate=math-lib");
     assert_eq!(sub.status.code(), Some(0));
     let sub_out = String::from_utf8_lossy(&sub.stdout);
-    assert!(sub_out.contains("\"crates_verified\": 2"), "got: {}", sub_out);
+    assert!(
+        sub_out.contains("\"crates_verified\": 2"),
+        "got: {}",
+        sub_out
+    );
 
     // Now make pure `math-lib` depend on `io-svc` and call `log_value` -> transitive `io` violation!
     write_file(
@@ -806,10 +949,23 @@ pub fn compute_score(x: i64, y: i64) -> i64
         .args(["ws", "audit", dir.to_str().unwrap(), "--format=agent"])
         .output()
         .expect("run transitive ws audit");
-    assert_eq!(audit.status.code(), Some(3), "stdout: {}", String::from_utf8_lossy(&audit.stdout));
+    assert_eq!(
+        audit.status.code(),
+        Some(3),
+        "stdout: {}",
+        String::from_utf8_lossy(&audit.stdout)
+    );
     let a_out = String::from_utf8_lossy(&audit.stdout);
-    assert!(a_out.contains("\"code\": \"E_CAP_BUDGET_EXCEEDED\""), "got: {}", a_out);
-    assert!(a_out.contains("\"via_callee\": \"io-svc::io_svc__log_value\""), "expected transitive callee provenance, got: {}", a_out);
+    assert!(
+        a_out.contains("\"code\": \"E_CAP_BUDGET_EXCEEDED\""),
+        "got: {}",
+        a_out
+    );
+    assert!(
+        a_out.contains("\"via_callee\": \"io-svc::io_svc__log_value\""),
+        "expected transitive callee provenance, got: {}",
+        a_out
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -883,27 +1039,54 @@ pub fn exported_uncalled_api(n: i64) -> i64
     );
     let lib_json = String::from_utf8_lossy(&lib_build.stdout);
     assert!(lib_json.contains("\"ok\": true"), "got: {}", lib_json);
-    assert!(lib_json.contains("\"dce_removed_fns\": 1"), "expected only dead_private_helper removed, got: {}", lib_json);
+    assert!(
+        lib_json.contains("\"dce_removed_fns\": 1"),
+        "expected only dead_private_helper removed, got: {}",
+        lib_json
+    );
 
     let mac_o = fs::read(lib_out.join("apple-core.macos.arm64.o")).expect("read macos .o");
-    assert_eq!(&mac_o[0..4], &0xFEED_FACFu32.to_le_bytes(), "valid Mach-O 64 magic");
+    assert_eq!(
+        &mac_o[0..4],
+        &0xFEED_FACFu32.to_le_bytes(),
+        "valid Mach-O 64 magic"
+    );
     assert!(
-        mac_o.windows(b"_apple_core__exported_add\0".len()).any(|w| w == b"_apple_core__exported_add\0"),
+        mac_o
+            .windows(b"_apple_core__exported_add\0".len())
+            .any(|w| w == b"_apple_core__exported_add\0"),
         "Mach-O .o must export _apple_core__exported_add"
     );
     assert!(
-        mac_o.windows(b"_apple_core__exported_uncalled_api\0".len()).any(|w| w == b"_apple_core__exported_uncalled_api\0"),
+        mac_o
+            .windows(b"_apple_core__exported_uncalled_api\0".len())
+            .any(|w| w == b"_apple_core__exported_uncalled_api\0"),
         "Mach-O .o must preserve uncalled _apple_core__exported_uncalled_api"
     );
     assert!(
-        !mac_o.windows(b"_apple_core__dead_private_helper\0".len()).any(|w| w == b"_apple_core__dead_private_helper\0"),
+        !mac_o
+            .windows(b"_apple_core__dead_private_helper\0".len())
+            .any(|w| w == b"_apple_core__dead_private_helper\0"),
         "Mach-O .o must still DCE dead private helper"
     );
 
-    let mac_h = fs::read_to_string(lib_out.join("apple-core.macos.arm64.h")).expect("read macos .h");
-    assert!(mac_h.contains("apple_core__exported_add"), "header missing exported_add: {}", mac_h);
-    assert!(mac_h.contains("apple_core__exported_uncalled_api"), "header missing exported_uncalled_api: {}", mac_h);
-    assert!(mac_h.contains("apple_core__MAGIC_NUM"), "header missing MAGIC_NUM: {}", mac_h);
+    let mac_h =
+        fs::read_to_string(lib_out.join("apple-core.macos.arm64.h")).expect("read macos .h");
+    assert!(
+        mac_h.contains("apple_core__exported_add"),
+        "header missing exported_add: {}",
+        mac_h
+    );
+    assert!(
+        mac_h.contains("apple_core__exported_uncalled_api"),
+        "header missing exported_uncalled_api: {}",
+        mac_h
+    );
+    assert!(
+        mac_h.contains("apple_core__MAGIC_NUM"),
+        "header missing MAGIC_NUM: {}",
+        mac_h
+    );
 
     let ios_o = fs::read(lib_out.join("apple-core.ios.arm64.o")).expect("read ios .o");
     assert_eq!(&ios_o[0..4], &0xFEED_FACFu32.to_le_bytes());
@@ -963,18 +1146,30 @@ pub fn main() -> i64 {
         "bin .o must export _main"
     );
     assert!(
-        bin_o.windows(b"_apple_app__swift_bridge_callback\0".len()).any(|w| w == b"_apple_app__swift_bridge_callback\0"),
+        bin_o
+            .windows(b"_apple_app__swift_bridge_callback\0".len())
+            .any(|w| w == b"_apple_app__swift_bridge_callback\0"),
         "bin .o must preserve uncalled pub fn _apple_app__swift_bridge_callback"
     );
     assert!(
-        bin_o.windows(b"_apple_core__exported_uncalled_api\0".len()).any(|w| w == b"_apple_core__exported_uncalled_api\0"),
+        bin_o
+            .windows(b"_apple_core__exported_uncalled_api\0".len())
+            .any(|w| w == b"_apple_core__exported_uncalled_api\0"),
         "bin .o must preserve dependency pub fn _apple_core__exported_uncalled_api"
     );
     let mut bin_h_path = bin_out.clone();
     bin_h_path.set_extension("h");
     let bin_h = fs::read_to_string(&bin_h_path).expect("read bin .h");
-    assert!(bin_h.contains("apple_app__swift_bridge_callback"), "bin .h missing pub fn: {}", bin_h);
-    assert!(bin_h.contains("main(void)"), "bin .h missing main: {}", bin_h);
+    assert!(
+        bin_h.contains("apple_app__swift_bridge_callback"),
+        "bin .h missing pub fn: {}",
+        bin_h
+    );
+    assert!(
+        bin_h.contains("main(void)"),
+        "bin .h missing main: {}",
+        bin_h
+    );
 
     // 3. Explicit --crate=<lib> on macos-arm64 succeeds even when a bin crate exists!
     let explicit_lib_out = dir.join("dist_explicit_lib.o");
@@ -1175,7 +1370,11 @@ pub fn f2(y: i64) -> i64
         String::from_utf8_lossy(&ok_res.stderr)
     );
     let ok_out = String::from_utf8_lossy(&ok_res.stdout);
-    assert!(ok_out.contains("\"status\": \"merged_and_proven\""), "got: {}", ok_out);
+    assert!(
+        ok_out.contains("\"status\": \"merged_and_proven\""),
+        "got: {}",
+        ok_out
+    );
     assert!(ok_out.contains("\"crates_verified\": 1"), "got: {}", ok_out);
 
     for d in [&base, &agent_a, &agent_b] {
@@ -1211,7 +1410,11 @@ allowed_effects = []
         String::from_utf8_lossy(&zero_res.stderr)
     );
     let zero_out = String::from_utf8_lossy(&zero_res.stdout);
-    assert!(zero_out.contains("E_MANIFEST_PARSE") && zero_out.contains("targets"), "got: {}", zero_out);
+    assert!(
+        zero_out.contains("E_MANIFEST_PARSE") && zero_out.contains("targets"),
+        "got: {}",
+        zero_out
+    );
     assert!(zero_out.contains("\"ok\": false"), "got: {}", zero_out);
 
     let _ = fs::remove_dir_all(&dir);
@@ -1228,7 +1431,11 @@ fn test_space_separated_format_agent_parse_line_col_and_inspect_human() {
         .expect("run single-file unknown flag with --format agent");
     assert_eq!(bad_single.status.code(), Some(2));
     let bs_out = String::from_utf8_lossy(&bad_single.stdout);
-    assert!(bs_out.contains("\"ok\": false") && bs_out.contains("\"code\": \"E_CLI_USAGE\""), "got: {}", bs_out);
+    assert!(
+        bs_out.contains("\"ok\": false") && bs_out.contains("\"code\": \"E_CLI_USAGE\""),
+        "got: {}",
+        bs_out
+    );
 
     let bad_ws = Command::new(wordc_bin())
         .args(["ws", "verify", "--bogus-ws-flag", "--format", "agent"])
@@ -1236,7 +1443,11 @@ fn test_space_separated_format_agent_parse_line_col_and_inspect_human() {
         .expect("run ws unknown flag with --format agent");
     assert_eq!(bad_ws.status.code(), Some(2));
     let bw_out = String::from_utf8_lossy(&bad_ws.stdout);
-    assert!(bw_out.contains("\"ok\": false") && bw_out.contains("\"code\": \"E_CLI_USAGE\""), "got: {}", bw_out);
+    assert!(
+        bw_out.contains("\"ok\": false") && bw_out.contains("\"code\": \"E_CLI_USAGE\""),
+        "got: {}",
+        bw_out
+    );
 
     // Unknown target error must mention all 8 targets (including macos-arm64 & windows-x64)
     let bad_target = Command::new(wordc_bin())
@@ -1245,11 +1456,20 @@ fn test_space_separated_format_agent_parse_line_col_and_inspect_human() {
         .expect("run ws unknown target");
     assert_eq!(bad_target.status.code(), Some(2));
     let bt_out = String::from_utf8_lossy(&bad_target.stdout);
-    assert!(bt_out.contains("macos-arm64") && bt_out.contains("windows-x64") && bt_out.contains("ios-arm64"), "expected 8-target hint, got: {}", bt_out);
+    assert!(
+        bt_out.contains("macos-arm64")
+            && bt_out.contains("windows-x64")
+            && bt_out.contains("ios-arm64"),
+        "expected 8-target hint, got: {}",
+        bt_out
+    );
 
     // 2. Parse error MUST populate non-null `line` and `col` + actionable `fix_hint` in JSON!
     let parse_bad = dir.join("syntax_err.word");
-    write_file(&parse_bad, "fn ok_line() -> i64 {\n  ret 1\n}\nfn broken( { !!!\n");
+    write_file(
+        &parse_bad,
+        "fn ok_line() -> i64 {\n  ret 1\n}\nfn broken( { !!!\n",
+    );
     let pe = Command::new(wordc_bin())
         .args(["verify", parse_bad.to_str().unwrap(), "--format", "agent"])
         .output()
@@ -1257,9 +1477,21 @@ fn test_space_separated_format_agent_parse_line_col_and_inspect_human() {
     assert_eq!(pe.status.code(), Some(2));
     let pe_out = String::from_utf8_lossy(&pe.stdout);
     assert!(pe_out.contains("\"code\": \"E_PARSE\""), "got: {}", pe_out);
-    assert!(pe_out.contains("\"line\": 4"), "expected non-null line: 4, got: {}", pe_out);
-    assert!(!pe_out.contains("\"col\": null"), "expected non-null col, got: {}", pe_out);
-    assert!(!pe_out.contains("\"fix_hint\": null"), "expected non-null fix_hint, got: {}", pe_out);
+    assert!(
+        pe_out.contains("\"line\": 4"),
+        "expected non-null line: 4, got: {}",
+        pe_out
+    );
+    assert!(
+        !pe_out.contains("\"col\": null"),
+        "expected non-null col, got: {}",
+        pe_out
+    );
+    assert!(
+        !pe_out.contains("\"fix_hint\": null"),
+        "expected non-null fix_hint, got: {}",
+        pe_out
+    );
 
     // 3. `inspect --format=human` prints human-readable contract summary (not raw JSON!)
     let good = dir.join("contract.word");
@@ -1279,13 +1511,38 @@ pub fn clamp_add(a: i64, b: i64) -> i64
         .args(["inspect", good.to_str().unwrap(), "--format=human"])
         .output()
         .expect("run inspect --format=human");
-    assert_eq!(hum.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&hum.stderr));
+    assert_eq!(
+        hum.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&hum.stderr)
+    );
     let hum_out = String::from_utf8_lossy(&hum.stdout);
-    assert!(hum_out.contains("CONTRACT SUMMARY"), "expected human summary header, got: {}", hum_out);
-    assert!(hum_out.contains("pub fn clamp_add("), "expected fn signature, got: {}", hum_out);
-    assert!(hum_out.contains("pub const LIMIT: i64 = 100"), "expected const, got: {}", hum_out);
-    assert!(hum_out.contains("pub struct Vec2"), "expected struct, got: {}", hum_out);
-    assert!(!hum_out.trim_start().starts_with('{'), "human mode must not emit raw JSON: {}", hum_out);
+    assert!(
+        hum_out.contains("CONTRACT SUMMARY"),
+        "expected human summary header, got: {}",
+        hum_out
+    );
+    assert!(
+        hum_out.contains("pub fn clamp_add("),
+        "expected fn signature, got: {}",
+        hum_out
+    );
+    assert!(
+        hum_out.contains("pub const LIMIT: i64 = 100"),
+        "expected const, got: {}",
+        hum_out
+    );
+    assert!(
+        hum_out.contains("pub struct Vec2"),
+        "expected struct, got: {}",
+        hum_out
+    );
+    assert!(
+        !hum_out.trim_start().starts_with('{'),
+        "human mode must not emit raw JSON: {}",
+        hum_out
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1440,7 +1697,9 @@ pub fn f2(y: i64) -> i64
     );
     let merged_src = fs::read_to_string(&merged).expect("read merged.word");
     assert!(
-        merged_src.lines().any(|l| l.trim() == "use math::foo_extra"),
+        merged_src
+            .lines()
+            .any(|l| l.trim() == "use math::foo_extra"),
         "use math::foo_extra must remain intact! got:\n{}",
         merged_src
     );
@@ -1511,7 +1770,11 @@ fn test_ws_parallel_merge_rejects_input_and_output_symlinks() {
         String::from_utf8_lossy(&dst_res.stderr)
     );
     let dst_out = String::from_utf8_lossy(&dst_res.stdout);
-    assert!(dst_out.contains("\"code\": \"E_IO\""), "expected E_IO, got: {}", dst_out);
+    assert!(
+        dst_out.contains("\"code\": \"E_IO\""),
+        "expected E_IO, got: {}",
+        dst_out
+    );
     assert_eq!(
         fs::read_to_string(&victim).unwrap(),
         "DO_NOT_OVERWRITE",
@@ -1545,7 +1808,11 @@ fn test_ws_parallel_merge_rejects_input_and_output_symlinks() {
         String::from_utf8_lossy(&in_res.stderr)
     );
     let in_out = String::from_utf8_lossy(&in_res.stdout);
-    assert!(in_out.contains("\"code\": \"E_IO\""), "expected E_IO, got: {}", in_out);
+    assert!(
+        in_out.contains("\"code\": \"E_IO\""),
+        "expected E_IO, got: {}",
+        in_out
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1694,7 +1961,11 @@ pub fn main() -> i64 {
     let opt_out = String::from_utf8_lossy(&opt.stdout);
     assert!(opt_out.contains("entry @main"), "got:\n{}", opt_out);
     assert!(opt_out.contains("pub fn @add_pair("), "got:\n{}", opt_out);
-    assert!(opt_out.contains("pub fn @main() -> i64 [leaf_const_ret=42]"), "got:\n{}", opt_out);
+    assert!(
+        opt_out.contains("pub fn @main() -> i64 [leaf_const_ret=42]"),
+        "got:\n{}",
+        opt_out
+    );
     assert!(opt_out.contains("bb0:"), "got:\n{}", opt_out);
 
     let unopt = Command::new(wordc_bin())
@@ -1708,8 +1979,16 @@ pub fn main() -> i64 {
         String::from_utf8_lossy(&unopt.stderr)
     );
     let unopt_out = String::from_utf8_lossy(&unopt.stdout);
-    assert!(unopt_out.contains("pub fn @main() -> i64 {"), "got:\n{}", unopt_out);
-    assert!(unopt_out.contains("add "), "expected unoptimized add inst, got:\n{}", unopt_out);
+    assert!(
+        unopt_out.contains("pub fn @main() -> i64 {"),
+        "got:\n{}",
+        unopt_out
+    );
+    assert!(
+        unopt_out.contains("add "),
+        "expected unoptimized add inst, got:\n{}",
+        unopt_out
+    );
 
     let invalid = dir.join("ir_invalid.word");
     write_file(&invalid, "fn broken( { !!!");
@@ -1721,9 +2000,6 @@ pub fn main() -> i64 {
 
     let _ = fs::remove_dir_all(&dir);
 }
-
-
-
 
 fn repo_example(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1756,7 +2032,11 @@ fn test_showcase_verifies_and_inspects_with_generics_drops_and_externs() {
     let src = showcase_path();
     let (code, out, err) = wordc_in(&dir, &["verify", &src, "--format=agent", "--no-cache"]);
     assert_eq!(code, Some(0), "{}{}", out, err);
-    assert!(out.contains("\"status\": \"proven\"") && out.contains("\"warnings\": []"), "{}", out);
+    assert!(
+        out.contains("\"status\": \"proven\"") && out.contains("\"warnings\": []"),
+        "{}",
+        out
+    );
 
     let (code, out, _) = wordc_in(&dir, &["inspect", &src]);
     assert_eq!(code, Some(0));
@@ -1770,7 +2050,11 @@ fn test_showcase_verifies_and_inspects_with_generics_drops_and_externs() {
         assert!(out.contains(needle), "missing {} in {}", needle, out);
     }
     let (_, human, _) = wordc_in(&dir, &["inspect", &src, "--format=human"]);
-    assert!(human.contains("fn pick<T>(") && human.contains("drop Tracer(self) eff {ffi}"), "{}", human);
+    assert!(
+        human.contains("fn pick<T>(") && human.contains("drop Tracer(self) eff {ffi}"),
+        "{}",
+        human
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1792,13 +2076,25 @@ fn test_showcase_build_targets_and_static_extern_failures() {
         let out_path = dir.join(target);
         let (code, out, err) = wordc_in(
             &dir,
-            &["build", &src, "--target", target, "-o", out_path.to_str().unwrap(), "--no-cache"],
+            &[
+                "build",
+                &src,
+                "--target",
+                target,
+                "-o",
+                out_path.to_str().unwrap(),
+                "--no-cache",
+            ],
         );
         assert_eq!(code, Some(0), "{}: {}{}", target, out, err);
         assert!(!fs::read(&out_path).unwrap().is_empty());
     }
     let header = fs::read_to_string(dir.join("macos-arm64.h")).expect("apple header");
-    assert!(header.contains("int64_t showcase_add(int32_t a, int32_t b);"), "{}", header);
+    assert!(
+        header.contains("int64_t showcase_add(int32_t a, int32_t b);"),
+        "{}",
+        header
+    );
 
     let (code, out, err) = wordc_in(&dir, &["build", &src, "--emit=obj", "--no-cache"]);
     assert_eq!(code, Some(0), "{}{}", out, err);
@@ -1812,16 +2108,35 @@ fn test_showcase_build_targets_and_static_extern_failures() {
         let flag = format!("--target={}", target);
         let (code, out, _) = wordc_in(
             &dir,
-            &["build", &src, &flag, "-o", out_path.to_str().unwrap(), "--format=agent", "--no-cache"],
+            &[
+                "build",
+                &src,
+                &flag,
+                "-o",
+                out_path.to_str().unwrap(),
+                "--format=agent",
+                "--no-cache",
+            ],
         );
         assert_eq!(code, Some(4), "{}: {}", target, out);
-        assert!(out.contains("E_CODEGEN") && out.contains("putchar"), "{}", out);
+        assert!(
+            out.contains("E_CODEGEN") && out.contains("putchar"),
+            "{}",
+            out
+        );
         assert!(!out_path.exists());
     }
 
     let (code, out, _) = wordc_in(
         &dir,
-        &["build", &src, "--emit=obj", "--target=wasm32", "--format=agent", "--no-cache"],
+        &[
+            "build",
+            &src,
+            "--emit=obj",
+            "--target=wasm32",
+            "--format=agent",
+            "--no-cache",
+        ],
     );
     assert_eq!(code, Some(2), "{}", out);
     let _ = fs::remove_dir_all(&dir);
@@ -1834,17 +2149,31 @@ fn test_ffi_effect_denied_and_use_after_move_diagnostics() {
         &dir.join("ffi.word"),
         "extern \"C\" fn abs(x: i32) -> i32 eff {ffi};\nfn main() -> i64 {\n  let v: i32 = abs(1);\n  ret 0;\n}\n",
     );
-    let (code, out, _) = wordc_in(&dir, &["verify", "ffi.word", "--format=agent", "--no-cache"]);
+    let (code, out, _) = wordc_in(
+        &dir,
+        &["verify", "ffi.word", "--format=agent", "--no-cache"],
+    );
     assert_eq!(code, Some(1), "{}", out);
-    assert!(out.contains("E_EFFECT_DENIED") && out.contains("ffi"), "{}", out);
+    assert!(
+        out.contains("E_EFFECT_DENIED") && out.contains("ffi"),
+        "{}",
+        out
+    );
 
     write_file(
         &dir.join("moved.word"),
         "struct R {\n  id: i64\n}\ndrop R(self) {}\nfn sink(own r: R) {}\nfn main() -> i64 {\n  let r = R { id: 1 };\n  sink(r);\n  ret r.id;\n}\n",
     );
-    let (code, out, _) = wordc_in(&dir, &["verify", "moved.word", "--format=agent", "--no-cache"]);
+    let (code, out, _) = wordc_in(
+        &dir,
+        &["verify", "moved.word", "--format=agent", "--no-cache"],
+    );
     assert_eq!(code, Some(1), "{}", out);
-    assert!(out.contains("E_USE_AFTER_MOVE") && out.contains("\"line\": 9"), "{}", out);
+    assert!(
+        out.contains("E_USE_AFTER_MOVE") && out.contains("\"line\": 9"),
+        "{}",
+        out
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1855,45 +2184,88 @@ fn test_mono_errors_and_uninstantiated_templates_are_reported() {
         &dir.join("unused_modular.word"),
         "fn id<T>(x: T) -> T {\n  ret x;\n}\nfn main() -> i64 {\n  ret 0;\n}\n",
     );
-    let (code, out, _) =
-        wordc_in(&dir, &["verify", "unused_modular.word", "--format=agent", "--no-cache"]);
+    let (code, out, _) = wordc_in(
+        &dir,
+        &[
+            "verify",
+            "unused_modular.word",
+            "--format=agent",
+            "--no-cache",
+        ],
+    );
     assert_eq!(code, Some(0), "{}", out);
-    assert!(out.contains("\"warnings\": []"), "modular generic fn should verify without W_UNVERIFIED_GENERIC: {}", out);
+    assert!(
+        out.contains("\"warnings\": []"),
+        "modular generic fn should verify without W_UNVERIFIED_GENERIC: {}",
+        out
+    );
 
     write_file(
         &dir.join("unused_buggy.word"),
         "fn dup_move<T>(own x: T) -> i64 {\n  let a = x;\n  let b = x;\n  ret 0;\n}\nfn main() -> i64 {\n  ret 0;\n}\n",
     );
-    let (code, out, _) =
-        wordc_in(&dir, &["verify", "unused_buggy.word", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "buggy uninstantiated generic must fail modular verification: {}", out);
+    let (code, out, _) = wordc_in(
+        &dir,
+        &[
+            "verify",
+            "unused_buggy.word",
+            "--format=agent",
+            "--no-cache",
+        ],
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "buggy uninstantiated generic must fail modular verification: {}",
+        out
+    );
     assert!(out.contains("E_USE_AFTER_MOVE"), "{}", out);
 
     write_file(
         &dir.join("unused.word"),
         "struct UnusedBox<T> {\n  v: T\n}\nfn main() -> i64 {\n  ret 0;\n}\n",
     );
-    let (code, out, _) = wordc_in(&dir, &["verify", "unused.word", "--format=agent", "--no-cache"]);
+    let (code, out, _) = wordc_in(
+        &dir,
+        &["verify", "unused.word", "--format=agent", "--no-cache"],
+    );
     assert_eq!(code, Some(0), "{}", out);
-    assert!(out.contains("W_UNVERIFIED_GENERIC") && out.contains("\"struct UnusedBox\""), "{}", out);
+    assert!(
+        out.contains("W_UNVERIFIED_GENERIC") && out.contains("\"struct UnusedBox\""),
+        "{}",
+        out
+    );
     let (code, _, err) = wordc_in(&dir, &["verify", "unused.word", "--no-cache"]);
     assert_eq!(code, Some(0));
-    assert!(err.contains("W_UNVERIFIED_GENERIC") && err.contains("struct UnusedBox"), "{}", err);
+    assert!(
+        err.contains("W_UNVERIFIED_GENERIC") && err.contains("struct UnusedBox"),
+        "{}",
+        err
+    );
 
     write_file(
         &dir.join("arity.word"),
         "fn id<T>(x: T) -> T {\n  ret x;\n}\nfn main() -> i64 {\n  ret id::<i64, i64>(1);\n}\n",
     );
-    let (code, out, _) = wordc_in(&dir, &["verify", "arity.word", "--format=agent", "--no-cache"]);
+    let (code, out, _) = wordc_in(
+        &dir,
+        &["verify", "arity.word", "--format=agent", "--no-cache"],
+    );
     assert_eq!(code, Some(1), "{}", out);
     assert!(
-        out.contains("\"code\": \"E_MONO_ARITY\"") && out.contains("\"line\": 5") && out.contains("\"fix_hint\": \"pass exactly"),
+        out.contains("\"code\": \"E_MONO_ARITY\"")
+            && out.contains("\"line\": 5")
+            && out.contains("\"fix_hint\": \"pass exactly"),
         "{}",
         out
     );
     let (code, _, err) = wordc_in(&dir, &["verify", "arity.word", "--no-cache"]);
     assert_eq!(code, Some(1));
-    assert!(err.contains("[E_MONO_ARITY] arity.word:5:") && err.contains("fix hint"), "{}", err);
+    assert!(
+        err.contains("[E_MONO_ARITY] arity.word:5:") && err.contains("fix hint"),
+        "{}",
+        err
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1908,7 +2280,10 @@ fn test_imported_generic_file_parses_and_verifies() {
         &dir.join("main.word"),
         "import \"lib.word\"\nfn main() -> i64 {\n  let t = Tag { n: 1 };\n  let p = Pair<i64, u8> { left: 40, right: 2 };\n  let q = first::<u8>(p.right, 9);\n  ret 0;\n}\n",
     );
-    let (code, out, err) = wordc_in(&dir, &["verify", "main.word", "--format=agent", "--no-cache"]);
+    let (code, out, err) = wordc_in(
+        &dir,
+        &["verify", "main.word", "--format=agent", "--no-cache"],
+    );
     assert_eq!(code, Some(0), "{}{}", out, err);
     let (code, out, err) = wordc_in(&dir, &["ir", "main.word"]);
     assert_eq!(code, Some(0), "{}{}", out, err);
@@ -1917,7 +2292,10 @@ fn test_imported_generic_file_parses_and_verifies() {
 }
 
 fn generic_workspace(dir: &Path, lib_body: &str, main: &str) {
-    write_file(&dir.join("Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
+    write_file(
+        &dir.join("Word.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    );
     write_file(
         &dir.join("crates/gen-lib/Word.toml"),
         "[package]\nname = \"gen-lib\"\nkind = \"lib\"\nallowed_effects = []\n",
@@ -1950,10 +2328,23 @@ fn test_ws_generic_across_crates_verifies_builds_and_reports_instance_errors() {
 
     let (code, out, err) = wordc_in(
         &dir,
-        &["ws", "build", ".", "--target=linux-x64,wasm32,macos-arm64", "-o", "out", "--format=agent", "--no-cache"],
+        &[
+            "ws",
+            "build",
+            ".",
+            "--target=linux-x64,wasm32,macos-arm64",
+            "-o",
+            "out",
+            "--format=agent",
+            "--no-cache",
+        ],
     );
     assert_eq!(code, Some(0), "{}{}", out, err);
-    assert!(out.contains("\"status\": \"built\"") && out.contains("W_UNVERIFIED_GENERIC"), "{}", out);
+    assert!(
+        out.contains("\"status\": \"built\"") && out.contains("W_UNVERIFIED_GENERIC"),
+        "{}",
+        out
+    );
 
     generic_workspace(
         &dir,
@@ -1961,8 +2352,18 @@ fn test_ws_generic_across_crates_verifies_builds_and_reports_instance_errors() {
         "fn main() -> i64 {\n  ret 0\n}\n",
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "buggy uninstantiated generic in ws crate must fail modular verification: {}{}", out, err);
-    assert!(out.contains("\"ok\": false") && out.contains("E_USE_AFTER_MOVE"), "{}", out);
+    assert_eq!(
+        code,
+        Some(1),
+        "buggy uninstantiated generic in ws crate must fail modular verification: {}{}",
+        out,
+        err
+    );
+    assert!(
+        out.contains("\"ok\": false") && out.contains("E_USE_AFTER_MOVE"),
+        "{}",
+        out
+    );
 
     generic_workspace(
         &dir,
@@ -1971,7 +2372,11 @@ fn test_ws_generic_across_crates_verifies_builds_and_reports_instance_errors() {
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
     assert_eq!(code, Some(1), "{}{}", out, err);
-    assert!(out.contains("\"ok\": false") && out.contains("E_INT_OVERFLOW"), "{}", out);
+    assert!(
+        out.contains("\"ok\": false") && out.contains("E_INT_OVERFLOW"),
+        "{}",
+        out
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1985,12 +2390,20 @@ fn test_ws_ffi_budget_is_enforced_and_drops_externs_are_audited() {
     );
     let (code, out, _) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
     assert_eq!(code, Some(3), "{}", out);
-    assert!(out.contains("E_CAP_BUDGET_EXCEEDED") && out.contains("ffi"), "{}", out);
+    assert!(
+        out.contains("E_CAP_BUDGET_EXCEEDED") && out.contains("ffi"),
+        "{}",
+        out
+    );
     let (code, out, _) = wordc_in(&dir, &["ws", "audit", ".", "--format=agent"]);
     assert_eq!(code, Some(3), "{}", out);
     let (code, out, _) = wordc_in(&dir, &["ws", "inspect", ".", "--format=agent"]);
     assert_eq!(code, Some(0), "{}", out);
-    assert!(out.contains("drop G(self) eff {ffi}") && out.contains("extern \\\"C\\\" fn abs("), "{}", out);
+    assert!(
+        out.contains("drop G(self) eff {ffi}") && out.contains("extern \\\"C\\\" fn abs("),
+        "{}",
+        out
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1998,7 +2411,10 @@ fn test_ws_ffi_budget_is_enforced_and_drops_externs_are_audited() {
 fn test_parallel_merge_keeps_drops_externs_and_generics() {
     let dir = temp_dir("v3_merge");
     let base = "struct R {\n  id: i64\n}\n\nfn keep<T>(x: T) -> T {\n  ret x;\n}\n\nfn main() -> i64 {\n  ret keep::<i64>(0);\n}\n";
-    let a = format!("{}\ndrop R(self) {{\n}}\n\nfn other<T>(x: T) -> T {{\n  ret x;\n}}\n", base);
+    let a = format!(
+        "{}\ndrop R(self) {{\n}}\n\nfn other<T>(x: T) -> T {{\n  ret x;\n}}\n",
+        base
+    );
     let b = format!(
         "extern \"C\" fn abs(x: i32) -> i32\n  eff {{ffi}};\n\nextern \"C\" {{\n  fn labs(x: i64) -> i64 eff {{ffi}};\n}}\n\n{}\npub extern \"C\" fn twice(x: u8) -> i64 {{\n  ret (x as i64) * 2;\n}}\n",
         base
@@ -2008,23 +2424,65 @@ fn test_parallel_merge_keeps_drops_externs_and_generics() {
     write_file(&dir.join("b.word"), &b);
     let (code, out, err) = wordc_in(
         &dir,
-        &["parallel-merge", "base.word", "a.word", "b.word", "-o", "m.word", "--format=agent"],
+        &[
+            "parallel-merge",
+            "base.word",
+            "a.word",
+            "b.word",
+            "-o",
+            "m.word",
+            "--format=agent",
+        ],
     );
     assert_eq!(code, Some(0), "{}{}", out, err);
-    assert!(out.contains("\"drop:R\"") && out.contains("\"extern:abs\""), "{}", out);
+    assert!(
+        out.contains("\"drop:R\"") && out.contains("\"extern:abs\""),
+        "{}",
+        out
+    );
     let merged = fs::read_to_string(dir.join("m.word")).expect("merged");
-    for needle in ["drop R(self)", "fn other<T>", "fn abs(x: i32) -> i32\n  eff {ffi};", "fn labs(", "pub extern \"C\" fn twice"] {
-        assert_eq!(merged.matches(needle).count(), 1, "{} in {}", needle, merged);
+    for needle in [
+        "drop R(self)",
+        "fn other<T>",
+        "fn abs(x: i32) -> i32\n  eff {ffi};",
+        "fn labs(",
+        "pub extern \"C\" fn twice",
+    ] {
+        assert_eq!(
+            merged.matches(needle).count(),
+            1,
+            "{} in {}",
+            needle,
+            merged
+        );
     }
 
-    write_file(&dir.join("a2.word"), &format!("{}\ndrop R(self) {{\n  let x = 1;\n}}\n", base));
-    write_file(&dir.join("b2.word"), &format!("{}\ndrop R(self) {{\n  let x = 2;\n}}\n", base));
+    write_file(
+        &dir.join("a2.word"),
+        &format!("{}\ndrop R(self) {{\n  let x = 1;\n}}\n", base),
+    );
+    write_file(
+        &dir.join("b2.word"),
+        &format!("{}\ndrop R(self) {{\n  let x = 2;\n}}\n", base),
+    );
     let (code, out, _) = wordc_in(
         &dir,
-        &["parallel-merge", "base.word", "a2.word", "b2.word", "-o", "m2.word", "--format=agent"],
+        &[
+            "parallel-merge",
+            "base.word",
+            "a2.word",
+            "b2.word",
+            "-o",
+            "m2.word",
+            "--format=agent",
+        ],
     );
     assert_eq!(code, Some(1), "{}", out);
-    assert!(out.contains("E_MERGE_CONFLICT") && out.contains("drop:R"), "{}", out);
+    assert!(
+        out.contains("E_MERGE_CONFLICT") && out.contains("drop:R"),
+        "{}",
+        out
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2048,9 +2506,16 @@ fn test_all_shipped_examples_still_verify() {
     // v1_soundness_regressions.word is a deliberate negative fixture (16 attacks):
     // it must be REJECTED, not verified. See word-verify::tests::test_all_16_v1_soundness_regressions_rejected
     // and .github/workflows/ci.yml's `! wordc verify examples/v1_soundness_regressions.word`.
-    let path = repo_example("v1_soundness_regressions.word").to_string_lossy().into_owned();
+    let path = repo_example("v1_soundness_regressions.word")
+        .to_string_lossy()
+        .into_owned();
     let (code, out, _err) = wordc_in(&dir, &["verify", &path, "--format=agent", "--no-cache"]);
-    assert_ne!(code, Some(0), "v1_soundness_regressions.word must fail verification: {}", out);
+    assert_ne!(
+        code,
+        Some(0),
+        "v1_soundness_regressions.word must fail verification: {}",
+        out
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2071,8 +2536,17 @@ impl Pos for i64 {
 fn main() -> i64 { ret 0; }
 "#,
     );
-    let (code, out, err) = wordc_in(&dir, &["verify", "bad_liskov.word", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "single-file Liskov violation must fail: {}{}", out, err);
+    let (code, out, err) = wordc_in(
+        &dir,
+        &["verify", "bad_liskov.word", "--format=agent", "--no-cache"],
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "single-file Liskov violation must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_IFACE_LISKOV_ENS"), "{}", out);
 
     write_file(
@@ -2095,8 +2569,17 @@ impl NonNeg for i64 {
 fn main() -> i64 { ret 0; }
 "#,
     );
-    let (code, out, err) = wordc_in(&dir, &["verify", "importer.word", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "imported iface Liskov violation must fail: {}{}", out, err);
+    let (code, out, err) = wordc_in(
+        &dir,
+        &["verify", "importer.word", "--format=agent", "--no-cache"],
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "imported iface Liskov violation must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_IFACE_LISKOV_ENS"), "{}", out);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2104,7 +2587,10 @@ fn main() -> i64 { ret 0; }
 #[test]
 fn test_m2b_reaudit_ws_iface_build_and_opaque_refinement_privacy() {
     let dir = temp_dir("m2b_ws_iface_build");
-    write_file(&dir.join("Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
+    write_file(
+        &dir.join("Word.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    );
     write_file(
         &dir.join("crates/dep/Word.toml"),
         "[package]\nname = \"dep\"\nkind = \"lib\"\n",
@@ -2145,9 +2631,24 @@ fn main() -> i64 {
     );
     let (code, out, err) = wordc_in(
         &dir,
-        &["ws", "build", ".", "--target=linux-x64", "-o", "out", "--format=agent", "--no-cache"],
+        &[
+            "ws",
+            "build",
+            ".",
+            "--target=linux-x64",
+            "-o",
+            "out",
+            "--format=agent",
+            "--no-cache",
+        ],
     );
-    assert_eq!(code, Some(0), "workspace iface binary build must succeed: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(0),
+        "workspace iface binary build must succeed: {}{}",
+        out,
+        err
+    );
 
     write_file(
         &dir.join("crates/app/src/main.word"),
@@ -2160,7 +2661,13 @@ fn main() -> i64 { let s = leak_ret(); ret 0; }
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "v.hidden in return refinement must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "v.hidden in return refinement must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
 
     write_file(
@@ -2175,7 +2682,13 @@ fn main() -> i64 { let s = Secret::open(); ret leak_let(s); }
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "s.hidden in let refinement must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "s.hidden in let refinement must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
 
     write_file(
@@ -2192,7 +2705,13 @@ fn main() -> i64 { ret 0; }
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "self.hidden in foreign iface impl must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "self.hidden in foreign iface impl must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
 
     write_file(
@@ -2206,7 +2725,13 @@ fn main() -> i64 { ret 0; }
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "cross-crate duplicate impl must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "cross-crate duplicate impl must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_IFACE_DUPLICATE_IMPL"), "{}", out);
 
     write_file(
@@ -2227,9 +2752,23 @@ fn main() -> i64 { ret pick(true) + tail(false); }
     );
     let (code, out, err) = wordc_in(
         &dir,
-        &["build", "bool_match_build.word", "--target=linux-x64", "-o", "bm", "--format=agent", "--no-cache"],
+        &[
+            "build",
+            "bool_match_build.word",
+            "--target=linux-x64",
+            "-o",
+            "bm",
+            "--format=agent",
+            "--no-cache",
+        ],
     );
-    assert_eq!(code, Some(0), "exhaustive bool match must verify AND build: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(0),
+        "exhaustive bool match must verify AND build: {}{}",
+        out,
+        err
+    );
 
     write_file(
         &dir.join("crates/dep/src/lib.word"),
@@ -2251,7 +2790,13 @@ fn main() -> i64 { ret 0; }
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "generic opaque field in iface req must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "generic opaque field in iface req must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
 
     write_file(
@@ -2263,7 +2808,13 @@ fn main() -> i64 { ret 0; }
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "model-chained opaque private field must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "model-chained opaque private field must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
 
     write_file(
@@ -2302,7 +2853,13 @@ fn main() -> i64 ens ret == 0 {
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(0), "workspace specialized impl + imported LTR order must verify: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(0),
+        "workspace specialized impl + imported LTR order must verify: {}{}",
+        out,
+        err
+    );
 
     write_file(
         &dir.join("crates/app/src/main.word"),
@@ -2316,7 +2873,13 @@ fn main() -> i64 { ret 0; }
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "Wrap<Plain>.inner.hid must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "Wrap<Plain>.inner.hid must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
 
     write_file(
@@ -2334,8 +2897,14 @@ fn main() -> i64 { ret 0; }
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
 
     let ddir = temp_dir("m2b_diamond_coherence");
-    write_file(&ddir.join("Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
-    write_file(&ddir.join("crates/base/Word.toml"), "[package]\nname = \"base\"\nkind = \"lib\"\n");
+    write_file(
+        &ddir.join("Word.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    );
+    write_file(
+        &ddir.join("crates/base/Word.toml"),
+        "[package]\nname = \"base\"\nkind = \"lib\"\n",
+    );
     write_file(
         &ddir.join("crates/base/src/lib.word"),
         "pub iface Tag { fn tag(view self) -> i64 ens ret >= 0; }\n",
@@ -2360,9 +2929,21 @@ fn main() -> i64 { ret 0; }
         &ddir.join("crates/app/Word.toml"),
         "[package]\nname = \"app\"\nkind = \"bin\"\ndeps = [\"base\", \"dep_a\", \"dep_b\"]\n",
     );
-    write_file(&ddir.join("crates/app/src/main.word"), "fn main() -> i64 { ret 0; }\n");
-    let (code, out, err) = wordc_in(&ddir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "diamond duplicate impl must fail: {}{}", out, err);
+    write_file(
+        &ddir.join("crates/app/src/main.word"),
+        "fn main() -> i64 { ret 0; }\n",
+    );
+    let (code, out, err) = wordc_in(
+        &ddir,
+        &["ws", "verify", ".", "--format=agent", "--no-cache"],
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "diamond duplicate impl must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_IFACE_DUPLICATE_IMPL"), "{}", out);
     let _ = fs::remove_dir_all(&ddir);
     let _ = fs::remove_dir_all(&dir);
@@ -2371,8 +2952,14 @@ fn main() -> i64 { ret 0; }
 #[test]
 fn test_m2b_gate_v4_ws_regressions() {
     let dir = temp_dir("m2b_gate_v4_ws");
-    write_file(&dir.join("Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
-    write_file(&dir.join("crates/dep/Word.toml"), "[package]\nname = \"dep\"\nkind = \"lib\"\n");
+    write_file(
+        &dir.join("Word.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    );
+    write_file(
+        &dir.join("crates/dep/Word.toml"),
+        "[package]\nname = \"dep\"\nkind = \"lib\"\n",
+    );
     write_file(
         &dir.join("crates/dep/src/lib.word"),
         r#"
@@ -2399,7 +2986,13 @@ fn main() -> i64 {
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "mono struct Wr<Handle@Open> leak must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "mono struct Wr<Handle@Open> leak must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_RESOURCE_LEAK"), "{}", out);
 
     write_file(
@@ -2415,7 +3008,13 @@ fn main() -> i64 {
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "mono enum Opt<Handle@Open> leak must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "mono enum Opt<Handle@Open> leak must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_UNSUPPORTED_DROP"), "{}", out);
 
     write_file(
@@ -2429,7 +3028,13 @@ fn main() -> i64 { ret 0; }
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "IfExpr opaque privacy leak must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "IfExpr opaque privacy leak must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
 
     write_file(
@@ -2443,7 +3048,13 @@ fn main() -> i64 { ret 0; }
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "old(p).hid opaque privacy leak must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "old(p).hid opaque privacy leak must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
 
     write_file(
@@ -2456,7 +3067,13 @@ fn main() -> i64 { ret 0; }
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(1), "generic struct items[0].hid model leak must fail: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(1),
+        "generic struct items[0].hid model leak must fail: {}{}",
+        out,
+        err
+    );
     assert!(out.contains("E_OPAQUE_FIELD_IN_CONTRACT"), "{}", out);
 
     write_file(
@@ -2471,7 +3088,13 @@ fn main() -> i64 ens ret == 3 {
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(0), "local non-opaque IfExpr mutation must pass: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(0),
+        "local non-opaque IfExpr mutation must pass: {}{}",
+        out,
+        err
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -2479,8 +3102,14 @@ fn main() -> i64 ens ret == 3 {
 #[test]
 fn test_m2b_gate_v5_ws_regressions() {
     let dir = temp_dir("m2b_gate_v5_ws");
-    write_file(&dir.join("Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
-    write_file(&dir.join("crates/dep/Word.toml"), "[package]\nname = \"dep\"\nkind = \"lib\"\n");
+    write_file(
+        &dir.join("Word.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    );
+    write_file(
+        &dir.join("crates/dep/Word.toml"),
+        "[package]\nname = \"dep\"\nkind = \"lib\"\n",
+    );
     write_file(
         &dir.join("crates/dep/src/lib.word"),
         r#"
@@ -2505,7 +3134,13 @@ inv hid >= 0
         "use dep::exported_after\nfn main() -> i64 ens ret == 1 { ret exported_after(); }\n",
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(0), ">> in impl header must not swallow subsequent exports: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(0),
+        ">> in impl header must not swallow subsequent exports: {}{}",
+        out,
+        err
+    );
 
     for (label, src) in [
         (
@@ -2612,10 +3247,22 @@ fn main() -> i64 {
 "#,
     );
     let (code, out, err) = wordc_in(&dir, &["ws", "verify", ".", "--format=agent", "--no-cache"]);
-    assert_eq!(code, Some(0), "private struct impl foreign iface + Copy order + [i64; dep::N] must verify: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(0),
+        "private struct impl foreign iface + Copy order + [i64; dep::N] must verify: {}{}",
+        out,
+        err
+    );
 
     let (rcode, rout, rerr) = wordc_in(&dir, &["ws", "run", ".", "--crate=app", "--no-cache"]);
-    assert_eq!(rcode, Some(0), "Copy + A generic eval order must match concrete natively: {}{}", rout, rerr);
+    assert_eq!(
+        rcode,
+        Some(0),
+        "Copy + A generic eval order must match concrete natively: {}{}",
+        rout,
+        rerr
+    );
 
     for (label, src) in [
         (
@@ -2742,17 +3389,38 @@ fn test_gate_v8_parallel_merge_impl_and_opaque_struct_regressions() {
             out_f.to_str().unwrap(),
         ],
     );
-    assert_eq!(code, Some(0), "clean impl+fn merge must succeed: {}{}", out, err);
+    assert_eq!(
+        code,
+        Some(0),
+        "clean impl+fn merge must succeed: {}{}",
+        out,
+        err
+    );
     let merged = fs::read_to_string(&out_f).unwrap();
-    assert!(merged.contains("self.x + 1") && merged.contains("ret 2;"), "got:\n{merged}");
+    assert!(
+        merged.contains("self.x + 1") && merged.contains("ret 2;"),
+        "got:\n{merged}"
+    );
 
     let obase = dir.join("obase.word");
     let oa = dir.join("oa.word");
     let ob = dir.join("ob.word");
     let om = dir.join("om.word");
-    fs::write(&obase, "opaque struct Box { x: i64 } inv x >= 0\nfn main() -> i64 { ret 0; }\n").unwrap();
-    fs::write(&oa, "opaque struct Box { x: i64 } inv x >= 7\nfn main() -> i64 { ret 0; }\n").unwrap();
-    fs::write(&ob, "opaque struct Box { x: i64 } inv x >= 9\nfn main() -> i64 { ret 0; }\n").unwrap();
+    fs::write(
+        &obase,
+        "opaque struct Box { x: i64 } inv x >= 0\nfn main() -> i64 { ret 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        &oa,
+        "opaque struct Box { x: i64 } inv x >= 7\nfn main() -> i64 { ret 0; }\n",
+    )
+    .unwrap();
+    fs::write(
+        &ob,
+        "opaque struct Box { x: i64 } inv x >= 9\nfn main() -> i64 { ret 0; }\n",
+    )
+    .unwrap();
     let (code2, out2, err2) = wordc_in(
         &dir,
         &[
@@ -2764,7 +3432,13 @@ fn test_gate_v8_parallel_merge_impl_and_opaque_struct_regressions() {
             om.to_str().unwrap(),
         ],
     );
-    assert_ne!(code2, Some(0), "conflicting opaque struct inv edits must fail closed: {}{}", out2, err2);
+    assert_ne!(
+        code2,
+        Some(0),
+        "conflicting opaque struct inv edits must fail closed: {}{}",
+        out2,
+        err2
+    );
     assert!(
         out2.contains("E_MERGE_CONFLICT") || err2.contains("E_MERGE_CONFLICT"),
         "expected E_MERGE_CONFLICT, got: {}{}",

@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use word_ast::ast::{
-    Expr, ExprKind, FnDecl, MatchArm, Program, Span, Stmt, StmtKind, Type,
-};
+use word_ast::ast::{Expr, ExprKind, FnDecl, MatchArm, Program, Span, Stmt, StmtKind, Type};
 use word_hir::const_eval::fold_named_arrays_in_type;
 use word_hir::{
     build_hir, eval_program_consts, DefId, HirCallTarget, HirExprKind, HirFn, HirNodeIndex,
@@ -41,8 +39,9 @@ fn corpus() -> Vec<(String, Program)> {
     for workspace in WORKSPACES {
         let dir = repo().join(workspace);
         let std_root = word_pkg::find_std_root(&dir, None);
-        let ws = word_pkg::ResolvedWorkspace::load_for_target(&dir, "linux-x64", std_root.as_deref())
-            .unwrap_or_else(|e| panic!("{workspace}: {e:?}"));
+        let ws =
+            word_pkg::ResolvedWorkspace::load_for_target(&dir, "linux-x64", std_root.as_deref())
+                .unwrap_or_else(|e| panic!("{workspace}: {e:?}"));
         for (name, rc) in &ws.crates {
             out.push((
                 format!("{workspace}:{name}:verify"),
@@ -235,11 +234,17 @@ fn anchoring(label: &str, program: &Program, hir: &HirProgram) -> Option<String>
             Ok(index) => {
                 for e in Ast::function(decl).exprs {
                     if index.expr(e).is_none() {
-                        problems.push(format!("  {} {}:{} unanchored", decl.name, e.span.line, e.span.col));
+                        problems.push(format!(
+                            "  {} {}:{} unanchored",
+                            decl.name, e.span.line, e.span.col
+                        ));
                     }
                 }
             }
-            Err(e) => problems.push(format!("  {} {}:{} {}", decl.name, e.span.line, e.span.col, e.code)),
+            Err(e) => problems.push(format!(
+                "  {} {}:{} {}",
+                decl.name, e.span.line, e.span.col, e.code
+            )),
         }
     }
     for (decl, d) in program.drops.iter().zip(&hir.drops) {
@@ -291,15 +296,16 @@ fn typing(
     checked: &mut [usize; 2],
 ) -> Option<String> {
     let mut mismatches = Vec::new();
-    let report = |mismatches: &mut Vec<String>, f: &str, span: Span, what: &str, got: &Type, want: &Type| {
-        mismatches.push(format!(
-            "  {f} {}:{} {what}: hir `{}` expected `{}`",
-            span.line,
-            span.col,
-            got.display(),
-            want.display()
-        ));
-    };
+    let report =
+        |mismatches: &mut Vec<String>, f: &str, span: Span, what: &str, got: &Type, want: &Type| {
+            mismatches.push(format!(
+                "  {f} {}:{} {what}: hir `{}` expected `{}`",
+                span.line,
+                span.col,
+                got.display(),
+                want.display()
+            ));
+        };
     let returns: HashMap<DefId, (&FnDecl, &HirFn)> = program
         .functions
         .iter()
@@ -335,7 +341,14 @@ fn typing(
                         spelled(&got) == spelled(&want)
                     };
                     if !agrees {
-                        report(&mut mismatches, &decl.name, e.span, &e.to_source(), &got, &want);
+                        report(
+                            &mut mismatches,
+                            &decl.name,
+                            e.span,
+                            &e.to_source(),
+                            &got,
+                            &want,
+                        );
                     }
                 }
                 (
@@ -355,7 +368,14 @@ fn typing(
                     let want =
                         fold_named_arrays_in_type(&callee.ret_ty, &callee.crate_name, &hir.consts);
                     if spelled(&got) != spelled(&want) {
-                        report(&mut mismatches, &decl.name, e.span, &e.to_source(), &got, &want);
+                        report(
+                            &mut mismatches,
+                            &decl.name,
+                            e.span,
+                            &e.to_source(),
+                            &got,
+                            &want,
+                        );
                     }
                 }
                 _ => {}
@@ -386,7 +406,10 @@ fn typing(
 }
 
 fn declared_types(hir: &HirProgram) -> Vec<&HirTy> {
-    let fields = hir.structs.iter().flat_map(|s| s.fields.iter().map(|f| &f.1));
+    let fields = hir
+        .structs
+        .iter()
+        .flat_map(|s| s.fields.iter().map(|f| &f.1));
     let payloads = hir
         .enums
         .iter()

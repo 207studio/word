@@ -1,6 +1,6 @@
 use crate::hir_view::summary_key;
-use crate::StructDecls;
 use crate::shapes::{ShapeSource, Shapes, SLICE_PATH_LIMIT};
+use crate::StructDecls;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 
@@ -49,7 +49,10 @@ pub(crate) fn collect_embedded_array_aliases(
                             out.insert(root.to_string());
                         }
                     }
-                } else if matches!(callee.as_str(), "slice.sub" | "slice.subslice" | "slice.get") {
+                } else if matches!(
+                    callee.as_str(),
+                    "slice.sub" | "slice.subslice" | "slice.get"
+                ) {
                     if let Some(a0) = args.first() {
                         stack.push(a0);
                     }
@@ -70,17 +73,31 @@ pub(crate) fn collect_embedded_array_aliases(
             | ExprKind::FieldAccess(x, _)
             | ExprKind::Index(x, _)
             | ExprKind::Try(x) => stack.push(x),
-            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
-            ExprKind::IfExpr { then_body, else_body, .. } => {
+            ExprKind::EnumVariant {
+                payload: Some(p), ..
+            } => stack.push(p),
+            ExprKind::IfExpr {
+                then_body,
+                else_body,
+                ..
+            } => {
                 for body in [then_body, else_body] {
-                    if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = body.last() {
+                    if let Some(Stmt {
+                        kind: StmtKind::Expr(ve),
+                        ..
+                    }) = body.last()
+                    {
                         stack.push(ve);
                     }
                 }
             }
             ExprKind::MatchExpr { arms, .. } => {
                 for a in arms {
-                    if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = a.body.last() {
+                    if let Some(Stmt {
+                        kind: StmtKind::Expr(ve),
+                        ..
+                    }) = a.body.last()
+                    {
                         stack.push(ve);
                     }
                 }
@@ -96,18 +113,21 @@ pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
         || (b.len() < a.len() && a.as_bytes().get(b.len()) == Some(&b'.') && a.starts_with(b))
 }
 
-fn ty_may_contain_slice(
-    ty: &Type,
-    structs: &StructDecls,
-    _visiting: &mut Vec<String>,
-) -> bool {
+fn ty_may_contain_slice(ty: &Type, structs: &StructDecls, _visiting: &mut Vec<String>) -> bool {
     match ty {
         Type::Slice(_) | Type::Enum(_) | Type::TypeParam(_) => true,
         Type::Array(e, _) | Type::NamedArray(e, _) => ty_may_contain_slice(e, structs, _visiting),
         Type::Struct(sub) => {
-            let fields = |n: &str, _: &[Type]| structs.get(n).map(|fs| fs.iter().map(|(_, t, _)| t.clone()).collect());
+            let fields = |n: &str, _: &[Type]| {
+                structs
+                    .get(n)
+                    .map(|fs| fs.iter().map(|(_, t, _)| t.clone()).collect())
+            };
             let invariants = |_: &str| false;
-            let source = ShapeSource { fields: &fields, invariants: &invariants };
+            let source = ShapeSource {
+                fields: &fields,
+                invariants: &invariants,
+            };
             Shapes::default().of(sub, &[], &source).slice_paths > 0
         }
         _ => false,
@@ -121,11 +141,25 @@ pub(crate) fn collect_all_struct_slice_fields(
     out: &mut BTreeSet<String>,
     shapes: &Shapes,
 ) {
-    let fields = |n: &str, _: &[Type]| structs.get(n).map(|fs| fs.iter().map(|(_, t, _)| t.clone()).collect());
+    let fields = |n: &str, _: &[Type]| {
+        structs
+            .get(n)
+            .map(|fs| fs.iter().map(|(_, t, _)| t.clone()).collect())
+    };
     let invariants = |_: &str| false;
-    let source = ShapeSource { fields: &fields, invariants: &invariants };
+    let source = ShapeSource {
+        fields: &fields,
+        invariants: &invariants,
+    };
     let mut visiting = Vec::new();
-    collect_all_struct_slice_fields_inner(sname, prefix, structs, out, &mut visiting, (shapes, &source));
+    collect_all_struct_slice_fields_inner(
+        sname,
+        prefix,
+        structs,
+        out,
+        &mut visiting,
+        (shapes, &source),
+    );
 }
 
 fn collect_all_struct_slice_fields_inner(
@@ -167,11 +201,15 @@ fn collect_all_struct_slice_fields_inner(
                     }
                 }
                 Type::Struct(sub) => {
-                    collect_all_struct_slice_fields_inner(sub, &rel, structs, out, visiting, shapes);
+                    collect_all_struct_slice_fields_inner(
+                        sub, &rel, structs, out, visiting, shapes,
+                    );
                 }
                 Type::Generic { name: sub, .. } => {
                     if structs.contains_key(sub) {
-                        collect_all_struct_slice_fields_inner(sub, &rel, structs, out, visiting, shapes);
+                        collect_all_struct_slice_fields_inner(
+                            sub, &rel, structs, out, visiting, shapes,
+                        );
                     } else {
                         out.insert(rel);
                     }
@@ -205,7 +243,13 @@ pub(crate) fn enum_may_contain_slice(
                     }
                     Type::Struct(sname) => {
                         let mut sf = BTreeSet::new();
-                        collect_all_struct_slice_fields(sname, "", structs, &mut sf, &Shapes::default());
+                        collect_all_struct_slice_fields(
+                            sname,
+                            "",
+                            structs,
+                            &mut sf,
+                            &Shapes::default(),
+                        );
                         if !sf.is_empty() {
                             return true;
                         }
@@ -222,13 +266,22 @@ pub(crate) fn enum_may_contain_slice(
                             }
                         } else if structs.contains_key(sub) {
                             let mut sf = BTreeSet::new();
-                            collect_all_struct_slice_fields(sub, "", structs, &mut sf, &Shapes::default());
+                            collect_all_struct_slice_fields(
+                                sub,
+                                "",
+                                structs,
+                                &mut sf,
+                                &Shapes::default(),
+                            );
                             if !sf.is_empty() {
                                 return true;
                             }
                         }
                         let mut v = Vec::new();
-                        if args.iter().any(|a| ty_may_contain_slice(a, structs, &mut v)) {
+                        if args
+                            .iter()
+                            .any(|a| ty_may_contain_slice(a, structs, &mut v))
+                        {
                             return true;
                         }
                     }
@@ -276,7 +329,11 @@ pub(crate) fn expr_loop_uaf_origins(
         }
         ExprKind::Call { callee, args, .. } => match callee.as_str() {
             "slice.from_buf" => {
-                if let Some(Expr { kind: ExprKind::Var(b), .. }) = args.first() {
+                if let Some(Expr {
+                    kind: ExprKind::Var(b),
+                    ..
+                }) = args.first()
+                {
                     let mut orig = BTreeSet::new();
                     orig.insert(b.clone());
                     let t = freed_in_loop.contains(b);
@@ -292,9 +349,9 @@ pub(crate) fn expr_loop_uaf_origins(
             }
             _ => (BTreeSet::new(), false),
         },
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
-            expr_loop_uaf_origins(p, freed_in_loop, origins, tainted)
-        }
+        ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } => expr_loop_uaf_origins(p, freed_in_loop, origins, tainted),
         ExprKind::ArrayLit(xs) => {
             let mut orig = BTreeSet::new();
             let mut t = false;
@@ -339,7 +396,11 @@ pub(crate) fn scan_stmts_loop_uaf_escape(
                     tainted.insert(name.clone());
                 }
             }
-            StmtKind::FieldAssign { target, fields, value } => {
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
                 let full = if fields.is_empty() {
                     target.clone()
                 } else {
@@ -353,20 +414,33 @@ pub(crate) fn scan_stmts_loop_uaf_escape(
                     tainted.insert(full);
                 }
             }
-            StmtKind::LetMatch { name, scrutinee, arms, .. } => {
+            StmtKind::LetMatch {
+                name,
+                scrutinee,
+                arms,
+                ..
+            } => {
                 let (so, st_t) = expr_loop_uaf_origins(scrutinee, freed_in_loop, origins, tainted);
                 for a in arms {
                     if let Some(ref bname) = a.binding {
                         if !so.is_empty() {
-                            origins.entry(bname.clone()).or_default().extend(so.iter().cloned());
+                            origins
+                                .entry(bname.clone())
+                                .or_default()
+                                .extend(so.iter().cloned());
                         }
                         if st_t {
                             tainted.insert(bname.clone());
                         }
                     }
                     scan_stmts_loop_uaf_escape(&a.body, freed_in_loop, origins, tainted);
-                    if let Some(Stmt { kind: StmtKind::Expr(val_e), .. }) = a.body.last() {
-                        let (vo, vt) = expr_loop_uaf_origins(val_e, freed_in_loop, origins, tainted);
+                    if let Some(Stmt {
+                        kind: StmtKind::Expr(val_e),
+                        ..
+                    }) = a.body.last()
+                    {
+                        let (vo, vt) =
+                            expr_loop_uaf_origins(val_e, freed_in_loop, origins, tainted);
                         if !vo.is_empty() {
                             origins.entry(name.clone()).or_default().extend(vo);
                         }
@@ -376,7 +450,11 @@ pub(crate) fn scan_stmts_loop_uaf_escape(
                     }
                 }
             }
-            StmtKind::If { then_body, else_body, .. } => {
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
                 scan_stmts_loop_uaf_escape(then_body, freed_in_loop, origins, tainted);
                 scan_stmts_loop_uaf_escape(else_body, freed_in_loop, origins, tainted);
             }
@@ -385,7 +463,10 @@ pub(crate) fn scan_stmts_loop_uaf_escape(
                 for a in arms {
                     if let Some(ref bname) = a.binding {
                         if !so.is_empty() {
-                            origins.entry(bname.clone()).or_default().extend(so.iter().cloned());
+                            origins
+                                .entry(bname.clone())
+                                .or_default()
+                                .extend(so.iter().cloned());
                         }
                         if st_t {
                             tainted.insert(bname.clone());
@@ -433,9 +514,11 @@ impl<'a> RoSummaryCtx<'a> {
                     Type::Struct(n) | Type::Generic { name: n, .. } => n.as_str(),
                     _ => return None,
                 };
-                self.structs
-                    .get(sn)
-                    .and_then(|fs| fs.iter().find(|(k, _, _)| k == field).map(|(_, t, _)| t.clone()))
+                self.structs.get(sn).and_then(|fs| {
+                    fs.iter()
+                        .find(|(k, _, _)| k == field)
+                        .map(|(_, t, _)| t.clone())
+                })
             }
             ExprKind::Index(b, _) => match self.infer_ty(b)? {
                 Type::Slice(el) | Type::Array(el, _) | Type::NamedArray(el, _) => Some(*el),
@@ -450,7 +533,9 @@ impl<'a> RoSummaryCtx<'a> {
                     _ => None,
                 },
                 "slice.from_array" => match self.infer_ty(args.first()?)? {
-                    Type::Array(el, _) | Type::NamedArray(el, _) | Type::Slice(el) => Some(Type::Slice(el)),
+                    Type::Array(el, _) | Type::NamedArray(el, _) | Type::Slice(el) => {
+                        Some(Type::Slice(el))
+                    }
                     _ => None,
                 },
                 "slice.sub" | "slice.subslice" => self.infer_ty(args.first()?),
@@ -482,7 +567,9 @@ impl<'a> RoSummaryCtx<'a> {
                 if callee == "slice.set" && args.len() == 3 {
                     if !self.expr_is_scalar(&args[2])
                         && (self.expr_is_ro_slice(&args[2], ro_vars, ro_struct_fields)
-                            || !self.expr_ro_struct_fields(&args[2], ro_vars, ro_struct_fields).is_empty())
+                            || !self
+                                .expr_ro_struct_fields(&args[2], ro_vars, ro_struct_fields)
+                                .is_empty())
                     {
                         if let Some(root) = place_root_var(&args[0]) {
                             ro_vars.insert(root.to_string());
@@ -492,14 +579,21 @@ impl<'a> RoSummaryCtx<'a> {
                     if let Some(csum) = self.hir_summaries.by_key.get(&ckey) {
                         for (&pidx, pw) in &csum.param_ro_writes {
                             if let Some(arg) = args.get(pidx) {
-                                if let (Some(root), Some(full)) = (field_root(arg), field_path(arg)) {
-                                    let prefix = full.strip_prefix(&format!("{}.", root)).unwrap_or("");
+                                if let (Some(root), Some(full)) = (field_root(arg), field_path(arg))
+                                {
+                                    let prefix =
+                                        full.strip_prefix(&format!("{}.", root)).unwrap_or("");
                                     match pw {
                                         word_hir::RoWrite::Whole => {
                                             if prefix.is_empty() {
                                                 ro_vars.insert(root.to_string());
                                             } else {
-                                                push_loop_field(ro_vars, ro_struct_fields, root, prefix.to_string());
+                                                push_loop_field(
+                                                    ro_vars,
+                                                    ro_struct_fields,
+                                                    root,
+                                                    prefix.to_string(),
+                                                );
                                             }
                                         }
                                         word_hir::RoWrite::StructFields(rels) => {
@@ -549,7 +643,9 @@ impl<'a> RoSummaryCtx<'a> {
                     self.scan_expr_call_ro_writes(v, ro_vars, ro_struct_fields);
                 }
             }
-            ExprKind::EnumVariant { payload: Some(p), .. } => {
+            ExprKind::EnumVariant {
+                payload: Some(p), ..
+            } => {
                 self.scan_expr_call_ro_writes(p, ro_vars, ro_struct_fields);
             }
             _ => {}
@@ -568,19 +664,27 @@ impl<'a> RoSummaryCtx<'a> {
         match &e.kind {
             ExprKind::Str(_) => true,
             ExprKind::Var(v) => ro_vars.contains(v),
-            ExprKind::EnumVariant { payload: Some(p), .. } => {
+            ExprKind::EnumVariant {
+                payload: Some(p), ..
+            } => {
                 self.expr_is_ro_slice(p, ro_vars, ro_struct_fields)
-                    || !self.expr_ro_struct_fields(p, ro_vars, ro_struct_fields).is_empty()
+                    || !self
+                        .expr_ro_struct_fields(p, ro_vars, ro_struct_fields)
+                        .is_empty()
             }
             ExprKind::ArrayLit(xs) => xs.iter().any(|x| {
                 self.expr_is_ro_slice(x, ro_vars, ro_struct_fields)
-                    || !self.expr_ro_struct_fields(x, ro_vars, ro_struct_fields).is_empty()
+                    || !self
+                        .expr_ro_struct_fields(x, ro_vars, ro_struct_fields)
+                        .is_empty()
             }),
             ExprKind::ArrayRepeat(x, _)
             | ExprKind::ArrayRepeatConst(x, _)
             | ExprKind::Index(x, _) => {
                 self.expr_is_ro_slice(x, ro_vars, ro_struct_fields)
-                    || !self.expr_ro_struct_fields(x, ro_vars, ro_struct_fields).is_empty()
+                    || !self
+                        .expr_ro_struct_fields(x, ro_vars, ro_struct_fields)
+                        .is_empty()
             }
             ExprKind::FieldAccess(base, field) => {
                 if let Some(root) = field_root(e) {
@@ -612,7 +716,9 @@ impl<'a> RoSummaryCtx<'a> {
                     .first()
                     .map(|a| {
                         self.expr_is_ro_slice(a, ro_vars, ro_struct_fields)
-                            || !self.expr_ro_struct_fields(a, ro_vars, ro_struct_fields).is_empty()
+                            || !self
+                                .expr_ro_struct_fields(a, ro_vars, ro_struct_fields)
+                                .is_empty()
                     })
                     .unwrap_or(false),
                 _ => {
@@ -625,7 +731,9 @@ impl<'a> RoSummaryCtx<'a> {
                     }
                     args.iter().any(|a| {
                         self.expr_is_ro_slice(a, ro_vars, ro_struct_fields)
-                            || !self.expr_ro_struct_fields(a, ro_vars, ro_struct_fields).is_empty()
+                            || !self
+                                .expr_ro_struct_fields(a, ro_vars, ro_struct_fields)
+                                .is_empty()
                     })
                 }
             },
@@ -641,12 +749,20 @@ impl<'a> RoSummaryCtx<'a> {
     ) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         match &e.kind {
-            ExprKind::StructLit { name: sname, fields, .. } => {
+            ExprKind::StructLit {
+                name: sname,
+                fields,
+                ..
+            } => {
                 let provided_map: HashMap<&str, &Expr> =
                     fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
                 if let Some(decl_fields) = self.structs.get(sname) {
                     for (fname, fty, def_opt) in decl_fields {
-                        if let Some(init_e) = provided_map.get(fname.as_str()).copied().or(def_opt.as_ref()) {
+                        if let Some(init_e) = provided_map
+                            .get(fname.as_str())
+                            .copied()
+                            .or(def_opt.as_ref())
+                        {
                             match fty {
                                 Type::Slice(_)
                                 | Type::Enum(_)
@@ -654,22 +770,40 @@ impl<'a> RoSummaryCtx<'a> {
                                 | Type::NamedArray(_, _)
                                 | Type::TypeParam(_) => {
                                     if self.expr_is_ro_slice(init_e, ro_vars, ro_struct_fields)
-                                        || !self.expr_ro_struct_fields(init_e, ro_vars, ro_struct_fields).is_empty()
+                                        || !self
+                                            .expr_ro_struct_fields(
+                                                init_e,
+                                                ro_vars,
+                                                ro_struct_fields,
+                                            )
+                                            .is_empty()
                                     {
                                         out.insert(fname.clone());
                                     }
                                 }
                                 Type::Struct(_) => {
-                                    for sub in self.expr_ro_struct_fields(init_e, ro_vars, ro_struct_fields) {
+                                    for sub in self.expr_ro_struct_fields(
+                                        init_e,
+                                        ro_vars,
+                                        ro_struct_fields,
+                                    ) {
                                         out.insert(format!("{}.{}", fname, sub));
                                     }
                                 }
                                 Type::Generic { name: sub, .. } => {
                                     if self.structs.contains_key(sub) {
-                                        for sub_f in self.expr_ro_struct_fields(init_e, ro_vars, ro_struct_fields) {
+                                        for sub_f in self.expr_ro_struct_fields(
+                                            init_e,
+                                            ro_vars,
+                                            ro_struct_fields,
+                                        ) {
                                             out.insert(format!("{}.{}", fname, sub_f));
                                         }
-                                    } else if self.expr_is_ro_slice(init_e, ro_vars, ro_struct_fields) {
+                                    } else if self.expr_is_ro_slice(
+                                        init_e,
+                                        ro_vars,
+                                        ro_struct_fields,
+                                    ) {
                                         out.insert(fname.clone());
                                     }
                                 }
@@ -730,9 +864,16 @@ impl<'a> RoSummaryCtx<'a> {
     ) {
         for s in stmts {
             match &s.kind {
-                StmtKind::Let { name, ownership, value, .. } => {
+                StmtKind::Let {
+                    name,
+                    ownership,
+                    value,
+                    ..
+                } => {
                     self.scan_expr_call_ro_writes(value, ro_vars, ro_struct_fields);
-                    if *ownership == Ownership::View || self.expr_is_ro_slice(value, ro_vars, ro_struct_fields) {
+                    if *ownership == Ownership::View
+                        || self.expr_is_ro_slice(value, ro_vars, ro_struct_fields)
+                    {
                         ro_vars.insert(name.clone());
                     }
                     let rf = self.expr_ro_struct_fields(value, ro_vars, ro_struct_fields);
@@ -740,7 +881,13 @@ impl<'a> RoSummaryCtx<'a> {
                         push_loop_field(ro_vars, ro_struct_fields, name, p);
                     }
                 }
-                StmtKind::LetMatch { name, ownership, scrutinee, arms, .. } => {
+                StmtKind::LetMatch {
+                    name,
+                    ownership,
+                    scrutinee,
+                    arms,
+                    ..
+                } => {
                     self.scan_expr_call_ro_writes(scrutinee, ro_vars, ro_struct_fields);
                     if *ownership == Ownership::View {
                         ro_vars.insert(name.clone());
@@ -751,7 +898,10 @@ impl<'a> RoSummaryCtx<'a> {
                             if let Some(ref bname) = a.binding {
                                 ro_vars.insert(bname.clone());
                                 if let Some(Expr {
-                                    kind: ExprKind::EnumVariant { enum_name, variant, .. },
+                                    kind:
+                                        ExprKind::EnumVariant {
+                                            enum_name, variant, ..
+                                        },
                                     ..
                                 }) = &a.pattern
                                 {
@@ -762,7 +912,13 @@ impl<'a> RoSummaryCtx<'a> {
                                         .and_then(|v| v.payload.as_ref())
                                     {
                                         let mut sf = BTreeSet::new();
-                                        collect_all_struct_slice_fields(sname, "", self.structs, &mut sf, &Shapes::default());
+                                        collect_all_struct_slice_fields(
+                                            sname,
+                                            "",
+                                            self.structs,
+                                            &mut sf,
+                                            &Shapes::default(),
+                                        );
                                         for p in sf {
                                             push_loop_field(ro_vars, ro_struct_fields, bname, p);
                                         }
@@ -770,8 +926,20 @@ impl<'a> RoSummaryCtx<'a> {
                                 }
                             }
                         }
-                        self.scan_stmts(&a.body, ret_ty, ro_vars, ro_struct_fields, ret_ro_slice, ret_ro_fields, ret_ro_enum);
-                        if let Some(Stmt { kind: StmtKind::Expr(val_e), .. }) = a.body.last() {
+                        self.scan_stmts(
+                            &a.body,
+                            ret_ty,
+                            ro_vars,
+                            ro_struct_fields,
+                            ret_ro_slice,
+                            ret_ro_fields,
+                            ret_ro_enum,
+                        );
+                        if let Some(Stmt {
+                            kind: StmtKind::Expr(val_e),
+                            ..
+                        }) = a.body.last()
+                        {
                             if self.expr_is_ro_slice(val_e, ro_vars, ro_struct_fields) {
                                 ro_vars.insert(name.clone());
                             }
@@ -792,7 +960,11 @@ impl<'a> RoSummaryCtx<'a> {
                         push_loop_field(ro_vars, ro_struct_fields, name, p);
                     }
                 }
-                StmtKind::FieldAssign { target, fields, value } => {
+                StmtKind::FieldAssign {
+                    target,
+                    fields,
+                    value,
+                } => {
                     self.scan_expr_call_ro_writes(value, ro_vars, ro_struct_fields);
                     let rel = fields.join(".");
                     if self.expr_is_ro_slice(value, ro_vars, ro_struct_fields) {
@@ -800,11 +972,19 @@ impl<'a> RoSummaryCtx<'a> {
                     }
                     let rf = self.expr_ro_struct_fields(value, ro_vars, ro_struct_fields);
                     for sub in rf {
-                        let path = if rel.is_empty() { sub } else { format!("{}.{}", rel, sub) };
+                        let path = if rel.is_empty() {
+                            sub
+                        } else {
+                            format!("{}.{}", rel, sub)
+                        };
                         push_loop_field(ro_vars, ro_struct_fields, target, path);
                     }
                 }
-                StmtKind::IndexAssign { array, index, value } => {
+                StmtKind::IndexAssign {
+                    array,
+                    index,
+                    value,
+                } => {
                     self.scan_expr_call_ro_writes(index, ro_vars, ro_struct_fields);
                     self.scan_expr_call_ro_writes(value, ro_vars, ro_struct_fields);
                     let arr_scalar = self.var_types.get(array).is_some_and(|t| match t {
@@ -817,15 +997,37 @@ impl<'a> RoSummaryCtx<'a> {
                     });
                     if !arr_scalar
                         && (self.expr_is_ro_slice(value, ro_vars, ro_struct_fields)
-                            || !self.expr_ro_struct_fields(value, ro_vars, ro_struct_fields).is_empty())
+                            || !self
+                                .expr_ro_struct_fields(value, ro_vars, ro_struct_fields)
+                                .is_empty())
                     {
                         ro_vars.insert(array.clone());
                     }
                 }
-                StmtKind::If { cond, then_body, else_body } => {
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
                     self.scan_expr_call_ro_writes(cond, ro_vars, ro_struct_fields);
-                    self.scan_stmts(then_body, ret_ty, ro_vars, ro_struct_fields, ret_ro_slice, ret_ro_fields, ret_ro_enum);
-                    self.scan_stmts(else_body, ret_ty, ro_vars, ro_struct_fields, ret_ro_slice, ret_ro_fields, ret_ro_enum);
+                    self.scan_stmts(
+                        then_body,
+                        ret_ty,
+                        ro_vars,
+                        ro_struct_fields,
+                        ret_ro_slice,
+                        ret_ro_fields,
+                        ret_ro_enum,
+                    );
+                    self.scan_stmts(
+                        else_body,
+                        ret_ty,
+                        ro_vars,
+                        ro_struct_fields,
+                        ret_ro_slice,
+                        ret_ro_fields,
+                        ret_ro_enum,
+                    );
                 }
                 StmtKind::Match { scrutinee, arms } => {
                     self.scan_expr_call_ro_writes(scrutinee, ro_vars, ro_struct_fields);
@@ -835,7 +1037,10 @@ impl<'a> RoSummaryCtx<'a> {
                             if let Some(ref bname) = a.binding {
                                 ro_vars.insert(bname.clone());
                                 if let Some(Expr {
-                                    kind: ExprKind::EnumVariant { enum_name, variant, .. },
+                                    kind:
+                                        ExprKind::EnumVariant {
+                                            enum_name, variant, ..
+                                        },
                                     ..
                                 }) = &a.pattern
                                 {
@@ -846,7 +1051,13 @@ impl<'a> RoSummaryCtx<'a> {
                                         .and_then(|v| v.payload.as_ref())
                                     {
                                         let mut sf = BTreeSet::new();
-                                        collect_all_struct_slice_fields(sname, "", self.structs, &mut sf, &Shapes::default());
+                                        collect_all_struct_slice_fields(
+                                            sname,
+                                            "",
+                                            self.structs,
+                                            &mut sf,
+                                            &Shapes::default(),
+                                        );
                                         for p in sf {
                                             push_loop_field(ro_vars, ro_struct_fields, bname, p);
                                         }
@@ -854,17 +1065,35 @@ impl<'a> RoSummaryCtx<'a> {
                                 }
                             }
                         }
-                        self.scan_stmts(&a.body, ret_ty, ro_vars, ro_struct_fields, ret_ro_slice, ret_ro_fields, ret_ro_enum);
+                        self.scan_stmts(
+                            &a.body,
+                            ret_ty,
+                            ro_vars,
+                            ro_struct_fields,
+                            ret_ro_slice,
+                            ret_ro_fields,
+                            ret_ro_enum,
+                        );
                     }
                 }
                 StmtKind::While { cond, body, .. } => {
                     self.scan_expr_call_ro_writes(cond, ro_vars, ro_struct_fields);
-                    self.scan_stmts(body, ret_ty, ro_vars, ro_struct_fields, ret_ro_slice, ret_ro_fields, ret_ro_enum);
+                    self.scan_stmts(
+                        body,
+                        ret_ty,
+                        ro_vars,
+                        ro_struct_fields,
+                        ret_ro_slice,
+                        ret_ro_fields,
+                        ret_ro_enum,
+                    );
                 }
                 StmtKind::Return(expr) => {
                     self.scan_expr_call_ro_writes(expr, ro_vars, ro_struct_fields);
-                    if matches!(ret_ty, Type::Slice(_) | Type::Array(_, _) | Type::NamedArray(_, _))
-                        && self.expr_is_ro_slice(expr, ro_vars, ro_struct_fields)
+                    if matches!(
+                        ret_ty,
+                        Type::Slice(_) | Type::Array(_, _) | Type::NamedArray(_, _)
+                    ) && self.expr_is_ro_slice(expr, ro_vars, ro_struct_fields)
                     {
                         *ret_ro_slice = true;
                     }
@@ -874,8 +1103,15 @@ impl<'a> RoSummaryCtx<'a> {
                         let rf = self.expr_ro_struct_fields(expr, ro_vars, ro_struct_fields);
                         ret_ro_fields.extend(rf);
                         if self.expr_is_ro_slice(expr, ro_vars, ro_struct_fields) {
-                            if let Type::Struct(sname) | Type::Generic { name: sname, .. } = ret_ty {
-                                collect_all_struct_slice_fields(sname, "", self.structs, ret_ro_fields, &Shapes::default());
+                            if let Type::Struct(sname) | Type::Generic { name: sname, .. } = ret_ty
+                            {
+                                collect_all_struct_slice_fields(
+                                    sname,
+                                    "",
+                                    self.structs,
+                                    ret_ro_fields,
+                                    &Shapes::default(),
+                                );
                             }
                         }
                     }
@@ -935,7 +1171,9 @@ fn expr_is_loop_stack(
             expr_is_loop_stack(x, stack_vars, stack_fields)
                 || !expr_loop_stack_fields(x, stack_vars, stack_fields).is_empty()
         }),
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
+        ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } => {
             expr_is_loop_stack(p, stack_vars, stack_fields)
                 || !expr_loop_stack_fields(p, stack_vars, stack_fields).is_empty()
         }
@@ -1050,7 +1288,9 @@ fn scan_expr_loop_stack_calls(
                 scan_expr_loop_stack_calls(v, stack_vars, stack_fields);
             }
         }
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
+        ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } => {
             scan_expr_loop_stack_calls(p, stack_vars, stack_fields);
         }
         _ => {}
@@ -1073,18 +1313,30 @@ pub(crate) fn scan_stmts_loop_stack_taint(
                     push_loop_field(stack_vars, stack_fields, name, p);
                 }
             }
-            StmtKind::FieldAssign { target, fields, value } => {
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
                 scan_expr_loop_stack_calls(value, stack_vars, stack_fields);
                 let rel = fields.join(".");
                 if expr_is_loop_stack(value, stack_vars, stack_fields) {
                     push_loop_field(stack_vars, stack_fields, target, rel.clone());
                 }
                 for sub in expr_loop_stack_fields(value, stack_vars, stack_fields) {
-                    let p = if rel.is_empty() { sub } else { format!("{}.{}", rel, sub) };
+                    let p = if rel.is_empty() {
+                        sub
+                    } else {
+                        format!("{}.{}", rel, sub)
+                    };
                     push_loop_field(stack_vars, stack_fields, target, p);
                 }
             }
-            StmtKind::IndexAssign { array, index, value } => {
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
                 scan_expr_loop_stack_calls(index, stack_vars, stack_fields);
                 scan_expr_loop_stack_calls(value, stack_vars, stack_fields);
                 if expr_is_loop_stack(value, stack_vars, stack_fields)
@@ -1093,7 +1345,11 @@ pub(crate) fn scan_stmts_loop_stack_taint(
                     stack_vars.insert(array.clone());
                 }
             }
-            StmtKind::If { cond, then_body, else_body } => {
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 scan_expr_loop_stack_calls(cond, stack_vars, stack_fields);
                 scan_stmts_loop_stack_taint(then_body, stack_vars, stack_fields);
                 scan_stmts_loop_stack_taint(else_body, stack_vars, stack_fields);
@@ -1114,7 +1370,12 @@ pub(crate) fn scan_stmts_loop_stack_taint(
                     scan_stmts_loop_stack_taint(&a.body, stack_vars, stack_fields);
                 }
             }
-            StmtKind::LetMatch { name, scrutinee, arms, .. } => {
+            StmtKind::LetMatch {
+                name,
+                scrutinee,
+                arms,
+                ..
+            } => {
                 scan_expr_loop_stack_calls(scrutinee, stack_vars, stack_fields);
                 let scr_s = expr_is_loop_stack(scrutinee, stack_vars, stack_fields);
                 for a in arms {
@@ -1124,7 +1385,11 @@ pub(crate) fn scan_stmts_loop_stack_taint(
                         }
                     }
                     scan_stmts_loop_stack_taint(&a.body, stack_vars, stack_fields);
-                    if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = a.body.last() {
+                    if let Some(Stmt {
+                        kind: StmtKind::Expr(ve),
+                        ..
+                    }) = a.body.last()
+                    {
                         if expr_is_loop_stack(ve, stack_vars, stack_fields) {
                             stack_vars.insert(name.clone());
                         }
@@ -1167,7 +1432,11 @@ pub(crate) fn stmts_contain_break(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match &s.kind {
             StmtKind::Break => return true,
-            StmtKind::If { then_body, else_body, .. } => {
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
                 if stmts_contain_break(then_body) || stmts_contain_break(else_body) {
                     return true;
                 }

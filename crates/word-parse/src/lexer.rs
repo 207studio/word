@@ -390,7 +390,10 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
                 b
             };
             if i >= bytes.len() || bytes[i] as char != '\'' {
-                return Err(format!("line {}:{}: expected closing `'` in char literal", line, col));
+                return Err(format!(
+                    "line {}:{}: expected closing `'` in char literal",
+                    line, col
+                ));
             }
             i += 1;
             col += 1;
@@ -402,7 +405,10 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
         }
 
         if ch.is_ascii_digit() {
-            if ch == '0' && i + 1 < bytes.len() && (bytes[i + 1] as char == 'x' || bytes[i + 1] as char == 'X') {
+            if ch == '0'
+                && i + 1 < bytes.len()
+                && (bytes[i + 1] as char == 'x' || bytes[i + 1] as char == 'X')
+            {
                 i += 2;
                 col += 2;
                 let start = i;
@@ -433,7 +439,13 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
             let start = i;
             i = skip_digits(bytes, i);
             let mut is_float = false;
-            if !matches!(tokens.last(), Some(Token { kind: TokenKind::Dot, .. })) {
+            if !matches!(
+                tokens.last(),
+                Some(Token {
+                    kind: TokenKind::Dot,
+                    ..
+                })
+            ) {
                 if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
                     i = skip_digits(bytes, i + 1);
                     is_float = true;
@@ -610,7 +622,12 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
             '<' => TokenKind::Lt,
             '>' => TokenKind::Gt,
             '?' => TokenKind::Question,
-            _ => return Err(format!("line {}:{}: unexpected character '{}'", line, col, ch)),
+            _ => {
+                return Err(format!(
+                    "line {}:{}: unexpected character '{}'",
+                    line, col, ch
+                ))
+            }
         };
         tokens.push(Token { kind: one, span });
         i += 1;

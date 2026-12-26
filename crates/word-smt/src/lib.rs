@@ -38,7 +38,10 @@ impl LinExpr {
     pub fn var(name: impl Into<String>) -> Self {
         let mut coeffs = BTreeMap::new();
         coeffs.insert(name.into(), 1);
-        Self { coeffs, constant: 0 }
+        Self {
+            coeffs,
+            constant: 0,
+        }
     }
 
     pub fn checked_add(&self, other: &Self) -> Option<Self> {
@@ -147,7 +150,10 @@ impl LinIneq {
         }
         let c = checked_div_ceil(self.expr.constant, g)?;
         Some(Self {
-            expr: LinExpr { coeffs, constant: c },
+            expr: LinExpr {
+                coeffs,
+                constant: c,
+            },
         })
     }
 
@@ -225,8 +231,10 @@ impl Formula {
 
     pub fn ne(a: LinExpr, b: LinExpr) -> Self {
         match (
-            a.checked_sub(&b).and_then(|d| d.checked_add(&LinExpr::constant(1))),
-            b.checked_sub(&a).and_then(|d| d.checked_add(&LinExpr::constant(1))),
+            a.checked_sub(&b)
+                .and_then(|d| d.checked_add(&LinExpr::constant(1))),
+            b.checked_sub(&a)
+                .and_then(|d| d.checked_add(&LinExpr::constant(1))),
         ) {
             (Some(lt), Some(gt)) => Formula::Or(vec![Formula::Le(lt), Formula::Le(gt)]),
             _ => Formula::Unknown("i128 overflow in inequality formula".to_string()),
@@ -234,7 +242,10 @@ impl Formula {
     }
 
     pub fn lt(a: LinExpr, b: LinExpr) -> Self {
-        match a.checked_sub(&b).and_then(|d| d.checked_add(&LinExpr::constant(1))) {
+        match a
+            .checked_sub(&b)
+            .and_then(|d| d.checked_add(&LinExpr::constant(1)))
+        {
             Some(e) => Formula::Le(e),
             None => Formula::Unknown("i128 overflow in `<` formula".to_string()),
         }
@@ -248,7 +259,10 @@ impl Formula {
     }
 
     pub fn gt(a: LinExpr, b: LinExpr) -> Self {
-        match b.checked_sub(&a).and_then(|d| d.checked_add(&LinExpr::constant(1))) {
+        match b
+            .checked_sub(&a)
+            .and_then(|d| d.checked_add(&LinExpr::constant(1)))
+        {
             Some(e) => Formula::Le(e),
             None => Formula::Unknown("i128 overflow in `>` formula".to_string()),
         }
@@ -586,9 +600,15 @@ impl Solver {
             FlattenRes::Contradiction => SatResult::Unsat,
             FlattenRes::Unknown(r) => SatResult::Unknown(r),
             FlattenRes::Ok => match solve_with_splits(clauses, pending_ors, 0, &mut budget) {
-                SatResult::Sat(m) if formula.eval(&m).is_none() => SatResult::Unknown(
-                    "i128 overflow verifying satisfying model".to_string(),
-                ),
+                SatResult::Sat(m) => match formula.eval(&m) {
+                    Some(true) => SatResult::Sat(m),
+                    Some(false) => SatResult::Unknown(
+                        "candidate does not satisfy the original formula".to_string(),
+                    ),
+                    None => {
+                        SatResult::Unknown("i128 overflow verifying satisfying model".to_string())
+                    }
+                },
                 other => other,
             },
         }
@@ -739,11 +759,7 @@ enum FlattenRes {
     Unknown(String),
 }
 
-fn flatten_conj(
-    f: &Formula,
-    ineqs: &mut Vec<LinIneq>,
-    ors: &mut Vec<Vec<Formula>>,
-) -> FlattenRes {
+fn flatten_conj(f: &Formula, ineqs: &mut Vec<LinIneq>, ors: &mut Vec<Vec<Formula>>) -> FlattenRes {
     match f {
         Formula::True => FlattenRes::Ok,
         Formula::False => FlattenRes::Contradiction,
@@ -867,33 +883,57 @@ fn solve_with_splits(
 /// Exact equisatisfiable pruning: if a variable `v` ONLY appears in single-variable constraints
 /// that are all satisfied by `v = 0` (e.g., dead SSA `[i64::MIN, i64::MAX]` bounds),
 /// `∃v. C_v(v) ∧ C_rest` is mathematically equivalent to `C_rest`. Runs in O(total terms).
-fn prune_isolated_box_vars(active: &mut Vec<LinIneq>, vars: &mut BTreeSet<String>) -> Vec<String> {
+fn prune_isolated_box_vars(
+    active: &mut Vec<LinIneq>,
+    vars: &mut BTreeSet<String>,
+) -> Option<Vec<String>> {
     let mut var_multi_occ: HashSet<&str> = HashSet::new();
-    let mut var_zero_violated: HashSet<&str> = HashSet::new();
+    let mut bounds = HashMap::new();
     for c in active.iter() {
         if c.expr.coeffs.len() > 1 {
             for k in c.expr.coeffs.keys() {
                 var_multi_occ.insert(k.as_str());
             }
-        } else if c.expr.coeffs.len() == 1 && c.expr.constant > 0 {
-            if let Some(k) = c.expr.coeffs.keys().next() {
-                var_zero_violated.insert(k.as_str());
+        } else if let Some((name, &coefficient)) = c.expr.coeffs.first_key_value() {
+            let (lower, neg_upper) = bounds
+                .entry(name.as_str())
+                .or_insert((i128::MIN, i128::MIN));
+            match coefficient {
+                -1 => *lower = (*lower).max(c.expr.constant),
+                1 => *neg_upper = (*neg_upper).max(c.expr.constant),
+                _ => {
+                    var_multi_occ.insert(name.as_str());
+                    continue;
+                }
+            }
+            if neg_upper.checked_neg().is_some_and(|upper| *lower > upper) {
+                return None;
             }
         }
     }
     let pruned_vars: Vec<String> = vars
         .iter()
-        .filter(|v| !var_multi_occ.contains(v.as_str()) && !var_zero_violated.contains(v.as_str()))
+        .filter(|v| {
+            !var_multi_occ.contains(v.as_str())
+                && bounds
+                    .get(v.as_str())
+                    .is_none_or(|&(low, neg_high)| low <= 0 && neg_high <= 0)
+        })
         .cloned()
         .collect();
     if !pruned_vars.is_empty() {
         let pruned_set: HashSet<&str> = pruned_vars.iter().map(|s| s.as_str()).collect();
-        active.retain(|c| !c.expr.coeffs.keys().any(|k| pruned_set.contains(k.as_str())));
+        active.retain(|c| {
+            !c.expr
+                .coeffs
+                .keys()
+                .any(|k| pruned_set.contains(k.as_str()))
+        });
         for v in &pruned_vars {
             vars.remove(v);
         }
     }
-    pruned_vars
+    Some(pruned_vars)
 }
 
 enum EqElimRes {
@@ -903,15 +943,13 @@ enum EqElimRes {
         substitutions: Vec<(String, LinExpr)>,
     },
     Unsat,
+    Overflow(&'static str),
     Unknown(String),
 }
 
 /// O(N) indexed exact equality discovery & substitution using HashMap lookup and occurrence lists,
 /// preserving 100% deterministic selection and output order.
-fn eliminate_exact_equalities(
-    active_in: Vec<LinIneq>,
-    budget: &mut SolveBudget,
-) -> EqElimRes {
+fn eliminate_exact_equalities(active_in: Vec<LinIneq>, budget: &mut SolveBudget) -> EqElimRes {
     let n_init = active_in.len();
     let mut slots: Vec<Option<LinIneq>> = Vec::with_capacity(n_init);
     let mut expr_to_slot: HashMap<LinExpr, usize> = HashMap::with_capacity(n_init);
@@ -1001,18 +1039,12 @@ fn eliminate_exact_equalities(
 
             let sub = match checked_substitute_var(&old.expr, &eq_var, &rhs) {
                 Some(e) => e,
-                None => {
-                    return EqElimRes::Unknown(
-                        "i128 overflow during equality substitution".to_string(),
-                    )
-                }
+                None => return EqElimRes::Overflow("i128 overflow during equality substitution"),
             };
             let norm = match (LinIneq { expr: sub }).checked_normalize() {
                 Some(n) => n,
                 None => {
-                    return EqElimRes::Unknown(
-                        "i128 overflow normalizing substituted constraint".to_string(),
-                    )
+                    return EqElimRes::Overflow("i128 overflow normalizing substituted constraint")
                 }
             };
             if norm.is_trivially_false() {
@@ -1133,7 +1165,11 @@ fn eliminate_one(ineqs: &[LinIneq], budget: &mut SolveBudget) -> Step {
     for c in ineqs {
         let n = match c.checked_normalize() {
             Some(n) => n,
-            None => return Step::Done(SatResult::Unknown("i128 overflow normalizing constraint".to_string())),
+            None => {
+                return Step::Done(SatResult::Unknown(
+                    "i128 overflow normalizing constraint".to_string(),
+                ))
+            }
         };
         if n.is_trivially_false() {
             return Step::Done(SatResult::Unsat);
@@ -1154,7 +1190,9 @@ fn eliminate_one(ineqs: &[LinIneq], budget: &mut SolveBudget) -> Step {
     }
 
     // Pass 1: exact equisatisfiable isolated-box-variable pruning in O(N).
-    let pruned_before = prune_isolated_box_vars(&mut active, &mut vars);
+    let Some(pruned_before) = prune_isolated_box_vars(&mut active, &mut vars) else {
+        return Step::Done(SatResult::Unsat);
+    };
     if vars.is_empty() {
         let mut m = BTreeMap::new();
         for v in pruned_before {
@@ -1166,6 +1204,15 @@ fn eliminate_one(ineqs: &[LinIneq], budget: &mut SolveBudget) -> Step {
     // Pass 2: O(N) indexed exact unit-equality discovery & elimination.
     let (mut active, mut vars, substitutions) = match eliminate_exact_equalities(active, budget) {
         EqElimRes::Unsat => return Step::Done(SatResult::Unsat),
+        EqElimRes::Overflow(_) if ineqs.iter().all(|c| c.expr.constant <= 0) => {
+            let model = vars
+                .into_iter()
+                .chain(pruned_before)
+                .map(|v| (v, 0))
+                .collect();
+            return Step::Done(SatResult::Sat(model));
+        }
+        EqElimRes::Overflow(r) => return Step::Done(SatResult::Unknown(r.to_owned())),
         EqElimRes::Unknown(r) => return Step::Done(SatResult::Unknown(r)),
         EqElimRes::Ok {
             active,
@@ -1175,29 +1222,36 @@ fn eliminate_one(ineqs: &[LinIneq], budget: &mut SolveBudget) -> Step {
     };
 
     if vars.is_empty() {
-        return Step::Done(match reconstruct_model(BTreeMap::new(), &[], &substitutions, &pruned_before) {
-            Ok(m) => SatResult::Sat(m),
-            Err(r) => SatResult::Unknown(r),
-        });
+        return Step::Done(
+            match reconstruct_model(BTreeMap::new(), &[], &substitutions, &pruned_before) {
+                Ok(m) => SatResult::Sat(m),
+                Err(r) => SatResult::Unknown(r),
+            },
+        );
     }
 
     // Pass 3: if equalities were eliminated, re-prune any newly isolated box variables.
     let pruned_after = if !substitutions.is_empty() {
-        prune_isolated_box_vars(&mut active, &mut vars)
+        let Some(pruned) = prune_isolated_box_vars(&mut active, &mut vars) else {
+            return Step::Done(SatResult::Unsat);
+        };
+        pruned
     } else {
         Vec::new()
     };
 
     if vars.is_empty() {
-        return Step::Done(match reconstruct_model(
-            BTreeMap::new(),
-            &pruned_after,
-            &substitutions,
-            &pruned_before,
-        ) {
-            Ok(m) => SatResult::Sat(m),
-            Err(r) => SatResult::Unknown(r),
-        });
+        return Step::Done(
+            match reconstruct_model(
+                BTreeMap::new(),
+                &pruned_after,
+                &substitutions,
+                &pruned_before,
+            ) {
+                Ok(m) => SatResult::Sat(m),
+                Err(r) => SatResult::Unknown(r),
+            },
+        );
     }
 
     let var = pick_elimination_var(&active, &vars);
@@ -1215,7 +1269,9 @@ fn eliminate_one(ineqs: &[LinIneq], budget: &mut SolveBudget) -> Step {
                 let neg_rem = match rem.checked_scale(-1) {
                     Some(r) => r,
                     None => {
-                        return Step::Done(SatResult::Unknown("i128 overflow negating upper bound".to_string()))
+                        return Step::Done(SatResult::Unknown(
+                            "i128 overflow negating upper bound".to_string(),
+                        ))
                     }
                 };
                 uppers.push((coeff, neg_rem));
@@ -1223,7 +1279,9 @@ fn eliminate_one(ineqs: &[LinIneq], budget: &mut SolveBudget) -> Step {
                 let neg_c = match coeff.checked_neg() {
                     Some(nc) => nc,
                     None => {
-                        return Step::Done(SatResult::Unknown("i128 overflow negating lower coeff".to_string()))
+                        return Step::Done(SatResult::Unknown(
+                            "i128 overflow negating lower coeff".to_string(),
+                        ))
                     }
                 };
                 lowers.push((neg_c, rem));
@@ -1238,10 +1296,11 @@ fn eliminate_one(ineqs: &[LinIneq], budget: &mut SolveBudget) -> Step {
             if let Err(reason) = budget.consume_fm(1) {
                 return Step::Done(SatResult::Unknown(reason));
             }
-            let combined = match r_expr
-                .checked_scale(*b)
-                .and_then(|lhs| u_expr.checked_scale(*a).and_then(|rhs| lhs.checked_sub(&rhs)))
-            {
+            let combined = match r_expr.checked_scale(*b).and_then(|lhs| {
+                u_expr
+                    .checked_scale(*a)
+                    .and_then(|rhs| lhs.checked_sub(&rhs))
+            }) {
                 Some(e) => e,
                 None => {
                     return Step::Done(SatResult::Unknown(
@@ -1252,7 +1311,9 @@ fn eliminate_one(ineqs: &[LinIneq], budget: &mut SolveBudget) -> Step {
             let n = match (LinIneq { expr: combined }).checked_normalize() {
                 Some(n) => n,
                 None => {
-                    return Step::Done(SatResult::Unknown("i128 overflow normalizing FM constraint".to_string()))
+                    return Step::Done(SatResult::Unknown(
+                        "i128 overflow normalizing FM constraint".to_string(),
+                    ))
                 }
             };
             if n.is_trivially_false() {
@@ -1260,7 +1321,9 @@ fn eliminate_one(ineqs: &[LinIneq], budget: &mut SolveBudget) -> Step {
             }
             if !n.is_trivially_true() && !next_seen.contains(&n) {
                 if next_ineqs.len() >= budget.config.max_fm_ineqs {
-                    return Step::Done(SatResult::Unknown("Fourier-Motzkin inequality cap exceeded".to_string()));
+                    return Step::Done(SatResult::Unknown(
+                        "Fourier-Motzkin inequality cap exceeded".to_string(),
+                    ));
                 }
                 next_seen.insert(n.clone());
                 next_ineqs.push(n);
@@ -1302,11 +1365,7 @@ fn back_substitute(
     for (a, r_expr) in &lowers {
         let rv = match r_expr.checked_eval(&model) {
             Some(v) => v,
-            None => {
-                return SatResult::Unknown(
-                    "i128 overflow evaluating lower bound".to_string(),
-                )
-            }
+            None => return SatResult::Unknown("i128 overflow evaluating lower bound".to_string()),
         };
         let bound = match checked_div_ceil(rv, *a) {
             Some(v) => v,
@@ -1317,11 +1376,7 @@ fn back_substitute(
     for (b, u_expr) in &uppers {
         let uv = match u_expr.checked_eval(&model) {
             Some(v) => v,
-            None => {
-                return SatResult::Unknown(
-                    "i128 overflow evaluating upper bound".to_string(),
-                )
-            }
+            None => return SatResult::Unknown("i128 overflow evaluating upper bound".to_string()),
         };
         let bound = match checked_div_floor(uv, *b) {
             Some(v) => v,
@@ -1360,19 +1415,12 @@ fn back_substitute(
                     break;
                 }
                 None => {
-                    return SatResult::Unknown(
-                        "i128 overflow checking candidate model".to_string(),
-                    )
+                    return SatResult::Unknown("i128 overflow checking candidate model".to_string())
                 }
             }
         }
         if all_ok {
-            return match reconstruct_model(
-                model,
-                &pruned_after,
-                &substitutions,
-                &pruned_before,
-            ) {
+            return match reconstruct_model(model, &pruned_after, &substitutions, &pruned_before) {
                 Ok(m) => SatResult::Sat(m),
                 Err(r) => SatResult::Unknown(r),
             };
@@ -1384,58 +1432,37 @@ fn back_substitute(
             // Split on the unconditional integer tautology: (var <= u) ∨ (var >= u + 1).
             let u_plus_1 = match u.checked_add(1) {
                 Some(v) => v,
-                None => {
-                    return SatResult::Unknown("i128 overflow in B&B split bound".to_string())
-                }
+                None => return SatResult::Unknown("i128 overflow in B&B split bound".to_string()),
             };
             let left_expr = match LinExpr::var(&var).checked_sub(&LinExpr::constant(u)) {
                 Some(e) => e,
-                None => {
-                    return SatResult::Unknown("i128 overflow in B&B left split".to_string())
-                }
+                None => return SatResult::Unknown("i128 overflow in B&B left split".to_string()),
             };
             let mut left = active.clone();
             left.push(LinIneq { expr: left_expr });
             let left_res = solve_conjunction(&left, bb_depth + 1, budget);
             if let SatResult::Sat(m) = left_res {
-                return match reconstruct_model(
-                    m,
-                    &pruned_after,
-                    &substitutions,
-                    &pruned_before,
-                ) {
+                return match reconstruct_model(m, &pruned_after, &substitutions, &pruned_before) {
                     Ok(full) => SatResult::Sat(full),
                     Err(r) => SatResult::Unknown(r),
                 };
             }
-            let right_expr =
-                match LinExpr::constant(u_plus_1).checked_sub(&LinExpr::var(&var)) {
-                    Some(e) => e,
-                    None => {
-                        return SatResult::Unknown(
-                            "i128 overflow in B&B right split".to_string(),
-                        )
-                    }
-                };
+            let right_expr = match LinExpr::constant(u_plus_1).checked_sub(&LinExpr::var(&var)) {
+                Some(e) => e,
+                None => return SatResult::Unknown("i128 overflow in B&B right split".to_string()),
+            };
             let mut right = active;
             right.push(LinIneq { expr: right_expr });
             let right_res = solve_conjunction(&right, bb_depth + 1, budget);
             return match (left_res, right_res) {
                 (_, SatResult::Sat(m)) => {
-                    match reconstruct_model(
-                        m,
-                        &pruned_after,
-                        &substitutions,
-                        &pruned_before,
-                    ) {
+                    match reconstruct_model(m, &pruned_after, &substitutions, &pruned_before) {
                         Ok(full) => SatResult::Sat(full),
                         Err(r) => SatResult::Unknown(r),
                     }
                 }
                 (SatResult::Unsat, SatResult::Unsat) => SatResult::Unsat,
-                (SatResult::Unknown(r), _) | (_, SatResult::Unknown(r)) => {
-                    SatResult::Unknown(r)
-                }
+                (SatResult::Unknown(r), _) | (_, SatResult::Unknown(r)) => SatResult::Unknown(r),
                 _ => unreachable!(),
             };
         }
@@ -1577,7 +1604,10 @@ mod tests {
     fn test_dpll_or_not_and_combinations() {
         // (x == 1 || x == 2) && x != 1  =>  x == 2
         let assumptions = vec![
-            Formula::Or(vec![Formula::eq(var("x"), c(1)), Formula::eq(var("x"), c(2))]),
+            Formula::Or(vec![
+                Formula::eq(var("x"), c(1)),
+                Formula::eq(var("x"), c(2)),
+            ]),
             Formula::ne(var("x"), c(1)),
         ];
         assert_eq!(
@@ -1590,11 +1620,17 @@ mod tests {
             Formula::lt(var("x"), c(0)),
             Formula::gt(var("x"), c(10)),
         ]));
-        let goal = Formula::And(vec![Formula::ge(var("x"), c(0)), Formula::le(var("x"), c(10))]);
+        let goal = Formula::And(vec![
+            Formula::ge(var("x"), c(0)),
+            Formula::le(var("x"), c(10)),
+        ]);
         assert_eq!(prove_implication(&[bounded], &goal), Ok(()));
 
         // Disjunction counterexample
-        let disj = Formula::Or(vec![Formula::eq(var("x"), c(1)), Formula::eq(var("x"), c(5))]);
+        let disj = Formula::Or(vec![
+            Formula::eq(var("x"), c(1)),
+            Formula::eq(var("x"), c(5)),
+        ]);
         let bad_goal = Formula::le(var("x"), c(2));
         match prove_implication(std::slice::from_ref(&disj), &bad_goal) {
             Err(ProveErr::Counterexample(m)) => {
@@ -1691,8 +1727,14 @@ mod tests {
         // FM work budget safeguard on a satisfiable multi-variable chain
         let mut chain = Vec::new();
         for i in 0..30 {
-            chain.push(Formula::le(var(&format!("v_{i}")), var(&format!("v_{}", i + 1))));
-            chain.push(Formula::le(var(&format!("v_{}", i + 1)), var(&format!("v_{i}"))));
+            chain.push(Formula::le(
+                var(&format!("v_{i}")),
+                var(&format!("v_{}", i + 1)),
+            ));
+            chain.push(Formula::le(
+                var(&format!("v_{}", i + 1)),
+                var(&format!("v_{i}")),
+            ));
         }
         let tiny_fm = Solver::with_config(SolverConfig {
             fm_work_budget: 3,
@@ -1750,8 +1792,14 @@ mod tests {
         }
         // Relevant 5-step transitive chain
         assumptions.push(Formula::eq(var("x0"), c(10)));
-        assumptions.push(Formula::eq(var("x1"), var("x0").checked_add(&c(5)).unwrap()));
-        assumptions.push(Formula::eq(var("x2"), var("x1").checked_add(&c(5)).unwrap()));
+        assumptions.push(Formula::eq(
+            var("x1"),
+            var("x0").checked_add(&c(5)).unwrap(),
+        ));
+        assumptions.push(Formula::eq(
+            var("x2"),
+            var("x1").checked_add(&c(5)).unwrap(),
+        ));
         assumptions.push(Formula::ge(var("x3"), var("x2")));
 
         let goal = Formula::ge(var("x3"), c(20));
@@ -1853,7 +1901,10 @@ mod tests {
             huge.push(Formula::ge(var(&format!("u_{i}")), c(0)));
         }
         huge.push(Formula::lt(c(5), c(3))); // 5 < 3 is constant false
-        assert_eq!(prove_implication(&huge, &Formula::eq(var("y"), c(99))), Ok(()));
+        assert_eq!(
+            prove_implication(&huge, &Formula::eq(var("y"), c(99))),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1919,7 +1970,9 @@ mod tests {
                 constant: 1,
             },
         };
-        let norm = ineq.checked_normalize().expect("must not fail on zero coeff");
+        let norm = ineq
+            .checked_normalize()
+            .expect("must not fail on zero coeff");
         assert!(norm.expr.coeffs.is_empty());
         assert_eq!(norm.expr.constant, 1);
         assert!(norm.is_trivially_false());

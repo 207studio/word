@@ -1,0 +1,84 @@
+use std_core::*;
+use std_collections::*;
+
+pub extern "C" fn bench_input(value: i64) -> i64
+    ens ret == value
+{
+    ret value
+}
+
+fn key(i: i64) -> i64 {
+    ret wrapping_add(wrapping_mul(i, 6364136223846793005), 1442695040888963407)
+}
+
+fn scan(view m: HashMap<i64, i64>, count: i64, seed: i64) -> i64
+    req count >= 0
+    eff { mem }
+{
+    let acc = seed
+    let i = 0
+    while i < count
+        inv i >= 0 && i <= count
+        dec count - i
+    {
+        let v = option_unwrap_or(map_get_i64(m, key(i)), -1)
+        acc = wrapping_add(wrapping_mul(acc, 31), v)
+        i = i + 1
+    }
+    ret acc
+}
+
+fn kernel(count: i64, rounds: i64) -> i64
+    req count >= 0 && count <= 1000000 && rounds >= 0
+    eff { mem }
+{
+    let m: HashMap<i64, i64> = map_new::<i64, i64>()
+    let i = 0
+    while i < count
+        inv i >= 0 && i <= count
+        dec count - i
+    {
+        let previous = map_insert_i64(m, key(i), i)
+        i = i + 1
+    }
+    let acc = 0
+    let r = 0
+    while r < rounds
+        inv r >= 0 && r <= rounds
+        dec rounds - r
+    {
+        let j = r & 1
+        while j < count
+            inv j >= 0 && j <= count + 1
+            dec count + 1 - j
+        {
+            let old_value = option_unwrap_or(map_remove_i64(m, key(j)), -1)
+            acc = wrapping_add(wrapping_mul(acc, 31), old_value)
+            j = j + 2
+        }
+        acc = scan(m, count, acc)
+        let k = r & 1
+        while k < count
+            inv k >= 0 && k <= count + 1
+            dec count + 1 - k
+        {
+            let next = wrapping_add(k, wrapping_mul(r + 1, count))
+            let previous = map_insert_i64(m, key(k), next)
+            k = k + 2
+        }
+        acc = scan(m, count, acc)
+        r = r + 1
+    }
+    ret wrapping_add(wrapping_mul(acc, 1000003), map_len(m))
+}
+
+fn main() -> i64 eff { io, clock, mem } {
+    let count = bench_input(200000)
+    let rounds = bench_input(4)
+    let t0 = clock.now_ns()
+    let res = kernel(count, rounds)
+    let t1 = clock.now_ns()
+    io.println(res)
+    io.println(wrapping_sub(t1, t0))
+    ret 0
+}

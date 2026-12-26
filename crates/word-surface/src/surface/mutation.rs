@@ -2,13 +2,9 @@ use std::collections::HashMap;
 
 use word_ast::ast::*;
 
-use super::{Mutations, strip_qualifier};
+use super::{strip_qualifier, Mutations};
 
-fn arms_mutate_var_with_map(
-    arms: &[MatchArm],
-    name: &str,
-    mutated_params: Mutations<'_>,
-) -> bool {
+fn arms_mutate_var_with_map(arms: &[MatchArm], name: &str, mutated_params: Mutations<'_>) -> bool {
     arms.iter().any(|a| {
         a.pattern
             .as_ref()
@@ -98,11 +94,7 @@ pub(super) fn place_root_name(expr: &Expr) -> Option<&str> {
     }
 }
 
-fn stmts_mutate_var_with_map(
-    stmts: &[Stmt],
-    name: &str,
-    mutated_params: Mutations<'_>,
-) -> bool {
+fn stmts_mutate_var_with_map(stmts: &[Stmt], name: &str, mutated_params: Mutations<'_>) -> bool {
     for s in stmts {
         match &s.kind {
             StmtKind::Assign { name: t, value } => {

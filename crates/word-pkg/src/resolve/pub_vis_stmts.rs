@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
-use word_ast::ast::{Stmt, StmtKind, Span};
+use word_ast::ast::{Span, Stmt, StmtKind};
 
-use crate::PkgError;
 use super::pub_vis::PubItem;
+use crate::PkgError;
 
 impl PubItem<'_> {
     pub(super) fn check_stmts(

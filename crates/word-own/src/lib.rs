@@ -110,15 +110,37 @@ impl<'a> TypeTable<'a> {
         }
         for f in &p.extern_fns {
             let projection = Ownership::Copy;
-            let sig = Sig { params: &f.params, ret_ty: &f.ret_ty, projection };
+            let sig = Sig {
+                params: &f.params,
+                ret_ty: &f.ret_ty,
+                projection,
+            };
             t.sigs.insert(qualified(&f.crate_name, &f.name), sig);
-            t.sigs.insert(f.name.clone(), Sig { params: &f.params, ret_ty: &f.ret_ty, projection });
+            t.sigs.insert(
+                f.name.clone(),
+                Sig {
+                    params: &f.params,
+                    ret_ty: &f.ret_ty,
+                    projection,
+                },
+            );
         }
         for f in &p.functions {
             let projection = f.ret_ownership;
-            let sig = Sig { params: &f.params, ret_ty: &f.ret_ty, projection };
+            let sig = Sig {
+                params: &f.params,
+                ret_ty: &f.ret_ty,
+                projection,
+            };
             t.sigs.insert(qualified(&f.crate_name, &f.name), sig);
-            t.sigs.insert(f.name.clone(), Sig { params: &f.params, ret_ty: &f.ret_ty, projection });
+            t.sigs.insert(
+                f.name.clone(),
+                Sig {
+                    params: &f.params,
+                    ret_ty: &f.ret_ty,
+                    projection,
+                },
+            );
         }
         for iface in &p.ifaces {
             for m in &iface.methods {
@@ -176,7 +198,10 @@ impl<'a> TypeTable<'a> {
                 if let Some(s) = self.struct_decl(crate_name, n) {
                     s.fields.iter().map(|(_, t)| t.clone()).collect()
                 } else if let Some(e) = self.enum_decl(crate_name, n) {
-                    e.variants.iter().filter_map(|v| v.payload.clone()).collect()
+                    e.variants
+                        .iter()
+                        .filter_map(|v| v.payload.clone())
+                        .collect()
                 } else {
                     Vec::new()
                 }
@@ -189,7 +214,10 @@ impl<'a> TypeTable<'a> {
                         .cloned()
                         .zip(args.iter().cloned())
                         .collect();
-                    s.fields.iter().map(|(_, t)| subst_ty_own(t, &map)).collect()
+                    s.fields
+                        .iter()
+                        .map(|(_, t)| subst_ty_own(t, &map))
+                        .collect()
                 } else if let Some(e) = self.enum_decl(crate_name, name) {
                     let map: HashMap<String, Type> = e
                         .type_params
@@ -219,7 +247,8 @@ impl<'a> TypeTable<'a> {
     }
 
     pub fn contains_slice_of_slice(&self, crate_name: &str, ty: &Type, depth: usize) -> bool {
-        self.walk(Walk::SliceOfSlice, crate_name, ty, depth).is_err()
+        self.walk(Walk::SliceOfSlice, crate_name, ty, depth)
+            .is_err()
     }
 
     pub fn has_linear_field(&self, crate_name: &str, name: &str) -> bool {
@@ -261,15 +290,23 @@ impl<'a> TypeTable<'a> {
         result
     }
 
-    fn expand(&self, walk: Walk, crate_name: &str, ty: &Type, depth: usize) -> Result<usize, Found> {
+    fn expand(
+        &self,
+        walk: Walk,
+        crate_name: &str,
+        ty: &Type,
+        depth: usize,
+    ) -> Result<usize, Found> {
         match (walk, ty) {
-            (Walk::Slice, Type::Slice(_)) | (Walk::SliceOrTp, Type::Slice(_) | Type::TypeParam(_)) => {
-                return Err(Found)
-            }
+            (Walk::Slice, Type::Slice(_))
+            | (Walk::SliceOrTp, Type::Slice(_) | Type::TypeParam(_)) => return Err(Found),
             (Walk::SliceOfSlice, Type::Slice(inner)) => {
                 return Ok(self.walk(Walk::SliceOrTp, crate_name, inner, depth + 1)? + 1);
             }
-            (Walk::DropMayFree, Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. }) => {
+            (
+                Walk::DropMayFree,
+                Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. },
+            ) => {
                 let frees = |d: &DropDecl| d.effects.iter().any(|e| e == "mem" || e == "raw_mem");
                 if self.info.decl(n).is_some_and(frees) {
                     return Err(Found);
@@ -316,7 +353,11 @@ struct Val {
 
 impl Val {
     fn of(ty: Option<Type>) -> Self {
-        Val { ty, from_drop: false, derived: false }
+        Val {
+            ty,
+            from_drop: false,
+            derived: false,
+        }
     }
 }
 
@@ -418,8 +459,16 @@ fn roots<'e>(e: &'e Expr, out: &mut Vec<&'e str>) {
 
 impl<'t, 'a> Pass<'t, 'a> {
     fn diag(&mut self, code: &'static str, span: &Span, message: String, hint: &'static str) {
-        if self.seen.insert((code, span.line, span.col, message.clone())) {
-            self.report.diags.push(OwnDiag { code, span: *span, message, hint });
+        if self
+            .seen
+            .insert((code, span.line, span.col, message.clone()))
+        {
+            self.report.diags.push(OwnDiag {
+                code,
+                span: *span,
+                message,
+                hint,
+            });
         }
     }
 
@@ -492,7 +541,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                     self.diag(
                         "E_UNSUPPORTED_DROP",
                         span,
-                        format!("`{}`: arrays and slices of droppable values are not supported", ty.display()),
+                        format!(
+                            "`{}`: arrays and slices of droppable values are not supported",
+                            ty.display()
+                        ),
                         "hold droppable values in individual variables or struct fields",
                     );
                 }
@@ -502,7 +554,14 @@ impl<'t, 'a> Pass<'t, 'a> {
         }
     }
 
-    fn declare(&mut self, name: &str, ty: Option<Type>, ownership: Ownership, is_param: bool, derived: bool) {
+    fn declare(
+        &mut self,
+        name: &str,
+        ty: Option<Type>,
+        ownership: Ownership,
+        is_param: bool,
+        derived: bool,
+    ) {
         let view = ownership == Ownership::View;
         let inout = ownership == Ownership::Inout;
         let borrow = view || inout;
@@ -532,7 +591,9 @@ impl<'t, 'a> Pass<'t, 'a> {
             ExprKind::Call { callee, args, .. } => match self.table.sig(&self.crate_name, callee) {
                 Some(sig) => sig.params.iter().zip(args).all(|(p, a)| {
                     let borrowed = matches!(p.ownership, Ownership::View | Ownership::Inout);
-                    let temporary = self.needs_drop(Some(&p.ty)) && place_path(a).is_none() && !self.is_borrow_call(a);
+                    let temporary = self.needs_drop(Some(&p.ty))
+                        && place_path(a).is_none()
+                        && !self.is_borrow_call(a);
                     !(borrowed && temporary) && (!borrowed || self.borrows_from_params(a))
                 }),
                 None => args.iter().all(|a| self.borrows_from_params(a)),
@@ -566,7 +627,9 @@ impl<'t, 'a> Pass<'t, 'a> {
     fn lend(&self, e: &Expr, lent: &mut Vec<(String, Span)>) {
         let mut names = Vec::new();
         roots(e, &mut names);
-        let held = names.into_iter().filter(|n| !self.var(n).is_some_and(|v| v.moved));
+        let held = names
+            .into_iter()
+            .filter(|n| !self.var(n).is_some_and(|v| v.moved));
         lent.extend(held.map(|n| (n.to_string(), e.span)));
     }
 
@@ -577,7 +640,9 @@ impl<'t, 'a> Pass<'t, 'a> {
     }
 
     fn move_var(&mut self, name: &str, span: &Span) {
-        let Some((i, j)) = self.find(name) else { return };
+        let Some((i, j)) = self.find(name) else {
+            return;
+        };
         let ty = self.scopes[i][j].ty.as_ref();
         let is_noncopy_tp = ty.is_some_and(|t| self.has_noncopy_type_param(t));
         if !self.needs_drop(ty) && !is_noncopy_tp {
@@ -613,15 +678,23 @@ impl<'t, 'a> Pass<'t, 'a> {
     }
 
     fn is_borrow_call(&self, e: &Expr) -> bool {
-        let ExprKind::Call { callee, .. } = &e.kind else { return false };
+        let ExprKind::Call { callee, .. } = &e.kind else {
+            return false;
+        };
         callee == PLACE
-            || self.table.sig(&self.crate_name, callee).is_some_and(|s| s.projection != Ownership::Copy)
+            || self
+                .table
+                .sig(&self.crate_name, callee)
+                .is_some_and(|s| s.projection != Ownership::Copy)
     }
 
     fn value(&mut self, e: &Expr, mode: Use) -> Val {
         let val = self.value_inner(e, mode);
         if self.is_borrow_call(e) {
-            return Val { from_drop: true, ..val };
+            return Val {
+                from_drop: true,
+                ..val
+            };
         }
         if mode == Use::Read && !is_place(e) && self.needs_drop(val.ty.as_ref()) {
             self.diag(
@@ -710,8 +783,13 @@ impl<'t, 'a> Pass<'t, 'a> {
                         "borrow the field, or move the whole value",
                     );
                 }
-                let derived = b.from_drop && ty.as_ref().is_some_and(|t| self.contains_slice(Some(t)));
-                Val { ty, from_drop: b.from_drop, derived }
+                let derived =
+                    b.from_drop && ty.as_ref().is_some_and(|t| self.contains_slice(Some(t)));
+                Val {
+                    ty,
+                    from_drop: b.from_drop,
+                    derived,
+                }
             }
             ExprKind::Index(a, i) => {
                 let av = self.value(a, Use::Read);
@@ -727,16 +805,25 @@ impl<'t, 'a> Pass<'t, 'a> {
                     | Some(Type::NamedArray(t, _)) => Some(*t),
                     _ => None,
                 };
-                if mode == Use::Move && ty.as_ref().is_some_and(|t| self.has_noncopy_type_param(t)) {
+                if mode == Use::Move && ty.as_ref().is_some_and(|t| self.has_noncopy_type_param(t))
+                {
                     self.diag(
                         "E_PARTIAL_MOVE",
                         &e.span,
-                        format!("cannot move non-Copy generic element `{}` out of indexed container", e.to_source()),
+                        format!(
+                            "cannot move non-Copy generic element `{}` out of indexed container",
+                            e.to_source()
+                        ),
                         "borrow the element or add a `Copy` bound on the type parameter",
                     );
                 }
-                let derived = av.from_drop && ty.as_ref().is_some_and(|t| self.contains_slice(Some(t)));
-                Val { ty, from_drop: av.from_drop, derived }
+                let derived =
+                    av.from_drop && ty.as_ref().is_some_and(|t| self.contains_slice(Some(t)));
+                Val {
+                    ty,
+                    from_drop: av.from_drop,
+                    derived,
+                }
             }
             ExprKind::BinOp(_, _, _) => {
                 let mut cur = e;
@@ -755,8 +842,14 @@ impl<'t, 'a> Pass<'t, 'a> {
                         self.operand(op, r);
                     }
                     let ty = match op {
-                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                        | BinOp::And | BinOp::Or => Some(Type::Bool),
+                        BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::And
+                        | BinOp::Or => Some(Type::Bool),
                         _ => lv.ty,
                     };
                     lv = Val::of(ty);
@@ -773,7 +866,8 @@ impl<'t, 'a> Pass<'t, 'a> {
             }
             ExprKind::StructLit { name, fields, .. } => {
                 let ty = Type::Struct(name.clone());
-                let frees = self.needs_drop(Some(&ty)) && self.table.drop_may_free(&self.crate_name, &ty, 0);
+                let frees = self.needs_drop(Some(&ty))
+                    && self.table.drop_may_free(&self.crate_name, &ty, 0);
                 let mut from_drop = false;
                 for (_, fe) in fields {
                     let v = self.value(fe, Use::Move);
@@ -783,9 +877,15 @@ impl<'t, 'a> Pass<'t, 'a> {
                         self.report.freed_vars.push(n.clone());
                     }
                 }
-                Val { ty: Some(ty), from_drop, derived: false }
+                Val {
+                    ty: Some(ty),
+                    from_drop,
+                    derived: false,
+                }
             }
-            ExprKind::EnumVariant { enum_name, payload, .. } => {
+            ExprKind::EnumVariant {
+                enum_name, payload, ..
+            } => {
                 if let Some(p) = payload {
                     let v = self.value(p, Use::Move);
                     self.no_escape(&v, &p.span);
@@ -800,7 +900,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                     elem = elem.or(v.ty);
                 }
                 let ty = elem.map(|t| Type::Array(Box::new(t), es.len()));
-                if ty.as_ref().is_some_and(|t| matches!(t, Type::Array(e, _) if e.is_linear())) {
+                if ty
+                    .as_ref()
+                    .is_some_and(|t| matches!(t, Type::Array(e, _) if e.is_linear()))
+                {
                     self.linear_in_array(&e.span);
                 }
                 if let Some(t) = &ty {
@@ -853,7 +956,11 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
                 Val::of(ty)
             }
-            ExprKind::Call { callee, args, type_args } => self.call(e, callee, type_args, args),
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => self.call(e, callee, type_args, args),
             ExprKind::MethodCall { .. }
             | ExprKind::Try(_)
             | ExprKind::IfExpr { .. }
@@ -886,7 +993,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                 None => p.ty.clone(),
             };
             !matches!(p.ownership, Ownership::View | Ownership::Inout)
-                && matches!(eff_ty, Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_))
+                && matches!(
+                    eff_ty,
+                    Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_)
+                )
                 && !table.info.is_move_only(&eff_ty)
         });
         let mut places: Vec<(Vec<String>, bool, Span)> = Vec::new();
@@ -910,9 +1020,9 @@ impl<'t, 'a> Pass<'t, 'a> {
                 ExprKind::Index(base, _) => {
                     if let ExprKind::Var(n) = &base.kind {
                         match self.var(n).and_then(|v| v.ty.as_ref()) {
-                            Some(Type::Slice(el) | Type::Array(el, _) | Type::NamedArray(el, _)) => {
-                                self.has_noncopy_type_param(el)
-                            }
+                            Some(
+                                Type::Slice(el) | Type::Array(el, _) | Type::NamedArray(el, _),
+                            ) => self.has_noncopy_type_param(el),
                             _ => false,
                         }
                     } else {
@@ -930,7 +1040,8 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.diag(
                     "E_UNSUPPORTED_DROP",
                     &arg.span,
-                    "cannot pass `self` with linear fields to a function from its drop body".to_string(),
+                    "cannot pass `self` with linear fields to a function from its drop body"
+                        .to_string(),
                     "close the linear fields directly in the drop body",
                 );
             }
@@ -956,9 +1067,12 @@ impl<'t, 'a> Pass<'t, 'a> {
                 Ownership::Inout => self.check_inout_arg(arg),
                 Ownership::View => {}
                 Ownership::Own | Ownership::Copy => {
-                    if matches!(eff_param_ty, Type::Struct(_) | Type::Generic { .. }) && !move_only {
+                    if matches!(eff_param_ty, Type::Struct(_) | Type::Generic { .. }) && !move_only
+                    {
                         if let Some(root) = place_path(arg).and_then(|p| p.first().cloned()) {
-                            if self.var(&root).is_some_and(|v| v.inout) && self.contains_slice(Some(&eff_param_ty)) {
+                            if self.var(&root).is_some_and(|v| v.inout)
+                                && self.contains_slice(Some(&eff_param_ty))
+                            {
                                 self.diag(
                                     "E_STACK_ESCAPE",
                                     &arg.span,
@@ -971,7 +1085,8 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
             }
             let scalar = eff_param_ty.is_numeric() || eff_param_ty == Type::Bool;
-            let mut_tp = p.ownership != Ownership::View && matches!(eff_param_ty, Type::TypeParam(_));
+            let mut_tp =
+                p.ownership != Ownership::View && matches!(eff_param_ty, Type::TypeParam(_));
             let mutates = p.ownership == Ownership::Inout || mode == Use::Move || mut_tp;
             if mode == Use::Read && (v.derived || is_place(arg)) && (mutates || !scalar) {
                 self.lend(arg, &mut lent);
@@ -997,7 +1112,12 @@ impl<'t, 'a> Pass<'t, 'a> {
                         places[i].0.join("."),
                         callee
                     );
-                    self.diag("E_ALIAS_CONFLICT", &span, msg, "pass disjoint places or copy first");
+                    self.diag(
+                        "E_ALIAS_CONFLICT",
+                        &span,
+                        msg,
+                        "pass disjoint places or copy first",
+                    );
                 }
             }
         }
@@ -1005,7 +1125,10 @@ impl<'t, 'a> Pass<'t, 'a> {
             self.diag(
                 "E_STACK_ESCAPE",
                 &e.span,
-                format!("`{}` could store a borrow of droppable memory into a mutable argument", callee),
+                format!(
+                    "`{}` could store a borrow of droppable memory into a mutable argument",
+                    callee
+                ),
                 "pass the other parameters as `view`",
             );
         }
@@ -1013,8 +1136,13 @@ impl<'t, 'a> Pass<'t, 'a> {
             Some(s) => subst_ty_own(sig.ret_ty, s),
             None => sig.ret_ty.clone(),
         };
-        let derived = any_from_drop && !matches!(ret, Type::Unit) && self.contains_slice(Some(&ret));
-        Val { ty: Some(ret), from_drop: derived, derived }
+        let derived =
+            any_from_drop && !matches!(ret, Type::Unit) && self.contains_slice(Some(&ret));
+        Val {
+            ty: Some(ret),
+            from_drop: derived,
+            derived,
+        }
     }
 
     fn check_inout_arg(&mut self, arg: &Expr) {
@@ -1025,7 +1153,10 @@ impl<'t, 'a> Pass<'t, 'a> {
             self.diag(
                 "E_TYPE_MISMATCH",
                 &arg.span,
-                format!("`inout` argument `{}` must be a mutable place", arg.to_source()),
+                format!(
+                    "`inout` argument `{}` must be a mutable place",
+                    arg.to_source()
+                ),
                 "pass a variable, field or element",
             );
             return;
@@ -1067,11 +1198,17 @@ impl<'t, 'a> Pass<'t, 'a> {
             if stored {
                 self.no_escape(&v, &a.span);
             }
-            if consumes && matches!(a.kind, ExprKind::FieldAccess(..)) && self.move_only(v.ty.as_ref()) {
+            if consumes
+                && matches!(a.kind, ExprKind::FieldAccess(..))
+                && self.move_only(v.ty.as_ref())
+            {
                 self.diag(
                     "E_PARTIAL_MOVE",
                     &a.span,
-                    format!("cannot close the field `{}` outside its owner's drop body", a.to_source()),
+                    format!(
+                        "cannot close the field `{}` outside its owner's drop body",
+                        a.to_source()
+                    ),
                     "close it inside `drop`",
                 );
             }
@@ -1100,7 +1237,10 @@ impl<'t, 'a> Pass<'t, 'a> {
             "slice.get" => first_elem,
             "mem.slice" => typed.map(|t| Type::Slice(Box::new(t))),
             "mem.take" | "mem.copy" | "mem.place" => typed,
-            "thread.spawn" => Some(Type::Resource { name: "Thread".to_string(), state: "Running".to_string() }),
+            "thread.spawn" => Some(Type::Resource {
+                name: "Thread".to_string(),
+                state: "Running".to_string(),
+            }),
             "thread.join" => Some(Type::I64),
             "os.env" => Some(Type::Slice(Box::new(Type::U8))),
             "mem.alloc" | "mem.realloc" | "mem.size_of" => Some(Type::I64),
@@ -1108,12 +1248,23 @@ impl<'t, 'a> Pass<'t, 'a> {
         };
         let constructs = matches!(
             callee,
-            "slice.from_buf" | "slice.from_array" | "slice.from_str" | "slice.sub" | "slice.subslice" | "mem.slice"
+            "slice.from_buf"
+                | "slice.from_array"
+                | "slice.from_str"
+                | "slice.sub"
+                | "slice.subslice"
+                | "mem.slice"
         );
         let from_drop = vals.iter().any(|v| v.from_drop);
         let derived = from_drop
-            && (constructs || (callee == "slice.get" && ty.as_ref().is_some_and(|t| self.contains_slice(Some(t)))));
-        Val { ty, from_drop, derived }
+            && (constructs
+                || (callee == "slice.get"
+                    && ty.as_ref().is_some_and(|t| self.contains_slice(Some(t)))));
+        Val {
+            ty,
+            from_drop,
+            derived,
+        }
     }
 
     fn check_inout_position(&mut self, e: &Expr, forbid_all: bool) {
@@ -1173,7 +1324,9 @@ impl<'t, 'a> Pass<'t, 'a> {
 
     fn join(&mut self, survivors: Vec<Scopes>) -> bool {
         let mut it = survivors.into_iter();
-        let Some(mut first) = it.next() else { return true };
+        let Some(mut first) = it.next() else {
+            return true;
+        };
         for other in it {
             merge_scopes(&mut first, &other);
         }
@@ -1189,7 +1342,14 @@ impl<'t, 'a> Pass<'t, 'a> {
     ) -> (bool, Option<Type>, bool) {
         self.check_inout_position(scrutinee, false);
         let on_self = matches!(&scrutinee.kind, ExprKind::Var(n) if self.self_name.as_deref() == Some(n.as_str()));
-        let peek = self.value(scrutinee, if is_place(scrutinee) { Use::Read } else { Use::Move });
+        let peek = self.value(
+            scrutinee,
+            if is_place(scrutinee) {
+                Use::Read
+            } else {
+                Use::Move
+            },
+        );
         let droppable = self.needs_drop(peek.ty.as_ref());
         let (enum_decl, enum_subst) = match peek.ty.as_ref() {
             Some(Type::Enum(n)) => (self.table.enum_decl(&self.crate_name, n), HashMap::new()),
@@ -1237,7 +1397,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                         self.diag(
                             "E_PARTIAL_MOVE",
                             &scrutinee.span,
-                            format!("`match` would move `{}` out of its owner", scrutinee.to_source()),
+                            format!(
+                                "`match` would move `{}` out of its owner",
+                                scrutinee.to_source()
+                            ),
                             "move the whole owner first",
                         );
                     }
@@ -1245,11 +1408,17 @@ impl<'t, 'a> Pass<'t, 'a> {
                 _ => {}
             }
         } else if !droppable && is_place(scrutinee) && self.move_only(peek.ty.as_ref()) {
-            if matches!(scrutinee.kind, ExprKind::FieldAccess(..) | ExprKind::Index(..)) {
+            if matches!(
+                scrutinee.kind,
+                ExprKind::FieldAccess(..) | ExprKind::Index(..)
+            ) {
                 self.diag(
                     "E_PARTIAL_MOVE",
                     &scrutinee.span,
-                    format!("`match` would consume the non-Copy place `{}`", scrutinee.to_source()),
+                    format!(
+                        "`match` would consume the non-Copy place `{}`",
+                        scrutinee.to_source()
+                    ),
                     "move the whole owner first or borrow instead",
                 );
             } else if !on_self
@@ -1286,11 +1455,21 @@ impl<'t, 'a> Pass<'t, 'a> {
                     })
             });
             if let Some(b) = &arm.binding {
-                let own = if on_self { Ownership::View } else { Ownership::Copy };
+                let own = if on_self {
+                    Ownership::View
+                } else {
+                    Ownership::Copy
+                };
                 let derived = peek.from_drop
                     && !droppable
-                    && payload.as_ref().is_some_and(|t| self.contains_slice(Some(t)));
-                let derived = derived || (on_self && payload.as_ref().is_some_and(|t| self.contains_slice(Some(t))));
+                    && payload
+                        .as_ref()
+                        .is_some_and(|t| self.contains_slice(Some(t)));
+                let derived = derived
+                    || (on_self
+                        && payload
+                            .as_ref()
+                            .is_some_and(|t| self.contains_slice(Some(t))));
                 self.declare(b, payload.clone(), own, false, derived);
             } else if droppable && !on_self {
                 if arm.pattern.is_none() {
@@ -1318,9 +1497,13 @@ impl<'t, 'a> Pass<'t, 'a> {
             }
             let mut diverged = false;
             let split = match (bind_value, arm.body.last()) {
-                (true, Some(Stmt { kind: StmtKind::Expr(e), .. })) if !diverges(e) => {
-                    Some((&arm.body[..arm.body.len() - 1], e))
-                }
+                (
+                    true,
+                    Some(Stmt {
+                        kind: StmtKind::Expr(e),
+                        ..
+                    }),
+                ) if !diverges(e) => Some((&arm.body[..arm.body.len() - 1], e)),
                 _ => None,
             };
             let body = split.map_or(&arm.body[..], |(prefix, _)| prefix);
@@ -1347,12 +1530,18 @@ impl<'t, 'a> Pass<'t, 'a> {
             }
         }
         let bool_exhaustive = peek.ty == Some(Type::Bool)
-            && arms
-                .iter()
-                .any(|a| matches!(a.pattern.as_ref().map(|p| &p.kind), Some(ExprKind::Bool(true))))
-            && arms
-                .iter()
-                .any(|a| matches!(a.pattern.as_ref().map(|p| &p.kind), Some(ExprKind::Bool(false))));
+            && arms.iter().any(|a| {
+                matches!(
+                    a.pattern.as_ref().map(|p| &p.kind),
+                    Some(ExprKind::Bool(true))
+                )
+            })
+            && arms.iter().any(|a| {
+                matches!(
+                    a.pattern.as_ref().map(|p| &p.kind),
+                    Some(ExprKind::Bool(false))
+                )
+            });
         let exhaustive = arms.iter().any(|a| a.pattern.is_none())
             || bool_exhaustive
             || enum_decl.is_some_and(|d| {
@@ -1392,18 +1581,33 @@ impl<'t, 'a> Pass<'t, 'a> {
 
     fn stmt(&mut self, s: &Stmt) -> bool {
         match &s.kind {
-            StmtKind::Let { name, ownership, ty, value, .. } => {
+            StmtKind::Let {
+                name,
+                ownership,
+                ty,
+                value,
+                ..
+            } => {
                 self.check_inout_position(value, false);
                 let borrowing = *ownership == Ownership::View && self.needs_drop(Some(ty));
                 let v = self.value(value, if borrowing { Use::Read } else { Use::Move });
                 self.no_escape(&v, &s.span);
-                let inferred = *ty == Type::Infer || (*ty == Type::I64 && self.move_only(v.ty.as_ref()));
-                let ty = if inferred { v.ty.clone() } else { Some(ty.clone()) };
-                if *ownership == Ownership::View && self.needs_drop(ty.as_ref()) && is_place(value) {
+                let inferred =
+                    *ty == Type::Infer || (*ty == Type::I64 && self.move_only(v.ty.as_ref()));
+                let ty = if inferred {
+                    v.ty.clone()
+                } else {
+                    Some(ty.clone())
+                };
+                if *ownership == Ownership::View && self.needs_drop(ty.as_ref()) && is_place(value)
+                {
                     self.diag(
                         "E_STACK_ESCAPE",
                         &s.span,
-                        format!("cannot store a `view` borrow of a droppable value in `{}`", name),
+                        format!(
+                            "cannot store a `view` borrow of a droppable value in `{}`",
+                            name
+                        ),
                         "use the original variable",
                     );
                 }
@@ -1413,11 +1617,21 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.declare(name, ty, *ownership, false, v.derived);
                 false
             }
-            StmtKind::LetMatch { name, ownership, ty, scrutinee, arms, .. } => {
-                let (diverged, vty, derived) =
-                    self.match_common(scrutinee, arms, true);
+            StmtKind::LetMatch {
+                name,
+                ownership,
+                ty,
+                scrutinee,
+                arms,
+                ..
+            } => {
+                let (diverged, vty, derived) = self.match_common(scrutinee, arms, true);
                 if !diverged {
-                    let ty = if *ty == Type::Infer { vty } else { Some(ty.clone()) };
+                    let ty = if *ty == Type::Infer {
+                        vty
+                    } else {
+                        Some(ty.clone())
+                    };
                     if let Some(t) = &ty {
                         self.check_supported(t, &s.span);
                     }
@@ -1429,7 +1643,9 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.check_inout_position(value, false);
                 let v = self.value(value, Use::Move);
                 self.no_escape(&v, &s.span);
-                let Some((i, j)) = self.find(name) else { return false };
+                let Some((i, j)) = self.find(name) else {
+                    return false;
+                };
                 let target = self.scopes[i][j].clone();
                 if self.self_name.as_deref() == Some(name.as_str()) {
                     self.diag(
@@ -1462,12 +1678,18 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.scopes[i][j].moved = false;
                 false
             }
-            StmtKind::FieldAssign { target, fields, value } => {
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
                 self.check_inout_position(value, false);
                 let v = self.value(value, Use::Move);
                 self.no_escape(&v, &s.span);
                 self.check_moved(target, &s.span);
-                let Some(root) = self.var(target).cloned() else { return false };
+                let Some(root) = self.var(target).cloned() else {
+                    return false;
+                };
                 let mut ty = root.ty.clone();
                 for f in fields {
                     ty = match ty {
@@ -1498,7 +1720,11 @@ impl<'t, 'a> Pass<'t, 'a> {
                     self.diag(
                         "E_PARTIAL_MOVE",
                         &s.span,
-                        format!("cannot overwrite the linear field `{}.{}`", target, fields.join(".")),
+                        format!(
+                            "cannot overwrite the linear field `{}.{}`",
+                            target,
+                            fields.join(".")
+                        ),
                         "replace the whole owner",
                     );
                 }
@@ -1513,7 +1739,11 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.record_drop(ty.as_ref(), &s.span);
                 false
             }
-            StmtKind::IndexAssign { array, index, value } => {
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
                 self.check_inout_position(value, false);
                 self.check_inout_position(index, false);
                 self.value(index, Use::Read);
@@ -1522,7 +1752,11 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.check_moved(array, &s.span);
                 false
             }
-            StmtKind::If { cond, then_body, else_body } => {
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 self.check_inout_position(cond, false);
                 self.value(cond, Use::Read);
                 let before = self.scopes.clone();
@@ -1543,7 +1777,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                 let pre = self.scopes.clone();
                 self.value(cond, Use::Read);
                 let exit = self.scopes.clone();
-                self.loops.push(LoopCtx { depth: self.scopes.len(), breaks: Vec::new() });
+                self.loops.push(LoopCtx {
+                    depth: self.scopes.len(),
+                    breaks: Vec::new(),
+                });
                 let diverged = self.block(body);
                 let ctx = self.loops.pop();
                 let after = self.scopes.clone();

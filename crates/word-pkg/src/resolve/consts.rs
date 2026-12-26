@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use word_ast::ast::{Type, Expr, ExprKind, Span, ConstDecl, BinOp, UnOp};
-use word_parse::lexer::{Token, TokenKind};
-use word_parse::fold_module_consts;
+use word_ast::ast::{BinOp, ConstDecl, Expr, ExprKind, Span, Type, UnOp};
 use word_ast::sourcemap::SourceMap;
+use word_parse::fold_module_consts;
+use word_parse::lexer::{Token, TokenKind};
 
-use crate::graph::{CrateSpec, WorkspaceGraph};
-use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
-use super::symbols::{TokenizedFile, RawSymKind, RawCatalog, FileScope, ResolvedExports};
 use super::aliases::referenced_names;
 use super::errors::span_error;
+use super::symbols::{FileScope, RawCatalog, RawSymKind, ResolvedExports, TokenizedFile};
+use crate::graph::{CrateSpec, WorkspaceGraph};
+use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
 
 pub(super) type ConstValues = BTreeMap<String, ExprKind>;
 
@@ -37,7 +37,11 @@ pub(super) fn imported_const_values(
     let mut values = ConstValues::new();
     for dep in &spec.deps {
         let ident = &graph.crates[dep].ident;
-        for (name, value) in crate_exports.get(dep).iter().flat_map(|e| &e.pub_const_values) {
+        for (name, value) in crate_exports
+            .get(dep)
+            .iter()
+            .flat_map(|e| &e.pub_const_values)
+        {
             values.insert(format!("{ident}::{name}"), value.clone());
         }
     }
@@ -258,7 +262,10 @@ pub(super) fn eval_local_consts_iteratively(
     let mut order: Vec<String> = Vec::with_capacity(local_consts.len());
 
     for (root_name, (root_decl, _)) in local_consts {
-        if !root_decl.ty.is_integer() || values.contains_key(root_name) || state.contains_key(root_name) {
+        if !root_decl.ty.is_integer()
+            || values.contains_key(root_name)
+            || state.contains_key(root_name)
+        {
             continue;
         }
         let mut stack: Vec<(String, bool)> = vec![(root_name.clone(), false)];
@@ -505,12 +512,20 @@ pub(super) fn eval_const_expr_iter(
                     BinOp::BitAnd => Some(lv & rv),
                     BinOp::BitOr => Some(lv | rv),
                     BinOp::BitXor => Some(lv ^ rv),
-                    BinOp::Shl => u32::try_from(rv)
-                        .ok()
-                        .and_then(|s| if s < 64 { lv.checked_shl(s) } else { None }),
-                    BinOp::Shr => u32::try_from(rv)
-                        .ok()
-                        .and_then(|s| if s < 64 { lv.checked_shr(s) } else { None }),
+                    BinOp::Shl => u32::try_from(rv).ok().and_then(|s| {
+                        if s < 64 {
+                            lv.checked_shl(s)
+                        } else {
+                            None
+                        }
+                    }),
+                    BinOp::Shr => u32::try_from(rv).ok().and_then(|s| {
+                        if s < 64 {
+                            lv.checked_shr(s)
+                        } else {
+                            None
+                        }
+                    }),
                     _ => None,
                 };
                 let val = res.ok_or_else(|| {

@@ -35,7 +35,11 @@ pub fn cmd_fmt(args: &[String]) {
     for p in &paths {
         walk.argument(Path::new(p));
     }
-    let Walk { mut files, mut failed, .. } = walk;
+    let Walk {
+        mut files,
+        mut failed,
+        ..
+    } = walk;
     files.sort();
     files.dedup();
 
@@ -82,12 +86,17 @@ fn replace(path: &Path, content: &str) -> io::Result<()> {
     let target = fs::canonicalize(path)?;
     let meta = fs::metadata(&target)?;
     if !meta.is_file() {
-        return Err(io::Error::other("not a regular file; use `--check` to only inspect it"));
+        return Err(io::Error::other(
+            "not a regular file; use `--check` to only inspect it",
+        ));
     }
     let mut name = target.file_name().unwrap_or_default().to_os_string();
     name.push(".fmt.tmp");
     let tmp = target.with_file_name(name);
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
     let done = file
         .write_all(content.as_bytes())
         .and_then(|()| fs::set_permissions(&tmp, meta.permissions()))
@@ -125,8 +134,11 @@ impl Walk {
             Ok(_) => {}
             Err(e) => return self.report(path, &e),
         }
-        let listed = fs::read_dir(path)
-            .and_then(|entries| entries.map(|e| e.map(|e| e.path())).collect::<io::Result<Vec<_>>>());
+        let listed = fs::read_dir(path).and_then(|entries| {
+            entries
+                .map(|e| e.map(|e| e.path()))
+                .collect::<io::Result<Vec<_>>>()
+        });
         let mut children = match listed {
             Ok(children) => children,
             Err(e) => return self.report(path, &e),
@@ -159,7 +171,10 @@ pub fn format_source(src: &str) -> Result<String, String> {
 
 fn same_content(src: &str, before: &Scan, out: &str) -> Result<(), String> {
     let refuse = |detail: String| {
-        Err(format!("internal error [E_FMT_INTERNAL]: {}; nothing was written", detail))
+        Err(format!(
+            "internal error [E_FMT_INTERNAL]: {}; nothing was written",
+            detail
+        ))
     };
     let after = match Scan::new(out) {
         Ok(after) => after,
@@ -173,15 +188,23 @@ fn same_content(src: &str, before: &Scan, out: &str) -> Result<(), String> {
         .zip(new.iter().map(Some).chain(std::iter::repeat(None)))
         .take(old.len().max(new.len()))
         .find(|(x, y)| match (x, y) {
-            (Some(Piece::Token(k, x)), Some(Piece::Token(l, y))) => k != l || src[x.clone()] != out[y.clone()],
+            (Some(Piece::Token(k, x)), Some(Piece::Token(l, y))) => {
+                k != l || src[x.clone()] != out[y.clone()]
+            }
             (Some(Piece::Comment(x)), Some(Piece::Comment(y))) => src[x.clone()] != out[y.clone()],
             _ => true,
         });
     let Some((x, y)) = changed else { return Ok(()) };
     let show = |text: &str, piece: Option<&Piece>| {
-        piece.map_or("nothing".to_string(), |p| format!("`{}`", text[p.span()].escape_debug()))
+        piece.map_or("nothing".to_string(), |p| {
+            format!("`{}`", text[p.span()].escape_debug())
+        })
     };
-    refuse(format!("formatting would replace {} with {}", show(src, x), show(out, y)))
+    refuse(format!(
+        "formatting would replace {} with {}",
+        show(src, x),
+        show(out, y)
+    ))
 }
 
 fn layout(src: &str, pieces: &[Piece]) -> String {
@@ -202,9 +225,13 @@ fn layout(src: &str, pieces: &[Piece]) -> String {
         let is_close = |piece: &&Piece| matches!(piece, Piece::Token(TokenKind::RBrace, _));
         let clause = matches!(
             first,
-            Piece::Token(TokenKind::Req | TokenKind::Ens | TokenKind::Dec | TokenKind::Eff, _)
-        );
-        let level = indent.saturating_sub(line.iter().take_while(is_close).count()) + usize::from(clause);
+            Piece::Token(
+                TokenKind::Req | TokenKind::Ens | TokenKind::Dec | TokenKind::Eff,
+                _
+            )
+        ) || (indent > 0 && matches!(first, Piece::Token(TokenKind::Inv, _)));
+        let level =
+            indent.saturating_sub(line.iter().take_while(is_close).count()) + usize::from(clause);
         out.push_str(&"    ".repeat(level));
         end = first.span().start;
         let (mut opens, mut closes) = (0usize, 0usize);
@@ -233,6 +260,15 @@ fn layout(src: &str, pieces: &[Piece]) -> String {
 #[cfg(test)]
 mod tests {
     use super::format_source;
+
+    #[test]
+    fn loop_invariants_align_with_decreases_and_models_keep_top_level_invariants() {
+        let source = "opaque struct T { x: i64 }\nmodel n: i64 = x\ninv n >= 0\nfn run() {\nlet i = 2\nwhile i > 0\ninv i >= 0\ndec i\n{\ni = i - 1\n}\n}\n";
+        let formatted = format_source(source).unwrap();
+        assert!(formatted.contains("\nmodel n: i64 = x\ninv n >= 0\n"));
+        assert!(formatted.contains("\n    while i > 0\n        inv i >= 0\n        dec i\n    {"));
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
 
     #[test]
     fn fmt_is_idempotent_and_preserves_comments_and_m2a_syntax() {

@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use word_ast::ast::*;
-use word_smt::{Formula, LinExpr};
-use crate::confirm::Term;
 use crate::cap::fn_canonical_key;
+use crate::confirm::Term;
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{field_path, field_root};
 use crate::Verifier;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
 mod havoc;
 
 pub(crate) struct Scrutinee<'a> {
@@ -41,7 +41,13 @@ impl<'a> Verifier<'a> {
         out: &mut BTreeSet<String>,
     ) {
         let mut visiting = Vec::new();
-        self.collect_all_struct_slice_fields_generic_inner(sname, type_args, prefix, out, &mut visiting);
+        self.collect_all_struct_slice_fields_generic_inner(
+            sname,
+            type_args,
+            prefix,
+            out,
+            &mut visiting,
+        );
     }
 
     fn collect_all_struct_slice_fields_generic_inner(
@@ -84,11 +90,19 @@ impl<'a> Verifier<'a> {
                         }
                     }
                     Type::Struct(sub) => {
-                        self.collect_all_struct_slice_fields_generic_inner(sub, &[], &rel, out, visiting);
+                        self.collect_all_struct_slice_fields_generic_inner(
+                            sub,
+                            &[],
+                            &rel,
+                            out,
+                            visiting,
+                        );
                     }
                     Type::Generic { name: sub, args } => {
                         if self.structs.contains_key(sub) {
-                            self.collect_all_struct_slice_fields_generic_inner(sub, args, &rel, out, visiting);
+                            self.collect_all_struct_slice_fields_generic_inner(
+                                sub, args, &rel, out, visiting,
+                            );
                         } else {
                             out.insert(rel);
                         }
@@ -110,7 +124,10 @@ impl<'a> Verifier<'a> {
             sorted.dedup();
             let min_v = sorted[0] as i128;
             let max_v = sorted[sorted.len() - 1] as i128;
-            if sorted.len() > 32 && max_v.checked_sub(min_v).and_then(|d| d.checked_add(1)) != Some(sorted.len() as i128) {
+            if sorted.len() > 32
+                && max_v.checked_sub(min_v).and_then(|d| d.checked_add(1))
+                    != Some(sorted.len() as i128)
+            {
                 st.terms.borrow_mut().forget(var);
             }
             let contiguous = max_v
@@ -185,7 +202,11 @@ impl<'a> Verifier<'a> {
         } else if scr_is_view
             && matches!(
                 pty,
-                Type::Slice(_) | Type::Struct(_) | Type::Enum(_) | Type::Generic { .. } | Type::TypeParam(_)
+                Type::Slice(_)
+                    | Type::Struct(_)
+                    | Type::Enum(_)
+                    | Type::Generic { .. }
+                    | Type::TypeParam(_)
             )
         {
             Ownership::View
@@ -201,7 +222,11 @@ impl<'a> Verifier<'a> {
                 if is_builtin_os_result_enum(ename) {
                     st.linear_state.insert(
                         bname.to_string(),
-                        (ename.clone(), Ownership::Own, ResourceStatus::Live("Pending".to_string())),
+                        (
+                            ename.clone(),
+                            Ownership::Own,
+                            ResourceStatus::Live("Pending".to_string()),
+                        ),
                     );
                 }
                 if scr_is_view {
@@ -299,7 +324,11 @@ impl<'a> Verifier<'a> {
             Type::Struct(sname) => {
                 st.clear_struct_prefix_meta(bname);
                 self.register_struct_fields_ssa(st, bname, sname, 0);
-                if scr_is_view || !scr_buf_origins.is_empty() || scr_is_freed_slice || scr_is_stack_slice {
+                if scr_is_view
+                    || !scr_buf_origins.is_empty()
+                    || scr_is_freed_slice
+                    || scr_is_stack_slice
+                {
                     let mut all_slices = BTreeSet::new();
                     self.collect_all_struct_slice_fields_generic(sname, &[], "", &mut all_slices);
                     for rel in all_slices {
@@ -323,7 +352,11 @@ impl<'a> Verifier<'a> {
             Type::Generic { name: sname, args } if self.structs.contains_key(sname) => {
                 st.clear_struct_prefix_meta(bname);
                 self.register_struct_fields_ssa_generic(st, bname, sname, args, 0);
-                if scr_is_view || !scr_buf_origins.is_empty() || scr_is_freed_slice || scr_is_stack_slice {
+                if scr_is_view
+                    || !scr_buf_origins.is_empty()
+                    || scr_is_freed_slice
+                    || scr_is_stack_slice
+                {
                     let mut all_slices = BTreeSet::new();
                     self.collect_all_struct_slice_fields_generic(sname, args, "", &mut all_slices);
                     for rel in all_slices {
@@ -347,14 +380,24 @@ impl<'a> Verifier<'a> {
             Type::Resource { name, state } => {
                 st.linear_state.insert(
                     bname.to_string(),
-                    (name.clone(), Ownership::Own, ResourceStatus::Live(state.clone())),
+                    (
+                        name.clone(),
+                        Ownership::Own,
+                        ResourceStatus::Live(state.clone()),
+                    ),
                 );
             }
             _ => self.assume_range_for_type(st, pty, &ssa),
         }
     }
 
-    pub(crate) fn register_struct_fields_ssa(&self, st: &mut VerifyState, prefix: &str, sname: &str, depth: usize) {
+    pub(crate) fn register_struct_fields_ssa(
+        &self,
+        st: &mut VerifyState,
+        prefix: &str,
+        sname: &str,
+        depth: usize,
+    ) {
         self.register_struct_fields_ssa_generic(st, prefix, sname, &[], depth);
     }
 
@@ -389,10 +432,22 @@ impl<'a> Verifier<'a> {
                 let src_key = format!("{}.{}", src_prefix, fname);
                 match &fty {
                     Type::Struct(sub_sname) => {
-                        self.copy_struct_fields_ssa_inner(st, &dst_key, &src_key, sub_sname, &[], visiting);
+                        self.copy_struct_fields_ssa_inner(
+                            st,
+                            &dst_key,
+                            &src_key,
+                            sub_sname,
+                            &[],
+                            visiting,
+                        );
                     }
-                    Type::Generic { name: sub_sname, args } if self.structs.contains_key(sub_sname) => {
-                        self.copy_struct_fields_ssa_inner(st, &dst_key, &src_key, sub_sname, args, visiting);
+                    Type::Generic {
+                        name: sub_sname,
+                        args,
+                    } if self.structs.contains_key(sub_sname) => {
+                        self.copy_struct_fields_ssa_inner(
+                            st, &dst_key, &src_key, sub_sname, args, visiting,
+                        );
                     }
                     Type::Slice(_) => {
                         let src_len = st.current_ssa(&format!("{}.len", src_key));
@@ -476,7 +531,10 @@ impl<'a> Verifier<'a> {
         provided: &[(String, Expr)],
         visiting: &mut Vec<String>,
     ) {
-        let StructTy { name: sname, args: type_args } = ty;
+        let StructTy {
+            name: sname,
+            args: type_args,
+        } = ty;
         let tkey = struct_visit_key(sname, type_args);
         if visiting.contains(&tkey) {
             return;
@@ -487,32 +545,61 @@ impl<'a> Verifier<'a> {
             return;
         }
         visiting.push(tkey);
-        let provided_map: HashMap<&str, &Expr> = provided.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let provided_map: HashMap<&str, &Expr> =
+            provided.iter().map(|(k, v)| (k.as_str(), v)).collect();
         if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
             for (fname, fty, default_opt) in decl_fields {
                 let key = format!("{}.{}", prefix, fname);
-                let init_expr = provided_map.get(fname.as_str()).copied().or(default_opt.as_ref());
+                let init_expr = provided_map
+                    .get(fname.as_str())
+                    .copied()
+                    .or(default_opt.as_ref());
                 match &fty {
                     Type::Struct(sub_sname) => {
                         if let Some(Expr {
-                            kind: ExprKind::StructLit {
-                                name: lit_name,
-                                fields: lit_fields,
-                                type_args: lit_targs,
-                            },
+                            kind:
+                                ExprKind::StructLit {
+                                    name: lit_name,
+                                    fields: lit_fields,
+                                    type_args: lit_targs,
+                                },
                             ..
                         }) = init_expr
                         {
-                            self.bind_struct_lit_ssa_inner(f, st, &key, StructTy { name: lit_name, args: lit_targs }, lit_fields, visiting);
+                            self.bind_struct_lit_ssa_inner(
+                                f,
+                                st,
+                                &key,
+                                StructTy {
+                                    name: lit_name,
+                                    args: lit_targs,
+                                },
+                                lit_fields,
+                                visiting,
+                            );
                         } else if let Some(src_path) = init_expr.and_then(field_path) {
-                            self.copy_struct_fields_ssa_inner(st, &key, &src_path, sub_sname, &[], visiting);
+                            self.copy_struct_fields_ssa_inner(
+                                st,
+                                &key,
+                                &src_path,
+                                sub_sname,
+                                &[],
+                                visiting,
+                            );
                         } else {
-                            self.havoc_struct_fields_generic_inner(st, &key, sub_sname, &[], visiting);
-                            if let Some(call) = init_expr
-                            {
+                            self.havoc_struct_fields_generic_inner(
+                                st,
+                                &key,
+                                sub_sname,
+                                &[],
+                                visiting,
+                            );
+                            if let Some(call) = init_expr {
                                 if let Some(sig) = self.resolve_call_sig(f, call) {
                                     let ckey = fn_canonical_key(&sig);
-                                    if let Some(ro_flds) = self.fn_returns_ro_struct_fields.get(&ckey) {
+                                    if let Some(ro_flds) =
+                                        self.fn_returns_ro_struct_fields.get(&ckey)
+                                    {
                                         for rel in ro_flds {
                                             st.view_fields.insert(format!("{}.{}", key, rel));
                                         }
@@ -521,27 +608,50 @@ impl<'a> Verifier<'a> {
                             }
                         }
                     }
-                    Type::Generic { name: sub_sname, args: sub_args } if self.structs.contains_key(sub_sname) => {
+                    Type::Generic {
+                        name: sub_sname,
+                        args: sub_args,
+                    } if self.structs.contains_key(sub_sname) => {
                         if let Some(Expr {
-                            kind: ExprKind::StructLit {
-                                name: lit_name,
-                                fields: lit_fields,
-                                type_args: lit_targs,
-                            },
+                            kind:
+                                ExprKind::StructLit {
+                                    name: lit_name,
+                                    fields: lit_fields,
+                                    type_args: lit_targs,
+                                },
                             ..
                         }) = init_expr
                         {
-                            let eff_args = if lit_targs.is_empty() { sub_args.as_slice() } else { lit_targs.as_slice() };
-                            self.bind_struct_lit_ssa_inner(f, st, &key, StructTy { name: lit_name, args: eff_args }, lit_fields, visiting);
+                            let eff_args = if lit_targs.is_empty() {
+                                sub_args.as_slice()
+                            } else {
+                                lit_targs.as_slice()
+                            };
+                            self.bind_struct_lit_ssa_inner(
+                                f,
+                                st,
+                                &key,
+                                StructTy {
+                                    name: lit_name,
+                                    args: eff_args,
+                                },
+                                lit_fields,
+                                visiting,
+                            );
                         } else if let Some(src_path) = init_expr.and_then(field_path) {
-                            self.copy_struct_fields_ssa_inner(st, &key, &src_path, sub_sname, sub_args, visiting);
+                            self.copy_struct_fields_ssa_inner(
+                                st, &key, &src_path, sub_sname, sub_args, visiting,
+                            );
                         } else {
-                            self.havoc_struct_fields_generic_inner(st, &key, sub_sname, sub_args, visiting);
-                            if let Some(call) = init_expr
-                            {
+                            self.havoc_struct_fields_generic_inner(
+                                st, &key, sub_sname, sub_args, visiting,
+                            );
+                            if let Some(call) = init_expr {
                                 if let Some(sig) = self.resolve_call_sig(f, call) {
                                     let ckey = fn_canonical_key(&sig);
-                                    if let Some(ro_flds) = self.fn_returns_ro_struct_fields.get(&ckey) {
+                                    if let Some(ro_flds) =
+                                        self.fn_returns_ro_struct_fields.get(&ckey)
+                                    {
                                         for rel in ro_flds {
                                             st.view_fields.insert(format!("{}.{}", key, rel));
                                         }
@@ -608,7 +718,17 @@ impl<'a> Verifier<'a> {
         value: &Expr,
         val_info: &ExprInfo,
     ) {
-        self.bind_struct_value_ssa_generic(f, st, dst_prefix, StructTy { name: sname, args: &[] }, value, val_info);
+        self.bind_struct_value_ssa_generic(
+            f,
+            st,
+            dst_prefix,
+            StructTy {
+                name: sname,
+                args: &[],
+            },
+            value,
+            val_info,
+        );
     }
 
     pub(crate) fn bind_struct_value_ssa_generic(
@@ -620,7 +740,10 @@ impl<'a> Verifier<'a> {
         value: &Expr,
         val_info: &ExprInfo,
     ) {
-        let StructTy { name: sname, args: type_args } = ty;
+        let StructTy {
+            name: sname,
+            args: type_args,
+        } = ty;
         let same_path_copy = field_path(value).as_deref() == Some(dst_prefix);
         if !same_path_copy {
             if let ExprKind::StructLit {
@@ -629,11 +752,25 @@ impl<'a> Verifier<'a> {
                 type_args: lit_targs,
             } = &value.kind
             {
-                let eff_args = if lit_targs.is_empty() { type_args } else { lit_targs.as_slice() };
+                let eff_args = if lit_targs.is_empty() {
+                    type_args
+                } else {
+                    lit_targs.as_slice()
+                };
                 st.clear_struct_prefix_meta(dst_prefix);
                 let facts = (st.path_conds.len(), st.nonneg.clone());
                 let mut visiting = Vec::new();
-                self.bind_struct_lit_ssa_inner(f, st, dst_prefix, StructTy { name: lit_name, args: eff_args }, lit_fields, &mut visiting);
+                self.bind_struct_lit_ssa_inner(
+                    f,
+                    st,
+                    dst_prefix,
+                    StructTy {
+                        name: lit_name,
+                        args: eff_args,
+                    },
+                    lit_fields,
+                    &mut visiting,
+                );
                 st.path_conds.truncate(facts.0);
                 st.nonneg = facts.1;
                 self.bind_evaluated_fields_generic(st, dst_prefix, sname, eff_args, val_info);
@@ -655,7 +792,14 @@ impl<'a> Verifier<'a> {
                 }
             } else if let Some(src_path) = field_path(value) {
                 let mut visiting = Vec::new();
-                self.copy_struct_fields_ssa_inner(st, dst_prefix, &src_path, sname, type_args, &mut visiting);
+                self.copy_struct_fields_ssa_inner(
+                    st,
+                    dst_prefix,
+                    &src_path,
+                    sname,
+                    type_args,
+                    &mut visiting,
+                );
             } else {
                 st.clear_struct_prefix_meta(dst_prefix);
                 self.havoc_struct_fields_generic(st, dst_prefix, sname, type_args, 0);
@@ -705,7 +849,17 @@ impl<'a> Verifier<'a> {
         subst: &mut HashMap<String, LinExpr>,
     ) {
         let mut visiting = Vec::new();
-        self.bind_struct_lit_subst_inner(st, prefix, StructTy { name: sname, args: type_args }, provided, subst, &mut visiting);
+        self.bind_struct_lit_subst_inner(
+            st,
+            prefix,
+            StructTy {
+                name: sname,
+                args: type_args,
+            },
+            provided,
+            subst,
+            &mut visiting,
+        );
     }
 
     fn bind_struct_lit_subst_inner(
@@ -717,7 +871,10 @@ impl<'a> Verifier<'a> {
         subst: &mut HashMap<String, LinExpr>,
         visiting: &mut Vec<String>,
     ) {
-        let StructTy { name: sname, args: type_args } = ty;
+        let StructTy {
+            name: sname,
+            args: type_args,
+        } = ty;
         let tkey = struct_visit_key(sname, type_args);
         if visiting.contains(&tkey) {
             return;
@@ -727,30 +884,62 @@ impl<'a> Verifier<'a> {
             return;
         }
         visiting.push(tkey);
-        let provided_map: HashMap<&str, &Expr> = provided.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let provided_map: HashMap<&str, &Expr> =
+            provided.iter().map(|(k, v)| (k.as_str(), v)).collect();
         if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
             for (fname, fty, default_opt) in decl_fields {
                 let key = format!("{}.{}", prefix, fname);
-                let init_expr = provided_map.get(fname.as_str()).copied().or(default_opt.as_ref());
+                let init_expr = provided_map
+                    .get(fname.as_str())
+                    .copied()
+                    .or(default_opt.as_ref());
                 match &fty {
-                    Type::Struct(sub_sname) | Type::Generic { name: sub_sname, .. } => {
+                    Type::Struct(sub_sname)
+                    | Type::Generic {
+                        name: sub_sname, ..
+                    } => {
                         let sub_args: &[Type] = match &fty {
                             Type::Generic { args, .. } => args,
                             _ => &[],
                         };
                         if let Some(Expr {
-                            kind: ExprKind::StructLit {
-                                name: lit_name,
-                                fields: lit_fields,
-                                type_args: lit_targs,
-                            },
+                            kind:
+                                ExprKind::StructLit {
+                                    name: lit_name,
+                                    fields: lit_fields,
+                                    type_args: lit_targs,
+                                },
                             ..
                         }) = init_expr
                         {
-                            let eff_args = if lit_targs.is_empty() { sub_args } else { lit_targs.as_slice() };
-                            self.bind_struct_lit_subst_inner(st, &key, StructTy { name: lit_name, args: eff_args }, lit_fields, subst, visiting);
+                            let eff_args = if lit_targs.is_empty() {
+                                sub_args
+                            } else {
+                                lit_targs.as_slice()
+                            };
+                            self.bind_struct_lit_subst_inner(
+                                st,
+                                &key,
+                                StructTy {
+                                    name: lit_name,
+                                    args: eff_args,
+                                },
+                                lit_fields,
+                                subst,
+                                visiting,
+                            );
                         } else if let Some(src_path) = init_expr.and_then(field_path) {
-                            self.bind_struct_arg_subst_inner(st, &src_path, &key, StructTy { name: sub_sname, args: sub_args }, subst, visiting);
+                            self.bind_struct_arg_subst_inner(
+                                st,
+                                &src_path,
+                                &key,
+                                StructTy {
+                                    name: sub_sname,
+                                    args: sub_args,
+                                },
+                                subst,
+                                visiting,
+                            );
                         }
                     }
                     Type::Slice(_) => {
@@ -801,13 +990,18 @@ impl<'a> Verifier<'a> {
         info: &ExprInfo,
         out: &mut BTreeMap<String, String>,
     ) {
-        let bind = |st: &mut VerifyState, key: String, value: LinExpr, out: &mut BTreeMap<String, String>| {
+        let bind = |st: &mut VerifyState,
+                    key: String,
+                    value: LinExpr,
+                    out: &mut BTreeMap<String, String>| {
             let ssa = st.fresh("lit");
             st.equate(&ssa, value);
             out.insert(key, ssa);
         };
         match ty {
-            Type::Struct(sub) | Type::Generic { name: sub, .. } if self.structs.contains_key(sub) => {
+            Type::Struct(sub) | Type::Generic { name: sub, .. }
+                if self.structs.contains_key(sub) =>
+            {
                 let sub_args: &[Type] = match ty {
                     Type::Generic { args, .. } => args,
                     _ => &[],
@@ -818,7 +1012,19 @@ impl<'a> Verifier<'a> {
                 } else if let Some(path) = place {
                     let mut unused = HashMap::new();
                     let mut shape = BTreeMap::new();
-                    self.create_ret_struct_field_ssas_generic(st, RetFields { ret_var: "lit", ens_subst: &mut unused, out_field_ssas: &mut shape }, "", StructTy { name: sub, args: sub_args });
+                    self.create_ret_struct_field_ssas_generic(
+                        st,
+                        RetFields {
+                            ret_var: "lit",
+                            ens_subst: &mut unused,
+                            out_field_ssas: &mut shape,
+                        },
+                        "",
+                        StructTy {
+                            name: sub,
+                            args: sub_args,
+                        },
+                    );
                     shape
                         .into_keys()
                         .map(|rel| {
@@ -861,7 +1067,10 @@ impl<'a> Verifier<'a> {
             st,
             ret,
             rel_prefix,
-            StructTy { name: sname, args: &[] },
+            StructTy {
+                name: sname,
+                args: &[],
+            },
         );
     }
 
@@ -872,13 +1081,19 @@ impl<'a> Verifier<'a> {
         rel_prefix: &str,
         ty: StructTy<'_>,
     ) {
-        let StructTy { name: sname, args: type_args } = ty;
+        let StructTy {
+            name: sname,
+            args: type_args,
+        } = ty;
         let mut visiting = Vec::new();
         self.create_ret_struct_field_ssas_inner(
             st,
             ret,
             rel_prefix,
-            StructTy { name: sname, args: type_args },
+            StructTy {
+                name: sname,
+                args: type_args,
+            },
             &mut visiting,
         );
     }
@@ -891,8 +1106,15 @@ impl<'a> Verifier<'a> {
         ty: StructTy<'_>,
         visiting: &mut Vec<String>,
     ) {
-        let RetFields { ret_var, ens_subst, out_field_ssas } = ret;
-        let StructTy { name: sname, args: type_args } = ty;
+        let RetFields {
+            ret_var,
+            ens_subst,
+            out_field_ssas,
+        } = ret;
+        let StructTy {
+            name: sname,
+            args: type_args,
+        } = ty;
         let tkey = struct_visit_key(sname, type_args);
         if visiting.contains(&tkey) {
             return;
@@ -914,18 +1136,35 @@ impl<'a> Verifier<'a> {
                     Type::Struct(sub_sname) => {
                         self.create_ret_struct_field_ssas_inner(
                             st,
-                            RetFields { ret_var, ens_subst, out_field_ssas },
+                            RetFields {
+                                ret_var,
+                                ens_subst,
+                                out_field_ssas,
+                            },
                             &rel_key,
-                            StructTy { name: sub_sname, args: &[] },
+                            StructTy {
+                                name: sub_sname,
+                                args: &[],
+                            },
                             visiting,
                         );
                     }
-                    Type::Generic { name: sub_sname, args } => {
+                    Type::Generic {
+                        name: sub_sname,
+                        args,
+                    } => {
                         self.create_ret_struct_field_ssas_inner(
                             st,
-                            RetFields { ret_var, ens_subst, out_field_ssas },
+                            RetFields {
+                                ret_var,
+                                ens_subst,
+                                out_field_ssas,
+                            },
                             &rel_key,
-                            StructTy { name: sub_sname, args },
+                            StructTy {
+                                name: sub_sname,
+                                args,
+                            },
                             visiting,
                         );
                     }
@@ -1040,7 +1279,14 @@ impl<'a> Verifier<'a> {
         depth: usize,
     ) {
         let mut visiting = Vec::new();
-        self.register_struct_fields_ssa_generic_inner(st, prefix, sname, type_args, depth == 0, &mut visiting);
+        self.register_struct_fields_ssa_generic_inner(
+            st,
+            prefix,
+            sname,
+            type_args,
+            depth == 0,
+            &mut visiting,
+        );
     }
 
     fn register_struct_fields_ssa_generic_inner(
@@ -1082,10 +1328,19 @@ impl<'a> Verifier<'a> {
                         st.assume_slice_len_range(&len_ssa);
                     }
                     Type::Struct(sub) => {
-                        self.register_struct_fields_ssa_generic_inner(st, &key, sub, &[], false, visiting);
+                        self.register_struct_fields_ssa_generic_inner(
+                            st,
+                            &key,
+                            sub,
+                            &[],
+                            false,
+                            visiting,
+                        );
                     }
                     Type::Generic { name: sub, args } => {
-                        self.register_struct_fields_ssa_generic_inner(st, &key, sub, args, false, visiting);
+                        self.register_struct_fields_ssa_generic_inner(
+                            st, &key, sub, args, false, visiting,
+                        );
                     }
                     _ => self.assume_range_for_type(st, &fty, &ssa),
                 }
@@ -1097,7 +1352,11 @@ impl<'a> Verifier<'a> {
         visiting.pop();
     }
 
-    pub(crate) fn resolve_field_chain_type(&self, root_ty: &Type, fields: &[String]) -> Option<Type> {
+    pub(crate) fn resolve_field_chain_type(
+        &self,
+        root_ty: &Type,
+        fields: &[String],
+    ) -> Option<Type> {
         let mut cur = root_ty.clone();
         for fld in fields {
             match cur {
@@ -1136,7 +1395,6 @@ fn subst_struct_ty(ty: &Type, map: &HashMap<String, Type>) -> Type {
 }
 
 impl<'a> Verifier<'a> {
-
     pub(crate) fn assume_range_for_ssa_key(&self, st: &mut VerifyState, key: &str, ssa: &str) {
         if st.slice_len_keys.contains(key) {
             st.assume_slice_len_range(ssa);
@@ -1234,7 +1492,9 @@ impl<'a> Verifier<'a> {
             ExprKind::Var(v) => {
                 st.var_ownership.get(v) == Some(&Ownership::View) || st.ro_enum_vars.contains(v)
             }
-            ExprKind::EnumVariant { payload: Some(p), .. } => self.expr_is_view_static(f, p, st),
+            ExprKind::EnumVariant {
+                payload: Some(p), ..
+            } => self.expr_is_view_static(f, p, st),
             ExprKind::ArrayLit(xs) => xs.iter().any(|x| self.expr_is_view_static(f, x, st)),
             ExprKind::ArrayRepeat(x, _)
             | ExprKind::ArrayRepeatConst(x, _)
@@ -1264,8 +1524,13 @@ impl<'a> Verifier<'a> {
                         {
                             return true;
                         }
-                        if (matches!(sig.ret_ty, Type::Slice(_) | Type::Enum(_) | Type::Array(_, _) | Type::NamedArray(_, _))
-                            || self.is_generic_enum(&sig.ret_ty))
+                        if (matches!(
+                            sig.ret_ty,
+                            Type::Slice(_)
+                                | Type::Enum(_)
+                                | Type::Array(_, _)
+                                | Type::NamedArray(_, _)
+                        ) || self.is_generic_enum(&sig.ret_ty))
                             && (callee.starts_with("__iface::")
                                 || args.iter().any(|a| self.expr_is_view_static(f, a, st)))
                         {
@@ -1278,7 +1543,6 @@ impl<'a> Verifier<'a> {
             _ => false,
         }
     }
-
 }
 
 fn struct_visit_key(sname: &str, type_args: &[Type]) -> String {

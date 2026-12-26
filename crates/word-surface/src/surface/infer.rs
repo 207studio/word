@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use word_ast::ast::*;
 
 use super::{
-    SurfaceResolver, bind_ty, elem_ty, known_ty, strip_qualifier, substitute_type,
-    ty_mentions_any_tp, unify_type_params,
+    bind_ty, elem_ty, known_ty, strip_qualifier, substitute_type, ty_mentions_any_tp,
+    unify_type_params, SurfaceResolver,
 };
 
 impl SurfaceResolver {
@@ -285,12 +285,16 @@ impl SurfaceResolver {
         for (idx, stmt) in body.iter().enumerate() {
             if idx + 1 == len {
                 if let StmtKind::Expr(e) = &stmt.kind {
-                    return self.infer_expr_ty(e, &local_env).filter(|ty| *ty != Type::Infer);
+                    return self
+                        .infer_expr_ty(e, &local_env)
+                        .filter(|ty| *ty != Type::Infer);
                 }
                 return None;
             }
             match &stmt.kind {
-                StmtKind::Let { name, ty, value, .. } => {
+                StmtKind::Let {
+                    name, ty, value, ..
+                } => {
                     let t = if *ty == Type::Infer {
                         self.infer_expr_ty(value, &local_env)
                     } else {

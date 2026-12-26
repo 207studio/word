@@ -95,7 +95,11 @@ fn nested_diamond() -> IrModule {
         WORD,
         &[],
         vec![
-            block(0, vec![bin(2, IrBinOp::Lt, 0, 1)], branch(2, 1, &[], 2, &[])),
+            block(
+                0,
+                vec![bin(2, IrBinOp::Lt, 0, 1)],
+                branch(2, 1, &[], 2, &[]),
+            ),
             block(
                 1,
                 vec![constant(3, 0), bin(4, IrBinOp::Lt, 1, 3)],
@@ -132,7 +136,10 @@ fn nested_diamond() -> IrModule {
 fn optimizes_a_nested_diamond_with_block_parameters() {
     let opt = check(&nested_diamond(), &binary_args(&EDGES, &EDGES));
     assert_eq!(opt.functions[0].blocks.len(), 5);
-    assert_eq!(count(&opt, |i| matches!(i, Inst::ConstInt { val: -1, .. })), 0);
+    assert_eq!(
+        count(&opt, |i| matches!(i, Inst::ConstInt { val: -1, .. })),
+        0
+    );
     assert_eq!(run(&opt, &[2, 7]), scalar(162));
     assert_eq!(run(&opt, &[7, 2]), scalar(157));
 }
@@ -158,7 +165,9 @@ fn calling_program() -> IrModule {
             ],
             ret(10),
         )],
-        vec![WORD, WORD, PTR, WORD, WORD, WORD, WORD, WORD, WORD, WORD, WORD],
+        vec![
+            WORD, WORD, PTR, WORD, WORD, WORD, WORD, WORD, WORD, WORD, WORD,
+        ],
     );
     let smaller = func(
         &[WORD, WORD],
@@ -197,11 +206,7 @@ fn calling_program() -> IrModule {
         &[],
         vec![block(
             0,
-            vec![
-                constant(0, 6),
-                constant(1, 7),
-                bin(2, IrBinOp::Mul, 0, 1),
-            ],
+            vec![constant(0, 6), constant(1, 7), bin(2, IrBinOp::Mul, 0, 1)],
             ret(2),
         )],
         vec![WORD; 3],
@@ -218,7 +223,9 @@ fn calling_program() -> IrModule {
 fn optimizes_a_program_that_calls_between_functions() {
     let opt = check(&calling_program(), &binary_args(&EDGES, &EDGES));
     assert_eq!(opt.functions[3].leaf_const_ret, Some(42));
-    assert!(opt.functions[..3].iter().all(|f| f.leaf_const_ret.is_none()));
+    assert!(opt.functions[..3]
+        .iter()
+        .all(|f| f.leaf_const_ret.is_none()));
     assert!(opt.functions[1]
         .blocks
         .iter()

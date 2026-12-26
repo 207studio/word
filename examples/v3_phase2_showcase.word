@@ -140,14 +140,14 @@ fn main() -> i64 eff {ffi} {
 
     // 2 + 9 + 7 + 1 + 5 + 3 + 3 + 2 + 5 + 5 = 42
     let score: i64 = total
-        + left
-        + or_zero(wrapped)
-        + (explicit as i64)
-        + (h as i32 as i64)
-        + (scaled as i32 as i64)
-        + (typed.left as i64)
-        + narrow_widths()
-        + (magnitude as i64)
-        + showcase_add(2, 3);
+    + left
+    + or_zero(wrapped)
+    + (explicit as i64)
+    + (h as i32 as i64)
+    + (scaled as i32 as i64)
+    + (typed.left as i64)
+    + narrow_widths()
+    + (magnitude as i64)
+    + showcase_add(2, 3);
     ret score;
 }

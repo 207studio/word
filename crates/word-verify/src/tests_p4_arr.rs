@@ -10,7 +10,9 @@ fn parse(src: &str) -> Program {
 fn diags(program: &Program) -> Vec<Diagnostic> {
     let dir = std::env::temp_dir().join(format!("word_verify_arr_unused_{}", std::process::id()));
     let mut cache = ProofCache::load(&dir.to_string_lossy());
-    Verifier::new(program).verify_program(&mut cache, false).diagnostics
+    Verifier::new(program)
+        .verify_program(&mut cache, false)
+        .diagnostics
 }
 
 fn ok(src: &str) {
@@ -25,7 +27,9 @@ fn rejects(src: &str, code: &str) {
         "expected {} for:\n{}\ngot {:?}",
         code,
         src,
-        d.iter().map(|x| (x.code, x.message.clone())).collect::<Vec<_>>()
+        d.iter()
+            .map(|x| (x.code, x.message.clone()))
+            .collect::<Vec<_>>()
     );
 }
 
@@ -53,9 +57,14 @@ fn constant_reads_do_not_borrow_other_elements_or_old_values() {
 #[test]
 fn inout_array_contract_is_proved_and_learned_by_the_caller() {
     ok("fn set_first(inout a: [i64; 4]) ens a[0] == 1 { a[0] = 1; }");
-    ok("fn set_first(inout a: [i64; 4]) ens a[0] == 1 { a[0] = 1; } \
-        fn g() -> i64 ens ret == 1 { let a: [i64; 4] = [0, 0, 0, 0]; set_first(a); ret a[0] }");
-    rejects("fn bad(inout a: [i64; 4]) ens a[0] == 1 { a[1] = 1; }", "E_POSTCOND_FAIL");
+    ok(
+        "fn set_first(inout a: [i64; 4]) ens a[0] == 1 { a[0] = 1; } \
+        fn g() -> i64 ens ret == 1 { let a: [i64; 4] = [0, 0, 0, 0]; set_first(a); ret a[0] }",
+    );
+    rejects(
+        "fn bad(inout a: [i64; 4]) ens a[0] == 1 { a[1] = 1; }",
+        "E_POSTCOND_FAIL",
+    );
 }
 
 #[test]
@@ -73,9 +82,18 @@ fn contracts_over_by_value_array_parameters() {
 
 #[test]
 fn contract_indices_outside_the_model_stay_undecidable() {
-    rejects("fn f(a: [i64; 4]) req a[4] == 1 {}", "E_CONTRACT_UNDECIDABLE");
-    rejects("fn f(a: [i64; 4], i: i64) req i >= 0 && i < 4 && a[i] == 1 {}", "E_CONTRACT_UNDECIDABLE");
-    rejects("fn f(a: [i64; 65]) req a[0] == 1 {}", "E_CONTRACT_UNDECIDABLE");
+    rejects(
+        "fn f(a: [i64; 4]) req a[4] == 1 {}",
+        "E_CONTRACT_UNDECIDABLE",
+    );
+    rejects(
+        "fn f(a: [i64; 4], i: i64) req i >= 0 && i < 4 && a[i] == 1 {}",
+        "E_CONTRACT_UNDECIDABLE",
+    );
+    rejects(
+        "fn f(a: [i64; 65]) req a[0] == 1 {}",
+        "E_CONTRACT_UNDECIDABLE",
+    );
 }
 
 #[test]
@@ -238,22 +256,30 @@ fn call_with_inout_array_forgets_every_element() {
 #[test]
 fn callee_ens_gives_exactly_what_it_states() {
     let set = "fn set_first(inout a: [i64; 4]) ens a[0] == 1 { a[0] = 1; }";
-    ok(&format!("{set} fn g() -> i64 ens ret == 1 {{ let a: [i64; 4] = [0; 4]; set_first(a); ret a[0] }}"));
-    postfail(&format!("{set} fn g() -> i64 ens ret == 0 {{ let a: [i64; 4] = [0; 4]; set_first(a); ret a[1] }}"));
+    ok(&format!(
+        "{set} fn g() -> i64 ens ret == 1 {{ let a: [i64; 4] = [0; 4]; set_first(a); ret a[0] }}"
+    ));
+    postfail(&format!(
+        "{set} fn g() -> i64 ens ret == 0 {{ let a: [i64; 4] = [0; 4]; set_first(a); ret a[1] }}"
+    ));
 }
 
 #[test]
 fn by_value_array_callee_writes_reach_the_caller_at_runtime() {
     let mutate = "fn mutate(a: [i64; 2]) { a[0] = 9; }";
-    postfail(&format!("{mutate} fn g() -> i64 ens ret == 1 {{ let a: [i64; 2] = [1, 2]; mutate(a); ret a[0] }}"));
+    postfail(&format!(
+        "{mutate} fn g() -> i64 ens ret == 1 {{ let a: [i64; 2] = [1, 2]; mutate(a); ret a[0] }}"
+    ));
     postfail(&format!(
         "{mutate} fn mid(b: [i64; 2]) {{ mutate(b) }} fn g() -> i64 ens ret == 1 {{ let a: [i64; 2] = [1, 2]; mid(a); ret a[0] }}"
     ));
     postfail(
         "fn mutate(a: [i64; 2]) { a = [7, 7]; } fn g() -> i64 ens ret == 1 { let a: [i64; 2] = [1, 2]; mutate(a); ret a[0] }",
     );
-    ok("fn read(a: [i64; 2]) -> i64 { let b: [i64; 2] = a; b[0] = 9; ret b[0] } \
-        fn g() -> i64 ens ret == 1 { let a: [i64; 2] = [1, 2]; let x: i64 = read(a); ret a[0] }");
+    ok(
+        "fn read(a: [i64; 2]) -> i64 { let b: [i64; 2] = a; b[0] = 9; ret b[0] } \
+        fn g() -> i64 ens ret == 1 { let a: [i64; 2] = [1, 2]; let x: i64 = read(a); ret a[0] }",
+    );
 }
 
 #[test]
@@ -269,10 +295,15 @@ fn callee_facts_about_its_written_parameter_do_not_leak() {
 #[test]
 fn aliasing_array_arguments_with_a_writer_are_rejected() {
     let pair = "fn pair(x: [i64; 2], y: [i64; 2]) -> i64 ens ret == y[0] { x[0] = 9; ret y[0] }";
-    rejects(&format!("{pair} fn g() {{ let a: [i64; 2] = [1, 2]; let r: i64 = pair(a, a); }}"), "E_ALIAS_CONFLICT");
+    rejects(
+        &format!("{pair} fn g() {{ let a: [i64; 2] = [1, 2]; let r: i64 = pair(a, a); }}"),
+        "E_ALIAS_CONFLICT",
+    );
     ok(&format!("{pair} fn g() {{ let a: [i64; 2] = [1, 2]; let b: [i64; 2] = a; let r: i64 = pair(a, b); }}"));
-    ok("fn pair(x: [i64; 2], y: [i64; 2]) -> i64 ens ret == y[0] { ret y[0] + 0 * x[0] } \
-        fn g() { let a: [i64; 2] = [1, 2]; let r: i64 = pair(a, a); }");
+    ok(
+        "fn pair(x: [i64; 2], y: [i64; 2]) -> i64 ens ret == y[0] { ret y[0] + 0 * x[0] } \
+        fn g() { let a: [i64; 2] = [1, 2]; let r: i64 = pair(a, a); }",
+    );
     rejects(
         "struct S { v: [i64; 2] } fn w(x: [i64; 2], s: S) { x[0] = 9; } \
          fn g() { let s: S = S { v: [1, 2] }; w(s.v, s) }",
@@ -318,7 +349,9 @@ fn projections_of_the_array_end_tracking() {
 #[test]
 fn inout_element_arguments_forget_the_array() {
     let bump = "fn bump(inout x: i64) { x = 9; }";
-    postfail(&format!("{bump} fn f() -> i64 ens ret == 1 {{ let a: [i64; 2] = [1, 2]; bump(a[0]); ret a[0] }}"));
+    postfail(&format!(
+        "{bump} fn f() -> i64 ens ret == 1 {{ let a: [i64; 2] = [1, 2]; bump(a[0]); ret a[0] }}"
+    ));
     postfail(&format!(
         "{bump} fn f(n: i64) -> i64 req n >= 0 ens ret == 1 {{ let a: [i64; 2] = [1, 2]; let i: i64 = 0; \
          while i < n inv i >= 0 dec n - i {{ bump(a[0]); i = i + 1; }} ret a[0] }}"
@@ -339,23 +372,36 @@ fn element_ranges_come_from_the_element_type() {
     ok("fn f(a: [u8; 4], i: i64) -> i64 req i >= 0 && i < 4 ens ret >= 0 && ret <= 255 { ret a[i] as i64 }");
     postfail("fn f(a: [u8; 4]) -> i64 ens ret <= 254 { ret a[0] as i64 }");
     postfail("fn f(a: [i64; 4]) -> i64 ens ret >= 0 { ret a[0] }");
-    ok("fn set(inout a: [u8; 2]) { a[0] = 200; } fn f() -> i64 ens ret >= 0 && ret <= 255 \
-        { let a: [u8; 2] = [1, 2]; set(a); ret a[0] as i64 }");
+    ok(
+        "fn set(inout a: [u8; 2]) { a[0] = 200; } fn f() -> i64 ens ret >= 0 && ret <= 255 \
+        { let a: [u8; 2] = [1, 2]; set(a); ret a[0] as i64 }",
+    );
 }
 
 #[test]
 fn bool_arrays_keep_the_bool_encoding() {
     ok("fn f() -> bool ens ret { let a: [bool; 2] = [false, false]; a[1] = true; ret a[1] }");
     ok("fn need(a: [bool; 2]) req a[0] && !a[1] {} fn g() { need([true, false]) }");
-    rejects("fn need(a: [bool; 2]) req a[0] {} fn g() { let a: [bool; 2] = [false, true]; need(a) }", "E_PRECOND_FAIL");
-    postfail("fn f(c: bool) -> bool ens ret { let a: [bool; 2] = [true, true]; a[0] = c; ret a[0] }");
+    rejects(
+        "fn need(a: [bool; 2]) req a[0] {} fn g() { let a: [bool; 2] = [false, true]; need(a) }",
+        "E_PRECOND_FAIL",
+    );
+    postfail(
+        "fn f(c: bool) -> bool ens ret { let a: [bool; 2] = [true, true]; a[0] = c; ret a[0] }",
+    );
 }
 
 #[test]
 fn narrow_index_types_and_out_of_bounds_writes() {
     ok("fn f(i: u8) -> i64 req i < 4 ens ret == 9 { let a: [i64; 4] = [0; 4]; a[i] = 9; ret a[i] }");
-    rejects("fn f() { let a: [i64; 4] = [0; 4]; a[4] = 1; }", "E_BOUNDS_UNPROVEN");
-    rejects("fn f() -> i64 { let a: [i64; 4] = [0; 4]; ret a[4] }", "E_BOUNDS_UNPROVEN");
+    rejects(
+        "fn f() { let a: [i64; 4] = [0; 4]; a[4] = 1; }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    rejects(
+        "fn f() -> i64 { let a: [i64; 4] = [0; 4]; ret a[4] }",
+        "E_BOUNDS_UNPROVEN",
+    );
 }
 
 #[test]
@@ -407,7 +453,10 @@ fn reassigning_an_array_inside_a_loop_forgets_it() {
 #[test]
 fn element_conditions_guard_later_obligations() {
     ok("fn need(x: i64) req x == 1 {} fn f(a: [i64; 2]) { if a[1] == 1 { need(a[1]) } }");
-    rejects("fn need(x: i64) req x == 1 {} fn f(a: [i64; 2]) { if a[1] == 1 { need(a[0]) } }", "E_PRECOND_FAIL");
+    rejects(
+        "fn need(x: i64) req x == 1 {} fn f(a: [i64; 2]) { if a[1] == 1 { need(a[0]) } }",
+        "E_PRECOND_FAIL",
+    );
 }
 
 #[test]
@@ -422,13 +471,21 @@ fn const_sized_arrays_and_element_termination_measures() {
 
 #[test]
 fn element_contracts_that_need_entry_values_stay_undecidable() {
-    rejects("fn f(inout a: [i64; 2]) ens a[0] == old(a[0]) { a[1] = 9; }", "E_CONTRACT_UNDECIDABLE");
-    rejects("fn f() -> [i64; 2] ens ret[0] == 1 { ret [1, 0] }", "E_POSTCOND_UNPROVEN");
+    rejects(
+        "fn f(inout a: [i64; 2]) ens a[0] == old(a[0]) { a[1] = 9; }",
+        "E_CONTRACT_UNDECIDABLE",
+    );
+    rejects(
+        "fn f() -> [i64; 2] ens ret[0] == 1 { ret [1, 0] }",
+        "E_POSTCOND_UNPROVEN",
+    );
 }
 
 #[test]
 fn a_local_named_v_does_not_stand_in_for_the_result() {
-    let d = diags(&parse("fn f() -> [i64; 2] ens v[0] == 1 { let v: [i64; 2] = [1, 0]; ret [0, 0] }"));
+    let d = diags(&parse(
+        "fn f() -> [i64; 2] ens v[0] == 1 { let v: [i64; 2] = [1, 0]; ret [0, 0] }",
+    ));
     assert!(d.iter().any(|x| x.code == "E_POSTCOND_UNPROVEN"), "{d:?}");
 }
 

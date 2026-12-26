@@ -9,10 +9,10 @@ use crate::decls::{
     hash_resource_decl, hash_struct_decl, hash_type_alias,
 };
 use crate::hasher::DomainHasher;
-use crate::index::{ProgramIndex, last_segment};
+use crate::index::{last_segment, ProgramIndex};
 use crate::refs::{
-    SymbolRefs, collect_expr_refs, collect_extern_sig_refs, collect_fn_sig_refs, collect_iface_refs,
-    collect_type_refs,
+    collect_expr_refs, collect_extern_sig_refs, collect_fn_sig_refs, collect_iface_refs,
+    collect_type_refs, SymbolRefs,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,7 +29,12 @@ struct Expansion {
 }
 
 impl<'a> ProgramIndex<'a> {
-    pub(crate) fn expand_and_hash(&self, h: &mut DomainHasher, refs: &mut SymbolRefs, closure: Closure) {
+    pub(crate) fn expand_and_hash(
+        &self,
+        h: &mut DomainHasher,
+        refs: &mut SymbolRefs,
+        closure: Closure,
+    ) {
         let expansion = self.expand_refs(refs, closure);
         self.hash_expansion(h, refs, closure, expansion);
     }
@@ -256,8 +261,16 @@ impl<'a> ProgramIndex<'a> {
         h.write_u64(refs.types.len() as u64);
         for tname in &refs.types {
             h.write_str(tname);
-            let structs = self.struct_map.get(tname.as_str()).map(Vec::as_slice).unwrap_or(&[]);
-            let enums = self.enum_map.get(tname.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            let structs = self
+                .struct_map
+                .get(tname.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let enums = self
+                .enum_map
+                .get(tname.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             h.write_u64(structs.len() as u64);
             for s in structs {
                 hash_struct_decl(h, s);

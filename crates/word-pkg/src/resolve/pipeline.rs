@@ -1,24 +1,31 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use word_ast::ast::{Program, ConstDecl};
+use word_ast::ast::{ConstDecl, Program};
 use word_ast::sourcemap::SourceMap;
 
-use crate::graph::{CrateSpec, WorkspaceGraph};
-use crate::PkgError;
+use super::collect::{collect_declarations, record_local_visibility};
+use super::consts::eval_local_consts_iteratively;
+use super::decls::{
+    finish_consts, resolve_const_values, resolve_enums, resolve_resources, resolve_structs,
+    resolve_type_aliases,
+};
+use super::front_end::{parse_crate, CrateInput, FrontEnd};
+use super::functions::{resolve_drops, resolve_externs, resolve_functions};
+use super::iface_decls::{apply_impl_visibility, resolve_iface_impls, resolve_ifaces};
+use super::pub_vis::PubItem;
+use super::sources::tokenize_workspace;
+use super::symbols::{
+    insert_sym_vis, insert_type_vis, mangle, reject_reserved_identifiers, reserved_link_names,
+    FileScope, LocalCrateSymbols, RawCatalog, RawSymKind, ResolvedExports, SymVis, TokenizedFile,
+    TypeVis,
+};
+use super::types::ResolveCtx;
+use super::verify::build_verify_program;
 use super::ResolvedCrate;
 use super::ResolvedWorkspace;
-use super::symbols::{TokenizedFile, RawSymKind, RawCatalog, FileScope, LocalCrateSymbols, ResolvedExports, TypeVis, SymVis, mangle, insert_type_vis, insert_sym_vis, reserved_link_names, reject_reserved_identifiers};
-use super::sources::tokenize_workspace;
-use super::consts::eval_local_consts_iteratively;
-use super::types::ResolveCtx;
-use super::functions::{resolve_functions, resolve_externs, resolve_drops};
-use super::pub_vis::PubItem;
-use super::front_end::{CrateInput, FrontEnd, parse_crate};
-use super::collect::{collect_declarations, record_local_visibility};
-use super::decls::{resolve_const_values, finish_consts, resolve_resources, resolve_enums, resolve_structs, resolve_type_aliases};
-use super::iface_decls::{resolve_iface_impls, apply_impl_visibility, resolve_ifaces};
-use super::verify::build_verify_program;
+use crate::graph::{CrateSpec, WorkspaceGraph};
+use crate::PkgError;
 
 pub(super) struct Globals {
     pub(super) const_values: BTreeMap<String, i64>,
@@ -79,6 +86,7 @@ impl<'a> CrateScope<'a> {
 
 struct Workspace<'g> {
     graph: &'g WorkspaceGraph,
+    linked_root: Option<&'g str>,
     source_map: SourceMap,
     raw_catalogs: BTreeMap<String, RawCatalog>,
     crate_exports: BTreeMap<String, ResolvedExports>,
@@ -90,6 +98,13 @@ struct Workspace<'g> {
 impl ResolvedWorkspace {
     /// Resolves all crates in an already-loaded [`WorkspaceGraph`].
     pub fn from_graph(graph: WorkspaceGraph) -> Result<Self, PkgError> {
+        Self::resolve_graph(graph, None)
+    }
+
+    pub(super) fn resolve_graph(
+        graph: WorkspaceGraph,
+        linked_root: Option<&str>,
+    ) -> Result<Self, PkgError> {
         let mut source_map = SourceMap::new();
         let (mut tokenized_crates, raw_catalogs) = tokenize_workspace(&graph, &mut source_map)?;
         let reserved = reserved_link_names(&graph, &raw_catalogs);
@@ -99,6 +114,7 @@ impl ResolvedWorkspace {
         let globals = seed_global_visibility(&graph, &raw_catalogs)?;
         let mut workspace = Workspace {
             graph: &graph,
+            linked_root,
             source_map,
             raw_catalogs,
             crate_exports: BTreeMap::new(),
@@ -169,7 +185,12 @@ impl<'g> Workspace<'g> {
             .structs
             .iter()
             .map(|(_, s)| (s.name.clone(), s.type_params.len()))
-            .chain(decls.enums.iter().map(|(_, e)| (e.name.clone(), e.type_params.len())))
+            .chain(
+                decls
+                    .enums
+                    .iter()
+                    .map(|(_, e)| (e.name.clone(), e.type_params.len())),
+            )
             .collect();
 
         record_local_visibility(spec, &local_symbols, &mut self.globals)?;
@@ -199,7 +220,8 @@ impl<'g> Workspace<'g> {
         let resources = resolve_resources(spec, decls.resources, &mut exports);
         let enums = resolve_enums(&scope, decls.enums, &mut exports)?;
         let structs = resolve_structs(&scope, decls.structs, &mut exports)?;
-        let type_aliases = resolve_type_aliases(&scope, decls.aliases, &bound_aliases, &mut exports)?;
+        let type_aliases =
+            resolve_type_aliases(&scope, decls.aliases, &bound_aliases, &mut exports)?;
         let (iface_impl_fn_vis, iface_impls) = resolve_iface_impls(&scope, decls.iface_impls)?;
         apply_impl_visibility(
             &iface_impl_fn_vis,
@@ -255,8 +277,14 @@ impl<'g> Workspace<'g> {
             spec.allowed_effects.as_ref(),
         );
 
-        let (verify_program, resolved_program) =
-            build_verify_program(cname, &own_program, self.graph, &self.resolved_crates, &self.source_map)?;
+        let (verify_program, resolved_program) = build_verify_program(
+            cname,
+            &own_program,
+            self.graph,
+            &self.resolved_crates,
+            &self.source_map,
+            self.linked_root == Some(cname),
+        )?;
 
         self.crate_exports.insert(cname.to_string(), exports);
         self.resolved_crates.insert(
@@ -290,8 +318,7 @@ fn seed_global_visibility(
     // - mangled type name (struct/enum/resource) -> (owner_crate, orig_name, is_pub, kind)
     // - mangled const name -> (owner_crate, orig_name, is_pub)
     // - mangled fn name -> (owner_crate, orig_name, is_pub)
-    let mut global_type_vis: BTreeMap<String, (String, String, bool, RawSymKind)> =
-        BTreeMap::new();
+    let mut global_type_vis: BTreeMap<String, (String, String, bool, RawSymKind)> = BTreeMap::new();
     let mut global_const_vis: BTreeMap<String, (String, String, bool)> = BTreeMap::new();
     let mut global_fn_vis: BTreeMap<String, (String, String, bool)> = BTreeMap::new();
     for (other_name, cat) in raw_catalogs {

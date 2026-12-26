@@ -1,11 +1,11 @@
 use word_ast::ast::*;
 
-use word_ir::ir::{IrBinOp, IrRetTy, IrType, IrUnOp, Inst, MemWidth, Terminator, ValueId};
+use crate::lower::{is_array_literal, Binding, FnLowerCtx, Place};
+use crate::lower_ext::is_diverging_call;
+use word_ir::ir::{Inst, IrBinOp, IrRetTy, IrType, IrUnOp, MemWidth, Terminator, ValueId};
 use word_ir::layout::{
     checked_binop, flatten_field_access, ir_type_of, is_numeric_literal, mem_width_of,
 };
-use crate::lower::{is_array_literal, Binding, FnLowerCtx, Place};
-use crate::lower_ext::is_diverging_call;
 
 fn is_legacy_class(ty: IrType) -> bool {
     matches!(
@@ -93,9 +93,7 @@ fn int_op(op: BinOp) -> Result<IrBinOp, String> {
         BinOp::Le => IrBinOp::Le,
         BinOp::Gt => IrBinOp::Gt,
         BinOp::Ge => IrBinOp::Ge,
-        BinOp::And | BinOp::Or => {
-            return Err("lower: internal: short-circuit operator".to_string())
-        }
+        BinOp::And | BinOp::Or => return Err("lower: internal: short-circuit operator".to_string()),
     })
 }
 
@@ -107,9 +105,7 @@ enum Literal {
 
 fn literal_int_op(op: BinOp, a: i64, b: i64) -> Option<i64> {
     match op {
-        BinOp::Shr => (0..64)
-            .contains(&b)
-            .then(|| ((a as u64) >> b) as i64),
+        BinOp::Shr => (0..64).contains(&b).then(|| ((a as u64) >> b) as i64),
         BinOp::Add
         | BinOp::Sub
         | BinOp::Mul
@@ -603,7 +599,10 @@ impl<'a> FnLowerCtx<'a> {
             return Ok(v);
         }
         if to == IrType::Bool || matches!(from, IrType::Ptr | IrType::Unit) && to.is_float() {
-            return Err(format!("lower: unsupported cast from {:?} to {:?}", from, to));
+            return Err(format!(
+                "lower: unsupported cast from {:?} to {:?}",
+                from, to
+            ));
         }
         Ok(self.emit_cast(v, to))
     }
@@ -665,12 +664,7 @@ impl<'a> FnLowerCtx<'a> {
         Ok((lv, rv))
     }
 
-    fn lower_binop(
-        &mut self,
-        op: BinOp,
-        lhs: &Expr,
-        rhs: &Expr,
-    ) -> Result<ValueId, String> {
+    fn lower_binop(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<ValueId, String> {
         let compare = matches!(
             op,
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
@@ -708,8 +702,8 @@ impl<'a> FnLowerCtx<'a> {
         };
         let res_ty = if compare { IrType::Bool } else { operand };
         let out = self.emit_binop(ir_op, lv, rv, res_ty);
-        let renormalise = is_narrow(operand)
-            && (op == BinOp::Shl || op == BinOp::Shr && operand.is_signed());
+        let renormalise =
+            is_narrow(operand) && (op == BinOp::Shl || op == BinOp::Shr && operand.is_signed());
         Ok(if renormalise {
             self.emit_cast(out, operand)
         } else {
@@ -772,8 +766,7 @@ impl<'a> FnLowerCtx<'a> {
 
     fn lower_field_read(&mut self, expr: &Expr) -> Result<ValueId, String> {
         let (root, fields) = flatten_field_access(expr);
-        let root_ty =
-            self.require_type(root, "lower: cannot infer base type of field access")?;
+        let root_ty = self.require_type(root, "lower: cannot infer base type of field access")?;
         let (total_off, final_ty) = self
             .mod_ctx
             .layouts
@@ -846,9 +839,9 @@ impl<'a> FnLowerCtx<'a> {
         let inferred = match local {
             Some(local) => Some(local),
             None if *ty != Type::Infer => Some(ty.clone()),
-            None if is_array_literal(value) => Some(
-                self.require_type(value, "lower: cannot infer the type of an array literal")?,
-            ),
+            None if is_array_literal(value) => {
+                Some(self.require_type(value, "lower: cannot infer the type of an array literal")?)
+            }
             None => None,
         };
         let needs_value = *ty == Type::Infer && inferred.as_ref().is_none_or(Type::is_numeric);
@@ -1206,6 +1199,23 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     pub(crate) fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+        if !self.mod_ctx.track_lines {
+            return self.lower_stmt_body(stmt);
+        }
+        let saved = self.source;
+        if stmt.span.line != 0 {
+            self.source = Some(word_ir::debug::SourceLocation {
+                file_id: stmt.span.file_id,
+                line: u32::try_from(stmt.span.line).map_err(|_| "source line overflow")?,
+            });
+            self.emit_line();
+        }
+        let result = self.lower_stmt_body(stmt);
+        self.source = saved;
+        result
+    }
+
+    fn lower_stmt_body(&mut self, stmt: &Stmt) -> Result<(), String> {
         match &stmt.kind {
             StmtKind::Let {
                 name,
@@ -1246,8 +1256,7 @@ impl<'a> FnLowerCtx<'a> {
                 self.lower_match(scrutinee, (arms, hir_arms), Some((target_slot, &eff_ty)))?;
                 let mut binding = Binding::new(Place::Slot(target_slot), eff_ty.clone(), false);
                 if !self.cur_terminated && self.mod_ctx.drops.needs_drop(&eff_ty) {
-                    binding.drop =
-                        Some(self.register_droppable(Place::Slot(target_slot), eff_ty));
+                    binding.drop = Some(self.register_droppable(Place::Slot(target_slot), eff_ty));
                 }
                 self.vars.insert(name.clone(), binding);
                 Ok(())

@@ -12,18 +12,28 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-FAMILIES = (
+LIA_FAMILIES = (
     "lin_conj", "bool_mix", "small_box", "cg_gap",
     "branch_bound", "fm_chain", "boundary", "implication",
 )
+LOGICS = {
+    "QF_LIA": LIA_FAMILIES,
+    "QF_NIA": ("square", "product", "index_2d"),
+    "QF_ALIA": ("store_same", "store_diff"),
+    "QF_BV": ("xor_cancel", "low_mask", "shift_bound"),
+}
+FAMILIES = tuple(itertools.chain.from_iterable(LOGICS.values()))
+THEORIES = FAMILIES[len(LIA_FAMILIES):]
 KINDS = ("check_sat", "implication")
 VERDICTS = ("sat", "unsat", "unknown")
 ROW_KEYS = frozenset(("id", "family", "kind", "vars", "smtlib2", "result", "model", "reason"))
+WORD_KEYS = (ROW_KEYS - {"result", "model", "reason"}) | {"word"}
 BOX = range(-5, 6)
 BOX_MAX_VARS = 3
 FLOOR_MIN_ROWS = 64
@@ -69,6 +79,8 @@ class Atom:
 class Script:
     spellings: list
     assertions: list
+    sorts: list
+    logic: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -97,7 +109,9 @@ class Analysis:
     small_box_decided: int = 0
 
     def fail(self, row, code, detail):
-        self.failures.append(Failure(row["id"], code, row["family"], detail, row["smtlib2"] or ""))
+        source = row.get("word", "")
+        script = (source + "\n" if source else "") + (row["smtlib2"] or "")
+        self.failures.append(Failure(row["id"], code, row["family"], detail, script))
 
 
 def parse_sexprs(text):
@@ -123,8 +137,14 @@ def parse_sexprs(text):
     return stack[0]
 
 
+CONST_ARRAY = parse_sexprs("(as const (Array Int Int))")[0]
+
+
 def compile_atom(atom, env):
     if not atom.quoted:
+        if re.fullmatch(r"#x[0-9a-fA-F]+", atom.name):
+            number = int(atom.name[2:], 16)
+            return 4 * (len(atom.name) - 2), lambda values: number
         if atom.name in ("true", "false"):
             truth = atom.name == "true"
             return "Bool", lambda values: truth
@@ -136,8 +156,8 @@ def compile_atom(atom, env):
             return "Int", lambda values: number
     if atom.name not in env:
         raise SmtError(f"undeclared symbol `{atom.name}`")
-    index = env[atom.name]
-    return "Int", lambda values: values[index]
+    index, sort = env[atom.name]
+    return sort, lambda values: values[index]
 
 
 def conjunction(parts):
@@ -168,6 +188,11 @@ def chain(relation, parts):
 def compile_term(node, env):
     if isinstance(node, Atom):
         return compile_atom(node, env)
+    if len(node) == 2 and node[0] == CONST_ARRAY:
+        sort, initial = compile_term(node[1], env)
+        if sort != "Int":
+            raise SmtError("expected an integer array initializer")
+        return "Array", lambda values: lambda index: initial(values)
     if len(node) < 2 or not isinstance(node[0], Atom) or node[0].quoted:
         raise SmtError("expected an operator application")
     op = node[0].name
@@ -180,6 +205,27 @@ def compile_term(node, env):
         if not ok:
             raise SmtError(f"ill-sorted or wrong arity application of `{op}`")
 
+    if op == "store":
+        require(sorts == ["Array", "Int", "Int"])
+        array, key, value = parts
+        return "Array", lambda v: lambda i: value(v) if key(v) == i else array(v)(i)
+    if op == "select":
+        require(sorts == ["Array", "Int"])
+        array, key = parts
+        return "Int", lambda v: array(v)(key(v))
+    if op in ("bvxor", "bvand", "bvshl", "bvlshr", "bvult", "bvule"):
+        width = sorts[0]
+        require(isinstance(width, int) and sorts == [width, width])
+        left, right = parts
+        if op in ("bvult", "bvule"):
+            return "Bool", chain(operator.lt if op == "bvult" else operator.le, parts)
+        if op == "bvshl":
+            def shift(v):
+                amount = right(v)
+                return 0 if amount >= width else (left(v) << amount) & ((1 << width) - 1)
+            return width, shift
+        operation = {"bvxor": operator.xor, "bvand": operator.and_, "bvlshr": operator.rshift}[op]
+        return width, lambda v: operation(left(v), right(v))
     if op == "not":
         require(sorts == ["Bool"])
         inner = parts[0]
@@ -192,10 +238,10 @@ def compile_term(node, env):
         premises, conclusion = conjunction(parts[:-1]), parts[-1]
         return "Bool", lambda values: not premises(values) or conclusion(values)
     if op == "=":
-        require(count >= 2 and len(set(sorts)) == 1)
+        require(count >= 2 and len(set(sorts)) == 1 and sorts[0] != "Array")
         return "Bool", chain(operator.eq, parts)
     if op == "distinct":
-        require(count >= 2 and len(set(sorts)) == 1)
+        require(count >= 2 and len(set(sorts)) == 1 and sorts[0] != "Array")
         return "Bool", lambda values: len({part(values) for part in parts}) == count
     if op in COMPARISONS:
         require(count >= 2 and all(sort == "Int" for sort in sorts))
@@ -217,26 +263,41 @@ def compile_term(node, env):
     raise SmtError(f"unsupported operator `{op}`")
 
 
+def read_sort(sort):
+    if isinstance(sort, Atom) and sort.is_word("Int"):
+        return "Int"
+    if (isinstance(sort, list) and len(sort) == 3 and all(isinstance(s, Atom) for s in sort)
+            and sort[0].is_word("_") and sort[1].is_word("BitVec")
+            and sort[2].spelling in ("8", "16", "32", "64")):
+        return int(sort[2].name)
+    raise SmtError("unsupported constant sort")
+
+
 def read_script(text):
     env = {}
-    script = Script([], [])
+    script = Script([], [], [])
     checks = 0
     for command in parse_sexprs(text):
         if not isinstance(command, list) or not command or not isinstance(command[0], Atom):
             raise SmtError("expected a command")
         head = command[0]
-        if head.is_word("exit") or head.is_word("set-logic") and len(command) == 2:
+        if head.is_word("exit"):
             continue
         if checks:
             raise SmtError("command after check-sat")
-        if head.is_word("declare-const") and len(command) == 3:
-            name, sort = command[1], command[2]
-            if not isinstance(name, Atom) or not isinstance(sort, Atom) or not sort.is_word("Int"):
-                raise SmtError("only Int constants are supported")
+        if head.is_word("set-logic") and len(command) == 2 and isinstance(command[1], Atom):
+            if script.logic or env or script.assertions:
+                raise SmtError("misplaced set-logic")
+            script.logic = command[1].spelling
+        elif head.is_word("declare-const") and len(command) == 3:
+            name, sort = command[1], read_sort(command[2])
+            if not isinstance(name, Atom):
+                raise SmtError("expected a constant name")
             if name.name in env:
                 raise SmtError(f"duplicate declaration of `{name.name}`")
-            env[name.name] = len(env)
+            env[name.name] = len(env), sort
             script.spellings.append(name.spelling)
+            script.sorts.append(sort)
         elif head.is_word("assert") and len(command) == 2:
             sort, evaluate = compile_term(command[1], env)
             if sort != "Bool":
@@ -262,9 +323,12 @@ def reject_constant(name):
     raise ValueError(f"non-JSON constant {name}")
 
 
-def row_problem(row, index):
-    if not isinstance(row, dict) or set(row) != ROW_KEYS:
-        return f"keys must be exactly {sorted(ROW_KEYS)}"
+def row_problem(row, index, pending=False):
+    keys = WORD_KEYS if pending else ROW_KEYS
+    if not pending and isinstance(row, dict) and row.get("family") in THEORIES:
+        keys = ROW_KEYS | {"word"}
+    if not isinstance(row, dict) or set(row) != keys:
+        return f"keys must be exactly {sorted(keys)}"
     if type(row["id"]) is not int or row["id"] != index:
         return f"id must be {index}"
     if row["family"] not in FAMILIES:
@@ -278,6 +342,12 @@ def row_problem(row, index):
         return "vars must be sorted and unique"
     if row["smtlib2"] is not None and not isinstance(row["smtlib2"], str):
         return "smtlib2 must be a string or null"
+    if pending:
+        if not isinstance(row["word"], str) or not row["word"] or not row["smtlib2"]:
+            return "expected both WORD and SMT-LIB2 sources"
+        if row["kind"] != "implication" or not names:
+            return "expected an implication with inputs"
+        return None
     if row["result"] not in VERDICTS:
         return f"unknown result {row['result']!r}"
     model = row["model"]
@@ -307,11 +377,62 @@ def load_rows(text, queries):
             row = json.loads(line, object_pairs_hook=unique_object, parse_constant=reject_constant)
         except (ValueError, RecursionError) as error:
             raise InfraError(f"oracle row {index} is not valid JSON: {error}") from None
-        problem = row_problem(row, index)
+        pending = isinstance(row, dict) and row.get("family") in THEORIES
+        problem = row_problem(row, index, pending)
         if problem:
             raise InfraError(f"malformed oracle row {index}: {problem}")
         rows.append(row)
     return rows
+
+
+def word_result(row, status, report):
+    if not isinstance(report, dict):
+        raise InfraError(f"invalid wordc response for row {row['id']}")
+    if (status == 0 and report.get("ok") is True and report.get("status") == "proven"
+            and report.get("functions") == 1 and report.get("proven_obligations", 0) > 0
+            and report.get("cache_hits") == 0 and not report.get("diagnostics")
+            and not report.get("warnings") and not report.get("trust_assumptions")):
+        return "unsat", None, None
+    diagnostics = report.get("diagnostics", [])
+    if (status == 1 and report.get("ok") is False and report.get("status") == "rejected"
+            and isinstance(diagnostics, list) and len(diagnostics) == 1
+            and isinstance(diagnostics[0], dict)):
+        diag = diagnostics[0]
+        if diag.get("fn") == "f" and diag.get("code") == "E_POSTCOND_FAIL":
+            model = diag.get("counterexample")
+            if diag.get("cause") == "real_counterexample" and isinstance(model, dict):
+                return "sat", {k: model[k] for k in row["vars"] if k in model}, None
+            return "unknown", None, str(diag.get("cause"))
+    raise InfraError(f"unexpected wordc response for row {row['id']} (exit {status}): {report}")
+
+
+def verify_theories(rows, wordc, jobs):
+    pending = [row for row in rows if "word" in row]
+    if not pending:
+        return
+    with tempfile.TemporaryDirectory(prefix="smt-word-") as directory:
+        def verify(row):
+            path = Path(directory) / f"case_{row['id']}.word"
+            path.write_text(row["word"], encoding="utf-8")
+            try:
+                done = subprocess.run(
+                    [wordc, "verify", path, "--format=agent", "--no-cache"],
+                    capture_output=True, cwd=directory, timeout=30,
+                )
+                report = json.loads(done.stdout, object_pairs_hook=unique_object,
+                                    parse_constant=reject_constant)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                raise InfraError(f"cannot verify row {row['id']} with {wordc}: {error}") from None
+            result, model, reason = word_result(row, done.returncode, report)
+            resolved = dict(row, result=result, model=model, reason=reason)
+            problem = row_problem(resolved, row["id"])
+            if problem:
+                raise InfraError(f"malformed wordc result for row {row['id']}: {problem}")
+            return resolved
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            for row in pool.map(verify, pending):
+                rows[row["id"]] = row
 
 
 def read_rows(rows, analysis):
@@ -321,10 +442,14 @@ def read_rows(rows, analysis):
         if row["smtlib2"] is not None:
             try:
                 script = read_script(row["smtlib2"])
+                if row["family"] not in LOGICS.get(script.logic, ()):
+                    raise SmtError(f"unexpected logic {script.logic!r}")
                 if len(script.spellings) != len(row["vars"]):
-                    raise SmtError(
-                        f"script declares {len(script.spellings)} constants for {len(row['vars'])} vars"
-                    )
+                    raise SmtError("declaration count does not match row variables")
+                if row["family"] in THEORIES and script.spellings != [f"v.{name}" for name in row["vars"]]:
+                    raise SmtError("declarations do not match row variables")
+                if any((sort != "Int") != (script.logic == "QF_BV") for sort in script.sorts):
+                    raise SmtError("declaration sort does not match logic")
             except SmtError as error:
                 analysis.fail(row, "EXPORT_ERROR", f"independent reader: {error}")
                 script = None
@@ -342,6 +467,9 @@ def check_models(rows, scripts, analysis):
             continue
         analysis.models += 1
         values = model_values(row)
+        if any(sort != "Int" and not 0 <= v < 1 << sort for v, sort in zip(values, script.sorts)):
+            analysis.fail(row, "P0 MODEL_INVALID", "unsigned model value outside bit-vector range")
+            continue
         false = [i for i, holds in enumerate(script.assertions) if holds(values) is not True]
         if false:
             analysis.fail(
@@ -352,7 +480,8 @@ def check_models(rows, scripts, analysis):
 
 
 def find_point(script):
-    for point in itertools.product(BOX, repeat=len(script.spellings)):
+    domains = [BOX if sort == "Int" else range(6) for sort in script.sorts]
+    for point in itertools.product(*domains):
         for holds in script.assertions:
             if not holds(point):
                 break
@@ -390,9 +519,12 @@ def smt_int(value):
     return f"(- {-value})" if value < 0 else str(value)
 
 
-def pin_model(text, spellings, values):
+def pin_model(text, script, values):
     head, marker, tail = text.rpartition("(check-sat)")
-    pins = "".join(f"(assert (= {s} {smt_int(v)}))\n" for s, v in zip(spellings, values))
+    pins = ""
+    for name, sort, v in zip(script.spellings, script.sorts, values):
+        literal = smt_int(v) if sort == "Int" else f"(_ bv{v} {sort})"
+        pins += f"(assert (= {name} {literal}))\n"
     return head + pins + marker + tail
 
 
@@ -411,6 +543,8 @@ def z3_solver(path, timeout):
         complaint = done.stderr.decode("utf-8", "replace").strip()
         if not complaint:
             complaint = next((line for line in out.splitlines() if "(error" in line), "")
+        if not complaint and done.returncode:
+            complaint = f"z3 exited {done.returncode}"
         first = next(iter(out.split()), "")
         return Answer(first if first in VERDICTS else "none", " ".join(complaint.split())[:300])
     return solve
@@ -419,7 +553,7 @@ def z3_solver(path, timeout):
 def check_z3(rows, scripts, solve, jobs, analysis):
     asked = [row for row in rows if row["smtlib2"] is not None]
     pinned = [
-        (row, pin_model(row["smtlib2"], script.spellings, model_values(row)))
+        (row, pin_model(row["smtlib2"], script, model_values(row)))
         for row, script in zip(rows, scripts)
         if script is not None and row["result"] == "sat"
     ]
@@ -454,17 +588,39 @@ def analyse(rows, solve, jobs):
     check_exhaustive(rows, scripts, analysis)
     if solve is not None:
         check_z3(rows, scripts, solve, jobs, analysis)
+    for row in rows:
+        if row["family"] in THEORIES:
+            if row["result"] == "unknown":
+                analysis.fail(row, "WORD_UNDECIDED", row["reason"])
+            answer = analysis.answers.get(row["id"])
+            if answer and answer.verdict not in ("sat", "unsat"):
+                analysis.fail(row, "Z3_UNDECIDED", answer.verdict)
     analysis.failures.sort(key=lambda f: (f.row_id, f.code, f.detail))
     return analysis
 
 
 def floor_violations(rows):
+    found = []
+    if len(rows) < FLOOR_MIN_ROWS:
+        return found
+    extended = len(rows) // 5
+    for family in THEORIES:
+        seen = [row["result"] for row in rows if row["family"] == family]
+        if len(seen) < extended // len(THEORIES):
+            found.append(f"too few {family} queries: {len(seen)}")
+        if extended >= 2 * len(THEORIES) and not {"sat", "unsat"} <= set(seen):
+            found.append(f"{family} needs both sat and unsat")
+    lia = [row for row in rows if row["family"] in LIA_FAMILIES]
+    if len(lia) != len(rows) - extended:
+        found.append(f"unexpected QF_LIA count {len(lia)}/{len(rows)}")
+    return found + lia_floor_violations(lia)
+
+
+def lia_floor_violations(rows):
     total = len(rows)
-    if total < FLOOR_MIN_ROWS:
-        return []
     found = []
     seen = {row["family"] for row in rows}
-    missing = [family for family in FAMILIES if family not in seen]
+    missing = [family for family in LIA_FAMILIES if family not in seen]
     if missing:
         found.append(f"families never generated: {', '.join(missing)}")
     results = collections.Counter(row["result"] for row in rows)
@@ -490,16 +646,22 @@ def undecided_by_z3(analysis):
     )
 
 
-def z3_is_unreliable(analysis):
-    silent = sum(not analysis.answers[i].error for i in undecided_by_z3(analysis))
-    return silent * 100 > len(analysis.answers) * MAX_UNDECIDED_PERCENT
+def z3_is_unreliable(analysis, rows):
+    def unreliable(answers):
+        silent = sum(not a.error and a.verdict not in ("sat", "unsat") for a in answers)
+        return silent * 100 > len(answers) * MAX_UNDECIDED_PERCENT
+
+    lia = [analysis.answers[row["id"]] for row in rows
+           if row["family"] in LIA_FAMILIES and row["id"] in analysis.answers]
+    return unreliable(analysis.answers.values()) or unreliable(lia)
 
 
 def table_lines(rows, analysis, with_z3):
     header = ("family", "n", "sat", "unsat", "unknown", "z3_agree", "z3_undecided")
     body = []
-    for family in (*FAMILIES, "total"):
-        members = [row for row in rows if family in ("total", row["family"])]
+    for family in (*FAMILIES, *LOGICS, "total"):
+        group = LOGICS.get(family, (family,))
+        members = [row for row in rows if family == "total" or row["family"] in group]
         results = collections.Counter(row["result"] for row in members)
         answers = [(row, analysis.answers.get(row["id"])) for row in members]
         agree = sum(a is not None and a.verdict == row["result"] != "unknown" for row, a in answers)
@@ -528,7 +690,7 @@ def report(rows, analysis, z3_line, with_z3):
         f"z3 pinned-model checks: {analysis.pinned}"
     )
     lines.append(
-        f"exhaustive [-5,5]^k rows: {analysis.exhaustive}; small_box decided by word-smt: "
+        f"exhaustive [-5,5]^k rows (unsigned BV [0,5]): {analysis.exhaustive}; small_box decided by word-smt: "
         f"{analysis.small_box_decided}/{analysis.small_box}"
     )
     lines.append(f"word-smt unknown (incompleteness): {len(unknown)} ids={unknown}")
@@ -554,18 +716,25 @@ def probe_z3(flag):
     return path, version
 
 
-def run_oracle(oracle, seed, queries, verbose):
-    arguments = [f"--seed={seed}", f"--queries={queries}"]
-    if oracle is None:
-        launcher = ["hstn", "cargo"] if shutil.which("hstn") else ["cargo"]
-        command = [*launcher, "run", "--quiet", "-p", "word-smt", "--bin", "smt_oracle", "--"]
-        options = {"cwd": REPO_ROOT, "stdout": subprocess.PIPE}
-    else:
-        command = [os.path.abspath(oracle)]
-        options = {"capture_output": True}
-    command += arguments
+def build_oracle():
+    target = Path.home() / ".cache" / "cargo-target-word"
     try:
-        done = subprocess.run(command, **options)
+        cargo = subprocess.check_output(["rustup", "which", "cargo"], text=True).strip()
+        env = dict(os.environ, HSTN_CARGO=cargo, CARGO_TARGET_DIR=str(target),
+                   RUSTFLAGS="-D warnings", CARGO_BUILD_JOBS="2")
+        subprocess.run(
+            ["hstn", "cargo", "build", "--quiet", "--bin", "smt_oracle", "--bin", "wordc"],
+            check=True, cwd=REPO_ROOT, env=env,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise InfraError(f"cannot build the oracle and wordc: {error}; specify --oracle and --wordc") from None
+    return target / "debug" / "smt_oracle"
+
+
+def run_oracle(oracle, seed, queries, verbose):
+    command = [os.path.abspath(oracle), f"--seed={seed}", f"--queries={queries}", "--mixed"]
+    try:
+        done = subprocess.run(command, capture_output=True)
     except OSError as error:
         raise InfraError(f"cannot run the oracle: {error}") from None
     noise = (done.stderr or b"").decode("utf-8", "replace")
@@ -614,6 +783,17 @@ def self_test_evaluator():
     for point in itertools.product(range(-1, 4), repeat=2):
         passed += expect(truth(nest, point) == nested(*point), f"nested boolean at {point}")
     cases = [
+        ("(declare-const v.x Int)(assert (= (* v.x v.x) 81))(check-sat)", (-9,), (8,)),
+        (
+            "(declare-const v.x Int)"
+            "(assert (= (select (store ((as const (Array Int Int)) 5) 2 9) v.x) 5))(check-sat)",
+            (1,), (2,),
+        ),
+        (
+            "(declare-const v.x (_ BitVec 8))"
+            "(assert (= (bvlshr (bvshl v.x #x01) #x01) #x01))(check-sat)",
+            (129,), (130,),
+        ),
         ("(declare-const |v.a b| Int)(assert (= |v.a b| (- 5)))(check-sat)", (-5,), (5,)),
         ("(declare-const v.x Int)(assert (= |v.x| (- 7)))(check-sat)", (-7,), (7,)),
         (
@@ -641,6 +821,8 @@ def self_test_evaluator():
         passed += expect(truth(source, holding), f"expected true: {source} at {holding}")
         passed += expect(not truth(source, failing), f"expected false: {source} at {failing}")
     for broken in (
+        "(assert (bvule #x01 #x0002))(check-sat)",
+        "(assert (= (select 1 2) 3))(check-sat)",
         "(assert (> v.y 0))(check-sat)",
         "(declare-const v.x Int)(assert (> v.x -5))(check-sat)",
         "(assert (and 1 true))(check-sat)",
@@ -697,19 +879,50 @@ def self_test_faults():
     passed += expect(
         codes(far_sat, stub("sat", "unsat")) == ["P0 MODEL_INVALID"], "pinned model not reported"
     )
+    for logic, family, sort, body in (
+        ("QF_NIA", "square", "Int", "(= (* v.x v.x) 81)"),
+        ("QF_ALIA", "store_same", "Int",
+         "(= (select (store ((as const (Array Int Int)) 0) 9 1) v.x) 1)"),
+        ("QF_BV", "low_mask", "(_ BitVec 16)", "(= (bvand v.x #x00ff) #x0009)"),
+    ):
+        row = fixture(family, ["x"], body, "sat", {"x": 9})
+        row["smtlib2"] = (
+            f"(set-logic {logic})(declare-const v.x {sort})(assert {body})(check-sat)"
+        )
+        rejected = dict(row, result="unsat", model=None)
+        passed += expect(codes(row, stub("sat")) == [], f"{logic} valid model rejected")
+        passed += expect(codes(row, stub("unsat")) == ["P0 FALSE_SAT"], f"{logic} false sat")
+        passed += expect(codes(rejected, stub("sat")) == ["P0 FALSE_UNSAT"], f"{logic} false unsat")
+        passed += expect(codes(rejected, stub("unknown")) == ["Z3_UNDECIDED"], f"{logic} Z3 unknown")
+        passed += expect(codes(dict(row, model={"x": 8})) == ["P0 MODEL_INVALID"], f"{logic} witness")
+    diag = {"fn": "f", "code": "E_POSTCOND_FAIL", "cause": "unconfirmed_counterexample"}
+    report = {"ok": False, "status": "rejected", "diagnostics": [diag]}
+    verdict, model, reason = word_result(honest, 1, report)
+    unresolved = dict(honest, family="square", result=verdict, model=model, reason=reason,
+                      smtlib2=honest["smtlib2"].replace("QF_LIA", "QF_NIA"))
+    passed += expect(codes(unresolved) == ["WORD_UNDECIDED"], "unconfirmed witness counted")
+    diag.update(cause="real_counterexample", counterexample={"x": 3, "a[0]": 7})
+    passed += expect(word_result(honest, 1, report) == ("sat", {"x": 3}, None), "input projection")
+    diag["code"] = "E_INT_OVERFLOW"
+    try:
+        word_result(honest, 1, report)
+    except InfraError:
+        passed += 1
+    else:
+        expect(False, "unrelated diagnostic counted as a counterexample")
     passed += expect(
         codes(far_unsat, stub("unsat", error="(error)")) == ["EXPORT_ERROR"],
         "z3 error output not reported",
     )
     silent = analyse([far_unsat], stub("unknown"), 1)
     passed += expect(
-        not silent.failures and z3_is_unreliable(silent), "undecided z3 passed silently"
+        not silent.failures and z3_is_unreliable(silent, [far_unsat]), "undecided z3 passed silently"
     )
     useless = [
-        fixture(FAMILIES[i % len(FAMILIES)], ["x"], outside, "unknown", row_id=i)
+        fixture(LIA_FAMILIES[i % len(LIA_FAMILIES)], ["x"], outside, "unknown", row_id=i)
         for i in range(FLOOR_MIN_ROWS)
     ]
-    passed += expect(len(floor_violations(useless)) == 3, "all-unknown run passed the floors")
+    passed += expect(len(lia_floor_violations(useless)) == 3, "all-unknown run passed the floors")
     for broken in (
         dict(honest, model=None),
         dict(honest, id=1),
@@ -742,19 +955,21 @@ def bounded(kind, low, high=None):
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         allow_abbrev=False,
-        description="Cross-check word-smt verdicts with an independent evaluator and Z3.",
+        description="Cross-check word-smt and wordc with an independent evaluator and Z3.",
         epilog=(
             f"Exit 0: OK. Exit 1: soundness, export or floor failure. Exit 2: usage or "
             f"infrastructure error. Non-vacuity floors (every family, sat >= {MIN_SAT_PERCENT}%, "
             f"unsat >= {MIN_UNSAT_PERCENT}%, unknown outside boundary <= {MAX_UNKNOWN_PERCENT}%, "
-            f"unscripted <= {MAX_UNSCRIPTED_PERCENT}%) apply from {FLOOR_MIN_ROWS} queries."
+            f"unscripted <= {MAX_UNSCRIPTED_PERCENT}%) apply to QF_LIA from {FLOOR_MIN_ROWS} queries. "
+            "Every fifth query uses wordc. From 80 queries each extended family must have both verdicts."
         ),
     )
     parser.add_argument("--queries", type=bounded(int, 1), default=1000)
     parser.add_argument("--seed", type=bounded(int, 0, 2**64 - 1), default=2026)
     parser.add_argument("--require-z3", action="store_true", help="exit 2 if z3 cannot run")
     parser.add_argument("--z3", help="path to z3 (default: z3 on PATH)")
-    parser.add_argument("--oracle", help="prebuilt smt_oracle (default: cargo run)")
+    parser.add_argument("--oracle", help="prebuilt smt_oracle (default: build smt_oracle and wordc with hstn)")
+    parser.add_argument("--wordc", help="WORD verifier (default: $WORDC or sibling of smt_oracle)")
     parser.add_argument(
         "--z3-timeout", type=bounded(float, 0.001, 86400), default=10.0, help="seconds per query"
     )
@@ -774,13 +989,19 @@ def run(args):
     if z3 is None and args.require_z3:
         wanted = "`z3` on PATH" if args.z3 is None else f"`{args.z3}`"
         raise InfraError(f"--require-z3: {wanted} is missing or not runnable; install z3 or pass --z3=PATH")
-    rows = load_rows(run_oracle(args.oracle, args.seed, args.queries, args.verbose), args.queries)
+    oracle = Path(args.oracle) if args.oracle else build_oracle()
+    rows = load_rows(run_oracle(oracle, args.seed, args.queries, args.verbose), args.queries)
+    directory = oracle.parent
+    wordc = Path(args.wordc or os.environ.get("WORDC") or directory / "wordc").resolve()
+    verify_theories(rows, wordc, args.jobs)
     loaded = time.monotonic()
     solve = z3_solver(z3[0], args.z3_timeout) if z3 else None
     analysis = analyse(rows, solve, args.jobs)
     z3_line = f"z3: PRESENT ({z3[1]})" if z3 else ABSENT_LINE
     floors = floor_violations(rows)
     print(f"smt_z3_check: seed={args.seed} queries={args.queries}")
+    if any(row["family"] in THEORIES for row in rows):
+        print(f"wordc: {wordc} (verify --no-cache)")
     if args.verbose:
         for row in rows:
             answer = analysis.answers.get(row["id"])
@@ -798,9 +1019,9 @@ def run(args):
         print("\n".join(failure_lines(failure)))
     for violation in floors:
         print(f"FLOOR {violation}")
-    if z3_is_unreliable(analysis):
+    if z3_is_unreliable(analysis, rows):
         raise InfraError(
-            f"z3 left more than {MAX_UNDECIDED_PERCENT}% of {len(analysis.answers)} rows undecided"
+            f"z3 left more than {MAX_UNDECIDED_PERCENT}% of all or QF_LIA queries undecided"
         )
     if analysis.failures or floors:
         print(f"smt_z3_check: FAIL (failures={len(analysis.failures)} floor_violations={len(floors)})")

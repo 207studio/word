@@ -17,6 +17,7 @@ Pure Python 3 stdlib, deterministic --seed, one RNG per case.
 
 import argparse
 import concurrent.futures
+import io
 import json
 import math
 import os
@@ -26,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from dataclasses import dataclass
@@ -1221,9 +1223,9 @@ def variants(oracle: str, release: bool) -> List[str]:
 
 
 def sh(cmd: List[str], cwd: Optional[str] = None, timeout: int = 60,
-       env: Optional[dict] = None) -> Tuple[Optional[int], str, str]:
+       env: Optional[dict] = None, data: Optional[bytes] = None) -> Tuple[Optional[int], str, str]:
     try:
-        r = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+        r = subprocess.run(cmd, cwd=cwd, env=env, input=data, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, "", f"timeout after {timeout}s"
@@ -1334,32 +1336,32 @@ class Runner:
 
     def run_docker(self, oracle: str, ready: List[Tuple[int, str]]) -> Dict[int, Outcome]:
         results: Dict[int, Outcome] = {}
-        with tempfile.TemporaryDirectory(prefix=".wordfuzz-", dir=str(Path.home())) as mount:
-            names = []
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w", format=tarfile.USTAR_FORMAT) as archive:
             for case_id, path in ready:
-                name = f"c{case_id}"
-                shutil.copyfile(path, os.path.join(mount, name))
-                os.chmod(os.path.join(mount, name), 0o755)
-                names.append(name)
-            os.chmod(mount, 0o755)
-            script = "cd /w\nfor f in " + " ".join(names) + "; do\n" \
-                     "  out=$(timeout 20 ./$f 2>/dev/null); rc=$?\n" \
-                     '  echo "$f $rc "$out\ndone\n'
-            Path(mount, "run.sh").write_text(script, encoding="utf-8")
-            rc, out, err = sh(["docker", "run", "--rm", "--network=none", "--platform",
-                               DOCKER_PLATFORMS[oracle][0], "-v", f"{mount}:/w:ro", "busybox",
-                               "sh", "/w/run.sh"], timeout=120 + 2 * len(ready), env=docker_env())
-            lines = {}
-            for line in out.splitlines():
-                parts = line.split(" ", 2)
-                if len(parts) >= 2 and parts[1].isdigit():
-                    lines[parts[0]] = (int(parts[1]), parts[2] if len(parts) == 3 else "")
-            for case_id, _ in ready:
-                got = lines.get(f"c{case_id}")
-                if got is None:
-                    results[case_id] = Outcome(False, error=f"docker rc={rc} {brief(err)}")
-                else:
-                    results[case_id] = io_outcome(got[0], got[1], "")
+                info = tarfile.TarInfo(f"c{case_id}")
+                info.size = os.path.getsize(path)
+                info.mode = 0o755
+                with open(path, "rb") as binary:
+                    archive.addfile(info, binary)
+        script = ("tar -xf - || exit 1\nfor f in c*; do\n"
+                  "  out=$(timeout 20 ./$f 2>/dev/null); rc=$?\n"
+                  '  echo "$f $rc $out"\ndone\n')
+        rc, out, err = sh(["docker", "run", "--rm", "-i", "--network=none", "--platform",
+                           DOCKER_PLATFORMS[oracle][0], "-w", "/tmp", "busybox",
+                           "sh", "-c", script], timeout=120 + 2 * len(ready), env=docker_env(),
+                          data=data.getvalue())
+        lines = {}
+        for line in out.splitlines():
+            parts = line.split(" ", 2)
+            if len(parts) >= 2 and parts[1].isdigit():
+                lines[parts[0]] = (int(parts[1]), parts[2] if len(parts) == 3 else "")
+        for case_id, _ in ready:
+            got = lines.get(f"c{case_id}")
+            if got is None:
+                results[case_id] = Outcome(False, error=f"docker rc={rc} {brief(err)}")
+            else:
+                results[case_id] = io_outcome(got[0], got[1], "")
         return results
 
     def probe(self, oracle: str, work: str) -> Tuple[Optional[str], str]:

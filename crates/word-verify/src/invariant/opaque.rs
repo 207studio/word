@@ -1,9 +1,9 @@
-use std::collections::HashMap;
-use word_ast::ast::*;
+use super::{build_field_access_expr, contract_child_exprs, subst_inv_ty};
 use crate::state::VerifyState;
 use crate::summary::field_path;
 use crate::Verifier;
-use super::{build_field_access_expr, contract_child_exprs, subst_inv_ty};
+use std::collections::HashMap;
+use word_ast::ast::*;
 
 impl<'a> Verifier<'a> {
     /// Rejects cross-crate contracts (`req`/`ens`/`inv`) that access private fields of an
@@ -47,12 +47,8 @@ impl<'a> Verifier<'a> {
                         let Some(decl) = self.types.struct_decl(&f.crate_name, &sname) else {
                             break;
                         };
-                        let map: HashMap<String, Type> = decl
-                            .type_params
-                            .iter()
-                            .cloned()
-                            .zip(targs)
-                            .collect();
+                        let map: HashMap<String, Type> =
+                            decl.type_params.iter().cloned().zip(targs).collect();
                         if let Some(m) = decl.models.iter().find(|m| m.name == seg) {
                             cur_ty = Some(subst_inv_ty(&m.ty, &map));
                             continue;
@@ -117,15 +113,29 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
-            if let ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), l, r) = &expr.kind {
+            if let ExprKind::BinOp(
+                op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+                l,
+                r,
+            ) = &expr.kind
+            {
                 let lty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, l);
                 let rty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, r);
-                if let Some((why, hint)) = self.enum_comparison_error(&f.crate_name, *op, (lty.as_ref(), l), (rty.as_ref(), r)) {
+                if let Some((why, hint)) = self.enum_comparison_error(
+                    &f.crate_name,
+                    *op,
+                    (lty.as_ref(), l),
+                    (rty.as_ref(), r),
+                ) {
                     self.enum_comparison_mismatch(f, expr, &why, hint);
                 }
             }
             match &expr.kind {
-                ExprKind::IfExpr { cond, then_body, else_body } => {
+                ExprKind::IfExpr {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
                     work.push(cond);
                     self.check_contract_stmts_opaque_privacy(f, st, ret_ty, v_ty, then_body);
                     self.check_contract_stmts_opaque_privacy(f, st, ret_ty, v_ty, else_body);
@@ -138,7 +148,12 @@ impl<'a> Verifier<'a> {
                             work.push(p);
                         }
                         let mut arm_st = st.clone();
-                        self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
+                        self.bind_contract_arm_payload(
+                            &f.crate_name,
+                            &mut arm_st.var_types,
+                            scr_ty.as_ref(),
+                            a,
+                        );
                         self.check_contract_stmts_opaque_privacy(f, &arm_st, ret_ty, v_ty, &a.body);
                     }
                 }
@@ -162,7 +177,13 @@ impl<'a> Verifier<'a> {
         let mut local_st = st.clone();
         for s in stmts {
             match &s.kind {
-                StmtKind::Let { name, ty, refinement, value, .. } => {
+                StmtKind::Let {
+                    name,
+                    ty,
+                    refinement,
+                    value,
+                    ..
+                } => {
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
                     let eff = if *ty == Type::Infer {
                         self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, value)
@@ -172,22 +193,45 @@ impl<'a> Verifier<'a> {
                     };
                     local_st.var_types.insert(name.clone(), eff.clone());
                     if let Some(r) = refinement {
-                        self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, Some(&eff), r);
+                        self.check_contract_opaque_privacy_with_v(
+                            f,
+                            &local_st,
+                            ret_ty,
+                            Some(&eff),
+                            r,
+                        );
                     }
                 }
-                StmtKind::LetMatch { name, ty, refinement, scrutinee, arms, .. } => {
-                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, scrutinee);
+                StmtKind::LetMatch {
+                    name,
+                    ty,
+                    refinement,
+                    scrutinee,
+                    arms,
+                    ..
+                } => {
+                    self.check_contract_opaque_privacy_with_v(
+                        f, &local_st, ret_ty, v_ty, scrutinee,
+                    );
                     let scr_ty = self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, scrutinee);
                     let mut inferred = None;
                     for a in arms {
                         if let Some(p) = &a.pattern {
-                            self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, p);
+                            self.check_contract_opaque_privacy_with_v(
+                                f, &local_st, ret_ty, v_ty, p,
+                            );
                         }
                         let mut arm_st = local_st.clone();
-                        self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
+                        self.bind_contract_arm_payload(
+                            &f.crate_name,
+                            &mut arm_st.var_types,
+                            scr_ty.as_ref(),
+                            a,
+                        );
                         self.check_contract_stmts_opaque_privacy(f, &arm_st, ret_ty, v_ty, &a.body);
                         if inferred.is_none() {
-                            inferred = self.infer_contract_block_ty(f, &arm_st, ret_ty, v_ty, &a.body);
+                            inferred =
+                                self.infer_contract_block_ty(f, &arm_st, ret_ty, v_ty, &a.body);
                         }
                     }
                     let eff = if *ty == Type::Infer {
@@ -197,13 +241,23 @@ impl<'a> Verifier<'a> {
                     };
                     local_st.var_types.insert(name.clone(), eff.clone());
                     if let Some(r) = refinement {
-                        self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, Some(&eff), r);
+                        self.check_contract_opaque_privacy_with_v(
+                            f,
+                            &local_st,
+                            ret_ty,
+                            Some(&eff),
+                            r,
+                        );
                     }
                 }
                 StmtKind::Assign { value, .. } => {
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
                 }
-                StmtKind::FieldAssign { target, fields, value } => {
+                StmtKind::FieldAssign {
+                    target,
+                    fields,
+                    value,
+                } => {
                     let lhs = build_field_access_expr(target, fields, s.span);
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, &lhs);
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
@@ -212,24 +266,42 @@ impl<'a> Verifier<'a> {
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, index);
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
                 }
-                StmtKind::If { cond, then_body, else_body } => {
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, cond);
                     self.check_contract_stmts_opaque_privacy(f, &local_st, ret_ty, v_ty, then_body);
                     self.check_contract_stmts_opaque_privacy(f, &local_st, ret_ty, v_ty, else_body);
                 }
                 StmtKind::Match { scrutinee, arms } => {
-                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, scrutinee);
+                    self.check_contract_opaque_privacy_with_v(
+                        f, &local_st, ret_ty, v_ty, scrutinee,
+                    );
                     let scr_ty = self.infer_contract_expr_ty(f, &local_st, ret_ty, v_ty, scrutinee);
                     for a in arms {
                         if let Some(p) = &a.pattern {
-                            self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, p);
+                            self.check_contract_opaque_privacy_with_v(
+                                f, &local_st, ret_ty, v_ty, p,
+                            );
                         }
                         let mut arm_st = local_st.clone();
-                        self.bind_contract_arm_payload(&f.crate_name, &mut arm_st.var_types, scr_ty.as_ref(), a);
+                        self.bind_contract_arm_payload(
+                            &f.crate_name,
+                            &mut arm_st.var_types,
+                            scr_ty.as_ref(),
+                            a,
+                        );
                         self.check_contract_stmts_opaque_privacy(f, &arm_st, ret_ty, v_ty, &a.body);
                     }
                 }
-                StmtKind::While { cond, invariants, decreases, body } => {
+                StmtKind::While {
+                    cond,
+                    invariants,
+                    decreases,
+                    body,
+                } => {
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, cond);
                     for inv in invariants {
                         self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, inv);
@@ -282,12 +354,8 @@ impl<'a> Verifier<'a> {
                     let Some(decl) = self.types.struct_decl(&owner.crate_name, &sname) else {
                         break;
                     };
-                    let map: HashMap<String, Type> = decl
-                        .type_params
-                        .iter()
-                        .cloned()
-                        .zip(targs)
-                        .collect();
+                    let map: HashMap<String, Type> =
+                        decl.type_params.iter().cloned().zip(targs).collect();
                     if let Some(m) = decl.models.iter().find(|m| m.name == seg) {
                         cur_ty = Some(subst_inv_ty(&m.ty, &map));
                         continue;
@@ -351,7 +419,11 @@ impl<'a> Verifier<'a> {
             }
         }
         match &expr.kind {
-            ExprKind::IfExpr { cond, then_body, else_body } => {
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 self.check_struct_expr_opaque_privacy_with_locals(owner, locals, cond, errs);
                 self.check_struct_stmts_opaque_privacy(owner, locals, then_body, errs);
                 self.check_struct_stmts_opaque_privacy(owner, locals, else_body, errs);
@@ -365,7 +437,12 @@ impl<'a> Verifier<'a> {
                         self.check_struct_expr_opaque_privacy_with_locals(owner, locals, p, errs);
                     }
                     let mut arm_locals = locals.clone();
-                    self.bind_contract_arm_payload(&owner.crate_name, &mut arm_locals, scr_ty.as_ref(), a);
+                    self.bind_contract_arm_payload(
+                        &owner.crate_name,
+                        &mut arm_locals,
+                        scr_ty.as_ref(),
+                        a,
+                    );
                     self.check_struct_stmts_opaque_privacy(owner, &arm_locals, &a.body, errs);
                 }
                 return;
@@ -389,10 +466,17 @@ impl<'a> Verifier<'a> {
         let mut local = locals.clone();
         for s in stmts {
             match &s.kind {
-                StmtKind::Let { name, ty, refinement, value, .. } => {
+                StmtKind::Let {
+                    name,
+                    ty,
+                    refinement,
+                    value,
+                    ..
+                } => {
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
                     let eff = if *ty == Type::Infer {
-                        self.infer_struct_expr_ty(owner, &local, value).unwrap_or(Type::Infer)
+                        self.infer_struct_expr_ty(owner, &local, value)
+                            .unwrap_or(Type::Infer)
                     } else {
                         ty.clone()
                     };
@@ -400,19 +484,37 @@ impl<'a> Verifier<'a> {
                     if let Some(r) = refinement {
                         let mut ref_local = local.clone();
                         ref_local.insert("v".to_string(), eff);
-                        self.check_struct_expr_opaque_privacy_with_locals(owner, &ref_local, r, errs);
+                        self.check_struct_expr_opaque_privacy_with_locals(
+                            owner, &ref_local, r, errs,
+                        );
                     }
                 }
-                StmtKind::LetMatch { name, ty, refinement, scrutinee, arms, .. } => {
-                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, scrutinee, errs);
+                StmtKind::LetMatch {
+                    name,
+                    ty,
+                    refinement,
+                    scrutinee,
+                    arms,
+                    ..
+                } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(
+                        owner, &local, scrutinee, errs,
+                    );
                     let scr_ty = self.infer_struct_expr_ty(owner, &local, scrutinee);
                     let mut inferred = None;
                     for a in arms {
                         if let Some(p) = &a.pattern {
-                            self.check_struct_expr_opaque_privacy_with_locals(owner, &local, p, errs);
+                            self.check_struct_expr_opaque_privacy_with_locals(
+                                owner, &local, p, errs,
+                            );
                         }
                         let mut arm_locals = local.clone();
-                        self.bind_contract_arm_payload(&owner.crate_name, &mut arm_locals, scr_ty.as_ref(), a);
+                        self.bind_contract_arm_payload(
+                            &owner.crate_name,
+                            &mut arm_locals,
+                            scr_ty.as_ref(),
+                            a,
+                        );
                         self.check_struct_stmts_opaque_privacy(owner, &arm_locals, &a.body, errs);
                         if inferred.is_none() {
                             inferred = self.infer_struct_block_ty(owner, &arm_locals, &a.body);
@@ -427,13 +529,19 @@ impl<'a> Verifier<'a> {
                     if let Some(r) = refinement {
                         let mut ref_local = local.clone();
                         ref_local.insert("v".to_string(), eff);
-                        self.check_struct_expr_opaque_privacy_with_locals(owner, &ref_local, r, errs);
+                        self.check_struct_expr_opaque_privacy_with_locals(
+                            owner, &ref_local, r, errs,
+                        );
                     }
                 }
                 StmtKind::Assign { value, .. } => {
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
                 }
-                StmtKind::FieldAssign { target, fields, value } => {
+                StmtKind::FieldAssign {
+                    target,
+                    fields,
+                    value,
+                } => {
                     let lhs = build_field_access_expr(target, fields, s.span);
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, &lhs, errs);
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
@@ -442,24 +550,42 @@ impl<'a> Verifier<'a> {
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, index, errs);
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
                 }
-                StmtKind::If { cond, then_body, else_body } => {
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, cond, errs);
                     self.check_struct_stmts_opaque_privacy(owner, &local, then_body, errs);
                     self.check_struct_stmts_opaque_privacy(owner, &local, else_body, errs);
                 }
                 StmtKind::Match { scrutinee, arms } => {
-                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, scrutinee, errs);
+                    self.check_struct_expr_opaque_privacy_with_locals(
+                        owner, &local, scrutinee, errs,
+                    );
                     let scr_ty = self.infer_struct_expr_ty(owner, &local, scrutinee);
                     for a in arms {
                         if let Some(p) = &a.pattern {
-                            self.check_struct_expr_opaque_privacy_with_locals(owner, &local, p, errs);
+                            self.check_struct_expr_opaque_privacy_with_locals(
+                                owner, &local, p, errs,
+                            );
                         }
                         let mut arm_locals = local.clone();
-                        self.bind_contract_arm_payload(&owner.crate_name, &mut arm_locals, scr_ty.as_ref(), a);
+                        self.bind_contract_arm_payload(
+                            &owner.crate_name,
+                            &mut arm_locals,
+                            scr_ty.as_ref(),
+                            a,
+                        );
                         self.check_struct_stmts_opaque_privacy(owner, &arm_locals, &a.body, errs);
                     }
                 }
-                StmtKind::While { cond, invariants, decreases, body } => {
+                StmtKind::While {
+                    cond,
+                    invariants,
+                    decreases,
+                    body,
+                } => {
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, cond, errs);
                     for inv in invariants {
                         self.check_struct_expr_opaque_privacy_with_locals(owner, &local, inv, errs);

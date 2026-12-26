@@ -1,13 +1,20 @@
 use crate::call::CallCx;
 use crate::smt_bridge::Obligation;
-use word_ast::ast::*;
-use word_smt::{Formula, LinExpr};
 use crate::state::{ExprInfo, VerifyState};
 use crate::Verifier;
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
 
 impl<'a> Verifier<'a> {
     pub(crate) fn judge_io_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, callee, args, arg_infos, .. } = *cx;
+        let CallCx {
+            f,
+            expr,
+            callee,
+            args,
+            arg_infos,
+            ..
+        } = *cx;
         self.require_effect(f, "io", callee, &expr.span);
         if callee == "io.write_slice" {
             if args.len() != 2 {
@@ -15,7 +22,10 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_ARITY_MISMATCH",
                     &expr.span,
-                    format!("`io.write_slice` expects 2 args (fd, slice), got {}", args.len()),
+                    format!(
+                        "`io.write_slice` expects 2 args (fd, slice), got {}",
+                        args.len()
+                    ),
                     None,
                     "call `io.write_slice(fd, s)` with an fd and a `Slice<u8>`".to_string(),
                 );
@@ -42,7 +52,8 @@ impl<'a> Verifier<'a> {
                         &args[1].span,
                         "`io.write_slice` second argument must be a `Slice<u8>`".to_string(),
                         None,
-                        "pass a `Slice<u8>` (e.g. `slice.from_str(...)` or `slice.from_buf(...)`)".to_string(),
+                        "pass a `Slice<u8>` (e.g. `slice.from_str(...)` or `slice.from_buf(...)`)"
+                            .to_string(),
                     );
                 }
             }
@@ -53,16 +64,25 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn judge_clock_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, callee, .. } = *cx;
+        let CallCx {
+            f, expr, callee, ..
+        } = *cx;
         self.require_effect(f, "clock", callee, &expr.span);
         let r = st.fresh_input("ns");
         st.assume_i64_range(&r);
-        st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(0)));
+        st.path_conds
+            .push(Formula::ge(LinExpr::var(&r), LinExpr::constant(0)));
         ExprInfo::with_lin(LinExpr::var(r), Type::I64)
     }
 
     pub(crate) fn judge_os_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, callee, args, .. } = *cx;
+        let CallCx {
+            f,
+            expr,
+            callee,
+            args,
+            ..
+        } = *cx;
         self.require_effect(f, "os", callee, &expr.span);
         if callee == "os.exec_sh" {
             return self.os_exec_sh(cx, st);
@@ -83,13 +103,20 @@ impl<'a> Verifier<'a> {
         let r = st.fresh_input("os");
         st.assume_i64_range(&r);
         if callee == "os.argc" {
-            st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(0)));
+            st.path_conds
+                .push(Formula::ge(LinExpr::var(&r), LinExpr::constant(0)));
         }
         ExprInfo::with_lin(LinExpr::var(r), Type::I64)
     }
 
     fn os_exec_sh(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, args, arg_infos, .. } = *cx;
+        let CallCx {
+            f,
+            expr,
+            args,
+            arg_infos,
+            ..
+        } = *cx;
         if args.len() != 1 {
             self.emit_fn_diag(
                 f,
@@ -144,7 +171,10 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_SLICE_BOUNDS",
                     &args[0].span,
-                    format!("cannot prove `{}.len <= 4096` for `os.exec_sh`", args[0].to_source()),
+                    format!(
+                        "cannot prove `{}.len <= 4096` for `os.exec_sh`",
+                        args[0].to_source()
+                    ),
                     Some(format!("{}.len <= 4096", args[0].to_source())),
                     "pass a `Slice<u8>` with statically bounded length <= 4096".to_string(),
                 );
@@ -156,7 +186,13 @@ impl<'a> Verifier<'a> {
     }
 
     fn os_argv_bounds(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) {
-        let CallCx { f, expr, args, arg_lins, .. } = *cx;
+        let CallCx {
+            f,
+            expr,
+            args,
+            arg_lins,
+            ..
+        } = *cx;
         if let (Some(ref idx), Some(ref argc_v)) = (&arg_lins[0], &st.argc_ssa) {
             let goal = Formula::And(vec![
                 Formula::ge(idx.clone(), LinExpr::constant(0)),
@@ -168,7 +204,10 @@ impl<'a> Verifier<'a> {
                 &goal,
                 Obligation {
                     code: "E_ARGV_BOUNDS",
-                    msg: &format!("`os.argv({})` index out of bounds (must prove `0 <= idx < os.argc()`)", args[0].to_source()),
+                    msg: &format!(
+                        "`os.argv({})` index out of bounds (must prove `0 <= idx < os.argc()`)",
+                        args[0].to_source()
+                    ),
                     violated: Some(format!("0 <= {} < argc", args[0].to_source())),
                     span: &expr.span,
                     hint: "guard `if idx >= 0 && idx < argc` before `os.argv(idx)`",
@@ -189,7 +228,9 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn judge_hw_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, callee, .. } = *cx;
+        let CallCx {
+            f, expr, callee, ..
+        } = *cx;
         if !matches!(
             self.target.as_str(),
             "baremetal-x64" | "linux-x64" | "linux-arm64" | "android-arm64"
@@ -198,7 +239,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_TARGET_UNSUPPORTED",
                 &expr.span,
-                format!("bare-metal hardware intrinsic `{}` is forbidden on target `{}`", callee, self.target),
+                format!(
+                    "bare-metal hardware intrinsic `{}` is forbidden on target `{}`",
+                    callee, self.target
+                ),
                 Some(format!("target {} forbids hw.*", self.target)),
                 "restrict `hw.*` calls to baremetal-x64/linux-x64/linux-arm64 targets".to_string(),
             );

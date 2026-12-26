@@ -1,8 +1,12 @@
+use crate::own::TypeTable;
+use crate::prov::{
+    embed, flatten, index_key, is_exact, is_zero, join_freed, names_in, portable, segments, single,
+    write, Freed, Ids, Mask, Origin, Origins, OutSlot, Outside, Paths, Placement, Slot, Source,
+    ANY_INDEX, KILLED, ZERO,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use word_ast::ast::*;
-use crate::own::TypeTable;
-use crate::prov::{embed, flatten, index_key, is_exact, is_zero, join_freed, names_in, portable, segments, single, write, Freed, Ids, Mask, Origin, Origins, OutSlot, Outside, Paths, Placement, Slot, Source, ANY_INDEX, KILLED, ZERO};
 mod calls;
 mod control;
 
@@ -22,7 +26,10 @@ struct Val {
 
 impl Val {
     fn of(ty: Option<Type>) -> Self {
-        Val { ty, ..Val::default() }
+        Val {
+            ty,
+            ..Val::default()
+        }
     }
 
     fn ptr(&self) -> Origins {
@@ -73,8 +80,19 @@ impl State {
         }
         if self.cells != other.cells {
             let mut cells = BTreeMap::new();
-            for o in self.cells.keys().chain(other.cells.keys()).copied().collect::<Origins>() {
-                let held = |side: &State, ids: &mut Ids| side.cells.get(&o).cloned().unwrap_or_else(|| content(ids, o));
+            for o in self
+                .cells
+                .keys()
+                .chain(other.cells.keys())
+                .copied()
+                .collect::<Origins>()
+            {
+                let held = |side: &State, ids: &mut Ids| {
+                    side.cells
+                        .get(&o)
+                        .cloned()
+                        .unwrap_or_else(|| content(ids, o))
+                };
                 let (a, b) = (held(&self, ids), held(&other, ids));
                 cells.insert(o, ids.join(&a, &self.freed, &b, &other.freed));
             }
@@ -227,7 +245,10 @@ fn collect_from_array_roots(
                     if let Some(r) = args.first().and_then(root_var) {
                         out.insert(r.to_string());
                     }
-                } else if matches!(callee.as_str(), "slice.sub" | "slice.subslice" | "slice.get") {
+                } else if matches!(
+                    callee.as_str(),
+                    "slice.sub" | "slice.subslice" | "slice.get"
+                ) {
                     if let Some(a0) = args.first() {
                         stack.push(a0);
                     }
@@ -248,17 +269,31 @@ fn collect_from_array_roots(
             | ExprKind::FieldAccess(x, _)
             | ExprKind::Index(x, _)
             | ExprKind::Try(x) => stack.push(x),
-            ExprKind::EnumVariant { payload: Some(p), .. } => stack.push(p),
-            ExprKind::IfExpr { then_body, else_body, .. } => {
+            ExprKind::EnumVariant {
+                payload: Some(p), ..
+            } => stack.push(p),
+            ExprKind::IfExpr {
+                then_body,
+                else_body,
+                ..
+            } => {
                 for body in [then_body, else_body] {
-                    if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = body.last() {
+                    if let Some(Stmt {
+                        kind: StmtKind::Expr(ve),
+                        ..
+                    }) = body.last()
+                    {
                         stack.push(ve);
                     }
                 }
             }
             ExprKind::MatchExpr { arms, .. } => {
                 for a in arms {
-                    if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = a.body.last() {
+                    if let Some(Stmt {
+                        kind: StmtKind::Expr(ve),
+                        ..
+                    }) = a.body.last()
+                    {
                         stack.push(ve);
                     }
                 }
@@ -283,8 +318,14 @@ fn assigned_names(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 StmtKind::FieldAssign { target, .. } => {
                     out.insert(target.clone());
                 }
-                StmtKind::If { then_body, else_body, .. } => stack.extend([then_body.as_slice(), else_body]),
-                StmtKind::Match { arms, .. } => stack.extend(arms.iter().map(|a| a.body.as_slice())),
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => stack.extend([then_body.as_slice(), else_body]),
+                StmtKind::Match { arms, .. } => {
+                    stack.extend(arms.iter().map(|a| a.body.as_slice()))
+                }
                 StmtKind::While { body, .. } => stack.push(body),
                 _ => {}
             }
@@ -330,7 +371,9 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     fn contains_slice_of_slice(&self, ty: &Type) -> bool {
-        self.cx.table.contains_slice_of_slice(&self.crate_name, ty, 0)
+        self.cx
+            .table
+            .contains_slice_of_slice(&self.crate_name, ty, 0)
     }
 
     fn needs_drop(&self, ty: Option<&Type>) -> bool {
@@ -344,7 +387,10 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     fn filtered(&self, mut v: Val) -> Val {
-        if v.ty.as_ref().is_some_and(|t| !matches!(t, Type::Infer) && !self.contains_slice(t)) {
+        if v.ty
+            .as_ref()
+            .is_some_and(|t| !matches!(t, Type::Infer) && !self.contains_slice(t))
+        {
             v.borrow.clear();
         }
         if !holds_pointer(v.ty.as_ref()) {
@@ -357,7 +403,10 @@ impl<'t, 'a> Flow<'t, 'a> {
         if v.borrow.iter().any(|o| self.st.released.contains(o)) {
             self.diag(
                 e.span,
-                format!("use-after-free: `{}` borrows a buffer that was (or may have been) freed", e.to_source()),
+                format!(
+                    "use-after-free: `{}` borrows a buffer that was (or may have been) freed",
+                    e.to_source()
+                ),
             );
         }
     }
@@ -408,7 +457,9 @@ impl<'t, 'a> Flow<'t, 'a> {
 
     fn swept(prov: &mut Paths, sweep: Mask) {
         if sweep != 0 {
-            prov.values_mut().flat_map(BTreeMap::values_mut).for_each(|m| *m &= !sweep);
+            prov.values_mut()
+                .flat_map(BTreeMap::values_mut)
+                .for_each(|m| *m &= !sweep);
         }
     }
 
@@ -432,7 +483,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let mut v = self.place(base);
                 let length = matches!(v.ty, Some(Type::Slice(_)));
                 v.ty = self.field_ty(v.ty.as_ref(), field);
-                v.prov = if length { Paths::new() } else { self.project(&v.prov, &format!(".{field}"), v.sweep) };
+                v.prov = if length {
+                    Paths::new()
+                } else {
+                    self.project(&v.prov, &format!(".{field}"), v.sweep)
+                };
                 v.temp = false;
                 self.filtered(v)
             }
@@ -441,7 +496,9 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let mut v = self.place(base);
                 self.check(&v, base);
                 v.ty = match v.ty {
-                    Some(Type::Slice(t)) | Some(Type::Array(t, _)) | Some(Type::NamedArray(t, _)) => Some(*t),
+                    Some(Type::Slice(t))
+                    | Some(Type::Array(t, _))
+                    | Some(Type::NamedArray(t, _)) => Some(*t),
                     _ => None,
                 };
                 let (key, sweep) = self.index(index);
@@ -504,8 +561,13 @@ impl<'t, 'a> Flow<'t, 'a> {
 
     fn inner(&mut self, e: &Expr) -> Val {
         match &e.kind {
-            ExprKind::Int(0) if self.cx.track => Val { prov: single(ZERO), ..Val::default() },
-            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Unit | ExprKind::NewResource { .. } => Val::default(),
+            ExprKind::Int(0) if self.cx.track => Val {
+                prov: single(ZERO),
+                ..Val::default()
+            },
+            ExprKind::Int(_) | ExprKind::Str(_) | ExprKind::Unit | ExprKind::NewResource { .. } => {
+                Val::default()
+            }
             ExprKind::Float(_) => Val::of(Some(Type::F64)),
             ExprKind::Bool(_) => Val::of(Some(Type::Bool)),
             ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Index(..) => self.place(e),
@@ -517,14 +579,26 @@ impl<'t, 'a> Flow<'t, 'a> {
                     cur = l;
                 }
                 let mut out = self.eval(cur);
-                out = Val { prov: single_slot(out.scalar()), sweep: out.sweep, counted: out.counted, ..Val::default() };
+                out = Val {
+                    prov: single_slot(out.scalar()),
+                    sweep: out.sweep,
+                    counted: out.counted,
+                    ..Val::default()
+                };
                 for (op, r) in rights.into_iter().rev() {
                     let b = self.eval(r);
                     out.sweep |= b.sweep;
                     out.counted |= b.counted;
                     let logical = matches!(
                         op,
-                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or
+                        BinOp::Eq
+                            | BinOp::Ne
+                            | BinOp::Lt
+                            | BinOp::Le
+                            | BinOp::Gt
+                            | BinOp::Ge
+                            | BinOp::And
+                            | BinOp::Or
                     );
                     if logical {
                         out.prov.clear();
@@ -536,26 +610,54 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
             ExprKind::UnOp(_, x) => {
                 let v = self.eval(x);
-                Val { prov: single_slot(v.scalar()), sweep: v.sweep, counted: v.counted, ..Val::default() }
+                Val {
+                    prov: single_slot(v.scalar()),
+                    sweep: v.sweep,
+                    counted: v.counted,
+                    ..Val::default()
+                }
             }
             ExprKind::Cast(x, ty) => {
                 let v = self.eval(x);
-                let prov = if holds_pointer(Some(ty)) { v.prov } else { Paths::new() };
-                Val { prov, sweep: v.sweep, counted: v.counted, ty: Some(ty.clone()), ..Val::default() }
+                let prov = if holds_pointer(Some(ty)) {
+                    v.prov
+                } else {
+                    Paths::new()
+                };
+                Val {
+                    prov,
+                    sweep: v.sweep,
+                    counted: v.counted,
+                    ty: Some(ty.clone()),
+                    ..Val::default()
+                }
             }
             ExprKind::ArrayRepeat(x, _) | ExprKind::ArrayRepeatConst(x, _) => {
                 let v = self.consume(x);
-                let len = if let ExprKind::ArrayRepeat(_, n) = &e.kind { *n } else { 1 };
+                let len = if let ExprKind::ArrayRepeat(_, n) = &e.kind {
+                    *n
+                } else {
+                    1
+                };
                 let ty = v.ty.clone().map(|t| Type::Array(Box::new(t), len));
                 let mut prov = Paths::new();
                 if !flatten(&v.prov).is_empty() {
                     embed(&mut prov, ANY_INDEX, &v.prov);
                 }
-                Val { prov, borrow: v.borrow, ty, temp: true, ..Val::default() }
+                Val {
+                    prov,
+                    borrow: v.borrow,
+                    ty,
+                    temp: true,
+                    ..Val::default()
+                }
             }
             ExprKind::ArrayLit(es) => {
                 let mut elem = None;
-                let mut out = Val { temp: true, ..Val::default() };
+                let mut out = Val {
+                    temp: true,
+                    ..Val::default()
+                };
                 let base = self.st.vars.len();
                 for x in es {
                     let v = self.consume(x);
@@ -572,7 +674,10 @@ impl<'t, 'a> Flow<'t, 'a> {
                 out
             }
             ExprKind::StructLit { name, fields, .. } => {
-                let mut out = Val { temp: true, ..Val::of(Some(Type::Struct(name.clone()))) };
+                let mut out = Val {
+                    temp: true,
+                    ..Val::of(Some(Type::Struct(name.clone())))
+                };
                 let base = self.st.vars.len();
                 for (_, x) in fields {
                     let v = self.consume(x);
@@ -586,8 +691,13 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 out
             }
-            ExprKind::EnumVariant { enum_name, payload, .. } => {
-                let mut out = Val { temp: true, ..Val::of(Some(Type::Enum(enum_name.clone()))) };
+            ExprKind::EnumVariant {
+                enum_name, payload, ..
+            } => {
+                let mut out = Val {
+                    temp: true,
+                    ..Val::of(Some(Type::Enum(enum_name.clone())))
+                };
                 if let Some(p) = payload {
                     let v = self.consume(p);
                     out.borrows(&v);
@@ -595,7 +705,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 out
             }
-            ExprKind::Call { callee, args, type_args } => self.call(e, callee, args, type_args),
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } => self.call(e, callee, args, type_args),
             ExprKind::MethodCall { .. }
             | ExprKind::Try(_)
             | ExprKind::IfExpr { .. }
@@ -632,7 +746,10 @@ impl<'t, 'a> Flow<'t, 'a> {
         };
         let old = |set: &mut Rc<Origins>| {
             if set.iter().any(stale) {
-                let aged = set.iter().map(|o| if stale(o) { (o.0, true) } else { *o }).collect();
+                let aged = set
+                    .iter()
+                    .map(|o| if stale(o) { (o.0, true) } else { *o })
+                    .collect();
                 *set = Rc::new(aged);
             }
         };
@@ -640,7 +757,11 @@ impl<'t, 'a> Flow<'t, 'a> {
             if !v.prov.is_empty() || v.borrow.iter().any(stale) {
                 let v = Rc::make_mut(v);
                 moved(&mut v.prov);
-                v.borrow = v.borrow.iter().map(|o| if stale(o) { (o.0, true) } else { *o }).collect();
+                v.borrow = v
+                    .borrow
+                    .iter()
+                    .map(|o| if stale(o) { (o.0, true) } else { *o })
+                    .collect();
             }
         }
         if !self.st.cells.is_empty() {
@@ -650,7 +771,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let mut paths = paths.clone();
                 moved(&mut held);
                 moved(&mut paths);
-                let at = held.into_values().flat_map(BTreeMap::into_keys).next().unwrap_or(*o);
+                let at = held
+                    .into_values()
+                    .flat_map(BTreeMap::into_keys)
+                    .next()
+                    .unwrap_or(*o);
                 embed(cells.entry(at).or_default(), "", &paths);
             }
             self.st.cells = Rc::new(cells);
@@ -699,18 +824,28 @@ impl<'t, 'a> Flow<'t, 'a> {
             let hit = self.ids.covered_by(o);
             let mark = |paths: &mut Paths| {
                 for slot in paths.values_mut() {
-                    slot.iter_mut().filter(|(o, _)| hit.contains(o)).for_each(|(_, m)| *m |= bits);
+                    slot.iter_mut()
+                        .filter(|(o, _)| hit.contains(o))
+                        .for_each(|(_, m)| *m |= bits);
                 }
             };
             let touched = |paths: &Paths| paths.values().any(|s| s.keys().any(|o| hit.contains(o)));
             for (_, v) in &mut self.st.vars {
                 let mut hidden: Vec<String> = Vec::new();
                 for (k, slot) in &v.prov {
-                    hidden.extend(slot.keys().filter_map(|h| self.ids.below(*h, o)).map(|rest| format!("{k}{rest}")));
+                    hidden.extend(
+                        slot.keys()
+                            .filter_map(|h| self.ids.below(*h, o))
+                            .map(|rest| format!("{k}{rest}")),
+                    );
                 }
                 hidden.retain(|k| !v.prov.contains_key(k));
                 for k in hidden {
-                    let got = self.ids.project(&v.prov, &k, &self.st.freed, v.sweep).remove("").unwrap_or_default();
+                    let got = self
+                        .ids
+                        .project(&v.prov, &k, &self.st.freed, v.sweep)
+                        .remove("")
+                        .unwrap_or_default();
                     Rc::make_mut(v).prov.insert(k, got);
                 }
                 if touched(&v.prov) {
@@ -722,7 +857,11 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
             let (root, path) = self.ids.split(o);
             let path = path.to_string();
-            *Rc::make_mut(&mut self.st.freed).entry(root).or_default().entry(path).or_default() |= bits;
+            *Rc::make_mut(&mut self.st.freed)
+                .entry(root)
+                .or_default()
+                .entry(path)
+                .or_default() |= bits;
             if let Some((i, path)) = self.ids.entry(o) {
                 let guards: BTreeSet<_> = guards.iter().chain(&self.guards).cloned().collect();
                 self.out
@@ -737,7 +876,10 @@ impl<'t, 'a> Flow<'t, 'a> {
     fn access(&mut self, v: &Val, e: &Expr, span: Span) {
         let slot = v.scalar();
         self.live(&slot, span, || {
-            format!("use-after-free: `{}` points into a buffer that was (or may have been) freed", e.to_source())
+            format!(
+                "use-after-free: `{}` points into a buffer that was (or may have been) freed",
+                e.to_source()
+            )
         });
         for o in slot.keys() {
             if let Some((i, path)) = self.ids.entry(*o) {
@@ -749,7 +891,10 @@ impl<'t, 'a> Flow<'t, 'a> {
     fn free(&mut self, v: &Val, e: &Expr, span: Span) {
         let slot = v.scalar();
         self.live(&slot, span, || {
-            format!("double free: the buffer `{}` points to was (or may have been) freed already", e.to_source())
+            format!(
+                "double free: the buffer `{}` points to was (or may have been) freed already",
+                e.to_source()
+            )
         });
         self.kill(&slot, v.sweep, span, &BTreeSet::new());
     }
@@ -766,14 +911,22 @@ impl<'t, 'a> Flow<'t, 'a> {
                 },
             };
             if *dead {
-                got.values_mut().flat_map(BTreeMap::values_mut).for_each(|m| *m |= KILLED);
+                got.values_mut()
+                    .flat_map(BTreeMap::values_mut)
+                    .for_each(|m| *m |= KILLED);
             }
             embed(&mut paths, "", &got);
         }
         paths
     }
 
-    fn apply_kills(&mut self, callee: &Placement, at: &dyn Fn(usize) -> Option<(usize, String)>, span: Span, what: &dyn Fn(usize) -> String) {
+    fn apply_kills(
+        &mut self,
+        callee: &Placement,
+        at: &dyn Fn(usize) -> Option<(usize, String)>,
+        span: Span,
+        what: &dyn Fn(usize) -> String,
+    ) {
         let before: Vec<Option<Paths>> = (0..=callee.kills.keys().map(|k| k.0).max().unwrap_or(0))
             .map(|i| {
                 let (v, rel) = at(i)?;
@@ -792,7 +945,9 @@ impl<'t, 'a> Flow<'t, 'a> {
                     let tested = self.project(prov, test, 0);
                     skipped |= is_zero(&tested);
                     let slot = tested.get("").cloned().unwrap_or_default();
-                    if let (1, Some(Some((p, q)))) = (slot.len(), slot.keys().next().map(|o| self.ids.entry(*o))) {
+                    if let (1, Some(Some((p, q)))) =
+                        (slot.len(), slot.keys().next().map(|o| self.ids.entry(*o)))
+                    {
                         outer.insert((p, portable(q)));
                     }
                 }
@@ -802,7 +957,10 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
             let (prov, sweep) = (self.st.vars[v].1.prov.clone(), self.st.vars[v].1.sweep);
             let full = format!("{rel}{path}");
-            if let Some(cut) = full.find('*').filter(|c| *c == 0 || !full[..*c].ends_with('[')) {
+            if let Some(cut) = full
+                .find('*')
+                .filter(|c| *c == 0 || !full[..*c].ends_with('['))
+            {
                 self.kill_content(&prov, &full[..cut], &full[cut + 1..], span, &|| what(*i));
                 continue;
             }
@@ -812,17 +970,32 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
     }
 
-    fn kill_content(&mut self, prov: &Paths, holder: &str, inside: &str, span: Span, what: &dyn Fn() -> String) {
+    fn kill_content(
+        &mut self,
+        prov: &Paths,
+        holder: &str,
+        inside: &str,
+        span: Span,
+        what: &dyn Fn() -> String,
+    ) {
         let cells = self.project(prov, holder, 0).remove("").unwrap_or_default();
         for o in cells.into_keys() {
-            let held = self.st.cells.get(&o).cloned().unwrap_or_else(|| content(&mut self.ids, o));
+            let held = self
+                .st
+                .cells
+                .get(&o)
+                .cloned()
+                .unwrap_or_else(|| content(&mut self.ids, o));
             let mut slot = flatten(&self.project(&held, inside, 0));
             if is_exact(inside) {
                 self.live(&slot, span, what);
             } else {
-                slot.retain(|x, _| self.ids.below(o, *x).is_some() || self.ids.split(*x).0 != self.ids.split(o).0);
+                slot.retain(|x, _| {
+                    self.ids.below(o, *x).is_some() || self.ids.split(*x).0 != self.ids.split(o).0
+                });
                 if let Some(cell) = Rc::make_mut(&mut self.st.cells).get_mut(&o) {
-                    cell.values_mut().for_each(|s| s.retain(|x, _| !slot.contains_key(x)));
+                    cell.values_mut()
+                        .for_each(|s| s.retain(|x, _| !slot.contains_key(x)));
                 }
             }
             self.kill(&slot, 0, span, &BTreeSet::new());
@@ -869,13 +1042,28 @@ impl<'t, 'a> Flow<'t, 'a> {
         let table = self.cx.table;
         match ty {
             Type::Struct(n) => {
-                for (field, fty) in table.struct_decl(&self.crate_name, n).map(|s| &s.fields).into_iter().flatten() {
-                    self.drop_at(0, &format!(".{field}"), fty, span, &format!("field `{field}`"));
+                for (field, fty) in table
+                    .struct_decl(&self.crate_name, n)
+                    .map(|s| &s.fields)
+                    .into_iter()
+                    .flatten()
+                {
+                    self.drop_at(
+                        0,
+                        &format!(".{field}"),
+                        fty,
+                        span,
+                        &format!("field `{field}`"),
+                    );
                 }
             }
             Type::Enum(n) => {
                 let variants = table.enum_decl(&self.crate_name, n).map(|e| &e.variants);
-                for pty in variants.into_iter().flatten().filter_map(|v| v.payload.as_ref()) {
+                for pty in variants
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.payload.as_ref())
+                {
                     self.drop_at(0, "?", pty, span, "the payload");
                 }
             }
@@ -897,7 +1085,11 @@ impl<'t, 'a> Flow<'t, 'a> {
             let (name, v) = &self.st.vars[i];
             if v.owns && !v.prov.is_empty() {
                 if let Some(ty) = v.ty.clone() {
-                    let what = if name.is_empty() { "a temporary".to_string() } else { format!("`{name}`") };
+                    let what = if name.is_empty() {
+                        "a temporary".to_string()
+                    } else {
+                        format!("`{name}`")
+                    };
                     self.drop_at(i, "", &ty, span, &what);
                 }
             }
@@ -909,17 +1101,29 @@ impl<'t, 'a> Flow<'t, 'a> {
             return Val::default();
         }
         if base.is_some_and(|b| self.varying(b).is_some()) {
-            return Val { prov: single(self.fresh(span, 0)), ..Val::default() };
+            return Val {
+                prov: single(self.fresh(span, 0)),
+                ..Val::default()
+            };
         }
         let (key, sweep) = offset.map_or((ANY_INDEX.to_string(), 0), |o| self.index(o));
         let mut prov = Paths::new();
         for o in ptr.scalar().into_keys() {
-            let cell = self.st.cells.get(&o).cloned().unwrap_or_else(|| content(&mut self.ids, o));
+            let cell = self
+                .st
+                .cells
+                .get(&o)
+                .cloned()
+                .unwrap_or_else(|| content(&mut self.ids, o));
             let got = self.project(&cell, &key, sweep);
             embed(&mut prov, "", &got);
         }
         Self::swept(&mut prov, sweep);
-        Val { prov, sweep, ..Val::default() }
+        Val {
+            prov,
+            sweep,
+            ..Val::default()
+        }
     }
 
     fn store(&mut self, ptr: &Val, offset: Option<&Expr>, v: &Val) {
@@ -928,17 +1132,29 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
         let (key, _) = offset.map_or((ANY_INDEX.to_string(), 0), |o| self.index(o));
         let targets = ptr.scalar();
-        let strong = targets.len() == 1 && ptr.sweep == 0 && targets.keys().all(|o| !self.ids.split(*o).0 .1);
+        let strong = targets.len() == 1
+            && ptr.sweep == 0
+            && targets.keys().all(|o| !self.ids.split(*o).0 .1);
         for o in targets.into_keys() {
             let default = content(&mut self.ids, o);
-            write(Rc::make_mut(&mut self.st.cells).entry(o).or_insert(default), &key, &v.prov, strong);
+            write(
+                Rc::make_mut(&mut self.st.cells).entry(o).or_insert(default),
+                &key,
+                &v.prov,
+                strong,
+            );
         }
     }
 
     fn copy_cells(&mut self, dst: &Val, src: &Val) {
         let mut held = Paths::new();
         for o in src.scalar().into_keys() {
-            let cell = self.st.cells.get(&o).cloned().unwrap_or_else(|| content(&mut self.ids, o));
+            let cell = self
+                .st
+                .cells
+                .get(&o)
+                .cloned()
+                .unwrap_or_else(|| content(&mut self.ids, o));
             embed(&mut held, "", &cell);
         }
         for o in dst.scalar().into_keys() {
@@ -949,14 +1165,20 @@ impl<'t, 'a> Flow<'t, 'a> {
     fn summary(&mut self, callee: &str) -> Option<Rc<Placement>> {
         let found = self.keyed(self.cx.placements, callee).cloned();
         if found.is_none() {
-            self.asked.insert(format!("{}::{}", self.crate_name, callee));
+            self.asked
+                .insert(format!("{}::{}", self.crate_name, callee));
         }
         self.asked.insert(callee.to_string());
         found
     }
 
     fn keyed<'m, T>(&self, map: &'m BTreeMap<String, T>, callee: &str) -> Option<&'m T> {
-        [format!("{}::{}", self.crate_name, callee), callee.to_string()].iter().find_map(|k| map.get(k))
+        [
+            format!("{}::{}", self.crate_name, callee),
+            callee.to_string(),
+        ]
+        .iter()
+        .find_map(|k| map.get(k))
     }
 
     fn block(&mut self, stmts: &[Stmt], end: Span) -> bool {
@@ -968,14 +1190,17 @@ impl<'t, 'a> Flow<'t, 'a> {
         self.st.vars.truncate(depth);
         diverged
     }
-
 }
 
 fn single_slot(slot: Slot) -> Paths {
     Paths::from([(String::new(), slot)])
 }
 
-pub(crate) fn analyze(cx: Context<'_, '_>, f: &FnDecl, unit: bool) -> (BorrowReport, Placement, BTreeSet<String>) {
+pub(crate) fn analyze(
+    cx: Context<'_, '_>,
+    f: &FnDecl,
+    unit: bool,
+) -> (BorrowReport, Placement, BTreeSet<String>) {
     let track = cx.track;
     let mut flow = Flow {
         cx,
@@ -1033,7 +1258,14 @@ pub(crate) fn place_all(cx: Context<'_, '_>, bodies: &BTreeMap<String, (&FnDecl,
             }
             open.insert(key);
             let (f, unit) = bodies[key];
-            let (report, placement, mut asked) = analyze(Context { placements: &out.placements, ..cx }, f, unit);
+            let (report, placement, mut asked) = analyze(
+                Context {
+                    placements: &out.placements,
+                    ..cx
+                },
+                f,
+                unit,
+            );
             asked.retain(|k| bodies.contains_key(k));
             let missing: Vec<&str> = asked
                 .iter()
@@ -1063,7 +1295,14 @@ pub(crate) fn place_all(cx: Context<'_, '_>, bodies: &BTreeMap<String, (&FnDecl,
     for _ in 0..CYCLE_ROUNDS {
         for key in std::mem::take(&mut again) {
             let (f, unit) = bodies[key.as_str()];
-            let (report, placement, _) = analyze(Context { placements: &out.placements, ..cx }, f, unit);
+            let (report, placement, _) = analyze(
+                Context {
+                    placements: &out.placements,
+                    ..cx
+                },
+                f,
+                unit,
+            );
             if *out.placements[&key] != placement {
                 again.extend(users.get(&key).into_iter().flatten().cloned());
                 out.placements.insert(key.clone(), Rc::new(placement));

@@ -28,29 +28,52 @@ pub(crate) type Paths = BTreeMap<String, Atoms>;
 
 impl Atom {
     pub fn param(param: usize) -> Self {
-        Atom::Param { param, path: "".into(), exact: true, current: true }
+        Atom::Param {
+            param,
+            path: "".into(),
+            exact: true,
+            current: true,
+        }
     }
 
     fn everything(param: usize) -> Self {
-        Atom::Param { param, path: "".into(), exact: false, current: true }
+        Atom::Param {
+            param,
+            path: "".into(),
+            exact: false,
+            current: true,
+        }
     }
 
     fn blurred(&self) -> Self {
         match self {
-            Atom::Param { param, path, current, .. } => Atom::Param {
+            Atom::Param {
+                param,
+                path,
+                current,
+                ..
+            } => Atom::Param {
                 param: *param,
                 path: path.clone(),
                 exact: false,
                 current: *current,
             },
-            Atom::Site { id, .. } => Atom::Site { id: *id, exact: false },
+            Atom::Site { id, .. } => Atom::Site {
+                id: *id,
+                exact: false,
+            },
             other => other.clone(),
         }
     }
 
     fn field(&self, rel: &str) -> Self {
         match self {
-            Atom::Param { param, path, exact: true, current } if !rel.is_empty() => {
+            Atom::Param {
+                param,
+                path,
+                exact: true,
+                current,
+            } if !rel.is_empty() => {
                 let full = compose_field_path(path, &[], rel);
                 let kept = truncated(&full);
                 Atom::Param {
@@ -60,7 +83,10 @@ impl Atom {
                     current: *current,
                 }
             }
-            Atom::Site { id, .. } if !rel.is_empty() => Atom::Site { id: *id, exact: false },
+            Atom::Site { id, .. } if !rel.is_empty() => Atom::Site {
+                id: *id,
+                exact: false,
+            },
             other => other.clone(),
         }
     }
@@ -112,13 +138,21 @@ pub(crate) fn join_atoms(dst: &mut Atoms, src: impl IntoIterator<Item = Atom>) {
             })
             .collect()
     };
-    let fields = dst.iter().filter(|a| matches!(a, Atom::Param { .. })).count();
+    let fields = dst
+        .iter()
+        .filter(|a| matches!(a, Atom::Param { .. }))
+        .count();
     let whole: BTreeSet<usize> = if fields > MAX_ATOMS {
         params(dst)
     } else {
         dst.iter()
             .filter_map(|a| match a {
-                Atom::Param { param, path, exact: false, .. } if path.is_empty() => Some(*param),
+                Atom::Param {
+                    param,
+                    path,
+                    exact: false,
+                    ..
+                } if path.is_empty() => Some(*param),
                 _ => None,
             })
             .collect()
@@ -134,10 +168,16 @@ pub(crate) fn add_path(paths: &mut Paths, key: &str, set: &Atoms) {
         return;
     }
     if !key.is_empty() && paths.get("").is_some_and(|s| s.contains(&Atom::Saturated)) {
-        join_atoms(paths.entry(String::new()).or_default(), set.iter().map(Atom::blurred));
+        join_atoms(
+            paths.entry(String::new()).or_default(),
+            set.iter().map(Atom::blurred),
+        );
         return;
     }
-    join_atoms(paths.entry(key.to_string()).or_default(), set.iter().cloned());
+    join_atoms(
+        paths.entry(key.to_string()).or_default(),
+        set.iter().cloned(),
+    );
     if paths.len() > MAX_KEYS {
         let mut all = flatten(paths);
         all.insert(Atom::Saturated);

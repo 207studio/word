@@ -80,9 +80,9 @@ fn intervals(
     locations: &mut [Option<Location>],
     encodable: impl Fn(i64) -> bool,
     barriers: &mut Vec<usize>,
+    mut calls: Option<&mut Vec<usize>>,
 ) -> Vec<Interval> {
-    let cfg = Traversal::blocks(func);
-    let loop_depth = cfg.loop_depths();
+    let (cfg, loop_depth) = Traversal::for_allocation(func);
     let mut defs = vec![None; func.value_types.len()];
     let mut uses = vec![Vec::new(); defs.len()];
     for param in &func.params {
@@ -107,8 +107,14 @@ fn intervals(
         }
         for inst in &bb.insts {
             pos += 1;
-            if matches!(inst, Inst::Call { .. } | Inst::ExternCall { .. } | Inst::Intrinsic { .. }) {
+            if matches!(
+                inst,
+                Inst::Call { .. } | Inst::ExternCall { .. } | Inst::Intrinsic { .. }
+            ) {
                 barriers.push(pos);
+                if let Some(calls) = calls.as_deref_mut() {
+                    calls.push(pos);
+                }
             }
             if let Inst::ConstInt { dst, val, .. } = *inst {
                 if encodable(val) {
@@ -235,21 +241,56 @@ pub fn allocate_with_temporaries(
     caller_saved_gprs: &[u8],
     encodable: impl Fn(i64) -> bool,
 ) -> Allocation {
+    allocate_with_caller_saved(
+        func,
+        callee_saved_gprs,
+        callee_saved_fprs,
+        caller_saved_gprs,
+        &[],
+        encodable,
+    )
+}
+
+pub fn allocate_with_caller_saved(
+    func: &IrFunc,
+    callee_saved_gprs: &[u8],
+    callee_saved_fprs: &[u8],
+    caller_saved_gprs: &[u8],
+    caller_saved_fprs: &[u8],
+    encodable: impl Fn(i64) -> bool,
+) -> Allocation {
     let mut locations = vec![None; func.value_types.len()];
     let mut barriers = vec![0];
-    let ranges = intervals(func, &mut locations, encodable, &mut barriers);
+    let mut calls = Vec::new();
+    let ranges = intervals(
+        func,
+        &mut locations,
+        encodable,
+        &mut barriers,
+        (!caller_saved_fprs.is_empty()).then_some(&mut calls),
+    );
     let mut gprs = Bank::new(callee_saved_gprs);
     gprs.free.extend(caller_saved_gprs);
     let mut fprs = Bank::new(callee_saved_fprs);
+    fprs.free.extend(caller_saved_fprs);
     for &range in &ranges {
         locations[range.value] = if func.value_types[range.value].is_float() {
-            fprs.assign(range, &mut locations, |_| true).map(Location::FReg)
+            let crosses_call = !caller_saved_fprs.is_empty()
+                && calls
+                    .get(calls.partition_point(|&p| p <= range.start))
+                    .is_some_and(|&p| p < range.end);
+            fprs.assign(range, &mut locations, |r| {
+                !crosses_call || callee_saved_fprs.contains(&r)
+            })
+            .map(Location::FReg)
         } else {
             let barrier = barriers.partition_point(|&p| p < range.start);
             let must_save = !caller_saved_gprs.is_empty()
                 && barriers.get(barrier).is_some_and(|&p| p <= range.end);
-            gprs.assign(range, &mut locations, |r| !must_save || callee_saved_gprs.contains(&r))
-                .map(Location::Reg)
+            gprs.assign(range, &mut locations, |r| {
+                !must_save || callee_saved_gprs.contains(&r)
+            })
+            .map(Location::Reg)
         };
     }
 
@@ -266,7 +307,9 @@ pub fn allocate_with_temporaries(
                 }
             }
             Some(Location::FReg(reg)) => {
-                used_fprs.insert(reg);
+                if callee_saved_fprs.contains(&reg) {
+                    used_fprs.insert(reg);
+                }
             }
             None => {
                 while let Some(&(end, slot)) = active.first() {

@@ -21,7 +21,9 @@ fn rng_ranges_are_inclusive_and_cover_extremes() {
     let seen: BTreeSet<i128> = (0..200).map(|_| rng.range_i128(-2, 2)).collect();
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [-2, -1, 0, 1, 2]);
     assert_eq!(rng.range_i128(7, 7), 7);
-    let full: Vec<i128> = (0..64).map(|_| rng.range_i128(i128::MIN, i128::MAX)).collect();
+    let full: Vec<i128> = (0..64)
+        .map(|_| rng.range_i128(i128::MIN, i128::MAX))
+        .collect();
     assert!(full.iter().any(|&v| v < i128::from(i64::MIN)));
     assert!(full.iter().any(|&v| v > i128::from(i64::MAX)));
     let picked: BTreeSet<u8> = (0..200).map(|_| *rng.pick(&[4, 9])).collect();
@@ -136,7 +138,10 @@ fn run_maps_implication_outcomes_onto_sat_results() {
         assumptions: vec![Formula::eq(var("x"), c(3))],
         goal: Some(goal),
     };
-    assert_eq!(fuzz::run(&query(Formula::ge(var("x"), c(3)))), SatResult::Unsat);
+    assert_eq!(
+        fuzz::run(&query(Formula::ge(var("x"), c(3)))),
+        SatResult::Unsat
+    );
     assert_eq!(
         fuzz::run(&query(Formula::ge(var("x"), c(4)))),
         SatResult::Sat(model(&[("x", 3)]))
@@ -192,7 +197,11 @@ fn json_line_for_unsat_implication_has_no_model_or_reason() {
 
 #[test]
 fn json_line_for_unknown_formula_has_null_script_and_a_reason() {
-    let q = check(2, Family::Boundary, vec![Formula::Unknown("bad \"x\"".to_string())]);
+    let q = check(
+        2,
+        Family::Boundary,
+        vec![Formula::Unknown("bad \"x\"".to_string())],
+    );
     assert_eq!(
         line(&q),
         r#"{"id":2,"family":"boundary","kind":"check_sat","vars":[],"smtlib2":null,"result":"unknown","model":null,"reason":"bad \"x\""}"#

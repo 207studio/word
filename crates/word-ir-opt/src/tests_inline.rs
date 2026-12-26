@@ -939,8 +939,17 @@ fn merged_result_addresses_keep_the_call_until_capacity_is_known() {
         WORD,
         &[16, 8],
         vec![
-            block(0, vec![addr_of(1, 0), addr_of(2, 1)], branch(0, 1, &[1], 1, &[2])),
-            param_block(1, &[(3, PTR)], vec![sret_call(1, 3, &[0]), load(4, 3)], ret(4)),
+            block(
+                0,
+                vec![addr_of(1, 0), addr_of(2, 1)],
+                branch(0, 1, &[1], 1, &[2]),
+            ),
+            param_block(
+                1,
+                &[(3, PTR)],
+                vec![sret_call(1, 3, &[0]), load(4, 3)],
+                ret(4),
+            ),
         ],
         vec![WORD, PTR, PTR, PTR, WORD],
     );

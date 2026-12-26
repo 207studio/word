@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use word_ast::ast::*;
 
 use super::{
-    BoundMethod, CallSite, MethodImpl, SurfaceResolver, bind_ty, expr_needs_context, impl_names,
-    is_open_owner, may_be_same_type, nominal_type_name, strip_module_path, strip_qualifier,
-    substitute_type, ty_has_type_param, unify_type_params,
+    bind_ty, expr_needs_context, impl_names, is_open_owner, may_be_same_type, nominal_type_name,
+    strip_module_path, strip_qualifier, substitute_type, ty_has_type_param, unify_type_params,
+    BoundMethod, CallSite, MethodImpl, SurfaceResolver,
 };
 
 impl SurfaceResolver {
@@ -35,9 +35,10 @@ impl SurfaceResolver {
                 continue;
             };
             if let Some(m) = iface.methods.iter().find(|m| m.name == method) {
-                if !found.iter().any(|(prev, prev_args, _)| {
-                    prev.name == iface.name && prev_args == &b.args
-                }) {
+                if !found
+                    .iter()
+                    .any(|(prev, prev_args, _)| prev.name == iface.name && prev_args == &b.args)
+                {
                     found.push((iface, b.args.clone(), m));
                 }
             }
@@ -118,12 +119,14 @@ impl SurfaceResolver {
             (Type::Generic { name: pn, args: pa }, Type::Generic { name: an, args: aa }) => {
                 self.same_type_name(pn, an)
                     && pa.len() == aa.len()
-                    && pa.iter().zip(aa).all(|(p, a)| self.unify_owner(p, a, subst))
+                    && pa
+                        .iter()
+                        .zip(aa)
+                        .all(|(p, a)| self.unify_owner(p, a, subst))
             }
-            (
-                Type::Struct(p) | Type::Generic { name: p, .. },
-                Type::Struct(a) | Type::Enum(a),
-            ) => self.same_type_name(p, a),
+            (Type::Struct(p) | Type::Generic { name: p, .. }, Type::Struct(a) | Type::Enum(a)) => {
+                self.same_type_name(p, a)
+            }
             (Type::Struct(p), other) => *p == other.display(),
             _ => false,
         }
@@ -159,9 +162,8 @@ impl SurfaceResolver {
         expected: Option<&Type>,
     ) -> Option<Type> {
         let sig = self.fn_sigs.get(&candidate.fname)?;
-        let names_owner = |ty: &Type| {
-            nominal_type_name(ty).is_some_and(|n| self.same_type_name(n, type_part))
-        };
+        let names_owner =
+            |ty: &Type| nominal_type_name(ty).is_some_and(|n| self.same_type_name(n, type_part));
         let mut subst = HashMap::new();
         let mut self_ty = None;
         let flows = std::iter::once((&sig.ret_ty, expected))
@@ -209,7 +211,9 @@ impl SurfaceResolver {
         settled: &mut [bool],
     ) -> Result<Option<(String, Vec<Type>)>, String> {
         let names_owner = !type_args.is_empty()
-            && self.type_arity(type_part).is_none_or(|n| n == type_args.len());
+            && self
+                .type_arity(type_part)
+                .is_none_or(|n| n == type_args.len());
         let owner = if names_owner {
             Type::Generic {
                 name: type_part.to_string(),
@@ -222,7 +226,14 @@ impl SurfaceResolver {
         if matched.len() > 1 && is_open_owner(&owner) {
             for (arg, done) in args.iter_mut().zip(settled.iter_mut()) {
                 if !expr_needs_context(arg) {
-                    self.resolve_expr(arg, None, site.fn_ret_ty, site.env, site.bounds, site.crate_name)?;
+                    self.resolve_expr(
+                        arg,
+                        None,
+                        site.fn_ret_ty,
+                        site.env,
+                        site.bounds,
+                        site.crate_name,
+                    )?;
                     *done = true;
                 }
             }
@@ -351,7 +362,11 @@ impl SurfaceResolver {
         })
     }
 
-    pub(super) fn lookup_field_chain_ty(&self, base: Option<&Type>, fields: &[String]) -> Option<Type> {
+    pub(super) fn lookup_field_chain_ty(
+        &self,
+        base: Option<&Type>,
+        fields: &[String],
+    ) -> Option<Type> {
         let mut cur = base?.clone();
         for f in fields {
             cur = self.lookup_field_ty(&cur, f)?;
@@ -418,7 +433,12 @@ impl SurfaceResolver {
         )
     }
 
-    pub(super) fn bind_arm(&self, env: &mut HashMap<String, Type>, arm: &MatchArm, scr_ty: Option<&Type>) {
+    pub(super) fn bind_arm(
+        &self,
+        env: &mut HashMap<String, Type>,
+        arm: &MatchArm,
+        scr_ty: Option<&Type>,
+    ) {
         if let Some(name) = &arm.binding {
             let payload = arm
                 .pattern

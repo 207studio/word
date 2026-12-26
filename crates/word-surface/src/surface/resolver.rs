@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, HashMap};
 use word_ast::ast::*;
 
 use super::{
-    FnSigInfo, MethodImpl, SurfaceResolver, bind_ty, drop_self_ty, parse_impl_owner,
-    strip_module_path, strip_qualifier,
+    bind_ty, drop_self_ty, parse_impl_owner, strip_module_path, strip_qualifier, FnSigInfo,
+    MethodImpl, SurfaceResolver,
 };
 
 impl SurfaceResolver {
@@ -46,7 +46,10 @@ impl SurfaceResolver {
                     });
                 }
             } else {
-                free_fns.entry(f.name.clone()).or_default().push(f.name.clone());
+                free_fns
+                    .entry(f.name.clone())
+                    .or_default()
+                    .push(f.name.clone());
                 let short = strip_module_path(&f.name).to_string();
                 if short != f.name {
                     free_fns.entry(short).or_default().push(f.name.clone());
@@ -64,7 +67,10 @@ impl SurfaceResolver {
                     is_pub: e.is_pub,
                 },
             );
-            free_fns.entry(e.name.clone()).or_default().push(e.name.clone());
+            free_fns
+                .entry(e.name.clone())
+                .or_default()
+                .push(e.name.clone());
         }
         let mut consts = HashMap::new();
         for c in &program.consts {
@@ -112,10 +118,24 @@ impl SurfaceResolver {
                 }
             }
             for inv in &mut s.invariants {
-                self.resolve_expr(inv, Some(&Type::Bool), &Type::Bool, &env, &no_bounds, &s.crate_name)?;
+                self.resolve_expr(
+                    inv,
+                    Some(&Type::Bool),
+                    &Type::Bool,
+                    &env,
+                    &no_bounds,
+                    &s.crate_name,
+                )?;
             }
             for m in &mut s.models {
-                self.resolve_expr(&mut m.expr, Some(&m.ty), &m.ty, &env, &no_bounds, &s.crate_name)?;
+                self.resolve_expr(
+                    &mut m.expr,
+                    Some(&m.ty),
+                    &m.ty,
+                    &env,
+                    &no_bounds,
+                    &s.crate_name,
+                )?;
             }
         }
         for iface in &mut program.ifaces {
@@ -132,11 +152,25 @@ impl SurfaceResolver {
                     if let Some(ref mut pref) = p.refinement {
                         let mut p_env = env.clone();
                         bind_ty(&mut p_env, "v", Some(p.ty.clone()));
-                        self.resolve_expr(pref, Some(&Type::Bool), &m.ret_ty, &p_env, &no_bounds, &iface.crate_name)?;
+                        self.resolve_expr(
+                            pref,
+                            Some(&Type::Bool),
+                            &m.ret_ty,
+                            &p_env,
+                            &no_bounds,
+                            &iface.crate_name,
+                        )?;
                     }
                 }
                 for r in &mut m.requires {
-                    self.resolve_expr(r, Some(&Type::Bool), &m.ret_ty, &env, &no_bounds, &iface.crate_name)?;
+                    self.resolve_expr(
+                        r,
+                        Some(&Type::Bool),
+                        &m.ret_ty,
+                        &env,
+                        &no_bounds,
+                        &iface.crate_name,
+                    )?;
                 }
                 let mut ens_env = env.clone();
                 bind_ty(&mut ens_env, "ret", Some(m.ret_ty.clone()));
@@ -144,13 +178,27 @@ impl SurfaceResolver {
                     bind_ty(&mut ens_env, "v", Some(m.ret_ty.clone()));
                 }
                 for e in &mut m.ensures {
-                    self.resolve_expr(e, Some(&Type::Bool), &m.ret_ty, &ens_env, &no_bounds, &iface.crate_name)?;
+                    self.resolve_expr(
+                        e,
+                        Some(&Type::Bool),
+                        &m.ret_ty,
+                        &ens_env,
+                        &no_bounds,
+                        &iface.crate_name,
+                    )?;
                 }
                 let mut rr_env = env.clone();
                 bind_ty(&mut rr_env, "ret", Some(m.ret_ty.clone()));
                 bind_ty(&mut rr_env, "v", Some(m.ret_ty.clone()));
                 if let Some(ref mut rr) = m.ret_refinement {
-                    self.resolve_expr(rr, Some(&Type::Bool), &m.ret_ty, &rr_env, &no_bounds, &iface.crate_name)?;
+                    self.resolve_expr(
+                        rr,
+                        Some(&Type::Bool),
+                        &m.ret_ty,
+                        &rr_env,
+                        &no_bounds,
+                        &iface.crate_name,
+                    )?;
                 }
                 if let Some(ref mut dec) = m.decreases {
                     self.resolve_expr(dec, None, &m.ret_ty, &env, &no_bounds, &iface.crate_name)?;
@@ -177,11 +225,25 @@ impl SurfaceResolver {
                 if let Some(ref mut pref) = p.refinement {
                     let mut p_env = env.clone();
                     bind_ty(&mut p_env, "v", Some(p.ty.clone()));
-                    self.resolve_expr(pref, Some(&Type::Bool), &f.ret_ty, &p_env, &bounds_map, &f.crate_name)?;
+                    self.resolve_expr(
+                        pref,
+                        Some(&Type::Bool),
+                        &f.ret_ty,
+                        &p_env,
+                        &bounds_map,
+                        &f.crate_name,
+                    )?;
                 }
             }
             for r in &mut f.requires {
-                self.resolve_expr(r, Some(&Type::Bool), &f.ret_ty, &env, &bounds_map, &f.crate_name)?;
+                self.resolve_expr(
+                    r,
+                    Some(&Type::Bool),
+                    &f.ret_ty,
+                    &env,
+                    &bounds_map,
+                    &f.crate_name,
+                )?;
             }
             let mut ens_env = env.clone();
             bind_ty(&mut ens_env, "ret", Some(f.ret_ty.clone()));
@@ -189,13 +251,27 @@ impl SurfaceResolver {
                 bind_ty(&mut ens_env, "v", Some(f.ret_ty.clone()));
             }
             for e in &mut f.ensures {
-                self.resolve_expr(e, Some(&Type::Bool), &f.ret_ty, &ens_env, &bounds_map, &f.crate_name)?;
+                self.resolve_expr(
+                    e,
+                    Some(&Type::Bool),
+                    &f.ret_ty,
+                    &ens_env,
+                    &bounds_map,
+                    &f.crate_name,
+                )?;
             }
             let mut rr_env = env.clone();
             bind_ty(&mut rr_env, "ret", Some(f.ret_ty.clone()));
             bind_ty(&mut rr_env, "v", Some(f.ret_ty.clone()));
             if let Some(ref mut rr) = f.ret_refinement {
-                self.resolve_expr(rr, Some(&Type::Bool), &f.ret_ty, &rr_env, &bounds_map, &f.crate_name)?;
+                self.resolve_expr(
+                    rr,
+                    Some(&Type::Bool),
+                    &f.ret_ty,
+                    &rr_env,
+                    &bounds_map,
+                    &f.crate_name,
+                )?;
             }
             if let Some(ref mut dec) = f.decreases {
                 self.resolve_expr(dec, None, &f.ret_ty, &env, &bounds_map, &f.crate_name)?;
@@ -205,7 +281,13 @@ impl SurfaceResolver {
         for d in &mut program.drops {
             let mut env = self.consts.clone();
             bind_ty(&mut env, &d.self_name, Some(drop_self_ty(d)));
-            self.resolve_stmts(&mut d.body, &mut env, &no_bounds, &Type::Unit, &d.crate_name)?;
+            self.resolve_stmts(
+                &mut d.body,
+                &mut env,
+                &no_bounds,
+                &Type::Unit,
+                &d.crate_name,
+            )?;
         }
         Ok(())
     }

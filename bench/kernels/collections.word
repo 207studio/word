@@ -1,62 +1,70 @@
 use std_core::*;
 use std_collections::*;
 
-fn kernel(count: i64, rounds: i64) -> i64
-  req count >= 0 && count <= 1000000 && rounds >= 0
-  eff { mem }
+pub extern "C" fn bench_input(value: i64) -> i64
+    ens ret == value
 {
-  let keys: Vec<i64> = vec_new()
-  let i: i64 = 0
-  while i < count
-    inv i >= 0 && i <= count
-    dec count - i
-  {
-    vec_push(keys, wrapping_add(wrapping_mul(i, 6364136223846793005), 1442695040888963407))
-    i = i + 1
-  }
-  let m: HashMap<i64, i64> = map_new::<i64, i64>()
-  let acc: i64 = 0
-  let j: i64 = 0
-  while j < count
-    inv j >= 0 && j <= count
-    dec count - j
-  {
-    if j < vec_len(keys) {
-      let old_value: Option<i64> = map_insert_i64(m, vec_get(keys, j), j)
-    }
-    j = j + 1
-  }
-  let r: i64 = 0
-  while r < rounds
-    inv r >= 0 && r <= rounds
-    dec rounds - r
-  {
-    let k: i64 = 0
-    while k < count
-      inv k >= 0 && k <= count
-      dec count - k
+    ret value
+}
+
+fn kernel(count: i64, rounds: i64) -> i64
+    req count >= 0 && count <= 1000000 && rounds >= 0
+    eff { mem }
+{
+    let keys: Vec<i64> = vec_new()
+    let i: i64 = 0
+    while i < count
+        inv i >= 0 && i <= count
+        dec count - i
     {
-      if k < vec_len(keys) {
-        let key: i64 = wrapping_add(vec_get(keys, k), r & 1)
-        match map_get_i64(m, key) {
-          Option::Some(v) => { acc = wrapping_add(wrapping_mul(acc, 31), v) }
-          Option::None => { acc = wrapping_add(acc, 1) }
-        }
-      }
-      k = k + 1
+        vec_push(keys, wrapping_add(wrapping_mul(i, 6364136223846793005), 1442695040888963407))
+        i = i + 1
     }
-    r = r + 1
-  }
-  ret wrapping_add(wrapping_mul(acc, 1000003), map_len(m))
+    let m: HashMap<i64, i64> = map_new::<i64, i64>()
+    let acc: i64 = 0
+    let j: i64 = 0
+    while j < count
+        inv j >= 0 && j <= count
+        dec count - j
+    {
+        if j < vec_len(keys) {
+            let old_value: Option<i64> = map_insert_i64(m, vec_get(keys, j), j)
+        }
+        j = j + 1
+    }
+    let r: i64 = 0
+    while r < rounds
+        inv r >= 0 && r <= rounds
+        dec rounds - r
+    {
+        let k: i64 = 0
+        while k < count
+            inv k >= 0 && k <= count
+            dec count - k
+        {
+            if k < vec_len(keys) {
+                let key: i64 = wrapping_add(vec_get(keys, k), r & 1)
+                match map_get_i64(m, key) {
+                    Option::Some(v) => { acc = wrapping_add(wrapping_mul(acc, 31), v) }
+                    Option::None => { acc = wrapping_add(acc, 1) }
+                }
+            }
+            k = k + 1
+        }
+        r = r + 1
+    }
+    ret wrapping_add(wrapping_mul(acc, 1000003), map_len(m))
 }
 
 fn main() -> i64
-  eff { io, clock, mem }
+    eff { io, clock, mem }
 {
-  let t0 = clock.now_ns()
-  let res = kernel(200000, 16)
-  let t1 = clock.now_ns()
-  io.println(res)
-  io.println(wrapping_sub(t1, t0))
-  ret 0
+    let count = bench_input(200000)
+    let rounds = bench_input(16)
+    let t0 = clock.now_ns()
+    let res = kernel(count, rounds)
+    let t1 = clock.now_ns()
+    io.println(res)
+    io.println(wrapping_sub(t1, t0))
+    ret 0
 }

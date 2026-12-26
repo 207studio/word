@@ -21,8 +21,8 @@ mod resolver;
 mod type_ops;
 mod value_class;
 
-pub(crate) use control_exprs::{expr_has_control, needs_value_hoist};
 use control_exprs::{bool_if_arms, classify_try_ret, is_place_expr};
+pub(crate) use control_exprs::{expr_has_control, needs_value_hoist};
 use detect::{program_needs_surface_resolve, stmts_have_control};
 use ident_names::{
     collect_ident_names_drop, collect_ident_names_expr, collect_ident_names_fn,
@@ -107,7 +107,10 @@ struct CallSite<'a> {
 }
 
 pub fn program_has_control_exprs(program: &Program) -> bool {
-    program.functions.iter().any(|f| stmts_have_control(&f.body))
+    program
+        .functions
+        .iter()
+        .any(|f| stmts_have_control(&f.body))
         || program.drops.iter().any(|d| stmts_have_control(&d.body))
         || program.structs.iter().any(|s| {
             s.defaults

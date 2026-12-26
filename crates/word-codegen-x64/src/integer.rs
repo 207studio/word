@@ -39,9 +39,9 @@ impl CodegenX64 {
         self.emit_rm(true, &[0x0f, 0x40 | cc], dst, src);
     }
 
-    fn emit_rm(&mut self, wide: bool, opcode: &[u8], dst: Reg, src: Operand) {
+    pub(super) fn emit_rm(&mut self, wide: bool, opcode: &[u8], dst: Reg, src: Operand) {
         match src {
-            Operand::Reg(reg) => {
+            Operand::Reg(reg) | Operand::Xmm(reg) => {
                 let prefix = rex(wide, dst.ext, false, reg.ext);
                 if prefix != 0x40 || (opcode == [0x0f, 0xb6] && reg.code >= 4) {
                     self.emit(&[prefix]);

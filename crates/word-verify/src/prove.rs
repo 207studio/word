@@ -1,7 +1,7 @@
+use crate::confirm::Term;
+use crate::float_order::{settle_ordered, without_float_constraints, FLOAT_ATOM};
 use std::collections::BTreeSet;
 use std::rc::Rc;
-use crate::float_order::{settle_ordered, without_float_constraints, FLOAT_ATOM};
-use crate::confirm::Term;
 use word_smt::{prove_implication, Formula, LinExpr, ProveErr, SolverConfig};
 
 use crate::enum_eq::link_payload_equalities;
@@ -38,7 +38,11 @@ pub(crate) fn same_meaning(a: &(Formula, Formula), b: &(Formula, Formula)) -> bo
 }
 
 impl<'a> Verifier<'a> {
-    pub(crate) fn fresh_bool(&mut self, st: &mut VerifyState, meaning: Option<(Formula, Formula)>) -> LinExpr {
+    pub(crate) fn fresh_bool(
+        &mut self,
+        st: &mut VerifyState,
+        meaning: Option<(Formula, Formula)>,
+    ) -> LinExpr {
         let name = st.fresh("cond");
         st.assume_bool_range(&name);
         if let Some((yes, no)) = meaning {
@@ -78,7 +82,10 @@ impl<'a> Verifier<'a> {
             return out;
         }
         let mut pending = Vec::new();
-        conds.iter().chain(std::iter::once(goal)).for_each(|f| formula_vars(f, &mut pending));
+        conds
+            .iter()
+            .chain(std::iter::once(goal))
+            .for_each(|f| formula_vars(f, &mut pending));
         let mut seen = BTreeSet::new();
         while let Some(var) = pending.pop() {
             if let Some(def) = self.definitions.get(var) {
@@ -92,24 +99,30 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn prove(&self, conds: &Facts, goal: &Formula) -> Result<(), ProveErr> {
-        let Cone { facts, omitted } = if conds.len() > SolverConfig::default().coi_dead_branch_limit {
+        let Cone { facts, omitted } = if conds.len() > SolverConfig::default().coi_dead_branch_limit
+        {
             conds.cone(goal, &self.definitions)
         } else {
             let mut facts = conds.to_vec();
             facts.extend(self.referenced_definitions(conds, goal));
-            Cone { facts, omitted: false }
+            Cone {
+                facts,
+                omitted: false,
+            }
         };
         let linked = link_payload_equalities(&facts, goal);
         let facts = linked.as_deref().unwrap_or(&facts);
         let settled = settle_ordered(facts, goal);
         let facts = settled.as_deref().unwrap_or(facts);
-        if without_float_constraints(facts, goal).is_some_and(|weaker| prove_implication(&weaker, goal).is_ok()) {
+        if without_float_constraints(facts, goal)
+            .is_some_and(|weaker| prove_implication(&weaker, goal).is_ok())
+        {
             return Ok(());
         }
         match prove_implication(facts, goal) {
-            Err(ProveErr::Counterexample(_)) if omitted => {
-                Err(ProveErr::Unknown("COI discarded assumptions exceed dead-branch limit".to_string()))
-            }
+            Err(ProveErr::Counterexample(_)) if omitted => Err(ProveErr::Unknown(
+                "COI discarded assumptions exceed dead-branch limit".to_string(),
+            )),
             outcome => outcome,
         }
     }

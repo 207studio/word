@@ -1,8 +1,12 @@
 use word_ast::ast::*;
 
-use super::{TryKind, strip_qualifier};
+use super::{strip_qualifier, TryKind};
 
-pub(super) fn bool_if_arms(then_body: Vec<Stmt>, else_body: Vec<Stmt>, span: Span) -> Vec<MatchArm> {
+pub(super) fn bool_if_arms(
+    then_body: Vec<Stmt>,
+    else_body: Vec<Stmt>,
+    span: Span,
+) -> Vec<MatchArm> {
     vec![
         MatchArm {
             pattern: Some(Expr {
@@ -78,9 +82,7 @@ pub(crate) fn expr_has_control(e: &Expr) -> bool {
         }
         ExprKind::ArrayLit(xs) => xs.iter().any(expr_has_control),
         ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, v)| expr_has_control(v)),
-        ExprKind::EnumVariant { payload, .. } => {
-            payload.as_deref().is_some_and(expr_has_control)
-        }
+        ExprKind::EnumVariant { payload, .. } => payload.as_deref().is_some_and(expr_has_control),
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)

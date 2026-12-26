@@ -10,11 +10,20 @@ pub(crate) enum StorePath {
 }
 
 impl<'a> Verifier<'a> {
-    pub(crate) fn check_caller_store(&mut self, f: &FnDecl, root: &str, path: StorePath, value: &ExprInfo, span: &Span) {
+    pub(crate) fn check_caller_store(
+        &mut self,
+        f: &FnDecl,
+        root: &str,
+        path: StorePath,
+        value: &ExprInfo,
+        span: &Span,
+    ) {
         if !value.is_stack_slice && value.stack_struct_fields.is_empty() {
             return;
         }
-        let Some(param) = f.params.iter().find(|p| p.name == root) else { return };
+        let Some(param) = f.params.iter().find(|p| p.name == root) else {
+            return;
+        };
         let by_value = !matches!(
             param.ty,
             Type::Struct(_)
@@ -24,14 +33,20 @@ impl<'a> Verifier<'a> {
                 | Type::Array(..)
                 | Type::NamedArray(..)
         );
-        if path == StorePath::Whole && param.ownership != Ownership::Inout && (by_value || param.ownership != Ownership::Copy) {
+        if path == StorePath::Whole
+            && param.ownership != Ownership::Inout
+            && (by_value || param.ownership != Ownership::Copy)
+        {
             return;
         }
         self.emit_fn_diag(
             f,
             "E_STACK_ESCAPE",
             span,
-            format!("stack escape: cannot store a local stack-backed slice into caller parameter `{}`", root),
+            format!(
+                "stack escape: cannot store a local stack-backed slice into caller parameter `{}`",
+                root
+            ),
             Some("stack-backed slice does not escape via parameter mutation".to_string()),
             "use a caller-provided slice or heap buffer instead of `slice.from_array`".to_string(),
         );

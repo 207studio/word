@@ -39,7 +39,10 @@ impl Drop for TempDir {
 
 pub(crate) fn two_crate_ws(td: &TempDir, lib: &str, app: &str) {
     td.write("Word.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\n");
-    td.write("dep/Word.toml", "[package]\nname = \"dep\"\nkind = \"lib\"\n");
+    td.write(
+        "dep/Word.toml",
+        "[package]\nname = \"dep\"\nkind = \"lib\"\n",
+    );
     td.write("dep/src/lib.word", lib);
     td.write(
         "app/Word.toml",

@@ -44,13 +44,20 @@ pub(crate) fn product_facts(
     (b, sb): (&LinExpr, Option<Sign>),
 ) -> ProductFacts {
     let zero = LinExpr::constant(0);
-    let mut out = ProductFacts { nonneg: a == b, facts: Vec::new() };
+    let mut out = ProductFacts {
+        nonneg: a == b,
+        facts: Vec::new(),
+    };
     if a.checked_scale(-1).as_ref() == Some(b) {
         out.facts.push(Formula::le(t.clone(), zero.clone()));
     }
-    let (Some(sa), Some(sb)) = (sa, sb) else { return out };
+    let (Some(sa), Some(sb)) = (sa, sb) else {
+        return out;
+    };
     let direction = sa.direction * sb.direction;
-    let Some(signed) = t.checked_scale(direction) else { return out };
+    let Some(signed) = t.checked_scale(direction) else {
+        return out;
+    };
     if direction > 0 {
         out.nonneg = true;
     } else {
@@ -80,15 +87,25 @@ fn isqrt(n: i128) -> i128 {
 }
 
 fn bounds_of(ty: &Type) -> (i128, i128) {
-    ty.int_bounds().unwrap_or((i64::MIN as i128, i64::MAX as i128))
+    ty.int_bounds()
+        .unwrap_or((i64::MIN as i128, i64::MAX as i128))
 }
 
 fn product_range(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
-    let corners = [a.0.checked_mul(b.0)?, a.0.checked_mul(b.1)?, a.1.checked_mul(b.0)?, a.1.checked_mul(b.1)?];
+    let corners = [
+        a.0.checked_mul(b.0)?,
+        a.0.checked_mul(b.1)?,
+        a.1.checked_mul(b.0)?,
+        a.1.checked_mul(b.1)?,
+    ];
     Some((*corners.iter().min()?, *corners.iter().max()?))
 }
 
-pub(crate) fn find_product<'s>(st: &'s VerifyState, a: &LinExpr, b: &LinExpr) -> Option<&'s String> {
+pub(crate) fn find_product<'s>(
+    st: &'s VerifyState,
+    a: &LinExpr,
+    b: &LinExpr,
+) -> Option<&'s String> {
     st.mul_terms
         .iter()
         .find(|(a2, b2, _)| (a2 == a && b2 == b) || (a2 == b && b2 == a))
@@ -100,11 +117,17 @@ impl<'a> Verifier<'a> {
         let holds = |st: &VerifyState, goal: Formula| self.prove(&st.path_conds, &goal).is_ok();
         if self.is_nonneg(st, e) {
             let strict = holds(st, Formula::ge(e.clone(), LinExpr::constant(1)));
-            return Some(Sign { direction: 1, strict });
+            return Some(Sign {
+                direction: 1,
+                strict,
+            });
         }
         if holds(st, Formula::le(e.clone(), LinExpr::constant(0))) {
             let strict = holds(st, Formula::le(e.clone(), LinExpr::constant(-1)));
-            return Some(Sign { direction: -1, strict });
+            return Some(Sign {
+                direction: -1,
+                strict,
+            });
         }
         None
     }
@@ -138,36 +161,58 @@ impl<'a> Verifier<'a> {
                 if common1 != common2 {
                     continue;
                 }
-                if self.prove(&st.path_conds, &Formula::ge(common1.clone(), zero.clone())).is_err() {
+                if self
+                    .prove(&st.path_conds, &Formula::ge(common1.clone(), zero.clone()))
+                    .is_err()
+                {
                     continue;
                 }
                 if let Some(o1_plus_1) = other1.checked_add(&LinExpr::constant(1)) {
-                    if self.prove(&st.path_conds, &Formula::le(o1_plus_1, other2.clone())).is_ok() {
+                    if self
+                        .prove(&st.path_conds, &Formula::le(o1_plus_1, other2.clone()))
+                        .is_ok()
+                    {
                         if let Some(lhs) = tv.checked_add(common1) {
                             st.path_conds.push(Formula::le(lhs, tv2.clone()));
                         }
                         continue;
                     }
                 }
-                if self.prove(&st.path_conds, &Formula::le(other1.clone(), other2.clone())).is_ok() {
+                if self
+                    .prove(&st.path_conds, &Formula::le(other1.clone(), other2.clone()))
+                    .is_ok()
+                {
                     st.path_conds.push(Formula::le(tv.clone(), tv2.clone()));
                 }
                 if let Some(o2_plus_1) = other2.checked_add(&LinExpr::constant(1)) {
-                    if self.prove(&st.path_conds, &Formula::le(o2_plus_1, other1.clone())).is_ok() {
+                    if self
+                        .prove(&st.path_conds, &Formula::le(o2_plus_1, other1.clone()))
+                        .is_ok()
+                    {
                         if let Some(lhs) = tv2.checked_add(common1) {
                             st.path_conds.push(Formula::le(lhs, tv.clone()));
                         }
                         continue;
                     }
                 }
-                if self.prove(&st.path_conds, &Formula::le(other2.clone(), other1.clone())).is_ok() {
+                if self
+                    .prove(&st.path_conds, &Formula::le(other2.clone(), other1.clone()))
+                    .is_ok()
+                {
                     st.path_conds.push(Formula::le(tv2.clone(), tv.clone()));
                 }
             }
         }
     }
 
-    fn instantiate_product(&self, st: &mut VerifyState, ty: &Type, a: &LinExpr, b: &LinExpr, tmp: &str) -> bool {
+    fn instantiate_product(
+        &self,
+        st: &mut VerifyState,
+        ty: &Type,
+        a: &LinExpr,
+        b: &LinExpr,
+        tmp: &str,
+    ) -> bool {
         self.product_lemmas(st, a, b, tmp);
         if find_product(st, a, b).is_none() && st.mul_terms.len() < MAX_PRODUCTS {
             st.mul_terms.push((a.clone(), b.clone(), tmp.to_string()));
@@ -178,8 +223,10 @@ impl<'a> Verifier<'a> {
             .and_then(|(a, b)| product_range(a, b))
             .filter(|(min, max)| *min >= lo && *max <= hi);
         if let Some((min, max)) = range {
-            st.path_conds.push(Formula::ge(LinExpr::var(tmp), LinExpr::constant(min)));
-            st.path_conds.push(Formula::le(LinExpr::var(tmp), LinExpr::constant(max)));
+            st.path_conds
+                .push(Formula::ge(LinExpr::var(tmp), LinExpr::constant(min)));
+            st.path_conds
+                .push(Formula::le(LinExpr::var(tmp), LinExpr::constant(max)));
         }
         range.is_some()
     }
@@ -198,7 +245,15 @@ impl<'a> Verifier<'a> {
             Some(tmp) => tmp.clone(),
             None => {
                 let tmp = st.fresh("mul");
-                st.define(&tmp, Term::Binary { op: BinOp::Mul, lhs: a.clone(), rhs: b.clone(), ty: ty.clone() });
+                st.define(
+                    &tmp,
+                    Term::Binary {
+                        op: BinOp::Mul,
+                        lhs: a.clone(),
+                        rhs: b.clone(),
+                        ty: ty.clone(),
+                    },
+                );
                 tmp
             }
         };
@@ -219,16 +274,27 @@ impl<'a> Verifier<'a> {
             .is_ok()
         };
         if bounded(&a) && bounded(&b) {
-            st.path_conds.push(Formula::ge(tv.clone(), LinExpr::constant(0)));
+            st.path_conds
+                .push(Formula::ge(tv.clone(), LinExpr::constant(0)));
         } else {
-            let fits = if *ty == Type::I64 { "i64".to_string() } else { ty.display() };
+            let fits = if *ty == Type::I64 {
+                "i64".to_string()
+            } else {
+                ty.display()
+            };
             self.emit_fn_diag(
                 f,
                 "E_INT_OVERFLOW",
                 &expr.span,
-                format!("potential integer overflow in nonlinear multiplication `{}`", expr.to_source()),
+                format!(
+                    "potential integer overflow in nonlinear multiplication `{}`",
+                    expr.to_source()
+                ),
                 Some(format!("operands bounded so product fits in {}", fits)),
-                format!("add `req` / `inv` bounds on both operands so their product fits in {}", fits),
+                format!(
+                    "add `req` / `inv` bounds on both operands so their product fits in {}",
+                    fits
+                ),
             );
         }
         self.assume_range_for_type(st, ty, &tmp);
@@ -250,7 +316,15 @@ impl<'a> Verifier<'a> {
             return false;
         }
         let tmp = st.fresh("mul");
-        st.define(&tmp, Term::Binary { op: BinOp::Mul, lhs: a.clone(), rhs: b.clone(), ty: ty.clone() });
+        st.define(
+            &tmp,
+            Term::Binary {
+                op: BinOp::Mul,
+                lhs: a.clone(),
+                rhs: b.clone(),
+                ty: ty.clone(),
+            },
+        );
         self.instantiate_product(st, ty, a, b, &tmp);
         true
     }
@@ -263,7 +337,11 @@ impl<'a> Verifier<'a> {
         num: LinExpr,
         denom: LinExpr,
     ) -> LinExpr {
-        let operands = vec![self.resolve_operand(st, &num), self.resolve_operand(st, &denom)];
+        let divisor = crate::numeric::pinned(st, denom.clone());
+        let operands = vec![
+            self.resolve_operand(st, &num),
+            self.resolve_operand(st, &divisor),
+        ];
         let modelled = operands[1].as_const().is_some_and(|c| c > 0);
         let known = self.find_op(st, op, ty, &operands).filter(|_| modelled);
         let name = match known.as_ref().and_then(crate::state::single_var) {
@@ -273,11 +351,16 @@ impl<'a> Verifier<'a> {
                 name
             }
             None => {
-                let term = Term::Binary { op, lhs: num.clone(), rhs: denom.clone(), ty: ty.clone() };
+                let term = Term::Binary {
+                    op,
+                    lhs: num.clone(),
+                    rhs: denom.clone(),
+                    ty: ty.clone(),
+                };
                 self.fresh_op(st, "div", ty, Some(term))
             }
         };
-        self.quotient_facts(st, ty, op, num, denom, &name);
+        self.quotient_facts(st, ty, op, num, divisor, &name);
         let value = LinExpr::var(name);
         if modelled {
             self.record_op(st, op, ty, operands, &value);
@@ -308,7 +391,15 @@ impl<'a> Verifier<'a> {
             if let Some(c) = denom.as_const() {
                 if c > 0 && c <= MAX_MODELLED_DIVISOR {
                     let quotient = st.fresh("mod_q");
-                    st.define(&quotient, Term::Binary { op: BinOp::Div, lhs: num.clone(), rhs: denom.clone(), ty: ty.clone() });
+                    st.define(
+                        &quotient,
+                        Term::Binary {
+                            op: BinOp::Div,
+                            lhs: num.clone(),
+                            rhs: denom.clone(),
+                            ty: ty.clone(),
+                        },
+                    );
                     let mq = LinExpr::var(quotient);
                     if let Some(cmq) = mq.checked_scale(c) {
                         if let Some(sum) = cmq.checked_add(&q) {
@@ -317,11 +408,13 @@ impl<'a> Verifier<'a> {
                     }
                     if num_nn {
                         assume_sign(st);
-                        st.path_conds.push(Formula::lt(q.clone(), LinExpr::constant(c)));
+                        st.path_conds
+                            .push(Formula::lt(q.clone(), LinExpr::constant(c)));
                         st.path_conds.push(Formula::le(q.clone(), num));
                     } else if num_np {
                         st.path_conds.push(Formula::le(q.clone(), zero()));
-                        st.path_conds.push(Formula::gt(q.clone(), LinExpr::constant(-c)));
+                        st.path_conds
+                            .push(Formula::gt(q.clone(), LinExpr::constant(-c)));
                         st.path_conds.push(Formula::ge(q.clone(), num));
                     } else {
                         st.path_conds.push(Formula::Or(vec![
@@ -339,7 +432,8 @@ impl<'a> Verifier<'a> {
                     }
                 } else if c > 0 && num_nn {
                     assume_sign(st);
-                    st.path_conds.push(Formula::lt(q.clone(), LinExpr::constant(c)));
+                    st.path_conds
+                        .push(Formula::lt(q.clone(), LinExpr::constant(c)));
                     st.path_conds.push(Formula::le(q.clone(), num));
                 }
             } else if holds(st, Formula::gt(denom.clone(), zero())) {
@@ -364,8 +458,10 @@ impl<'a> Verifier<'a> {
             if c > 0 && c <= MAX_MODELLED_DIVISOR {
                 if let (Some(cq), Some(cq_plus), Some(cq_minus)) = (
                     q.checked_scale(c),
-                    q.checked_scale(c).and_then(|e| e.checked_add(&LinExpr::constant(c - 1))),
-                    q.checked_scale(c).and_then(|e| e.checked_sub(&LinExpr::constant(c - 1))),
+                    q.checked_scale(c)
+                        .and_then(|e| e.checked_add(&LinExpr::constant(c - 1))),
+                    q.checked_scale(c)
+                        .and_then(|e| e.checked_sub(&LinExpr::constant(c - 1))),
                 ) {
                     let mut non_neg = vec![
                         Formula::le(cq.clone(), num.clone()),
@@ -387,7 +483,8 @@ impl<'a> Verifier<'a> {
                         a.extend(non_neg);
                         let mut b = vec![Formula::lt(num, zero())];
                         b.extend(non_pos);
-                        st.path_conds.push(Formula::Or(vec![Formula::And(a), Formula::And(b)]));
+                        st.path_conds
+                            .push(Formula::Or(vec![Formula::And(a), Formula::And(b)]));
                     }
                     return;
                 }
@@ -401,7 +498,9 @@ impl<'a> Verifier<'a> {
 
     pub(crate) fn in_type_range(&self, st: &VerifyState, value: &LinExpr, ty: &Type) -> bool {
         let (lo, hi) = bounds_of(ty);
-        if extract_lin_bounds(&st.path_conds, value).is_some_and(|(min, max)| min >= lo && max <= hi) {
+        if extract_lin_bounds(&st.path_conds, value)
+            .is_some_and(|(min, max)| min >= lo && max <= hi)
+        {
             return true;
         }
         let range = Formula::And(vec![
@@ -411,7 +510,12 @@ impl<'a> Verifier<'a> {
         self.prove(&st.path_conds, &range).is_ok()
     }
 
-    fn named_ty(&self, name: &str, st: &VerifyState, subst: &HashMap<String, LinExpr>) -> Option<Type> {
+    fn named_ty(
+        &self,
+        name: &str,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<Type> {
         if let Some(ty) = self.resolve_ssa_key_type(st, name) {
             return Some(ty);
         }
@@ -452,10 +556,12 @@ impl<'a> Verifier<'a> {
                     return typed(ty);
                 }
                 match self.const_value(&st.crate_name, name)? {
-                    ConstVal::Int(_) => match self.const_types.get(&self.const_slot(&st.crate_name, name)) {
-                        Some(ty) => typed(ty.clone()),
-                        None => Some(OperandTy::Literal),
-                    },
+                    ConstVal::Int(_) => {
+                        match self.const_types.get(&self.const_slot(&st.crate_name, name)) {
+                            Some(ty) => typed(ty.clone()),
+                            None => Some(OperandTy::Literal),
+                        }
+                    }
                     _ => None,
                 }
             }
@@ -521,9 +627,19 @@ impl<'a> Verifier<'a> {
         Some(OperandTy::Typed(ty))
     }
 
-    fn literal_fits(&self, e: &Expr, ty: &Type, st: &VerifyState, subst: &HashMap<String, LinExpr>) -> bool {
+    fn literal_fits(
+        &self,
+        e: &Expr,
+        ty: &Type,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> bool {
         let (lo, hi) = bounds_of(ty);
-        *ty == Type::U8 || self.expr_to_lin(e, st, subst).and_then(|v| v.as_const()).is_some_and(|c| c >= lo && c <= hi)
+        *ty == Type::U8
+            || self
+                .expr_to_lin(e, st, subst)
+                .and_then(|v| v.as_const())
+                .is_some_and(|c| c >= lo && c <= hi)
     }
 
     pub(crate) fn contract_op_ty(
@@ -567,7 +683,12 @@ impl<'a> Verifier<'a> {
             return Some(LinExpr::var(tmp));
         }
         let ty = self.contract_op_ty(BinOp::Mul, l, r, st, subst)?;
-        self.want(Wanted { op: BinOp::Mul, ty, a, b });
+        self.want(Wanted {
+            op: BinOp::Mul,
+            ty,
+            a,
+            b,
+        });
         None
     }
 
@@ -676,6 +797,12 @@ impl<'a> Verifier<'a> {
 }
 
 fn nonnegative(e: &Expr) -> Expr {
-    let zero = Expr { kind: ExprKind::Int(0), span: e.span };
-    Expr { kind: ExprKind::BinOp(BinOp::Ge, Box::new(e.clone()), Box::new(zero)), span: e.span }
+    let zero = Expr {
+        kind: ExprKind::Int(0),
+        span: e.span,
+    };
+    Expr {
+        kind: ExprKind::BinOp(BinOp::Ge, Box::new(e.clone()), Box::new(zero)),
+        span: e.span,
+    }
 }

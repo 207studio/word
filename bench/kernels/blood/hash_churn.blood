@@ -1,0 +1,55 @@
+namespace bench_kernels.hash_churn
+
+fn key(i: i64) -> i64 {
+    i.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+}
+
+fn scan(m: Map<i64, i64>, count: i64, seed: i64) -> i64 {
+    let acc: i64 = seed
+    let i: i64 = 0
+    while i < count {
+        let v: i64 = (try m.get(key(i))).ok() ?? -1
+        acc = acc.wrapping_mul(31).wrapping_add(v)
+        i = i + 1
+    }
+    acc
+}
+
+fn run_kernel(count: i64, rounds: i64) -> i64 {
+    let m: Map<i64, i64> = Map.new<i64, i64>()
+    let i: i64 = 0
+    while i < count {
+        let _ = m.insert(key(i), i)
+        i = i + 1
+    }
+    let acc: i64 = 0
+    let r: i64 = 0
+    while r < rounds {
+        let j: i64 = r & 1
+        while j < count {
+            let old_value: i64 = m.remove(key(j)) ?? -1
+            acc = acc.wrapping_mul(31).wrapping_add(old_value)
+            j = j + 2
+        }
+        acc = scan(m, count, acc)
+        let k: i64 = r & 1
+        while k < count {
+            let next: i64 = k.wrapping_add((r + 1).wrapping_mul(count))
+            let _ = m.insert(key(k), next)
+            k = k + 2
+        }
+        acc = scan(m, count, acc)
+        r = r + 1
+    }
+    acc.wrapping_mul(1000003).wrapping_add(m.len().to_i64())
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let count: i64 = 200000i64.black_box()
+    let rounds: i64 = 4i64.black_box()
+    let t0: u64 = std.perf.now_ns()
+    let res: i64 = run_kernel(count, rounds)
+    let t1: u64 = std.perf.now_ns()
+    let dt: u64 = t1.wrapping_sub(t0)
+    std.sys.Stdio.write_out("$res\n$dt\n")?
+}

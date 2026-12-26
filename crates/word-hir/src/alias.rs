@@ -44,11 +44,17 @@ pub(crate) fn storage_paths(e: &Expr, returned: &dyn Fn(&str) -> Vec<usize>) -> 
                 "slice.from_buf" | "slice.load_i64" | "slice.ptr" => {}
                 _ => stack.extend(returned(callee).into_iter().filter_map(|i| args.get(i))),
             },
-            ExprKind::IfExpr { then_body, else_body, .. } => {
+            ExprKind::IfExpr {
+                then_body,
+                else_body,
+                ..
+            } => {
                 stack.extend(tail(then_body));
                 stack.extend(tail(else_body));
             }
-            ExprKind::MatchExpr { arms, .. } => stack.extend(arms.iter().filter_map(|a| tail(&a.body))),
+            ExprKind::MatchExpr { arms, .. } => {
+                stack.extend(arms.iter().filter_map(|a| tail(&a.body)))
+            }
             _ => {}
         }
     }
@@ -57,7 +63,10 @@ pub(crate) fn storage_paths(e: &Expr, returned: &dyn Fn(&str) -> Vec<usize>) -> 
 
 fn tail(body: &[Stmt]) -> Option<&Expr> {
     match body.last() {
-        Some(Stmt { kind: StmtKind::Expr(e), .. }) => Some(e),
+        Some(Stmt {
+            kind: StmtKind::Expr(e),
+            ..
+        }) => Some(e),
         _ => None,
     }
 }
@@ -71,8 +80,16 @@ impl SliceAliases {
         if a == b {
             return;
         }
-        if self.links.entry(a.to_string()).or_default().insert((b.to_string(), kind)) {
-            self.links.entry(b.to_string()).or_default().insert((a.to_string(), kind));
+        if self
+            .links
+            .entry(a.to_string())
+            .or_default()
+            .insert((b.to_string(), kind))
+        {
+            self.links
+                .entry(b.to_string())
+                .or_default()
+                .insert((a.to_string(), kind));
             self.count += 1;
         }
     }
@@ -95,7 +112,11 @@ impl SliceAliases {
                     self.bind(target, x, true, returned);
                 }
             }
-            ExprKind::IfExpr { then_body, else_body, .. } => {
+            ExprKind::IfExpr {
+                then_body,
+                else_body,
+                ..
+            } => {
                 for v in [then_body, else_body].into_iter().filter_map(|b| tail(b)) {
                     self.bind(target, v, shares_places, returned);
                 }
@@ -106,7 +127,11 @@ impl SliceAliases {
                 }
             }
             ExprKind::Call { callee, args, .. } if callee == "slice.from_array" => {
-                for p in args.first().map(|a| storage_paths(a, returned)).unwrap_or_default() {
+                for p in args
+                    .first()
+                    .map(|a| storage_paths(a, returned))
+                    .unwrap_or_default()
+                {
                     self.link(target, &p, Link::Backing);
                 }
             }

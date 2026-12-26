@@ -36,7 +36,10 @@ fn assert_unknown_target(src: &str, bad: &str, line: Option<usize>) {
     assert_eq!(err.code, PkgErrorCode::ManifestParse, "{src}");
     assert_eq!(err.file.as_deref(), Some("Word.toml"), "{src}");
     assert_eq!(err.line, line, "{src}");
-    assert!(err.message.contains(&format!("unknown target '{bad}'")), "{err}");
+    assert!(
+        err.message.contains(&format!("unknown target '{bad}'")),
+        "{err}"
+    );
     let hint = err.fix_hint.as_deref().expect("hint");
     for name in TARGET_NAMES {
         assert!(hint.contains(name), "{hint}");
@@ -116,7 +119,10 @@ fn bad_targets_fail_the_graph_for_members_path_deps_and_std_crates() {
     ] {
         let err = result.unwrap_err();
         assert_eq!(err.code, PkgErrorCode::ManifestParse);
-        assert!(err.message.contains("unknown target 'macos_arm64'"), "{err}");
+        assert!(
+            err.message.contains("unknown target 'macos_arm64'"),
+            "{err}"
+        );
         assert!(err.file.as_deref().unwrap().ends_with("b/Word.toml"));
     }
 }
@@ -125,8 +131,16 @@ fn bad_targets_fail_the_graph_for_members_path_deps_and_std_crates() {
 fn member_patterns_that_select_no_crate_are_rejected() {
     let ws = Fixture::new("glob");
     ws.write("crates/app/Word.toml", "[package]\nname = 'app'\n");
-    for members in ["'zz*'", "'crates/ap'", "'crates/*x'", "'zz*', 'crates/lib*'"] {
-        ws.write("Word.toml", &format!("[workspace]\nmembers = [{members}]\n"));
+    for members in [
+        "'zz*'",
+        "'crates/ap'",
+        "'crates/*x'",
+        "'zz*', 'crates/lib*'",
+    ] {
+        ws.write(
+            "Word.toml",
+            &format!("[workspace]\nmembers = [{members}]\n"),
+        );
         assert!(WorkspaceGraph::load(&ws.0).is_err(), "{members}");
     }
     ws.write("Word.toml", "[workspace]\nmembers = ['zz*']\n");
@@ -136,11 +150,18 @@ fn member_patterns_that_select_no_crate_are_rejected() {
 
     for (src, expected) in [
         ("[workspace]\nmembers = ['zz*', 'crates/*']\n", vec!["app"]),
-        ("[workspace]\nmembers = ['zz*']\n[package]\nname = 'root'\n", vec!["root"]),
+        (
+            "[workspace]\nmembers = ['zz*']\n[package]\nname = 'root'\n",
+            vec!["root"],
+        ),
         ("[workspace]\nmembers = []\n", vec![]),
     ] {
         ws.write("Word.toml", src);
-        assert_eq!(WorkspaceGraph::load(&ws.0).unwrap().topo_order, expected, "{src}");
+        assert_eq!(
+            WorkspaceGraph::load(&ws.0).unwrap().topo_order,
+            expected,
+            "{src}"
+        );
     }
 }
 

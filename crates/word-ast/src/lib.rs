@@ -53,5 +53,4 @@ mod tests {
         unops.insert(UnOp::Not);
         assert_eq!(unops.len(), 2);
     }
-
 }

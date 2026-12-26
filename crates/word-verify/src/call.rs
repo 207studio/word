@@ -1,9 +1,9 @@
+use crate::hir_view::Callee;
 use crate::intrinsics::CallArgs;
+use crate::state::{ExprInfo, VerifyState};
+use crate::Verifier;
 use word_ast::ast::*;
 use word_smt::LinExpr;
-use crate::state::{ExprInfo, VerifyState};
-use crate::hir_view::Callee;
-use crate::Verifier;
 
 #[derive(Clone, Copy)]
 pub(crate) struct CallCx<'a> {
@@ -19,15 +19,22 @@ pub(crate) struct CallCx<'a> {
 
 impl<'a> Verifier<'a> {
     #[inline(never)]
-    pub(crate) fn verify_call(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState, callee: &str, args: &[Expr], type_args: &[Type]) -> ExprInfo {
+    pub(crate) fn verify_call(
+        &mut self,
+        f: &FnDecl,
+        expr: &Expr,
+        st: &mut VerifyState,
+        callee: &str,
+        args: &[Expr],
+        type_args: &[Type],
+    ) -> ExprInfo {
         match callee {
             "thread.spawn" => return self.verify_spawn(f, expr, args, st),
             "thread.join" => return self.verify_join(f, expr, args, st),
             _ => {}
         }
         let target = self.callee_of(f, expr, callee);
-        let mut expected: Vec<Type> = match self.target_sig(f, &target, callee, type_args)
-        {
+        let mut expected: Vec<Type> = match self.target_sig(f, &target, callee, type_args) {
             Some(sig) => sig
                 .params
                 .iter()
@@ -42,7 +49,10 @@ impl<'a> Verifier<'a> {
         let mut arg_infos = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
             let element = match arg_infos.first() {
-                Some(ExprInfo { ty: Some(Type::Slice(elem)), .. }) if callee.starts_with("slice.") => Some((**elem).clone()),
+                Some(ExprInfo {
+                    ty: Some(Type::Slice(elem)),
+                    ..
+                }) if callee.starts_with("slice.") => Some((**elem).clone()),
                 _ => None,
             };
             arg_infos.push(match expected.get(i).or(element.as_ref()) {
@@ -51,18 +61,40 @@ impl<'a> Verifier<'a> {
             });
         }
         let arg_lins: Vec<Option<LinExpr>> = arg_infos.iter().map(|i| i.lin.clone()).collect();
-        let cx = CallCx { f, expr, callee, args, type_args, arg_infos: &arg_infos, arg_lins: &arg_lins, target: &target };
+        let cx = CallCx {
+            f,
+            expr,
+            callee,
+            args,
+            type_args,
+            arg_infos: &arg_infos,
+            arg_lins: &arg_lins,
+            target: &target,
+        };
         self.judge_call(&cx, st)
     }
 
     #[inline(never)]
     fn judge_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, callee, args, type_args, arg_infos, arg_lins, target } = *cx;
+        let CallCx {
+            f,
+            expr,
+            callee,
+            args,
+            type_args,
+            arg_infos,
+            arg_lins,
+            target,
+        } = *cx;
 
         if callee.contains('.') && !callee.starts_with("slice.") && callee != "mem.put" {
             for (info, a) in arg_infos.iter().zip(args) {
                 if info.ty.as_ref().is_some_and(Type::is_float) {
-                    self.type_mismatch(f, &a.span, format!("`{}` does not accept the float `{}`", callee, a.to_source()));
+                    self.type_mismatch(
+                        f,
+                        &a.span,
+                        format!("`{}` does not accept the float `{}`", callee, a.to_source()),
+                    );
                 }
             }
         }
@@ -72,14 +104,19 @@ impl<'a> Verifier<'a> {
             Callee::Builtin | Callee::Unresolved => {}
         }
 
-        if matches!(callee, "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" | "sat_sub")
-            && args.len() == 2
+        if matches!(
+            callee,
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" | "sat_sub"
+        ) && args.len() == 2
         {
             return self.judge_numeric_call(cx, st);
         }
         if callee == "io.print_i64" {
             for (info, a) in arg_infos.iter().zip(args) {
-                if self.known_type(f, info, a).is_some_and(|t| matches!(t, Type::Slice(_) | Type::Struct(_))) {
+                if self
+                    .known_type(f, info, a)
+                    .is_some_and(|t| matches!(t, Type::Slice(_) | Type::Struct(_)))
+                {
                     self.type_mismatch(f, &a.span, format!("`{}` is not a number", a.to_source()));
                 }
             }
@@ -92,14 +129,33 @@ impl<'a> Verifier<'a> {
         // WORD v2.0 First-Class Verified Zero-Copy Slice Intrinsics (ZERO raw_mem!)
         // =========================================================================
         if callee.starts_with("slice.") {
-            return self.verify_slice_intrinsic(f, CallArgs { callee, args, infos: arg_infos, lins: arg_lins }, &expr.span, st);
+            return self.verify_slice_intrinsic(
+                f,
+                CallArgs {
+                    callee,
+                    args,
+                    infos: arg_infos,
+                    lins: arg_lins,
+                },
+                &expr.span,
+                st,
+            );
         }
 
         if callee.contains('.') {
             self.check_target(f, callee, &expr.span);
-            if let Some(info) =
-                self.verify_sys_intrinsic(f, expr, type_args, CallArgs { callee, args, infos: arg_infos, lins: arg_lins }, st)
-            {
+            if let Some(info) = self.verify_sys_intrinsic(
+                f,
+                expr,
+                type_args,
+                CallArgs {
+                    callee,
+                    args,
+                    infos: arg_infos,
+                    lins: arg_lins,
+                },
+                st,
+            ) {
                 return info;
             }
         }
@@ -141,7 +197,11 @@ impl<'a> Verifier<'a> {
 
 fn judge_str_call(callee: &str, args: &[Expr], st: &mut VerifyState) -> ExprInfo {
     if callee == "str.len" {
-        if let Some(Expr { kind: ExprKind::Str(s), .. }) = args.first() {
+        if let Some(Expr {
+            kind: ExprKind::Str(s),
+            ..
+        }) = args.first()
+        {
             return ExprInfo::with_lin(LinExpr::constant(s.len() as i128), Type::I64);
         }
     }

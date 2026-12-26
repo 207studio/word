@@ -37,7 +37,15 @@ pub fn type_key(crate_name: &str, name: &str) -> String {
     }
 }
 
-fn synthetic(crate_name: &str, name: String, params: Vec<Param>, ret_ty: Type, effects: Vec<String>, body: Vec<Stmt>, span: Span) -> FnDecl {
+fn synthetic(
+    crate_name: &str,
+    name: String,
+    params: Vec<Param>,
+    ret_ty: Type,
+    effects: Vec<String>,
+    body: Vec<Stmt>,
+    span: Span,
+) -> FnDecl {
     FnDecl {
         is_pub: true,
         crate_name: crate_name.to_string(),
@@ -64,7 +72,11 @@ fn synthetic(crate_name: &str, name: String, params: Vec<Param>, ret_ty: Type, e
 fn call_stmt(callee: String, args: Vec<Expr>, span: Span) -> Stmt {
     Stmt {
         kind: StmtKind::Expr(Expr {
-            kind: ExprKind::Call { callee, args, type_args: Vec::new() },
+            kind: ExprKind::Call {
+                callee,
+                args,
+                type_args: Vec::new(),
+            },
             span,
         }),
         span,
@@ -88,8 +100,12 @@ fn rewrite_expr(e: &mut Expr, self_name: &str, linear: &BTreeSet<String>) {
         | ExprKind::FieldAccess(x, _)
         | ExprKind::ArrayRepeat(x, _)
         | ExprKind::ArrayRepeatConst(x, _) => rewrite_expr(x, self_name, linear),
-        ExprKind::Call { args, .. } => args.iter_mut().for_each(|a| rewrite_expr(a, self_name, linear)),
-        ExprKind::ArrayLit(es) => es.iter_mut().for_each(|a| rewrite_expr(a, self_name, linear)),
+        ExprKind::Call { args, .. } => args
+            .iter_mut()
+            .for_each(|a| rewrite_expr(a, self_name, linear)),
+        ExprKind::ArrayLit(es) => es
+            .iter_mut()
+            .for_each(|a| rewrite_expr(a, self_name, linear)),
         ExprKind::StructLit { fields, .. } => fields
             .iter_mut()
             .for_each(|(_, a)| rewrite_expr(a, self_name, linear)),
@@ -107,7 +123,8 @@ fn rewrite_expr(e: &mut Expr, self_name: &str, linear: &BTreeSet<String>) {
         | ExprKind::NewResource { .. } => {}
         ExprKind::MethodCall { receiver, args, .. } => {
             rewrite_expr(receiver, self_name, linear);
-            args.iter_mut().for_each(|a| rewrite_expr(a, self_name, linear));
+            args.iter_mut()
+                .for_each(|a| rewrite_expr(a, self_name, linear));
         }
         ExprKind::Try(x) => rewrite_expr(x, self_name, linear),
         ExprKind::IfExpr { cond, .. } => rewrite_expr(cond, self_name, linear),
@@ -115,7 +132,12 @@ fn rewrite_expr(e: &mut Expr, self_name: &str, linear: &BTreeSet<String>) {
     }
 }
 
-fn rewrite_stmts(stmts: &mut [Stmt], self_name: &str, linear: &BTreeSet<String>, shadowed: &mut Vec<Span>) {
+fn rewrite_stmts(
+    stmts: &mut [Stmt],
+    self_name: &str,
+    linear: &BTreeSet<String>,
+    shadowed: &mut Vec<Span>,
+) {
     for s in stmts {
         let span = s.span;
         let fix = |e: &mut Expr| rewrite_expr(e, self_name, linear);
@@ -126,8 +148,14 @@ fn rewrite_stmts(stmts: &mut [Stmt], self_name: &str, linear: &BTreeSet<String>,
                 }
                 fix(value);
             }
-            StmtKind::LetMatch { name, scrutinee, arms, .. } => {
-                if name == self_name || arms.iter().any(|a| a.binding.as_deref() == Some(self_name)) {
+            StmtKind::LetMatch {
+                name,
+                scrutinee,
+                arms,
+                ..
+            } => {
+                if name == self_name || arms.iter().any(|a| a.binding.as_deref() == Some(self_name))
+                {
                     shadowed.push(span);
                 }
                 fix(scrutinee);
@@ -149,7 +177,11 @@ fn rewrite_stmts(stmts: &mut [Stmt], self_name: &str, linear: &BTreeSet<String>,
                 fix(index);
                 fix(value);
             }
-            StmtKind::If { cond, then_body, else_body } => {
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 fix(cond);
                 rewrite_stmts(then_body, self_name, linear, shadowed);
                 rewrite_stmts(else_body, self_name, linear, shadowed);
@@ -167,7 +199,14 @@ fn rewrite_stmts(stmts: &mut [Stmt], self_name: &str, linear: &BTreeSet<String>,
 fn spawn_calls(stmts: &[Stmt], out: &mut Vec<Stmt>) {
     fn expr(e: &Expr, out: &mut Vec<Stmt>) {
         if let ExprKind::Call { callee, args, .. } = &e.kind {
-            if let ("thread.spawn", [Expr { kind: ExprKind::Var(target), .. }, arg]) = (callee.as_str(), args.as_slice()) {
+            if let (
+                "thread.spawn",
+                [Expr {
+                    kind: ExprKind::Var(target),
+                    ..
+                }, arg],
+            ) = (callee.as_str(), args.as_slice())
+            {
                 out.push(call_stmt(target.clone(), vec![arg.clone()], e.span));
             }
         }
@@ -183,10 +222,12 @@ fn spawn_calls(stmts: &[Stmt], out: &mut Vec<Stmt>) {
 
 pub fn for_each_stmt_expr<'e>(s: &'e Stmt, visit: &mut dyn FnMut(&'e Expr)) {
     match &s.kind {
-        StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
-            visit(value)
+        StmtKind::Let { value, .. }
+        | StmtKind::Assign { value, .. }
+        | StmtKind::FieldAssign { value, .. } => visit(value),
+        StmtKind::LetMatch { scrutinee, .. } | StmtKind::Match { scrutinee, .. } => {
+            visit(scrutinee)
         }
-        StmtKind::LetMatch { scrutinee, .. } | StmtKind::Match { scrutinee, .. } => visit(scrutinee),
         StmtKind::IndexAssign { index, value, .. } => {
             visit(index);
             visit(value);
@@ -199,24 +240,36 @@ pub fn for_each_stmt_expr<'e>(s: &'e Stmt, visit: &mut dyn FnMut(&'e Expr)) {
 
 pub fn child_blocks(s: &Stmt) -> Vec<&[Stmt]> {
     match &s.kind {
-        StmtKind::LetMatch { arms, .. } | StmtKind::Match { arms, .. } => arms.iter().map(|a| &a.body[..]).collect(),
-        StmtKind::If { then_body, else_body, .. } => vec![then_body, else_body],
+        StmtKind::LetMatch { arms, .. } | StmtKind::Match { arms, .. } => {
+            arms.iter().map(|a| &a.body[..]).collect()
+        }
+        StmtKind::If {
+            then_body,
+            else_body,
+            ..
+        } => vec![then_body, else_body],
         StmtKind::While { body, .. } => vec![body],
         _ => Vec::new(),
     }
 }
 
-fn drop_units(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag>) -> Vec<DropUnit> {
+fn drop_units(
+    program: &Program,
+    table: &TypeTable<'_>,
+    diags: &mut Vec<ItemDiag>,
+) -> Vec<DropUnit> {
     let types = program
         .structs
         .iter()
         .map(|s| (&s.crate_name, &s.name, Type::Struct(s.name.clone()), s.span))
-        .chain(
-            program
-                .enums
-                .iter()
-                .map(|e| (&e.crate_name, &e.name, Type::Enum(e.name.clone()), Span::new(0, 0))),
-        );
+        .chain(program.enums.iter().map(|e| {
+            (
+                &e.crate_name,
+                &e.name,
+                Type::Enum(e.name.clone()),
+                Span::new(0, 0),
+            )
+        }));
     let mut units = Vec::new();
     for (crate_name, name, ty, type_span) in types {
         if !table.info.needs_drop(&ty) {
@@ -224,14 +277,18 @@ fn drop_units(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag
         }
         let key = type_key(crate_name, name);
         let decl = program.drops.iter().find(|d| {
-            type_key(&d.crate_name, &d.type_name) == key || (d.crate_name.is_empty() && d.type_name == *name)
+            type_key(&d.crate_name, &d.type_name) == key
+                || (d.crate_name.is_empty() && d.type_name == *name)
         });
         let span = decl.map_or(type_span, |d| d.span);
         let self_name = decl.map_or_else(|| "self".to_string(), |d| d.self_name.clone());
         let linear_fields: Vec<(String, Type)> = match (&ty, table.struct_decl(crate_name, name)) {
-            (Type::Struct(_), Some(s)) if decl.is_some() => {
-                s.fields.iter().filter(|(_, t)| t.is_linear()).cloned().collect()
-            }
+            (Type::Struct(_), Some(s)) if decl.is_some() => s
+                .fields
+                .iter()
+                .filter(|(_, t)| t.is_linear())
+                .cloned()
+                .collect(),
             _ => Vec::new(),
         };
         let mut body = decl.map_or_else(Vec::new, |d| d.body.clone());
@@ -256,7 +313,15 @@ fn drop_units(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDiag
             span,
         }];
         let effects = decl.map_or_else(Vec::new, |d| d.effects.clone());
-        let function = synthetic(crate_name, drop_node_name(&key), params, Type::Unit, effects, body, span);
+        let function = synthetic(
+            crate_name,
+            drop_node_name(&key),
+            params,
+            Type::Unit,
+            effects,
+            body,
+            span,
+        );
         units.push(DropUnit {
             key,
             type_name: name.clone(),
@@ -290,7 +355,10 @@ struct TypeWalker<'t, 'a> {
 
 impl<'t, 'a> TypeWalker<'t, 'a> {
     fn new(table: &'t TypeTable<'a>) -> Self {
-        TypeWalker { table, memo: HashMap::new() }
+        TypeWalker {
+            table,
+            memo: HashMap::new(),
+        }
     }
 
     fn c_data(&mut self, crate_name: &str, ty: &Type) -> bool {
@@ -301,13 +369,21 @@ impl<'t, 'a> TypeWalker<'t, 'a> {
         self.walk(Walk::Invariant, crate_name, ty, 0).is_err()
     }
 
-    fn walk(&mut self, walk: Walk, crate_name: &str, ty: &Type, depth: usize) -> Result<usize, Found> {
+    fn walk(
+        &mut self,
+        walk: Walk,
+        crate_name: &str,
+        ty: &Type,
+        depth: usize,
+    ) -> Result<usize, Found> {
         if depth > TYPE_WALK_DEPTH {
             return Err(Found);
         }
         let key = (walk, crate_name.to_string(), ty.clone());
         match self.memo.get(&key) {
-            Some(&Memo::Clear { height }) if depth + height <= TYPE_WALK_DEPTH => return Ok(height),
+            Some(&Memo::Clear { height }) if depth + height <= TYPE_WALK_DEPTH => {
+                return Ok(height)
+            }
             Some(&Memo::Clear { .. }) => return Err(Found),
             Some(&Memo::FoundFrom(from)) if depth >= from => return Err(Found),
             _ => {}
@@ -321,13 +397,20 @@ impl<'t, 'a> TypeWalker<'t, 'a> {
         result
     }
 
-    fn expand(&mut self, walk: Walk, crate_name: &str, ty: &Type, depth: usize) -> Result<usize, Found> {
+    fn expand(
+        &mut self,
+        walk: Walk,
+        crate_name: &str,
+        ty: &Type,
+        depth: usize,
+    ) -> Result<usize, Found> {
         let members = match walk {
             Walk::CData => match ty {
                 t if t.is_numeric() => return Ok(0),
                 Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => vec![(**e).clone()],
                 Type::Struct(n)
-                    if !self.table.info.is_move_only(ty) && self.table.struct_decl(crate_name, n).is_some() =>
+                    if !self.table.info.is_move_only(ty)
+                        && self.table.struct_decl(crate_name, n).is_some() =>
                 {
                     let fields = self.table.members(crate_name, ty);
                     if fields.iter().any(|m| matches!(m, Type::Slice(_))) {
@@ -374,7 +457,11 @@ fn check_c_signature(
         if !ok {
             bad.push((
                 p.span,
-                format!("parameter `{}: {}` cannot cross the C ABI", p.name, p.ty.display()),
+                format!(
+                    "parameter `{}: {}` cannot cross the C ABI",
+                    p.name,
+                    p.ty.display()
+                ),
             ));
         }
     }
@@ -401,14 +488,24 @@ fn check_ffi(program: &Program, types: &mut TypeWalker<'_, '_>, diags: &mut Vec<
     for (i, e) in program.extern_fns.iter().enumerate() {
         for (span, msg) in check_c_signature(types, &e.crate_name, &e.params, &e.ret_ty, false) {
             let span = if span.line == 0 { e.span } else { span };
-            push("E_FFI_TYPE", &e.name, &e.crate_name, span, msg, "pass scalars by value and data by `view`/`inout`");
+            push(
+                "E_FFI_TYPE",
+                &e.name,
+                &e.crate_name,
+                span,
+                msg,
+                "pass scalars by value and data by `view`/`inout`",
+            );
         }
         let clash = program.functions.iter().any(|f| f.name == e.name)
             || program.extern_fns[..i].iter().any(|o| {
                 o.name == e.name
                     && (o.params.len() != e.params.len()
                         || o.ret_ty != e.ret_ty
-                        || o.params.iter().zip(&e.params).any(|(a, b)| a.ty != b.ty || a.ownership != b.ownership))
+                        || o.params
+                            .iter()
+                            .zip(&e.params)
+                            .any(|(a, b)| a.ty != b.ty || a.ownership != b.ownership))
             });
         if clash {
             push(
@@ -416,7 +513,10 @@ fn check_ffi(program: &Program, types: &mut TypeWalker<'_, '_>, diags: &mut Vec<
                 &e.name,
                 &e.crate_name,
                 e.span,
-                format!("unmangled C symbol `{}` has conflicting definitions", e.name),
+                format!(
+                    "unmangled C symbol `{}` has conflicting definitions",
+                    e.name
+                ),
                 "give every C symbol one definition and one signature",
             );
         }
@@ -427,10 +527,24 @@ fn check_ffi(program: &Program, types: &mut TypeWalker<'_, '_>, diags: &mut Vec<
         }
         for (span, msg) in check_c_signature(types, &f.crate_name, &f.params, &f.ret_ty, true) {
             let span = if span.line == 0 { f.span } else { span };
-            push("E_FFI_TYPE", &f.name, &f.crate_name, span, msg, "pass scalars by value and plain data by `view`/`inout`");
+            push(
+                "E_FFI_TYPE",
+                &f.name,
+                &f.crate_name,
+                span,
+                msg,
+                "pass scalars by value and plain data by `view`/`inout`",
+            );
         }
         if !f.type_params.is_empty() {
-            push("E_FFI_TYPE", &f.name, &f.crate_name, f.span, "exported functions cannot be generic".to_string(), "export a concrete wrapper");
+            push(
+                "E_FFI_TYPE",
+                &f.name,
+                &f.crate_name,
+                f.span,
+                "exported functions cannot be generic".to_string(),
+                "export a concrete wrapper",
+            );
         }
         if !f.requires.is_empty() || f.params.iter().any(|p| p.refinement.is_some()) {
             push(
@@ -457,14 +571,31 @@ fn check_ffi(program: &Program, types: &mut TypeWalker<'_, '_>, diags: &mut Vec<
                 "pass one struct by `inout` instead of several pointers",
             );
         }
-        if program.functions[..i].iter().any(|o| o.is_extern_c && o.name == f.name) {
-            push("E_FFI_CONTRACT", &f.name, &f.crate_name, f.span, format!("C symbol `{}` is exported twice", f.name), "rename one export");
+        if program.functions[..i]
+            .iter()
+            .any(|o| o.is_extern_c && o.name == f.name)
+        {
+            push(
+                "E_FFI_CONTRACT",
+                &f.name,
+                &f.crate_name,
+                f.span,
+                format!("C symbol `{}` is exported twice", f.name),
+                "rename one export",
+            );
         }
     }
 }
 
-fn check_foreign_invariants(program: &Program, types: &mut TypeWalker<'_, '_>, diags: &mut Vec<ItemDiag>) {
-    let imported = program.extern_fns.iter().map(|e| (&e.name, &e.crate_name, &e.params, &e.ret_ty, e.span));
+fn check_foreign_invariants(
+    program: &Program,
+    types: &mut TypeWalker<'_, '_>,
+    diags: &mut Vec<ItemDiag>,
+) {
+    let imported = program
+        .extern_fns
+        .iter()
+        .map(|e| (&e.name, &e.crate_name, &e.params, &e.ret_ty, e.span));
     let exported = program
         .functions
         .iter()
@@ -472,13 +603,19 @@ fn check_foreign_invariants(program: &Program, types: &mut TypeWalker<'_, '_>, d
         .map(|f| (&f.name, &f.crate_name, &f.params, &f.ret_ty, f.span));
     for (name, crate_name, params, ret_ty, span) in imported.chain(exported) {
         let tys = params.iter().map(|p| &p.ty).chain(std::iter::once(ret_ty));
-        if tys.into_iter().any(|t| types.carries_invariant(crate_name, t)) {
+        if tys
+            .into_iter()
+            .any(|t| types.carries_invariant(crate_name, t))
+        {
             diags.push(ItemDiag {
                 code: "E_TYPE_INV",
                 item: name.clone(),
                 crate_name: crate_name.clone(),
                 span,
-                message: format!("`{}` passes a type with invariants across the C boundary", name),
+                message: format!(
+                    "`{}` passes a type with invariants across the C boundary",
+                    name
+                ),
                 hint: "foreign code cannot be trusted to keep type invariants; pass plain fields",
             });
         }
@@ -526,7 +663,12 @@ fn check_types(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDia
         .structs
         .iter()
         .map(|s| (&s.crate_name, &s.name, Type::Struct(s.name.clone()), s.span))
-        .chain(program.enums.iter().map(|e| (&e.crate_name, &e.name, Type::Enum(e.name.clone()), e.span)));
+        .chain(
+            program
+                .enums
+                .iter()
+                .map(|e| (&e.crate_name, &e.name, Type::Enum(e.name.clone()), e.span)),
+        );
     for (crate_name, name, ty, span) in nominal {
         if contains_itself(table, crate_name, &ty, &type_key(crate_name, name)) {
             push(
@@ -534,7 +676,10 @@ fn check_types(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDia
                 name.clone(),
                 crate_name,
                 span,
-                format!("type `{}` contains itself by value, so it has no finite size", name),
+                format!(
+                    "type `{}` contains itself by value, so it has no finite size",
+                    name
+                ),
                 "hold the inner value behind a container such as a box or a vector",
             );
         }
@@ -548,7 +693,10 @@ fn check_types(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDia
                 s.name.clone(),
                 &s.crate_name,
                 s.span,
-                format!("struct `{}` holds a linear resource but declares no `drop`", s.name),
+                format!(
+                    "struct `{}` holds a linear resource but declares no `drop`",
+                    s.name
+                ),
                 "add a `drop` that consumes every linear field",
             );
         }
@@ -559,14 +707,20 @@ fn check_types(program: &Program, table: &TypeTable<'_>, diags: &mut Vec<ItemDia
                     s.name.clone(),
                     &s.crate_name,
                     s.span,
-                    format!("field type `{}` puts droppable values in an array or slice", t.display()),
+                    format!(
+                        "field type `{}` puts droppable values in an array or slice",
+                        t.display()
+                    ),
                     "use individual fields",
                 );
             }
         }
     }
     for e in &program.enums {
-        if e.variants.iter().any(|v| v.payload.as_ref().is_some_and(Type::is_linear)) {
+        if e.variants
+            .iter()
+            .any(|v| v.payload.as_ref().is_some_and(Type::is_linear))
+        {
             push(
                 "E_UNSUPPORTED_DROP",
                 e.name.clone(),
@@ -682,29 +836,36 @@ pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
         })
         .collect();
 
-    let reach = DropReach::new(program, &table, units.iter().map(|u| u.key.clone()).collect());
+    let reach = DropReach::new(
+        program,
+        &table,
+        units.iter().map(|u| u.key.clone()).collect(),
+    );
     let mut own = BTreeMap::new();
     let mut shadow = program.clone();
     let mut functions = Vec::new();
-    let all = program
-        .functions
-        .iter()
-        .map(|f| (f, None))
-        .chain(units.iter().map(|u| (&u.function, Some(&u.function.params[0]))));
+    let all = program.functions.iter().map(|f| (f, None)).chain(
+        units
+            .iter()
+            .map(|u| (&u.function, Some(&u.function.params[0]))),
+    );
     for (f, self_param) in all {
         let report = analyze(&table, f, self_param.map(|p| p.name.as_str()));
         let mut stub = f.clone();
         for (ty, span) in &report.drops {
-            stub.body.push(call_stmt(drop_node_name(ty), Vec::new(), *span));
+            stub.body
+                .push(call_stmt(drop_node_name(ty), Vec::new(), *span));
         }
-        let mut implied = reach.argument_targets(f, self_param.map(|p| p.name.as_str()), &report.drops);
+        let mut implied =
+            reach.argument_targets(f, self_param.map(|p| p.name.as_str()), &report.drops);
         if let Some(p) = self_param {
             for m in table.members(&f.crate_name, &p.ty) {
                 reach.targets(&f.crate_name, &m, &mut implied);
             }
         }
         for key in &implied {
-            stub.body.push(call_stmt(drop_node_name(key), Vec::new(), f.span));
+            stub.body
+                .push(call_stmt(drop_node_name(key), Vec::new(), f.span));
         }
         let mut spawned = Vec::new();
         spawn_calls(&f.body, &mut spawned);
@@ -716,7 +877,13 @@ pub fn build(program: &Program) -> (Items, Vec<ItemDiag>) {
     let generics = generics(program, &units);
     shadow.functions = functions;
     (
-        Items { units, externs, own, shadow, generics },
+        Items {
+            units,
+            externs,
+            own,
+            shadow,
+            generics,
+        },
         diags,
     )
 }

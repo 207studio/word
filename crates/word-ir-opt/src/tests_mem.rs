@@ -33,13 +33,25 @@ fn forwards_and_drops_the_slot_for_every_naturally_typed_width() {
     for (width, ty, samples) in [
         (MemWidth::I8, IrType::I8, vec![0, 1, -1, 127, -128]),
         (MemWidth::I16, IrType::I16, vec![0, -1, 32767, -32768]),
-        (MemWidth::I32, IrType::I32, vec![0, -1, i64::from(i32::MIN), i64::from(i32::MAX)]),
+        (
+            MemWidth::I32,
+            IrType::I32,
+            vec![0, -1, i64::from(i32::MIN), i64::from(i32::MAX)],
+        ),
         (MemWidth::U16, IrType::U16, vec![0, 1, 65535]),
         (MemWidth::U32, IrType::U32, vec![0, 1, i64::from(u32::MAX)]),
         (MemWidth::I64, WORD, EDGES.to_vec()),
         (MemWidth::U64, IrType::U64, EDGES.to_vec()),
-        (MemWidth::F32, IrType::F32, vec![single_float(-0.0), single_float(f32::NAN)]),
-        (MemWidth::F64, IrType::F64, vec![float(-0.0), float(f64::NAN), float(1.5)]),
+        (
+            MemWidth::F32,
+            IrType::F32,
+            vec![single_float(-0.0), single_float(f32::NAN)],
+        ),
+        (
+            MemWidth::F64,
+            IrType::F64,
+            vec![float(-0.0), float(f64::NAN), float(1.5)],
+        ),
     ] {
         let m = single(
             &[ty],
@@ -56,8 +68,11 @@ fn forwards_and_drops_the_slot_for_every_naturally_typed_width() {
         let opt = check(&m, &unary_args(&samples));
         assert!(opt.functions[0].slots.is_empty());
         if width.bytes() < 8 && !ty.is_float() {
-            assert_eq!(insts(&opt), vec![cast(2, 0, ty, ty)], "{width:?}");
-            assert_eq!(returned(&opt), ValueId(2), "{width:?}");
+            assert_eq!(
+                insts(&opt),
+                vec![cast(returned(&opt).0, 0, ty, ty)],
+                "{width:?}"
+            );
         } else {
             assert!(insts(&opt).is_empty(), "{width:?}: {:?}", insts(&opt));
             assert_eq!(returned(&opt), ValueId(0), "{width:?}");
@@ -83,6 +98,40 @@ fn forwards_a_constant_through_a_u8_slot_masked_to_one_byte() {
         );
         let opt = check(&m, &[vec![]]);
         assert_eq!(insts(&opt), vec![typed_const(2, loaded, IrType::U8)]);
+    }
+}
+
+#[test]
+fn a_single_use_integer_load_widens_without_a_second_conversion() {
+    for (width, ty) in [
+        (MemWidth::I8, IrType::I8),
+        (MemWidth::U8, IrType::U8),
+        (MemWidth::I16, IrType::I16),
+        (MemWidth::U16, IrType::U16),
+        (MemWidth::I32, IrType::I32),
+        (MemWidth::U32, IrType::U32),
+    ] {
+        let m = single(
+            &[WORD],
+            WORD,
+            &[8],
+            vec![
+                slot_addr(1),
+                store(1, 0),
+                load_at(2, 1, 0, width),
+                cast(3, 2, ty, WORD),
+            ],
+            3,
+            vec![WORD, PTR, ty, WORD],
+        );
+        let opt = check(&m, &unary_args(&[385, -1, 1 << 31, i64::MIN, i64::MAX]));
+        assert_eq!(loads(&opt), 1);
+        assert!(
+            !insts(&opt)
+                .iter()
+                .any(|inst| matches!(inst, Inst::Cast { .. })),
+            "{width:?}"
+        );
     }
 }
 
@@ -157,7 +206,13 @@ fn a_partially_overlapping_store_invalidates_only_the_overlapped_value() {
     let opt = check(&m, &binary_args(&EDGES, &[0, 1, -1, 127, -128]));
     assert_eq!((loads(&opt), stores(&opt)), (1, 2));
     assert_eq!(
-        count(&opt, |i| matches!(i, Inst::Load { width: MemWidth::I64, .. })),
+        count(&opt, |i| matches!(
+            i,
+            Inst::Load {
+                width: MemWidth::I64,
+                ..
+            }
+        )),
         1
     );
 }
@@ -171,7 +226,14 @@ fn a_store_through_an_unknown_pointer_blocks_forwarding() {
             body.push(store(2, 3));
         }
         body.push(load(5, 4));
-        single(&[WORD], WORD, &[16], body, 5, vec![WORD, WORD, PTR, WORD, PTR, WORD])
+        single(
+            &[WORD],
+            WORD,
+            &[16],
+            body,
+            5,
+            vec![WORD, WORD, PTR, WORD, PTR, WORD],
+        )
     };
     let blocked = check(&program(true), &unary_args(&EDGES));
     assert_eq!(loads(&blocked), 1);
@@ -428,12 +490,20 @@ fn diamond_over_slot() -> IrModule {
 
 #[test]
 fn joins_both_reaching_stores_in_a_block_parameter() {
-    let args = [[0, 10, 20], [1, 10, 20], [-1, 10, 20], [i64::MIN, 0, i64::MAX]];
+    let args = [
+        [0, 10, 20],
+        [1, 10, 20],
+        [-1, 10, 20],
+        [i64::MIN, 0, i64::MAX],
+    ];
     let slices: Vec<&[i64]> = args.iter().map(|a| &a[..]).collect();
     let opt = assert_same_behaviour(&diamond_over_slot(), &slices);
     assert_eq!((loads(&opt), stores(&opt)), (0, 0));
     assert!(opt.functions[0].slots.is_empty());
-    assert_eq!(opt.functions[0].blocks[3].params, vec![(returned(&opt), WORD)]);
+    assert_eq!(
+        opt.functions[0].blocks[3].params,
+        vec![(returned(&opt), WORD)]
+    );
     assert_eq!(run(&opt, &[0, 10, 20]), scalar(10));
     assert_eq!(run(&opt, &[1, 10, 20]), scalar(20));
 }
@@ -456,12 +526,15 @@ fn forwards_the_latest_store_and_then_removes_the_overwritten_ones() {
         vec![WORD, WORD, PTR, WORD, WORD, WORD],
     );
     let opt = check(&m, &binary_args(&EDGES, &EDGES));
-    assert_eq!(insts(&opt), vec![Inst::BinOp {
-        dst: ValueId(5),
-        op: IrBinOp::WrappingSub,
-        lhs: ValueId(0),
-        rhs: ValueId(1),
-    }]);
+    assert_eq!(
+        insts(&opt),
+        vec![Inst::BinOp {
+            dst: ValueId(5),
+            op: IrBinOp::WrappingSub,
+            lhs: ValueId(0),
+            rhs: ValueId(1),
+        }]
+    );
 }
 
 #[test]

@@ -201,12 +201,14 @@ fn lower_drop(env: &Env<'_>, d: &DropDecl, def: DefId, errors: &mut Vec<HirError
     let target = env
         .defs
         .lookup(DefKind::Struct, &d.crate_name, &d.type_name)
-        .or_else(|| {
-            env.defs
-                .lookup(DefKind::Enum, &d.crate_name, &d.type_name)
-        });
+        .or_else(|| env.defs.lookup(DefKind::Enum, &d.crate_name, &d.type_name));
     let mut b = Builder::new(env, owner);
-    let args: Vec<HirTy> = d.type_params.iter().cloned().map(HirTy::TypeParam).collect();
+    let args: Vec<HirTy> = d
+        .type_params
+        .iter()
+        .cloned()
+        .map(HirTy::TypeParam)
+        .collect();
     let self_ty = match target {
         Some(id) if env.defs.get(id).kind == DefKind::Enum => HirTy::Enum(id, args),
         Some(id) => HirTy::Struct(id, args),

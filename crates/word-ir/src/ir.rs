@@ -225,12 +225,7 @@ impl IrBinOp {
     pub fn is_float_compare(self) -> bool {
         matches!(
             self,
-            IrBinOp::FEq
-                | IrBinOp::FNe
-                | IrBinOp::FLt
-                | IrBinOp::FLe
-                | IrBinOp::FGt
-                | IrBinOp::FGe
+            IrBinOp::FEq | IrBinOp::FNe | IrBinOp::FLt | IrBinOp::FLe | IrBinOp::FGt | IrBinOp::FGe
         )
     }
 }
@@ -245,41 +240,41 @@ pub enum IrUnOp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IntrinsicKind {
-    IoWriteStr,   // (ptr, len) -> i64
-    IoWrite,      // (val_i64) -> i64
-    IoPrintI64,   // (val_i64) -> i64
-    IoPrintln,    // (ptr, len) -> i64
-    ClockNowNs,   // () -> i64
-    MemAlloc,     // (size_i64) -> ptr
+    IoWriteStr, // (ptr, len) -> i64
+    IoWrite,    // (val_i64) -> i64
+    IoPrintI64, // (val_i64) -> i64
+    IoPrintln,  // (ptr, len) -> i64
+    ClockNowNs, // () -> i64
+    MemAlloc,   // (size_i64) -> ptr
     MemRealloc,
-    MemFree,      // (ptr, size_i64) -> unit
-    OsArgc,       // () -> i64
-    OsArgv,       // (idx_i64) -> (ptr, len)
-    OsExecSh,     // (ptr, len) -> i64
-    FsOpen,       // (path_ptr, path_len, flags, mode) -> raw_fd_i64
-    FsRead,       // (fd, buf_ptr, buf_len) -> i64
-    FsWrite,      // (fd, buf_ptr, buf_len) -> i64
-    FsClose,      // (fd) -> i64
-    NetTcpListen, // (port) -> raw_fd_i64
-    NetTcpAccept, // (lfd) -> raw_fd_i64
-    NetTcpConnect,// (ip, port) -> raw_fd_i64
-    NetSend,      // (fd, buf_ptr, buf_len) -> i64
-    NetRecv,      // (fd, buf_ptr, buf_len) -> i64
-    NetClose,     // (fd) -> i64
-    HwOut,        // (port, val) -> unit
-    HwIn,         // (port) -> i64
-    MemMove,      // (dst_ptr, src_ptr, len) -> unit
-    Trap,         // () -> unit
-    AtomicLoad,   // (ptr) -> i64
-    AtomicStore,  // (ptr, val) -> unit
-    AtomicCas,    // (ptr, expected, new) -> old_i64
+    MemFree,        // (ptr, size_i64) -> unit
+    OsArgc,         // () -> i64
+    OsArgv,         // (idx_i64) -> (ptr, len)
+    OsExecSh,       // (ptr, len) -> i64
+    FsOpen,         // (path_ptr, path_len, flags, mode) -> raw_fd_i64
+    FsRead,         // (fd, buf_ptr, buf_len) -> i64
+    FsWrite,        // (fd, buf_ptr, buf_len) -> i64
+    FsClose,        // (fd) -> i64
+    NetTcpListen,   // (port) -> raw_fd_i64
+    NetTcpAccept,   // (lfd) -> raw_fd_i64
+    NetTcpConnect,  // (ip, port) -> raw_fd_i64
+    NetSend,        // (fd, buf_ptr, buf_len) -> i64
+    NetRecv,        // (fd, buf_ptr, buf_len) -> i64
+    NetClose,       // (fd) -> i64
+    HwOut,          // (port, val) -> unit
+    HwIn,           // (port) -> i64
+    MemMove,        // (dst_ptr, src_ptr, len) -> unit
+    Trap,           // () -> unit
+    AtomicLoad,     // (ptr) -> i64
+    AtomicStore,    // (ptr, val) -> unit
+    AtomicCas,      // (ptr, expected, new) -> old_i64
     AtomicFetchAdd, // (ptr, delta) -> old_i64
-    ThreadSpawn,  // (fn_ptr, cell_ptr) -> handle_i64
-    ThreadJoin,   // (handle) -> i64
-    OsExit,       // (code) -> unit
-    OsEnvLen,     // (ptr, len) -> i64
-    OsEnv,        // (ptr, len) -> (ptr, len)
-    OsSyscall6,   // (n, a, b, c, d, e, f) -> i64
+    ThreadSpawn,    // (fn_ptr, cell_ptr) -> handle_i64
+    ThreadJoin,     // (handle) -> i64
+    OsExit,         // (code) -> unit
+    OsEnvLen,       // (ptr, len) -> i64
+    OsEnv,          // (ptr, len) -> (ptr, len)
+    OsSyscall6,     // (n, a, b, c, d, e, f) -> i64
 }
 
 impl IntrinsicKind {
@@ -293,9 +288,21 @@ impl IntrinsicKind {
 /// `inout Slice<T>` (pointing at a 16-byte `{ptr, len}`) are `AggPtr`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrParam {
-    Scalar { name: String, val: ValueId, ty: IrType },
-    Slice { name: String, ptr: ValueId, len: ValueId },
-    AggPtr { name: String, ptr: ValueId, size: i32 },
+    Scalar {
+        name: String,
+        val: ValueId,
+        ty: IrType,
+    },
+    Slice {
+        name: String,
+        ptr: ValueId,
+        len: ValueId,
+    },
+    AggPtr {
+        name: String,
+        ptr: ValueId,
+        size: i32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +322,7 @@ pub struct StackSlot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inst {
+    SourceLine(crate::debug::SourceLocation),
     ConstInt {
         dst: ValueId,
         val: i64,
@@ -432,7 +440,10 @@ impl Inst {
             | Inst::ConstFloat { dst, .. }
             | Inst::Cast { dst, .. } => vec![*dst],
             Inst::ExternCall { dst, .. } => dst.iter().copied().collect(),
-            Inst::Store { .. } | Inst::MemCopy { .. } | Inst::MemZero { .. } => Vec::new(),
+            Inst::SourceLine(_)
+            | Inst::Store { .. }
+            | Inst::MemCopy { .. }
+            | Inst::MemZero { .. } => Vec::new(),
             Inst::Call { dst, dst_len, .. } | Inst::Intrinsic { dst, dst_len, .. } => {
                 let mut out = Vec::new();
                 if let Some(d) = dst {
@@ -448,7 +459,8 @@ impl Inst {
 
     pub fn uses(&self) -> Vec<ValueId> {
         match self {
-            Inst::ConstInt { .. }
+            Inst::SourceLine(_)
+            | Inst::ConstInt { .. }
             | Inst::StrPtr { .. }
             | Inst::SlotAddr { .. }
             | Inst::SRetAddr { .. }
@@ -592,7 +604,12 @@ impl IrFunc {
     pub fn use_counts(&self) -> Vec<usize> {
         let mut counts = vec![0; self.value_types.len()];
         for block in &self.blocks {
-            for v in block.insts.iter().flat_map(Inst::uses).chain(block.term.uses()) {
+            for v in block
+                .insts
+                .iter()
+                .flat_map(Inst::uses)
+                .chain(block.term.uses())
+            {
                 counts[v.0 as usize] += 1;
             }
         }

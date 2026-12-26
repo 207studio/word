@@ -7,10 +7,10 @@ mod lower_stmt;
 
 pub use lower::{lower_hir_program, lower_program, LowerOptions};
 
-use word_ir::{verify_module, IrModule};
-use word_ir_opt::optimize_module;
 use word_ast::ast::Program;
 use word_hir::HirProgram;
+use word_ir::{verify_module, IrModule};
+use word_ir_opt::optimize_module;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OptLevel {
@@ -37,11 +37,22 @@ pub fn compile_hir_to_ir_with_opt(
     verified(lower_hir_program(hir, program, opts)?, opt_level)
 }
 
+pub fn compile_hir_with_lines(
+    hir: &HirProgram,
+    program: &Program,
+    opts: LowerOptions,
+    opt_level: OptLevel,
+) -> Result<IrModule, String> {
+    verified(lower::lower_typed(hir, program, opts, true)?, opt_level)
+}
+
 fn verified(mut module: IrModule, opt_level: OptLevel) -> Result<IrModule, String> {
-    verify_module(&module).map_err(|errs| format!("word-ir pre-opt verify failed:\n{}", errs.join("\n")))?;
+    verify_module(&module)
+        .map_err(|errs| format!("word-ir pre-opt verify failed:\n{}", errs.join("\n")))?;
     if opt_level == OptLevel::Release {
         optimize_module(&mut module);
-        verify_module(&module).map_err(|errs| format!("word-ir post-opt verify failed:\n{}", errs.join("\n")))?;
+        verify_module(&module)
+            .map_err(|errs| format!("word-ir post-opt verify failed:\n{}", errs.join("\n")))?;
     }
     Ok(module)
 }
@@ -54,10 +65,10 @@ pub fn compile_to_ir(program: &Program, opts: LowerOptions) -> Result<IrModule, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use word_parse::lexer::tokenize;
-    use word_parse::parser::Parser;
     use word_ir::format_module;
     use word_ir_interp::{interpret_entry, InterpResult, InterpVal};
+    use word_parse::lexer::tokenize;
+    use word_parse::parser::Parser;
 
     fn parse(src: &str) -> Program {
         let tokens = tokenize(src).expect("tokenize");
@@ -67,7 +78,13 @@ mod tests {
 
     fn run_e2e(src: &str) -> (IrModule, InterpResult, InterpResult) {
         let prog = parse(src);
-        let unopt = lower_program(&prog, LowerOptions { keep_pub_exports: false }).expect("lower");
+        let unopt = lower_program(
+            &prog,
+            LowerOptions {
+                keep_pub_exports: false,
+            },
+        )
+        .expect("lower");
         verify_module(&unopt).expect("pre-opt verify");
         let res_unopt = interpret_entry(&unopt).expect("interp unopt");
         let mut opt_mod = unopt.clone();
@@ -141,7 +158,11 @@ mod tests {
         assert_eq!(r.ret, InterpVal::Scalar(58));
         assert_eq!(r.stdout, b"OK");
         let printed = format_module(&m);
-        assert!(printed.contains("fn @main") || printed.contains("fn main"), "printed:\n{}", printed);
+        assert!(
+            printed.contains("fn @main") || printed.contains("fn main"),
+            "printed:\n{}",
+            printed
+        );
     }
 
     #[test]
@@ -181,8 +202,13 @@ mod tests {
         ] {
             let src = std::fs::read_to_string(path).expect(path);
             let prog = parse(&src);
-            let m = compile_to_ir(&prog, LowerOptions { keep_pub_exports: false })
-                .unwrap_or_else(|e| panic!("failed to lower+verify {}: {}", path, e));
+            let m = compile_to_ir(
+                &prog,
+                LowerOptions {
+                    keep_pub_exports: false,
+                },
+            )
+            .unwrap_or_else(|e| panic!("failed to lower+verify {}: {}", path, e));
             assert!(m.entry.is_some());
         }
     }

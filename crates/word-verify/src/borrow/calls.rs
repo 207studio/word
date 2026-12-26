@@ -1,11 +1,20 @@
+use super::{collect_from_array_roots, content, holds_pointer, root_var, single_slot, Flow, Val};
+use crate::prov::{
+    embed, flatten, is_exact, portable, reindexed, single, write, Mask, Origins, Outside, Paths,
+    Slot, Source, ANY_INDEX, ZERO,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use word_ast::ast::*;
-use crate::prov::{embed, flatten, is_exact, portable, reindexed, single, write, Mask, Origins, Outside, Paths, Slot, Source, ANY_INDEX, ZERO};
-use super::{Flow, Val, collect_from_array_roots, content, holds_pointer, root_var, single_slot};
 
 impl<'t, 'a> Flow<'t, 'a> {
-    pub(super) fn user_call(&mut self, e: &Expr, callee: &str, args: &[Expr], params: &[Param]) -> (Vec<Rc<Val>>, Paths) {
+    pub(super) fn user_call(
+        &mut self,
+        e: &Expr,
+        callee: &str,
+        args: &[Expr],
+        params: &[Param],
+    ) -> (Vec<Rc<Val>>, Paths) {
         let base = self.st.vars.len();
         for a in args {
             let v = self.eval(a);
@@ -14,7 +23,11 @@ impl<'t, 'a> Flow<'t, 'a> {
         if let Some(freed) = self.keyed(self.cx.frees, callee) {
             for i in freed {
                 if let Some((_, v)) = self.st.vars.get(base + i) {
-                    let sites = v.ptr().into_iter().filter(|o| self.ids.is_site(*o)).collect();
+                    let sites = v
+                        .ptr()
+                        .into_iter()
+                        .filter(|o| self.ids.is_site(*o))
+                        .collect();
                     self.release(&sites, e.span);
                 }
             }
@@ -35,10 +48,16 @@ impl<'t, 'a> Flow<'t, 'a> {
                 })
                 .collect();
             self.age(&sites);
-            let before: Vec<Rc<Val>> = self.st.vars[base..].iter().map(|(_, v)| v.clone()).collect();
+            let before: Vec<Rc<Val>> = self.st.vars[base..]
+                .iter()
+                .map(|(_, v)| v.clone())
+                .collect();
             for (i, path) in &callee_out.uses {
                 if let Some(v) = before.get(*i) {
-                    let slot = self.project(&v.prov, path, v.sweep).remove("").unwrap_or_default();
+                    let slot = self
+                        .project(&v.prov, path, v.sweep)
+                        .remove("")
+                        .unwrap_or_default();
                     self.live(&slot, e.span, || {
                         format!("use-after-free: `{}` accesses memory through `{}` after it was (or may have been) freed", callee, args[*i].to_source())
                     });
@@ -54,9 +73,17 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
             for ((i, path, key), slot) in &callee_out.cells {
                 if let Some(v) = before.get(*i) {
-                    let holders = self.project(&v.prov, path, v.sweep).remove("").unwrap_or_default();
+                    let holders = self
+                        .project(&v.prov, path, v.sweep)
+                        .remove("")
+                        .unwrap_or_default();
                     let got = self.import(slot, &before, e.span);
-                    cells.extend(holders.into_keys().filter(|o| *o != ZERO).map(|o| (o, key.clone(), got.clone())));
+                    cells.extend(
+                        holders
+                            .into_keys()
+                            .filter(|o| *o != ZERO)
+                            .map(|o| (o, key.clone(), got.clone())),
+                    );
                 }
             }
             for (path, slot) in &callee_out.rets {
@@ -72,11 +99,19 @@ impl<'t, 'a> Flow<'t, 'a> {
                 },
             );
         } else {
-            let all = self.st.vars[base..].iter().map(|(_, v)| flatten(&v.prov)).collect::<Vec<_>>();
+            let all = self.st.vars[base..]
+                .iter()
+                .map(|(_, v)| flatten(&v.prov))
+                .collect::<Vec<_>>();
             let returned = self.keyed(self.cx.returns, callee);
-            let freed = self.keyed(self.cx.explicit, callee).cloned().unwrap_or_default();
+            let freed = self
+                .keyed(self.cx.explicit, callee)
+                .cloned()
+                .unwrap_or_default();
             for (i, slot) in all.iter().enumerate() {
-                if returned.is_some_and(|r| r.contains(&i)) && params.get(i).is_some_and(|p| p.ty.is_numeric()) {
+                if returned.is_some_and(|r| r.contains(&i))
+                    && params.get(i).is_some_and(|p| p.ty.is_numeric())
+                {
                     embed(&mut ret, "", &single_slot(slot.clone()));
                 }
                 if self.cx.track && freed.contains(&i) {
@@ -87,7 +122,13 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
             }
         }
-        let vals: Vec<Rc<Val>> = self.st.vars.split_off(base).into_iter().map(|(_, v)| v).collect();
+        let vals: Vec<Rc<Val>> = self
+            .st
+            .vars
+            .split_off(base)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
         for ((p, a), v) in params.iter().zip(args).zip(&vals) {
             if !self.needs_drop(Some(&p.ty)) {
                 continue;
@@ -100,7 +141,12 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
         for (o, key, prov) in cells {
             let default = content(&mut self.ids, o);
-            write(Rc::make_mut(&mut self.st.cells).entry(o).or_insert(default), &key, &prov, is_exact(&key) && !self.ids.split(o).0 .1);
+            write(
+                Rc::make_mut(&mut self.st.cells).entry(o).or_insert(default),
+                &key,
+                &prov,
+                is_exact(&key) && !self.ids.split(o).0 .1,
+            );
         }
         for (i, path, prov) in exits {
             let Some((v, rel)) = args.get(i).and_then(|a| self.located(a)) else {
@@ -112,7 +158,13 @@ impl<'t, 'a> Flow<'t, 'a> {
         (vals, ret)
     }
 
-    pub(super) fn call(&mut self, e: &Expr, callee: &str, args: &[Expr], type_args: &[Type]) -> Val {
+    pub(super) fn call(
+        &mut self,
+        e: &Expr,
+        callee: &str,
+        args: &[Expr],
+        type_args: &[Type],
+    ) -> Val {
         let table = self.cx.table;
         if let Some(sig) = table.sig(&self.crate_name, callee) {
             let (vals, ret) = self.user_call(e, callee, args, sig.params);
@@ -168,7 +220,13 @@ impl<'t, 'a> Flow<'t, 'a> {
         self.builtin(e, callee, args, type_args)
     }
 
-    pub(super) fn builtin(&mut self, e: &Expr, callee: &str, args: &[Expr], type_args: &[Type]) -> Val {
+    pub(super) fn builtin(
+        &mut self,
+        e: &Expr,
+        callee: &str,
+        args: &[Expr],
+        type_args: &[Type],
+    ) -> Val {
         if callee == "slice.len" {
             for a in args {
                 self.place(a);
@@ -176,7 +234,9 @@ impl<'t, 'a> Flow<'t, 'a> {
             return Val::of(Some(Type::I64));
         }
         if callee == "thread.spawn" {
-            if let Some((ExprKind::Var(target), passed)) = args.split_first().map(|(f, rest)| (&f.kind, rest)) {
+            if let Some((ExprKind::Var(target), passed)) =
+                args.split_first().map(|(f, rest)| (&f.kind, rest))
+            {
                 let table = self.cx.table;
                 if let Some(sig) = table.sig(&self.crate_name, target) {
                     self.user_call(e, target, passed, sig.params);
@@ -184,21 +244,35 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
             }
         }
-        if matches!(callee, "mem.free" | "mem.realloc" | "slice.from_buf") || callee.starts_with("mem.load_") || callee.starts_with("mem.store_") {
+        if matches!(callee, "mem.free" | "mem.realloc" | "slice.from_buf")
+            || callee.starts_with("mem.load_")
+            || callee.starts_with("mem.store_")
+        {
             self.require_owner(e, args);
         }
         let stored = match callee {
-            "mem.put" | "mem.store_i64" | "mem.store_u64" | "atomic.store" | "slice.set" | "slice.store_u8"
-            | "slice.store_i64" => Some(2),
+            "mem.put" | "mem.store_i64" | "mem.store_u64" | "atomic.store" | "slice.set"
+            | "slice.store_u8" | "slice.store_i64" => Some(2),
             _ => None,
         };
         let base = self.st.vars.len();
         for (i, a) in args.iter().enumerate() {
-            let v = if stored == Some(i) { self.consume(a) } else { self.eval(a) };
+            let v = if stored == Some(i) {
+                self.consume(a)
+            } else {
+                self.eval(a)
+            };
             self.st.push("", v);
         }
-        let allocation = matches!(callee, "mem.alloc" | "mem.realloc").then(|| self.fresh(e.span, 0));
-        let vals: Vec<Rc<Val>> = self.st.vars.split_off(base).into_iter().map(|(_, v)| v).collect();
+        let allocation =
+            matches!(callee, "mem.alloc" | "mem.realloc").then(|| self.fresh(e.span, 0));
+        let vals: Vec<Rc<Val>> = self
+            .st
+            .vars
+            .split_off(base)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
         let none = Rc::new(Val::default());
         let val = |i: usize| vals.get(i).unwrap_or(&none).clone();
         let first = val(0);
@@ -215,7 +289,12 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
         }
         if let Some(site) = allocation {
-            let new = Val { prov: single(site), owner: true, ty: Some(Type::I64), ..Val::default() };
+            let new = Val {
+                prov: single(site),
+                owner: true,
+                ty: Some(Type::I64),
+                ..Val::default()
+            };
             if callee == "mem.realloc" {
                 if let Some(a) = args.first() {
                     self.free(&first, a, e.span);
@@ -246,14 +325,23 @@ impl<'t, 'a> Flow<'t, 'a> {
                 for o in &first.borrow {
                     slot.insert(*o, self.ids.killed(*o, &self.st.freed));
                 }
-                Val { prov: single_slot(slot), ty: Some(Type::I64), ..Val::default() }
+                Val {
+                    prov: single_slot(slot),
+                    ty: Some(Type::I64),
+                    ..Val::default()
+                }
             }
             "slice.from_array" => {
                 let elem = match first.ty.clone() {
                     Some(Type::Array(t, _)) | Some(Type::NamedArray(t, _)) => Some(Type::Slice(t)),
                     other => other,
                 };
-                self.filtered(Val { prov: first.prov.clone(), borrow: first.borrow.clone(), ty: elem, ..Val::default() })
+                self.filtered(Val {
+                    prov: first.prov.clone(),
+                    borrow: first.borrow.clone(),
+                    ty: elem,
+                    ..Val::default()
+                })
             }
             "slice.sub" | "slice.subslice" => {
                 let mut prov = Paths::new();
@@ -261,33 +349,60 @@ impl<'t, 'a> Flow<'t, 'a> {
                     let held = self.project(&first.prov, ANY_INDEX, first.sweep);
                     embed(&mut prov, ANY_INDEX, &held);
                 }
-                self.filtered(Val { prov, borrow: first.borrow.clone(), ty: first.ty.clone(), ..Val::default() })
+                self.filtered(Val {
+                    prov,
+                    borrow: first.borrow.clone(),
+                    ty: first.ty.clone(),
+                    ..Val::default()
+                })
             }
             "slice.get" | "slice.load_i64" => {
-                let (key, sweep) = args.get(1).map_or((ANY_INDEX.to_string(), 0), |i| self.index(i));
+                let (key, sweep) = args
+                    .get(1)
+                    .map_or((ANY_INDEX.to_string(), 0), |i| self.index(i));
                 let mut prov = self.project(&first.prov, &key, first.sweep | sweep);
                 Self::swept(&mut prov, sweep);
                 let ty = match first.ty.clone() {
                     Some(Type::Slice(t)) => Some(*t),
                     _ => None,
                 };
-                self.filtered(Val { prov, borrow: first.borrow.clone(), ty, sweep, ..Val::default() })
+                self.filtered(Val {
+                    prov,
+                    borrow: first.borrow.clone(),
+                    ty,
+                    sweep,
+                    ..Val::default()
+                })
             }
             "slice.set" | "slice.store_u8" | "slice.store_i64" => {
                 let v = val(2);
                 Rc::make_mut(&mut self.st.escaped).extend(v.borrow.iter().copied());
                 if let Some((i, rel)) = args.first().and_then(|a| self.located(a)) {
-                    let key = args.get(1).map_or(ANY_INDEX.to_string(), |i| self.index(i).0);
+                    let key = args
+                        .get(1)
+                        .map_or(ANY_INDEX.to_string(), |i| self.index(i).0);
                     let name = self.st.vars[i].0.clone();
-                    write(&mut self.st.var(i).prov, &format!("{rel}{key}"), &v.prov, false);
-                    let only = Val { prov: v.prov.clone(), ..Val::default() };
+                    write(
+                        &mut self.st.var(i).prov,
+                        &format!("{rel}{key}"),
+                        &v.prov,
+                        false,
+                    );
+                    let only = Val {
+                        prov: v.prov.clone(),
+                        ..Val::default()
+                    };
                     self.st.propagate_aliases(&name, &only, Some(ANY_INDEX));
                 }
                 Val::default()
             }
-            "mem.load_i64" | "mem.load_u64" | "mem.take" | "mem.copy" | "mem.place" | "atomic.load" => {
+            "mem.load_i64" | "mem.load_u64" | "mem.take" | "mem.copy" | "mem.place"
+            | "atomic.load" => {
                 let mut out = self.load(&first, args.first(), args.get(1), e.span);
-                let typed = type_args.first().cloned().filter(|_| !callee.contains("load"));
+                let typed = type_args
+                    .first()
+                    .cloned()
+                    .filter(|_| !callee.contains("load"));
                 out.temp = callee != "mem.place";
                 out.ty = typed.or(callee.contains("load").then_some(Type::I64));
                 out
@@ -300,7 +415,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                 self.copy_cells(&first, &val(2));
                 Val::default()
             }
-            "atomic.fetch_add" | "atomic.cas" => Val { counted: true, ty: Some(Type::I64), ..Val::default() },
+            "atomic.fetch_add" | "atomic.cas" => Val {
+                counted: true,
+                ty: Some(Type::I64),
+                ..Val::default()
+            },
             "os.env" => Val::of(Some(Type::Slice(Box::new(Type::U8)))),
             _ => Val::default(),
         }
@@ -337,7 +456,9 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
         }
         if !self.st.cells.is_empty() {
-            Rc::make_mut(&mut self.st.cells).values_mut().for_each(shift);
+            Rc::make_mut(&mut self.st.cells)
+                .values_mut()
+                .for_each(shift);
         }
         let freed = self
             .st
@@ -346,7 +467,8 @@ impl<'t, 'a> Flow<'t, 'a> {
             .map(|(root, paths)| {
                 let mut out: BTreeMap<String, Mask> = BTreeMap::new();
                 for (k, m) in paths {
-                    *out.entry(reindexed(k, name, step).unwrap_or_else(|| k.clone())).or_default() |= m;
+                    *out.entry(reindexed(k, name, step).unwrap_or_else(|| k.clone()))
+                        .or_default() |= m;
                 }
                 (*root, out)
             })
@@ -355,7 +477,9 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     pub(super) fn bind(&mut self, name: &str, ownership: Ownership, declared: &Type, mut v: Val) {
-        if !matches!(declared, Type::Infer | Type::I64) && (v.ty.is_none() || !holds_pointer(Some(declared))) {
+        if !matches!(declared, Type::Infer | Type::I64)
+            && (v.ty.is_none() || !holds_pointer(Some(declared)))
+        {
             v.ty = Some(declared.clone());
         }
         self.renamed(name, None);

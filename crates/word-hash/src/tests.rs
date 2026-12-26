@@ -264,11 +264,9 @@ fn crate_abi_hash_invariance_and_invalidation() {
 
     // 3. Editing pub fn contract MUST invalidate crate_abi_hash!
     let mut p_pub_contract = prog.clone();
-    p_pub_contract.functions[0].requires.push(binop_expr(
-        BinOp::Lt,
-        var_expr("x"),
-        int_expr(100),
-    ));
+    p_pub_contract.functions[0]
+        .requires
+        .push(binop_expr(BinOp::Lt, var_expr("x"), int_expr(100)));
     assert_ne!(
         base,
         crate_abi_hash("net", &p_pub_contract, &deps, Some(&effs))
@@ -816,11 +814,9 @@ fn let_match_hashing_alpha_invariance_and_callee_collection() {
 
     // Editing the contract of a callee invoked inside a LetMatch arm MUST invalidate hash!
     let mut prog_edited = prog.clone();
-    prog_edited.functions[0].ensures.push(binop_expr(
-        BinOp::Lt,
-        var_expr("ret"),
-        int_expr(100),
-    ));
+    prog_edited.functions[0]
+        .ensures
+        .push(binop_expr(BinOp::Lt, var_expr("ret"), int_expr(100)));
     assert_ne!(
         proof_unit_hash(&f1, &prog),
         proof_unit_hash(&f1, &prog_edited)

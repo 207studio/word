@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 
-use word_ast::ast::{Type, Expr, ExprKind, Stmt, StmtKind, Span};
+use word_ast::ast::{Expr, ExprKind, Span, Stmt, StmtKind, Type};
 
-use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
-use super::symbols::{RawSymKind, RawCatalog};
-use super::sources::resolve_declared_dep_crate;
 use super::errors::span_error;
+use super::sources::resolve_declared_dep_crate;
+use super::symbols::{RawCatalog, RawSymKind};
 use super::types::ResolveCtx;
+use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
 
 impl<'a> ResolveCtx<'a> {
     pub(super) fn resolve_stmts(
@@ -155,41 +155,44 @@ impl<'a> ResolveCtx<'a> {
             }
         }
         if let Some((crate_part, fn_name)) = callee.split_once("::") {
-                    if fn_name.contains("::") {
-                        return Err(span_error(
-                            PkgErrorCode::UnresolvedSymbol,
-                            format!("invalid qualified function path '{}'", callee),
-                            &self.spec.name,
-                            span,
-                            self.source_map,
-                            "use `crate_name::fn_name(...)`",
-                        ));
-                    }
-                    let target_crate = self.resolve_target_crate(crate_part, span)?;
-                    if target_crate == self.spec.name {
-                        if self.local.fns.contains_key(fn_name) {
-                            *callee = self.local.symbol_name(self.spec, fn_name);
-                            return Ok(());
-                        }
-                        return Err(span_error(
-                            PkgErrorCode::UnresolvedSymbol,
-                            format!("unknown function '{}' in crate '{}'", fn_name, self.spec.name),
-                            &self.spec.name,
-                            span,
-                            self.source_map,
-                            "check the function name spelling",
-                        ));
-                    }
-                    let target_cat = &self.raw_catalogs[&target_crate];
-                    if let Some(&is_pub) = target_cat.fns.get(fn_name) {
-                        if !is_pub {
-                            return Err(self.vis_denied(&target_crate, fn_name, span));
-                        }
-                        if let Some(mangled) = self.exports[&target_crate].pub_fns.get(fn_name) {
-                            *callee = mangled.clone();
-                            return Ok(());
-                        }
-                        return Err(span_error(
+            if fn_name.contains("::") {
+                return Err(span_error(
+                    PkgErrorCode::UnresolvedSymbol,
+                    format!("invalid qualified function path '{}'", callee),
+                    &self.spec.name,
+                    span,
+                    self.source_map,
+                    "use `crate_name::fn_name(...)`",
+                ));
+            }
+            let target_crate = self.resolve_target_crate(crate_part, span)?;
+            if target_crate == self.spec.name {
+                if self.local.fns.contains_key(fn_name) {
+                    *callee = self.local.symbol_name(self.spec, fn_name);
+                    return Ok(());
+                }
+                return Err(span_error(
+                    PkgErrorCode::UnresolvedSymbol,
+                    format!(
+                        "unknown function '{}' in crate '{}'",
+                        fn_name, self.spec.name
+                    ),
+                    &self.spec.name,
+                    span,
+                    self.source_map,
+                    "check the function name spelling",
+                ));
+            }
+            let target_cat = &self.raw_catalogs[&target_crate];
+            if let Some(&is_pub) = target_cat.fns.get(fn_name) {
+                if !is_pub {
+                    return Err(self.vis_denied(&target_crate, fn_name, span));
+                }
+                if let Some(mangled) = self.exports[&target_crate].pub_fns.get(fn_name) {
+                    *callee = mangled.clone();
+                    return Ok(());
+                }
+                return Err(span_error(
                             PkgErrorCode::UnresolvedSymbol,
                             format!(
                                 "function '{}' is not directly exported by crate '{}'",
@@ -200,124 +203,125 @@ impl<'a> ResolveCtx<'a> {
                             self.source_map,
                             "call interface/type methods using method syntax instead of internal mangled names",
                         ));
-                    }
+            }
+            return Err(span_error(
+                PkgErrorCode::UnresolvedSymbol,
+                format!(
+                    "function '{}' not found in crate '{}'",
+                    fn_name, target_crate
+                ),
+                &self.spec.name,
+                span,
+                self.source_map,
+                &format!("check public functions in crate '{}'", target_crate),
+            ));
+        }
+
+        // Unqualified call
+        if self.local.fns.contains_key(callee.as_str()) {
+            *callee = self.local.symbol_name(self.spec, callee);
+            return Ok(());
+        }
+        if let Some(entries) = self.scope.explicit.get(callee.as_str()) {
+            if let Some((dep_crate, orig_sym, _)) =
+                entries.iter().find(|(_, _, k)| *k == RawSymKind::Fn)
+            {
+                *callee = if dep_crate == &self.spec.name {
+                    self.local.symbol_name(self.spec, orig_sym)
+                } else if let Some(mangled) = self.exports[dep_crate].pub_fns.get(orig_sym) {
+                    mangled.clone()
+                } else {
                     return Err(span_error(
                         PkgErrorCode::UnresolvedSymbol,
-                        format!("function '{}' not found in crate '{}'", fn_name, target_crate),
+                        format!(
+                            "function '{}' is not exported by crate '{}'",
+                            orig_sym, dep_crate
+                        ),
                         &self.spec.name,
                         span,
                         self.source_map,
-                        &format!("check public functions in crate '{}'", target_crate),
+                        "check the imported function name",
                     ));
-                }
-
-                // Unqualified call
-                if self.local.fns.contains_key(callee.as_str()) {
-                    *callee = self.local.symbol_name(self.spec, callee);
+                };
+                return Ok(());
+            }
+        }
+        if let Some(cands) = self.scope.wildcard.get(callee.as_str()) {
+            let fn_cands: Vec<_> = cands
+                .iter()
+                .filter(|(_, _, k)| *k == RawSymKind::Fn)
+                .collect();
+            if fn_cands.len() == 1 {
+                let (dep_crate, orig_sym, _) = fn_cands[0];
+                if let Some(mangled) = self.exports[dep_crate].pub_fns.get(orig_sym) {
+                    *callee = mangled.clone();
                     return Ok(());
                 }
-                if let Some(entries) = self.scope.explicit.get(callee.as_str()) {
-                    if let Some((dep_crate, orig_sym, _)) =
-                        entries.iter().find(|(_, _, k)| *k == RawSymKind::Fn)
-                    {
-                        *callee = if dep_crate == &self.spec.name {
-                            self.local.symbol_name(self.spec, orig_sym)
-                        } else if let Some(mangled) = self.exports[dep_crate].pub_fns.get(orig_sym) {
-                            mangled.clone()
-                        } else {
-                            return Err(span_error(
-                                PkgErrorCode::UnresolvedSymbol,
-                                format!(
-                                    "function '{}' is not exported by crate '{}'",
-                                    orig_sym, dep_crate
-                                ),
-                                &self.spec.name,
-                                span,
-                                self.source_map,
-                                "check the imported function name",
-                            ));
-                        };
-                        return Ok(());
-                    }
-                }
-                if let Some(cands) = self.scope.wildcard.get(callee.as_str()) {
-                    let fn_cands: Vec<_> = cands
-                        .iter()
-                        .filter(|(_, _, k)| *k == RawSymKind::Fn)
-                        .collect();
-                    if fn_cands.len() == 1 {
-                        let (dep_crate, orig_sym, _) = fn_cands[0];
-                        if let Some(mangled) = self.exports[dep_crate].pub_fns.get(orig_sym) {
-                            *callee = mangled.clone();
-                            return Ok(());
-                        }
-                        return Err(span_error(
-                            PkgErrorCode::UnresolvedSymbol,
-                            format!(
-                                "function '{}' is not exported by crate '{}'",
-                                orig_sym, dep_crate
-                            ),
-                            &self.spec.name,
-                            span,
-                            self.source_map,
-                            "check the imported function name",
-                        ));
-                    }
-                    if fn_cands.len() > 1 {
-                        return Err(span_error(
-                            PkgErrorCode::DuplicateSymbol,
-                            format!("ambiguous wildcard-imported function '{}'", callee),
-                            &self.spec.name,
-                            span,
-                            self.source_map,
-                            "qualify the call as `crate_name::fn_name(...)`",
-                        ));
-                    }
-                }
-                if let Some(dep_crate) = self.find_private_in_wildcards(callee, |cat| {
-                    cat.fns.get(callee.as_str()).copied()
-                }) {
-                    return Err(self.vis_denied(&dep_crate, callee, span));
-                }
-
-                if let Some((owner_crate, orig_name, is_pub)) =
-                    self.fn_vis.get(callee.as_str())
-                {
-                    if owner_crate != &self.spec.name {
-                        self.verify_mangled_crate_access(owner_crate, orig_name, *is_pub, span)?;
-                        if !allow_expanded_mangled {
-                            return Err(span_error(
-                                PkgErrorCode::VisibilityDenied,
-                                format!(
-                                    "cannot call internal mangled function '{}' directly",
-                                    callee
-                                ),
-                                &self.spec.name,
-                                span,
-                                self.source_map,
-                                &format!(
-                                    "use '{}::{}' or `use {}::{};` instead",
-                                    self.graph.crates[owner_crate].ident,
-                                    orig_name,
-                                    self.graph.crates[owner_crate].ident,
-                                    orig_name
-                                ),
-                            ));
-                        }
-                        return Ok(());
-                    } else if allow_expanded_mangled {
-                        return Ok(());
-                    }
-                }
-
-                Err(span_error(
+                return Err(span_error(
                     PkgErrorCode::UnresolvedSymbol,
-                    format!("unresolved function '{}'", callee),
+                    format!(
+                        "function '{}' is not exported by crate '{}'",
+                        orig_sym, dep_crate
+                    ),
                     &self.spec.name,
                     span,
                     self.source_map,
-                    "define the function in this crate or import it with `use dep_crate::fn_name;`",
-                ))
+                    "check the imported function name",
+                ));
+            }
+            if fn_cands.len() > 1 {
+                return Err(span_error(
+                    PkgErrorCode::DuplicateSymbol,
+                    format!("ambiguous wildcard-imported function '{}'", callee),
+                    &self.spec.name,
+                    span,
+                    self.source_map,
+                    "qualify the call as `crate_name::fn_name(...)`",
+                ));
+            }
+        }
+        if let Some(dep_crate) =
+            self.find_private_in_wildcards(callee, |cat| cat.fns.get(callee.as_str()).copied())
+        {
+            return Err(self.vis_denied(&dep_crate, callee, span));
+        }
+
+        if let Some((owner_crate, orig_name, is_pub)) = self.fn_vis.get(callee.as_str()) {
+            if owner_crate != &self.spec.name {
+                self.verify_mangled_crate_access(owner_crate, orig_name, *is_pub, span)?;
+                if !allow_expanded_mangled {
+                    return Err(span_error(
+                        PkgErrorCode::VisibilityDenied,
+                        format!(
+                            "cannot call internal mangled function '{}' directly",
+                            callee
+                        ),
+                        &self.spec.name,
+                        span,
+                        self.source_map,
+                        &format!(
+                            "use '{}::{}' or `use {}::{};` instead",
+                            self.graph.crates[owner_crate].ident,
+                            orig_name,
+                            self.graph.crates[owner_crate].ident,
+                            orig_name
+                        ),
+                    ));
+                }
+                return Ok(());
+            } else if allow_expanded_mangled {
+                return Ok(());
+            }
+        }
+
+        Err(span_error(
+            PkgErrorCode::UnresolvedSymbol,
+            format!("unresolved function '{}'", callee),
+            &self.spec.name,
+            span,
+            self.source_map,
+            "define the function in this crate or import it with `use dep_crate::fn_name;`",
+        ))
     }
 
     pub(super) fn reject_ambiguous_path_head(
@@ -369,7 +373,11 @@ impl<'a> ResolveCtx<'a> {
         ))
     }
 
-    pub(super) fn resolve_target_crate(&self, raw_ident: &str, span: Span) -> Result<String, PkgError> {
+    pub(super) fn resolve_target_crate(
+        &self,
+        raw_ident: &str,
+        span: Span,
+    ) -> Result<String, PkgError> {
         let norm = normalize_crate_ident(raw_ident);
         if norm == self.spec.ident {
             return Ok(self.spec.name.clone());
@@ -394,10 +402,7 @@ impl<'a> ResolveCtx<'a> {
     pub(super) fn vis_denied(&self, target_crate: &str, sym: &str, span: Span) -> PkgError {
         span_error(
             PkgErrorCode::VisibilityDenied,
-            format!(
-                "symbol '{}' in crate '{}' is private",
-                sym, target_crate
-            ),
+            format!("symbol '{}' in crate '{}' is private", sym, target_crate),
             &self.spec.name,
             span,
             self.source_map,

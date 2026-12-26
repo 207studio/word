@@ -6,12 +6,12 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use word_ast::ast::Program;
-use word_parse::lexer::tokenize;
-use word_parse::parser::Parser;
 use word_ir_interp::{
     interpret_entry_with_hosts, interpret_fn_with_hosts, HostRegistry, InterpVal,
 };
 use word_ir_lower::{compile_to_ir, LowerOptions};
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 
 use crate::ir::IrModule;
 use crate::macho64::{compile_to_macho_arm64_bytes, ApplePlatform};
@@ -112,7 +112,10 @@ const GROUPS: &[Group] = &[
         probes: &[
             ("signed_min", -128 - 32768 * 1000 - 2147483648 * 100000000),
             ("unsigned_max", 255 + 65535 * 1000 + 4294967295 * 100000000),
-            ("narrow_arith", -42 * 1000000000000 - 6 * 1000000000 - 75 * 1000000 + 187500000),
+            (
+                "narrow_arith",
+                -42 * 1000000000000 - 6 * 1000000000 - 75 * 1000000 + 187500000,
+            ),
             ("widen_mixed", 95 * 10000000000 + 4000000100),
         ],
     },
@@ -203,7 +206,10 @@ const GROUPS: &[Group] = &[
         "#,
         probes: &[
             ("nan_to_int", 7),
-            ("sat_signed", 127 * 1000000000000000 - 128 * 1000000000000 + 2147483647 * 100000 - 32768),
+            (
+                "sat_signed",
+                127 * 1000000000000000 - 128 * 1000000000000 + 2147483647 * 100000 - 32768,
+            ),
             ("sat_unsigned", 65535 * 100 + 15),
             ("sat_i64", -1),
             ("trunc_toward_zero", -297),
@@ -823,7 +829,10 @@ fn interpreter_native_and_wasm_agree_on_every_probe() {
     let mut failures = Vec::new();
     for g in GROUPS {
         let want = expected(g);
-        #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(unused_mut))]
+        #[cfg_attr(
+            not(all(target_os = "macos", target_arch = "aarch64")),
+            allow(unused_mut)
+        )]
         let mut results = vec![("interpreter", run_interp(g))];
         if wasm_allowed(g) {
             results.push(("wasm", run_wasm(g)));
@@ -915,7 +924,12 @@ fn every_group_compiles_on_static_and_object_targets() {
                 );
             }
         } else {
-            assert_elf(&x64.unwrap_or_else(|e| panic!("{} x64: {}", g.name, e)), ET_LOADABLE, 62, g.name);
+            assert_elf(
+                &x64.unwrap_or_else(|e| panic!("{} x64: {}", g.name, e)),
+                ET_LOADABLE,
+                62,
+                g.name,
+            );
             assert_elf(
                 &arm.unwrap_or_else(|e| panic!("{} elf-arm64: {}", g.name, e)),
                 ET_LOADABLE,
@@ -1038,8 +1052,14 @@ fn ffi_static_targets_fail_closed() {
     let prog = parse(FFI_SRC);
     let results = [
         ("x64", CodegenX64::compile_to_elf_bytes(&prog)),
-        ("baremetal", CodegenX64::compile_to_baremetal_bytes(&prog, 0x10_0000)),
-        ("elf-arm64", crate::aarch64::compile_to_elf_arm64_bytes(&prog)),
+        (
+            "baremetal",
+            CodegenX64::compile_to_baremetal_bytes(&prog, 0x10_0000),
+        ),
+        (
+            "elf-arm64",
+            crate::aarch64::compile_to_elf_arm64_bytes(&prog),
+        ),
     ];
     for (what, result) in results {
         let err = result.expect_err(what);
@@ -1214,10 +1234,8 @@ fn trap_is_abnormal_in_interpreter_and_wasm() {
     let err = interpret_entry_with_hosts(&lower(TRAP_SRC), &HostRegistry::new())
         .expect_err("interp trap");
     assert!(err.contains("trap"), "{}", err);
-    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(
-        "fn main() -> i64 { rt.trap(); ret 0; }",
-    ))
-    .expect("wasm trap");
+    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse("fn main() -> i64 { rt.trap(); ret 0; }"))
+        .expect("wasm trap");
     let out = node(
         &wasm,
         "const fs=require('fs');\
@@ -1260,9 +1278,34 @@ mod native {
     }
 
     #[test]
+    fn mapped_resize_preserves_prefix_and_zeroes_newly_visible_bytes() {
+        let out = run(r#"
+            fn main() -> i64 eff { mem, raw_mem } {
+                let p = mem.alloc(65536);
+                mem.store_i64(p, 65528, 42);
+                let q = mem.realloc(p, 65536, 524288);
+                if mem.load_i64(q, 65528) != 42 || mem.load_i64(q, 524280) != 0 { ret 1; }
+                mem.store_i64(q, 524280, 99);
+                let r = mem.realloc(q, 524288, 65537);
+                let s = mem.realloc(r, 65537, 524288);
+                if mem.load_i64(s, 65528) != 42 || mem.load_i64(s, 524280) != 0 { ret 2; }
+                let t = mem.realloc(s, 524288, 524289);
+                if mem.load_i64(t, 65528) != 42 || mem.load_u8(t, 524288) != 0 { ret 3; }
+                let u = mem.realloc(t, 524289, 4194304);
+                if mem.load_i64(u, 65528) != 42 || mem.load_i64(u, 4194296) != 0 { ret 4; }
+                let v = mem.realloc(u, 4194304, 4194312);
+                if mem.load_i64(v, 65528) != 42 || mem.load_i64(v, 4194304) != 0 { ret 5; }
+                mem.free(v, 4194312);
+                ret 0;
+            }
+        "#);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+    }
+
+    #[test]
     fn io_output_matches_interpreter() {
-        let interp = interpret_entry_with_hosts(&lower(IO_SRC), &HostRegistry::new())
-            .expect("interp io");
+        let interp =
+            interpret_entry_with_hosts(&lower(IO_SRC), &HostRegistry::new()).expect("interp io");
         let out = run(IO_SRC);
         assert_eq!(interp.ret, InterpVal::Scalar(3));
         assert_eq!(out.status.code(), Some(3));
@@ -1291,7 +1334,10 @@ mod native {
             }
         "#,
         );
-        let out = Command::new(exe).args(["x", "second"]).output().expect("run argv");
+        let out = Command::new(exe)
+            .args(["x", "second"])
+            .output()
+            .expect("run argv");
         assert_eq!(out.status.code(), Some(3));
         assert_eq!(out.stdout, b"second\n");
 

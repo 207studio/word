@@ -1,9 +1,9 @@
 use crate::call::CallCx;
 use crate::smt_bridge::Obligation;
-use word_ast::ast::*;
-use word_smt::{Formula, LinExpr};
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
 use crate::Verifier;
+use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
 
 pub(crate) struct HandleUse<'a> {
     pub(crate) expected: &'a [&'a str],
@@ -13,7 +13,14 @@ pub(crate) struct HandleUse<'a> {
 
 impl<'a> Verifier<'a> {
     pub(crate) fn judge_fs_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, callee, args, arg_infos, .. } = *cx;
+        let CallCx {
+            f,
+            expr,
+            callee,
+            args,
+            arg_infos,
+            ..
+        } = *cx;
         self.require_effect(f, "fs", callee, &expr.span);
         match callee {
             "fs.open" => {
@@ -22,7 +29,10 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_ARITY_MISMATCH",
                         &expr.span,
-                        format!("`fs.open` expects 3 args (path, flags, mode), got {}", args.len()),
+                        format!(
+                            "`fs.open` expects 3 args (path, flags, mode), got {}",
+                            args.len()
+                        ),
                         None,
                         "call `fs.open(path, flags, mode)` with a `Slice<u8>` path".to_string(),
                     );
@@ -64,10 +74,21 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("`fs.read` expects 2 args (file, out), got {}", args.len()),
                         None,
-                        "call `fs.read(file, out)` with a live `File@Open` and mutable `Slice<u8>`".to_string(),
+                        "call `fs.read(file, out)` with a live `File@Open` and mutable `Slice<u8>`"
+                            .to_string(),
                     );
                 } else {
-                    self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["File"], consume: false, callee });
+                    self.check_os_handle_arg(
+                        f,
+                        st,
+                        &args[0],
+                        &arg_infos[0],
+                        HandleUse {
+                            expected: &["File"],
+                            consume: false,
+                            callee,
+                        },
+                    );
                     if arg_infos[1].is_freed_slice {
                         self.emit_fn_diag(
                             f,
@@ -88,13 +109,15 @@ impl<'a> Verifier<'a> {
                             "pass a mutable `Slice<u8>` buffer (e.g. from `slice.from_buf` or `slice.from_array`) to `fs.read`".to_string(),
                         );
                     }
-                    let is_u8_slice = matches!(&arg_infos[1].ty, Some(Type::Slice(elem)) if **elem == Type::U8);
+                    let is_u8_slice =
+                        matches!(&arg_infos[1].ty, Some(Type::Slice(elem)) if **elem == Type::U8);
                     if !is_u8_slice && !matches!(args[1].kind, ExprKind::Str(_)) {
                         self.emit_fn_diag(
                             f,
                             "E_TYPE_MISMATCH",
                             &args[1].span,
-                            "`fs.read` second argument `out` must be a mutable `Slice<u8>`".to_string(),
+                            "`fs.read` second argument `out` must be a mutable `Slice<u8>`"
+                                .to_string(),
                             None,
                             "pass a mutable `Slice<u8>` buffer to `fs.read`".to_string(),
                         );
@@ -103,7 +126,8 @@ impl<'a> Verifier<'a> {
                 }
                 let r = st.fresh_input("fs_read");
                 st.assume_i64_range(&r);
-                st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
+                st.path_conds
+                    .push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
                 if let Some(olen) = out_len {
                     st.path_conds.push(Formula::le(LinExpr::var(&r), olen));
                 }
@@ -118,10 +142,21 @@ impl<'a> Verifier<'a> {
                         &expr.span,
                         format!("`fs.write` expects 2 args (file, data), got {}", args.len()),
                         None,
-                        "call `fs.write(file, data)` with a live `File@Open` and a `Slice<u8>`".to_string(),
+                        "call `fs.write(file, data)` with a live `File@Open` and a `Slice<u8>`"
+                            .to_string(),
                     );
                 } else {
-                    self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["File"], consume: false, callee });
+                    self.check_os_handle_arg(
+                        f,
+                        st,
+                        &args[0],
+                        &arg_infos[0],
+                        HandleUse {
+                            expected: &["File"],
+                            consume: false,
+                            callee,
+                        },
+                    );
                     if arg_infos[1].is_freed_slice {
                         self.emit_fn_diag(
                             f,
@@ -134,7 +169,8 @@ impl<'a> Verifier<'a> {
                     }
                     if let ExprKind::Str(lit) = &args[1].kind {
                         data_len = Some(LinExpr::constant(lit.len() as i128));
-                    } else if matches!(&arg_infos[1].ty, Some(Type::Slice(elem)) if **elem == Type::U8) {
+                    } else if matches!(&arg_infos[1].ty, Some(Type::Slice(elem)) if **elem == Type::U8)
+                    {
                         data_len = arg_infos[1].slice_len.clone();
                     } else {
                         self.emit_fn_diag(
@@ -149,7 +185,8 @@ impl<'a> Verifier<'a> {
                 }
                 let r = st.fresh_input("fs_write");
                 st.assume_i64_range(&r);
-                st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
+                st.path_conds
+                    .push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
                 if let Some(dlen) = data_len {
                     st.path_conds.push(Formula::le(LinExpr::var(&r), dlen));
                 }
@@ -166,7 +203,17 @@ impl<'a> Verifier<'a> {
                         "call `fs.close(file)` with an owned `File@Open` handle".to_string(),
                     );
                 } else {
-                    self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["File"], consume: true, callee });
+                    self.check_os_handle_arg(
+                        f,
+                        st,
+                        &args[0],
+                        &arg_infos[0],
+                        HandleUse {
+                            expected: &["File"],
+                            consume: true,
+                            callee,
+                        },
+                    );
                 }
                 let r = st.fresh_input("fs_close");
                 st.assume_i64_range(&r);
@@ -187,7 +234,15 @@ impl<'a> Verifier<'a> {
     }
 
     pub(crate) fn judge_net_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, callee, args, arg_infos, arg_lins, .. } = *cx;
+        let CallCx {
+            f,
+            expr,
+            callee,
+            args,
+            arg_infos,
+            arg_lins,
+            ..
+        } = *cx;
         self.require_effect(f, "net", callee, &expr.span);
         match callee {
             "net.tcp_listen" => {
@@ -222,8 +277,15 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_PORT_RANGE",
                         &args[0].span,
-                        format!("cannot prove non-linear port `{}` in [0, 65535] for `net.tcp_listen`", args[0].to_source()),
-                        Some(format!("0 <= {} && {} <= 65535", args[0].to_source(), args[0].to_source())),
+                        format!(
+                            "cannot prove non-linear port `{}` in [0, 65535] for `net.tcp_listen`",
+                            args[0].to_source()
+                        ),
+                        Some(format!(
+                            "0 <= {} && {} <= 65535",
+                            args[0].to_source(),
+                            args[0].to_source()
+                        )),
                         "pass a statically bounded port in [0, 65535]".to_string(),
                     );
                 }
@@ -237,12 +299,26 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_ARITY_MISMATCH",
                         &expr.span,
-                        format!("`net.tcp_accept` expects 1 arg (listener), got {}", args.len()),
+                        format!(
+                            "`net.tcp_accept` expects 1 arg (listener), got {}",
+                            args.len()
+                        ),
                         None,
-                        "call `net.tcp_accept(listener)` with a live `TcpListener@Open`".to_string(),
+                        "call `net.tcp_accept(listener)` with a live `TcpListener@Open`"
+                            .to_string(),
                     );
                 } else {
-                    self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["TcpListener"], consume: false, callee });
+                    self.check_os_handle_arg(
+                        f,
+                        st,
+                        &args[0],
+                        &arg_infos[0],
+                        HandleUse {
+                            expected: &["TcpListener"],
+                            consume: false,
+                            callee,
+                        },
+                    );
                 }
                 let r = st.fresh_input("net_accept");
                 self.assume_enum_range(st, &r, "TcpStreamResult");
@@ -254,9 +330,13 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_ARITY_MISMATCH",
                         &expr.span,
-                        format!("`net.tcp_connect` expects 2 args (ip_packed, port), got {}", args.len()),
+                        format!(
+                            "`net.tcp_connect` expects 2 args (ip_packed, port), got {}",
+                            args.len()
+                        ),
                         None,
-                        "call `net.tcp_connect(ip_packed, port)` with `1 <= port && port <= 65535`".to_string(),
+                        "call `net.tcp_connect(ip_packed, port)` with `1 <= port && port <= 65535`"
+                            .to_string(),
                     );
                 } else if let Some(ref port_lin) = arg_lins[1] {
                     let port_goal = Formula::And(vec![
@@ -280,8 +360,15 @@ impl<'a> Verifier<'a> {
                         f,
                         "E_PORT_RANGE",
                         &args[1].span,
-                        format!("cannot prove non-linear port `{}` in [1, 65535] for `net.tcp_connect`", args[1].to_source()),
-                        Some(format!("1 <= {} && {} <= 65535", args[1].to_source(), args[1].to_source())),
+                        format!(
+                            "cannot prove non-linear port `{}` in [1, 65535] for `net.tcp_connect`",
+                            args[1].to_source()
+                        ),
+                        Some(format!(
+                            "1 <= {} && {} <= 65535",
+                            args[1].to_source(),
+                            args[1].to_source()
+                        )),
                         "pass a statically bounded port in [1, 65535]".to_string(),
                     );
                 }
@@ -301,7 +388,17 @@ impl<'a> Verifier<'a> {
                         "call `net.send(stream, data)` with a live `TcpStream@Open` and `Slice<u8>`".to_string(),
                     );
                 } else {
-                    self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["TcpStream"], consume: false, callee });
+                    self.check_os_handle_arg(
+                        f,
+                        st,
+                        &args[0],
+                        &arg_infos[0],
+                        HandleUse {
+                            expected: &["TcpStream"],
+                            consume: false,
+                            callee,
+                        },
+                    );
                     if arg_infos[1].is_freed_slice {
                         self.emit_fn_diag(
                             f,
@@ -314,7 +411,8 @@ impl<'a> Verifier<'a> {
                     }
                     if let ExprKind::Str(lit) = &args[1].kind {
                         data_len = Some(LinExpr::constant(lit.len() as i128));
-                    } else if matches!(&arg_infos[1].ty, Some(Type::Slice(elem)) if **elem == Type::U8) {
+                    } else if matches!(&arg_infos[1].ty, Some(Type::Slice(elem)) if **elem == Type::U8)
+                    {
                         data_len = arg_infos[1].slice_len.clone();
                     } else {
                         self.emit_fn_diag(
@@ -329,7 +427,8 @@ impl<'a> Verifier<'a> {
                 }
                 let r = st.fresh_input("net_send");
                 st.assume_i64_range(&r);
-                st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
+                st.path_conds
+                    .push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
                 if let Some(dlen) = data_len {
                     st.path_conds.push(Formula::le(LinExpr::var(&r), dlen));
                 }
@@ -348,7 +447,17 @@ impl<'a> Verifier<'a> {
                         "call `net.recv(stream, out)` with a live `TcpStream@Open` and mutable `Slice<u8>`".to_string(),
                     );
                 } else {
-                    self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["TcpStream"], consume: false, callee });
+                    self.check_os_handle_arg(
+                        f,
+                        st,
+                        &args[0],
+                        &arg_infos[0],
+                        HandleUse {
+                            expected: &["TcpStream"],
+                            consume: false,
+                            callee,
+                        },
+                    );
                     if arg_infos[1].is_freed_slice {
                         self.emit_fn_diag(
                             f,
@@ -364,18 +473,23 @@ impl<'a> Verifier<'a> {
                             f,
                             "E_VIEW_MUTATE",
                             &args[1].span,
-                            format!("cannot receive into read-only `view` slice `{}` via `net.recv`", args[1].to_source()),
+                            format!(
+                                "cannot receive into read-only `view` slice `{}` via `net.recv`",
+                                args[1].to_source()
+                            ),
                             Some(format!("mutable Slice<u8> for {}", args[1].to_source())),
                             "pass a mutable `Slice<u8>` buffer to `net.recv`".to_string(),
                         );
                     }
-                    let is_u8_slice = matches!(&arg_infos[1].ty, Some(Type::Slice(elem)) if **elem == Type::U8);
+                    let is_u8_slice =
+                        matches!(&arg_infos[1].ty, Some(Type::Slice(elem)) if **elem == Type::U8);
                     if !is_u8_slice && !matches!(args[1].kind, ExprKind::Str(_)) {
                         self.emit_fn_diag(
                             f,
                             "E_TYPE_MISMATCH",
                             &args[1].span,
-                            "`net.recv` second argument `out` must be a mutable `Slice<u8>`".to_string(),
+                            "`net.recv` second argument `out` must be a mutable `Slice<u8>`"
+                                .to_string(),
                             None,
                             "pass a mutable `Slice<u8>` buffer to `net.recv`".to_string(),
                         );
@@ -384,7 +498,8 @@ impl<'a> Verifier<'a> {
                 }
                 let r = st.fresh_input("net_recv");
                 st.assume_i64_range(&r);
-                st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
+                st.path_conds
+                    .push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
                 if let Some(olen) = out_len {
                     st.path_conds.push(Formula::le(LinExpr::var(&r), olen));
                 }
@@ -401,7 +516,17 @@ impl<'a> Verifier<'a> {
                         "call `net.close(handle)` with an owned `TcpStream@Open` or `TcpListener@Open`".to_string(),
                     );
                 } else {
-                    self.check_os_handle_arg(f, st, &args[0], &arg_infos[0], HandleUse { expected: &["TcpStream", "TcpListener"], consume: true, callee });
+                    self.check_os_handle_arg(
+                        f,
+                        st,
+                        &args[0],
+                        &arg_infos[0],
+                        HandleUse {
+                            expected: &["TcpStream", "TcpListener"],
+                            consume: true,
+                            callee,
+                        },
+                    );
                 }
                 let r = st.fresh_input("net_close");
                 st.assume_i64_range(&r);
@@ -429,13 +554,21 @@ impl<'a> Verifier<'a> {
         arg_info: &ExprInfo,
         usage: HandleUse<'_>,
     ) {
-        let HandleUse { expected: expected_resources, consume, callee } = usage;
+        let HandleUse {
+            expected: expected_resources,
+            consume,
+            callee,
+        } = usage;
         let expected_display = expected_resources
             .iter()
             .map(|r| format!("{}@Open", r))
             .collect::<Vec<_>>()
             .join(" or ");
-        let Some(Type::Resource { ref name, ref state }) = arg_info.ty else {
+        let Some(Type::Resource {
+            ref name,
+            ref state,
+        }) = arg_info.ty
+        else {
             let got = arg_info
                 .ty
                 .as_ref()
@@ -450,7 +583,10 @@ impl<'a> Verifier<'a> {
                     callee, expected_display, got
                 ),
                 Some(format!("handle: {}", expected_display)),
-                format!("pass a live {} handle obtained by matching the Result enum", expected_display),
+                format!(
+                    "pass a live {} handle obtained by matching the Result enum",
+                    expected_display
+                ),
             );
             return;
         };

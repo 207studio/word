@@ -40,7 +40,10 @@ fn opaque_workspace(label: &str, app: &str) -> Result<ResolvedWorkspace, PkgErro
     td.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
     td.write("crates/def/Word.toml", &package("def", ""));
     td.write("crates/def/src/lib.word", DEF);
-    td.write("crates/app/Word.toml", &package("app", "deps = [\"def\"]\n"));
+    td.write(
+        "crates/app/Word.toml",
+        &package("app", "deps = [\"def\"]\n"),
+    );
     let src = format!("use def::*;\n{app}\nfn main() -> i64 {{ ret 0 }}\n");
     td.write("crates/app/src/main.word", &src);
     ResolvedWorkspace::load(td.path())
@@ -71,30 +74,49 @@ fn through_generic(view g: Gen<i64>) -> i64 { ret g.cap + g.item }
 #[test]
 fn opaque_mutation_outside_the_defining_crate_is_rejected() {
     let cases = [
-        ("literal", "fn f() -> Inner { ret Inner { cap: 1, len: 9 } }"),
-        ("generic_literal", "fn f() -> i64 { let g = Gen<i64> { item: 1, cap: 1 }; ret g.cap }"),
+        (
+            "literal",
+            "fn f() -> Inner { ret Inner { cap: 1, len: 9 } }",
+        ),
+        (
+            "generic_literal",
+            "fn f() -> i64 { let g = Gen<i64> { item: 1, cap: 1 }; ret g.cap }",
+        ),
         ("field_assign", "fn f(inout x: Inner) { x.cap = 0; }"),
         ("nested_assign", "fn f(inout v: Vecish) { v.buf.cap = 1; }"),
-        ("through_wrapper", "fn f(inout h: Holder) { h.inner.len = 9; }"),
+        (
+            "through_wrapper",
+            "fn f(inout h: Holder) { h.inner.len = 9; }",
+        ),
         ("generic_assign", "fn f(inout g: Gen<i64>) { g.cap = 1; }"),
         ("type_param_assign", "fn f<T>(inout x: T) { x.cap = 1; }"),
         ("inout_field", "fn f(inout x: Inner) { bump(x.cap); }"),
         ("inout_nested", "fn f(inout v: Vecish) { grow(v.buf); }"),
         ("move_let", "fn f(own v: Vecish) { let r = v.res; }"),
-        ("move_arg", "fn f(own v: Vecish) -> i64 { ret take_res(v.res) }"),
+        (
+            "move_arg",
+            "fn f(own v: Vecish) -> i64 { ret take_res(v.res) }",
+        ),
         ("move_ret", "fn f(own v: Vecish) -> Res { ret v.res }"),
-        ("inferred_local", "fn f() { let x = inner_new(); x.cap = 0; }"),
+        (
+            "inferred_local",
+            "fn f() { let x = inner_new(); x.cap = 0; }",
+        ),
         (
             "match_binding",
             "fn f() { match maybe_inner() { Maybe::Just(x) => { x.cap = 0; }, _ => { } } }",
         ),
-        ("default_value", "struct D { inner: Inner = Inner { cap: 0, len: 1 } }"),
-        ("extern_forge", "extern \"C\" fn forge() -> Inner eff {ffi};"),
+        (
+            "default_value",
+            "struct D { inner: Inner = Inner { cap: 0, len: 1 } }",
+        ),
+        (
+            "extern_forge",
+            "extern \"C\" fn forge() -> Inner eff {ffi};",
+        ),
     ];
     for (label, body) in cases {
-        let err = opaque_workspace(label, body)
-            .map(|_| ())
-            .expect_err(label);
+        let err = opaque_workspace(label, body).map(|_| ()).expect_err(label);
         assert_eq!(err.code, PkgErrorCode::OpaqueViolation, "{label}: {err}");
         assert_eq!(err.crate_name.as_deref(), Some("app"), "{label}");
         assert!(err.line.is_some(), "{label}");
@@ -107,7 +129,10 @@ fn write_std(td: &TempDir) {
         "std/word-std/Word.toml",
         "[workspace]\nmembers = [\"crates/*\"]\n",
     );
-    td.write("std/word-std/crates/std-core/Word.toml", &package("std-core", ""));
+    td.write(
+        "std/word-std/crates/std-core/Word.toml",
+        &package("std-core", ""),
+    );
     td.write(
         "std/word-std/crates/std-core/src/lib.word",
         "pub fn one() -> i64 { ret 1 }\n",
@@ -142,7 +167,9 @@ fn std_dependencies_are_loaded_transitively_and_their_seals_trusted() {
 
     let ws = ResolvedWorkspace::load_for_target(&app, "linux-x64", Some(&std_root)).unwrap();
     assert_eq!(ws.graph.topo_order, ["std-core", "std-alloc", "app"]);
-    assert!(ws.graph.crates["std-alloc"].sealed_effects.contains("raw_mem"));
+    assert!(ws.graph.crates["std-alloc"]
+        .sealed_effects
+        .contains("raw_mem"));
     let paths: Vec<&str> = (0..)
         .map_while(|id| ws.source_map.get(id).map(|(_, p)| p))
         .collect();
@@ -167,8 +194,8 @@ fn workspace_seals_require_the_root_manifest_to_trust_them() {
     let err = ResolvedWorkspace::load(td.path()).unwrap_err();
     assert_eq!(err.code, PkgErrorCode::SealUntrusted);
     assert_eq!(err.crate_name.as_deref(), Some("evil"));
-    let err = ResolvedWorkspace::load_for_target(td.path(), "linux-x64", Some(&std_root))
-        .unwrap_err();
+    let err =
+        ResolvedWorkspace::load_for_target(td.path(), "linux-x64", Some(&std_root)).unwrap_err();
     assert_eq!(err.code.as_str(), "E_SEAL_UNTRUSTED");
 
     td.write(
@@ -191,10 +218,22 @@ fn workspace_seals_require_the_root_manifest_to_trust_them() {
 #[test]
 fn invalid_seal_lists_are_manifest_errors() {
     for (label, extra) in [
-        ("seal_io", "allowed_effects = [\"io\"]\nsealed_effects = [\"io\"]\n"),
-        ("seal_diverge", "allowed_effects = [\"diverge\"]\nsealed_effects = [\"diverge\"]\n"),
-        ("seal_block", "allowed_effects = [\"block\"]\nsealed_effects = [\"block\"]\n"),
-        ("seal_unbudgeted", "allowed_effects = []\nsealed_effects = [\"ffi\"]\n"),
+        (
+            "seal_io",
+            "allowed_effects = [\"io\"]\nsealed_effects = [\"io\"]\n",
+        ),
+        (
+            "seal_diverge",
+            "allowed_effects = [\"diverge\"]\nsealed_effects = [\"diverge\"]\n",
+        ),
+        (
+            "seal_block",
+            "allowed_effects = [\"block\"]\nsealed_effects = [\"block\"]\n",
+        ),
+        (
+            "seal_unbudgeted",
+            "allowed_effects = []\nsealed_effects = [\"ffi\"]\n",
+        ),
         ("seal_no_budget", "sealed_effects = [\"sync\"]\n"),
     ] {
         let td = TempDir::new(label);
@@ -219,7 +258,10 @@ fn a_workspace_crate_cannot_shadow_a_dependency_of_a_std_crate() {
         "ws/crates/app/Word.toml",
         &package("app", "deps = [\"std-alloc\"]\n"),
     );
-    td.write("ws/crates/app/src/main.word", "fn main() -> i64 { ret 0 }\n");
+    td.write(
+        "ws/crates/app/src/main.word",
+        "fn main() -> i64 { ret 0 }\n",
+    );
     let err = ResolvedWorkspace::load_for_target(
         &td.path().join("ws"),
         "linux-x64",
@@ -248,7 +290,10 @@ fn single_file_programs_use_std_crates() {
     let linked = ws.linked_program("root", "macos-arm64").unwrap();
     assert!(linked.functions.iter().any(|f| f.name == "main"));
 
-    td.write("lib.word", "use std_core::one;\npub fn f() -> i64 { ret one() }\n");
+    td.write(
+        "lib.word",
+        "use std_core::one;\npub fn f() -> i64 { ret one() }\n",
+    );
     let ws =
         ResolvedWorkspace::from_single_file(&td.path().join("lib.word"), "linux-x64", &std_root)
             .unwrap();
@@ -293,7 +338,10 @@ fn std_root_lookup_prefers_explicit_then_env_then_ancestors() {
         find_std_root(&nested, Some(&std_root)),
         Some(std_root.clone())
     );
-    assert_eq!(find_std_root(&nested, Some(Path::new("/nonexistent"))), None);
+    assert_eq!(
+        find_std_root(&nested, Some(Path::new("/nonexistent"))),
+        None
+    );
     std::env::set_var("WORD_STD", &std_root);
     assert_eq!(find_std_root(&nested, None), Some(std_root));
     std::env::set_var("WORD_STD", &nested);
@@ -345,7 +393,10 @@ fn bad_target_sections_are_rejected() {
         ("unknown", "[target.amiga]\nentry = \"src/a.word\"\n"),
         ("parent", "[target.linux-x64]\nentry = \"../a.word\"\n"),
         ("absolute", "[target.linux-x64]\nentry = \"/tmp/a.word\"\n"),
-        ("key", "[target.linux-x64]\nentry = \"src/a.word\"\nflags = \"x\"\n"),
+        (
+            "key",
+            "[target.linux-x64]\nentry = \"src/a.word\"\nflags = \"x\"\n",
+        ),
         ("empty", "[target.linux-x64]\n"),
     ] {
         let td = TempDir::new(label);
@@ -373,7 +424,10 @@ pub fn worker(x: i64) -> i64 { ret x }
 pub fn unused() -> i64 { ret 0 }
 "#,
     );
-    td.write("crates/app/Word.toml", &package("app", "deps = [\"dep\"]\n"));
+    td.write(
+        "crates/app/Word.toml",
+        &package("app", "deps = [\"dep\"]\n"),
+    );
     td.write(
         "crates/app/src/main.word",
         r#"
@@ -450,7 +504,10 @@ pub struct Pair { a: Cell }
 pub fn first(view p: Pair) -> view Cell { ret p.a }
 "#,
     );
-    td.write("crates/app/Word.toml", &package("app", "deps = [\"dep\"]\n"));
+    td.write(
+        "crates/app/Word.toml",
+        &package("app", "deps = [\"dep\"]\n"),
+    );
     td.write(
         "crates/app/src/main.word",
         "use dep::{Pair, first};\nfn read(view p: Pair) -> i64 { ret first(p).v }\nfn main() -> i64 { ret 0 }\n",

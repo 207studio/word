@@ -122,10 +122,16 @@ pub struct CacheDir {
 impl CacheDir {
     pub fn new(use_cache: bool, real: &Path) -> Result<Self, String> {
         if use_cache {
-            return Ok(Self { path: real.to_path_buf(), _scratch: None });
+            return Ok(Self {
+                path: real.to_path_buf(),
+                _scratch: None,
+            });
         }
         let scratch = TempDir::create()?;
-        Ok(Self { path: scratch.path.clone(), _scratch: Some(scratch) })
+        Ok(Self {
+            path: scratch.path.clone(),
+            _scratch: Some(scratch),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -158,7 +164,10 @@ fn main_address(exe: &Path) -> Result<u64, String> {
         .output()
         .map_err(|e| format!("failed to invoke nm: {e}"))?;
     if !out.status.success() {
-        return Err(format!("nm failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "nm failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -236,25 +245,65 @@ pub fn linked_target_program(
     target: &str,
     export_pub: bool,
 ) -> Result<(ast::Program, DceStats), LinkError> {
-    let mut linked = ws.linked_program(bin_crate, target).map_err(LinkError::Pkg)?;
-    let has_main = linked.functions.iter().any(|f| f.name == "main");
-    let stats = if export_pub || !has_main {
-        let mut roots: Vec<String> = vec!["main".to_string()];
-        roots.extend(linked.functions.iter().filter(|f| f.is_pub).map(|f| f.name.clone()));
-        roots.extend(linked.consts.iter().filter(|c| c.is_pub).map(|c| c.name.clone()));
-        roots.extend(linked.structs.iter().filter(|s| s.is_pub).map(|s| s.name.clone()));
-        roots.extend(linked.enums.iter().filter(|e| e.is_pub).map(|e| e.name.clone()));
-        let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
-        eliminate_dead_code(&mut linked, &refs)
-    } else {
-        eliminate_dead_code(&mut linked, &["main"])
-    };
+    let mut linked = ws
+        .linked_program(bin_crate, target)
+        .map_err(LinkError::Pkg)?;
+    let stats = retain_reachable(&mut linked, export_pub);
     let mono = pipeline::monomorphize(&linked, "", bin_crate).map_err(LinkError::Mono)?;
     Ok((mono, stats))
 }
 
+pub fn retain_reachable(linked: &mut ast::Program, export_pub: bool) -> DceStats {
+    let has_main = linked.functions.iter().any(|f| f.name == "main");
+    if export_pub || !has_main {
+        let mut roots: Vec<String> = vec!["main".to_string()];
+        roots.extend(
+            linked
+                .functions
+                .iter()
+                .filter(|f| f.is_pub)
+                .map(|f| f.name.clone()),
+        );
+        roots.extend(
+            linked
+                .consts
+                .iter()
+                .filter(|c| c.is_pub)
+                .map(|c| c.name.clone()),
+        );
+        roots.extend(
+            linked
+                .structs
+                .iter()
+                .filter(|s| s.is_pub)
+                .map(|s| s.name.clone()),
+        );
+        roots.extend(
+            linked
+                .enums
+                .iter()
+                .filter(|e| e.is_pub)
+                .map(|e| e.name.clone()),
+        );
+        let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+        eliminate_dead_code(linked, &refs)
+    } else {
+        eliminate_dead_code(linked, &["main"])
+    }
+}
+
 fn usage_exit(agent_fmt: bool, message: &str, hint: &str) -> ! {
-    emit_error(agent_fmt, "E_CLI_USAGE", None, None, None, None, None, message, Some(hint));
+    emit_error(
+        agent_fmt,
+        "E_CLI_USAGE",
+        None,
+        None,
+        None,
+        None,
+        None,
+        message,
+        Some(hint),
+    );
     process::exit(2);
 }
 
@@ -311,7 +360,11 @@ pub fn take_target_flag(args: &[String], agent_fmt: bool) -> (Vec<String>, Strin
     if !is_valid_target(&target) {
         usage_exit(
             agent_fmt,
-            &format!("unknown target '{}' (supported targets: {})", target, target_list()),
+            &format!(
+                "unknown target '{}' (supported targets: {})",
+                target,
+                target_list()
+            ),
             "pass a supported `--target=<t>`",
         );
     }

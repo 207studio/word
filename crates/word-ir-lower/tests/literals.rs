@@ -58,7 +58,11 @@ const LIT1_VECTORS: &[(&str, &str, i64)] = &[
     ("i64", "(0 - 7) % 4", -3),
     ("i64", "max(0 - 4, 0 - 9)", -4),
     ("i64", "sat_sub(3, 5)", 0),
-    ("i64", "wrapping_add(9223372036854775807, 1) + 1", -9223372036854775807),
+    (
+        "i64",
+        "wrapping_add(9223372036854775807, 1) + 1",
+        -9223372036854775807,
+    ),
 ];
 
 fn parse(src: &str) -> Program {
@@ -228,10 +232,7 @@ fn literals_known_not_to_fit_fail_closed() {
 
 #[test]
 fn trapping_literal_still_traps_only_when_evaluated() {
-    assert_eq!(
-        main_i64("if 0 == 0 || (1 / 0) == 0 { ret 7; } ret 0;"),
-        7
-    );
+    assert_eq!(main_i64("if 0 == 0 || (1 / 0) == 0 { ret 7; } ret 0;"), 7);
     let m = lower_program(
         &parse("fn main() -> i64 { let v: i8 = 1 / 0; ret 0; }"),
         LowerOptions::default(),
@@ -244,8 +245,16 @@ fn trapping_literal_still_traps_only_when_evaluated() {
 fn f32_literal_expressions_round_once() {
     let step = |v: f64| v as f32;
     for (source, once, stepwise) in [
-        ("0.1 * 0.1 + 0.2", 0.1 * 0.1 + 0.2, step(0.1) * step(0.1) + step(0.2)),
-        ("0.1 * 0.2 + 0.7", 0.1 * 0.2 + 0.7, step(0.1) * step(0.2) + step(0.7)),
+        (
+            "0.1 * 0.1 + 0.2",
+            0.1 * 0.1 + 0.2,
+            step(0.1) * step(0.1) + step(0.2),
+        ),
+        (
+            "0.1 * 0.2 + 0.7",
+            0.1 * 0.2 + 0.7,
+            step(0.1) * step(0.2) + step(0.7),
+        ),
         ("0.1 / 0.3", 0.1 / 0.3, step(0.1) / step(0.3)),
         ("-(0.1 - 0.3)", -(0.1 - 0.3), -(step(0.1) - step(0.3))),
     ] {

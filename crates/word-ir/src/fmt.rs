@@ -17,16 +17,16 @@ pub fn format_module(module: &IrModule) -> String {
             out.push('\n');
         }
         for e in &module.externs {
-        let tys: Vec<&str> = e.arg_tys.iter().map(|&t| fmt_ty(t)).collect();
-        let _ = writeln!(
-            out,
-            "extern \"C\" @{}({}) -> {}",
-            e.name,
-            tys.join(", "),
-            fmt_ty(e.ret_ty)
-        );
-    }
-    for (i, s) in module.strings.iter().enumerate() {
+            let tys: Vec<&str> = e.arg_tys.iter().map(|&t| fmt_ty(t)).collect();
+            let _ = writeln!(
+                out,
+                "extern \"C\" @{}({}) -> {}",
+                e.name,
+                tys.join(", "),
+                fmt_ty(e.ret_ty)
+            );
+        }
+        for (i, s) in module.strings.iter().enumerate() {
             let _ = write!(out, "str @s{} = \"", i);
             write_escaped(&mut out, s);
             out.push_str("\"\n");
@@ -111,11 +111,27 @@ fn fmt_func(out: &mut String, module: &IrModule, func: &IrFunc) {
 
 fn fmt_inst(out: &mut String, module: &IrModule, func: &IrFunc, inst: &Inst) {
     match inst {
+        Inst::SourceLine(source) => {
+            let _ = write!(out, "line {}:{}", source.file_id, source.line);
+        }
         Inst::ConstInt { dst, val, ty } => {
-            let _ = write!(out, "v{}: {} = const.{} {}", dst.0, val_ty(func, *dst), fmt_ty(*ty), val);
+            let _ = write!(
+                out,
+                "v{}: {} = const.{} {}",
+                dst.0,
+                val_ty(func, *dst),
+                fmt_ty(*ty),
+                val
+            );
         }
         Inst::StrPtr { dst, str_id } => {
-            let _ = write!(out, "v{}: {} = str_ptr @s{}", dst.0, val_ty(func, *dst), str_id.0);
+            let _ = write!(
+                out,
+                "v{}: {} = str_ptr @s{}",
+                dst.0,
+                val_ty(func, *dst),
+                str_id.0
+            );
         }
         Inst::BinOp { dst, op, lhs, rhs } => {
             let _ = write!(
@@ -139,10 +155,22 @@ fn fmt_inst(out: &mut String, module: &IrModule, func: &IrFunc, inst: &Inst) {
             );
         }
         Inst::MaskU8 { dst, val } => {
-            let _ = write!(out, "v{}: {} = mask_u8 v{}", dst.0, val_ty(func, *dst), val.0);
+            let _ = write!(
+                out,
+                "v{}: {} = mask_u8 v{}",
+                dst.0,
+                val_ty(func, *dst),
+                val.0
+            );
         }
         Inst::SlotAddr { dst, slot } => {
-            let _ = write!(out, "v{}: {} = slot_addr ss{}", dst.0, val_ty(func, *dst), slot.0);
+            let _ = write!(
+                out,
+                "v{}: {} = slot_addr ss{}",
+                dst.0,
+                val_ty(func, *dst),
+                slot.0
+            );
         }
         Inst::SRetAddr { dst } => {
             let _ = write!(out, "v{}: {} = sret_addr", dst.0, val_ty(func, *dst));
@@ -674,7 +702,13 @@ pub fn @main(x: v0: i64) -> i64 {
                         term: Terminator::Unreachable,
                     },
                 ],
-                value_types: vec![IrType::Ptr, IrType::I64, IrType::Ptr, IrType::Ptr, IrType::U8],
+                value_types: vec![
+                    IrType::Ptr,
+                    IrType::I64,
+                    IrType::Ptr,
+                    IrType::Ptr,
+                    IrType::U8,
+                ],
                 leaf_const_ret: None,
                 is_extern_c: false,
                 export_name: None,
@@ -689,7 +723,9 @@ pub fn @main(x: v0: i64) -> i64 {
         };
 
         let out = format_module(&m);
-        assert!(out.contains("fn @fill(buf: slice(v0: ptr, v1: i64), cfg: agg(v2: ptr, size=16)) -> sret(size=16)"));
+        assert!(out.contains(
+            "fn @fill(buf: slice(v0: ptr, v1: i64), cfg: agg(v2: ptr, size=16)) -> sret(size=16)"
+        ));
         assert!(out.contains("v3: ptr = sret_addr"));
         assert!(out.contains("memcopy dst=v3, src=v2, size=16"));
         assert!(out.contains("v4: u8 = load.u8 [v2 - 8]"));

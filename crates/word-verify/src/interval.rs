@@ -92,15 +92,31 @@ impl IntervalEnv {
         let mut hi_acc: Option<i128> = Some(lin.constant);
         for (v, &c) in &lin.coeffs {
             if c > 0 {
-                lo_acc = lo_acc
-                    .and_then(|acc| self.lo.get(v).and_then(|&vl| c.checked_mul(vl)).and_then(|t| acc.checked_add(t)));
-                hi_acc = hi_acc
-                    .and_then(|acc| self.hi.get(v).and_then(|&vh| c.checked_mul(vh)).and_then(|t| acc.checked_add(t)));
+                lo_acc = lo_acc.and_then(|acc| {
+                    self.lo
+                        .get(v)
+                        .and_then(|&vl| c.checked_mul(vl))
+                        .and_then(|t| acc.checked_add(t))
+                });
+                hi_acc = hi_acc.and_then(|acc| {
+                    self.hi
+                        .get(v)
+                        .and_then(|&vh| c.checked_mul(vh))
+                        .and_then(|t| acc.checked_add(t))
+                });
             } else if c < 0 {
-                lo_acc = lo_acc
-                    .and_then(|acc| self.hi.get(v).and_then(|&vh| c.checked_mul(vh)).and_then(|t| acc.checked_add(t)));
-                hi_acc = hi_acc
-                    .and_then(|acc| self.lo.get(v).and_then(|&vl| c.checked_mul(vl)).and_then(|t| acc.checked_add(t)));
+                lo_acc = lo_acc.and_then(|acc| {
+                    self.hi
+                        .get(v)
+                        .and_then(|&vh| c.checked_mul(vh))
+                        .and_then(|t| acc.checked_add(t))
+                });
+                hi_acc = hi_acc.and_then(|acc| {
+                    self.lo
+                        .get(v)
+                        .and_then(|&vl| c.checked_mul(vl))
+                        .and_then(|t| acc.checked_add(t))
+                });
             }
         }
         if !lin.coeffs.is_empty() {
@@ -124,7 +140,10 @@ impl IntervalEnv {
             }
             if neg_ok {
                 if let Some(&neg_ub) = self.direct_le.get(&neg_coeffs) {
-                    if let Some(direct_lo) = neg_ub.checked_neg().and_then(|x| x.checked_add(lin.constant)) {
+                    if let Some(direct_lo) = neg_ub
+                        .checked_neg()
+                        .and_then(|x| x.checked_add(lin.constant))
+                    {
                         lo_acc = Some(match lo_acc {
                             Some(prev) => prev.max(direct_lo),
                             None => direct_lo,
@@ -157,14 +176,20 @@ impl IntervalEnv {
             if let Some(rest_lo) = rest_lo_opt {
                 if c > 0 {
                     // c * v <= -rest_lo => v <= floor(-rest_lo / c)
-                    if let Some(ub) = rest_lo.checked_neg().and_then(|n| checked_i128_div_floor(n, c)) {
+                    if let Some(ub) = rest_lo
+                        .checked_neg()
+                        .and_then(|n| checked_i128_div_floor(n, c))
+                    {
                         if self.tighten_hi(v, ub) {
                             changed = true;
                         }
                     }
                 } else if c < 0 {
                     // (-c) * v >= rest_lo => v >= ceil(rest_lo / (-c))
-                    if let Some(lb) = c.checked_neg().and_then(|d| checked_i128_div_ceil(rest_lo, d)) {
+                    if let Some(lb) = c
+                        .checked_neg()
+                        .and_then(|d| checked_i128_div_ceil(rest_lo, d))
+                    {
                         if self.tighten_lo(v, lb) {
                             changed = true;
                         }
@@ -278,7 +303,12 @@ pub(crate) fn extract_lin_bounds(path_conds: &Facts, expr: &LinExpr) -> Option<(
     if let Some(c) = expr.as_const() {
         return Some((c, c));
     }
-    let nnfs: Vec<Formula> = path_conds.cone_of_value(expr).facts.iter().map(|f| f.to_nnf()).collect();
+    let nnfs: Vec<Formula> = path_conds
+        .cone_of_value(expr)
+        .facts
+        .iter()
+        .map(|f| f.to_nnf())
+        .collect();
     let mut env = IntervalEnv::default();
     for _ in 0..12 {
         let mut changed = false;

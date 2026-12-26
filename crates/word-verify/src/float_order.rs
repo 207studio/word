@@ -76,7 +76,9 @@ impl FloatValue {
     fn widen_to(&self, target: Width) -> Option<Self> {
         match self {
             Self::Literal(n) => Some(Self::Constant(n.round(target), target)),
-            Self::Constant(value, width) => (*width <= target).then_some(Self::Constant(*value, target)),
+            Self::Constant(value, width) => {
+                (*width <= target).then_some(Self::Constant(*value, target))
+            }
             Self::Symbol(key, width) => (target == Width::Double || *width == Some(Width::Single))
                 .then(|| Self::Symbol(key.clone(), Some(target))),
         }
@@ -84,7 +86,9 @@ impl FloatValue {
 
     pub(crate) fn negated(&self) -> Option<Self> {
         match self {
-            Self::Literal(Numeral::Int(n)) => n.checked_neg().map(|n| Self::Literal(Numeral::Int(n))),
+            Self::Literal(Numeral::Int(n)) => {
+                n.checked_neg().map(|n| Self::Literal(Numeral::Int(n)))
+            }
             Self::Literal(Numeral::Real(x)) => Some(Self::Literal(Numeral::Real(-x))),
             Self::Constant(value, width) => Some(Self::Constant(-value, *width)),
             Self::Symbol(key, width) => Some(Self::Symbol(format!("-({key})"), *width)),
@@ -94,7 +98,10 @@ impl FloatValue {
     fn key(&self, width: Option<Width>) -> Option<String> {
         let literal = |value: f64| format!("?L{}", value.to_bits());
         match self {
-            Self::Literal(n) => width.map(|w| n.round(w)).or_else(|| n.settled()).map(literal),
+            Self::Literal(n) => width
+                .map(|w| n.round(w))
+                .or_else(|| n.settled())
+                .map(literal),
             Self::Constant(value, _) => Some(literal(*value)),
             Self::Symbol(key, _) => Some(key.clone()),
         }
@@ -112,7 +119,8 @@ impl FloatValue {
             }
             _ => {
                 let key = self.key(Some(self.width().unwrap_or(Width::Double)))?;
-                (key.len() <= MAX_KEY_LEN).then(|| Self::Symbol(format!("({key} as {})", ty.display()), target))
+                (key.len() <= MAX_KEY_LEN)
+                    .then(|| Self::Symbol(format!("({key} as {})", ty.display()), target))
             }
         }
     }
@@ -170,9 +178,15 @@ struct Side {
 impl Side {
     fn constant(value: f64) -> Self {
         if value.is_nan() {
-            Self { ord: LinExpr::constant(0), ordered: Formula::False }
+            Self {
+                ord: LinExpr::constant(0),
+                ordered: Formula::False,
+            }
         } else {
-            Self { ord: LinExpr::constant(ordinal(value)), ordered: Formula::True }
+            Self {
+                ord: LinExpr::constant(ordinal(value)),
+                ordered: Formula::True,
+            }
         }
     }
 
@@ -199,7 +213,10 @@ impl Side {
                         let bits = n.round(Width::Double).to_bits();
                         let against = other.key(None).unwrap_or_default();
                         let opaque = Self::symbol(&format!("?U{bits}@{against}"));
-                        Self { ord: opaque.ord, ordered: Formula::True }
+                        Self {
+                            ord: opaque.ord,
+                            ordered: Formula::True,
+                        }
                     },
                     Self::constant,
                 )
@@ -212,7 +229,10 @@ fn conjunction(parts: [Formula; 3]) -> Formula {
     if parts.iter().any(|p| matches!(p, Formula::False)) {
         return Formula::False;
     }
-    let mut kept: Vec<Formula> = parts.into_iter().filter(|p| !matches!(p, Formula::True)).collect();
+    let mut kept: Vec<Formula> = parts
+        .into_iter()
+        .filter(|p| !matches!(p, Formula::True))
+        .collect();
     match kept.len() {
         0 => Formula::True,
         1 => kept.remove(0),
@@ -245,7 +265,11 @@ pub(crate) fn compare(op: BinOp, l: &FloatValue, r: &FloatValue) -> Option<Formu
         _ => comparison(base, a.ord, b.ord)?,
     };
     let positive = conjunction([a.ordered, b.ordered, order]);
-    Some(if op == BinOp::Ne { Formula::negation(positive) } else { positive })
+    Some(if op == BinOp::Ne {
+        Formula::negation(positive)
+    } else {
+        positive
+    })
 }
 
 fn mentions_float(f: &Formula) -> bool {
@@ -283,9 +307,12 @@ fn relaxed(f: &Formula) -> Formula {
 
 fn nan_flag(e: &LinExpr, constant: i128, coefficient: i128) -> Option<&str> {
     let (name, found) = e.coeffs.iter().next()?;
-    (e.constant == constant && e.coeffs.len() == 1 && *found == coefficient && name.starts_with(FLOAT_ATOM))
-        .then_some(name.as_str())
-        .filter(|name| name[FLOAT_ATOM.len()..].starts_with("nan:"))
+    (e.constant == constant
+        && e.coeffs.len() == 1
+        && *found == coefficient
+        && name.starts_with(FLOAT_ATOM))
+    .then_some(name.as_str())
+    .filter(|name| name[FLOAT_ATOM.len()..].starts_with("nan:"))
 }
 
 fn ordered_units(f: &Formula, out: &mut BTreeSet<String>) {
@@ -301,7 +328,11 @@ fn settled(f: &Formula, ordered: &BTreeSet<String>) -> Formula {
     match f {
         Formula::And(fs) => Formula::And(fs.iter().map(|g| settled(g, ordered)).collect()),
         Formula::Or(fs) => {
-            let mut parts: Vec<Formula> = fs.iter().filter(|g| !refuted(g)).map(|g| settled(g, ordered)).collect();
+            let mut parts: Vec<Formula> = fs
+                .iter()
+                .filter(|g| !refuted(g))
+                .map(|g| settled(g, ordered))
+                .collect();
             if parts.len() == 1 {
                 parts.remove(0)
             } else {
@@ -319,7 +350,12 @@ pub(crate) fn settle_ordered(facts: &[Formula], goal: &Formula) -> Option<Vec<Fo
     let mut ordered = BTreeSet::new();
     facts.iter().for_each(|f| ordered_units(f, &mut ordered));
     ordered_units(&Formula::negation(goal.clone()).to_nnf(), &mut ordered);
-    (!ordered.is_empty()).then(|| facts.iter().map(|f| settled(&f.to_nnf(), &ordered)).collect())
+    (!ordered.is_empty()).then(|| {
+        facts
+            .iter()
+            .map(|f| settled(&f.to_nnf(), &ordered))
+            .collect()
+    })
 }
 
 pub(crate) fn without_float_constraints(facts: &[Formula], goal: &Formula) -> Option<Vec<Formula>> {
@@ -331,11 +367,16 @@ pub(crate) fn without_float_constraints(facts: &[Formula], goal: &Formula) -> Op
 
 impl VerifyState {
     pub(crate) fn declare_float(&mut self, ssa: &str, ty: &Type) {
-        self.floats.insert(ssa.to_string(), FloatValue::Symbol(ssa.to_string(), Width::of(ty)));
+        self.floats.insert(
+            ssa.to_string(),
+            FloatValue::Symbol(ssa.to_string(), Width::of(ty)),
+        );
     }
 
     pub(crate) fn assign_float(&mut self, ssa: &str, value: Option<&FloatValue>) {
-        let Some(width) = self.floats.get(ssa).and_then(FloatValue::width) else { return };
+        let Some(width) = self.floats.get(ssa).and_then(FloatValue::width) else {
+            return;
+        };
         if let Some(bound) = value.and_then(|v| v.widen_to(width)) {
             self.floats.insert(ssa.to_string(), bound);
         }
@@ -360,7 +401,12 @@ impl VerifyState {
         }
     }
 
-    pub(crate) fn float_input(&mut self, base: &str, ty: &Type, value: &FloatValue) -> Option<LinExpr> {
+    pub(crate) fn float_input(
+        &mut self,
+        base: &str,
+        ty: &Type,
+        value: &FloatValue,
+    ) -> Option<LinExpr> {
         let bound = value.widen_to(Width::of(ty)?)?;
         let name = self.fresh(base);
         self.floats.insert(name.clone(), bound);
@@ -369,7 +415,13 @@ impl VerifyState {
 }
 
 impl<'a> Verifier<'a> {
-    pub(crate) fn declare_value(&self, st: &mut VerifyState, ty: &Type, ssa: &str, value: &ExprInfo) {
+    pub(crate) fn declare_value(
+        &self,
+        st: &mut VerifyState,
+        ty: &Type,
+        ssa: &str,
+        value: &ExprInfo,
+    ) {
         self.assume_range_for_type(st, ty, ssa);
         st.assign_float(ssa, value.float_value.as_ref());
     }
@@ -391,7 +443,9 @@ impl<'a> Verifier<'a> {
         models: usize,
     ) -> Option<FloatValue> {
         match &e.kind {
-            ExprKind::Float(bits) => Some(FloatValue::Literal(Numeral::Real(f64::from_bits(*bits)))),
+            ExprKind::Float(bits) => {
+                Some(FloatValue::Literal(Numeral::Real(f64::from_bits(*bits))))
+            }
             ExprKind::Int(n) => Some(FloatValue::Literal(Numeral::Int(*n))),
             ExprKind::Var(_) | ExprKind::FieldAccess(..) => self.float_place(e, st, subst, models),
             ExprKind::UnOp(UnOp::Neg, x) => self.float_value_at(x, st, subst, models)?.negated(),
@@ -427,7 +481,9 @@ impl<'a> Verifier<'a> {
             if crate::shapes::hidden_by_truncation(subst, &key) {
                 return None;
             }
-            if let Some((_, expanded)) = self.resolve_model_path(st, st.var_types.get("ret"), &key, e.span) {
+            if let Some((_, expanded)) =
+                self.resolve_model_path(st, st.var_types.get("ret"), &key, e.span)
+            {
                 if models >= MAX_MODEL_DEPTH {
                     return None;
                 }
@@ -444,7 +500,10 @@ impl<'a> Verifier<'a> {
         }
         let ssa = st.current_ssa(&key);
         Some(st.floats.get(&ssa).cloned().unwrap_or_else(|| {
-            let width = self.resolve_ssa_key_type(st, &key).as_ref().and_then(Width::of);
+            let width = self
+                .resolve_ssa_key_type(st, &key)
+                .as_ref()
+                .and_then(Width::of);
             FloatValue::Symbol(ssa, width)
         }))
     }
@@ -457,6 +516,10 @@ impl<'a> Verifier<'a> {
         st: &VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Formula> {
-        compare(op, &self.float_value(l, st, subst)?, &self.float_value(r, st, subst)?)
+        compare(
+            op,
+            &self.float_value(l, st, subst)?,
+            &self.float_value(r, st, subst)?,
+        )
     }
 }

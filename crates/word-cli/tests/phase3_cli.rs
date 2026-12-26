@@ -52,7 +52,13 @@ struct Run {
 
 impl Run {
     fn assert(&self, code: i32) -> &Self {
-        assert_eq!(self.code, Some(code), "stdout: {}\nstderr: {}", self.out, self.err);
+        assert_eq!(
+            self.code,
+            Some(code),
+            "stdout: {}\nstderr: {}",
+            self.out,
+            self.err
+        );
         self
     }
 
@@ -110,6 +116,204 @@ fn fake_std(t: &Temp) {
 }
 
 #[test]
+fn distinguishes_weak_contracts_from_direct_input_counterexamples() {
+    let t = Temp::new("causes");
+    t.write("callee.word",
+        "fn pick() -> i64 ens ret >= 0 { ret 1; }\nfn caller() -> i64 ens ret > 0 { let value = pick(); ret value; }\n");
+    t.write(
+        "input.word",
+        "fn bad(x: i64) -> i64 ens ret >= 0 { ret x; }\n",
+    );
+    let verify = |file| wordc(&t.0, &["verify", file, "--format=agent", "--no-cache"]);
+    verify("callee.word")
+        .assert(1)
+        .has(r#""cause": "contract_counterexample""#)
+        .has(r#""value": 0"#);
+    wordc(&t.0, &["verify", "callee.word", "--no-cache"])
+        .assert(1)
+        .has("contract_counterexample");
+    verify("input.word")
+        .assert(1)
+        .has(r#""cause": "real_counterexample""#)
+        .has(r#""x": -"#);
+}
+
+#[test]
+fn table_capacity_rejects_bad_alignment_and_preserves_data_on_oversize() {
+    let t = Temp::new("table");
+    let std = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std/word-std");
+    let sdk = std.to_str().unwrap();
+    t.write(
+        "bad.word",
+        "use std_alloc::*;\nfn main() -> i64 eff { mem, raw_mem } {
+        let b: TableBuf<i64, i64> = tablebuf_new();
+        tablebuf_reset_slots(b, 15);
+        ret 0;
+    }",
+    );
+    wordc(&t.0, &["verify", "bad.word", "--std", sdk, "--no-cache"])
+        .assert(1)
+        .has("E_PRECOND_FAIL");
+    t.write(
+        "wide.word",
+        "use std_alloc::*;
+    struct Wide { a: i64, b: i64 }
+    fn main() -> i64 eff { mem, raw_mem } {
+        let b: TableBuf<i64, Wide> = tablebuf_new();
+        if tablebuf_reset_slots(b, 8) == false { ret 1; }
+        tablebuf_push(b, 1, 128, 7, Wide { a: 9, b: 12 });
+        if tablebuf_reset_slots(b, 16777216) { ret 2; }
+        if tablebuf_ctrl(b, 1) != 128 { ret 3; }
+        let got = tablebuf_get(b, 0);
+        if got.a != 9 || got.b != 12 { ret 4; }
+        ret 0;
+    }",
+    );
+    wordc(
+        &t.0,
+        &[
+            "run",
+            "wide.word",
+            "--interp",
+            "--leak-check",
+            "--std",
+            sdk,
+            "--no-cache",
+        ],
+    )
+    .assert(0)
+    .has("live_heap_blocks=0");
+}
+
+#[test]
+fn inspect_std_keeps_private_and_unreferenced_contracts() {
+    let t = Temp::new("inspect_std");
+    fake_std(&t);
+    let main = format!("{MAIN}\nfn unused(x: i64) -> i64 req x >= 0 ens ret == x {{ ret x }}\n");
+    t.write("app/main.word", &main);
+    let outside = Temp::new("inspect_explicit");
+    outside.write("app/main.word", &main);
+    let flag = format!("--std={}", t.path("std/word-std"));
+    for result in [
+        wordc(&t.0, &["inspect", "app/main.word", "--format=agent"]),
+        wordc(&outside.0, &["inspect", "app/main.word", &flag]),
+        wordc(&outside.0, &["inspect", "app", &flag]),
+    ] {
+        result
+            .assert(0)
+            .has("\"name\": \"unused\"")
+            .has("\"name\": \"main\"");
+        assert_eq!(
+            result.out.matches("\"contract_hash\"").count(),
+            2,
+            "{}",
+            result.out
+        );
+    }
+    wordc(&outside.0, &["inspect", "app/main.word", "--std=missing"])
+        .assert(2)
+        .has("has no Word.toml");
+}
+
+#[test]
+fn rejected_single_file_merge_preserves_destination() {
+    let t = Temp::new("atomic_merge");
+    let base =
+        "fn answer() -> i64 ens ret == 1 { ret 1 }\nfn main() -> i64 ens ret == 1 { ret 1 }\n";
+    t.write("base.word", base);
+    t.write("a.word", &base.replacen('1', "2", 2));
+    t.write(
+        "b.word",
+        &base.replace(
+            "fn main() -> i64 ens ret == 1 { ret 1 }",
+            "fn main() -> i64 ens ret == 1 { ret answer() }",
+        ),
+    );
+    for input in ["a.word", "b.word"] {
+        wordc(&t.0, &["verify", input, "--no-cache"]).assert(0);
+    }
+    let original = "fn main() -> i64 { ret 77 }\n";
+    t.write("out.word", original);
+    for dest in ["out.word", "new.word"] {
+        wordc(
+            &t.0,
+            &[
+                "parallel-merge",
+                "base.word",
+                "a.word",
+                "b.word",
+                "-o",
+                dest,
+                "--format=agent",
+            ],
+        )
+        .assert(1)
+        .has("merge_verify_failed")
+        .has(dest);
+        assert_eq!(fs::read_to_string(t.path("out.word")).unwrap(), original);
+        assert!(!Path::new(&t.path("new.word")).exists());
+    }
+}
+
+#[test]
+fn merge_checks_recursive_imports_against_the_prospective_output() {
+    let t = Temp::new("merge_import_identity");
+    let original = "fn prior() -> i64 { ret 42; }\n";
+    t.write("out.word", original);
+    t.write("helper.word", "import \"./out.word\";\n");
+    t.write(
+        "input.word",
+        "import \"helper.word\";\nfn main() -> i64 { ret prior(); }\n",
+    );
+    let merge = [
+        "parallel-merge",
+        "input.word",
+        "input.word",
+        "input.word",
+        "-o",
+        "out.word",
+        "--format=agent",
+    ];
+    wordc(&t.0, &merge)
+        .assert(1)
+        .has("merge_verify_failed")
+        .has("E_UNKNOWN_FN");
+    assert_eq!(fs::read_to_string(t.path("out.word")).unwrap(), original);
+    t.write(
+        "input.word",
+        "import \"helper.word\";\nfn main() -> i64 { ret 43; }\n",
+    );
+    wordc(&t.0, &merge).assert(0).has("merged_and_proven");
+    wordc(&t.0, &["verify", "out.word", "--no-cache"]).assert(0);
+}
+
+#[test]
+fn verified_single_file_uses_the_linked_c_definition() {
+    let t = Temp::new("linked_symbol");
+    fake_std(&t);
+    t.write("std/word-std/crates/std-util/src/lib.word",
+        "pub extern \"C\" fn word_probe(x: i64) -> i64 { ret x ^ 1; }\npub fn useful() -> i64 { ret 41; }\n");
+    t.write("main.word",
+        "use std_util::useful;\nextern \"C\" { fn word_probe(x: i64) -> i64 eff {ffi}; }\nfn main() -> i64 eff {ffi} { ret word_probe(useful()); }\n");
+    let build = [
+        "build",
+        "main.word",
+        "--no-cache",
+        "--target=linux-x64",
+        "--format=agent",
+        "-o",
+        "app",
+    ];
+    wordc(&t.0, &build).assert(0).has("\"hir_fallbacks\": 0");
+    assert_eq!(&fs::read(t.path("app")).unwrap()[..4], b"\x7fELF");
+    t.write("std/word-std/crates/std-util/src/lib.word",
+        "pub extern \"C\" fn word_probe(x: i64) -> bool { ret x == 1; }\npub fn useful() -> i64 { ret 41; }\n");
+    wordc(&t.0, &build)
+        .assert(2)
+        .has("does not match its export");
+}
+
+#[test]
 fn single_file_std_use_is_found_by_walk_up_and_names_the_std_root() {
     let t = Temp::new("single");
     fake_std(&t);
@@ -131,7 +335,11 @@ fn single_file_std_use_is_found_by_walk_up_and_names_the_std_root() {
         .assert(2)
         .has("E_DEP_MISSING")
         .has("--std=DIR");
-    wordc(&elsewhere.0, &["verify", "main.word", &format!("--std={}", root)]).assert(0);
+    wordc(
+        &elsewhere.0,
+        &["verify", "main.word", &format!("--std={}", root)],
+    )
+    .assert(0);
     wordc_env(&elsewhere.0, &["verify", "main.word"], Some(&root)).assert(0);
     wordc(&elsewhere.0, &["verify", "main.word", "--std=nowhere"])
         .assert(2)
@@ -142,7 +350,10 @@ fn single_file_std_use_is_found_by_walk_up_and_names_the_std_root() {
     plain.assert(0);
     assert!(!plain.out.contains("std_root"), "{}", plain.out);
 
-    t.write("app/imp.word", "import \"plain.word\"\nuse std_util::twice\n");
+    t.write(
+        "app/imp.word",
+        "import \"plain.word\"\nuse std_util::twice\n",
+    );
     wordc(&app, &["verify", "imp.word"]).assert(2).has("import");
 }
 
@@ -187,14 +398,20 @@ fn host_builds_link_executables_and_ws_run_propagates_the_exit_code() {
     let app = t.0.join("app");
 
     wordc(&app, &["run", "main.word"]).assert(42).has("42\n");
-    wordc(&app, &["build", "main.word", "--target=macos-arm64", "-o", "prog"]).assert(0);
+    wordc(
+        &app,
+        &["build", "main.word", "--target=macos-arm64", "-o", "prog"],
+    )
+    .assert(0);
     let status = Command::new(app.join("prog")).output().unwrap().status;
     assert_eq!(status.code(), Some(42));
     for args in [&["-o", "a.o"][..], &["-o", "raw", "--linker=none"][..]] {
         let mut full = vec!["build", "main.word", "--target=macos-arm64"];
         full.extend_from_slice(args);
         wordc(&app, &full).assert(0);
-        assert!(fs::read(app.join(args[1])).unwrap().starts_with(&[0xcf, 0xfa, 0xed, 0xfe]));
+        assert!(fs::read(app.join(args[1]))
+            .unwrap()
+            .starts_with(&[0xcf, 0xfa, 0xed, 0xfe]));
         assert!(Command::new(app.join(args[1])).status().is_err());
     }
 
@@ -206,15 +423,28 @@ fn host_builds_link_executables_and_ws_run_propagates_the_exit_code() {
     t.write("ws/crates/app/src/main.word", MAIN);
     let std_flag = format!("--std={}", t.path("std/word-std"));
     let ws = t.0.join("ws");
-    let run = wordc(&ws, &["ws", "run", ".", "--crate=app", &std_flag, "--", "x"]);
+    let run = wordc(
+        &ws,
+        &["ws", "run", ".", "--crate=app", &std_flag, "--", "x"],
+    );
     run.assert(42);
     assert_eq!(run.out, "42\n");
     wordc(&ws, &["ws", "run", ".", "--crate=std-util", &std_flag])
         .assert(2)
         .has("E_UNKNOWN_CRATE");
 
-    wordc(&ws, &["ws", "build", ".", "--target=macos-arm64", "--linker=system", &std_flag])
-        .assert(0);
+    wordc(
+        &ws,
+        &[
+            "ws",
+            "build",
+            ".",
+            "--target=macos-arm64",
+            "--linker=system",
+            &std_flag,
+        ],
+    )
+    .assert(0);
     let exe = ws.join("target/debug/macos-arm64/app.macos.arm64");
     assert_eq!(Command::new(exe).output().unwrap().status.code(), Some(42));
 }
@@ -223,9 +453,12 @@ fn host_builds_link_executables_and_ws_run_propagates_the_exit_code() {
 fn linker_requests_that_cannot_be_honoured_fail_closed() {
     let t = Temp::new("linker");
     t.write("m.word", "fn main() -> i64 {\n  ret 0\n}\n");
-    wordc(&t.0, &["build", "m.word", "--target=wasm32", "--linker=system"])
-        .assert(2)
-        .has("E_LINKER");
+    wordc(
+        &t.0,
+        &["build", "m.word", "--target=wasm32", "--linker=system"],
+    )
+    .assert(2)
+    .has("E_LINKER");
     wordc(&t.0, &["build", "m.word", "--linker=gold"])
         .assert(2)
         .has("E_CLI_USAGE");
@@ -236,10 +469,13 @@ fn linker_requests_that_cannot_be_honoured_fail_closed() {
         "x.word",
         "extern \"C\" {\n    fn abs(x: i32) -> i32 eff {ffi};\n}\n\nfn main() -> i64\n  eff { ffi }\n{\n  let r = abs(1)\n  ret 0\n}\n",
     );
-    wordc(&t.0, &["build", "x.word", "--target=linux-x64", "--linker=system"])
-        .assert(2)
-        .has("E_LINKER")
-        .has("--emit=obj");
+    wordc(
+        &t.0,
+        &["build", "x.word", "--target=linux-x64", "--linker=system"],
+    )
+    .assert(2)
+    .has("E_LINKER")
+    .has("--emit=obj");
 }
 
 #[test]
@@ -256,7 +492,9 @@ fn audit_reports_sealed_effects_and_raw_mem_crates() {
     let ws = t.0.join("ws");
     let root = t.path("std/word-std");
 
-    wordc(&ws, &["ws", "verify", "."]).assert(0).has("std_root: ");
+    wordc(&ws, &["ws", "verify", "."])
+        .assert(0)
+        .has("std_root: ");
     wordc(&ws, &["ws", "audit", "."])
         .assert(0)
         .has(&format!("std_root: {}", root))
@@ -293,17 +531,27 @@ fn seal_opaque_and_invariant_errors_render_in_both_formats() {
     );
     expect_code(&t, &["ws", "verify", "."], 2, "E_SEAL_UNTRUSTED");
 
-    t.write("Word.toml", &format!("{}trusted_seals = [\"raw\"]\n", workspace));
+    t.write(
+        "Word.toml",
+        &format!("{}trusted_seals = [\"raw\"]\n", workspace),
+    );
     wordc(&t.0, &["ws", "verify", "."]).assert(0);
     t.write(
         "crates/raw/src/lib.word",
         "pub fn peek(p: i64) -> i64\n  req p >= 0\n  eff { raw_mem }\n{\n  ret mem.take::<i64>(p, 0)\n}\n",
     );
-    wordc(&t.0, &["ws", "verify", "."]).assert(1).has("E_SEAL_PURE");
+    wordc(&t.0, &["ws", "verify", "."])
+        .assert(1)
+        .has("E_SEAL_PURE");
 
     let t = Temp::new("opaque");
     t.write("Word.toml", workspace);
-    t.crate_files("", "owner", lib, "pub opaque struct C {\n  n: i64,\n}\ninv n >= 0\n");
+    t.crate_files(
+        "",
+        "owner",
+        lib,
+        "pub opaque struct C {\n  n: i64,\n}\ninv n >= 0\n",
+    );
     t.crate_files(
         "",
         "user",
@@ -317,7 +565,12 @@ fn seal_opaque_and_invariant_errors_render_in_both_formats() {
         "m.word",
         "fn w(own s: Slice<u8>) -> i64 {\n  ret 0\n}\n\nfn main() -> i64\n  eff { thread, mem }\n{\n  let t = thread.spawn(w, \"abc\")\n  ret thread.join(t)\n}\n",
     );
-    expect_code(&t, &["verify", "m.word", "--no-cache"], 1, "E_THREAD_BORROW");
+    expect_code(
+        &t,
+        &["verify", "m.word", "--no-cache"],
+        1,
+        "E_THREAD_BORROW",
+    );
 
     let t = Temp::new("inv");
     t.write(
@@ -342,7 +595,16 @@ fn proofs_and_sources_are_isolated_per_target() {
     t.write("crates/multi/src/mac.word", &pick(2));
 
     let verify = |target: &str| {
-        wordc(&t.0, &["ws", "verify", ".", &format!("--target={}", target), "--format=agent"])
+        wordc(
+            &t.0,
+            &[
+                "ws",
+                "verify",
+                ".",
+                &format!("--target={}", target),
+                "--format=agent",
+            ],
+        )
     };
     verify("linux-x64").assert(0);
     verify("linux-x64").assert(0).has("\"cache_hits\": 2");
@@ -359,23 +621,44 @@ const PURE_MAIN: &str = "fn main() -> i64 {\n  ret 0\n}\n";
 
 fn assert_trust(t: &Temp, source: &str, names: &[&str]) {
     t.write("t.word", source);
-    let list = names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+    let list = names
+        .iter()
+        .map(|n| format!("\"{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     let verdict = if names.is_empty() {
         "PROVEN OK".to_string()
     } else {
         format!("PROVEN (with trusted assumptions: {})", names.join(", "))
     };
-    let build_verdict = if names.is_empty() { "PROVEN".to_string() } else { verdict.clone() };
+    let build_verdict = if names.is_empty() {
+        "PROVEN".to_string()
+    } else {
+        verdict.clone()
+    };
     let verify = ["verify", "t.word", "--no-cache"];
     let build = ["build", "t.word", "--emit=obj", "-o", "t.o", "--no-cache"];
     for (args, status, banner) in [
         (&verify[..], "proven", format!("{verdict} | fns=")),
-        (&build[..], "built", format!("| {build_verdict} | bounds_eliminated=")),
+        (
+            &build[..],
+            "built",
+            format!("| {build_verdict} | bounds_eliminated="),
+        ),
     ] {
         let human = wordc(&t.0, args);
         human.assert(0).has(&banner);
-        assert!(!human.out.contains("tests needed") && !human.out.contains("0 tests"), "{}", human.out);
-        assert_eq!(human.out.contains("PROVEN OK"), banner.contains("PROVEN OK"), "{}", human.out);
+        assert!(
+            !human.out.contains("tests needed") && !human.out.contains("0 tests"),
+            "{}",
+            human.out
+        );
+        assert_eq!(
+            human.out.contains("PROVEN OK"),
+            banner.contains("PROVEN OK"),
+            "{}",
+            human.out
+        );
         let mut agent = args.to_vec();
         agent.push("--format=agent");
         wordc(&t.0, &agent)
@@ -405,7 +688,9 @@ fn proof_banners_name_exactly_what_the_proof_trusts() {
     assert_trust(&t, &modular, &[]);
     let generic = format!("struct Unused<T> {{\n  v: T\n}}\n\n{PURE_MAIN}");
     assert_trust(&t, &generic, &["unverified_generic"]);
-    wordc(&t.0, &["verify", "t.word", "--no-cache"]).assert(0).has("warning[W_UNVERIFIED_GENERIC]");
+    wordc(&t.0, &["verify", "t.word", "--no-cache"])
+        .assert(0)
+        .has("warning[W_UNVERIFIED_GENERIC]");
     wordc(&t.0, &["verify", "t.word", "--format=agent", "--no-cache"])
         .assert(0)
         .has("\"code\": \"W_UNVERIFIED_GENERIC\"");
@@ -427,7 +712,10 @@ fn std_linked_code_counts_towards_single_file_trust_assumptions() {
 }
 
 fn trust_workspace(t: &Temp, dir: &str, source: &str, effects: &str) {
-    t.write(&format!("{dir}/Word.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
+    t.write(
+        &format!("{dir}/Word.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    );
     t.write(
         &format!("{dir}/crates/app/Word.toml"),
         &format!("[package]\nname = \"app\"\nkind = \"bin\"\ntargets = [\"linux-x64\"]\nallowed_effects = [{effects}]\n"),
@@ -445,7 +733,13 @@ fn workspace_verify_build_and_merge_report_trust_assumptions() {
     trust_workspace(&t, "raw", &raw, "\"mem\", \"raw_mem\"");
 
     for (dir, list, verified, built, merged) in [
-        ("pure", "", "WS PROVEN OK [linux-x64]", "(PROVEN):", "WS PARALLEL MERGE PROVEN ("),
+        (
+            "pure",
+            "",
+            "WS PROVEN OK [linux-x64]",
+            "(PROVEN):",
+            "WS PARALLEL MERGE PROVEN (",
+        ),
         (
             "raw",
             "\"raw_mem\"",
@@ -467,7 +761,12 @@ fn workspace_verify_build_and_merge_report_trust_assumptions() {
             let human = wordc(&t.0, args);
             human.assert(0).has(banner);
             assert!(!human.out.contains("tests needed"), "{}", human.out);
-            assert_eq!(human.out.contains("PROVEN OK"), banner.contains("PROVEN OK"), "{}", human.out);
+            assert_eq!(
+                human.out.contains("PROVEN OK"),
+                banner.contains("PROVEN OK"),
+                "{}",
+                human.out
+            );
             let mut agent = args.to_vec();
             agent.push("--format=agent");
             wordc(&t.0, &agent)
@@ -482,7 +781,14 @@ fn workspace_verify_build_and_merge_report_trust_assumptions() {
 fn single_file_merge_reports_trust_only_when_it_proves_the_result() {
     let t = Temp::new("trust_merge");
     t.write("m.word", &format!("{ROUNDTRIP}\n{PURE_MAIN}"));
-    let merge = ["parallel-merge", "m.word", "m.word", "m.word", "-o", "out.word"];
+    let merge = [
+        "parallel-merge",
+        "m.word",
+        "m.word",
+        "m.word",
+        "-o",
+        "out.word",
+    ];
 
     wordc(&t.0, &merge)
         .assert(0)
@@ -491,7 +797,16 @@ fn single_file_merge_reports_trust_only_when_it_proves_the_result() {
         .assert(0)
         .has("\"status\": \"merged_and_proven\"")
         .has("\"trust_assumptions\": [\"raw_mem\"]}");
-    let check = wordc(&t.0, &["parallel-check", "m.word", "m.word", "m.word", "--format=agent"]);
+    let check = wordc(
+        &t.0,
+        &[
+            "parallel-check",
+            "m.word",
+            "m.word",
+            "m.word",
+            "--format=agent",
+        ],
+    );
     check.assert(0);
     assert!(!check.out.contains("trust_assumptions"), "{}", check.out);
 }

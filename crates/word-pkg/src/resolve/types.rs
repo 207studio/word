@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use word_ast::ast::{Type, Span, TypeBound, is_builtin_os_resource, is_builtin_os_result_enum};
+use word_ast::ast::{is_builtin_os_resource, is_builtin_os_result_enum, Span, Type, TypeBound};
 use word_ast::sourcemap::SourceMap;
 
-use crate::graph::{CrateSpec, WorkspaceGraph};
-use crate::{PkgError, PkgErrorCode};
-use super::symbols::{RawSymKind, RawCatalog, FileScope, LocalCrateSymbols, ResolvedExports, mangle};
 use super::errors::span_error;
 use super::pub_vis::check_type_visibility_for_pub;
+use super::symbols::{
+    mangle, FileScope, LocalCrateSymbols, RawCatalog, RawSymKind, ResolvedExports,
+};
+use crate::graph::{CrateSpec, WorkspaceGraph};
+use crate::{PkgError, PkgErrorCode};
 
 pub(super) struct ResolveCtx<'a> {
     pub(super) spec: &'a CrateSpec,
@@ -149,7 +151,10 @@ impl<'a> ResolveCtx<'a> {
                     if state != "Open" {
                         return Err(span_error(
                             PkgErrorCode::UnresolvedSymbol,
-                            format!("unknown state '{}' for built-in OS handle '{}'", state, name),
+                            format!(
+                                "unknown state '{}' for built-in OS handle '{}'",
+                                state, name
+                            ),
                             &self.spec.name,
                             span,
                             self.source_map,
@@ -378,7 +383,10 @@ impl<'a> ResolveCtx<'a> {
 
         // Check if it's a private type in a wildcard-imported dep for a helpful E_VISIBILITY_DENIED.
         if let Some(dep_crate) = self.find_private_in_wildcards(raw_name, |cat| {
-            cat.structs.get(raw_name).copied().or_else(|| cat.enums.get(raw_name).copied())
+            cat.structs
+                .get(raw_name)
+                .copied()
+                .or_else(|| cat.enums.get(raw_name).copied())
         }) {
             return Err(self.vis_denied(&dep_crate, raw_name, span));
         }
@@ -454,7 +462,11 @@ impl<'a> ResolveCtx<'a> {
         }
     }
 
-    pub(super) fn resolve_iface_name(&self, raw_name: &str, span: Span) -> Result<String, PkgError> {
+    pub(super) fn resolve_iface_name(
+        &self,
+        raw_name: &str,
+        span: Span,
+    ) -> Result<String, PkgError> {
         if let Some((crate_part, sym)) = raw_name.split_once("::") {
             let target_crate = self.resolve_target_crate(crate_part, span)?;
             if target_crate == self.spec.name {
@@ -510,9 +522,9 @@ impl<'a> ResolveCtx<'a> {
                 return Ok(self.exports[dep_crate].pub_ifaces[orig_sym].clone());
             }
         }
-        if let Some(dep_crate) = self.find_private_in_wildcards(raw_name, |cat| {
-            cat.ifaces.get(raw_name).copied()
-        }) {
+        if let Some(dep_crate) =
+            self.find_private_in_wildcards(raw_name, |cat| cat.ifaces.get(raw_name).copied())
+        {
             return Err(self.vis_denied(&dep_crate, raw_name, span));
         }
         if let Some((owner_crate, orig_name, is_pub, RawSymKind::Iface)) =
@@ -664,9 +676,9 @@ impl<'a> ResolveCtx<'a> {
                 return Ok((mangled.clone(), states.clone()));
             }
         }
-        if let Some(dep_crate) = self.find_private_in_wildcards(raw_name, |cat| {
-            cat.resources.get(raw_name).copied()
-        }) {
+        if let Some(dep_crate) =
+            self.find_private_in_wildcards(raw_name, |cat| cat.resources.get(raw_name).copied())
+        {
             return Err(self.vis_denied(&dep_crate, raw_name, span));
         }
 
@@ -704,7 +716,11 @@ impl<'a> ResolveCtx<'a> {
         ))
     }
 
-    pub(super) fn resolve_const_name(&self, raw_name: &str, span: Span) -> Result<String, PkgError> {
+    pub(super) fn resolve_const_name(
+        &self,
+        raw_name: &str,
+        span: Span,
+    ) -> Result<String, PkgError> {
         if let Some((crate_part, sym)) = raw_name.split_once("::") {
             let target_crate = self.resolve_target_crate(crate_part, span)?;
             if target_crate == self.spec.name {
@@ -760,9 +776,9 @@ impl<'a> ResolveCtx<'a> {
                 return Ok(self.exports[dep_crate].pub_consts[orig_sym].clone());
             }
         }
-        if let Some(dep_crate) = self.find_private_in_wildcards(raw_name, |cat| {
-            cat.consts.get(raw_name).copied()
-        }) {
+        if let Some(dep_crate) =
+            self.find_private_in_wildcards(raw_name, |cat| cat.consts.get(raw_name).copied())
+        {
             return Err(self.vis_denied(&dep_crate, raw_name, span));
         }
 

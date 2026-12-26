@@ -1,9 +1,9 @@
 use word_ast::ast::Program;
-use word_parse::lexer::tokenize;
-use word_parse::parser::Parser;
 use word_ir::{format_module, verify_module};
 use word_ir_interp::{interpret_entry, InterpVal};
 use word_ir_lower::{compile_to_ir, lower_program, LowerOptions};
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))
@@ -55,8 +55,10 @@ fn value_match_arm_without_a_value_is_rejected() {
     }
     assert_eq!(run(&arm("match x { 1 => 5, _ => 6 }")), 5);
     assert_eq!(
-        run("enum P { A, B } fn main() -> i64 { let c: bool = true; let p: P = P::A; \
-             let r: i64 = match p { P::A => { if c { 5 } else { 6 } }, P::B => 0 }; ret r; }"),
+        run(
+            "enum P { A, B } fn main() -> i64 { let c: bool = true; let p: P = P::A; \
+             let r: i64 = match p { P::A => { if c { 5 } else { 6 } }, P::B => 0 }; ret r; }"
+        ),
         5
     );
 }

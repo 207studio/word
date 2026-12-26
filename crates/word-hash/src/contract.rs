@@ -2,12 +2,12 @@ use std::collections::HashMap;
 
 use word_ast::ast::{DropDecl, ExternFnDecl, FnDecl, Param, TypeBound};
 
-use crate::DOMAIN_ABI_V2;
 use crate::canon::{hash_effects, hash_opt_str, hash_ownership, hash_strs, hash_type, hash_types};
 use crate::expr::hash_expr;
 use crate::hasher::DomainHasher;
 use crate::refs::SymbolRefs;
 use crate::stmt::hash_stmt;
+use crate::DOMAIN_ABI_V2;
 
 /// Computes the domain-separated SHA-256 contract-only Merkle hash of a function
 /// (visibility + crate + signature + req + ens + eff; excludes implementation body).

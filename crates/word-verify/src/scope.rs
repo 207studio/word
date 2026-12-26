@@ -57,14 +57,25 @@ impl Scopes<'_> {
 
     fn stmt(&mut self, s: &Stmt) {
         match &s.kind {
-            StmtKind::Let { name, value, refinement, .. } => {
+            StmtKind::Let {
+                name,
+                value,
+                refinement,
+                ..
+            } => {
                 self.expr(value);
                 self.bound.push(name.clone());
                 if let Some(r) = refinement {
                     self.contract(r, &["v"]);
                 }
             }
-            StmtKind::LetMatch { name, scrutinee, arms, refinement, .. } => {
+            StmtKind::LetMatch {
+                name,
+                scrutinee,
+                arms,
+                refinement,
+                ..
+            } => {
                 self.expr(scrutinee);
                 self.arms(arms);
                 self.bound.push(name.clone());
@@ -84,19 +95,35 @@ impl Scopes<'_> {
                 self.expr(value);
                 self.name(target, s.span);
             }
-            StmtKind::IndexAssign { array, index, value } => {
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
                 self.expr(index);
                 self.expr(value);
                 self.name(array, s.span);
             }
-            StmtKind::If { cond, then_body, else_body } => {
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 self.expr(cond);
                 self.block(then_body);
                 self.block(else_body);
             }
-            StmtKind::While { cond, invariants, decreases, body } => {
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => {
                 self.expr(cond);
-                invariants.iter().chain(decreases.iter()).for_each(|e| self.expr(e));
+                invariants
+                    .iter()
+                    .chain(decreases.iter())
+                    .for_each(|e| self.expr(e));
                 self.block(body);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => self.expr(e),
@@ -108,7 +135,12 @@ impl Scopes<'_> {
 
 impl<'a> Verifier<'a> {
     pub(crate) fn report_undefined_names(&mut self, f: &FnDecl) {
-        let constants: BTreeSet<&str> = self.program.consts.iter().map(|c| c.name.as_str()).collect();
+        let constants: BTreeSet<&str> = self
+            .program
+            .consts
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
         let mut scopes = Scopes {
             constants: &constants,
             bound: f.params.iter().map(|p| p.name.clone()).collect(),

@@ -1,13 +1,13 @@
 use std::collections::BTreeSet;
 
-use word_ast::ast::{Expr, ExprKind, TypeAlias, ConstDecl, ResourceDecl, StructDecl, EnumDecl};
+use word_ast::ast::{ConstDecl, EnumDecl, Expr, ExprKind, ResourceDecl, StructDecl, TypeAlias};
 
-use crate::graph::CrateSpec;
-use crate::PkgError;
-use super::symbols::{ResolvedExports, mangle};
 use super::aliases::AliasMap;
 use super::consts::ConstValues;
 use super::pipeline::CrateScope;
+use super::symbols::{mangle, ResolvedExports};
+use crate::graph::CrateSpec;
+use crate::PkgError;
 
 pub(super) fn resolve_const_values(
     scope: &CrateScope<'_>,
@@ -47,9 +47,15 @@ pub(super) fn finish_consts(
             };
         }
         if c.is_pub {
-            scope.pub_item(&orig_name, "const").check_type(&c.ty, c.span)?;
+            scope
+                .pub_item(&orig_name, "const")
+                .check_type(&c.ty, c.span)?;
             let empty_locals = BTreeSet::new();
-            scope.pub_item(&orig_name, "const").check_expr(&c.value, &empty_locals, c.value.span)?;
+            scope.pub_item(&orig_name, "const").check_expr(
+                &c.value,
+                &empty_locals,
+                c.value.span,
+            )?;
         }
         c.name = mangled.clone();
         if c.is_pub {
@@ -105,8 +111,7 @@ pub(super) fn resolve_enums(
                 }
             }
         }
-        let variants: BTreeSet<String> =
-            e.variants.iter().map(|v| v.name.clone()).collect();
+        let variants: BTreeSet<String> = e.variants.iter().map(|v| v.name.clone()).collect();
         e.name = mangled.clone();
         if e.is_pub {
             exports.pub_enums.insert(orig_name, (mangled, variants));
@@ -131,33 +136,42 @@ pub(super) fn resolve_structs(
         for (_, fty) in &mut s.fields {
             ctx.resolve_type(fty, s.span)?;
             if s.is_pub {
-                scope.pub_item(&orig_name, "struct").check_type(fty, s.span)?;
+                scope
+                    .pub_item(&orig_name, "struct")
+                    .check_type(fty, s.span)?;
             }
         }
-        let mut field_locals: BTreeSet<String> =
-            s.fields.iter().map(|(n, _)| n.clone()).collect();
+        let mut field_locals: BTreeSet<String> = s.fields.iter().map(|(n, _)| n.clone()).collect();
         for m in &mut s.models {
             ctx.resolve_type(&mut m.ty, m.span)?;
             if s.is_pub {
-                scope.pub_item(&orig_name, "struct").check_type(&m.ty, m.span)?;
+                scope
+                    .pub_item(&orig_name, "struct")
+                    .check_type(&m.ty, m.span)?;
             }
             ctx.resolve_expr(&mut m.expr, &field_locals)?;
             if s.is_pub {
-                scope.pub_item(&orig_name, "struct").check_expr(&m.expr, &field_locals, m.span)?;
+                scope
+                    .pub_item(&orig_name, "struct")
+                    .check_expr(&m.expr, &field_locals, m.span)?;
             }
             field_locals.insert(m.name.clone());
         }
         for inv in &mut s.invariants {
             ctx.resolve_expr(inv, &field_locals)?;
             if s.is_pub {
-                scope.pub_item(&orig_name, "struct").check_expr(inv, &field_locals, inv.span)?;
+                scope
+                    .pub_item(&orig_name, "struct")
+                    .check_expr(inv, &field_locals, inv.span)?;
             }
         }
         let empty_locals = BTreeSet::new();
         for expr in s.defaults.iter_mut().flatten() {
             ctx.resolve_expr(expr, &empty_locals)?;
             if s.is_pub {
-                scope.pub_item(&orig_name, "struct").check_expr(expr, &empty_locals, expr.span)?;
+                scope
+                    .pub_item(&orig_name, "struct")
+                    .check_expr(expr, &empty_locals, expr.span)?;
             }
         }
         s.name = mangled.clone();
@@ -184,14 +198,18 @@ pub(super) fn resolve_type_aliases(
         let ctx = scope.ctx(file_idx, &[]);
         ctx.resolve_type(&mut ta.base, ta.span)?;
         if ta.is_pub {
-            scope.pub_item(&orig_name, "type alias").check_type(&ta.base, ta.span)?;
+            scope
+                .pub_item(&orig_name, "type alias")
+                .check_type(&ta.base, ta.span)?;
         }
         if let Some(ref mut r) = ta.refinement {
             let mut locals = BTreeSet::new();
             locals.insert("v".to_string());
             ctx.resolve_refinement_expr(r, &locals)?;
             if ta.is_pub {
-                scope.pub_item(&orig_name, "type alias").check_expr(r, &locals, r.span)?;
+                scope
+                    .pub_item(&orig_name, "type alias")
+                    .check_expr(r, &locals, r.span)?;
             }
         }
         ta.name = mangled;

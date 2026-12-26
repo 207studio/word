@@ -86,12 +86,17 @@ impl TypeTables {
             }
         }
         for e in &program.enums {
-            let ps: Vec<Type> = e.variants.iter().filter_map(|v| v.payload.clone()).collect();
+            let ps: Vec<Type> = e
+                .variants
+                .iter()
+                .filter_map(|v| v.payload.clone())
+                .collect();
             for key in names(&e.crate_name, &e.name) {
                 t.enum_payloads.insert(key.clone(), ps.clone());
                 t.enum_params.insert(key.clone(), e.type_params.clone());
                 for v in &e.variants {
-                    t.variants.insert((key.clone(), v.name.clone()), v.payload.clone());
+                    t.variants
+                        .insert((key.clone(), v.name.clone()), v.payload.clone());
                 }
             }
         }
@@ -104,7 +109,13 @@ impl TypeTables {
         let members = self
             .struct_fields
             .iter()
-            .map(|(n, fs)| (true, n.as_str(), fs.iter().map(|f| &f.1).collect::<Vec<_>>()))
+            .map(|(n, fs)| {
+                (
+                    true,
+                    n.as_str(),
+                    fs.iter().map(|f| &f.1).collect::<Vec<_>>(),
+                )
+            })
             .chain(
                 self.enum_payloads
                     .iter()
@@ -194,7 +205,8 @@ impl TypeTables {
         if depth > MAX_DROP_DEPTH {
             return true;
         }
-        let member = |t: &Type| self.drop_info.needs_drop(t) && self.may_free(t, crate_name, depth + 1);
+        let member =
+            |t: &Type| self.drop_info.needs_drop(t) && self.may_free(t, crate_name, depth + 1);
         match ty {
             Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
                 let key = (crate_name.to_string(), n.clone(), depth);
@@ -300,7 +312,9 @@ impl TypeTables {
                 }
                 let sub = match fty {
                     Type::Struct(sub) => Some(sub),
-                    Type::Generic { name, .. } if self.struct_fields.contains_key(name) => Some(name),
+                    Type::Generic { name, .. } if self.struct_fields.contains_key(name) => {
+                        Some(name)
+                    }
                     _ => None,
                 };
                 let is_leaf = sub.is_none()

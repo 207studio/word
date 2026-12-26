@@ -1,10 +1,10 @@
 use crate::intrinsics::CallArgs;
 use crate::smt_bridge::Obligation;
+use crate::state::{ExprInfo, VerifyState};
+use crate::Verifier;
 use std::collections::BTreeSet;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
-use crate::state::{ExprInfo, VerifyState};
-use crate::Verifier;
 
 impl<'a> Verifier<'a> {
     pub(crate) fn verify_slice_intrinsic(
@@ -22,7 +22,9 @@ impl<'a> Verifier<'a> {
             "slice.from_array" => self.slice_from_array(f, call, span, st),
             "slice.sub" | "slice.subslice" => self.slice_sub(f, call, span, st),
             "slice.load_u8" | "slice.load_i64" | "slice.get" => self.slice_load(f, call, span, st),
-            "slice.store_u8" | "slice.store_i64" | "slice.set" => self.slice_store(f, call, span, st),
+            "slice.store_u8" | "slice.store_i64" | "slice.set" => {
+                self.slice_store(f, call, span, st)
+            }
             _ => {
                 self.emit_fn_diag(
                     f,
@@ -37,8 +39,18 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn slice_len_op(&mut self, f: &FnDecl, call: CallArgs<'_>, span: &Span, st: &mut VerifyState) -> ExprInfo {
-        let CallArgs { args, infos: arg_infos, .. } = call;
+    fn slice_len_op(
+        &mut self,
+        f: &FnDecl,
+        call: CallArgs<'_>,
+        span: &Span,
+        st: &mut VerifyState,
+    ) -> ExprInfo {
+        let CallArgs {
+            args,
+            infos: arg_infos,
+            ..
+        } = call;
         if args.len() != 1 {
             self.emit_fn_diag(
                 f,
@@ -59,7 +71,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_TYPE_MISMATCH",
                 &args[0].span,
-                format!("`slice.len` requires a `Slice<T>` argument, got `{}`", args[0].to_source()),
+                format!(
+                    "`slice.len` requires a `Slice<T>` argument, got `{}`",
+                    args[0].to_source()
+                ),
                 None,
                 "pass a `Slice<T>` value to `slice.len`".to_string(),
             );
@@ -76,7 +91,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_ARITY_MISMATCH",
                 span,
-                format!("`slice.from_str` expects 1 string literal arg, got {}", args.len()),
+                format!(
+                    "`slice.from_str` expects 1 string literal arg, got {}",
+                    args.len()
+                ),
                 None,
                 "call `slice.from_str(\"...\")`".to_string(),
             );
@@ -103,8 +121,19 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn slice_from_buf(&mut self, f: &FnDecl, call: CallArgs<'_>, span: &Span, st: &mut VerifyState) -> ExprInfo {
-        let CallArgs { callee, args, lins: arg_lins, .. } = call;
+    fn slice_from_buf(
+        &mut self,
+        f: &FnDecl,
+        call: CallArgs<'_>,
+        span: &Span,
+        st: &mut VerifyState,
+    ) -> ExprInfo {
+        let CallArgs {
+            callee,
+            args,
+            lins: arg_lins,
+            ..
+        } = call;
         // ONLY needs `eff { mem }`, NOT `raw_mem`!
         self.require_effect(f, "mem", callee, span);
         if args.len() != 3 {
@@ -112,7 +141,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_ARITY_MISMATCH",
                 span,
-                format!("`slice.from_buf` expects 3 args (buf, off, len), got {}", args.len()),
+                format!(
+                    "`slice.from_buf` expects 3 args (buf, off, len), got {}",
+                    args.len()
+                ),
                 None,
                 "call `slice.from_buf(buf, off, len)`".to_string(),
             );
@@ -133,10 +165,16 @@ impl<'a> Verifier<'a> {
                         bname
                     ),
                     Some(format!("`{}` live before slice.from_buf", bname)),
-                    format!("create slice from `{}` before calling `mem.free({}, ...)`", bname, bname),
+                    format!(
+                        "create slice from `{}` before calling `mem.free({}, ...)`",
+                        bname, bname
+                    ),
                 );
             }
-            st.buf_caps.get(bname).cloned().filter(|_| !self.untracked.contains(span))
+            st.buf_caps
+                .get(bname)
+                .cloned()
+                .filter(|_| !self.untracked.contains(span))
         } else {
             None
         };
@@ -154,10 +192,24 @@ impl<'a> Verifier<'a> {
                         &goal,
                         Obligation {
                             code: "E_SLICE_BOUNDS",
-                            msg: &format!("`slice.from_buf({}, {}, {})` exceeds tracked buffer capacity", args[0].to_source(), args[1].to_source(), args[2].to_source()),
-                            violated: Some(format!("0 <= {1} && 0 <= {2} && {1} + {2} <= cap({0})", args[0].to_source(), args[1].to_source(), args[2].to_source())),
+                            msg: &format!(
+                                "`slice.from_buf({}, {}, {})` exceeds tracked buffer capacity",
+                                args[0].to_source(),
+                                args[1].to_source(),
+                                args[2].to_source()
+                            ),
+                            violated: Some(format!(
+                                "0 <= {1} && 0 <= {2} && {1} + {2} <= cap({0})",
+                                args[0].to_source(),
+                                args[1].to_source(),
+                                args[2].to_source()
+                            )),
                             span,
-                            hint: &format!("prove `0 <= {0} && 0 <= {1} && {0} + {1} <= cap` via `req`/`if`", args[1].to_source(), args[2].to_source()),
+                            hint: &format!(
+                                "prove `0 <= {0} && 0 <= {1} && {0} + {1} <= cap` via `req`/`if`",
+                                args[1].to_source(),
+                                args[2].to_source()
+                            ),
                         },
                     ) {
                         st.eliminated_bounds_checks += 1;
@@ -208,15 +260,29 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn slice_from_array(&mut self, f: &FnDecl, call: CallArgs<'_>, span: &Span, st: &mut VerifyState) -> ExprInfo {
-        let CallArgs { args, infos: arg_infos, lins: arg_lins, .. } = call;
+    fn slice_from_array(
+        &mut self,
+        f: &FnDecl,
+        call: CallArgs<'_>,
+        span: &Span,
+        st: &mut VerifyState,
+    ) -> ExprInfo {
+        let CallArgs {
+            args,
+            infos: arg_infos,
+            lins: arg_lins,
+            ..
+        } = call;
         // PURE — needs NO effects!
         if args.len() != 3 {
             self.emit_fn_diag(
                 f,
                 "E_ARITY_MISMATCH",
                 span,
-                format!("`slice.from_array` expects 3 args (arr, off, len), got {}", args.len()),
+                format!(
+                    "`slice.from_array` expects 3 args (arr, off, len), got {}",
+                    args.len()
+                ),
                 None,
                 "call `slice.from_array(arr, off, len)`".to_string(),
             );
@@ -229,7 +295,10 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_TYPE_MISMATCH",
                     &args[0].span,
-                    format!("`slice.from_array` first argument `{}` must be a fixed array `[T; N]`", args[0].to_source()),
+                    format!(
+                        "`slice.from_array` first argument `{}` must be a fixed array `[T; N]`",
+                        args[0].to_source()
+                    ),
                     None,
                     "pass a `[T; N]` array variable to `slice.from_array`".to_string(),
                 );
@@ -249,10 +318,26 @@ impl<'a> Verifier<'a> {
                     &goal,
                     Obligation {
                         code: "E_SLICE_BOUNDS",
-                        msg: &format!("`slice.from_array({}, {}, {})` out of array bounds (len = {})", args[0].to_source(), args[1].to_source(), args[2].to_source(), arr_n),
-                        violated: Some(format!("0 <= {0} && 0 <= {1} && {0} + {1} <= {2}", args[1].to_source(), args[2].to_source(), arr_n)),
+                        msg: &format!(
+                            "`slice.from_array({}, {}, {})` out of array bounds (len = {})",
+                            args[0].to_source(),
+                            args[1].to_source(),
+                            args[2].to_source(),
+                            arr_n
+                        ),
+                        violated: Some(format!(
+                            "0 <= {0} && 0 <= {1} && {0} + {1} <= {2}",
+                            args[1].to_source(),
+                            args[2].to_source(),
+                            arr_n
+                        )),
                         span,
-                        hint: &format!("prove `0 <= {0} && 0 <= {1} && {0} + {1} <= {2}` via `req`/`if`", args[1].to_source(), args[2].to_source(), arr_n),
+                        hint: &format!(
+                            "prove `0 <= {0} && 0 <= {1} && {0} + {1} <= {2}` via `req`/`if`",
+                            args[1].to_source(),
+                            args[2].to_source(),
+                            arr_n
+                        ),
                     },
                 ) {
                     st.eliminated_bounds_checks += 1;
@@ -294,15 +379,30 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn slice_sub(&mut self, f: &FnDecl, call: CallArgs<'_>, span: &Span, st: &mut VerifyState) -> ExprInfo {
-        let CallArgs { callee, args, infos: arg_infos, lins: arg_lins } = call;
+    fn slice_sub(
+        &mut self,
+        f: &FnDecl,
+        call: CallArgs<'_>,
+        span: &Span,
+        st: &mut VerifyState,
+    ) -> ExprInfo {
+        let CallArgs {
+            callee,
+            args,
+            infos: arg_infos,
+            lins: arg_lins,
+        } = call;
         // PURE / zero-copy!
         if args.len() != 3 {
             self.emit_fn_diag(
                 f,
                 "E_ARITY_MISMATCH",
                 span,
-                format!("`{}` expects 3 args (s, lo, hi), got {}", callee, args.len()),
+                format!(
+                    "`{}` expects 3 args (s, lo, hi), got {}",
+                    callee,
+                    args.len()
+                ),
                 None,
                 format!("call `{}(s, lo, hi)`", callee),
             );
@@ -319,7 +419,10 @@ impl<'a> Verifier<'a> {
                     callee
                 ),
                 Some(format!("backing buffer of `{}` live", args[0].to_source())),
-                format!("do not subslice `{}` after freeing its backing buffer", args[0].to_source()),
+                format!(
+                    "do not subslice `{}` after freeing its backing buffer",
+                    args[0].to_source()
+                ),
             );
         }
         let elem_ty = match &arg_infos[0].ty {
@@ -329,7 +432,11 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_TYPE_MISMATCH",
                     &args[0].span,
-                    format!("`{}` first argument `{}` must be a `Slice<T>`", callee, args[0].to_source()),
+                    format!(
+                        "`{}` first argument `{}` must be a `Slice<T>`",
+                        callee,
+                        args[0].to_source()
+                    ),
                     None,
                     "pass a `Slice<T>` value to `slice.sub`".to_string(),
                 );
@@ -337,7 +444,9 @@ impl<'a> Verifier<'a> {
             }
         };
         let mut res_len = None;
-        if let (Some(ref slen), Some(ref lo), Some(ref hi)) = (&arg_infos[0].slice_len, &arg_lins[1], &arg_lins[2]) {
+        if let (Some(ref slen), Some(ref lo), Some(ref hi)) =
+            (&arg_infos[0].slice_len, &arg_lins[1], &arg_lins[2])
+        {
             let goal = Formula::And(vec![
                 Formula::ge(lo.clone(), LinExpr::constant(0)),
                 Formula::le(lo.clone(), hi.clone()),
@@ -364,8 +473,14 @@ impl<'a> Verifier<'a> {
                 "E_SLICE_BOUNDS",
                 span,
                 format!("`{}` requires linear `lo` and `hi` bounds", callee),
-                Some(format!("0 <= lo && lo <= hi && hi <= {}.len", args[0].to_source())),
-                format!("guard `0 <= lo && lo <= hi && hi <= {}.len`", args[0].to_source()),
+                Some(format!(
+                    "0 <= lo && lo <= hi && hi <= {}.len",
+                    args[0].to_source()
+                )),
+                format!(
+                    "guard `0 <= lo && lo <= hi && hi <= {}.len`",
+                    args[0].to_source()
+                ),
             );
         }
         let final_len = res_len.unwrap_or_else(|| {
@@ -385,8 +500,19 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn slice_load(&mut self, f: &FnDecl, call: CallArgs<'_>, span: &Span, st: &mut VerifyState) -> ExprInfo {
-        let CallArgs { callee, args, infos: arg_infos, lins: arg_lins } = call;
+    fn slice_load(
+        &mut self,
+        f: &FnDecl,
+        call: CallArgs<'_>,
+        span: &Span,
+        st: &mut VerifyState,
+    ) -> ExprInfo {
+        let CallArgs {
+            callee,
+            args,
+            infos: arg_infos,
+            lins: arg_lins,
+        } = call;
         // PURE — ZERO raw_mem!
         if args.len() != 2 {
             self.emit_fn_diag(
@@ -410,7 +536,10 @@ impl<'a> Verifier<'a> {
                     callee
                 ),
                 Some(format!("backing buffer of `{}` live", args[0].to_source())),
-                format!("read from `{}` before calling `mem.free` on its backing buffer", args[0].to_source()),
+                format!(
+                    "read from `{}` before calling `mem.free` on its backing buffer",
+                    args[0].to_source()
+                ),
             );
         }
         let elem_ty = match &arg_infos[0].ty {
@@ -420,7 +549,11 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_TYPE_MISMATCH",
                     &args[0].span,
-                    format!("`{}` first argument `{}` must be a `Slice<T>`", callee, args[0].to_source()),
+                    format!(
+                        "`{}` first argument `{}` must be a `Slice<T>`",
+                        callee,
+                        args[0].to_source()
+                    ),
                     None,
                     format!("pass a `Slice<T>` to `{}`", callee),
                 );
@@ -432,7 +565,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_TYPE_MISMATCH",
                 &args[0].span,
-                format!("`slice.load_u8` expects `Slice<u8>`, got `Slice<{}>`", elem_ty.display()),
+                format!(
+                    "`slice.load_u8` expects `Slice<u8>`, got `Slice<{}>`",
+                    elem_ty.display()
+                ),
                 None,
                 "use `slice.load_i64` for `Slice<i64>` or pass a `Slice<u8>`".to_string(),
             );
@@ -441,7 +577,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_TYPE_MISMATCH",
                 &args[0].span,
-                format!("`slice.load_i64` expects `Slice<i64>`, got `Slice<{}>`", elem_ty.display()),
+                format!(
+                    "`slice.load_i64` expects `Slice<i64>`, got `Slice<{}>`",
+                    elem_ty.display()
+                ),
                 None,
                 "use `slice.load_u8` for `Slice<u8>` or pass a `Slice<i64>`".to_string(),
             );
@@ -470,9 +609,21 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_SLICE_BOUNDS",
                 span,
-                format!("non-linear slice index `{}` in `{}` cannot be proven in [0, {}.len)", args[1].to_source(), callee, args[0].to_source()),
-                Some(format!("0 <= {1} && {1} < {0}.len", args[0].to_source(), args[1].to_source())),
-                format!("guard index with `0 <= idx && idx < {}.len`", args[0].to_source()),
+                format!(
+                    "non-linear slice index `{}` in `{}` cannot be proven in [0, {}.len)",
+                    args[1].to_source(),
+                    callee,
+                    args[0].to_source()
+                ),
+                Some(format!(
+                    "0 <= {1} && {1} < {0}.len",
+                    args[0].to_source(),
+                    args[1].to_source()
+                )),
+                format!(
+                    "guard index with `0 <= idx && idx < {}.len`",
+                    args[0].to_source()
+                ),
             );
         }
         let ret_ty = match callee {
@@ -483,8 +634,19 @@ impl<'a> Verifier<'a> {
         self.load_element_info(&arg_infos[0], ret_ty, st, "slice_load")
     }
 
-    fn slice_store(&mut self, f: &FnDecl, call: CallArgs<'_>, span: &Span, st: &mut VerifyState) -> ExprInfo {
-        let CallArgs { callee, args, infos: arg_infos, lins: arg_lins } = call;
+    fn slice_store(
+        &mut self,
+        f: &FnDecl,
+        call: CallArgs<'_>,
+        span: &Span,
+        st: &mut VerifyState,
+    ) -> ExprInfo {
+        let CallArgs {
+            callee,
+            args,
+            infos: arg_infos,
+            lins: arg_lins,
+        } = call;
         // Requires `eff { mem }` (NOT `raw_mem`!) and mutable (non-view) slice!
         self.require_effect(f, "mem", callee, span);
         if args.len() != 3 {
@@ -492,7 +654,11 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_ARITY_MISMATCH",
                 span,
-                format!("`{}` expects 3 args (s, idx, val), got {}", callee, args.len()),
+                format!(
+                    "`{}` expects 3 args (s, idx, val), got {}",
+                    callee,
+                    args.len()
+                ),
                 None,
                 format!("call `{}(s, idx, val)`", callee),
             );
@@ -509,7 +675,10 @@ impl<'a> Verifier<'a> {
                     callee
                 ),
                 Some(format!("backing buffer of `{}` live", args[0].to_source())),
-                format!("write to `{}` before calling `mem.free` on its backing buffer", args[0].to_source()),
+                format!(
+                    "write to `{}` before calling `mem.free` on its backing buffer",
+                    args[0].to_source()
+                ),
             );
         }
         if arg_infos[0].is_view {
@@ -517,9 +686,16 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_VIEW_MUTATE",
                 span,
-                format!("cannot mutate read-only `view` slice `{}` via `{}`", args[0].to_source(), callee),
+                format!(
+                    "cannot mutate read-only `view` slice `{}` via `{}`",
+                    args[0].to_source(),
+                    callee
+                ),
                 Some(format!("view {}", args[0].to_source())),
-                format!("remove `view` from `{}` to allow slice writes", args[0].to_source()),
+                format!(
+                    "remove `view` from `{}` to allow slice writes",
+                    args[0].to_source()
+                ),
             );
         }
         let elem_ty = match &arg_infos[0].ty {
@@ -529,7 +705,11 @@ impl<'a> Verifier<'a> {
                     f,
                     "E_TYPE_MISMATCH",
                     &args[0].span,
-                    format!("`{}` first argument `{}` must be a `Slice<T>`", callee, args[0].to_source()),
+                    format!(
+                        "`{}` first argument `{}` must be a `Slice<T>`",
+                        callee,
+                        args[0].to_source()
+                    ),
                     None,
                     format!("pass a mutable `Slice<T>` to `{}`", callee),
                 );
@@ -541,7 +721,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_TYPE_MISMATCH",
                 &args[0].span,
-                format!("`slice.store_u8` expects `Slice<u8>`, got `Slice<{}>`", elem_ty.display()),
+                format!(
+                    "`slice.store_u8` expects `Slice<u8>`, got `Slice<{}>`",
+                    elem_ty.display()
+                ),
                 None,
                 "use `slice.store_i64` for `Slice<i64>` or pass a `Slice<u8>`".to_string(),
             );
@@ -550,7 +733,10 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_TYPE_MISMATCH",
                 &args[0].span,
-                format!("`slice.store_i64` expects `Slice<i64>`, got `Slice<{}>`", elem_ty.display()),
+                format!(
+                    "`slice.store_i64` expects `Slice<i64>`, got `Slice<{}>`",
+                    elem_ty.display()
+                ),
                 None,
                 "use `slice.store_u8` for `Slice<u8>` or pass a `Slice<i64>`".to_string(),
             );
@@ -579,9 +765,21 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_SLICE_BOUNDS",
                 span,
-                format!("non-linear slice write index `{}` in `{}` cannot be proven in [0, {}.len)", args[1].to_source(), callee, args[0].to_source()),
-                Some(format!("0 <= {1} && {1} < {0}.len", args[0].to_source(), args[1].to_source())),
-                format!("guard index with `0 <= idx && idx < {}.len`", args[0].to_source()),
+                format!(
+                    "non-linear slice write index `{}` in `{}` cannot be proven in [0, {}.len)",
+                    args[1].to_source(),
+                    callee,
+                    args[0].to_source()
+                ),
+                Some(format!(
+                    "0 <= {1} && {1} < {0}.len",
+                    args[0].to_source(),
+                    args[1].to_source()
+                )),
+                format!(
+                    "guard index with `0 <= idx && idx < {}.len`",
+                    args[0].to_source()
+                ),
             );
         }
         self.check_flow(f, st, &elem_ty, &arg_infos[2], &args[2], &args[2].span);

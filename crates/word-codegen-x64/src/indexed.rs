@@ -61,7 +61,7 @@ pub(super) fn match_load(
         return None;
     };
     let single_wide = |v: ValueId| uses[v.0 as usize] == 1 && wide(func.value_types[v.0 as usize]);
-    if sum != addr || !single_wide(sum) || matches!(width, MemWidth::F32 | MemWidth::F64) {
+    if sum != addr || !single_wide(sum) {
         return None;
     }
     let (base, index, shift) = if let Some(mul) = scale {
@@ -100,14 +100,12 @@ impl CodegenX64 {
     pub(super) fn emit_indexed_load(&mut self, load: IndexedLoad) {
         let base = self.input_reg(load.base, R10);
         let index = self.input_reg(load.index, R11);
-        let out = load.dst.output();
-        self.emit_load(
-            out,
+        self.emit_value_load(
+            load.dst,
             base,
             Some((index, load.shift)),
             load.offset,
             load.width,
         );
-        self.emit_write(load.dst, out);
     }
 }

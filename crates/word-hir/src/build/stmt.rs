@@ -320,7 +320,11 @@ impl Builder<'_, '_> {
         let (root, ty) = self.place(array, s);
         let elem_ty = typeck::element(&ty).cloned().unwrap_or_else(|| {
             if !typeck::is_unknown(&ty) {
-                self.error("E_HIR_INDEX", s.span, format!("`{}` is not indexable", array));
+                self.error(
+                    "E_HIR_INDEX",
+                    s.span,
+                    format!("`{}` is not indexable", array),
+                );
             }
             typeck::unknown(array)
         });
@@ -418,9 +422,7 @@ impl Builder<'_, '_> {
             self.error("E_HIR_NAME", p.span, message);
         }
         let payload_ty = self.env.payload_ty(&ty, variant);
-        let payload = payload
-            .as_ref()
-            .map(|x| self.boxed(x, payload_ty.as_ref()));
+        let payload = payload.as_ref().map(|x| self.boxed(x, payload_ty.as_ref()));
         HirExpr {
             kind: HirExprKind::EnumVariant {
                 def,

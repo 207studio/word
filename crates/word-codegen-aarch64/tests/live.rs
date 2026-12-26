@@ -1,9 +1,9 @@
 use word_ast::ast::Program;
-use word_parse::lexer::tokenize;
-use word_parse::parser::Parser;
 use word_codegen_aarch64::compile_to_elf_arm64_bytes;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use word_codegen_aarch64::macho64;
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))
@@ -68,7 +68,11 @@ fn link_and_run(prog: &Program, c_src: &str) -> String {
         .arg(&exe)
         .output()
         .expect("cc");
-    assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+    assert!(
+        cc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
     let run = Command::new(&exe).output().expect("run");
     assert!(
         run.status.success(),
@@ -457,23 +461,89 @@ fn source_programs_match_the_interpreter() {
     let f = |v: f64| v.to_bits() as i64;
     let s = |v: f32| v.to_bits() as i64;
     let nan = f(f64::NAN);
-    type Case = (&'static str, &'static str, &'static [&'static str], Vec<Vec<i64>>);
+    type Case = (
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        Vec<Vec<i64>>,
+    );
     let cases: Vec<Case> = vec![
-        ("t_aggregates", "double", &["int8_t"], vec![vec![-5], vec![100]]),
-        ("t_arrays", "double", &["int8_t", "int64_t"], vec![vec![-128, 0], vec![5, 1]]),
-        ("t_inout", "double", &["int8_t", "uint16_t", "float"], vec![vec![100, 0, s(2.25)], vec![-7, 9, s(-1.0)]]),
-        ("t_wide", "double", &["int64_t", "double", "int8_t", "float"], vec![vec![3, f(1.5), -4, s(0.25)]]),
-        ("t_nan", "int64_t", &["double", "double"], vec![vec![nan, f(1.0)], vec![f(1.0), nan], vec![nan, nan], vec![f(1.0), f(2.0)], vec![f(2.0), f(2.0)], vec![f(0.0), f(-0.0)]]),
-        ("t_loop", "float", &["int64_t", "float"], vec![vec![0, s(1.0)], vec![7, s(3.5)]]),
-        ("t_unsigned", "uint64_t", &["uint64_t", "uint64_t", "uint32_t"], vec![vec![-1, 3, 70000], vec![5, -9, 3], vec![i64::MIN, i64::MAX, -1]]),
+        (
+            "t_aggregates",
+            "double",
+            &["int8_t"],
+            vec![vec![-5], vec![100]],
+        ),
+        (
+            "t_arrays",
+            "double",
+            &["int8_t", "int64_t"],
+            vec![vec![-128, 0], vec![5, 1]],
+        ),
+        (
+            "t_inout",
+            "double",
+            &["int8_t", "uint16_t", "float"],
+            vec![vec![100, 0, s(2.25)], vec![-7, 9, s(-1.0)]],
+        ),
+        (
+            "t_wide",
+            "double",
+            &["int64_t", "double", "int8_t", "float"],
+            vec![vec![3, f(1.5), -4, s(0.25)]],
+        ),
+        (
+            "t_nan",
+            "int64_t",
+            &["double", "double"],
+            vec![
+                vec![nan, f(1.0)],
+                vec![f(1.0), nan],
+                vec![nan, nan],
+                vec![f(1.0), f(2.0)],
+                vec![f(2.0), f(2.0)],
+                vec![f(0.0), f(-0.0)],
+            ],
+        ),
+        (
+            "t_loop",
+            "float",
+            &["int64_t", "float"],
+            vec![vec![0, s(1.0)], vec![7, s(3.5)]],
+        ),
+        (
+            "t_unsigned",
+            "uint64_t",
+            &["uint64_t", "uint64_t", "uint32_t"],
+            vec![
+                vec![-1, 3, 70000],
+                vec![5, -9, 3],
+                vec![i64::MIN, i64::MAX, -1],
+            ],
+        ),
         ("t_drops", "int64_t", &["int64_t"], vec![vec![1], vec![5]]),
-        ("t_enum", "double", &["float", "int8_t", "double"], vec![vec![s(1.5), -3, f(2.5)]]),
-        ("t_generic", "double", &["double", "uint16_t"], vec![vec![f(0.5), 65535]]),
+        (
+            "t_enum",
+            "double",
+            &["float", "int8_t", "double"],
+            vec![vec![s(1.5), -3, f(2.5)]],
+        ),
+        (
+            "t_generic",
+            "double",
+            &["double", "uint16_t"],
+            vec![vec![f(0.5), 65535]],
+        ),
     ];
 
     let prog = parse(src);
-    let module = word_ir_lower::compile_to_ir(&prog, word_ir_lower::LowerOptions { keep_pub_exports: true })
-        .expect("lower");
+    let module = word_ir_lower::compile_to_ir(
+        &prog,
+        word_ir_lower::LowerOptions {
+            keep_pub_exports: true,
+        },
+    )
+    .expect("lower");
 
     let mut driver = String::from(
         "#include <stdint.h>\n#include <stdbool.h>\n#include <stdio.h>\n#include <string.h>\n\

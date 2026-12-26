@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use word_ast::ast::*;
 
 use super::{
-    ParamPlaceMap, SurfaceResolver, collect_non_pod_types, compute_mutated_params,
-    is_pod_hoistable_ty, is_pure_value_pod,
+    collect_non_pod_types, compute_mutated_params, is_pod_hoistable_ty, is_pure_value_pod,
+    ParamPlaceMap, SurfaceResolver,
 };
 
 impl ParamPlaceMap {
@@ -42,9 +42,8 @@ impl ParamPlaceMap {
                 })
                 .or_insert(flags);
         };
-        let is_scalar = |p: &Param| {
-            p.ownership == Ownership::Copy && (p.ty.is_numeric() || p.ty == Type::Bool)
-        };
+        let is_scalar =
+            |p: &Param| p.ownership == Ownership::Copy && (p.ty.is_numeric() || p.ty == Type::Bool);
         let has_copy_bound = |bounds: &[(String, Vec<TypeBound>)], tp: &str| {
             bounds
                 .iter()
@@ -69,7 +68,11 @@ impl ParamPlaceMap {
                                 has_copy_bound(&f.type_bounds, tp) && !f.body.is_empty() && !is_mut
                             }
                             (ty, Ownership::View) if is_pod_hoistable_ty(ty, &non_pod) => true,
-                            (ty, Ownership::Copy) if is_pure_value_pod(ty, &non_pod, &slice_carrying) => true,
+                            (ty, Ownership::Copy)
+                                if is_pure_value_pod(ty, &non_pod, &slice_carrying) =>
+                            {
+                                true
+                            }
                             (ty, Ownership::Copy) if is_pod_hoistable_ty(ty, &non_pod) => {
                                 !f.body.is_empty() && !is_mut
                             }
@@ -105,7 +108,11 @@ impl ParamPlaceMap {
                         && !is_mut
                 })
                 .collect();
-            merge_and(&mut fn_owned_non_mutated_copy_ret, &f.name, owned_non_mut_flags);
+            merge_and(
+                &mut fn_owned_non_mutated_copy_ret,
+                &f.name,
+                owned_non_mut_flags,
+            );
             let not_inout: Vec<bool> = f
                 .params
                 .iter()

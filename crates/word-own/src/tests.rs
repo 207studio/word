@@ -15,7 +15,11 @@ fn strukt(name: &str, fields: Vec<Type>) -> StructDecl {
         crate_name: "pkg".into(),
         name: name.into(),
         defaults: fields.iter().map(|_| None).collect(),
-        fields: fields.into_iter().enumerate().map(|(i, t)| (format!("f{i}"), t)).collect(),
+        fields: fields
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (format!("f{i}"), t))
+            .collect(),
         is_opaque: false,
         models: vec![],
         invariants: vec![],
@@ -33,7 +37,11 @@ fn enom(name: &str, payloads: Vec<Type>) -> EnumDecl {
         variants: payloads
             .into_iter()
             .enumerate()
-            .map(|(i, t)| EnumVariantDecl { name: format!("V{i}"), discriminant: i as i64, payload: Some(t) })
+            .map(|(i, t)| EnumVariantDecl {
+                name: format!("V{i}"),
+                discriminant: i as i64,
+                payload: Some(t),
+            })
             .collect(),
         type_params: vec![],
         mono_origin: None,
@@ -134,7 +142,10 @@ fn drop_dag_walk_is_linear() {
             for (effect, frees) in [("io", false), ("mem", true), ("raw_mem", true)] {
                 let program = dag(enums, Type::I64, effect);
                 let table = TypeTable::new(&program);
-                assert_eq!(table.drop_may_free("pkg", &node(enums, EXACT_ROOT), 0), frees);
+                assert_eq!(
+                    table.drop_may_free("pkg", &node(enums, EXACT_ROOT), 0),
+                    frees
+                );
                 assert!(table.drop_may_free("pkg", &node(enums, 0), 0));
             }
         }
@@ -158,7 +169,10 @@ fn depth_limit_answer_does_not_depend_on_query_order() {
 #[test]
 fn recursive_types_stay_conservative() {
     let program = Program {
-        structs: vec![strukt("R", vec![Type::Struct("R".into()), Type::Struct("R".into())])],
+        structs: vec![strukt(
+            "R",
+            vec![Type::Struct("R".into()), Type::Struct("R".into())],
+        )],
         enums: vec![enom("E", vec![Type::I64, Type::Enum("E".into())])],
         ..Program::default()
     };
@@ -179,14 +193,23 @@ fn expanding_generic_stays_conservative() {
     let t = Type::TypeParam("T".into());
     let grown = Type::Generic {
         name: "G".into(),
-        args: vec![Type::Generic { name: "Pair".into(), args: vec![t.clone(), t] }],
+        args: vec![Type::Generic {
+            name: "Pair".into(),
+            args: vec![t.clone(), t],
+        }],
     };
     let mut g = strukt("G", vec![grown]);
     g.type_params = vec!["T".into()];
-    let program = Program { structs: vec![g], ..Program::default() };
+    let program = Program {
+        structs: vec![g],
+        ..Program::default()
+    };
     finishes(move || {
         let table = TypeTable::new(&program);
-        let ty = Type::Generic { name: "G".into(), args: vec![Type::I64] };
+        let ty = Type::Generic {
+            name: "G".into(),
+            args: vec![Type::I64],
+        };
         assert!(table.contains_slice("pkg", &ty, 0));
     });
 }

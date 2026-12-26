@@ -21,7 +21,10 @@ struct Names {
 impl Default for Names {
     fn default() -> Self {
         let ground: Rc<str> = Rc::from("");
-        Self { ids: HashMap::from([(Rc::clone(&ground), GROUND)]), all: vec![ground] }
+        Self {
+            ids: HashMap::from([(Rc::clone(&ground), GROUND)]),
+            all: vec![ground],
+        }
     }
 }
 
@@ -93,7 +96,10 @@ impl Facts {
                 if latest.len() <= slot {
                     latest.resize(slot + 1, NONE);
                 }
-                Use { var, previous: std::mem::replace(&mut latest[slot], at) }
+                Use {
+                    var,
+                    previous: std::mem::replace(&mut latest[slot], at),
+                }
             })
             .collect();
         self.items.push(Rc::new(Fact { formula, uses }));
@@ -150,11 +156,16 @@ impl Facts {
                 if included.insert(at) {
                     queue.extend(uses.iter().map(|used| used.var));
                 }
-                at = uses.binary_search_by_key(&var, |used| used.var).map_or(NONE, |i| uses[i].previous);
+                at = uses
+                    .binary_search_by_key(&var, |used| used.var)
+                    .map_or(NONE, |i| uses[i].previous);
             }
         }
         let omitted = included.len() < items.len();
-        let mut facts: Vec<Formula> = included.iter().map(|at| items[*at as usize].formula.clone()).collect();
+        let mut facts: Vec<Formula> = included
+            .iter()
+            .map(|at| items[*at as usize].formula.clone())
+            .collect();
         facts.extend(defined);
         Cone { facts, omitted }
     }

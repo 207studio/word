@@ -22,7 +22,7 @@ pub use cache::{CrateProofCache, ProofCache};
 pub use contract::{contract_hash, extern_contract_hash};
 pub use expr::collect_fn_callees;
 pub use index::ProgramIndex;
-pub use proof::{ProofUnitContext, proof_unit_hash, proof_unit_hash_v2, target_data_model};
+pub use proof::{proof_unit_hash, proof_unit_hash_v2, target_data_model, ProofUnitContext};
 
 /// Schema / verifier version baked into every v2 Merkle digest so soundness upgrades
 /// cleanly invalidate stale proof certificates.

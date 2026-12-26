@@ -186,7 +186,14 @@ fn push_sources(out: &mut Vec<u8>, set: &BTreeSet<MemorySource>) {
 }
 
 fn push_memory(out: &mut Vec<u8>, memory: &MemoryFlow) {
-    let MemoryFlow { frees, explicit_frees, returns, result, stores, loads } = memory;
+    let MemoryFlow {
+        frees,
+        explicit_frees,
+        returns,
+        result,
+        stores,
+        loads,
+    } = memory;
     push_usize_set(out, frees);
     push_usize_set(out, explicit_frees);
     push_usize_set(out, returns);
@@ -237,7 +244,10 @@ impl SummaryStore {
         for f in &program.functions {
             let key = canonical_key(&f.crate_name, &f.name);
             store.name_to_key.insert(key.clone(), key.clone());
-            store.name_to_key.entry(f.name.clone()).or_insert_with(|| key.clone());
+            store
+                .name_to_key
+                .entry(f.name.clone())
+                .or_insert_with(|| key.clone());
             let mut sum = FnSummary {
                 canonical_key: key.clone(),
                 ..FnSummary::default()
@@ -246,7 +256,8 @@ impl SummaryStore {
                 sum.direct_effects.insert(eff.clone());
                 sum.transitive_effects.insert(eff.clone());
             }
-            let is_opaque_stub = f.body.is_empty() && (!f.crate_name.is_empty() || !matches!(f.ret_ty, Type::Unit));
+            let is_opaque_stub =
+                f.body.is_empty() && (!f.crate_name.is_empty() || !matches!(f.ret_ty, Type::Unit));
             if is_opaque_stub {
                 match &f.ret_ty {
                     Type::Slice(_) | Type::Array(_, _) | Type::NamedArray(_, _) | Type::Enum(_) => {
@@ -254,9 +265,13 @@ impl SummaryStore {
                             sum.ret_ro = RoReturn::Whole;
                         }
                     }
-                    Type::Struct(sn) | Type::Generic { name: sn, .. } if types.struct_fields.contains_key(sn) => {
+                    Type::Struct(sn) | Type::Generic { name: sn, .. }
+                        if types.struct_fields.contains_key(sn) =>
+                    {
                         match types.struct_slice_paths(sn) {
-                            Some(sf) if !sf.is_empty() => sum.ret_ro = RoReturn::StructFields((*sf).clone()),
+                            Some(sf) if !sf.is_empty() => {
+                                sum.ret_ro = RoReturn::StructFields((*sf).clone())
+                            }
                             Some(_) => {}
                             None => sum.ret_ro = RoReturn::Whole,
                         }
@@ -274,10 +289,13 @@ impl SummaryStore {
                 for (i, p) in f.params.iter().enumerate() {
                     if p.ownership != Ownership::View {
                         match &p.ty {
-                            Type::Struct(sn) | Type::Generic { name: sn, .. } if types.struct_fields.contains_key(sn) => {
+                            Type::Struct(sn) | Type::Generic { name: sn, .. }
+                                if types.struct_fields.contains_key(sn) =>
+                            {
                                 match types.struct_slice_paths(sn) {
                                     Some(sf) if !sf.is_empty() => {
-                                        sum.param_ro_writes.insert(i, RoWrite::StructFields((*sf).clone()));
+                                        sum.param_ro_writes
+                                            .insert(i, RoWrite::StructFields((*sf).clone()));
                                     }
                                     Some(_) => {}
                                     None => {
@@ -316,11 +334,17 @@ impl SummaryStore {
         let mut drops: BTreeMap<String, Vec<&DropDecl>> = BTreeMap::new();
         for d in &program.drops {
             let dkey = drop_node_key(&canonical_key(&d.crate_name, &d.type_name));
-            store.name_to_key.entry(dkey.clone()).or_insert_with(|| dkey.clone());
-            store.by_key.entry(dkey.clone()).or_insert_with(|| FnSummary {
-                canonical_key: dkey.clone(),
-                ..FnSummary::default()
-            });
+            store
+                .name_to_key
+                .entry(dkey.clone())
+                .or_insert_with(|| dkey.clone());
+            store
+                .by_key
+                .entry(dkey.clone())
+                .or_insert_with(|| FnSummary {
+                    canonical_key: dkey.clone(),
+                    ..FnSummary::default()
+                });
             drops.entry(dkey).or_default().push(d);
         }
 
@@ -329,8 +353,20 @@ impl SummaryStore {
             for d in decls {
                 let mut callees = BTreeSet::new();
                 let mut body_effects: BTreeSet<String> = d.effects.iter().cloned().collect();
-                collect_calls_and_effects(&d.body, &d.crate_name, &store.name_to_key, &mut callees, &mut body_effects);
-                collect_stmt_drop_nodes(&d.body, &d.crate_name, &types, &mut HashSet::new(), &mut callees);
+                collect_calls_and_effects(
+                    &d.body,
+                    &d.crate_name,
+                    &store.name_to_key,
+                    &mut callees,
+                    &mut body_effects,
+                );
+                collect_stmt_drop_nodes(
+                    &d.body,
+                    &d.crate_name,
+                    &types,
+                    &mut HashSet::new(),
+                    &mut callees,
+                );
                 if let Some(sum) = store.by_key.get_mut(dkey) {
                     sum.direct_effects.extend(body_effects.iter().cloned());
                     sum.transitive_effects.extend(body_effects);
@@ -342,7 +378,13 @@ impl SummaryStore {
             let caller = canonical_key(&f.crate_name, &f.name);
             let mut callees = BTreeSet::new();
             let mut body_effects = BTreeSet::new();
-            collect_calls_and_effects(&f.body, &f.crate_name, &store.name_to_key, &mut callees, &mut body_effects);
+            collect_calls_and_effects(
+                &f.body,
+                &f.crate_name,
+                &store.name_to_key,
+                &mut callees,
+                &mut body_effects,
+            );
             collect_implicit_drop_effects(f, &types.drop_info, &mut body_effects);
             collect_fn_drop_nodes(f, &types, &mut callees);
             if let Some(sum) = store.by_key.get_mut(&caller) {
@@ -369,7 +411,8 @@ impl SummaryStore {
             }
         }
 
-        let mut fn_by_key: HashMap<String, Vec<&FnDecl>> = HashMap::with_capacity(program.functions.len());
+        let mut fn_by_key: HashMap<String, Vec<&FnDecl>> =
+            HashMap::with_capacity(program.functions.len());
         let mut fn_ret_tys: HashMap<String, Type> = HashMap::with_capacity(program.functions.len());
         for f in &program.functions {
             let k = canonical_key(&f.crate_name, &f.name);
@@ -427,9 +470,11 @@ impl SummaryStore {
                     kept.extend(facts.unreplaced.iter().copied());
                     let mutates = scan_param_mutations(f, sigs.name_to_key, &store.by_key);
                     let by_reference = |i: &usize| {
-                        fn_by_key[caller]
-                            .iter()
-                            .all(|d| d.params.get(*i).is_some_and(|p| p.ownership == Ownership::Inout))
+                        fn_by_key[caller].iter().all(|d| {
+                            d.params
+                                .get(*i)
+                                .is_some_and(|p| p.ownership == Ownership::Inout)
+                        })
                     };
                     let entry = store.by_key.get_mut(caller).unwrap();
                     let before = entry.clone();
@@ -443,13 +488,8 @@ impl SummaryStore {
                         .collect();
                     changed |= *entry != before;
 
-                    let (ret_ro, param_writes) = scan_ro_summary(
-                        f,
-                        &types,
-                        &fn_ret_tys,
-                        sigs.name_to_key,
-                        &store.by_key,
-                    );
+                    let (ret_ro, param_writes) =
+                        scan_ro_summary(f, &types, &fn_ret_tys, sigs.name_to_key, &store.by_key);
                     let cur = store.by_key.get_mut(caller).unwrap();
                     if merge_ro_return(&mut cur.ret_ro, ret_ro) {
                         changed = true;
@@ -472,9 +512,8 @@ impl SummaryStore {
 }
 
 fn opaque_memory(f: &FnDecl) -> MemoryFlow {
-    let all = || {
-        (0..f.params.len()).flat_map(|i| [MemorySource::Param(i), MemorySource::Memory(i)])
-    };
+    let all =
+        || (0..f.params.len()).flat_map(|i| [MemorySource::Param(i), MemorySource::Memory(i)]);
     let raw = |p: &Param| p.ty == Type::I64;
     MemoryFlow {
         frees: (0..f.params.len()).filter(|&i| raw(&f.params[i])).collect(),
@@ -590,8 +629,17 @@ fn collect_calls_and_effects(
                 collect_expr_calls_and_effects(cond, crate_name, name_to_key, callees, effects);
                 collect_calls_and_effects(body, crate_name, name_to_key, callees, effects);
             }
-            StmtKind::Match { scrutinee, arms } | StmtKind::LetMatch { scrutinee, arms, .. } => {
-                collect_expr_calls_and_effects(scrutinee, crate_name, name_to_key, callees, effects);
+            StmtKind::Match { scrutinee, arms }
+            | StmtKind::LetMatch {
+                scrutinee, arms, ..
+            } => {
+                collect_expr_calls_and_effects(
+                    scrutinee,
+                    crate_name,
+                    name_to_key,
+                    callees,
+                    effects,
+                );
                 for a in arms {
                     collect_calls_and_effects(&a.body, crate_name, name_to_key, callees, effects);
                 }
@@ -617,7 +665,11 @@ fn collect_expr_calls_and_effects(
                 effects.insert("raw_mem".to_string());
             }
             if callee == "thread.spawn" {
-                if let Some(Expr { kind: ExprKind::Var(target), .. }) = args.first() {
+                if let Some(Expr {
+                    kind: ExprKind::Var(target),
+                    ..
+                }) = args.first()
+                {
                     if let Some(k) = resolve_callee_key(crate_name, target, name_to_key) {
                         callees.insert(k);
                     }
@@ -670,7 +722,9 @@ fn collect_expr_calls_and_effects(
                 collect_expr_calls_and_effects(v, crate_name, name_to_key, callees, effects);
             }
         }
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
+        ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } => {
             collect_expr_calls_and_effects(p, crate_name, name_to_key, callees, effects);
         }
         ExprKind::IfExpr {
@@ -705,9 +759,15 @@ fn intrinsic_effect(callee: &str) -> Option<&'static str> {
         Some("hw")
     } else if callee.starts_with("thread.") || callee.starts_with("atomic.") {
         Some("sync")
-    } else if matches!(callee, "mem.alloc" | "mem.realloc" | "mem.free" | "slice.store_u8" | "slice.set") {
+    } else if matches!(
+        callee,
+        "mem.alloc" | "mem.realloc" | "mem.free" | "slice.store_u8" | "slice.set"
+    ) {
         Some("mem")
-    } else if matches!(callee, "mem.put" | "mem.take" | "mem.copy" | "mem.slice" | "mem.place") {
+    } else if matches!(
+        callee,
+        "mem.put" | "mem.take" | "mem.copy" | "mem.slice" | "mem.place"
+    ) {
         Some("raw_mem")
     } else {
         None
@@ -748,9 +808,18 @@ fn compute_sccs(adj: &BTreeMap<String, BTreeSet<String>>) -> Vec<BTreeSet<String
             on_stack.insert(v.clone());
             let neighbors: Vec<String> = adj
                 .get(&v)
-                .map(|ws| ws.iter().filter(|w| adj.contains_key(*w)).cloned().collect())
+                .map(|ws| {
+                    ws.iter()
+                        .filter(|w| adj.contains_key(*w))
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default();
-            call_stack.push(Frame { v, neighbors, pos: 0 });
+            call_stack.push(Frame {
+                v,
+                neighbors,
+                pos: 0,
+            });
         };
         enter(
             start.clone(),
@@ -814,11 +883,7 @@ pub(crate) fn drop_node_key(type_key: &str) -> String {
     format!("drop${}", type_key.replace("::", "$"))
 }
 
-fn collect_fn_drop_nodes(
-    f: &FnDecl,
-    types: &TypeTables,
-    out: &mut BTreeSet<String>,
-) {
+fn collect_fn_drop_nodes(f: &FnDecl, types: &TypeTables, out: &mut BTreeSet<String>) {
     let seen = &mut HashSet::new();
     for p in &f.params {
         if p.ownership != Ownership::View && !var_trivially_returned(&f.body, &p.name) {
@@ -841,7 +906,12 @@ fn collect_stmt_drop_nodes(
                 types.collect_drop_nodes(ty, crate_name, seen, out);
                 collect_expr_drop_nodes(value, crate_name, types, seen, out);
             }
-            StmtKind::LetMatch { ty, scrutinee, arms, .. } => {
+            StmtKind::LetMatch {
+                ty,
+                scrutinee,
+                arms,
+                ..
+            } => {
                 types.collect_drop_nodes(ty, crate_name, seen, out);
                 collect_expr_drop_nodes(scrutinee, crate_name, types, seen, out);
                 for a in arms {
@@ -858,7 +928,11 @@ fn collect_stmt_drop_nodes(
                 collect_expr_drop_nodes(index, crate_name, types, seen, out);
                 collect_expr_drop_nodes(value, crate_name, types, seen, out);
             }
-            StmtKind::If { cond, then_body, else_body } => {
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 collect_expr_drop_nodes(cond, crate_name, types, seen, out);
                 collect_stmt_drop_nodes(then_body, crate_name, types, seen, out);
                 collect_stmt_drop_nodes(else_body, crate_name, types, seen, out);
@@ -886,22 +960,37 @@ fn collect_expr_drop_nodes(
     out: &mut BTreeSet<String>,
 ) {
     match &e.kind {
-        ExprKind::StructLit { name, fields, type_args } => {
+        ExprKind::StructLit {
+            name,
+            fields,
+            type_args,
+        } => {
             let ty = if type_args.is_empty() {
                 Type::Struct(name.clone())
             } else {
-                Type::Generic { name: name.clone(), args: type_args.clone() }
+                Type::Generic {
+                    name: name.clone(),
+                    args: type_args.clone(),
+                }
             };
             types.collect_drop_nodes(&ty, crate_name, seen, out);
             for (_, v) in fields {
                 collect_expr_drop_nodes(v, crate_name, types, seen, out);
             }
         }
-        ExprKind::EnumVariant { enum_name, payload, type_args, .. } => {
+        ExprKind::EnumVariant {
+            enum_name,
+            payload,
+            type_args,
+            ..
+        } => {
             let ty = if type_args.is_empty() {
                 Type::Enum(enum_name.clone())
             } else {
-                Type::Generic { name: enum_name.clone(), args: type_args.clone() }
+                Type::Generic {
+                    name: enum_name.clone(),
+                    args: type_args.clone(),
+                }
             };
             types.collect_drop_nodes(&ty, crate_name, seen, out);
             if let Some(p) = payload {
@@ -943,7 +1032,11 @@ fn collect_expr_drop_nodes(
         | ExprKind::ArrayRepeatConst(x, _) => {
             collect_expr_drop_nodes(x, crate_name, types, seen, out);
         }
-        ExprKind::IfExpr { cond, then_body, else_body } => {
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
             collect_expr_drop_nodes(cond, crate_name, types, seen, out);
             collect_stmt_drop_nodes(then_body, crate_name, types, seen, out);
             collect_stmt_drop_nodes(else_body, crate_name, types, seen, out);
@@ -1037,7 +1130,14 @@ fn scan_param_mutations(
         }
         return out;
     }
-    scan_stmts_mut(&f.body, &f.crate_name, &param_idx, name_to_key, summaries, &mut out);
+    scan_stmts_mut(
+        &f.body,
+        &f.crate_name,
+        &param_idx,
+        name_to_key,
+        summaries,
+        &mut out,
+    );
     out
 }
 
@@ -1063,7 +1163,11 @@ fn scan_stmts_mut(
                 }
                 scan_expr_mut(value, crate_name, param_idx, name_to_key, summaries, out);
             }
-            StmtKind::IndexAssign { array, index, value } => {
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
                 if let Some(&i) = param_idx.get(array.as_str()) {
                     out.insert(i);
                 }
@@ -1079,15 +1183,39 @@ fn scan_stmts_mut(
                 else_body,
             } => {
                 scan_expr_mut(cond, crate_name, param_idx, name_to_key, summaries, out);
-                scan_stmts_mut(then_body, crate_name, param_idx, name_to_key, summaries, out);
-                scan_stmts_mut(else_body, crate_name, param_idx, name_to_key, summaries, out);
+                scan_stmts_mut(
+                    then_body,
+                    crate_name,
+                    param_idx,
+                    name_to_key,
+                    summaries,
+                    out,
+                );
+                scan_stmts_mut(
+                    else_body,
+                    crate_name,
+                    param_idx,
+                    name_to_key,
+                    summaries,
+                    out,
+                );
             }
             StmtKind::While { cond, body, .. } => {
                 scan_expr_mut(cond, crate_name, param_idx, name_to_key, summaries, out);
                 scan_stmts_mut(body, crate_name, param_idx, name_to_key, summaries, out);
             }
-            StmtKind::Match { scrutinee, arms } | StmtKind::LetMatch { scrutinee, arms, .. } => {
-                scan_expr_mut(scrutinee, crate_name, param_idx, name_to_key, summaries, out);
+            StmtKind::Match { scrutinee, arms }
+            | StmtKind::LetMatch {
+                scrutinee, arms, ..
+            } => {
+                scan_expr_mut(
+                    scrutinee,
+                    crate_name,
+                    param_idx,
+                    name_to_key,
+                    summaries,
+                    out,
+                );
                 for a in arms {
                     scan_stmts_mut(&a.body, crate_name, param_idx, name_to_key, summaries, out);
                 }
@@ -1177,7 +1305,9 @@ fn scan_expr_mut(
                 scan_expr_mut(v, crate_name, param_idx, name_to_key, summaries, out);
             }
         }
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
+        ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } => {
             scan_expr_mut(p, crate_name, param_idx, name_to_key, summaries, out);
         }
         _ => {}
@@ -1319,9 +1449,11 @@ fn infer_ro_expr_ty(
                 Type::Struct(n) | Type::Generic { name: n, .. } => n.as_str(),
                 _ => return None,
             };
-            types.struct_fields
-                .get(sn)
-                .and_then(|fs| fs.iter().find(|(k, _, _)| k == field).map(|(_, t, _)| t.clone()))
+            types.struct_fields.get(sn).and_then(|fs| {
+                fs.iter()
+                    .find(|(k, _, _)| k == field)
+                    .map(|(_, t, _)| t.clone())
+            })
         }
         ExprKind::Index(base, _) => {
             let bty = infer_ro_expr_ty(base, crate_name, var_tys, types, fn_ret_tys, name_to_key)?;
@@ -1330,10 +1462,15 @@ fn infer_ro_expr_ty(
                 _ => None,
             }
         }
-        ExprKind::StructLit { name, type_args, .. } => Some(if type_args.is_empty() {
+        ExprKind::StructLit {
+            name, type_args, ..
+        } => Some(if type_args.is_empty() {
             Type::Struct(name.clone())
         } else {
-            Type::Generic { name: name.clone(), args: type_args.clone() }
+            Type::Generic {
+                name: name.clone(),
+                args: type_args.clone(),
+            }
         }),
         ExprKind::ArrayLit(xs) => {
             let first = xs.first()?;
@@ -1345,13 +1482,20 @@ fn infer_ro_expr_ty(
             Some(Type::Array(Box::new(el), *n))
         }
         ExprKind::Call { callee, args, .. } => match callee.as_str() {
-            "slice.len" | "slice.load_u8" => Some(if callee == "slice.len" { Type::I64 } else { Type::U8 }),
+            "slice.len" | "slice.load_u8" => Some(if callee == "slice.len" {
+                Type::I64
+            } else {
+                Type::U8
+            }),
             "slice.from_str" => Some(Type::Slice(Box::new(Type::U8))),
             "slice.from_array" => {
                 let a0 = args.first()?;
-                let bty = infer_ro_expr_ty(a0, crate_name, var_tys, types, fn_ret_tys, name_to_key)?;
+                let bty =
+                    infer_ro_expr_ty(a0, crate_name, var_tys, types, fn_ret_tys, name_to_key)?;
                 match bty {
-                    Type::Array(el, _) | Type::NamedArray(el, _) | Type::Slice(el) => Some(Type::Slice(el)),
+                    Type::Array(el, _) | Type::NamedArray(el, _) | Type::Slice(el) => {
+                        Some(Type::Slice(el))
+                    }
                     _ => None,
                 }
             }
@@ -1361,7 +1505,8 @@ fn infer_ro_expr_ty(
             }
             "slice.get" => {
                 let a0 = args.first()?;
-                let bty = infer_ro_expr_ty(a0, crate_name, var_tys, types, fn_ret_tys, name_to_key)?;
+                let bty =
+                    infer_ro_expr_ty(a0, crate_name, var_tys, types, fn_ret_tys, name_to_key)?;
                 match bty {
                     Type::Slice(el) | Type::Array(el, _) | Type::NamedArray(el, _) => Some(*el),
                     _ => None,
@@ -1412,30 +1557,106 @@ fn scan_ro_expr_calls(
     match &e.kind {
         ExprKind::Call { callee, args, .. } => {
             for a in args {
-                scan_ro_expr_calls(a, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_expr_calls(
+                    a,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
             }
             if callee == "slice.set" && args.len() == 3 {
-                let elem_is_scalar = expr_ty_cannot_hold_slice(&args[2], crate_name, var_tys, types, fn_ret_tys, name_to_key);
+                let elem_is_scalar = expr_ty_cannot_hold_slice(
+                    &args[2],
+                    crate_name,
+                    var_tys,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                );
                 if !elem_is_scalar {
-                    let (rf, whole) = expr_ro_info(&args[2], crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    let (rf, whole) = expr_ro_info(
+                        &args[2],
+                        crate_name,
+                        var_tys,
+                        types,
+                        fn_ret_tys,
+                        name_to_key,
+                        summaries,
+                        ro_vars,
+                        ro_fields,
+                    );
                     if whole || !rf.is_empty() {
-                        apply_ro_write_to_arg(&args[0], &RoWrite::Whole, param_idx, ro_vars, ro_fields, param_writes);
+                        apply_ro_write_to_arg(
+                            &args[0],
+                            &RoWrite::Whole,
+                            param_idx,
+                            ro_vars,
+                            ro_fields,
+                            param_writes,
+                        );
                     }
                 }
             } else if let Some(ck) = resolve_callee_key(crate_name, callee, name_to_key) {
                 if let Some(csum) = summaries.get(&ck) {
                     for (&pidx, pw) in &csum.param_ro_writes {
                         if let Some(arg) = args.get(pidx) {
-                            apply_ro_write_to_arg(arg, pw, param_idx, ro_vars, ro_fields, param_writes);
+                            apply_ro_write_to_arg(
+                                arg,
+                                pw,
+                                param_idx,
+                                ro_vars,
+                                ro_fields,
+                                param_writes,
+                            );
                         }
                     }
                 }
             }
         }
         ExprKind::MethodCall { receiver, args, .. } => {
-            scan_ro_expr_calls(receiver, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+            scan_ro_expr_calls(
+                receiver,
+                crate_name,
+                ret_ty,
+                param_idx,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                var_tys,
+                ro_vars,
+                ro_fields,
+                aliases,
+                ret_ro,
+                param_writes,
+            );
             for a in args {
-                scan_ro_expr_calls(a, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_expr_calls(
+                    a,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
             }
         }
         ExprKind::BinOp(_, _, _) => {
@@ -1445,14 +1666,74 @@ fn scan_ro_expr_calls(
                 rights.push(r.as_ref());
                 cur = l;
             }
-            scan_ro_expr_calls(cur, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+            scan_ro_expr_calls(
+                cur,
+                crate_name,
+                ret_ty,
+                param_idx,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                var_tys,
+                ro_vars,
+                ro_fields,
+                aliases,
+                ret_ro,
+                param_writes,
+            );
             for r in rights.into_iter().rev() {
-                scan_ro_expr_calls(r, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_expr_calls(
+                    r,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
             }
         }
         ExprKind::Index(l, r) => {
-            scan_ro_expr_calls(l, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
-            scan_ro_expr_calls(r, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+            scan_ro_expr_calls(
+                l,
+                crate_name,
+                ret_ty,
+                param_idx,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                var_tys,
+                ro_vars,
+                ro_fields,
+                aliases,
+                ret_ro,
+                param_writes,
+            );
+            scan_ro_expr_calls(
+                r,
+                crate_name,
+                ret_ty,
+                param_idx,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                var_tys,
+                ro_vars,
+                ro_fields,
+                aliases,
+                ret_ro,
+                param_writes,
+            );
         }
         ExprKind::UnOp(_, x)
         | ExprKind::Cast(x, _)
@@ -1460,36 +1741,177 @@ fn scan_ro_expr_calls(
         | ExprKind::Try(x)
         | ExprKind::ArrayRepeat(x, _)
         | ExprKind::ArrayRepeatConst(x, _) => {
-            scan_ro_expr_calls(x, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+            scan_ro_expr_calls(
+                x,
+                crate_name,
+                ret_ty,
+                param_idx,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                var_tys,
+                ro_vars,
+                ro_fields,
+                aliases,
+                ret_ro,
+                param_writes,
+            );
         }
         ExprKind::ArrayLit(xs) => {
             for x in xs {
-                scan_ro_expr_calls(x, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_expr_calls(
+                    x,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
             }
         }
         ExprKind::StructLit { fields, .. } => {
             for (_, v) in fields {
-                scan_ro_expr_calls(v, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_expr_calls(
+                    v,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
             }
         }
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
-            scan_ro_expr_calls(p, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+        ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } => {
+            scan_ro_expr_calls(
+                p,
+                crate_name,
+                ret_ty,
+                param_idx,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                var_tys,
+                ro_vars,
+                ro_fields,
+                aliases,
+                ret_ro,
+                param_writes,
+            );
         }
-        ExprKind::IfExpr { cond, then_body, else_body } => {
-            scan_ro_expr_calls(cond, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            scan_ro_expr_calls(
+                cond,
+                crate_name,
+                ret_ty,
+                param_idx,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                var_tys,
+                ro_vars,
+                ro_fields,
+                aliases,
+                ret_ro,
+                param_writes,
+            );
             let mut then_tys = var_tys.clone();
-            scan_ro_stmts(then_body, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, &mut then_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+            scan_ro_stmts(
+                then_body,
+                crate_name,
+                ret_ty,
+                param_idx,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                &mut then_tys,
+                ro_vars,
+                ro_fields,
+                aliases,
+                ret_ro,
+                param_writes,
+            );
             let mut else_tys = var_tys.clone();
-            scan_ro_stmts(else_body, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, &mut else_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+            scan_ro_stmts(
+                else_body,
+                crate_name,
+                ret_ty,
+                param_idx,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                &mut else_tys,
+                ro_vars,
+                ro_fields,
+                aliases,
+                ret_ro,
+                param_writes,
+            );
         }
         ExprKind::MatchExpr { scrutinee, arms } => {
-            scan_ro_expr_calls(scrutinee, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+            scan_ro_expr_calls(
+                scrutinee,
+                crate_name,
+                ret_ty,
+                param_idx,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                var_tys,
+                ro_vars,
+                ro_fields,
+                aliases,
+                ret_ro,
+                param_writes,
+            );
             for a in arms {
                 let mut arm_tys = var_tys.clone();
                 if let Some(ref b) = a.binding {
                     arm_tys.remove(b);
                 }
-                scan_ro_stmts(&a.body, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, &mut arm_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_stmts(
+                    &a.body,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    &mut arm_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
             }
         }
         _ => {}
@@ -1524,7 +1946,10 @@ fn apply_ro_write_to_arg(
                         } else {
                             let mut set = BTreeSet::new();
                             set.insert(prefix);
-                            merge_ro_write(param_writes.entry(pi).or_default(), RoWrite::StructFields(set));
+                            merge_ro_write(
+                                param_writes.entry(pi).or_default(),
+                                RoWrite::StructFields(set),
+                            );
                         }
                     }
                 }
@@ -1586,8 +2011,29 @@ fn scan_ro_stmts(
 ) {
     for s in stmts {
         match &s.kind {
-            StmtKind::Let { name, ownership, ty, value, .. } => {
-                scan_ro_expr_calls(value, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+            StmtKind::Let {
+                name,
+                ownership,
+                ty,
+                value,
+                ..
+            } => {
+                scan_ro_expr_calls(
+                    value,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
                 let resolved_ty = if *ty != Type::Infer {
                     Some(ty.clone())
                 } else {
@@ -1599,7 +2045,17 @@ fn scan_ro_stmts(
                     var_tys.remove(name);
                 }
                 aliases.bind(name, value, false, &|_| Vec::new());
-                let (rf, whole) = expr_ro_info(value, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                let (rf, whole) = expr_ro_info(
+                    value,
+                    crate_name,
+                    var_tys,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    ro_vars,
+                    ro_fields,
+                );
                 if *ownership == Ownership::View || whole {
                     ro_vars.insert(name.clone());
                 }
@@ -1608,9 +2064,34 @@ fn scan_ro_stmts(
                 }
             }
             StmtKind::Assign { name, value } => {
-                scan_ro_expr_calls(value, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_expr_calls(
+                    value,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
                 aliases.bind(name, value, false, &|_| Vec::new());
-                let (rf, whole) = expr_ro_info(value, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                let (rf, whole) = expr_ro_info(
+                    value,
+                    crate_name,
+                    var_tys,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    ro_vars,
+                    ro_fields,
+                );
                 if whole {
                     ro_vars.insert(name.clone());
                     if let Some(&pi) = param_idx.get(name.as_str()) {
@@ -1621,7 +2102,9 @@ fn scan_ro_stmts(
                     let mut clean = BTreeSet::new();
                     let mut overflowed = false;
                     for path in rf {
-                        if path.is_empty() || path.bytes().filter(|&b| b == b'.').count() >= MAX_RO_FIELD_DEPTH {
+                        if path.is_empty()
+                            || path.bytes().filter(|&b| b == b'.').count() >= MAX_RO_FIELD_DEPTH
+                        {
                             overflowed = true;
                             ro_vars.insert(name.clone());
                         } else {
@@ -1633,24 +2116,61 @@ fn scan_ro_stmts(
                         if overflowed {
                             merge_ro_write(param_writes.entry(pi).or_default(), RoWrite::Whole);
                         } else if !clean.is_empty() {
-                            merge_ro_write(param_writes.entry(pi).or_default(), RoWrite::StructFields(clean));
+                            merge_ro_write(
+                                param_writes.entry(pi).or_default(),
+                                RoWrite::StructFields(clean),
+                            );
                         }
                     }
                 }
             }
-            StmtKind::FieldAssign { target, fields, value } => {
-                scan_ro_expr_calls(value, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
+                scan_ro_expr_calls(
+                    value,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
                 let rel = fields.join(".");
-                let (rf, is_ro) = expr_ro_info(value, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                let (rf, is_ro) = expr_ro_info(
+                    value,
+                    crate_name,
+                    var_tys,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    ro_vars,
+                    ro_fields,
+                );
                 if is_ro {
                     push_ro_field(ro_vars, ro_fields, target, rel.clone());
                     if let Some(&pi) = param_idx.get(target.as_str()) {
-                        if rel.is_empty() || rel.bytes().filter(|&b| b == b'.').count() >= MAX_RO_FIELD_DEPTH {
+                        if rel.is_empty()
+                            || rel.bytes().filter(|&b| b == b'.').count() >= MAX_RO_FIELD_DEPTH
+                        {
                             merge_ro_write(param_writes.entry(pi).or_default(), RoWrite::Whole);
                         } else {
                             let mut set = BTreeSet::new();
                             set.insert(rel.clone());
-                            merge_ro_write(param_writes.entry(pi).or_default(), RoWrite::StructFields(set));
+                            merge_ro_write(
+                                param_writes.entry(pi).or_default(),
+                                RoWrite::StructFields(set),
+                            );
                         }
                     }
                 }
@@ -1658,7 +2178,11 @@ fn scan_ro_stmts(
                     let mut prefixed = BTreeSet::new();
                     let mut overflowed = false;
                     for sub in rf {
-                        let p = if rel.is_empty() { sub } else { format!("{}.{}", rel, sub) };
+                        let p = if rel.is_empty() {
+                            sub
+                        } else {
+                            format!("{}.{}", rel, sub)
+                        };
                         if p.bytes().filter(|&b| b == b'.').count() >= MAX_RO_FIELD_DEPTH {
                             overflowed = true;
                             ro_vars.insert(target.clone());
@@ -1671,14 +2195,51 @@ fn scan_ro_stmts(
                         if overflowed {
                             merge_ro_write(param_writes.entry(pi).or_default(), RoWrite::Whole);
                         } else if !prefixed.is_empty() {
-                            merge_ro_write(param_writes.entry(pi).or_default(), RoWrite::StructFields(prefixed));
+                            merge_ro_write(
+                                param_writes.entry(pi).or_default(),
+                                RoWrite::StructFields(prefixed),
+                            );
                         }
                     }
                 }
             }
-            StmtKind::IndexAssign { array, index, value } => {
-                scan_ro_expr_calls(index, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
-                scan_ro_expr_calls(value, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+            StmtKind::IndexAssign {
+                array,
+                index,
+                value,
+            } => {
+                scan_ro_expr_calls(
+                    index,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
+                scan_ro_expr_calls(
+                    value,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
                 let arr_elem_is_scalar = var_tys.get(array).is_some_and(|t| match t {
                     Type::Slice(el) | Type::Array(el, _) | Type::NamedArray(el, _)
                         if !matches!(el.as_ref(), Type::Infer | Type::TypeParam(_)) =>
@@ -1688,7 +2249,17 @@ fn scan_ro_stmts(
                     _ => false,
                 });
                 if !arr_elem_is_scalar {
-                    let (rf, whole) = expr_ro_info(value, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    let (rf, whole) = expr_ro_info(
+                        value,
+                        crate_name,
+                        var_tys,
+                        types,
+                        fn_ret_tys,
+                        name_to_key,
+                        summaries,
+                        ro_vars,
+                        ro_fields,
+                    );
                     if whole || !rf.is_empty() {
                         ro_vars.insert(array.clone());
                         if let Some(&pi) = param_idx.get(array.as_str()) {
@@ -1698,23 +2269,142 @@ fn scan_ro_stmts(
                 }
             }
             StmtKind::Expr(e) => {
-                scan_ro_expr_calls(e, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_expr_calls(
+                    e,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
             }
-            StmtKind::If { cond, then_body, else_body } => {
-                scan_ro_expr_calls(cond, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                scan_ro_expr_calls(
+                    cond,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
                 let mut then_tys = var_tys.clone();
-                scan_ro_stmts(then_body, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, &mut then_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_stmts(
+                    then_body,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    &mut then_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
                 let mut else_tys = var_tys.clone();
-                scan_ro_stmts(else_body, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, &mut else_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_stmts(
+                    else_body,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    &mut else_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
             }
             StmtKind::While { cond, body, .. } => {
-                scan_ro_expr_calls(cond, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_expr_calls(
+                    cond,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
                 let mut body_tys = var_tys.clone();
-                scan_ro_stmts(body, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, &mut body_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_stmts(
+                    body,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    &mut body_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
             }
             StmtKind::Match { scrutinee, arms } => {
-                scan_ro_expr_calls(scrutinee, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
-                let (scr_rf, scr_whole) = expr_ro_info(scrutinee, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                scan_ro_expr_calls(
+                    scrutinee,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
+                let (scr_rf, scr_whole) = expr_ro_info(
+                    scrutinee,
+                    crate_name,
+                    var_tys,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    ro_vars,
+                    ro_fields,
+                );
                 let scr_ro = scr_whole || !scr_rf.is_empty();
                 for a in arms {
                     let mut arm_tys = var_tys.clone();
@@ -1724,12 +2414,59 @@ fn scan_ro_stmts(
                             ro_vars.insert(b.clone());
                         }
                     }
-                    scan_ro_stmts(&a.body, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, &mut arm_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                    scan_ro_stmts(
+                        &a.body,
+                        crate_name,
+                        ret_ty,
+                        param_idx,
+                        types,
+                        fn_ret_tys,
+                        name_to_key,
+                        summaries,
+                        &mut arm_tys,
+                        ro_vars,
+                        ro_fields,
+                        aliases,
+                        ret_ro,
+                        param_writes,
+                    );
                 }
             }
-            StmtKind::LetMatch { name, ownership, ty, scrutinee, arms, .. } => {
-                scan_ro_expr_calls(scrutinee, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
-                let (scr_rf, scr_whole) = expr_ro_info(scrutinee, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+            StmtKind::LetMatch {
+                name,
+                ownership,
+                ty,
+                scrutinee,
+                arms,
+                ..
+            } => {
+                scan_ro_expr_calls(
+                    scrutinee,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
+                let (scr_rf, scr_whole) = expr_ro_info(
+                    scrutinee,
+                    crate_name,
+                    var_tys,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    ro_vars,
+                    ro_fields,
+                );
                 let scr_ro = scr_whole || !scr_rf.is_empty();
                 for a in arms {
                     let mut arm_tys = var_tys.clone();
@@ -1739,9 +2476,38 @@ fn scan_ro_stmts(
                             ro_vars.insert(b.clone());
                         }
                     }
-                    scan_ro_stmts(&a.body, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, &mut arm_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
-                    if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = a.body.last() {
-                        let (rf, whole) = expr_ro_info(ve, crate_name, &arm_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    scan_ro_stmts(
+                        &a.body,
+                        crate_name,
+                        ret_ty,
+                        param_idx,
+                        types,
+                        fn_ret_tys,
+                        name_to_key,
+                        summaries,
+                        &mut arm_tys,
+                        ro_vars,
+                        ro_fields,
+                        aliases,
+                        ret_ro,
+                        param_writes,
+                    );
+                    if let Some(Stmt {
+                        kind: StmtKind::Expr(ve),
+                        ..
+                    }) = a.body.last()
+                    {
+                        let (rf, whole) = expr_ro_info(
+                            ve,
+                            crate_name,
+                            &arm_tys,
+                            types,
+                            fn_ret_tys,
+                            name_to_key,
+                            summaries,
+                            ro_vars,
+                            ro_fields,
+                        );
                         if whole {
                             ro_vars.insert(name.clone());
                         }
@@ -1760,18 +2526,53 @@ fn scan_ro_stmts(
                 }
             }
             StmtKind::Return(expr) => {
-                scan_ro_expr_calls(expr, crate_name, ret_ty, param_idx, types, fn_ret_tys, name_to_key, summaries, var_tys, ro_vars, ro_fields, aliases, ret_ro, param_writes);
+                scan_ro_expr_calls(
+                    expr,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    var_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
                 let is_struct_ret = matches!(ret_ty, Type::Struct(_))
                     || matches!(ret_ty, Type::Generic { name, .. } if types.struct_fields.contains_key(name));
                 if is_struct_ret {
-                    let (rf, whole) = expr_ro_info(expr, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    let (rf, whole) = expr_ro_info(
+                        expr,
+                        crate_name,
+                        var_tys,
+                        types,
+                        fn_ret_tys,
+                        name_to_key,
+                        summaries,
+                        ro_vars,
+                        ro_fields,
+                    );
                     if whole {
                         merge_ro_return(ret_ro, RoReturn::Whole);
                     } else if !rf.is_empty() {
                         merge_ro_return(ret_ro, RoReturn::StructFields(rf));
                     }
                 } else if types.may_contain_slice(ret_ty) {
-                    let (rf, whole) = expr_ro_info(expr, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    let (rf, whole) = expr_ro_info(
+                        expr,
+                        crate_name,
+                        var_tys,
+                        types,
+                        fn_ret_tys,
+                        name_to_key,
+                        summaries,
+                        ro_vars,
+                        ro_fields,
+                    );
                     if whole || !rf.is_empty() {
                         merge_ro_return(ret_ro, RoReturn::Whole);
                     }
@@ -1804,7 +2605,17 @@ fn expr_ro_info(
             ro_vars.contains(v),
         ),
         ExprKind::FieldAccess(base, field) => {
-            let (bfs, bwhole) = expr_ro_info(base, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+            let (bfs, bwhole) = expr_ro_info(
+                base,
+                crate_name,
+                var_tys,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                ro_vars,
+                ro_fields,
+            );
             if bwhole {
                 return (BTreeSet::new(), true);
             }
@@ -1818,22 +2629,64 @@ fn expr_ro_info(
             (out, bfs.contains(field))
         }
         ExprKind::Index(base, _) => {
-            let (bf, bw) = expr_ro_info(base, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+            let (bf, bw) = expr_ro_info(
+                base,
+                crate_name,
+                var_tys,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                ro_vars,
+                ro_fields,
+            );
             (BTreeSet::new(), bw || !bf.is_empty())
         }
         ExprKind::ArrayLit(xs) => {
             let any = xs.iter().any(|x| {
-                let (rf, w) = expr_ro_info(x, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                let (rf, w) = expr_ro_info(
+                    x,
+                    crate_name,
+                    var_tys,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    ro_vars,
+                    ro_fields,
+                );
                 w || !rf.is_empty()
             });
             (BTreeSet::new(), any)
         }
         ExprKind::ArrayRepeat(x, _) | ExprKind::ArrayRepeatConst(x, _) => {
-            let (rf, w) = expr_ro_info(x, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+            let (rf, w) = expr_ro_info(
+                x,
+                crate_name,
+                var_tys,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                ro_vars,
+                ro_fields,
+            );
             (BTreeSet::new(), w || !rf.is_empty())
         }
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
-            let (rf, w) = expr_ro_info(p, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+        ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } => {
+            let (rf, w) = expr_ro_info(
+                p,
+                crate_name,
+                var_tys,
+                types,
+                fn_ret_tys,
+                name_to_key,
+                summaries,
+                ro_vars,
+                ro_fields,
+            );
             (BTreeSet::new(), w || !rf.is_empty())
         }
         ExprKind::StructLit { name, fields, .. } => {
@@ -1843,20 +2696,37 @@ fn expr_ro_info(
             if let Some(decl) = types.struct_fields.get(name) {
                 for (fname, fty, def_opt) in decl {
                     if let Some(init) = pmap.get(fname.as_str()).copied().or(def_opt.as_ref()) {
-                        let (sub_fs, sub_w) = expr_ro_info(init, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                        let (sub_fs, sub_w) = expr_ro_info(
+                            init,
+                            crate_name,
+                            var_tys,
+                            types,
+                            fn_ret_tys,
+                            name_to_key,
+                            summaries,
+                            ro_vars,
+                            ro_fields,
+                        );
                         let is_sub_struct = matches!(fty, Type::Struct(_))
                             || matches!(fty, Type::Generic { name: sub, .. } if types.struct_fields.contains_key(sub));
                         if is_sub_struct {
                             if sub_w {
                                 if matches!(init.kind, ExprKind::StructLit { .. }) {
                                     widened = true;
-                                } else if let Type::Struct(sn) | Type::Generic { name: sn, .. } = fty {
+                                } else if let Type::Struct(sn) | Type::Generic { name: sn, .. } =
+                                    fty
+                                {
                                     let collected: BTreeSet<String> = types
                                         .struct_slice_paths(sn)
-                                        .map(|ps| ps.iter().map(|p| format!("{}.{}", fname, p)).collect())
+                                        .map(|ps| {
+                                            ps.iter().map(|p| format!("{}.{}", fname, p)).collect()
+                                        })
                                         .unwrap_or_default();
                                     if collected.is_empty()
-                                        || collected.iter().any(|p| p.bytes().filter(|&b| b == b'.').count() >= MAX_RO_FIELD_DEPTH)
+                                        || collected.iter().any(|p| {
+                                            p.bytes().filter(|&b| b == b'.').count()
+                                                >= MAX_RO_FIELD_DEPTH
+                                        })
                                     {
                                         widened = true;
                                     } else {
@@ -1882,12 +2752,30 @@ fn expr_ro_info(
             }
             (out, widened)
         }
-        ExprKind::IfExpr { then_body, else_body, .. } => {
+        ExprKind::IfExpr {
+            then_body,
+            else_body,
+            ..
+        } => {
             let mut out = BTreeSet::new();
             let mut whole = false;
             for body in [then_body, else_body] {
-                if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = body.last() {
-                    let (fs, w) = expr_ro_info(ve, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                if let Some(Stmt {
+                    kind: StmtKind::Expr(ve),
+                    ..
+                }) = body.last()
+                {
+                    let (fs, w) = expr_ro_info(
+                        ve,
+                        crate_name,
+                        var_tys,
+                        types,
+                        fn_ret_tys,
+                        name_to_key,
+                        summaries,
+                        ro_vars,
+                        ro_fields,
+                    );
                     out.extend(fs);
                     whole |= w;
                 }
@@ -1902,8 +2790,22 @@ fn expr_ro_info(
                 if let Some(ref b) = a.binding {
                     arm_tys.remove(b);
                 }
-                if let Some(Stmt { kind: StmtKind::Expr(ve), .. }) = a.body.last() {
-                    let (fs, w) = expr_ro_info(ve, crate_name, &arm_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                if let Some(Stmt {
+                    kind: StmtKind::Expr(ve),
+                    ..
+                }) = a.body.last()
+                {
+                    let (fs, w) = expr_ro_info(
+                        ve,
+                        crate_name,
+                        &arm_tys,
+                        types,
+                        fn_ret_tys,
+                        name_to_key,
+                        summaries,
+                        ro_vars,
+                        ro_fields,
+                    );
                     out.extend(fs);
                     whole |= w;
                 }
@@ -1914,7 +2816,17 @@ fn expr_ro_info(
             "slice.from_str" | "os.env" | "os.argv" => (BTreeSet::new(), true),
             "slice.sub" | "slice.subslice" | "slice.from_array" | "slice.get" => {
                 let any = args.first().is_some_and(|a| {
-                    let (rf, w) = expr_ro_info(a, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                    let (rf, w) = expr_ro_info(
+                        a,
+                        crate_name,
+                        var_tys,
+                        types,
+                        fn_ret_tys,
+                        name_to_key,
+                        summaries,
+                        ro_vars,
+                        ro_fields,
+                    );
                     w || !rf.is_empty()
                 });
                 (BTreeSet::new(), any)
@@ -1936,7 +2848,17 @@ fn expr_ro_info(
                 }
                 if !whole {
                     let any_arg_ro = args.iter().any(|a| {
-                        let (rf, w) = expr_ro_info(a, crate_name, var_tys, types, fn_ret_tys, name_to_key, summaries, ro_vars, ro_fields);
+                        let (rf, w) = expr_ro_info(
+                            a,
+                            crate_name,
+                            var_tys,
+                            types,
+                            fn_ret_tys,
+                            name_to_key,
+                            summaries,
+                            ro_vars,
+                            ro_fields,
+                        );
                         w || !rf.is_empty()
                     });
                     if any_arg_ro {
@@ -2048,11 +2970,7 @@ fn collect_stmt_drop_effects(
     }
 }
 
-fn collect_expr_drop_effects(
-    e: &Expr,
-    drop_info: &DropInfo,
-    out_effects: &mut BTreeSet<String>,
-) {
+fn collect_expr_drop_effects(e: &Expr, drop_info: &DropInfo, out_effects: &mut BTreeSet<String>) {
     match &e.kind {
         ExprKind::StructLit {
             name,

@@ -1,33 +1,50 @@
 use crate::{Diagnostic, Verifier};
 use word_ast::ast::*;
+use word_hash::ProofCache;
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
-use word_hash::ProofCache;
 
 fn parse(src: &str) -> Program {
     let tokens = tokenize(src).expect("tokenize");
-    Parser::new(tokens).parse_program().unwrap_or_else(|e| panic!("parse: {e}\n{src}"))
+    Parser::new(tokens)
+        .parse_program()
+        .unwrap_or_else(|e| panic!("parse: {e}\n{src}"))
 }
 
 fn run(program: &Program) -> Vec<Diagnostic> {
     let dir = std::env::temp_dir().join(format!("word_verify_p3b_unused_{}", std::process::id()));
     let mut cache = ProofCache::load(&dir.to_string_lossy());
     let program = word_mono::monomorphize_program(program).expect("mono");
-    Verifier::new(&program).verify_program(&mut cache, false).diagnostics
+    Verifier::new(&program)
+        .verify_program(&mut cache, false)
+        .diagnostics
 }
 
 fn summary(d: &[Diagnostic]) -> Vec<(&'static str, &str, usize, &str)> {
-    d.iter().map(|x| (x.code, x.function.as_str(), x.line, x.message.as_str())).collect()
+    d.iter()
+        .map(|x| (x.code, x.function.as_str(), x.line, x.message.as_str()))
+        .collect()
 }
 
 fn check_ok(program: &Program, src: &str) {
     let d = run(program);
-    assert!(d.is_empty(), "expected a proof for:\n{}\ngot {:#?}", src, summary(&d));
+    assert!(
+        d.is_empty(),
+        "expected a proof for:\n{}\ngot {:#?}",
+        src,
+        summary(&d)
+    );
 }
 
 fn check_rejects(program: &Program, src: &str, code: &str) {
     let d = run(program);
-    assert!(d.iter().any(|x| x.code == code), "expected {} for:\n{}\ngot {:#?}", code, src, summary(&d));
+    assert!(
+        d.iter().any(|x| x.code == code),
+        "expected {} for:\n{}\ngot {:#?}",
+        code,
+        src,
+        summary(&d)
+    );
 }
 
 fn ok(src: &str) {
@@ -293,19 +310,34 @@ fn projections_cannot_be_stored_anywhere() {
         app_rejects(&in_main(body), "E_STACK_ESCAPE");
     }
     app_rejects(
-        &format!("struct Hold {{ i: Item }} {}", in_main("let h = Hold { i: vec_at(v, 0) };")),
+        &format!(
+            "struct Hold {{ i: Item }} {}",
+            in_main("let h = Hold { i: vec_at(v, 0) };")
+        ),
         "E_STACK_ESCAPE",
     );
     app_rejects(
-        &format!("enum E {{ K(Item), N }} {}", in_main("let h = E::K(vec_at(v, 0));")),
+        &format!(
+            "enum E {{ K(Item), N }} {}",
+            in_main("let h = E::K(vec_at(v, 0));")
+        ),
         "E_STACK_ESCAPE",
     );
     app_rejects(
-        &format!("fn set(inout x: i64) {{ x = 3 }} {}", in_main("set(vec_at_mut(v, 0).a);")),
+        &format!(
+            "fn set(inout x: i64) {{ x = 3 }} {}",
+            in_main("set(vec_at_mut(v, 0).a);")
+        ),
         "E_STACK_ESCAPE",
     );
-    app_rejects(&format!("fn f(view v: Vec<Item>) -> Item {FX} {{ ret vec_at(v, 0) }}"), "E_STACK_ESCAPE");
-    app_rejects(&format!("fn f() {FX} {{ let x = peek(vec_at(vec_new::<Item>(), 0)); }}"), "E_STACK_ESCAPE");
+    app_rejects(
+        &format!("fn f(view v: Vec<Item>) -> Item {FX} {{ ret vec_at(v, 0) }}"),
+        "E_STACK_ESCAPE",
+    );
+    app_rejects(
+        &format!("fn f() {FX} {{ let x = peek(vec_at(vec_new::<Item>(), 0)); }}"),
+        "E_STACK_ESCAPE",
+    );
 }
 
 #[test]
@@ -357,15 +389,24 @@ fn projections_of_one_container_do_not_alias() {
         app_rejects(&in_main(body), "E_ALIAS_CONFLICT");
     }
     app_rejects(
-        &format!("fn g(view x: Item, own v: Vec<Item>) {{}} {}", in_main("g(vec_at(v, 0), v);")),
+        &format!(
+            "fn g(view x: Item, own v: Vec<Item>) {{}} {}",
+            in_main("g(vec_at(v, 0), v);")
+        ),
         "E_ALIAS_CONFLICT",
     );
     app_rejects(
-        &format!("fn g(view x: Item, inout v: Vec<Item>) {{}} {}", in_main("g(vec_at(v, 0), v);")),
+        &format!(
+            "fn g(view x: Item, inout v: Vec<Item>) {{}} {}",
+            in_main("g(vec_at(v, 0), v);")
+        ),
         "E_ALIAS_CONFLICT",
     );
     app_rejects(
-        &format!("fn g(inout x: Item, view v: Vec<Item>) {{}} {}", in_main("g(vec_at_mut(v, 0), v);")),
+        &format!(
+            "fn g(inout x: Item, view v: Vec<Item>) {{}} {}",
+            in_main("g(vec_at_mut(v, 0), v);")
+        ),
         "E_ALIAS_CONFLICT",
     );
     app_rejects(
@@ -386,7 +427,10 @@ fn projections_of_one_container_do_not_alias() {
 
 #[test]
 fn projection_preconditions_and_element_facts() {
-    app_rejects(&format!("fn f(view v: Vec<Item>) {FX} {{ let x = peek(vec_at(v, 0)); }}"), "E_PRECOND_FAIL");
+    app_rejects(
+        &format!("fn f(view v: Vec<Item>) {FX} {{ let x = peek(vec_at(v, 0)); }}"),
+        "E_PRECOND_FAIL",
+    );
     app_rejects(
         &format!("fn f(view v: Vec<i64>, i: i64) -> i64 {FX} {{ if i < vec_len(v) {{ ret vec_get(v, i) }} ret 0 }}"),
         "E_PRECOND_FAIL",
@@ -396,14 +440,19 @@ fn projection_preconditions_and_element_facts() {
         "E_PRECOND_FAIL",
     );
     app_rejects(
-        &format!("fn f(view v: Vec<Item>) -> i64 req v.len > 0 {FX} {{ ret 100 / vec_at(v, 0).a }}"),
+        &format!(
+            "fn f(view v: Vec<Item>) -> i64 req v.len > 0 {FX} {{ ret 100 / vec_at(v, 0).a }}"
+        ),
         "E_DIV_BY_ZERO",
     );
     app_rejects(
         &format!("fn get(view s: Slice<i64>) {{}} fn f() {FX} {{ let v = vec_new::<i64>(); let s = vec_as_slice(v); }}"),
         "E_STACK_ESCAPE",
     );
-    app_rejects(&format!("fn f(own v: Vec<i64>) -> Slice<i64> {FX} {{ ret vec_as_slice(v) }}"), "E_STACK_ESCAPE");
+    app_rejects(
+        &format!("fn f(own v: Vec<i64>) -> Slice<i64> {FX} {{ ret vec_as_slice(v) }}"),
+        "E_STACK_ESCAPE",
+    );
     app_rejects(
         &format!("fn f() -> Slice<i64> {FX} {{ let v = vec_new::<i64>(); ret vec_as_slice(v) }}"),
         "E_STACK_ESCAPE",
@@ -465,9 +514,18 @@ fn type_invariants_are_proven_eagerly() {
 
 #[test]
 fn invariant_edges_fail_closed() {
-    rejects("opaque struct S { a: i64, b: i64 } inv a * b >= 0 fn f() {}", "E_CONTRACT_UNDECIDABLE");
-    rejects("opaque struct S { a: i64 } inv other >= 0 fn f() {}", "E_CONTRACT_UNDECIDABLE");
-    rejects(&format!("{RANGE} extern \"C\" {{ fn get() -> Range; }} fn f() {{}}"), "E_TYPE_INV");
+    rejects(
+        "opaque struct S { a: i64, b: i64 } inv a * b >= 0 fn f() {}",
+        "E_CONTRACT_UNDECIDABLE",
+    );
+    rejects(
+        "opaque struct S { a: i64 } inv other >= 0 fn f() {}",
+        "E_CONTRACT_UNDECIDABLE",
+    );
+    rejects(
+        &format!("{RANGE} extern \"C\" {{ fn get() -> Range; }} fn f() {{}}"),
+        "E_TYPE_INV",
+    );
     ok("opaque struct S { on: bool, n: i64 } inv !on || n > 0 fn f(s: S) -> i64 { if s.on == true { ret 10 / s.n } ret 0 }");
     rejects("opaque struct S { on: bool, n: i64 } inv !on || n > 0 fn f() { let s = S { on: true, n: 0 } }", "E_TYPE_INV");
     rejects("const LIMIT: i64 = 4; opaque struct S { n: i64 } inv n <= LIMIT fn f() { let LIMIT = 100; let s = S { n: LIMIT } }", "E_TYPE_INV");
@@ -499,8 +557,12 @@ const TFX: &str = "eff { thread, mem }";
 
 #[test]
 fn threads_are_joined_exactly_once() {
-    ok(&threads(&format!("fn f() -> i64 {TFX} {{ let t = thread.spawn(work, 1); ret thread.join(t) }}")));
-    ok(&threads(&format!("fn f() {TFX} {{ let a = thread.spawn(work, 1); let b = a; let x = thread.join(b); }}")));
+    ok(&threads(&format!(
+        "fn f() -> i64 {TFX} {{ let t = thread.spawn(work, 1); ret thread.join(t) }}"
+    )));
+    ok(&threads(&format!(
+        "fn f() {TFX} {{ let a = thread.spawn(work, 1); let b = a; let x = thread.join(b); }}"
+    )));
     ok(&threads(&format!("fn f(c: bool) {TFX} {{ let t = thread.spawn(work, 1); if c {{ let x = thread.join(t); }} else {{ let y = thread.join(t); }} }}")));
     ok(&threads(&format!("fn done(own t: Thread@Running) -> i64 eff {{ thread }} {{ ret thread.join(t) }} fn f() {TFX} {{ let x = done(thread.spawn(work, 1)); }}")));
     let leaks = [
@@ -513,13 +575,23 @@ fn threads_are_joined_exactly_once() {
         "if c { let t = thread.spawn(work, 1); }",
     ];
     for body in leaks {
-        rejects(&threads(&format!("fn f(c: bool) {TFX} {{ {body} }}")), "E_RESOURCE_LEAK");
+        rejects(
+            &threads(&format!("fn f(c: bool) {TFX} {{ {body} }}")),
+            "E_RESOURCE_LEAK",
+        );
     }
     rejects(
-        &threads(&format!("fn peek(view t: Thread@Running) {{}} fn f() {TFX} {{ peek(thread.spawn(work, 1)) }}")),
+        &threads(&format!(
+            "fn peek(view t: Thread@Running) {{}} fn f() {TFX} {{ peek(thread.spawn(work, 1)) }}"
+        )),
         "E_RESOURCE_LEAK",
     );
-    rejects(&threads(&format!("fn f() {TFX} {{ let a = [thread.spawn(work, 1)]; }}")), "E_RESOURCE_LEAK");
+    rejects(
+        &threads(&format!(
+            "fn f() {TFX} {{ let a = [thread.spawn(work, 1)]; }}"
+        )),
+        "E_RESOURCE_LEAK",
+    );
     rejects(&threads(&format!("struct H {{ t: Thread@Running }} fn f() {TFX} {{ let h = H {{ t: thread.spawn(work, 1) }}; }}")), "E_RESOURCE_LEAK");
     rejects(&threads(&format!("enum E {{ T(Thread@Running), N }} fn f() {TFX} {{ let h = E::T(thread.spawn(work, 1)); }}")), "E_UNSUPPORTED_DROP");
     rejects(
@@ -530,11 +602,28 @@ fn threads_are_joined_exactly_once() {
         &threads(&format!("fn f() {TFX} {{ let t = thread.spawn(work, 1); let i = 0; while i < 2 inv i >= 0 dec 2 - i {{ let a = thread.join(t); i = i + 1 }} }}")),
         "E_LINEAR_LOOP_VIOLATION",
     );
-    rejects(&threads("fn f(view t: Thread@Running) eff { thread } { let x = thread.join(t); }"), "E_VIEW_MOVE");
-    rejects(&threads("fn f(inout t: Thread@Running) eff { thread } { let x = thread.join(t); }"), "E_VIEW_MOVE");
-    rejects(&threads(&format!("fn f() {TFX} {{ let t = thread.spawn(work, 1); consume t; }}")), "E_HANDLE_RAW_CONSUME");
-    rejects("fn f() eff { thread } { let t = new Thread@Running; let x = thread.join(t); }", "E_HANDLE_FORGERY");
-    rejects("resource Thread [Running] fn f() {}", "E_RESOURCE_DUPLICATE");
+    rejects(
+        &threads("fn f(view t: Thread@Running) eff { thread } { let x = thread.join(t); }"),
+        "E_VIEW_MOVE",
+    );
+    rejects(
+        &threads("fn f(inout t: Thread@Running) eff { thread } { let x = thread.join(t); }"),
+        "E_VIEW_MOVE",
+    );
+    rejects(
+        &threads(&format!(
+            "fn f() {TFX} {{ let t = thread.spawn(work, 1); consume t; }}"
+        )),
+        "E_HANDLE_RAW_CONSUME",
+    );
+    rejects(
+        "fn f() eff { thread } { let t = new Thread@Running; let x = thread.join(t); }",
+        "E_HANDLE_FORGERY",
+    );
+    rejects(
+        "resource Thread [Running] fn f() {}",
+        "E_RESOURCE_DUPLICATE",
+    );
 }
 
 #[test]
@@ -553,7 +642,11 @@ fn threads_never_receive_borrows() {
         rejects(src, "E_THREAD_BORROW");
     }
     app_rejects(
-        &format!("fn wk(own x: Item) -> i64 {{ ret x.a }} {}", in_main("let t = thread.spawn(wk, vec_at(v, 0));").replace("raw_mem", "raw_mem, thread")),
+        &format!(
+            "fn wk(own x: Item) -> i64 {{ ret x.a }} {}",
+            in_main("let t = thread.spawn(wk, vec_at(v, 0));")
+                .replace("raw_mem", "raw_mem, thread")
+        ),
         "E_THREAD_BORROW",
     );
 }
@@ -565,8 +658,14 @@ fn spawned_functions_keep_their_contract() {
     rejects(&format!("fn w(x: i64) -> i64 eff {{ raw_mem, mem }} {{ ret x }} fn f() {fx} {{ let t = thread.spawn(w, 0); let y = thread.join(t); }}"), "E_EFFECT_DENIED");
     rejects(&format!("fn w(x: i64) -> i64 eff {{ diverge }} {{ ret x }} fn f() {fx} {{ let t = thread.spawn(w, 0); let y = thread.join(t); }}"), "E_THREAD_TARGET");
     rejects(&format!("fn w(x: i64, y: i64) -> i64 {{ ret x }} fn f() {fx} {{ let t = thread.spawn(w, 0); let y = thread.join(t); }}"), "E_THREAD_TARGET");
-    rejects(&format!("fn w(x: i64) -> i64 {fx} {{ let t = thread.spawn(w, x); ret thread.join(t) }}"), "E_RECURSION_NON_TOTAL");
-    rejects(&threads("fn f() { let t = thread.spawn(work, 0); let y = thread.join(t); }"), "E_EFFECT_DENIED");
+    rejects(
+        &format!("fn w(x: i64) -> i64 {fx} {{ let t = thread.spawn(w, x); ret thread.join(t) }}"),
+        "E_RECURSION_NON_TOTAL",
+    );
+    rejects(
+        &threads("fn f() { let t = thread.spawn(work, 0); let y = thread.join(t); }"),
+        "E_EFFECT_DENIED",
+    );
     rejects(&format!("fn w(x: i64) -> i64 ens ret > x && ret < x {{ rt.trap(); }} fn f(n: i64) {fx} {{ let t = thread.spawn(w, 0); let y = thread.join(t); let z = 1 / n; }}"), "E_DIV_BY_ZERO");
 }
 
@@ -575,18 +674,38 @@ fn borrows_through_projections_cannot_outlive_their_owner() {
     let shared = "struct S { n: i64 } drop S(self) {} struct B { a: S, b: i64 } drop B(self) {}
         fn text(view s: S) -> Slice<u8> { ret slice.from_str(\"a\") }
         fn at(view b: B) -> view S { ret b.a }";
-    rejects(&format!("{shared} fn f(own b: B) {{ let x = text(at(b)); }}"), "E_STACK_ESCAPE");
-    rejects(&format!("{shared} fn f(own b: B) -> Slice<u8> {{ ret text(at(b)) }}"), "E_STACK_ESCAPE");
-    ok(&format!("{shared} fn f(view b: B) -> Slice<u8> {{ ret text(at(b)) }}"));
-    rejects(&format!("{shared} fn g(view s: S, own b: B) {{}} fn f(own b: B) {{ g(at(b), b) }}"), "E_ALIAS_CONFLICT");
-    rejects(&format!("{shared} fn g(inout s: S) {{}} fn f(view b: B) {{ g(at(b)) }}"), "E_STACK_ESCAPE");
+    rejects(
+        &format!("{shared} fn f(own b: B) {{ let x = text(at(b)); }}"),
+        "E_STACK_ESCAPE",
+    );
+    rejects(
+        &format!("{shared} fn f(own b: B) -> Slice<u8> {{ ret text(at(b)) }}"),
+        "E_STACK_ESCAPE",
+    );
+    ok(&format!(
+        "{shared} fn f(view b: B) -> Slice<u8> {{ ret text(at(b)) }}"
+    ));
+    rejects(
+        &format!("{shared} fn g(view s: S, own b: B) {{}} fn f(own b: B) {{ g(at(b), b) }}"),
+        "E_ALIAS_CONFLICT",
+    );
+    rejects(
+        &format!("{shared} fn g(inout s: S) {{}} fn f(view b: B) {{ g(at(b)) }}"),
+        "E_STACK_ESCAPE",
+    );
 
     let owned = "struct S { n: i64 } drop S(self) {}
         fn text(view s: S) -> Slice<u8> { ret slice.from_str(\"a\") }
         fn use_both(x: Slice<u8>, n: i64) {}
         fn eat(own s: S) -> i64 { ret 0 }";
-    rejects(&format!("{owned} fn f(own s: S) {{ use_both(text(s), eat(s)) }}"), "E_ALIAS_CONFLICT");
-    rejects(&format!("{owned} fn f(own s: S) {{ use_both(slice.sub(text(s), 0, 0), eat(s)) }}"), "E_ALIAS_CONFLICT");
+    rejects(
+        &format!("{owned} fn f(own s: S) {{ use_both(text(s), eat(s)) }}"),
+        "E_ALIAS_CONFLICT",
+    );
+    rejects(
+        &format!("{owned} fn f(own s: S) {{ use_both(slice.sub(text(s), 0, 0), eat(s)) }}"),
+        "E_ALIAS_CONFLICT",
+    );
 }
 
 #[test]
@@ -601,8 +720,17 @@ fn slices_borrowed_through_view_are_read_only_behind_any_wrapper() {
         fn wr(s: Slice<i64>) {}
         fn wrh(h: H) {}
         fn wre(e: E) {}";
-    for body in ["wr(all(v))", "wrh(hold(v))", "wre(en(v))", "wr(id(all(v)))", "slice.set(all(v), 0, 1)"] {
-        rejects(&format!("{base} fn f(own v: V) eff {{ mem, raw_mem }} {{ {body} }}"), "E_VIEW_MUTATE");
+    for body in [
+        "wr(all(v))",
+        "wrh(hold(v))",
+        "wre(en(v))",
+        "wr(id(all(v)))",
+        "slice.set(all(v), 0, 1)",
+    ] {
+        rejects(
+            &format!("{base} fn f(own v: V) eff {{ mem, raw_mem }} {{ {body} }}"),
+            "E_VIEW_MUTATE",
+        );
     }
 }
 
@@ -632,7 +760,9 @@ fn shadowed_bindings_in_branches_do_not_leak_facts() {
             &format!("{q} fn f(c: i64) {{ let r = Q {{ a: 1 }}; {body} if c == 0 {{ let z = 10 / (r.a - 1); }} }}"),
             "E_DIV_BY_ZERO",
         );
-        ok(&format!("{q} fn f(c: i64) {{ let r = Q {{ a: 1 }}; {body} let z = 10 / r.a; }}"));
+        ok(&format!(
+            "{q} fn f(c: i64) {{ let r = Q {{ a: 1 }}; {body} let z = 10 / r.a; }}"
+        ));
     }
 }
 
@@ -665,24 +795,43 @@ fn zeroed_or_uninitialised_opaque_values_cannot_be_made() {
     ] {
         rejects(&format!("{r} {body}"), "E_TYPE_MISMATCH");
     }
-    rejects("opaque struct R { lo: i64 = 5 } inv lo == 0 fn f() { let s = R { }; }", "E_TYPE_INV");
-    rejects(&format!("{r} fn z(inout x: i64) {{ x = 0 }} fn f(inout a: [R; 2]) {{ z(a[0].lo) }}"), "E_TYPE_INV");
+    rejects(
+        "opaque struct R { lo: i64 = 5 } inv lo == 0 fn f() { let s = R { }; }",
+        "E_TYPE_INV",
+    );
+    rejects(
+        &format!("{r} fn z(inout x: i64) {{ x = 0 }} fn f(inout a: [R; 2]) {{ z(a[0].lo) }}"),
+        "E_TYPE_INV",
+    );
 }
 
 #[test]
 fn threads_are_rejected_on_targets_without_them() {
-    let src = threads(&format!("fn f() {TFX} {{ let t = thread.spawn(work, 1); let x = thread.join(t); }}"));
+    let src = threads(&format!(
+        "fn f() {TFX} {{ let t = thread.spawn(work, 1); let x = thread.join(t); }}"
+    ));
     let dir = std::env::temp_dir().join(format!("word_verify_p3b_wasm_{}", std::process::id()));
     let mut cache = ProofCache::load(&dir.to_string_lossy());
     let program = parse(&src);
-    let d = Verifier::new_for_target(&program, "wasm32").verify_program(&mut cache, false).diagnostics;
-    assert!(d.iter().any(|x| x.code == "E_TARGET_UNSUPPORTED"), "{:?}", summary(&d));
+    let d = Verifier::new_for_target(&program, "wasm32")
+        .verify_program(&mut cache, false)
+        .diagnostics;
+    assert!(
+        d.iter().any(|x| x.code == "E_TARGET_UNSUPPORTED"),
+        "{:?}",
+        summary(&d)
+    );
 }
 
 #[test]
 fn preconditions_may_call_pure_definitions() {
     let base = "struct P { n: i64 } fn len(view p: P) -> i64 ens ret == p.n { ret p.n }
         fn need(view p: P, i: i64) req i >= 0 && i < len(p) {}";
-    ok(&format!("{base} fn f(view q: P) req q.n > 3 {{ need(q, 3) }}"));
-    rejects(&format!("{base} fn f(view q: P) req q.n > 3 {{ need(q, 4) }}"), "E_PRECOND_FAIL");
+    ok(&format!(
+        "{base} fn f(view q: P) req q.n > 3 {{ need(q, 3) }}"
+    ));
+    rejects(
+        &format!("{base} fn f(view q: P) req q.n > 3 {{ need(q, 4) }}"),
+        "E_PRECOND_FAIL",
+    );
 }

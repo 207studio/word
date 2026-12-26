@@ -4,7 +4,9 @@ use word_ast::ast::Span;
 use word_ast::sourcemap::SourceMap;
 use word_parse::lexer::{Token, TokenKind};
 
-use super::{span_error, AliasDecl, FileScope, RawCatalog, RawSymKind, ResolvedExports, TokenizedFile};
+use super::{
+    span_error, AliasDecl, FileScope, RawCatalog, RawSymKind, ResolvedExports, TokenizedFile,
+};
 use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
 
@@ -89,7 +91,11 @@ impl AliasScope<'_> {
         if ident == self.spec.ident {
             return own(name);
         }
-        let dep = self.spec.deps.iter().find(|dep| self.graph.crates[*dep].ident == ident)?;
+        let dep = self
+            .spec
+            .deps
+            .iter()
+            .find(|dep| self.graph.crates[*dep].ident == ident)?;
         self.exported(dep, name)
     }
 
@@ -150,9 +156,9 @@ impl AliasScope<'_> {
                     continue;
                 }
                 stack.pop();
-                let size = inner[i]
-                    .iter()
-                    .fold(written[i], |sum, &j| sum.saturating_add(sizes[j].unwrap_or(1)));
+                let size = inner[i].iter().fold(written[i], |sum, &j| {
+                    sum.saturating_add(sizes[j].unwrap_or(1))
+                });
                 if size > MAX_ALIAS_NODES {
                     let decl = &decls[i];
                     return Err(self.over_budget(

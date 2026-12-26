@@ -12,10 +12,10 @@ use std::os::unix::fs::PermissionsExt;
 
 use word_ast::ast::{Expr, ExprKind, Program, Stmt, StmtKind};
 use word_ir::debug::DebugInfo;
-use word_ir::regalloc::{allocate_with_immediates, Allocation, CopyOp, Location};
+use word_ir::regalloc::{allocate_with_caller_saved, Allocation, CopyOp, Location};
 use word_ir::{
-    align_up_i32, BasicBlock, Inst, IntrinsicKind, IrFunc, IrModule, IrRetTy, IrType,
-    IrUnOp, MemWidth, Terminator, ValueId,
+    align_up_i32, BasicBlock, Inst, IntrinsicKind, IrFunc, IrModule, IrRetTy, IrType, IrUnOp,
+    MemWidth, Terminator, ValueId,
 };
 use word_ir_lower::{compile_to_ir, LowerOptions};
 
@@ -56,8 +56,11 @@ const R8: Reg = Reg::new(8);
 const R9: Reg = Reg::new(9);
 const R10: Reg = Reg::new(10);
 const R11: Reg = Reg::new(11);
+const XMM0: Reg = Reg::new(0);
 
 const CALLEE_SAVED: [u8; 5] = [3, 12, 13, 14, 15];
+const CALLER_SAVED: [u8; 2] = [8, 9];
+const XMM_POOL: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
 const ABI_ARG_REGS: [Reg; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 
 fn rex(w: bool, r: bool, x: bool, b: bool) -> u8 {
@@ -170,7 +173,10 @@ fn stmts_call_callee(stmts: &[Stmt], target: &str) -> bool {
                     return true;
                 }
             }
-            StmtKind::Match { scrutinee, arms } | StmtKind::LetMatch { scrutinee, arms, .. } => {
+            StmtKind::Match { scrutinee, arms }
+            | StmtKind::LetMatch {
+                scrutinee, arms, ..
+            } => {
                 if expr_calls_callee(scrutinee, target)
                     || arms.iter().any(|a| {
                         a.pattern
@@ -219,6 +225,7 @@ fn expr_calls_callee(expr: &Expr, target: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operand {
     Reg(Reg),
+    Xmm(Reg),
     Stack(i32),
     Imm(i32),
 }
@@ -227,15 +234,23 @@ impl Operand {
     fn output(self) -> Reg {
         match self {
             Self::Reg(reg) => reg,
-            Self::Stack(_) => RAX,
+            Self::Stack(_) | Self::Xmm(_) => RAX,
             Self::Imm(_) => unreachable!("immediate destination"),
         }
     }
 
-    fn float_disp(self) -> Result<i32, String> {
+    fn float(self) -> Result<Self, String> {
         match self {
-            Self::Stack(disp) => Ok(disp),
-            _ => Err("codegen (x64): expected a floating-point spill".to_string()),
+            Self::Xmm(_) | Self::Stack(_) => Ok(self),
+            _ => Err("codegen (x64): expected a floating-point operand".to_string()),
+        }
+    }
+
+    fn xmm_output(self) -> Reg {
+        match self {
+            Self::Xmm(reg) => reg,
+            Self::Stack(_) => XMM0,
+            _ => unreachable!("expected floating-point destination"),
         }
     }
 }
@@ -249,9 +264,10 @@ struct FrameLayout {
 
 impl FrameLayout {
     fn build(func: &IrFunc) -> Result<Self, String> {
-        let allocation = allocate_with_immediates(func, &CALLEE_SAVED, &[], |v| {
-            i32::try_from(v).is_ok()
-        });
+        let allocation =
+            allocate_with_caller_saved(func, &CALLEE_SAVED, &[], &CALLER_SAVED, &XMM_POOL, |v| {
+                i32::try_from(v).is_ok()
+            });
         let words = allocation.spills + allocation.used_gprs.len();
         let mut used = i32::try_from(words)
             .ok()
@@ -295,7 +311,7 @@ impl FrameLayout {
             Location::Reg(id) => Operand::Reg(Reg::new(id)),
             Location::Stack(i) => Operand::Stack(-(self.saved_bytes() as i32 + (i as i32 + 1) * 8)),
             Location::Immediate(v) => Operand::Imm(v as i32),
-            Location::FReg(_) => unreachable!("no floating-point register pool"),
+            Location::FReg(id) => Operand::Xmm(Reg::new(id)),
         }
     }
 
@@ -314,6 +330,7 @@ pub struct CodegenX64 {
     str_fixups: Vec<(usize, usize)>,
     bss_fixups: Vec<usize>,
     fn_offsets: BTreeMap<String, usize>,
+    lines: word_ir::debug::LineTable,
     call_fixups: Vec<(usize, String)>,
     extern_fixups: Vec<(usize, String)>,
     is_baremetal: bool,
@@ -336,6 +353,7 @@ impl CodegenX64 {
             str_fixups: Vec::new(),
             bss_fixups: Vec::new(),
             fn_offsets: BTreeMap::new(),
+            lines: word_ir::debug::LineTable::default(),
             call_fixups: Vec::new(),
             extern_fixups: Vec::new(),
             is_baremetal,
@@ -449,7 +467,11 @@ impl CodegenX64 {
         program: &Program,
         load_addr: u64,
     ) -> Result<Vec<u8>, String> {
-        Self::compile_to_baremetal_bytes_with_opt(program, load_addr, word_ir_lower::OptLevel::Release)
+        Self::compile_to_baremetal_bytes_with_opt(
+            program,
+            load_addr,
+            word_ir_lower::OptLevel::Release,
+        )
     }
 
     pub fn compile_to_baremetal_bytes_with_opt(
@@ -621,7 +643,9 @@ impl CodegenX64 {
     }
 
     fn emit_enable_sse(&mut self) {
-        self.emit(&[0x0f, 0x20, 0xc0, 0x66, 0x25, 0xfb, 0xff, 0x66, 0x83, 0xc8, 0x02]);
+        self.emit(&[
+            0x0f, 0x20, 0xc0, 0x66, 0x25, 0xfb, 0xff, 0x66, 0x83, 0xc8, 0x02,
+        ]);
         self.emit(&[0x0f, 0x22, 0xc0, 0x0f, 0x20, 0xe0, 0x66, 0x0d, 0x00, 0x06]);
         self.emit(&[0x0f, 0x22, 0xe0]);
     }
@@ -632,7 +656,7 @@ impl CodegenX64 {
         if let Some(c) = func.leaf_const_ret {
             self.emit_mov_rax_imm64(c);
             if matches!(func.ret_ty, IrRetTy::Scalar(t) if t.is_float()) {
-                self.emit_movq_xmm_rax(0);
+                self.emit_gpr_to_xmm(XMM0, RAX);
             }
             self.emit(&[0xc3]);
             return Ok(());
@@ -722,6 +746,7 @@ impl CodegenX64 {
     fn emit_read(&mut self, dst: Reg, src: Operand) {
         match src {
             Operand::Reg(reg) => self.emit_mov_reg_reg(dst, reg),
+            Operand::Xmm(reg) => self.emit_xmm_to_gpr(dst, reg, true),
             Operand::Stack(disp) => self.emit_load_rbp(dst, disp),
             Operand::Imm(v) => self.emit_mov_reg_imm64(dst, i64::from(v)),
         }
@@ -730,6 +755,7 @@ impl CodegenX64 {
     fn emit_write(&mut self, dst: Operand, src: Reg) {
         match dst {
             Operand::Reg(reg) => self.emit_mov_reg_reg(reg, src),
+            Operand::Xmm(reg) => self.emit_gpr_to_xmm(reg, src),
             Operand::Stack(disp) => self.emit_store_rbp(disp, src),
             Operand::Imm(_) => unreachable!("immediate destination"),
         }
@@ -745,11 +771,18 @@ impl CodegenX64 {
     }
 
     fn emit_copy(&mut self, dst: Operand, src: Operand) {
-        if let Operand::Reg(reg) = dst {
-            self.emit_read(reg, src);
-        } else {
-            let reg = self.input_reg(src, R11);
-            self.emit_write(dst, reg);
+        if dst == src {
+            return;
+        }
+        match (dst, src) {
+            (Operand::Reg(reg), _) => self.emit_read(reg, src),
+            (_, Operand::Reg(reg)) => self.emit_write(dst, reg),
+            (Operand::Xmm(reg), _) => self.emit_xmm_read(reg, src),
+            (Operand::Stack(disp), Operand::Xmm(reg)) => self.emit_xmm_store(RBP, disp, reg, false),
+            _ => {
+                self.emit_read(R11, src);
+                self.emit_write(dst, R11);
+            }
         }
     }
 
@@ -771,6 +804,7 @@ impl CodegenX64 {
         inst: &Inst,
     ) -> Result<(), String> {
         match inst {
+            Inst::SourceLine(source) => self.lines.record(self.code.len(), *source),
             Inst::ConstInt { dst, val, .. } => {
                 let dst = frame.value(*dst)?;
                 if !matches!(dst, Operand::Imm(_)) {
@@ -795,9 +829,7 @@ impl CodegenX64 {
                 let lhs = frame.value(*lhs)?;
                 let rhs = frame.value(*rhs)?;
                 if ty.is_float() {
-                    self.emit_movq_xmm_rbp(0, lhs.float_disp()?);
-                    self.emit_movq_xmm_rbp(1, rhs.float_disp()?);
-                    self.emit_float_binop(*op, ty, dst)?;
+                    self.emit_float_binop(*op, ty, dst, lhs.float()?, rhs.float()?)?;
                 } else {
                     self.emit_int_binop(*op, ty.is_unsigned64(), dst, lhs, rhs)?;
                 }
@@ -837,9 +869,7 @@ impl CodegenX64 {
                 let dst = frame.value(*dst)?;
                 let src = frame.value(*val)?;
                 if from.is_float() || to.is_float() {
-                    self.emit_read(RAX, src);
-                    self.emit_float_cast(*from, *to);
-                    self.emit_write(dst, RAX);
+                    self.emit_float_cast(*from, *to, dst, src);
                 } else {
                     self.emit_int_cast(dst, src, *to);
                 }
@@ -874,8 +904,7 @@ impl CodegenX64 {
             } => {
                 let base = self.input_reg(frame.value(*addr)?, R10);
                 let dst = frame.value(*dst)?;
-                self.emit_load_reg_disp(dst.output(), base, *offset, *width);
-                self.emit_write(dst, dst.output());
+                self.emit_value_load(dst, base, None, *offset, *width);
             }
             Inst::Store {
                 addr,
@@ -884,8 +913,13 @@ impl CodegenX64 {
                 width,
             } => {
                 let base = self.input_reg(frame.value(*addr)?, R10);
-                let src = self.input_reg(frame.value(*val)?, R11);
-                self.emit_store_reg_disp(base, *offset, src, *width);
+                let src = frame.value(*val)?;
+                if let Operand::Xmm(reg) = src {
+                    self.emit_xmm_store(base, *offset, reg, *width == MemWidth::F32);
+                } else {
+                    let reg = self.input_reg(src, R11);
+                    self.emit_store_reg_disp(base, *offset, reg, *width);
+                }
             }
             Inst::MemCopy { dst, src, size } => {
                 if *size <= 0 {
@@ -1054,7 +1088,10 @@ impl CodegenX64 {
             }
             IntrinsicKind::MemRealloc => {
                 let [ptr, old, new] = args else {
-                    return Err(format!("codegen (x64): MemRealloc expects 3 args, got {}", args.len()));
+                    return Err(format!(
+                        "codegen (x64): MemRealloc expects 3 args, got {}",
+                        args.len()
+                    ));
                 };
                 self.emit_read(RDI, frame.value(*ptr)?);
                 self.emit_read(RSI, frame.value(*old)?);
@@ -1193,9 +1230,7 @@ impl CodegenX64 {
                     ));
                 }
                 self.emit_read(RDI, frame.value(args[0])?);
-                self.emit(&[
-                    0x31, 0xf6, 0x31, 0xd2, 0xb8, 43, 0, 0, 0, 0x0f, 0x05,
-                ]);
+                self.emit(&[0x31, 0xf6, 0x31, 0xd2, 0xb8, 43, 0, 0, 0, 0x0f, 0x05]);
             }
             IntrinsicKind::NetTcpConnect => {
                 if args.len() != 2 {
@@ -1219,8 +1254,8 @@ impl CodegenX64 {
                 self.emit_read(RSI, frame.value(args[1])?);
                 self.emit_read(RDX, frame.value(args[2])?);
                 self.emit(&[
-                    0x41, 0xba, 0x00, 0x40, 0x00, 0x00, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8, 44, 0, 0, 0, 0x0f,
-                    0x05,
+                    0x41, 0xba, 0x00, 0x40, 0x00, 0x00, 0x45, 0x31, 0xc0, 0x45, 0x31, 0xc9, 0xb8,
+                    44, 0, 0, 0, 0x0f, 0x05,
                 ]);
             }
             IntrinsicKind::NetRecv => {
@@ -1402,6 +1437,9 @@ impl CodegenX64 {
             Terminator::Return { val, len } => {
                 if let Some(sret_disp) = frame.sret_disp {
                     self.emit_load_rbp(RAX, sret_disp);
+                } else if matches!(func.ret_ty, IrRetTy::Scalar(t) if t.is_float()) {
+                    let v = val.ok_or("codegen (x64): missing float return value")?;
+                    self.emit_xmm_read(XMM0, frame.value(v)?.float()?);
                 } else {
                     if let Some(v) = val {
                         self.emit_read(RAX, frame.value(*v)?);
@@ -1410,9 +1448,6 @@ impl CodegenX64 {
                     }
                     if let Some(l) = len {
                         self.emit_read(RDX, frame.value(*l)?);
-                    }
-                    if matches!(func.ret_ty, IrRetTy::Scalar(t) if t.is_float()) {
-                        self.emit_movq_xmm_rax(0);
                     }
                 }
                 self.emit_epilogue(frame);
@@ -1468,7 +1503,11 @@ impl CodegenX64 {
 
     fn emit_rip_address(&mut self, dst: Operand) -> usize {
         let reg = dst.output();
-        self.emit(&[rex(true, reg.ext, false, false), 0x8d, 0x05 | (reg.code << 3)]);
+        self.emit(&[
+            rex(true, reg.ext, false, false),
+            0x8d,
+            0x05 | (reg.code << 3),
+        ]);
         let pos = self.code.len();
         self.emit_i32(0);
         self.emit_write(dst, reg);
@@ -1605,7 +1644,9 @@ impl CodegenX64 {
 
         self.emit(&[0x48, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00]);
         self.emit(&[0x48, 0xc7, 0xc7, 0x01, 0x00, 0x00, 0x00]);
-        self.emit(&[0x4c, 0x89, 0xce, 0x4c, 0x89, 0xc2, 0x4c, 0x29, 0xca, 0x0f, 0x05]);
+        self.emit(&[
+            0x4c, 0x89, 0xce, 0x4c, 0x89, 0xc2, 0x4c, 0x29, 0xca, 0x0f, 0x05,
+        ]);
 
         self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
     }
@@ -1620,7 +1661,9 @@ impl CodegenX64 {
         self.emit_store_rbp(-8, RAX);
         self.emit(&[0xc6, 0x45, 0xf0, 0x0a]);
         self.emit_lea_rbp(RSI, -16);
-        self.emit(&[0xbf, 1, 0, 0, 0, 0xba, 1, 0, 0, 0, 0xb8, 1, 0, 0, 0, 0x0f, 0x05]);
+        self.emit(&[
+            0xbf, 1, 0, 0, 0, 0xba, 1, 0, 0, 0, 0xb8, 1, 0, 0, 0, 0x0f, 0x05,
+        ]);
         self.emit_load_rbp(RCX, -8);
         self.emit(&[0x48, 0x01, 0xc8, 0xc9, 0xc3]);
     }
@@ -1833,9 +1876,7 @@ impl CodegenX64 {
         self.emit_mov_reg_reg(RDI, RAX);
         self.emit(&[0x48, 0x8d, 0xb4, 0x24]);
         self.emit_i32(4152);
-        self.emit(&[
-            0x31, 0xd2, 0x45, 0x31, 0xd2, 0xb8, 61, 0, 0, 0, 0x0f, 0x05,
-        ]);
+        self.emit(&[0x31, 0xd2, 0x45, 0x31, 0xd2, 0xb8, 61, 0, 0, 0, 0x0f, 0x05]);
         self.emit(&[0x48, 0x85, 0xc0]);
         let js_wait_err = self.emit_jcc_placeholder(0x88);
         self.emit(&[0x8b, 0x84, 0x24]);
@@ -1870,9 +1911,7 @@ fn wrap_elf64_pie_wx(
     let bss_vaddr = total_size.next_multiple_of(page);
     let mut out = Vec::with_capacity(total_size as usize);
 
-    out.extend_from_slice(&[
-        0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ]);
+    out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     out.extend_from_slice(&3u16.to_le_bytes());
     out.extend_from_slice(&62u16.to_le_bytes());
     out.extend_from_slice(&1u32.to_le_bytes());
@@ -1918,7 +1957,8 @@ fn wrap_elf64_pie_wx(
     out.extend_from_slice(&16u64.to_le_bytes());
 
     if let Some(debug) = debug {
-        let functions = debug.functions(&cg.fn_offsets, entry, header_size, cg.code.len())?;
+        let functions =
+            debug.functions(&cg.fn_offsets, &cg.lines, entry, header_size, cg.code.len())?;
         object::append_debug_sections(
             &mut out,
             cg.code,
@@ -1968,9 +2008,9 @@ mod tests {
         };
         let fast = compile(OptLevel::Fast);
         let frame = super::FrameLayout::build(&fast.functions[0]).unwrap();
-        assert_eq!(frame.allocation.used_gprs, [3, 12, 13]);
+        assert_eq!(frame.allocation.used_gprs, [3, 12]);
         assert_eq!(frame.allocation.spills, 0);
-        assert_eq!(frame.slot_disps, [-32]);
+        assert_eq!(frame.slot_disps, [-24]);
         assert_eq!(frame.frame_size, 32);
 
         let module = compile(OptLevel::Release);
@@ -1981,10 +2021,63 @@ mod tests {
         assert_eq!(frame.frame_size, 16);
         let mut cg = CodegenX64::new(&module, false);
         cg.compile_ir_fn(&module, f).unwrap();
+        assert!(cg.code.windows(4).any(|w| w == [0x4c, 0x6b, 0xc3, 7]));
         assert!(cg
             .code
             .starts_with(&[0x55, 0x48, 0x89, 0xe5, 0x53, 0x41, 0x54]));
         assert!(cg.code.ends_with(&[0x41, 0x5c, 0x5b, 0x5d, 0xc3]));
+    }
+
+    #[test]
+    fn live_values_avoid_volatile_registers_at_calls_and_intrinsics() {
+        use super::{FrameLayout, Inst, Location, CALLEE_SAVED};
+        use word_ir::IrBinOp;
+
+        for call in [
+            "let _ = clobber(a);",
+            "let _ = io.println(a);",
+            "let _ = os.syscall6(3, a, 0, 0, 0, 1, 2);",
+        ] {
+            let program = parse(&format!(
+                r#"
+                extern "C" {{ fn clobber(a: i64) -> i64; }}
+                pub extern "C" fn keep(a: i64, b: f64) -> i64 eff {{ ffi, io, os }} {{
+                    let x = a * 7;
+                    let z = a * 11;
+                    let y = b + 2.5;
+                    {call}
+                    ret x + z + (y as i64);
+                }}"#
+            ));
+            let module = super::compile_to_ir(
+                &program,
+                super::LowerOptions {
+                    keep_pub_exports: true,
+                },
+            )
+            .unwrap();
+            let f = &module.functions[0];
+            let frame = FrameLayout::build(f).unwrap();
+            let mut live = Vec::new();
+            for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+                match inst {
+                    Inst::BinOp {
+                        op: IrBinOp::Mul | IrBinOp::FAdd,
+                        dst,
+                        ..
+                    } => live.push(frame.allocation.location(*dst).unwrap()),
+                    Inst::ExternCall { .. } | Inst::Intrinsic { .. } => break,
+                    _ => {}
+                }
+            }
+            assert!(
+                matches!(live.as_slice(), [Location::Reg(x), Location::Reg(z), Location::Stack(_)]
+                    if CALLEE_SAVED.contains(x) && CALLEE_SAVED.contains(z) && x != z),
+                "{call}: {live:?}"
+            );
+            let mut cg = CodegenX64::new(&module, false);
+            cg.compile_ir_fn(&module, f).unwrap();
+        }
     }
 
     #[test]
@@ -1993,7 +2086,8 @@ mod tests {
         use word_ir::{IrBinOp, MemWidth};
 
         let module =
-            super::compile_to_ir(&parse("fn main() -> i64 { ret 0; }"), Default::default()).unwrap();
+            super::compile_to_ir(&parse("fn main() -> i64 { ret 0; }"), Default::default())
+                .unwrap();
         let mut cg = CodegenX64::new(&module, false);
         let [a, b, out] = [12, 13, 14].map(Reg::new);
         let [lhs, rhs, dst] = [a, b, out].map(Operand::Reg);

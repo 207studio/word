@@ -10,11 +10,11 @@ mod gate_v12_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashSet};
-    use word_ast::*;
     use crate::fold_module_consts;
     use crate::lexer::{tokenize, TokenKind};
     use crate::parser::Parser;
+    use std::collections::{BTreeMap, HashSet};
+    use word_ast::*;
 
     fn parse(src: &str) -> Result<Program, String> {
         let tokens = tokenize(src)?;
@@ -49,54 +49,82 @@ mod tests {
         let b = "const B: Small = D + C as i64 const LOOP: i64 = SELF
                  const G: f64 = F as f64 type Small = Byte";
         let c = "const D: i64 = 4 type Byte = u8 const E: i64 = A + dep::N + N";
-        let known: BTreeMap<String, ExprKind> =
-            [("N".into(), ExprKind::Int(100)), ("dep::N".into(), ExprKind::Int(1000))].into();
+        let known: BTreeMap<String, ExprKind> = [
+            ("N".into(), ExprKind::Int(100)),
+            ("dep::N".into(), ExprKind::Int(1000)),
+        ]
+        .into();
         let forward = folded(&[a, b, c], &known);
         for other in [folded(&[c, b, a], &known), folded(&[b, a, c], &known)] {
             let text = |m: &BTreeMap<String, ExprKind>| {
                 m.iter()
                     .map(|(k, v)| {
-                        let e = Expr { kind: v.clone(), span: Span::new(1, 1) };
+                        let e = Expr {
+                            kind: v.clone(),
+                            span: Span::new(1, 1),
+                        };
                         format!("{k}={}", e.to_source())
                     })
                     .collect::<Vec<_>>()
             };
             assert_eq!(text(&forward), text(&other));
         }
-        assert_eq!(forward.keys().collect::<Vec<_>>(), ["A", "B", "C", "D", "E", "F", "G"]);
+        assert_eq!(
+            forward.keys().collect::<Vec<_>>(),
+            ["A", "B", "C", "D", "E", "F", "G"]
+        );
         assert_eq!(int(&forward["A"]), 8);
         assert_eq!(int(&forward["E"]), 1108);
         assert!(matches!(&forward["B"], ExprKind::Cast(_, Type::U8)));
         assert!(matches!(&forward["C"], ExprKind::Cast(_, Type::U8)));
-        let ExprKind::Cast(inner, Type::F32) = &forward["F"] else { panic!() };
+        let ExprKind::Cast(inner, Type::F32) = &forward["F"] else {
+            panic!()
+        };
         assert!(matches!(inner.kind, ExprKind::Float(bits) if bits == (0.1_f32 as f64).to_bits()));
     }
 
     #[test]
     fn fold_module_consts_tolerates_malformed_files_and_shadows_known() {
         let known: BTreeMap<String, ExprKind> = [("X".into(), ExprKind::Int(1))].into();
-        for broken in ["const", "const Y", "const Y: i64 =", "type T = i64 {", "const Y: [", "} ) const"] {
+        for broken in [
+            "const",
+            "const Y",
+            "const Y: i64 =",
+            "type T = i64 {",
+            "const Y: [",
+            "} ) const",
+        ] {
             let out = folded(&[broken, "const Z: i64 = X + 1"], &known);
             assert_eq!(out.keys().collect::<Vec<_>>(), ["Z"], "{broken}");
         }
         assert!(folded(&["const X: i64 = nope", "const Z: i64 = X"], &known).is_empty());
         assert!(fold_module_consts(&[&[]], &known).is_empty());
-        assert_eq!(int(&folded(&["const W: i64 = v + 1", "const v: i64 = 2"], &known)["W"]), 3);
+        assert_eq!(
+            int(&folded(&["const W: i64 = v + 1", "const v: i64 = 2"], &known)["W"]),
+            3
+        );
     }
 
     #[test]
     fn bound_module_consts_bind_alias_refinements_at_definition() {
         let src = "type Small = i64 { v < LIMIT }
                    fn f(LIMIT: i64, x: Small) { let LIMIT = 5; let y: Small = x; }";
-        assert!(parse(src).unwrap_err().contains("cannot fold module const 'LIMIT'"));
-        let consts = folded(&["pub const LIMIT: i64 = BASE const BASE: i64 = 10"], &BTreeMap::new());
+        assert!(parse(src)
+            .unwrap_err()
+            .contains("cannot fold module const 'LIMIT'"));
+        let consts = folded(
+            &["pub const LIMIT: i64 = BASE const BASE: i64 = 10"],
+            &BTreeMap::new(),
+        );
         let mut p = Parser::new(tokenize(src).unwrap());
         p.bind_module_consts(consts);
         let program = p.parse_program().unwrap();
         let (_, bound) = p.bound_alias("Small").unwrap();
         assert_eq!(bound.as_ref().unwrap().to_source(), "(v < 10)");
         let f = &program.functions[0];
-        let StmtKind::Let { refinement, .. } = &f.body[1].kind else { panic!() };
+        let StmtKind::Let { refinement, .. } = &f.body[1].kind else {
+            panic!()
+        };
         for pred in [&f.params[1].refinement, refinement] {
             assert_eq!(pred.as_ref().unwrap().to_source(), "(v < 10)");
         }
@@ -113,26 +141,42 @@ mod tests {
         ] {
             let mut p = Parser::new(tokenize(src).unwrap());
             p.bind_module_consts([("LIMIT".to_string(), ExprKind::Int(10))]);
-            assert!(p.parse_program().unwrap_err().contains("cannot fold module const 'n'"), "{src}");
+            assert!(
+                p.parse_program()
+                    .unwrap_err()
+                    .contains("cannot fold module const 'n'"),
+                "{src}"
+            );
         }
     }
 
     #[test]
     fn declared_consts_shadow_bound_consts() {
-        let bound = || [("N".to_string(), ExprKind::Int(7)), ("M".to_string(), ExprKind::Int(2))];
+        let bound = || {
+            [
+                ("N".to_string(), ExprKind::Int(7)),
+                ("M".to_string(), ExprKind::Int(2)),
+            ]
+        };
         let src = "type T = i64 { v < N } fn f(x: T, a: [i64; M], b: [i64; N]) {} const N: i64 = 7";
         let mut p = Parser::new(tokenize(src).unwrap());
         p.bind_module_consts(bound());
         let program = p.parse_program_raw().unwrap();
         let params = &program.functions[0].params;
-        assert_eq!(params[0].refinement.as_ref().unwrap().to_source(), "(v < 7)");
+        assert_eq!(
+            params[0].refinement.as_ref().unwrap().to_source(),
+            "(v < 7)"
+        );
         assert!(matches!(&params[1].ty, Type::Array(_, 2)));
         assert!(matches!(&params[2].ty, Type::NamedArray(_, n) if n == "N"));
         assert_eq!(int(p.bound_const("N").unwrap()), 7);
 
         let mut p = Parser::new(tokenize("type T = i64 { v < N } const N: i64 = nope").unwrap());
         p.bind_module_consts(bound());
-        assert!(p.parse_program().unwrap_err().contains("cannot fold module const 'N'"));
+        assert!(p
+            .parse_program()
+            .unwrap_err()
+            .contains("cannot fold module const 'N'"));
         assert!(p.bound_const("N").is_none());
     }
 
@@ -158,28 +202,52 @@ mod tests {
                    const BOUND: I = BASE + 2 const BASE: I = 8 type I = i64";
         let p = parse(src).unwrap();
         let late = &p.functions[1];
-        let StmtKind::Let { refinement, .. } = &late.body[1].kind else { panic!() };
-        for pred in [&p.functions[0].params[0].refinement, &late.params[1].refinement, refinement] {
+        let StmtKind::Let { refinement, .. } = &late.body[1].kind else {
+            panic!()
+        };
+        for pred in [
+            &p.functions[0].params[0].refinement,
+            &late.params[1].refinement,
+            refinement,
+        ] {
             assert_eq!(pred.as_ref().unwrap().to_source(), "(v < 10)");
         }
-        assert_eq!(late.ret_refinement.as_ref().unwrap().to_source(), "((v < 10) && (v > 0))");
+        assert_eq!(
+            late.ret_refinement.as_ref().unwrap().to_source(),
+            "((v < 10) && (v > 0))"
+        );
     }
 
     #[test]
     fn alias_const_casts_fold_or_fail_closed() {
-        let p = parse("const N: i64 = 10.9 as i64 type T = i64 { v < N } fn f(N: i64, x: T) {}").unwrap();
-        assert_eq!(p.functions[0].params[1].refinement.as_ref().unwrap().to_source(), "(v < 10)");
+        let p = parse("const N: i64 = 10.9 as i64 type T = i64 { v < N } fn f(N: i64, x: T) {}")
+            .unwrap();
+        assert_eq!(
+            p.functions[0].params[1]
+                .refinement
+                .as_ref()
+                .unwrap()
+                .to_source(),
+            "(v < 10)"
+        );
         for init in ["missing", "1 / 0", "9223372036854775807 + 1", "N"] {
-            let src = format!("type T = i64 {{ v < N }} fn f(N: i64, x: T) {{}} const N: i64 = {init}");
-            assert!(parse(&src).unwrap_err().contains("cannot fold module const 'N'"));
+            let src =
+                format!("type T = i64 {{ v < N }} fn f(N: i64, x: T) {{}} const N: i64 = {init}");
+            assert!(parse(&src)
+                .unwrap_err()
+                .contains("cannot fold module const 'N'"));
         }
     }
 
     #[test]
     fn bound_alias_exports_keep_definition_scope() {
-        let mut module = Parser::new(tokenize("pub type T = i64 { v < N } const N: i64 = 7").unwrap());
+        let mut module =
+            Parser::new(tokenize("pub type T = i64 { v < N } const N: i64 = 7").unwrap());
         let raw = module.parse_program_raw().unwrap();
-        assert_eq!(raw.type_aliases[0].refinement.as_ref().unwrap().to_source(), "(v < N)");
+        assert_eq!(
+            raw.type_aliases[0].refinement.as_ref().unwrap().to_source(),
+            "(v < N)"
+        );
         let mut importer = Parser::with_known_types(
             tokenize("const N: i64 = 99 fn f(N: i64, x: T) {}").unwrap(),
             [("T".into(), module.bound_alias("T").unwrap().clone())].into(),
@@ -187,7 +255,14 @@ mod tests {
             HashSet::new(),
         );
         let p = importer.parse_program_raw().unwrap();
-        assert_eq!(p.functions[0].params[1].refinement.as_ref().unwrap().to_source(), "(v < 7)");
+        assert_eq!(
+            p.functions[0].params[1]
+                .refinement
+                .as_ref()
+                .unwrap()
+                .to_source(),
+            "(v < 7)"
+        );
     }
 
     #[test]
@@ -198,38 +273,68 @@ mod tests {
                    type T = f64 { v < Y || v < Z || B } fn f(x: T) {}";
         let p = parse(src).unwrap();
         let pred = p.functions[0].params[0].refinement.as_ref().unwrap();
-        let ExprKind::BinOp(BinOp::Or, pair, b) = &pred.kind else { panic!() };
+        let ExprKind::BinOp(BinOp::Or, pair, b) = &pred.kind else {
+            panic!()
+        };
         assert!(matches!(b.kind, ExprKind::Bool(false)));
-        let ExprKind::BinOp(BinOp::Or, a, b) = &pair.kind else { panic!() };
+        let ExprKind::BinOp(BinOp::Or, a, b) = &pair.kind else {
+            panic!()
+        };
         for cmp in [a, b] {
-            let ExprKind::BinOp(BinOp::Lt, _, limit) = &cmp.kind else { panic!() };
-            let ExprKind::Cast(inner, Type::F64) = &limit.kind else { panic!() };
-            assert!(matches!(inner.kind, ExprKind::Float(bits) if bits == (0.1_f32 as f64).to_bits()));
+            let ExprKind::BinOp(BinOp::Lt, _, limit) = &cmp.kind else {
+                panic!()
+            };
+            let ExprKind::Cast(inner, Type::F64) = &limit.kind else {
+                panic!()
+            };
+            assert!(
+                matches!(inner.kind, ExprKind::Float(bits) if bits == (0.1_f32 as f64).to_bits())
+            );
         }
     }
 
     #[test]
     fn long_const_chain_folds_left_to_right() {
-        let src = format!("const N: i64 = 3000{} struct S {{ x: [u8; N] }}
-                           type T = i64 {{ v < N }} fn f(x: T) {{}}", " - 1".repeat(2000));
+        let src = format!(
+            "const N: i64 = 3000{} struct S {{ x: [u8; N] }}
+                           type T = i64 {{ v < N }} fn f(x: T) {{}}",
+            " - 1".repeat(2000)
+        );
         let p = parse(&src).unwrap();
-        assert_eq!(p.structs[0].fields[0].1, Type::Array(Box::new(Type::U8), 1000));
-        assert_eq!(p.functions[0].params[0].refinement.as_ref().unwrap().to_source(), "(v < 1000)");
+        assert_eq!(
+            p.structs[0].fields[0].1,
+            Type::Array(Box::new(Type::U8), 1000)
+        );
+        assert_eq!(
+            p.functions[0].params[0]
+                .refinement
+                .as_ref()
+                .unwrap()
+                .to_source(),
+            "(v < 1000)"
+        );
     }
 
     #[test]
     fn expression_height_is_cumulative_but_not_a_node_budget() {
         let chain = format!("x{}", " + x".repeat(2000));
         let wide = format!("fn f(x: i64) {{ ret g({chain}, {chain}) }}");
-        Parser::new(tokenize(&wide).unwrap()).parse_program_raw().unwrap();
+        Parser::new(tokenize(&wide).unwrap())
+            .parse_program_raw()
+            .unwrap();
         for expr in [
             format!("(({chain}){}){}", " + x".repeat(30), " + x".repeat(30)),
             format!("({chain}){}", " + x".repeat(48)),
             format!("-g(a[{chain}]){}", " + x".repeat(46)),
             format!("(if b {{ {chain} }} else {{ x }}){}", " + x".repeat(48)),
         ] {
-            for src in [format!("fn f() {{ ret {expr} }}"), format!("fn f() req {expr} {{}} ")] {
-                let err = Parser::new(tokenize(&src).unwrap()).parse_program_raw().unwrap_err();
+            for src in [
+                format!("fn f() {{ ret {expr} }}"),
+                format!("fn f() req {expr} {{}} "),
+            ] {
+                let err = Parser::new(tokenize(&src).unwrap())
+                    .parse_program_raw()
+                    .unwrap_err();
                 assert!(err.contains("expression nesting depth"), "{err}");
             }
         }
@@ -391,37 +496,85 @@ mod tests {
         assert_eq!(
             prog.enums[0].variants,
             vec![
-                EnumVariantDecl { name: "A".to_string(), discriminant: 10, payload: None },
-                EnumVariantDecl { name: "B".to_string(), discriminant: 11, payload: None },
-                EnumVariantDecl { name: "C".to_string(), discriminant: 403, payload: None },
-                EnumVariantDecl { name: "D".to_string(), discriminant: 404, payload: None },
+                EnumVariantDecl {
+                    name: "A".to_string(),
+                    discriminant: 10,
+                    payload: None
+                },
+                EnumVariantDecl {
+                    name: "B".to_string(),
+                    discriminant: 11,
+                    payload: None
+                },
+                EnumVariantDecl {
+                    name: "C".to_string(),
+                    discriminant: 403,
+                    payload: None
+                },
+                EnumVariantDecl {
+                    name: "D".to_string(),
+                    discriminant: 404,
+                    payload: None
+                },
             ]
         );
         assert!(!prog.enums[0].has_payloads());
         assert_eq!(
             prog.enums[1].variants,
             vec![
-                EnumVariantDecl { name: "X".to_string(), discriminant: 0, payload: None },
-                EnumVariantDecl { name: "Y".to_string(), discriminant: 1, payload: None },
-                EnumVariantDecl { name: "Z".to_string(), discriminant: 2, payload: None },
+                EnumVariantDecl {
+                    name: "X".to_string(),
+                    discriminant: 0,
+                    payload: None
+                },
+                EnumVariantDecl {
+                    name: "Y".to_string(),
+                    discriminant: 1,
+                    payload: None
+                },
+                EnumVariantDecl {
+                    name: "Z".to_string(),
+                    discriminant: 2,
+                    payload: None
+                },
             ]
         );
         assert_eq!(
             prog.enums[2].variants,
             vec![
-                EnumVariantDecl { name: "Neg".to_string(), discriminant: -2, payload: None },
-                EnumVariantDecl { name: "NegOne".to_string(), discriminant: -1, payload: None },
-                EnumVariantDecl { name: "Zero".to_string(), discriminant: 0, payload: None },
+                EnumVariantDecl {
+                    name: "Neg".to_string(),
+                    discriminant: -2,
+                    payload: None
+                },
+                EnumVariantDecl {
+                    name: "NegOne".to_string(),
+                    discriminant: -1,
+                    payload: None
+                },
+                EnumVariantDecl {
+                    name: "Zero".to_string(),
+                    discriminant: 0,
+                    payload: None
+                },
             ]
         );
 
         // Explicit duplicate discriminant rejected
         let err1 = parse("enum Bad1 { A = 5, B = 5 }").unwrap_err();
-        assert!(err1.contains("duplicate enum discriminant 5"), "got: {}", err1);
+        assert!(
+            err1.contains("duplicate enum discriminant 5"),
+            "got: {}",
+            err1
+        );
 
         // Implicit collision rejected
         let err2 = parse("enum Bad2 { A = 1, B = 0, C }").unwrap_err();
-        assert!(err2.contains("duplicate enum discriminant 1"), "got: {}", err2);
+        assert!(
+            err2.contains("duplicate enum discriminant 1"),
+            "got: {}",
+            err2
+        );
 
         // Duplicate variant name rejected
         assert!(parse("enum Bad3 { A = 0, A = 1 }").is_err());
@@ -468,7 +621,11 @@ mod tests {
         let prog = parse(src).unwrap();
         let body = &prog.functions[0].body;
         match &body[0].kind {
-            StmtKind::FieldAssign { target, fields, value } => {
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
                 assert_eq!(target, "a");
                 assert_eq!(fields, &vec!["x".to_string()]);
                 assert!(matches!(value.kind, ExprKind::Int(1)));
@@ -476,7 +633,11 @@ mod tests {
             other => panic!("expected FieldAssign, got {:?}", other),
         }
         match &body[1].kind {
-            StmtKind::FieldAssign { target, fields, value } => {
+            StmtKind::FieldAssign {
+                target,
+                fields,
+                value,
+            } => {
                 assert_eq!(target, "a");
                 assert_eq!(fields, &vec!["b".to_string(), "c".to_string()]);
                 assert!(matches!(value.kind, ExprKind::Int(42)));
@@ -493,22 +654,47 @@ mod tests {
     }
 
     fn inclusive_loop(guard: &Stmt) -> Inclusive<'_> {
-        let StmtKind::If { then_body, else_body, .. } = &guard.kind else {
+        let StmtKind::If {
+            then_body,
+            else_body,
+            ..
+        } = &guard.kind
+        else {
             panic!("expected range guard, got {:?}", guard.kind);
         };
         assert!(else_body.is_empty());
         let (last, prelude) = then_body.split_last().unwrap();
-        let StmtKind::While { cond, invariants, body, .. } = &last.kind else {
-            panic!("inclusive loop must end the range guard, got {:?}", last.kind);
+        let StmtKind::While {
+            cond,
+            invariants,
+            body,
+            ..
+        } = &last.kind
+        else {
+            panic!(
+                "inclusive loop must end the range guard, got {:?}",
+                last.kind
+            );
         };
         assert!(matches!(cond.kind, ExprKind::Bool(true)));
         let [rest @ .., exit_if, step] = body.as_slice() else {
             panic!("loop body lacks exit test and step: {:?}", body);
         };
-        let StmtKind::If { cond: exit, then_body, else_body } = &exit_if.kind else {
+        let StmtKind::If {
+            cond: exit,
+            then_body,
+            else_body,
+        } = &exit_if.kind
+        else {
             panic!("expected last-iteration exit, got {:?}", exit_if.kind);
         };
-        assert!(matches!(then_body.as_slice(), [Stmt { kind: StmtKind::Break, .. }]));
+        assert!(matches!(
+            then_body.as_slice(),
+            [Stmt {
+                kind: StmtKind::Break,
+                ..
+            }]
+        ));
         assert!(else_body.is_empty());
         let StmtKind::Assign { name, value } = &step.kind else {
             panic!("expected counter step, got {:?}", step.kind);
@@ -527,9 +713,11 @@ mod tests {
             .iter()
             .map(|s| {
                 1 + match &s.kind {
-                    StmtKind::If { then_body, else_body, .. } => {
-                        statement_count(then_body) + statement_count(else_body)
-                    }
+                    StmtKind::If {
+                        then_body,
+                        else_body,
+                        ..
+                    } => statement_count(then_body) + statement_count(else_body),
                     StmtKind::While { body, .. } => statement_count(body),
                     StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
                         arms.iter().map(|a| statement_count(&a.body)).sum()
@@ -557,7 +745,11 @@ mod tests {
                 statement_count(&parse(&src).unwrap().functions[0].body)
             };
             let step = size(3) - size(2);
-            assert_eq!(size(12) - size(11), step, "per-level cost must be constant for {leaf}");
+            assert_eq!(
+                size(12) - size(11),
+                step,
+                "per-level cost must be constant for {leaf}"
+            );
         }
     }
 
@@ -583,24 +775,32 @@ mod tests {
         assert!(matches!(&body[1].kind, StmtKind::Let { name, .. } if name == "__for_lo_0"));
         assert!(matches!(&body[2].kind, StmtKind::Let { name, .. } if name == "__for_hi_0"));
         match &body[3].kind {
-            StmtKind::If { cond, then_body, else_body } => {
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
                 assert_eq!(cond.to_source(), "(__for_lo_0 < __for_hi_0)");
                 assert!(else_body.is_empty());
                 assert_eq!(then_body.len(), 2);
                 assert!(matches!(&then_body[0].kind, StmtKind::Let { name, .. } if name == "i"));
                 match &then_body[1].kind {
-                    StmtKind::While { cond, invariants, decreases, body } => {
+                    StmtKind::While {
+                        cond,
+                        invariants,
+                        decreases,
+                        body,
+                    } => {
                         assert_eq!(cond.to_source(), "(i < __for_hi_0)");
                         assert_eq!(invariants.len(), 3);
                         assert_eq!(invariants[0].to_source(), "(i >= __for_lo_0)");
                         assert_eq!(invariants[1].to_source(), "(i <= __for_hi_0)");
                         assert_eq!(invariants[2].to_source(), "(acc >= 0)");
-                        assert_eq!(
-                            decreases.as_ref().unwrap().to_source(),
-                            "(__for_hi_0 - i)"
-                        );
+                        assert_eq!(decreases.as_ref().unwrap().to_source(), "(__for_hi_0 - i)");
                         assert_eq!(body.len(), 2);
-                        assert!(matches!(&body[1].kind, StmtKind::Assign { name, value } if name == "i" && value.to_source() == "(i + 1)"));
+                        assert!(
+                            matches!(&body[1].kind, StmtKind::Assign { name, value } if name == "i" && value.to_source() == "(i + 1)")
+                        );
                     }
                     other => panic!("expected While, got {:?}", other),
                 }
@@ -611,7 +811,9 @@ mod tests {
         assert!(matches!(&body[4].kind, StmtKind::Let { name, .. } if name == "__for_lo_1"));
         assert!(matches!(&body[5].kind, StmtKind::Let { name, .. } if name == "__for_hi_1"));
         let second = inclusive_loop(&body[6]);
-        assert!(matches!(second.prelude, [Stmt { kind: StmtKind::Let { name, .. }, .. }] if name == "j"));
+        assert!(
+            matches!(second.prelude, [Stmt { kind: StmtKind::Let { name, .. }, .. }] if name == "j")
+        );
         assert_eq!(
             second.invariants,
             ["(j >= __for_lo_1)", "(j <= __for_hi_1)", "(acc >= 0)"]
@@ -663,11 +865,16 @@ mod tests {
                 assert_eq!(arms[0].body.len(), 1);
                 assert!(matches!(
                     &arms[0].body[0].kind,
-                    StmtKind::Expr(Expr { kind: ExprKind::Int(1), .. })
+                    StmtKind::Expr(Expr {
+                        kind: ExprKind::Int(1),
+                        ..
+                    })
                 ));
                 assert!(arms[1].pattern.is_none());
                 assert_eq!(arms[1].body.len(), 2);
-                assert!(matches!(&arms[1].body[0].kind, StmtKind::Let { name, .. } if name == "tmp"));
+                assert!(
+                    matches!(&arms[1].body[0].kind, StmtKind::Let { name, .. } if name == "tmp")
+                );
                 assert!(matches!(
                     &arms[1].body[1].kind,
                     StmtKind::Expr(e) if e.to_source() == "(tmp + 1)"
@@ -680,7 +887,10 @@ mod tests {
                 assert_eq!(arms.len(), 2);
                 assert!(matches!(
                     &arms[0].body[0].kind,
-                    StmtKind::Return(Expr { kind: ExprKind::Int(100), .. })
+                    StmtKind::Return(Expr {
+                        kind: ExprKind::Int(100),
+                        ..
+                    })
                 ));
                 assert_eq!(arms[1].body.len(), 2);
                 assert!(matches!(&arms[1].body[1].kind, StmtKind::Return(_)));
@@ -855,7 +1065,10 @@ mod tests {
                 assert_eq!(*ty, Type::Array(Box::new(Type::U8), 4));
                 assert!(matches!(
                     &arms[0].body[0].kind,
-                    StmtKind::Expr(Expr { kind: ExprKind::ArrayRepeat(_, 4), .. })
+                    StmtKind::Expr(Expr {
+                        kind: ExprKind::ArrayRepeat(_, 4),
+                        ..
+                    })
                 ));
             }
             other => panic!("expected LetMatch for buf, got {:?}", other),
@@ -958,7 +1171,10 @@ mod tests {
             then_body.as_slice(),
             [Stmt { kind: StmtKind::Assign { name, .. }, .. }] if name == "__for_broke_1"
         ));
-        let StmtKind::If { cond, then_body, .. } = &broken.body[1].kind else {
+        let StmtKind::If {
+            cond, then_body, ..
+        } = &broken.body[1].kind
+        else {
             panic!("statements after a break must be guarded");
         };
         assert_eq!(cond.to_source(), "(!__for_broke_1)");
@@ -1047,11 +1263,14 @@ mod tests {
             "line 4:2: expected expression, found 'ret'"
         );
         for keyword in [
-            "ret", "if", "while", "let", "match", "fn", "struct", "enum", "const", "pub",
-            "break", "consume", "iface", "impl", "drop", "type", "use", "extern", "resource",
+            "ret", "if", "while", "let", "match", "fn", "struct", "enum", "const", "pub", "break",
+            "consume", "iface", "impl", "drop", "type", "use", "extern", "resource",
         ] {
             for (prefix, suffix) in [
-                ("let y =", ";"), ("let y = x +", ";"), ("ret !", ";"), ("g(1,", ")"),
+                ("let y =", ";"),
+                ("let y = x +", ";"),
+                ("ret !", ";"),
+                ("g(1,", ")"),
                 ("ret", " + 1;"),
             ] {
                 let src = format!("fn f() {{ {prefix}\n  {keyword}{suffix} }}");
@@ -1070,7 +1289,9 @@ mod tests {
             parse("fn main() -> i64 {\n let a = ;\n ret 0;\n}").unwrap_err(),
             "line 2:10: expected expression, found ';'"
         );
-        for prefix in ["x +", "x -", "x *", "x /", "x ==", "x &&", "x <<", "!", "-", "f(", "f(x,"] {
+        for prefix in [
+            "x +", "x -", "x *", "x /", "x ==", "x &&", "x <<", "!", "-", "f(", "f(x,",
+        ] {
             for token in ["ret", "let", "while", "fn", "break", "}", ";"] {
                 let src = format!("fn f() {{ let a = {prefix}\n    {token} 0; }}");
                 assert_eq!(
@@ -1103,20 +1324,30 @@ mod tests {
         let p = parse(
             "iface I { fn f() -> i64 ens ok((ret)); }
              fn f() -> i64 ens ok((ret + 1)) ens ret >= 0 { ret 1 }",
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(p.ifaces[0].methods[0].ensures[0].to_source(), "ok(ret)");
         assert_eq!(p.functions[0].ensures[0].to_source(), "ok((ret + 1))");
         let src = "fn f() -> i64 ens if ret > 0 { ret == 1 } else { ret == 0 } { ret 1 }";
-        let p = Parser::new(tokenize(src).unwrap()).parse_program_raw().unwrap();
-        let ExprKind::IfExpr { then_body, .. } = &p.functions[0].ensures[0].kind else { panic!() };
-        let StmtKind::Expr(value) = &then_body[0].kind else { panic!() };
+        let p = Parser::new(tokenize(src).unwrap())
+            .parse_program_raw()
+            .unwrap();
+        let ExprKind::IfExpr { then_body, .. } = &p.functions[0].ensures[0].kind else {
+            panic!()
+        };
+        let StmtKind::Expr(value) = &then_body[0].kind else {
+            panic!()
+        };
         assert_eq!(value.to_source(), "(ret == 1)");
         for src in [
             "fn f() -> i64 req \nret > 0 { ret 1 }",
             "fn f() -> i64 ens ret > 0 { ret \nret }",
             "fn f() -> i64 ens ret > 0 dec \nret { ret 1 }",
         ] {
-            assert_eq!(parse(src).unwrap_err(), "line 2:1: expected expression, found 'ret'");
+            assert_eq!(
+                parse(src).unwrap_err(),
+                "line 2:1: expected expression, found 'ret'"
+            );
         }
     }
 
@@ -1124,11 +1355,17 @@ mod tests {
     fn value_expressions_and_contextual_names_still_parse() {
         let src = "f(if -x < 0 { 1 } else { 2 }, match x { 1 => 3, _ => 4 })";
         let expr = Parser::new(tokenize(src).unwrap()).parse_expr().unwrap();
-        let ExprKind::Call { args, .. } = &expr.kind else { panic!() };
-        assert!(matches!(&args[0].kind, ExprKind::IfExpr { then_body, else_body, .. }
-            if then_body.len() == 1 && else_body.len() == 1));
-        assert!(matches!(&args[1].kind, ExprKind::MatchExpr { scrutinee, arms }
-            if scrutinee.to_source() == "x" && arms.len() == 2));
+        let ExprKind::Call { args, .. } = &expr.kind else {
+            panic!()
+        };
+        assert!(
+            matches!(&args[0].kind, ExprKind::IfExpr { then_body, else_body, .. }
+            if then_body.len() == 1 && else_body.len() == 1)
+        );
+        assert!(
+            matches!(&args[1].kind, ExprKind::MatchExpr { scrutinee, arms }
+            if scrutinee.to_source() == "x" && arms.len() == 2)
+        );
         parse(
             "struct S { n: i64 }
              impl S { fn drop(view self) -> i64 { ret self.n } }
@@ -1137,7 +1374,8 @@ mod tests {
                 let z = g(match x { 1 => y, _ => 0 });
                 ret drop(z) + impl::f() + iface::extern() + s.drop()
             }",
-        ).unwrap();
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1147,7 +1385,9 @@ mod tests {
             tokenize("\n'x").unwrap_err(),
             tokenize("0xZZZZ").unwrap_err(),
             tokenize("99999999999999999999999999").unwrap_err(),
-            tokenize("@").err().unwrap_or_else(|| tokenize("$").unwrap_err()),
+            tokenize("@")
+                .err()
+                .unwrap_or_else(|| tokenize("$").unwrap_err()),
         ];
         for e in &lex_errs {
             assert!(
@@ -1189,9 +1429,16 @@ mod tests {
         assert!(matches!(&body[1].kind, StmtKind::Let { name, .. } if name == "__for_lo_0"));
         assert!(matches!(&body[2].kind, StmtKind::Let { name, .. } if name == "__for_hi_0"));
         if let StmtKind::If { then_body, .. } = &body[3].kind {
-            if let StmtKind::While { body: outer_body, .. } = &then_body[1].kind {
-                assert!(matches!(&outer_body[0].kind, StmtKind::Let { name, .. } if name == "__for_lo_1"));
-                assert!(matches!(&outer_body[1].kind, StmtKind::Let { name, .. } if name == "__for_hi_1"));
+            if let StmtKind::While {
+                body: outer_body, ..
+            } = &then_body[1].kind
+            {
+                assert!(
+                    matches!(&outer_body[0].kind, StmtKind::Let { name, .. } if name == "__for_lo_1")
+                );
+                assert!(
+                    matches!(&outer_body[1].kind, StmtKind::Let { name, .. } if name == "__for_hi_1")
+                );
             } else {
                 panic!("expected outer While");
             }
@@ -1200,7 +1447,10 @@ mod tests {
         }
 
         let tokens = tokenize("\"\"\"a \"b\" \"\"c\"\" \\r\\n\"\"\"").unwrap();
-        assert_eq!(tokens[0].kind, TokenKind::Str("a \"b\" \"\"c\"\" \r\n".to_string()));
+        assert_eq!(
+            tokens[0].kind,
+            TokenKind::Str("a \"b\" \"\"c\"\" \r\n".to_string())
+        );
     }
 
     #[test]
@@ -1525,7 +1775,10 @@ mod tests {
         }
 
         // Invalid pattern payload (non-ident) should fail to parse
-        assert!(parse("enum E { A(i64) } fn f(e: E) -> i64 { match e { E::A(123) => ret 1, _ => ret 0 } }").is_err());
+        assert!(parse(
+            "enum E { A(i64) } fn f(e: E) -> i64 { match e { E::A(123) => ret 1, _ => ret 0 } }"
+        )
+        .is_err());
     }
 
     #[test]
@@ -1644,8 +1897,14 @@ mod tests {
     fn test_char_literal_rejects_unescaped_quote_and_non_ascii() {
         assert!(tokenize("'''").is_err(), "unescaped ''' must be rejected");
         assert!(tokenize("''").is_err(), "empty '' must be rejected");
-        assert!(tokenize("'é'").is_err(), "non-ASCII char literal must be rejected");
-        assert!(tokenize("'\\é'").is_err(), "non-ASCII escaped char literal must be rejected");
+        assert!(
+            tokenize("'é'").is_err(),
+            "non-ASCII char literal must be rejected"
+        );
+        assert!(
+            tokenize("'\\é'").is_err(),
+            "non-ASCII escaped char literal must be rejected"
+        );
 
         // Escaped single quote and normal ASCII remain valid
         let toks = tokenize("'\\'' 'a'").expect("escaped quote and ASCII char must succeed");
@@ -1698,7 +1957,10 @@ mod tests {
         let body = &prog.functions[0].body;
         match &body[0].kind {
             StmtKind::Let { ty, value, .. } => {
-                assert_eq!(*ty, Type::NamedArray(Box::new(Type::U8), "dep::N".to_string()));
+                assert_eq!(
+                    *ty,
+                    Type::NamedArray(Box::new(Type::U8), "dep::N".to_string())
+                );
                 match &value.kind {
                     ExprKind::ArrayRepeatConst(val, name) => {
                         assert!(matches!(val.kind, ExprKind::Int(0)));
@@ -1762,8 +2024,13 @@ mod tests {
             let [_, peel, wrapper] = looped.body else {
                 panic!("expected one-shot wrapper, got {:?}", looped.body);
             };
-            assert!(matches!(&peel.kind, StmtKind::Let { name, .. } if *name == format!("__for_peel_{index}")));
-            let StmtKind::While { invariants, body, .. } = &wrapper.kind else {
+            assert!(
+                matches!(&peel.kind, StmtKind::Let { name, .. } if *name == format!("__for_peel_{index}"))
+            );
+            let StmtKind::While {
+                invariants, body, ..
+            } = &wrapper.kind
+            else {
                 panic!("expected wrapper While");
             };
             assert_eq!(invariants.len(), 2);
@@ -1774,9 +2041,9 @@ mod tests {
 
 #[cfg(test)]
 mod v3_tests {
-    use word_ast::*;
     use crate::lexer::{tokenize, TokenKind};
     use crate::parser::Parser;
+    use word_ast::*;
 
     fn parse(src: &str) -> Result<Program, String> {
         Parser::new(tokenize(src)?).parse_program()
@@ -1814,7 +2081,12 @@ mod v3_tests {
         let kinds = |s: &str| -> Vec<TokenKind> {
             tokenize(s).unwrap().into_iter().map(|t| t.kind).collect()
         };
-        for (src, v) in [("3.17", 3.17), ("0.5", 0.5), ("1.0e-3", 1.0e-3), ("1e9", 1e9)] {
+        for (src, v) in [
+            ("3.17", 3.17),
+            ("0.5", 0.5),
+            ("1.0e-3", 1.0e-3),
+            ("1e9", 1e9),
+        ] {
             assert_eq!(kinds(src)[0], TokenKind::Float(f64::to_bits(v)), "{src}");
         }
         assert_eq!(
@@ -1844,19 +2116,41 @@ mod v3_tests {
 
     #[test]
     fn casts_bind_between_unary_and_mul_and_chain() {
-        assert_eq!(expr("-a as u8 * b as i32 as f64"), "(((-a) as u8) * ((b as i32) as f64))");
+        assert_eq!(
+            expr("-a as u8 * b as i32 as f64"),
+            "(((-a) as u8) * ((b as i32) as f64))"
+        );
         assert_eq!(expr("a.b[0] as usize < 3"), "((a.b[0] as usize) < 3)");
-        assert_eq!(lets("fn f() { let as = 1; as = 2; let y = as + 1; }").len(), 2);
+        assert_eq!(
+            lets("fn f() { let as = 1; as = 2; let y = as + 1; }").len(),
+            2
+        );
         assert_err("fn f() { let v = 1 as bool; }", "cast target");
-        assert_err("struct S { a: i64 } fn f() { let v = 1 as S; }", "cast target");
-        assert_err("type P = i64 { v > 0 } fn f() { let v = 1 as P; }", "cast target");
+        assert_err(
+            "struct S { a: i64 } fn f() { let v = 1 as S; }",
+            "cast target",
+        );
+        assert_err(
+            "type P = i64 { v > 0 } fn f() { let v = 1 as P; }",
+            "cast target",
+        );
     }
 
     #[test]
     fn numeric_type_names_are_contextual() {
-        let p = parse("fn f(i32: i32, b: u64, c: usize, d: f32, e: i8, g: i16, h: u16, j: u32, k: f64) {}").unwrap();
-        let tys: Vec<String> = p.functions[0].params.iter().map(|p| p.ty.display()).collect();
-        assert_eq!(tys, ["i32", "u64", "usize", "f32", "i8", "i16", "u16", "u32", "f64"]);
+        let p = parse(
+            "fn f(i32: i32, b: u64, c: usize, d: f32, e: i8, g: i16, h: u16, j: u32, k: f64) {}",
+        )
+        .unwrap();
+        let tys: Vec<String> = p.functions[0]
+            .params
+            .iter()
+            .map(|p| p.ty.display())
+            .collect();
+        assert_eq!(
+            tys,
+            ["i32", "u64", "usize", "f32", "i8", "i16", "u16", "u32", "f64"]
+        );
         assert_eq!(p.functions[0].params[0].name, "i32");
     }
 
@@ -1868,14 +2162,20 @@ mod v3_tests {
         .into_iter()
         .map(|(t, _)| t)
         .collect();
-        assert_eq!(tys[..4], [Type::Infer, Type::Infer, Type::Infer, Type::Infer]);
+        assert_eq!(
+            tys[..4],
+            [Type::Infer, Type::Infer, Type::Infer, Type::Infer]
+        );
         assert_eq!(tys[4], Type::Array(Box::new(Type::I64), 2));
         assert_eq!(tys[5], Type::Infer);
         assert_eq!(tys[6].display(), "B<u8>");
         assert_eq!(tys[7], Type::Bool);
         assert!(matches!(
             body("fn f(x: i64) { let j = match x { _ => 1 }; }")[0].kind,
-            StmtKind::LetMatch { ty: Type::Infer, .. }
+            StmtKind::LetMatch {
+                ty: Type::Infer,
+                ..
+            }
         ));
     }
 
@@ -1908,7 +2208,9 @@ mod v3_tests {
         assert_eq!(f.params[1].ty.display(), "Pair<Pair<T, u8>, Option<i64>>");
         assert!(f.params[1].ty.contains_generic());
         assert!(p.has_generics());
-        assert!(!parse("struct S { a: i64 } fn f(s: S) {}").unwrap().has_generics());
+        assert!(!parse("struct S { a: i64 } fn f(s: S) {}")
+            .unwrap()
+            .has_generics());
         assert_err("fn f<T, T>() {}", "duplicate type parameter");
         assert_err("fn f<u8>() {}", "shadows");
         assert_err("fn f(x: Nope<i64>) {}", "unknown type");
@@ -1921,8 +2223,14 @@ mod v3_tests {
             ("id::<i64>(x)", "id::<i64>(x)"),
             ("id<i64>(x)", "id::<i64>(x)"),
             ("id<Pair<i64, u8>>(x)", "id::<Pair<i64, u8>>(x)"),
-            ("Pair<i64,u8> { a: 1, b: 2 }", "Pair::<i64, u8> { a: 1, b: 2 }"),
-            ("Pair::<i64,u8> { a: 1, b: 2 }", "Pair::<i64, u8> { a: 1, b: 2 }"),
+            (
+                "Pair<i64,u8> { a: 1, b: 2 }",
+                "Pair::<i64, u8> { a: 1, b: 2 }",
+            ),
+            (
+                "Pair::<i64,u8> { a: 1, b: 2 }",
+                "Pair::<i64, u8> { a: 1, b: 2 }",
+            ),
             ("Option<i64>::Some(1)", "Option::<i64>::Some(1)"),
             ("Option::<i64>::None", "Option::<i64>::None"),
             ("later<i64>(x)", "later::<i64>(x)"),
@@ -1947,7 +2255,9 @@ mod v3_tests {
 
     #[test]
     fn split_shift_token_survives_backtracking() {
-        let b = body("struct B<T> { v: T } fn g<T>() -> i64 { ret 0 } fn f(a: [i64; 1]) { a[g<B<i64>>()]; }");
+        let b = body(
+            "struct B<T> { v: T } fn g<T>() -> i64 { ret 0 } fn f(a: [i64; 1]) { a[g<B<i64>>()]; }",
+        );
         assert!(matches!(&b[0].kind, StmtKind::Expr(e) if e.to_source() == "a[g::<B<i64>>()]"));
     }
 
@@ -1961,7 +2271,10 @@ mod v3_tests {
             .iter()
             .filter_map(|a| a.pattern.as_ref().map(Expr::to_source))
             .collect();
-        assert_eq!(pats, ["Option::<i64>::Some", "Option::<i64>::None", "Option::Some"]);
+        assert_eq!(
+            pats,
+            ["Option::<i64>::Some", "Option::<i64>::None", "Option::Some"]
+        );
         assert_eq!(arms[0].binding.as_deref(), Some("v"));
     }
 
@@ -1976,13 +2289,19 @@ mod v3_tests {
 
     #[test]
     fn drop_declarations() {
-        let p = parse("struct B<T> { v: T } drop B<T>(own s) eff { io.print } { consume s; } fn drop() {}").unwrap();
+        let p = parse(
+            "struct B<T> { v: T } drop B<T>(own s) eff { io.print } { consume s; } fn drop() {}",
+        )
+        .unwrap();
         let d = &p.drops[0];
         assert_eq!((d.type_name.as_str(), d.self_name.as_str()), ("B", "s"));
         assert_eq!(d.type_params, ["T"]);
         assert_eq!(d.effects, ["io.print"]);
         assert_eq!(p.functions[0].name, "drop");
-        assert_err("struct S { a: i64 } drop S(s) {} drop S(t) {}", "duplicate drop");
+        assert_err(
+            "struct S { a: i64 } drop S(s) {} drop S(t) {}",
+            "duplicate drop",
+        );
         assert!(parse("pub drop S(s) {}").is_err());
         assert!(parse("drop S(s);").is_err());
     }
@@ -2007,7 +2326,10 @@ mod v3_tests {
         assert_err("extern \"C\" fn a<T>();", "generic");
         assert_err("extern \"C\" { fn a() {} }", "expected ';'");
         assert_err("extern \"C\" fn a() req true;", "expected '{'");
-        assert_err("type P = i64 { v > 0 } extern \"C\" fn a() -> P;", "return refinement");
+        assert_err(
+            "type P = i64 { v > 0 } extern \"C\" fn a() -> P;",
+            "return refinement",
+        );
     }
 
     #[test]
@@ -2124,9 +2446,9 @@ mod v3_tests {
 
 #[cfg(test)]
 mod phase3_tests {
-    use word_ast::*;
     use crate::lexer::tokenize;
     use crate::parser::Parser;
+    use word_ast::*;
 
     fn parse(src: &str) -> Result<Program, String> {
         Parser::new(tokenize(src)?).parse_program()
@@ -2167,7 +2489,10 @@ mod phase3_tests {
         )
         .unwrap();
         assert!(!p.structs[0].is_opaque);
-        assert_eq!(p.functions[0].ensures[0].to_source(), "(ret == old(opaque))");
+        assert_eq!(
+            p.functions[0].ensures[0].to_source(),
+            "(ret == old(opaque))"
+        );
     }
 
     #[test]
@@ -2183,7 +2508,12 @@ mod phase3_tests {
         let own: Vec<Ownership> = p.functions.iter().map(|f| f.ret_ownership).collect();
         assert_eq!(
             own,
-            [Ownership::View, Ownership::Inout, Ownership::Copy, Ownership::Copy]
+            [
+                Ownership::View,
+                Ownership::Inout,
+                Ownership::Copy,
+                Ownership::Copy
+            ]
         );
         assert_eq!(p.functions[2].ret_ty, Type::Struct("inout".to_string()));
     }
@@ -2274,10 +2604,10 @@ mod phase3_tests {
 
 #[cfg(test)]
 mod forward_decl_tests {
-    use word_ast::*;
     use crate::lexer::tokenize;
     use crate::parser::Parser;
     use std::collections::{HashMap, HashSet};
+    use word_ast::*;
 
     fn parse(src: &str) -> Result<Program, String> {
         Parser::new(tokenize(src).unwrap()).parse_program()
@@ -2286,7 +2616,9 @@ mod forward_decl_tests {
     const PRELUDE: &str = "enum Option<T> { Some(T), None } opaque struct Box<T> { p: i64 }";
 
     fn node_next(p: &Program) -> Type {
-        p.structs.iter().find(|s| s.name == "Node").unwrap().fields[0].1.clone()
+        p.structs.iter().find(|s| s.name == "Node").unwrap().fields[0]
+            .1
+            .clone()
     }
 
     fn option_box_node() -> Type {
@@ -2344,7 +2676,16 @@ mod forward_decl_tests {
         assert_eq!(p.type_aliases[0].base, p.type_aliases[1].base);
         assert!(matches!(
             &p.functions[0].body[0],
-            Stmt { kind: StmtKind::Let { value: Expr { kind: ExprKind::StructLit { .. }, .. }, .. }, .. }
+            Stmt {
+                kind: StmtKind::Let {
+                    value: Expr {
+                        kind: ExprKind::StructLit { .. },
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
         ));
     }
 
@@ -2352,8 +2693,14 @@ mod forward_decl_tests {
     fn unknown_and_unresolvable_types_still_fail_with_position() {
         for (src, want) in [
             ("struct S { a: Nope }", "line 1:15: unknown type 'Nope'"),
-            ("fn f(x: A) {}\ntype A = B\ntype B = A", "line 1:9: unknown type 'A'"),
-            ("fn f(x: R) {}\nresource R [Open]", "line 1:9: unknown type 'R'"),
+            (
+                "fn f(x: A) {}\ntype A = B\ntype B = A",
+                "line 1:9: unknown type 'A'",
+            ),
+            (
+                "fn f(x: R) {}\nresource R [Open]",
+                "line 1:9: unknown type 'R'",
+            ),
             (
                 "fn f(x: A) {}\nconst N: i64 = 2\ntype A = [i64; N]",
                 "line 1:9: unknown type 'A'",
@@ -2382,13 +2729,22 @@ mod forward_decl_tests {
         assert!(info.needs_drop(&Type::Struct("H".into())));
     }
 
-
     #[test]
     fn gate_v7_ast_regressions() {
-        let deep_parens = format!("fn f() -> i64 {{ ret {}1{}; }}", "(".repeat(250), ")".repeat(250));
-        assert!(parse(&deep_parens).is_err(), "deep parens must error cleanly instead of stack overflow");
+        let deep_parens = format!(
+            "fn f() -> i64 {{ ret {}1{}; }}",
+            "(".repeat(250),
+            ")".repeat(250)
+        );
+        assert!(
+            parse(&deep_parens).is_err(),
+            "deep parens must error cleanly instead of stack overflow"
+        );
         let deep_bang = format!("fn f() -> bool {{ ret {}true; }}", "!".repeat(250));
-        assert!(parse(&deep_bang).is_err(), "deep unary ! must error cleanly");
+        assert!(
+            parse(&deep_bang).is_err(),
+            "deep unary ! must error cleanly"
+        );
 
         for bad_alias_use in [
             "type Pos = i64 { v > 0 }\nstruct S { x: Pos }",
@@ -2404,7 +2760,10 @@ mod forward_decl_tests {
         }
 
         assert!(
-            parse("struct B<T> { x: T }\nimpl<T> B<T> { fn f<T>(view self, y: T) -> i64 { ret 0; } }").is_err(),
+            parse(
+                "struct B<T> { x: T }\nimpl<T> B<T> { fn f<T>(view self, y: T) -> i64 { ret 0; } }"
+            )
+            .is_err(),
             "method type parameter shadowing impl type parameter must be rejected"
         );
 
@@ -2412,7 +2771,10 @@ mod forward_decl_tests {
             "fn f(a: bool, b: bool) -> i64 { let x = if a { if b { 1 } else { 2 } } else { 3 }; ret x; }",
         )
         .expect("nested tail if-expr must parse cleanly");
-        assert!(matches!(nested_tail.functions[0].body[0].kind, StmtKind::LetMatch { .. }));
+        assert!(matches!(
+            nested_tail.functions[0].body[0].kind,
+            StmtKind::LetMatch { .. }
+        ));
 
         let tail_try = parse(
             "enum Option<T> { Some(T), None }\n\
@@ -2420,23 +2782,35 @@ mod forward_decl_tests {
              fn f(c: bool) -> Option<i64> { let x = if c { g(42)? } else { 7 }; ret Option::Some(x); }",
         )
         .expect("tail ? in if-expr must desugar yielding value");
-        assert!(matches!(tail_try.functions[1].body[0].kind, StmtKind::LetMatch { .. }));
+        assert!(matches!(
+            tail_try.functions[1].body[0].kind,
+            StmtKind::LetMatch { .. }
+        ));
 
-        let mut param_ref_ctx = parse(
-            "enum Color { Red, Blue }\nfn f(c: Color { v == .Red }) -> i64 { ret 0; }",
-        )
-        .expect("contextual variant in param refinement must parse");
+        let mut param_ref_ctx =
+            parse("enum Color { Red, Blue }\nfn f(c: Color { v == .Red }) -> i64 { ret 0; }")
+                .expect("contextual variant in param refinement must parse");
         word_surface::resolve_surface(&mut param_ref_ctx)
             .expect("contextual variant in param refinement must resolve");
-        let pref = param_ref_ctx.functions[0].params[0].refinement.as_ref().unwrap();
-        assert!(pref.to_source().contains("Color::Red"), "got: {}", pref.to_source());
+        let pref = param_ref_ctx.functions[0].params[0]
+            .refinement
+            .as_ref()
+            .unwrap();
+        assert!(
+            pref.to_source().contains("Color::Red"),
+            "got: {}",
+            pref.to_source()
+        );
 
         let break_in_ifexpr = parse(
             "fn f() -> i64 { let s: i64 = 0; for i in 0..=3 { let v: i64 = if i == 1 { break; 0 } else { i }; s = s + v; } ret s; }",
         )
         .expect("for ..= with break in if-expr must parse");
         let body_src = format!("{:?}", break_in_ifexpr.functions[0].body);
-        assert!(body_src.contains("__for_broke_0"), "must use break-aware peeled loop: {body_src}");
+        assert!(
+            body_src.contains("__for_broke_0"),
+            "must use break-aware peeled loop: {body_src}"
+        );
     }
 
     #[test]
@@ -2447,9 +2821,13 @@ mod forward_decl_tests {
              fn main() -> i64 { let b = Bx { v: .Some(4), k: 1 }; match b.v { .Some(q) => { ret q; } .None => { ret 0; } } }",
         )
         .expect("c3 must parse");
-        word_surface::resolve_surface(&mut c3).expect("c3 contextual variant on bare generic struct must resolve");
+        word_surface::resolve_surface(&mut c3)
+            .expect("c3 contextual variant on bare generic struct must resolve");
         let c3_src = format!("{:?}", c3.functions[0].body);
-        assert!(c3_src.contains("Option") && !c3_src.contains("TypeParam(\"T\")"), "got: {c3_src}");
+        assert!(
+            c3_src.contains("Option") && !c3_src.contains("TypeParam(\"T\")"),
+            "got: {c3_src}"
+        );
 
         let mut c_def = parse(
             "enum Color { Red, Green }\n\
@@ -2460,7 +2838,11 @@ mod forward_decl_tests {
         .expect("contextual const and struct defaults must parse");
         word_surface::resolve_surface(&mut c_def).expect("const and struct defaults must resolve");
         assert!(c_def.consts[0].value.to_source().contains("Color::Green"));
-        assert!(c_def.structs[0].defaults[0].as_ref().unwrap().to_source().contains("Color::Green"));
+        assert!(c_def.structs[0].defaults[0]
+            .as_ref()
+            .unwrap()
+            .to_source()
+            .contains("Color::Green"));
 
         let mut m8 = parse(
             "struct P { x: i64 }\n\
@@ -2472,7 +2854,10 @@ mod forward_decl_tests {
         word_surface::resolve_surface(&mut m8).expect("m8 must resolve");
         let g2_fn = m8.functions.iter().find(|f| f.name == "g2").unwrap();
         let g2_dbg = format!("{:?}", g2_fn.body);
-        assert!(g2_dbg.contains("__eval_"), "unbounded generic non-mutated owned arg must hoist LTR: {g2_dbg}");
+        assert!(
+            g2_dbg.contains("__eval_"),
+            "unbounded generic non-mutated owned arg must hoist LTR: {g2_dbg}"
+        );
 
         let h1 = parse(
             "enum Maybe { Just(i64), Nothing }\n\
@@ -2488,7 +2873,10 @@ mod forward_decl_tests {
         )
         .expect("h1 peeled for ..= with LetMatch break must parse");
         let h1_dbg = format!("{:?}", h1.functions[1].body);
-        assert!(h1_dbg.contains("__for_peel_"), "must use guarded one-shot while without arm splice: {h1_dbg}");
+        assert!(
+            h1_dbg.contains("__for_peel_"),
+            "must use guarded one-shot while without arm splice: {h1_dbg}"
+        );
 
         let t1 = parse(
             "fn f(z: bool, a: bool, b: bool) -> i64 {\n\
@@ -2497,7 +2885,10 @@ mod forward_decl_tests {
              }",
         )
         .expect("nested diverging if tail promotion must parse");
-        assert!(matches!(t1.functions[0].body[0].kind, StmtKind::LetMatch { .. }));
+        assert!(matches!(
+            t1.functions[0].body[0].kind,
+            StmtKind::LetMatch { .. }
+        ));
 
         let mut deep_match = String::from("fn f() -> i64 {\n");
         for _ in 0..160 {
@@ -2508,6 +2899,9 @@ mod forward_decl_tests {
             deep_match.push_str(" }");
         }
         deep_match.push_str("\n}");
-        assert!(parse(&deep_match).is_err(), "deep non-braced match arms must hit depth cap cleanly");
+        assert!(
+            parse(&deep_match).is_err(),
+            "deep non-braced match arms must hit depth cap cleanly"
+        );
     }
 }

@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
-use word_ast::ast::{BinOp, Expr, Ownership, Type};
-use word_smt::{Formula, LinExpr};
 use crate::array_ssa::{is_element, ArrayState, Element};
 use crate::confirm::{Range, Term, TermTable};
 use crate::facts::{Facts, Meaning};
 use crate::float_order::FloatValue;
 use crate::shared::Shared;
 use crate::MAX_SLICE_LEN;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+use word_ast::ast::{BinOp, Expr, Ownership, Type};
+use word_smt::{Formula, LinExpr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConstVal {
@@ -41,7 +41,11 @@ impl ResourceStatus {
 }
 
 pub(crate) fn single_var(value: &LinExpr) -> Option<&str> {
-    match (value.constant, value.coeffs.len(), value.coeffs.iter().next()) {
+    match (
+        value.constant,
+        value.coeffs.len(),
+        value.coeffs.iter().next(),
+    ) {
         (0, 1, Some((name, 1))) => Some(name),
         _ => None,
     }
@@ -175,6 +179,7 @@ pub(crate) struct VerifyState {
     pub(crate) path_conds: Facts,
     pub(crate) terms: TermTable,
     pub(crate) ranges: Shared<Vec<Range>>,
+    pub(crate) witness_guards: Shared<Vec<Formula>>,
     pub(crate) nonneg: Shared<BTreeSet<String>>,
     pub(crate) mul_terms: Shared<Vec<(LinExpr, LinExpr, String)>>,
     pub(crate) op_terms: Shared<Vec<OpTerm>>,
@@ -228,6 +233,7 @@ impl VerifyState {
             path_conds: Facts::default(),
             terms: TermTable::default(),
             ranges: Shared::default(),
+            witness_guards: Shared::default(),
             nonneg: Shared::default(),
             mul_terms: Shared::default(),
             op_terms: Shared::default(),
@@ -240,15 +246,25 @@ impl VerifyState {
         }
     }
 
+    pub(crate) fn assume_guard(&mut self, guard: Formula) {
+        self.witness_guards.push(guard.clone());
+        self.path_conds.push(guard);
+    }
+
     pub(crate) fn assume_bool_range(&mut self, var: &str) {
         self.bool_ssas.insert(var.to_string());
-        self.path_conds.push(Formula::ge(LinExpr::var(var), LinExpr::constant(0)));
-        self.path_conds.push(Formula::le(LinExpr::var(var), LinExpr::constant(1)));
+        self.path_conds
+            .push(Formula::ge(LinExpr::var(var), LinExpr::constant(0)));
+        self.path_conds
+            .push(Formula::le(LinExpr::var(var), LinExpr::constant(1)));
     }
 
     /// Records `ssa == value`, carrying over what a boolean `value` means.
     pub(crate) fn bind_value(&mut self, ssa: &str, value: &LinExpr) {
-        if let Some(meaning) = single_var(value).and_then(|v| self.bool_defs.get(v)).cloned() {
+        if let Some(meaning) = single_var(value)
+            .and_then(|v| self.bool_defs.get(v))
+            .cloned()
+        {
             self.bool_defs.insert(ssa.to_string(), meaning);
         }
         self.equate(ssa, value.clone());
@@ -272,7 +288,11 @@ impl VerifyState {
 
     pub(crate) fn bool_meaning(&self, value: &LinExpr) -> (Formula, Formula) {
         if let Some(c) = value.as_const() {
-            return if c == 0 { (Formula::False, Formula::True) } else { (Formula::True, Formula::False) };
+            return if c == 0 {
+                (Formula::False, Formula::True)
+            } else {
+                (Formula::True, Formula::False)
+            };
         }
         if let Some(meaning) = single_var(value).and_then(|v| self.bool_defs.get(v)) {
             return (**meaning).clone();
@@ -308,16 +328,28 @@ impl VerifyState {
     pub(crate) fn bind_ssa(&mut self, key: String, ssa: String) {
         if self.derived_paths {
             let below = format!("{}.", key);
-            self.ssa_map.retain(|k, _| !k.starts_with(&below) || is_element(k));
+            self.ssa_map
+                .retain(|k, _| !k.starts_with(&below) || is_element(k));
         }
         self.ssa_map.insert(key, ssa);
     }
 
     pub(crate) fn scoped_for_contract(&self, allowed_roots: &HashSet<String>) -> VerifyState {
-        let allowed = |k: &String| allowed_roots.contains(k.split('.').next().unwrap_or(k.as_str()));
+        let allowed =
+            |k: &String| allowed_roots.contains(k.split('.').next().unwrap_or(k.as_str()));
         let mut view = self.clone();
-        view.var_types = self.var_types.iter().filter(|(k, _)| allowed(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
-        view.ssa_map = self.ssa_map.iter().filter(|(k, _)| allowed(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        view.var_types = self
+            .var_types
+            .iter()
+            .filter(|(k, _)| allowed(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        view.ssa_map = self
+            .ssa_map
+            .iter()
+            .filter(|(k, _)| allowed(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         view
     }
 
@@ -378,7 +410,9 @@ impl VerifyState {
         for (k, peers) in &self.array_slice_aliases {
             if k == key
                 || k.starts_with(&dot)
-                || (key.len() > k.len() && key.as_bytes().get(k.len()) == Some(&b'.') && key.starts_with(k))
+                || (key.len() > k.len()
+                    && key.as_bytes().get(k.len()) == Some(&b'.')
+                    && key.starts_with(k))
             {
                 for p in peers {
                     if visited.insert(p.clone()) {
@@ -491,7 +525,13 @@ impl VerifyState {
         let view_vars: BTreeSet<String> = self
             .var_ownership
             .iter()
-            .filter_map(|(k, o)| if *o == Ownership::View { Some(k.clone()) } else { None })
+            .filter_map(|(k, o)| {
+                if *o == Ownership::View {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
             .collect();
         BreakExitState {
             linear_state: self.linear_state.clone(),
@@ -508,7 +548,8 @@ impl VerifyState {
 
     pub(crate) fn restore_shadowed_var(&mut self, outer: &VerifyState, bname: &str) {
         let dot = format!("{}.", bname);
-        self.ssa_map.retain(|k, _| k != bname && !k.starts_with(&dot));
+        self.ssa_map
+            .retain(|k, _| k != bname && !k.starts_with(&dot));
         for (k, v) in &outer.ssa_map {
             if k == bname || k.starts_with(&dot) {
                 self.ssa_map.insert(k.clone(), v.clone());
@@ -530,13 +571,15 @@ impl VerifyState {
         if outer.ro_enum_vars.contains(bname) {
             self.ro_enum_vars.insert(bname.to_string());
         }
-        self.view_fields.retain(|k| k != bname && !k.starts_with(&dot));
+        self.view_fields
+            .retain(|k| k != bname && !k.starts_with(&dot));
         for k in &outer.view_fields {
             if k == bname || k.starts_with(&dot) {
                 self.view_fields.insert(k.clone());
             }
         }
-        self.slice_len_keys.retain(|k| k != bname && !k.starts_with(&dot));
+        self.slice_len_keys
+            .retain(|k| k != bname && !k.starts_with(&dot));
         for k in &outer.slice_len_keys {
             if k == bname || k.starts_with(&dot) {
                 self.slice_len_keys.insert(k.clone());
@@ -557,13 +600,15 @@ impl VerifyState {
                 self.slice_buf_origin.insert(k.clone(), v.clone());
             }
         }
-        self.freed_slices.retain(|k| k != bname && !k.starts_with(&dot));
+        self.freed_slices
+            .retain(|k| k != bname && !k.starts_with(&dot));
         for k in &outer.freed_slices {
             if k == bname || k.starts_with(&dot) {
                 self.freed_slices.insert(k.clone());
             }
         }
-        self.stack_slices.retain(|k| k != bname && !k.starts_with(&dot));
+        self.stack_slices
+            .retain(|k| k != bname && !k.starts_with(&dot));
         for k in &outer.stack_slices {
             if k == bname || k.starts_with(&dot) {
                 self.stack_slices.insert(k.clone());
@@ -576,10 +621,14 @@ impl VerifyState {
     }
 
     pub(crate) fn assume_i64_range(&mut self, var: &str) {
-        self.path_conds
-            .push(Formula::ge(LinExpr::var(var), LinExpr::constant(i64::MIN as i128)));
-        self.path_conds
-            .push(Formula::le(LinExpr::var(var), LinExpr::constant(i64::MAX as i128)));
+        self.path_conds.push(Formula::ge(
+            LinExpr::var(var),
+            LinExpr::constant(i64::MIN as i128),
+        ));
+        self.path_conds.push(Formula::le(
+            LinExpr::var(var),
+            LinExpr::constant(i64::MAX as i128),
+        ));
     }
 
     pub(crate) fn assume_nonneg(&mut self, var: &str) {
@@ -596,8 +645,9 @@ impl VerifyState {
 
     pub(crate) fn assume_slice_len_range(&mut self, var: &str) {
         self.assume_nonneg(var);
-        self.path_conds
-            .push(Formula::le(LinExpr::var(var), LinExpr::constant(MAX_SLICE_LEN)));
+        self.path_conds.push(Formula::le(
+            LinExpr::var(var),
+            LinExpr::constant(MAX_SLICE_LEN),
+        ));
     }
 }
-

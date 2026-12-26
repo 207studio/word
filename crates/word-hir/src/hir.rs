@@ -379,6 +379,75 @@ fn by_def<T>(items: &[T], id: DefId, def: impl Fn(&T) -> DefId) -> Option<&T> {
 }
 
 impl HirProgram {
+    pub fn retain_declarations(&mut self, program: &word_ast::Program) {
+        fn retain<'a, T>(
+            items: &mut Vec<T>,
+            user_count: usize,
+            mut names: impl Iterator<Item = &'a str>,
+            name: impl Fn(&T) -> &str,
+        ) {
+            let mut next = names.next();
+            let mut index = 0;
+            items.retain(|item| {
+                let builtin = index >= user_count;
+                index += 1;
+                if builtin {
+                    true
+                } else if next == Some(name(item)) {
+                    next = names.next();
+                    true
+                } else {
+                    false
+                }
+            });
+            debug_assert!(next.is_none());
+        }
+        retain(
+            &mut self.fns,
+            usize::MAX,
+            program.functions.iter().map(|f| f.name.as_str()),
+            |f| &f.name,
+        );
+        retain(
+            &mut self.drops,
+            usize::MAX,
+            program.drops.iter().map(|d| d.type_name.as_str()),
+            |d| &d.type_name,
+        );
+        retain(
+            &mut self.externs,
+            usize::MAX,
+            program.extern_fns.iter().map(|f| f.name.as_str()),
+            |f| &f.name,
+        );
+        retain(
+            &mut self.structs,
+            usize::MAX,
+            program.structs.iter().map(|s| s.name.as_str()),
+            |s| &s.name,
+        );
+        retain(
+            &mut self.ifaces,
+            usize::MAX,
+            program.ifaces.iter().map(|i| i.name.as_str()),
+            |i| &i.name,
+        );
+        retain(
+            &mut self.enums,
+            self.program_enum_count,
+            program.enums.iter().map(|e| e.name.as_str()),
+            |e| &e.name,
+        );
+        retain(
+            &mut self.resources,
+            self.program_resource_count,
+            program.resources.iter().map(|r| r.name.as_str()),
+            |r| &r.name,
+        );
+        self.program_enum_count = program.enums.len();
+        self.program_resource_count = program.resources.len();
+    }
+
     pub fn fn_by_def(&self, id: DefId) -> Option<&HirFn> {
         by_def(&self.fns, id, |f| f.def_id)
     }
@@ -426,8 +495,7 @@ pub fn iface_impl_effective_visibility(
     iface_args: &[HirTy],
     defs: &DefTable,
 ) -> Visibility {
-    let all_pub = iface_is_pub
-        && target_ty.is_public(defs)
-        && iface_args.iter().all(|a| a.is_public(defs));
+    let all_pub =
+        iface_is_pub && target_ty.is_public(defs) && iface_args.iter().all(|a| a.is_public(defs));
     Visibility::from_bool(all_pub)
 }

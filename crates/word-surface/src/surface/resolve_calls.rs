@@ -77,10 +77,7 @@ impl SurfaceResolver {
                 type_args: Vec::new(),
             });
         }
-        if matches!(recv_ty, Some(Type::Slice(_)))
-            && method == "is_empty"
-            && args.is_empty()
-        {
+        if matches!(recv_ty, Some(Type::Slice(_))) && method == "is_empty" && args.is_empty() {
             let r = std::mem::replace(
                 receiver.as_mut(),
                 Expr {
@@ -221,9 +218,15 @@ impl SurfaceResolver {
             }
             let owner = type_part.to_string();
             let method = method_part.to_string();
-            if let Some((resolved, targs)) =
-                self.resolve_associated(&owner, &method, args, type_args, expected, site, &mut settled)?
-            {
+            if let Some((resolved, targs)) = self.resolve_associated(
+                &owner,
+                &method,
+                args,
+                type_args,
+                expected,
+                site,
+                &mut settled,
+            )? {
                 *callee = resolved;
                 *type_args = targs;
             }

@@ -7,21 +7,32 @@ const RAW: &str = "eff { mem, raw_mem }";
 
 fn verify_src(src: &str) -> Vec<crate::Diagnostic> {
     let tokens = tokenize(src).expect("tokenize");
-    let prog = Parser::new(tokens).parse_program().unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
-    let mono = word_mono::monomorphize_program(&prog).unwrap_or_else(|e| panic!("mono/surface failed: {e}\n{src}"));
+    let prog = Parser::new(tokens)
+        .parse_program()
+        .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
+    let mono = word_mono::monomorphize_program(&prog)
+        .unwrap_or_else(|e| panic!("mono/surface failed: {e}\n{src}"));
     let dir = std::env::temp_dir().join(format!("word_v12_verify_{}", std::process::id()));
     let mut cache = ProofCache::load(&dir.to_string_lossy());
-    Verifier::new(&mono).verify_program(&mut cache, false).diagnostics
+    Verifier::new(&mono)
+        .verify_program(&mut cache, false)
+        .diagnostics
 }
 
 fn assert_ok(src: &str) {
     let diags = verify_src(src);
-    assert!(diags.is_empty(), "expected proof OK, got:\n{diags:#?}\nsource:\n{src}");
+    assert!(
+        diags.is_empty(),
+        "expected proof OK, got:\n{diags:#?}\nsource:\n{src}"
+    );
 }
 
 fn assert_rejects(src: &str, code: &str) {
     let diags = verify_src(src);
-    assert!(diags.iter().any(|d| d.code == code), "expected {code}, got:\n{diags:#?}\nsource:\n{src}");
+    assert!(
+        diags.iter().any(|d| d.code == code),
+        "expected {code}, got:\n{diags:#?}\nsource:\n{src}"
+    );
 }
 
 fn raw(src: &str) -> String {
@@ -69,7 +80,12 @@ fn a_drop_frees_the_pointers_its_value_holds() {
         assert_rejects(&main_body(body), "E_USE_AFTER_FREE");
     }
     let make = "fn mk(p: i64) -> D { ret D { p: p }; }\nfn gone(p: i64) -> i64 RAW { let d = mk(p); ret 0; }\n";
-    assert_rejects(&raw(&format!("{make}fn f(p: i64) -> i64 RAW {{ let z = gone(p); let y = gone(p); ret 0; }}")), "E_USE_AFTER_FREE");
+    assert_rejects(
+        &raw(&format!(
+            "{make}fn f(p: i64) -> i64 RAW {{ let z = gone(p); let y = gone(p); ret 0; }}"
+        )),
+        "E_USE_AFTER_FREE",
+    );
 }
 
 #[test]
@@ -130,12 +146,15 @@ fn a_reference_count_shares_ownership_at_run_time() {
 
 #[test]
 fn a_drop_type_dag_is_walked_once_per_type() {
-    let mut src = String::from("struct T0 { p: i64 }\ndrop T0(self) RAW { mem.free(self.p, 16); }\n");
+    let mut src =
+        String::from("struct T0 { p: i64 }\ndrop T0(self) RAW { mem.free(self.p, 16); }\n");
     for i in 1..=40 {
         src.push_str(&format!("struct T{i} {{ a: T{0}, b: T{0} }}\n", i - 1));
     }
     let start = std::time::Instant::now();
-    assert_ok(&raw(&format!("{src}fn f(own t: T40) -> i64 RAW {{ ret 0; }}")));
+    assert_ok(&raw(&format!(
+        "{src}fn f(own t: T40) -> i64 RAW {{ ret 0; }}"
+    )));
     assert!(start.elapsed().as_secs() < 20);
 }
 
@@ -358,14 +377,32 @@ fn a_literal_expression_denotes_one_constant_in_every_position() {
 #[test]
 fn a_literal_that_does_not_fit_its_context_is_rejected() {
     for (ty, source) in [
-        ("u8", "1 << 8"), ("i8", "1 << 7"), ("u32", "1 - 2"), ("u16", "65535 + 1"), ("i16", "-(32768 + 1)"), ("i32", "-9 >> 1"),
-        ("u64", "wrapping_sub(3, 5)"), ("i8", "max(3, 200)"), ("u8", "sat_sub(300, 1)"), ("u32", "-7 % 3"), ("i32", "1 << 63"),
+        ("u8", "1 << 8"),
+        ("i8", "1 << 7"),
+        ("u32", "1 - 2"),
+        ("u16", "65535 + 1"),
+        ("i16", "-(32768 + 1)"),
+        ("i32", "-9 >> 1"),
+        ("u64", "wrapping_sub(3, 5)"),
+        ("i8", "max(3, 200)"),
+        ("u8", "sat_sub(300, 1)"),
+        ("u32", "-7 % 3"),
+        ("i32", "1 << 63"),
     ] {
-        assert_rejects(&format!("fn f() -> i64 {{ let x: {ty} = {source}; ret 0; }}"), "E_INT_OVERFLOW");
-        assert_rejects(&format!("struct S {{ v: {ty} }}\nfn f() -> S {{ ret S {{ v: {source} }}; }}"), "E_INT_OVERFLOW");
+        assert_rejects(
+            &format!("fn f() -> i64 {{ let x: {ty} = {source}; ret 0; }}"),
+            "E_INT_OVERFLOW",
+        );
+        assert_rejects(
+            &format!("struct S {{ v: {ty} }}\nfn f() -> S {{ ret S {{ v: {source} }}; }}"),
+            "E_INT_OVERFLOW",
+        );
     }
     for source in ["1 << 64", "1 >> -1"] {
-        assert_rejects(&format!("fn f() -> i64 {{ ret {source}; }}"), "E_SHIFT_OVERFLOW");
+        assert_rejects(
+            &format!("fn f() -> i64 {{ ret {source}; }}"),
+            "E_SHIFT_OVERFLOW",
+        );
     }
     assert_rejects("fn f() -> i64 { ret 7 / (3 - 3); }", "E_DIV_BY_ZERO");
 }
@@ -375,8 +412,14 @@ fn typed_operands_give_a_literal_its_representation() {
     assert_ok("fn f(x: u32) -> u32 req x < 10 ens ret == x + 48 { ret x + (3 << 4); }");
     assert_ok("fn f(x: i16) -> i16 req x > 3 && x < 100 ens ret == x - 3 { ret x + -(9 / 3); }");
     assert_ok("fn f(x: u16) -> u16 ens ret <= 64 { ret min(x, 1 << 6); }");
-    assert_rejects("fn f(x: u16) -> u16 { ret min(x, 1 << 16); }", "E_INT_OVERFLOW");
-    assert_rejects("fn f(x: i32) -> i32 { ret x & (1 << 40); }", "E_INT_OVERFLOW");
+    assert_rejects(
+        "fn f(x: u16) -> u16 { ret min(x, 1 << 16); }",
+        "E_INT_OVERFLOW",
+    );
+    assert_rejects(
+        "fn f(x: i32) -> i32 { ret x & (1 << 40); }",
+        "E_INT_OVERFLOW",
+    );
 }
 
 const ARRAYS: &str = "struct S { v: [i32; 2] }\nstruct N { r: [[i32; 2]; 1] }\nfn wide(a: [i64; 2]) -> [i64; 2] { ret a; }\nfn narrow(a: [i32; 2]) -> i64 { ret 0; }\n";
@@ -395,9 +438,15 @@ fn a_typed_array_flows_only_into_its_own_element_type() {
         "let b: [i64; 2] = [1, 2]; let r: [i32; 2] = if true { b } else { [1, 2] };",
         "let b: [u8; 2] = [1, 2]; let r = narrow(b);",
     ] {
-        assert_rejects(&format!("{ARRAYS}fn f() -> i64 {{ {body} ret 0; }}"), "E_TYPE_MISMATCH");
+        assert_rejects(
+            &format!("{ARRAYS}fn f() -> i64 {{ {body} ret 0; }}"),
+            "E_TYPE_MISMATCH",
+        );
     }
-    assert_rejects(&format!("{ARRAYS}fn f() -> [i32; 2] {{ ret wide([4, 5]); }}"), "E_TYPE_MISMATCH");
+    assert_rejects(
+        &format!("{ARRAYS}fn f() -> [i32; 2] {{ ret wide([4, 5]); }}"),
+        "E_TYPE_MISMATCH",
+    );
 }
 
 #[test]
@@ -411,12 +460,17 @@ fn an_array_literal_takes_the_type_its_context_needs() {
     ] {
         assert_ok(&format!("{ARRAYS}fn f() -> i64 {{ {body} ret 0; }}"));
     }
-    assert_rejects(&format!("{ARRAYS}fn f() -> i64 {{ let r: [[u8; 2]; 1] = [[1, 256]]; ret 0; }}"), "E_INT_OVERFLOW");
+    assert_rejects(
+        &format!("{ARRAYS}fn f() -> i64 {{ let r: [[u8; 2]; 1] = [[1, 256]]; ret 0; }}"),
+        "E_INT_OVERFLOW",
+    );
 }
 
 #[test]
 fn an_untyped_array_literal_joins_its_typed_elements() {
-    let f = |body: &str| format!("{ARRAYS}fn f(a: i32, b: i64, c: u8, d: u64) -> i64 {{ {body} ret 0; }}");
+    let f = |body: &str| {
+        format!("{ARRAYS}fn f(a: i32, b: i64, c: u8, d: u64) -> i64 {{ {body} ret 0; }}")
+    };
     for body in [
         "let r = [a, b]; let q = wide(r);",
         "let r = [1, a]; let q = narrow(r);",
@@ -438,12 +492,20 @@ fn f32_constants_fold_in_f32() {
     assert_ok(&format!("{consts}fn f() -> i64 ens ret == 7 {{ ret N; }}"));
     assert_ok(&format!("{consts}type Idx = i64 {{ v < N }}\nfn g(i: Idx) -> i64 {{ ret i; }}\nfn f() -> i64 {{ ret g(6); }}"));
     let sum = (0.1f32 + 0.1 + 0.1) * 10.0;
-    assert_ok(&format!("{consts}fn f() -> i64 ens ret == {} {{ ret M; }}", sum as i64));
-    assert_ok(&format!("{consts}fn f() -> i64 ens ret == {} {{ ret V; }}", (0.7f64 * 10.0) as i64));
+    assert_ok(&format!(
+        "{consts}fn f() -> i64 ens ret == {} {{ ret M; }}",
+        sum as i64
+    ));
+    assert_ok(&format!(
+        "{consts}fn f() -> i64 ens ret == {} {{ ret V; }}",
+        (0.7f64 * 10.0) as i64
+    ));
 }
 
 fn diamonds(count: usize, leaf: &str) -> String {
-    let mut src: String = (0..count).map(|i| format!("struct S{i} {{ a: S{n}, b: S{n} }}\n", n = i + 1)).collect();
+    let mut src: String = (0..count)
+        .map(|i| format!("struct S{i} {{ a: S{n}, b: S{n} }}\n", n = i + 1))
+        .collect();
     src.push_str(&format!("struct S{count} {{ {leaf} }}\n"));
     src
 }
@@ -459,18 +521,37 @@ fn type_dags_are_assumed_once_per_definition() {
 #[test]
 fn a_struct_default_is_verified_once_per_definition() {
     let add = "fn add(a: i64, b: i64) -> i64 { ret wrapping_add(a, b); }\n";
-    let chain: String = (0..40).map(|i| format!("struct S{i} {{ v: i64 = add(S{n} {{ }}.v, S{n} {{ }}.v) }}\n", n = i + 1)).collect();
-    assert_ok(&format!("{add}{chain}struct S40 {{ v: i64 = 1 }}\nfn f() -> i64 {{ ret 0; }}"));
+    let chain: String = (0..40)
+        .map(|i| {
+            format!(
+                "struct S{i} {{ v: i64 = add(S{n} {{ }}.v, S{n} {{ }}.v) }}\n",
+                n = i + 1
+            )
+        })
+        .collect();
+    assert_ok(&format!(
+        "{add}{chain}struct S40 {{ v: i64 = 1 }}\nfn f() -> i64 {{ ret 0; }}"
+    ));
     let bad = "struct S { v: i64 = 1 / 0, w: i64 = 4 }\nfn f() -> i64 { let a = S { }; let b = S { }; ret 0; }";
-    assert_eq!(verify_src(bad).iter().filter(|d| d.code == "E_DIV_BY_ZERO").count(), 1);
+    assert_eq!(
+        verify_src(bad)
+            .iter()
+            .filter(|d| d.code == "E_DIV_BY_ZERO")
+            .count(),
+        1
+    );
 }
 
 #[test]
 fn every_use_of_a_default_knows_its_facts() {
     let src = "fn three() -> i64 ens ret == 3 { ret 3; }\nfn any() -> i64 ens ret >= 0 { ret 1; }\nstruct S { w: i64 = three(), z: i64 = any() }\nstruct T { s: S = S { }, k: i64 = 5 }\n";
-    assert_ok(&format!("{src}fn f() -> i64 ens ret == 8 {{ let a = T {{ }}; ret a.s.w + a.k; }}"));
+    assert_ok(&format!(
+        "{src}fn f() -> i64 ens ret == 8 {{ let a = T {{ }}; ret a.s.w + a.k; }}"
+    ));
     assert_ok(&format!("{src}fn f() -> i64 ens ret == 6 {{ let a = S {{ }}; let b = S {{ z: 1 }}; ret a.w + b.w; }}"));
-    assert_ok(&format!("{src}fn f() -> i64 ens ret >= 0 {{ let a = S {{ }}; ret a.z; }}"));
+    assert_ok(&format!(
+        "{src}fn f() -> i64 ens ret >= 0 {{ let a = S {{ }}; ret a.z; }}"
+    ));
     assert_rejects(&format!("{src}fn f() -> i64 ens ret == 0 {{ let a = S {{ }}; let b = S {{ }}; if a.z == b.z {{ ret 0; }} ret 1; }}"), "E_POSTCOND_FAIL");
 }
 
@@ -478,11 +559,22 @@ fn every_use_of_a_default_knows_its_facts() {
 fn an_operator_chain_costs_linear_work() {
     for op in ["|", "&", "^"] {
         let chain = vec!["x"; 401].join(&format!(" {op} "));
-        assert_ok(&format!("fn f(x: i64) -> i64 req x == 0 ens ret >= 0 {{ let r: i64 = {chain}; ret r; }}"));
+        assert_ok(&format!(
+            "fn f(x: i64) -> i64 req x == 0 ens ret >= 0 {{ let r: i64 = {chain}; ret r; }}"
+        ));
     }
-    assert_ok(&format!("fn f(x: i64) -> i64 req x == 0 ens ret == 0 {{ ret {}; }}", vec!["x"; 201].join(" + ")));
-    assert_ok(&format!("fn f(x: i64) -> i64 req x == 0 ens ret == 0 {{ ret x{}; }}", " << 1".repeat(201)));
-    assert_ok(&format!("fn f(x: i64) -> i64 req x > 0 ens ret >= 0 {{ ret x{}; }}", " >> 1".repeat(101)));
+    assert_ok(&format!(
+        "fn f(x: i64) -> i64 req x == 0 ens ret == 0 {{ ret {}; }}",
+        vec!["x"; 201].join(" + ")
+    ));
+    assert_ok(&format!(
+        "fn f(x: i64) -> i64 req x == 0 ens ret == 0 {{ ret x{}; }}",
+        " << 1".repeat(201)
+    ));
+    assert_ok(&format!(
+        "fn f(x: i64) -> i64 req x > 0 ens ret >= 0 {{ ret x{}; }}",
+        " >> 1".repeat(101)
+    ));
 }
 
 fn nested(depth: usize, leaf: &str, wrap: impl Fn(&str) -> String) -> String {
@@ -491,32 +583,59 @@ fn nested(depth: usize, leaf: &str, wrap: impl Fn(&str) -> String) -> String {
 
 #[test]
 fn the_deepest_programs_the_parser_accepts_are_verified() {
-    let parses = |src: &str| Parser::new(tokenize(src).expect("tokenize")).parse_program().is_ok();
+    let parses = |src: &str| {
+        Parser::new(tokenize(src).expect("tokenize"))
+            .parse_program()
+            .is_ok()
+    };
     let id = "fn id(a: i64) -> i64 { ret a; }\n";
-    let value = |e: String| format!("{id}struct P {{ v: i64 }}\nenum O {{ S(i64), N }}\nfn f(x: i64, b: bool, o: O) -> i64 {{ ret {e}; }}");
+    let value = |e: String| {
+        format!("{id}struct P {{ v: i64 }}\nenum O {{ S(i64), N }}\nfn f(x: i64, b: bool, o: O) -> i64 {{ ret {e}; }}")
+    };
     let truth = |e: String| format!("fn f(b: bool, c: bool) -> bool {{ ret {e}; }}");
-    let body = |s: String| format!("enum O {{ S(i64), N }}\nfn f(b: bool, o: O) -> i64 eff {{ diverge }} {{ let r: i64 = 0; {s} ret r; }}");
+    let body = |s: String| {
+        format!("enum O {{ S(i64), N }}\nfn f(b: bool, o: O) -> i64 eff {{ diverge }} {{ let r: i64 = 0; {s} ret r; }}")
+    };
     let shapes: Vec<Box<dyn Fn(usize) -> String>> = vec![
         Box::new(move |n| value(nested(n, "x", |e| format!("id({e})")))),
         Box::new(move |n| value(nested(n, "x", |e| format!("wrapping_add({e}, 1)")))),
         Box::new(move |n| value(nested(n, "x", |e| format!("(1 ^ {e})")))),
         Box::new(move |n| value(nested(n, "x", |e| format!("if b {{ {e} }} else {{ 1 }}")))),
-        Box::new(move |n| value(nested(n, "x", |e| format!("match o {{ O::S(k) => {{ {e} }} O::N => {{ 1 }} }}")))),
+        Box::new(move |n| {
+            value(nested(n, "x", |e| {
+                format!("match o {{ O::S(k) => {{ {e} }} O::N => {{ 1 }} }}")
+            }))
+        }),
         Box::new(move |n| value(nested(n, "x", |e| format!("[{e}][0]")))),
         Box::new(move |n| value(nested(n, "x", |e| format!("P {{ v: {e} }}.v")))),
         Box::new(move |n| truth(nested(n, "b", |e| format!("(c && {e})")))),
         Box::new(move |n| truth(nested(n, "b", |e| format!("!({e})")))),
         Box::new(move |n| body(nested(n, "r = 1;", |s| format!("if b {{ {s} }}")))),
         Box::new(move |n| body(nested(n, "r = 1;", |s| format!("while b {{ {s} break; }}")))),
-        Box::new(move |n| body(nested(n, "r = 1;", |s| format!("match o {{ O::S(k) => {{ {s} }} O::N => {{ r = 2; }} }}")))),
+        Box::new(move |n| {
+            body(nested(n, "r = 1;", |s| {
+                format!("match o {{ O::S(k) => {{ {s} }} O::N => {{ r = 2; }} }}")
+            }))
+        }),
     ];
     for shape in shapes {
-        let deepest = (1..=64).rev().find(|n| parses(&shape(*n))).expect("a depth that parses");
+        let deepest = (1..=64)
+            .rev()
+            .find(|n| parses(&shape(*n)))
+            .expect("a depth that parses");
         assert!(deepest >= 12, "{}", shape(deepest));
         assert_ok(&shape(deepest));
     }
-    let index = |n: usize| format!("fn f(a: [i64; 1]) -> i64 {{ ret {}; }}", nested(n, "0", |e| format!("a[{e}]")));
-    let deepest = (1..=64).rev().find(|n| parses(&index(*n))).expect("a depth that parses");
+    let index = |n: usize| {
+        format!(
+            "fn f(a: [i64; 1]) -> i64 {{ ret {}; }}",
+            nested(n, "0", |e| format!("a[{e}]"))
+        )
+    };
+    let deepest = (1..=64)
+        .rev()
+        .find(|n| parses(&index(*n)))
+        .expect("a depth that parses");
     assert_rejects(&index(deepest), "E_BOUNDS_UNPROVEN");
 }
 
@@ -531,7 +650,10 @@ fn facts_far_apart_still_meet_in_a_proof() {
 
 #[test]
 fn sequential_branches_do_not_copy_the_whole_state() {
-    let src = format!("fn f() -> i64 {{ let s: i64 = 0; for i in 0..=3 inv s == 0 {{ {} }} ret s; }}", "if i == 9 { break; } ".repeat(1200));
+    let src = format!(
+        "fn f() -> i64 {{ let s: i64 = 0; for i in 0..=3 inv s == 0 {{ {} }} ret s; }}",
+        "if i == 9 { break; } ".repeat(1200)
+    );
     assert_ok(&src);
 }
 
@@ -549,11 +671,17 @@ fn diagnostics_speak_in_source_names() {
         assert!(!diags.is_empty(), "{src}");
         for d in &diags {
             let witness: Vec<&String> = d.counterexample.iter().flat_map(|w| w.keys()).collect();
-            let shown = format!("{} {:?} {:?} {:?} {:?} {}", d.message, d.violated_contract, witness, d.known, d.missing, d.repair_hint);
+            let shown = format!(
+                "{} {:?} {:?} {:?} {:?} {}",
+                d.message, d.violated_contract, witness, d.known, d.missing, d.repair_hint
+            );
             assert!(!shown.contains("__"), "{shown}");
             assert!(!shown.contains("before `while`"), "{shown}");
         }
     }
     let range = verify_src(sources[4]);
-    assert!(range.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"), "{range:#?}");
+    assert!(
+        range.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"),
+        "{range:#?}"
+    );
 }

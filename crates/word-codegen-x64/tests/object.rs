@@ -221,7 +221,11 @@ fn object_rejects_intrinsics_that_need_the_entry_stub() {
 #[test]
 fn baremetal_enables_sse_only_for_programs_using_floats() {
     let enable_osfxsr = [0x66, 0x0d, 0x00, 0x06, 0x0f, 0x22, 0xe0];
-    let contains = |bytes: &[u8]| bytes.windows(enable_osfxsr.len()).any(|w| w == enable_osfxsr);
+    let contains = |bytes: &[u8]| {
+        bytes
+            .windows(enable_osfxsr.len())
+            .any(|w| w == enable_osfxsr)
+    };
     let floats = parse("fn main() -> i64 { let a: f64 = 1.5; ret (a * 2.0) as i64; }");
     let ints = parse("fn main() -> i64 { ret 7; }");
     assert!(contains(
@@ -487,4 +491,47 @@ fn shared_scaled_index_stays_available_after_the_load() {
         }"#,
     );
     assert!(code.windows(3).any(|w| matches!(w, [0x6b, _, 8])));
+}
+
+#[test]
+fn leaf_float_math_uses_extended_xmm_registers_without_spills() {
+    for (ty, prefix) in [("f32", 0xf3), ("f64", 0xf2)] {
+        let code = emitted_text(&format!(
+            r#"pub extern "C" fn blend(a: {ty}, b: {ty}) -> {ty} {{ ret (a + b) * a; }}"#
+        ));
+        assert!(code.starts_with(&[0x55, 0x48, 0x89, 0xe5]));
+        assert!(code.ends_with(&[0xc9, 0xc3]));
+        assert!(!code.windows(3).any(|w| w == [0x48, 0x83, 0xec]));
+        for opcode in [0x58, 0x59] {
+            assert!(
+                code.windows(5)
+                    .any(|w| w[..4] == [prefix, 0x45, 0x0f, opcode] && w[4] >= 0xc0),
+                "{ty}: {code:02x?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn float_indexed_load_and_comparison_keep_their_scalar_width() {
+    for (ty, prefix, shift) in [("f32", 0xf3, 2), ("f64", 0xf2, 3)] {
+        let code = emitted_text(&format!(
+            r#"pub extern "C" fn below(view s: Slice<{ty}>, i: i64, limit: {ty}) -> bool {{
+                ret s[i] < limit;
+            }}"#
+        ));
+        assert!(
+            code.windows(6).any(|w| w[0] == prefix
+                && w[1] & 0xfc == 0x44
+                && w[2..4] == [0x0f, 0x10]
+                && w[4] & 0xc7 == 4
+                && w[5] >> 6 == shift),
+            "{ty}: {code:02x?}"
+        );
+        let cmp = code
+            .windows(4)
+            .position(|w| w[..3] == [0x45, 0x0f, 0x2e] && w[3] >= 0xc0)
+            .unwrap_or_else(|| panic!("{ty}: {code:02x?}"));
+        assert_eq!(code[cmp - 1] == 0x66, ty == "f64");
+    }
 }

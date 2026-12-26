@@ -124,7 +124,8 @@ pub(crate) fn retain_live(prog: &mut Program, live: &Live) {
     prog.enums.retain(|e| live.enums.contains(&e.name));
     prog.consts.retain(|c| live.consts.contains(&c.name));
     prog.resources.retain(|r| live.resources.contains(&r.name));
-    prog.type_aliases.retain(|ta| live.aliases.contains(&ta.name));
+    prog.type_aliases
+        .retain(|ta| live.aliases.contains(&ta.name));
     prog.ifaces.retain(|i| live.ifaces.contains(&i.name));
     let mut idx = 0usize;
     prog.iface_impls.retain(|imp| {
@@ -200,10 +201,11 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
     let mut method_by_name: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
     for f in &prog.functions {
         if let Some(ref mname) = f.method_name {
-            method_by_name
-                .entry(mname.clone())
-                .or_default()
-                .push((f.crate_name.clone(), f.name.clone(), f.is_pub));
+            method_by_name.entry(mname.clone()).or_default().push((
+                f.crate_name.clone(),
+                f.name.clone(),
+                f.is_pub,
+            ));
         }
     }
 
@@ -330,7 +332,13 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                 }
             }
             WorkItem::Iface(name) => {
-                state.visit_iface_item(prog, name, &iface_index, &iface_impl_index, &mut seen_impls);
+                state.visit_iface_item(
+                    prog,
+                    name,
+                    &iface_index,
+                    &iface_impl_index,
+                    &mut seen_impls,
+                );
             }
         }
     }
@@ -571,7 +579,11 @@ impl<'a> DceState<'a> {
 
     fn visit_expr(&mut self, expr: &Expr, locals: &BTreeSet<String>) {
         match &expr.kind {
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Unit => {}
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit => {}
             ExprKind::Var(name) => {
                 if !locals.contains(name) {
                     self.mark_const(name);
@@ -671,9 +683,7 @@ impl<'a> DceState<'a> {
                     let cur = self.current_crate.clone();
                     let to_mark: Vec<String> = cands
                         .iter()
-                        .filter(|(fcrate, _, is_pub)| {
-                            *is_pub || cur.is_empty() || fcrate == &cur
-                        })
+                        .filter(|(fcrate, _, is_pub)| *is_pub || cur.is_empty() || fcrate == &cur)
                         .map(|(_, fname, _)| fname.clone())
                         .collect();
                     for fname in to_mark {

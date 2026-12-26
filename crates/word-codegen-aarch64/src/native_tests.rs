@@ -141,7 +141,12 @@ fn run_cases(mut cases: Vec<Case>) {
         if rows.is_empty() {
             continue;
         }
-        write!(c, "static const uint64_t in{n}[][{}]={{", params.len().max(1)).unwrap();
+        write!(
+            c,
+            "static const uint64_t in{n}[][{}]={{",
+            params.len().max(1)
+        )
+        .unwrap();
         for row in &rows {
             let cells: Vec<String> = row.iter().map(|&v| format!("{}ull", v as u64)).collect();
             write!(c, "{{{}}},", cells.join(",")).unwrap();
@@ -187,7 +192,11 @@ fn run_cases(mut cases: Vec<Case>) {
         .arg(&exe)
         .output()
         .expect("cc");
-    assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+    assert!(
+        cc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
     let run = Command::new(&exe).output().expect("run");
     assert!(run.status.success(), "exit {:?}", run.status);
     let got: Vec<i64> = String::from_utf8(run.stdout)
@@ -208,25 +217,67 @@ fn run_cases(mut cases: Vec<Case>) {
             bad.push(format!("{name}{input:?}: native {g:#x} interp {want:#x}"));
         }
     }
-    assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad[..bad.len().min(30)].join("\n"));
+    assert!(
+        bad.is_empty(),
+        "{} mismatches:\n{}",
+        bad.len(),
+        bad[..bad.len().min(30)].join("\n")
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 
 fn samples(ty: IrType) -> Vec<i64> {
     match ty {
         IrType::F64 => [
-            0.0, -0.0, 0.5, 1.0, -1.0, 1.5, -2.5, 127.9, -128.9, 255.5, 256.0, 32768.0, -32769.0,
-            65536.0, 2147483648.0, -2147483649.0, 4294967296.0, 9223372036854775807.0,
-            -9223372036854775808.0, 18446744073709551615.0, 1e300, -1e300, 1.000_000_059_604_644_8,
-            f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+            0.0,
+            -0.0,
+            0.5,
+            1.0,
+            -1.0,
+            1.5,
+            -2.5,
+            127.9,
+            -128.9,
+            255.5,
+            256.0,
+            32768.0,
+            -32769.0,
+            65536.0,
+            2147483648.0,
+            -2147483649.0,
+            4294967296.0,
+            9223372036854775807.0,
+            -9223372036854775808.0,
+            18446744073709551615.0,
+            1e300,
+            -1e300,
+            1.000_000_059_604_644_8,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
         ]
         .iter()
         .map(|v: &f64| v.to_bits() as i64)
         .collect(),
         IrType::F32 => [
-            0.0f32, -0.0, 0.5, 1.0, -1.0, -2.5, 127.9, -129.0, 255.5, 65536.0, 2147483648.0,
-            4294967296.0, 9223372036854775807.0, 18446744073709551615.0, 1e38, f32::INFINITY,
-            f32::NEG_INFINITY, f32::NAN,
+            0.0f32,
+            -0.0,
+            0.5,
+            1.0,
+            -1.0,
+            -2.5,
+            127.9,
+            -129.0,
+            255.5,
+            65536.0,
+            2147483648.0,
+            4294967296.0,
+            9223372036854775807.0,
+            18446744073709551615.0,
+            1e38,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
         ]
         .iter()
         .map(|v| v.to_bits() as i64)
@@ -352,11 +403,67 @@ fn binop_case(op: IrBinOp, ty: IrType, ret: IrType, leaf: bool) -> Case {
 }
 
 #[test]
+fn shifted_bit_masks_match_interpreter() {
+    let mut cases = Vec::new();
+    for op in [IrBinOp::BitAnd, IrBinOp::BitOr, IrBinOp::BitXor] {
+        for val in [0, 1, 126, 128, 254, 255, 0x555, 0x800, 0xffe, 0xfff] {
+            let ty = IrType::I64;
+            let insts = vec![
+                Inst::ConstInt {
+                    dst: ValueId(1),
+                    val,
+                    ty,
+                },
+                Inst::BinOp {
+                    dst: ValueId(2),
+                    op,
+                    lhs: ValueId(0),
+                    rhs: ValueId(1),
+                },
+            ];
+            cases.push(Case {
+                func: func(
+                    format!("mask_{op:?}_{val}"),
+                    &[ty],
+                    ty,
+                    vec![ty; 3],
+                    insts,
+                    2,
+                    Vec::new(),
+                ),
+                inputs: samples(ty).into_iter().map(|x| vec![x]).collect(),
+            });
+        }
+    }
+    run_cases(cases);
+}
+
+#[test]
 fn every_integer_binop_matches_interpreter() {
     use IrBinOp::*;
     let ops = [
-        Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor, Shl, Shr, Eq, Ne, Lt, Le, Gt, Ge, Min,
-        Max, SatSub, WrappingAdd, WrappingSub, WrappingMul,
+        Add,
+        Sub,
+        Mul,
+        Div,
+        Mod,
+        BitAnd,
+        BitOr,
+        BitXor,
+        Shl,
+        Shr,
+        Eq,
+        Ne,
+        Lt,
+        Le,
+        Gt,
+        Ge,
+        Min,
+        Max,
+        SatSub,
+        WrappingAdd,
+        WrappingSub,
+        WrappingMul,
     ];
     let mut cases = Vec::new();
     for ty in INTS {

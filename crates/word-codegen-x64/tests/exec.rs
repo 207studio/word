@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use word_ast::ast::Program;
-use word_parse::lexer::tokenize;
-use word_parse::parser::Parser;
 use word_codegen_x64::CodegenX64;
 use word_ir::*;
 use word_ir_interp::{
     interpret_entry, interpret_fn, interpret_fn_with_hosts, HostRegistry, InterpVal,
 };
 use word_ir_lower::{compile_to_ir, LowerOptions};
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))
@@ -47,8 +47,26 @@ fn work_dir() -> PathBuf {
 }
 
 fn run_elf(exe: &[u8]) -> Option<(i32, Vec<u8>)> {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = work_dir();
+        let path = dir.join("t");
+        std::fs::write(&path, exe).expect("write ELF");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let out = Command::new(&path).output().expect("run ELF");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+        return Some((out.status.code()?, out.stdout));
+    }
     let mut child = Command::new("docker")
-        .args(["run", "--rm", "-i", "--pull=never", "--network", "none", "alpine"])
+        .args([
+            "run",
+            "--rm",
+            "-i",
+            "--pull=never",
+            "--network",
+            "none",
+            "alpine",
+        ])
         .args(["sh", "-c", "cat >/tmp/t && chmod +x /tmp/t && /tmp/t"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -118,7 +136,11 @@ fn link_and_run(tools: &Toolchain, object: &[u8], c_src: &str) -> (i32, Vec<u8>)
     run_checked(
         Command::new("clang")
             .args(["-target", "x86_64-unknown-linux-gnu", "-ffreestanding"])
-            .args(["-fno-stack-protector", "-fno-builtin", "-fno-omit-frame-pointer"])
+            .args([
+                "-fno-stack-protector",
+                "-fno-builtin",
+                "-fno-omit-frame-pointer",
+            ])
             .args(["-O1", "-c"])
             .arg(&c_file)
             .arg("-o")
@@ -263,7 +285,10 @@ impl Ty {
         ];
         match self {
             Ty::F64 => f64s.iter().map(|f| f.to_bits()).collect(),
-            Ty::F32 => f64s.iter().map(|&f| u64::from((f as f32).to_bits())).collect(),
+            Ty::F32 => f64s
+                .iter()
+                .map(|&f| u64::from((f as f32).to_bits()))
+                .collect(),
             Ty::Bool => vec![0, 1],
             _ => {
                 let raw: [u64; 18] = [
@@ -387,7 +412,12 @@ fn check_cases(extra_src: &str, cases: &[Case]) {
                 .zip(input)
                 .map(|(t, &v)| t.c_arg(v))
                 .collect();
-            body.push_str(&format!("put({}({}({})));\n", wrap, c.name, rendered.join(", ")));
+            body.push_str(&format!(
+                "put({}({}({})));\n",
+                wrap,
+                c.name,
+                rendered.join(", ")
+            ));
             expected.push(v as u64);
             labels.push((c.name.clone(), c.ret, input.clone()));
             ran += 1;
@@ -466,7 +496,14 @@ fn integer_operators_match_interpreter_for_every_type() {
                 &format!("if p0 {} p1 {{ ret 11; }} ret 22;", op),
             ));
         }
-        for f in ["min", "max", "sat_sub", "wrapping_add", "wrapping_sub", "wrapping_mul"] {
+        for f in [
+            "min",
+            "max",
+            "sat_sub",
+            "wrapping_add",
+            "wrapping_sub",
+            "wrapping_mul",
+        ] {
             cases.push(case(
                 &format!("{}_{}", f, n),
                 &[t, t],
@@ -507,7 +544,12 @@ fn float_arithmetic_and_nan_correct_compares_match_interpreter() {
     for t in [Ty::F32, Ty::F64] {
         let n = t.name();
         for (tag, op) in [("add", "+"), ("sub", "-"), ("mul", "*"), ("div", "/")] {
-            cases.push(case(&format!("f{}_{}", tag, n), &[t, t], t, &format!("ret p0 {} p1;", op)));
+            cases.push(case(
+                &format!("f{}_{}", tag, n),
+                &[t, t],
+                t,
+                &format!("ret p0 {} p1;", op),
+            ));
         }
         cases.push(case(&format!("fneg_{}", n), &[t], t, "ret -p0;"));
         for (tag, op) in [
@@ -532,12 +574,7 @@ fn float_arithmetic_and_nan_correct_compares_match_interpreter() {
             ));
         }
     }
-    cases.push(case(
-        "fconst64",
-        &[],
-        Ty::F64,
-        "ret 1.0e-3;",
-    ));
+    cases.push(case("fconst64", &[], Ty::F64, "ret 1.0e-3;"));
     cases.push(case("fconst32", &[], Ty::F32, "ret 2.5;"));
     check_cases("", &cases);
 }
@@ -783,10 +820,22 @@ fn extern_calls_follow_the_c_abi_and_canonicalise_results() {
     let hosts = extern_hosts();
     let calls: [(&str, &str, u64); 9] = [
         ("e_ints", "put(e_ints(12345UL));", 12345),
-        ("e_floats", "put(bd(e_floats(d64(0x4008000000000000UL))));", 3.0f64.to_bits()),
+        (
+            "e_floats",
+            "put(bd(e_floats(d64(0x4008000000000000UL))));",
+            3.0f64.to_bits(),
+        ),
         ("e_mixed", "put(bf(e_mixed(1000UL)));", 1000),
-        ("e_narrow", "put(e_narrow(0xdeadbeefcafef0ffUL));", 0xdead_beef_cafe_f0ff),
-        ("e_narrow", "put(e_narrow(0x1234567880808080UL));", 0x1234_5678_8080_8080),
+        (
+            "e_narrow",
+            "put(e_narrow(0xdeadbeefcafef0ffUL));",
+            0xdead_beef_cafe_f0ff,
+        ),
+        (
+            "e_narrow",
+            "put(e_narrow(0x1234567880808080UL));",
+            0x1234_5678_8080_8080,
+        ),
         ("e_narrow", "put(e_narrow(0x7f7f7f7eUL));", 0x7f7f_7f7e),
         ("e_narrow", "put(e_narrow(0UL));", 0),
         ("e_ptrs", "put(e_ptrs(1000UL));", 1000),
@@ -852,7 +901,15 @@ fn exported_functions_accept_c_pointers_and_preserve_callee_saved_registers() {
     assert_eq!(code, 0);
     assert_eq!(
         hex_lines(&out),
-        vec![3003, 65001, 0, 95, 3.0f64.to_bits(), 2.5f64.to_bits(), 0xffff]
+        vec![
+            3003,
+            65001,
+            0,
+            95,
+            3.0f64.to_bits(),
+            2.5f64.to_bits(),
+            0xffff
+        ]
     );
 }
 
@@ -940,7 +997,7 @@ fn linked_object_resolves_rodata_strings_and_slice_returns() {
 
 #[test]
 fn branch_rotates_registers_and_spills_then_fans_out_on_exit() {
-    use word_ir::regalloc::{allocate_with_immediates, CopyOp, Location};
+    use word_ir::regalloc::{allocate_with_temporaries, CopyOp, Location};
     use ValueId as V;
 
     let mut module = module_of("fn main() -> i64 eff { io } { io.println(1); ret 1; }");
@@ -1010,8 +1067,9 @@ fn branch_rotates_registers_and_spills_then_fans_out_on_exit() {
             },
         },
     ];
-    let allocation =
-        allocate_with_immediates(f, &[3, 12, 13, 14, 15], &[], |v| i32::try_from(v).is_ok());
+    let allocation = allocate_with_temporaries(f, &[3, 12, 13, 14, 15], &[], &[8, 9], |v| {
+        i32::try_from(v).is_ok()
+    });
     let copies = allocation.edge_copies(&f.blocks[1], &rotate).unwrap();
     let mut cycle = copies
         .iter()
@@ -1158,4 +1216,79 @@ fn conditional_swap_and_indexed_loads_preserve_live_inputs() {
         "#,
     );
     assert_eq!(link_and_run(tools, &object, &driver), (0, Vec::new()));
+}
+
+#[test]
+fn live_integer_and_float_values_survive_volatile_register_clobbers() {
+    let module = module_of(
+        r#"
+        extern "C" {
+            fn probe(a: f64, b: f32, c: f64, d: f32, e: f64, f: f32, g: f64, h: f32, i: f64) -> f32;
+        }
+        pub extern "C" fn keep(a: i64, b: f64, c: f32) -> f64 eff { ffi } {
+            let x = a * 7;
+            let y = b + 2.5;
+            let z = c * 4.0;
+            let r = probe(b, c, b, c, b, c, b, c, b);
+            ret (x as f64) + y + ((z + r) as f64);
+        }"#,
+    );
+    let object = CodegenX64::compile_ir_to_elf_object_bytes(&module).unwrap();
+    let driver = c_program(
+        r#"
+        extern double keep(long, double, float);
+        float probe(double a, float b, double c, float d, double e, float f, double g, float h, double i) {
+            CHECK_ALIGN();
+            if (a != 3 || b != 1.25f || c != a || d != b || e != a || f != b || g != a || h != b || i != a)
+                sys_exit(98);
+            __asm__ volatile(
+                "xor %%r8d, %%r8d\n\txor %%r9d, %%r9d\n\t"
+                "pxor %%xmm8, %%xmm8\n\tpxor %%xmm9, %%xmm9\n\t"
+                "pxor %%xmm10, %%xmm10\n\tpxor %%xmm11, %%xmm11\n\t"
+                "pxor %%xmm12, %%xmm12\n\tpxor %%xmm13, %%xmm13\n\t"
+                "pxor %%xmm14, %%xmm14\n\tpxor %%xmm15, %%xmm15"
+                ::: "r8", "r9", "cc", "xmm8", "xmm9", "xmm10", "xmm11",
+                    "xmm12", "xmm13", "xmm14", "xmm15");
+            return 0.5f;
+        }"#,
+        "put(bd(keep(4, 3.0, 1.25f)));",
+    );
+    let Some(tools) = toolchain() else { return };
+    let (status, out) = link_and_run(tools, &object, &driver);
+    assert_eq!(status, 0);
+    assert_eq!(hex_lines(&out), [39.0f64.to_bits()]);
+}
+
+#[test]
+fn float_rotation_copies_cycles_between_xmm_registers_and_spills() {
+    let module = module_of(
+        r#"
+        pub extern "C" fn rotate(a: f64, b: f64, c: f64, d: f64, e: f64,
+                                 f: f64, g: f64, h: f64, i: f64, j: f64, n: i64) -> f64 {
+            let k = 0;
+            while k < n {
+                let t = a;
+                a = b; b = c; c = d; d = e; e = f;
+                f = g; g = h; h = i; i = j; j = t;
+                k = k + 1;
+            }
+            ret a;
+        }"#,
+    );
+    let object = CodegenX64::compile_ir_to_elf_object_bytes(&module).unwrap();
+    assert!(object
+        .windows(5)
+        .any(|w| w[..4] == [0x66, 0x4d, 0x0f, 0x7e] && w[4] & 0xc7 == 0xc2));
+    let Some(tools) = toolchain() else { return };
+    let driver = c_program(
+        "extern double rotate(double,double,double,double,double,double,double,double,double,double,long);",
+        "for (long n = 0; n <= 10; ++n) put(bd(rotate(1,2,3,4,5,6,7,8,9,10,n)));",
+    );
+    let (status, out) = link_and_run(tools, &object, &driver);
+    assert_eq!(status, 0);
+    let expected: Vec<_> = (1..=10)
+        .chain([1])
+        .map(|i| f64::from(i).to_bits())
+        .collect();
+    assert_eq!(hex_lines(&out), expected);
 }

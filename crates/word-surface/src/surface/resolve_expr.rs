@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use word_ast::ast::*;
 
-use super::{CallSite, SurfaceResolver, elem_ty, enum_name_and_args, substitute_type};
+use super::{elem_ty, enum_name_and_args, substitute_type, CallSite, SurfaceResolver};
 
 impl SurfaceResolver {
     pub(super) fn resolve_expr(
@@ -29,8 +29,7 @@ impl SurfaceResolver {
                 args,
                 type_args,
             } => {
-                expr.kind =
-                    self.resolve_method_call(receiver, method, args, type_args, &site)?;
+                expr.kind = self.resolve_method_call(receiver, method, args, type_args, &site)?;
             }
             ExprKind::Call {
                 callee,
@@ -91,12 +90,26 @@ impl SurfaceResolver {
                             if l_ctx && !r_ctx {
                                 self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
                                 let r_ty = self.infer_expr_ty(r, env);
-                                self.resolve_expr(l, r_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                                self.resolve_expr(
+                                    l,
+                                    r_ty.as_ref(),
+                                    fn_ret_ty,
+                                    env,
+                                    bounds,
+                                    crate_name,
+                                )?;
                                 continue;
                             } else if r_ctx && !l_ctx {
                                 self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
                                 let l_ty = self.infer_expr_ty(l, env);
-                                self.resolve_expr(r, l_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                                self.resolve_expr(
+                                    r,
+                                    l_ty.as_ref(),
+                                    fn_ret_ty,
+                                    env,
+                                    bounds,
+                                    crate_name,
+                                )?;
                                 continue;
                             }
                         }
@@ -199,7 +212,14 @@ impl SurfaceResolver {
                 let scr_ty = self.infer_expr_ty(scrutinee, env);
                 for arm in arms {
                     if let Some(pat) = &mut arm.pattern {
-                        self.resolve_expr(pat, scr_ty.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                        self.resolve_expr(
+                            pat,
+                            scr_ty.as_ref(),
+                            fn_ret_ty,
+                            env,
+                            bounds,
+                            crate_name,
+                        )?;
                     }
                     let mut arm_env = env.clone();
                     self.bind_arm(&mut arm_env, arm, scr_ty.as_ref());

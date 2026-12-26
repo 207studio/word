@@ -63,7 +63,11 @@ impl<'p> HirBodies<'p> {
     pub(crate) fn new(hir: &'p HirProgram, program: &'p Program) -> Result<Self, String> {
         check_count("functions", program.functions.len(), hir.fns.len())?;
         check_count("drops", program.drops.len(), hir.drops.len())?;
-        check_count("extern functions", program.extern_fns.len(), hir.externs.len())?;
+        check_count(
+            "extern functions",
+            program.extern_fns.len(),
+            hir.externs.len(),
+        )?;
         check_count("structs", program.structs.len(), hir.structs.len())?;
         for (decl, e) in program.extern_fns.iter().zip(&hir.externs) {
             if decl.name != e.name

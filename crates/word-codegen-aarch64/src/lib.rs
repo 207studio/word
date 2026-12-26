@@ -7,9 +7,9 @@ mod native_tests;
 mod num;
 mod regs;
 mod rt;
-mod select;
 #[cfg(test)]
 mod runtime_tests;
+mod select;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -21,8 +21,8 @@ use regs::{FnLayout, Fusion};
 use word_ast::ast::Program;
 use word_ir::regalloc::Location;
 use word_ir::{
-    BasicBlock, BlockId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy, IrType, IrUnOp,
-    MemWidth, Terminator, ValueId,
+    BasicBlock, BlockId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy, IrType,
+    IrUnOp, MemWidth, Terminator, ValueId,
 };
 use word_ir_lower::{compile_to_ir, LowerOptions};
 
@@ -139,38 +139,22 @@ fn enc_mov_sp(rd: u32, rn: u32) -> u32 {
 
 #[inline]
 fn enc_add_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
-    0x9100_0000
-        | ((shift12 as u32) << 22)
-        | ((imm12 & 0xFFF) << 10)
-        | ((rn & 31) << 5)
-        | (rd & 31)
+    0x9100_0000 | ((shift12 as u32) << 22) | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]
 fn enc_sub_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
-    0xD100_0000
-        | ((shift12 as u32) << 22)
-        | ((imm12 & 0xFFF) << 10)
-        | ((rn & 31) << 5)
-        | (rd & 31)
+    0xD100_0000 | ((shift12 as u32) << 22) | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]
 fn enc_adds_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
-    0xB100_0000
-        | ((shift12 as u32) << 22)
-        | ((imm12 & 0xFFF) << 10)
-        | ((rn & 31) << 5)
-        | (rd & 31)
+    0xB100_0000 | ((shift12 as u32) << 22) | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]
 fn enc_subs_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
-    0xF100_0000
-        | ((shift12 as u32) << 22)
-        | ((imm12 & 0xFFF) << 10)
-        | ((rn & 31) << 5)
-        | (rd & 31)
+    0xF100_0000 | ((shift12 as u32) << 22) | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]
@@ -536,6 +520,7 @@ struct CodegenAArch64 {
     rodata_relocs: Vec<Arm64Reloc>,
     bss_relocs: Vec<(usize, u32)>,
     fn_offsets: BTreeMap<String, usize>,
+    lines: word_ir::debug::LineTable,
     call_fixups: Vec<(usize, String)>,
     extern_relocs: Vec<Arm64ExternReloc>,
     apple_abi: bool,
@@ -585,7 +570,8 @@ fn apple_codegen(
         let forbidden = matches!(
             kind,
             IntrinsicKind::HwOut | IntrinsicKind::HwIn | IntrinsicKind::OsSyscall6
-        ) || (platform == macho64::ApplePlatform::IOS && kind == IntrinsicKind::OsExecSh);
+        ) || (platform == macho64::ApplePlatform::IOS
+            && kind == IntrinsicKind::OsExecSh);
         if forbidden {
             return Err(format!(
                 "{}: codegen (macho-arm64): intrinsic '{:?}' is not available on {:?}",
@@ -769,9 +755,7 @@ fn elf_from_module(module: &IrModule) -> Result<Vec<u8>, String> {
 pub fn compile_to_elf_arm64(prog: &Program, path: &str) -> Result<(), String> {
     let elf = compile_to_elf_arm64_bytes(prog)?;
     fs::write(path, &elf).map_err(|e| format!("failed to write {}: {}", path, e))?;
-    let mut perms = fs::metadata(path)
-        .map_err(|e| e.to_string())?
-        .permissions();
+    let mut perms = fs::metadata(path).map_err(|e| e.to_string())?.permissions();
     perms.set_mode(0o755);
     fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
     Ok(())
@@ -810,6 +794,7 @@ impl CodegenAArch64 {
             rodata_relocs: Vec::new(),
             bss_relocs: Vec::new(),
             fn_offsets: BTreeMap::new(),
+            lines: word_ir::debug::LineTable::default(),
             call_fixups: Vec::new(),
             extern_relocs: Vec::new(),
             apple_abi: false,
@@ -1028,7 +1013,9 @@ impl CodegenAArch64 {
     fn patch_b_cond(&mut self, pos: usize, cond: u32, target: usize) -> Result<(), String> {
         let words = (target as isize - pos as isize) / 4;
         if !(-(1 << 18)..(1 << 18)).contains(&words) {
-            return Err("codegen (aarch64): conditional branch target out of ±1MB range".to_string());
+            return Err(
+                "codegen (aarch64): conditional branch target out of ±1MB range".to_string(),
+            );
         }
         let inst = enc_b_cond(cond, words as i32);
         self.code[pos..pos + 4].copy_from_slice(&inst.to_le_bytes());
@@ -1153,7 +1140,11 @@ impl CodegenAArch64 {
         }
 
         let bb0 = &func.blocks[0];
-        let Terminator::Return { val: ret_opt, len: None } = bb0.term else {
+        let Terminator::Return {
+            val: ret_opt,
+            len: None,
+        } = bb0.term
+        else {
             return false;
         };
 
@@ -1272,7 +1263,12 @@ impl CodegenAArch64 {
         }
     }
 
-    fn compile_fn(&mut self, func: &IrFunc, module: &IrModule, is_object: bool) -> Result<(), String> {
+    fn compile_fn(
+        &mut self,
+        func: &IrFunc,
+        module: &IrModule,
+        is_object: bool,
+    ) -> Result<(), String> {
         self.fn_offsets.insert(func.name.clone(), self.code.len());
 
         let start = self.code.len();
@@ -1335,7 +1331,10 @@ impl CodegenAArch64 {
         let order = select::order(func, &layout.exits);
         for (position, &bb_idx) in order.iter().enumerate() {
             let bb = &func.blocks[bb_idx];
-            let next = order.get(position + 1).copied().unwrap_or(func.blocks.len());
+            let next = order
+                .get(position + 1)
+                .copied()
+                .unwrap_or(func.blocks.len());
             bb_offsets[bb_idx] = self.code.len();
             let mut insts = bb.insts.iter();
             while let Some(inst) = insts.next() {
@@ -1370,13 +1369,22 @@ impl CodegenAArch64 {
                                 self.emit_load_reg_disp(reg, base, n as i32, width);
                             } else {
                                 let index = self.gpr(rhs, X10, &layout)?;
-                                self.emit_u32(num::enc_indexed_load(width, reg, base, index, false));
+                                self.emit_u32(num::enc_indexed_load(
+                                    width, reg, base, index, false,
+                                ));
                             }
                             insts.next();
                             self.emit_store_val(dst, reg, &layout)?;
                             continue;
                         }
-                        Some(Fusion::Shifted { dst, base, op, right, shift, load }) => {
+                        Some(Fusion::Shifted {
+                            dst,
+                            base,
+                            op,
+                            right,
+                            shift,
+                            load,
+                        }) => {
                             let offset = self.gpr(lhs, X9, &layout)?;
                             let address = self.gpr(base, X10, &layout)?;
                             let result = load.map_or(dst, |(value, _)| value);
@@ -1384,7 +1392,9 @@ impl CodegenAArch64 {
                             insts.next();
                             if let Some((_, width)) = load {
                                 insts.next();
-                                self.emit_u32(num::enc_indexed_load(width, reg, address, offset, true));
+                                self.emit_u32(num::enc_indexed_load(
+                                    width, reg, address, offset, true,
+                                ));
                             } else {
                                 let encode = match op {
                                     IrBinOp::BitAnd => enc_and,
@@ -1393,7 +1403,11 @@ impl CodegenAArch64 {
                                     IrBinOp::Add | IrBinOp::WrappingAdd => enc_add_reg,
                                     _ => unreachable!(),
                                 };
-                                self.emit_u32(encode(reg, address, offset) | (u32::from(right) << 22) | (shift << 10));
+                                self.emit_u32(
+                                    encode(reg, address, offset)
+                                        | (u32::from(right) << 22)
+                                        | (shift << 10),
+                                );
                             }
                             self.emit_store_val(result, reg, &layout)?;
                             continue;
@@ -1403,10 +1417,8 @@ impl CodegenAArch64 {
                 }
                 self.compile_inst(inst, func, &layout, module, is_object)?;
             }
-            if let select::Exit::Select { target, words } = &layout.exits[bb_idx] {
-                for &word in words {
-                    self.emit_u32(word);
-                }
+            if let select::Exit::Select { target, choices } = &layout.exits[bb_idx] {
+                self.emit_choices(choices, &layout)?;
                 if target.0 as usize != next {
                     let pos = self.emit_b_placeholder();
                     fixups.push(BranchFixup(pos, Branch::Always, *target));
@@ -1446,7 +1458,9 @@ impl CodegenAArch64 {
         fixups: &mut Vec<BranchFixup>,
     ) -> Result<(), String> {
         let copies = |target: BlockId, args: &[ValueId]| {
-            layout.allocation.edge_copies(&func.blocks[target.0 as usize], args)
+            layout
+                .allocation
+                .edge_copies(&func.blocks[target.0 as usize], args)
         };
         match &bb.term {
             Terminator::Jump { target, args } => {
@@ -1465,8 +1479,12 @@ impl CodegenAArch64 {
             } => {
                 let (yes, no) = match layout.fused[cond.0 as usize] {
                     Some(Fusion::Branch(cc)) => (Branch::Flags(cc), Branch::Flags(cc ^ 1)),
-                    Some(Fusion::ZeroBranch { reg, equal: true }) => (Branch::Zero(reg), Branch::Nonzero(reg)),
-                    Some(Fusion::ZeroBranch { reg, equal: false }) => (Branch::Nonzero(reg), Branch::Zero(reg)),
+                    Some(Fusion::ZeroBranch { reg, equal: true }) => {
+                        (Branch::Zero(reg), Branch::Nonzero(reg))
+                    }
+                    Some(Fusion::ZeroBranch { reg, equal: false }) => {
+                        (Branch::Nonzero(reg), Branch::Zero(reg))
+                    }
                     _ => {
                         let r = self.gpr(*cond, X9, layout)?;
                         (Branch::Nonzero(r), Branch::Zero(r))
@@ -1555,6 +1573,7 @@ impl CodegenAArch64 {
         is_object: bool,
     ) -> Result<(), String> {
         match inst {
+            Inst::SourceLine(source) => self.lines.record(self.code.len(), *source),
             Inst::ConstInt { dst, val, .. } => {
                 if !matches!(layout.loc(*dst)?, Location::Immediate(_)) {
                     let reg = layout.output(*dst, X9)?;
@@ -1695,10 +1714,10 @@ impl CodegenAArch64 {
                 offset,
                 width,
             } => {
-                let base = self.gpr(*addr, X9, layout)?;
+                let (base, disp) = self.memory_operand(*addr, *offset, layout)?;
                 let ty = value_ty(func, *dst)?;
                 let reg = layout.output(*dst, if ty.is_float() { num::FT0 } else { X10 })?;
-                self.emit_load_reg_disp(reg, base, *offset, *width);
+                self.emit_load_reg_disp(reg, base, disp, *width);
                 self.emit_result(*dst, reg, ty, layout)?;
             }
             Inst::Store {
@@ -1707,13 +1726,13 @@ impl CodegenAArch64 {
                 val,
                 width,
             } => {
-                let base = self.gpr(*addr, X9, layout)?;
+                let (base, disp) = self.memory_operand(*addr, *offset, layout)?;
                 let src = if matches!(width, MemWidth::F32 | MemWidth::F64) {
                     self.fpr(*val, num::FT0, layout)?
                 } else {
                     self.gpr(*val, X10, layout)?
                 };
-                self.emit_store_reg_disp(base, *offset, src, *width);
+                self.emit_store_reg_disp(base, disp, src, *width);
             }
             Inst::MemCopy { dst, src, size } => {
                 if *size > 0 {
@@ -1864,13 +1883,11 @@ impl CodegenAArch64 {
         Ok(())
     }
 
-    fn emit_args(
-        &mut self,
-        moves: &[AbiArg],
-        stack: u32,
-        layout: &FnLayout,
-    ) -> Result<(), String> {
-        if self.frame_limit.is_some_and(|max| stack > max.saturating_sub(layout.frame_size)) {
+    fn emit_args(&mut self, moves: &[AbiArg], stack: u32, layout: &FnLayout) -> Result<(), String> {
+        if self
+            .frame_limit
+            .is_some_and(|max| stack > max.saturating_sub(layout.frame_size))
+        {
             return Err("codegen (aarch64): argument area can skip the thread stack guard".into());
         }
         self.emit_sp_sub(stack);
@@ -2566,9 +2583,7 @@ fn wrap_elf64_arm64_pie_wx(payload: &[u8], with_bss: bool, bss_vaddr: u64) -> Ve
     let total_size = header_size + payload.len() as u64;
     let mut out = Vec::with_capacity(total_size as usize);
 
-    out.extend_from_slice(&[
-        0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ]);
+    out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     out.extend_from_slice(&ET_DYN.to_le_bytes());
     out.extend_from_slice(&EM_AARCH64.to_le_bytes());
     out.extend_from_slice(&1u32.to_le_bytes());
@@ -2619,17 +2634,22 @@ fn wrap_elf64_arm64_pie_wx(payload: &[u8], with_bss: bool, bss_vaddr: u64) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
-    use word_c_abi::c_header::generate_c_header;
     use crate::macho64::{compile_to_macho_arm64, compile_to_macho_arm64_bytes, ApplePlatform};
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
     use word_ast::ast::*;
+    use word_c_abi::c_header::generate_c_header;
 
     static TMP_ID: AtomicU64 = AtomicU64::new(0);
 
     fn temp_path(suffix: &str) -> String {
         let id = TMP_ID.fetch_add(1, Ordering::Relaxed);
-        format!("/tmp/word_arm64_test_{}_{}{}", std::process::id(), id, suffix)
+        format!(
+            "/tmp/word_arm64_test_{}_{}{}",
+            std::process::id(),
+            id,
+            suffix
+        )
     }
 
     fn sp() -> Span {
@@ -2965,14 +2985,10 @@ mod tests {
                         u32::from_le_bytes(bytes[off + 16..off + 20].try_into().unwrap()) as usize;
                     for i in 0..nsyms {
                         let s = symoff + i * 16;
-                        let strx =
-                            u32::from_le_bytes(bytes[s..s + 4].try_into().unwrap()) as usize;
+                        let strx = u32::from_le_bytes(bytes[s..s + 4].try_into().unwrap()) as usize;
                         let n_type = bytes[s + 4];
                         let n_sect = bytes[s + 5];
-                        let name_end = bytes[stroff + strx..]
-                            .iter()
-                            .position(|&b| b == 0)
-                            .unwrap();
+                        let name_end = bytes[stroff + strx..].iter().position(|&b| b == 0).unwrap();
                         let sym_name =
                             std::str::from_utf8(&bytes[stroff + strx..stroff + strx + name_end])
                                 .unwrap();
@@ -3271,15 +3287,27 @@ mod tests {
 
         let elf1 = compile_to_elf_arm64_bytes(&prog).expect("elf arm64 run 1");
         let elf2 = compile_to_elf_arm64_bytes(&prog).expect("elf arm64 run 2");
-        assert_eq!(sha256(&elf1), sha256(&elf2), "ELF64-ARM64 not bit-deterministic");
+        assert_eq!(
+            sha256(&elf1),
+            sha256(&elf2),
+            "ELF64-ARM64 not bit-deterministic"
+        );
 
         let mac1 = compile_to_macho_arm64_bytes(&prog, ApplePlatform::MacOS).expect("macos run 1");
         let mac2 = compile_to_macho_arm64_bytes(&prog, ApplePlatform::MacOS).expect("macos run 2");
-        assert_eq!(sha256(&mac1), sha256(&mac2), "macOS Mach-O not bit-deterministic");
+        assert_eq!(
+            sha256(&mac1),
+            sha256(&mac2),
+            "macOS Mach-O not bit-deterministic"
+        );
 
         let ios1 = compile_to_macho_arm64_bytes(&prog, ApplePlatform::IOS).expect("ios run 1");
         let ios2 = compile_to_macho_arm64_bytes(&prog, ApplePlatform::IOS).expect("ios run 2");
-        assert_eq!(sha256(&ios1), sha256(&ios2), "iOS Mach-O not bit-deterministic");
+        assert_eq!(
+            sha256(&ios1),
+            sha256(&ios2),
+            "iOS Mach-O not bit-deterministic"
+        );
         assert_ne!(mac1, ios1, "macOS and iOS LC_BUILD_VERSION must differ");
 
         let art = compile_to_object_artifact(&prog).expect("artifact");
@@ -3312,9 +3340,8 @@ mod tests {
         assert!(hdr.contains("#ifndef MY_WORD_LIB_H"));
         assert!(hdr.contains("#include <stdint.h>"));
         assert!(hdr.contains("#include <stdbool.h>"));
-        assert!(
-            hdr.contains("typedef struct {\n    const void* ptr;\n    int64_t len;\n} word_slice_t;")
-        );
+        assert!(hdr
+            .contains("typedef struct {\n    const void* ptr;\n    int64_t len;\n} word_slice_t;"));
         assert!(hdr.contains("static const int64_t MAGIC = INT64_C(42);"));
         assert!(hdr.contains("static const uint8_t TAG_BYTE = 127U;"));
         assert!(hdr.contains("typedef int64_t Status;"));
@@ -3374,7 +3401,10 @@ mod tests {
                 (call("io.write_str", vec![str_lit("hi")]), "_write\0"),
                 (call("clock.now_ns", vec![]), "_clock_gettime_nsec_np\0"),
                 (call("mem.alloc", vec![int(64)]), "_calloc\0"),
-                (call("mem.realloc", vec![int(8), int(8), int(32)]), "_realloc\0"),
+                (
+                    call("mem.realloc", vec![int(8), int(8), int(32)]),
+                    "_realloc\0",
+                ),
                 (call("os.argc", vec![]), "__NSGetArgc\0"),
             ] {
                 let obj = compile_to_macho_arm64_bytes(&returning(lowered), platform)
@@ -3674,7 +3704,12 @@ mod tests {
             let elf2 = compile_to_elf_arm64_bytes(&prog).expect("run 2");
             assert_eq!(&elf1[0..4], b"\x7fELF");
             assert_eq!(u16::from_le_bytes([elf1[18], elf1[19]]), EM_AARCH64);
-            assert_eq!(sha256(&elf1), sha256(&elf2), "determinism failed for {}", path);
+            assert_eq!(
+                sha256(&elf1),
+                sha256(&elf2),
+                "determinism failed for {}",
+                path
+            );
         }
     }
 }

@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 
-use word_ast::ast::{Type, Expr, ExprKind, Span};
+use word_ast::ast::{Expr, ExprKind, Span, Type};
 
-use crate::{PkgError, PkgErrorCode};
-use super::symbols::{RawSymKind, mangle};
 use super::errors::span_error;
-use super::types::ResolveCtx;
 use super::stmt::spawn_target_name;
+use super::symbols::{mangle, RawSymKind};
+use super::types::ResolveCtx;
+use crate::{PkgError, PkgErrorCode};
 
 #[derive(Clone, Copy)]
 struct ExprEnv<'e> {
@@ -58,7 +58,11 @@ impl<'a> ResolveCtx<'a> {
                 args,
                 type_args,
             } => {
-                let env = ExprEnv { bound_locals, allow_expanded_mangled, span };
+                let env = ExprEnv {
+                    bound_locals,
+                    allow_expanded_mangled,
+                    span,
+                };
                 self.resolve_call(callee, args, type_args, env)
             }
             ExprKind::ArrayLit(elems) => {
@@ -87,7 +91,11 @@ impl<'a> ResolveCtx<'a> {
                 fields,
                 type_args,
             } => {
-                let env = ExprEnv { bound_locals, allow_expanded_mangled, span };
+                let env = ExprEnv {
+                    bound_locals,
+                    allow_expanded_mangled,
+                    span,
+                };
                 self.resolve_struct_lit(name, fields, type_args, env)
             }
             ExprKind::EnumVariant {
@@ -206,9 +214,9 @@ impl<'a> ResolveCtx<'a> {
                 ));
             }
         }
-        if let Some(dep_crate) = self.find_private_in_wildcards(name, |cat| {
-            cat.consts.get(name.as_str()).copied()
-        }) {
+        if let Some(dep_crate) =
+            self.find_private_in_wildcards(name, |cat| cat.consts.get(name.as_str()).copied())
+        {
             return Err(self.vis_denied(&dep_crate, name, span));
         }
         // Anti-spoofing & crate isolation: NEVER allow accessing a mangled constant from
@@ -248,7 +256,11 @@ impl<'a> ResolveCtx<'a> {
         type_args: &mut [Type],
         env: ExprEnv<'_>,
     ) -> Result<(), PkgError> {
-        let ExprEnv { bound_locals, allow_expanded_mangled, span } = env;
+        let ExprEnv {
+            bound_locals,
+            allow_expanded_mangled,
+            span,
+        } = env;
         for t in type_args {
             self.resolve_type(t, span)?;
         }
@@ -278,7 +290,11 @@ impl<'a> ResolveCtx<'a> {
         type_args: &mut [Type],
         env: ExprEnv<'_>,
     ) -> Result<(), PkgError> {
-        let ExprEnv { bound_locals, allow_expanded_mangled, span } = env;
+        let ExprEnv {
+            bound_locals,
+            allow_expanded_mangled,
+            span,
+        } = env;
         for t in type_args {
             self.resolve_type(t, span)?;
         }
@@ -296,9 +312,7 @@ impl<'a> ResolveCtx<'a> {
         let resolved_ty = self.resolve_type_name(name, span)?;
         match resolved_ty {
             Type::Struct(mangled) => {
-                if let Some((owner_crate, orig_name, is_pub, _)) =
-                    self.type_vis.get(&mangled)
-                {
+                if let Some((owner_crate, orig_name, is_pub, _)) = self.type_vis.get(&mangled) {
                     self.verify_mangled_crate_access(owner_crate, orig_name, *is_pub, span)?;
                 }
                 *name = mangled;
@@ -315,7 +329,12 @@ impl<'a> ResolveCtx<'a> {
         }
     }
 
-    fn resolve_new_resource(&self, name: &mut String, state: &str, span: Span) -> Result<(), PkgError> {
+    fn resolve_new_resource(
+        &self,
+        name: &mut String,
+        state: &str,
+        span: Span,
+    ) -> Result<(), PkgError> {
         let (mangled, states) = self.resolve_resource_name(name, span)?;
         if !states.contains(state) {
             return Err(span_error(

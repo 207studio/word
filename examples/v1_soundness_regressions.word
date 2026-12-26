@@ -10,193 +10,193 @@ struct Cell { val: i64 }
 
 // 1. 64-bit signed integer overflow (Z vs i64 wrapping bypass attempt) -> E_INT_OVERFLOW
 fn attack_overflow(x: i64) -> i64
-  req x >= 1
+    req x >= 1
 {
-  ret x + 9223372036854775807
+    ret x + 9223372036854775807
 }
 
 // 2. Non-exhaustive enum match -> E_NON_EXHAUSTIVE_MATCH
 fn attack_non_exhaustive(c: Color) -> i64
 {
-  match c {
-    Color::Red => ret 1,
-    Color::Green => ret 2,
-  }
-  ret 0
+    match c {
+        Color::Red => ret 1,
+        Color::Green => ret 2,
+    }
+    ret 0
 }
 
 // 3. Post-match mutated variable div-by-zero -> E_DIV_BY_ZERO
 fn attack_match_ssa_div0(k: i64) -> i64
 {
-  let d = 1
-  match k {
-    0 => { d = 0 },
-    _ => { d = 1 },
-  }
-  ret 10 / d
+    let d = 1
+    match k {
+        0 => { d = 0 },
+        _ => { d = 1 },
+    }
+    ret 10 / d
 }
 
 // 4. Match arm linear resource divergence -> E_LINEAR_BRANCH_DIVERGE
 fn attack_match_linear(own h: Handle@Open, k: i64) -> i64
 {
-  match k {
-    0 => { consume h },
-    _ => { transition h -> Closed },
-  }
-  ret 0
+    match k {
+        0 => { consume h },
+        _ => { transition h -> Closed },
+    }
+    ret 0
 }
 
 // 5. Outer linear resource consumed inside while loop -> E_LINEAR_LOOP_VIOLATION + E_RESOURCE_LEAK
 fn attack_while_linear(own h: Handle@Open, n: i64) -> i64
-  req n >= 0 && n <= 10
+    req n >= 0 && n <= 10
 {
-  let i = 0
-  while i < n
-    inv i >= 0 && i <= n
-    dec n - i
-  {
-    consume h
-    i = i + 1
-  }
-  ret 0
+    let i = 0
+    while i < n
+        inv i >= 0 && i <= n
+        dec n - i
+    {
+        consume h
+        i = i + 1
+    }
+    ret 0
 }
 
 // 6. Mutable struct aliasing + post-call field SSA invalidation -> E_ALIAS_CONFLICT & E_DIV_BY_ZERO
 fn clobber_cell(c: Cell) -> i64
-  ens c.val == 0
+    ens c.val == 0
 {
-  c.val = 0
-  ret 0
+    c.val = 0
+    ret 0
 }
 
 fn mut_pair(a: Cell, b: Cell) -> i64
 {
-  a.val = 1
-  b.val = 2
-  ret 0
+    a.val = 1
+    b.val = 2
+    ret 0
 }
 
 fn attack_struct_alias_and_ssa() -> i64
 {
-  let s = Cell { val: 5 }
-  mut_pair(s, s)
-  clobber_cell(s)
-  ret 100 / s.val
+    let s = Cell { val: 5 }
+    mut_pair(s, s)
+    clobber_cell(s)
+    ret 100 / s.val
 }
 
 // 7. Mythos ens_subst contradiction attack: calling `clobber_cell(s)` (ens c.val == 0) when s.val == 5
 //    MUST NOT inject `5 == 0` into path_conds; `1 / 0` MUST still be rejected with E_DIV_BY_ZERO!
 fn attack_ens_contradiction() -> i64
 {
-  let s = Cell { val: 5 }
-  clobber_cell(s)
-  ret 1 / 0
+    let s = Cell { val: 5 }
+    clobber_cell(s)
+    ret 1 / 0
 }
 
 // 8. Mythos + Astra while-loop deep mutable struct havoc: calling clobber_cell(s) inside loop -> E_DIV_BY_ZERO!
 fn attack_while_mut_struct(n: i64) -> i64
-  req n >= 0 && n <= 10
+    req n >= 0 && n <= 10
 {
-  let s = Cell { val: 5 }
-  let i = 0
-  while i < n
-    inv i >= 0 && i <= n
-    dec n - i
-  {
-    clobber_cell(s)
-    i = i + 1
-  }
-  ret 100 / s.val
+    let s = Cell { val: 5 }
+    let i = 0
+    while i < n
+        inv i >= 0 && i <= n
+        dec n - i
+    {
+        clobber_cell(s)
+        i = i + 1
+    }
+    ret 100 / s.val
 }
 
 // 9. Mythos while-condition div-by-zero -> E_DIV_BY_ZERO!
 fn attack_while_cond_div0() -> i64
 {
-  let i = 0
-  while (1 / 0) < 1
-    inv i >= 0 && i <= 1
-    dec 1 - i
-  {
-    i = 1
-  }
-  ret i
+    let i = 0
+    while (1 / 0) < 1
+        inv i >= 0 && i <= 1
+        dec 1 - i
+    {
+        i = 1
+    }
+    ret i
 }
 
 // 10. Mythos while+break invariant violation -> E_LOOP_INV_BREAK!
 fn attack_while_break_inv(n: i64) -> i64
-  req n >= 1 && n <= 10
+    req n >= 1 && n <= 10
 {
-  let i = 0
-  while i < n
-    inv i >= 0 && i <= n
-    dec n - i
-  {
-    i = -1
-    break
-  }
-  ret i
+    let i = 0
+    while i < n
+        inv i >= 0 && i <= n
+        dec n - i
+    {
+        i = -1
+        break
+    }
+    ret i
 }
 
 // 11. Opus inferred linear resource Own promotion -> E_RESOURCE_LEAK!
 fn make_handle() -> Handle@Open
 {
-  let own h: Handle@Open = new Handle@Open
-  ret h
+    let own h: Handle@Open = new Handle@Open
+    ret h
 }
 
 fn attack_inferred_res_leak() -> i64
 {
-  let h = make_handle()
-  ret 0
+    let h = make_handle()
+    ret 0
 }
 
 // 12. Out-of-bounds memory access on tracked mem.alloc(16) -> E_MEM_BOUNDS_UNPROVEN!
 fn attack_mem_oob() -> i64
-  eff { mem }
+    eff { mem }
 {
-  let buf = mem.alloc(16)
-  ret mem.load_u8(buf, 16)
+    let buf = mem.alloc(16)
+    ret mem.load_u8(buf, 16)
 }
 
 // 13. Untracked raw memory pointer without explicit `eff { raw_mem }` -> E_EFFECT_DENIED!
 fn attack_raw_mem_cap(ptr: i64) -> i64
-  eff { mem }
+    eff { mem }
 {
-  ret mem.load_u8(ptr, 0)
+    ret mem.load_u8(ptr, 0)
 }
 
 // 14. Unbounded os.argv(999) without binding os.argc() -> E_ARGV_BOUNDS!
 fn attack_unbounded_argv() -> i64
-  eff { os }
+    eff { os }
 {
-  ret os.argv(999)
+    ret os.argv(999)
 }
 
 // 15. Mythos v1.0.1: Reassigning a tracked mem.alloc buffer to an untracked pointer MUST invalidate buf_caps -> E_EFFECT_DENIED!
 fn attack_buf_reassign_oob(raw: i64) -> i64
-  eff { mem }
+    eff { mem }
 {
-  let buf = mem.alloc(64)
-  buf = raw
-  ret mem.load_u8(buf, 32)
+    let buf = mem.alloc(64)
+    buf = raw
+    ret mem.load_u8(buf, 32)
 }
 
 // 16. Astra v1.0.1: Mutable struct call inside outer `while` condition MUST havoc struct field -> E_DIV_BY_ZERO!
 fn clobber_and_stop(c: Cell) -> i64
 {
-  c.val = 0
-  ret 0
+    c.val = 0
+    ret 0
 }
 
 fn attack_while_cond_mut_struct() -> i64
 {
-  let s = Cell { val: 5 }
-  let i = 0
-  while clobber_and_stop(s) == 1 && i < 1
-    inv i >= 0 && i <= 1
-    dec 1 - i
-  {
-    i = 1
-  }
-  ret 100 / s.val
+    let s = Cell { val: 5 }
+    let i = 0
+    while clobber_and_stop(s) == 1 && i < 1
+        inv i >= 0 && i <= 1
+        dec 1 - i
+    {
+        i = 1
+    }
+    ret 100 / s.val
 }

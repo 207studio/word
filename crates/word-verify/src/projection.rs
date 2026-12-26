@@ -35,7 +35,9 @@ fn variables(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
 
 impl<'a> Verifier<'a> {
     pub(crate) fn projection_kind(&self, f: &FnDecl, e: &Expr) -> Option<Ownership> {
-        let ExprKind::Call { callee, .. } = &e.kind else { return None };
+        let ExprKind::Call { callee, .. } = &e.kind else {
+            return None;
+        };
         if callee == PLACE {
             return Some(Ownership::Inout);
         }
@@ -45,7 +47,12 @@ impl<'a> Verifier<'a> {
     }
 
     fn projected_type(&self, f: &FnDecl, e: &Expr) -> Option<Type> {
-        let ExprKind::Call { callee, type_args, .. } = &e.kind else { return None };
+        let ExprKind::Call {
+            callee, type_args, ..
+        } = &e.kind
+        else {
+            return None;
+        };
         if callee == PLACE {
             return type_args.first().cloned();
         }
@@ -54,7 +61,10 @@ impl<'a> Verifier<'a> {
 
     fn copyable_scalar(&self, ty: &Type) -> bool {
         match ty {
-            Type::Enum(n) => self.enums.get(n).is_some_and(|m| m.values().all(|v| v.payload.is_none())),
+            Type::Enum(n) => self
+                .enums
+                .get(n)
+                .is_some_and(|m| m.values().all(|v| v.payload.is_none())),
             t => t.is_numeric() || *t == Type::Bool,
         }
     }
@@ -85,9 +95,19 @@ impl<'a> Verifier<'a> {
                         Some(Ownership::Inout) => Allow::Inout,
                         _ => Allow::No,
                     };
-                    let temporary = next != Allow::No && place_path(arg).is_none() && self.projection_kind(f, arg).is_none();
+                    let temporary = next != Allow::No
+                        && place_path(arg).is_none()
+                        && self.projection_kind(f, arg).is_none();
                     if borrows && temporary {
-                        escape(out, arg.span, format!("`{}` cannot borrow from the temporary `{}`", callee, arg.to_source()));
+                        escape(
+                            out,
+                            arg.span,
+                            format!(
+                                "`{}` cannot borrow from the temporary `{}`",
+                                callee,
+                                arg.to_source()
+                            ),
+                        );
                     }
                     self.check_use(f, arg, next, out);
                 }
@@ -102,7 +122,14 @@ impl<'a> Verifier<'a> {
                     _ => false,
                 };
                 if !scalar || allow == Allow::Inout {
-                    escape(out, e.span, format!("only a read of a scalar field may look into `{}`", base.to_source()));
+                    escape(
+                        out,
+                        e.span,
+                        format!(
+                            "only a read of a scalar field may look into `{}`",
+                            base.to_source()
+                        ),
+                    );
                 }
                 self.check_use(f, base, Allow::View, out);
             }
@@ -115,7 +142,9 @@ impl<'a> Verifier<'a> {
     }
 
     fn borrowed_places(&self, f: &FnDecl, e: &Expr, out: &mut Vec<Vec<String>>) {
-        let ExprKind::Call { callee, args, .. } = &e.kind else { return };
+        let ExprKind::Call { callee, args, .. } = &e.kind else {
+            return;
+        };
         if callee == PLACE {
             if let Some(p) = args.first() {
                 variables(p, out);
@@ -143,7 +172,9 @@ impl<'a> Verifier<'a> {
 
     /// Whether the value of `e` still points into memory owned by one of its operands.
     fn yields_borrow(&self, f: &FnDecl, e: &Expr) -> bool {
-        let ExprKind::Call { callee, args, .. } = &e.kind else { return false };
+        let ExprKind::Call { callee, args, .. } = &e.kind else {
+            return false;
+        };
         if self.projection_kind(f, e).is_some() {
             return true;
         }
@@ -155,7 +186,10 @@ impl<'a> Verifier<'a> {
 
     fn written_places(&self, f: &FnDecl, e: &Expr, out: &mut Vec<Vec<String>>) {
         if let ExprKind::Call { callee, args, .. } = &e.kind {
-            if let Some(sig) = self.resolve_call_sig(f, e).filter(|s| s.ret_ownership == Ownership::Copy) {
+            if let Some(sig) = self
+                .resolve_call_sig(f, e)
+                .filter(|s| s.ret_ownership == Ownership::Copy)
+            {
                 for (p, a) in sig.params.iter().zip(args) {
                     let aggregate = matches!(
                         p.ty,
@@ -166,7 +200,8 @@ impl<'a> Verifier<'a> {
                             | Type::Generic { .. }
                             | Type::TypeParam(_)
                     );
-                    let writes = p.ownership == Ownership::Inout || (p.ownership != Ownership::View && aggregate);
+                    let writes = p.ownership == Ownership::Inout
+                        || (p.ownership != Ownership::View && aggregate);
                     if writes {
                         out.extend(place_path(a));
                     }
@@ -186,17 +221,31 @@ impl<'a> Verifier<'a> {
             let mut held = Vec::new();
             let mut writes = Vec::new();
             for (i, a) in args.iter().enumerate() {
-                let mode = sig.as_ref().and_then(|s| s.params.get(i)).map(|p| (p.ownership, &p.ty));
+                let mode = sig
+                    .as_ref()
+                    .and_then(|s| s.params.get(i))
+                    .map(|p| (p.ownership, &p.ty));
                 let borrowed = matches!(mode, Some((Ownership::View | Ownership::Inout, _)));
                 let mutable = matches!(mode, Some((Ownership::Inout, _)));
-                let slice_param = mode.is_some_and(|(_, t)| self.types.contains_slice(&f.crate_name, t, 0));
+                let slice_param =
+                    mode.is_some_and(|(_, t)| self.types.contains_slice(&f.crate_name, t, 0));
                 if self.yields_borrow(f, a) {
                     let mut places = Vec::new();
                     self.borrowed_places(f, a, &mut places);
-                    held.extend(places.into_iter().map(|path| Held { path, mutable, projected: true, arg: i }));
+                    held.extend(places.into_iter().map(|path| Held {
+                        path,
+                        mutable,
+                        projected: true,
+                        arg: i,
+                    }));
                 } else if let Some(path) = place_path(a) {
                     if borrowed || slice_param {
-                        held.push(Held { path, mutable, projected: false, arg: i });
+                        held.push(Held {
+                            path,
+                            mutable,
+                            projected: false,
+                            arg: i,
+                        });
                     } else if let Some((
                         _,
                         Type::Struct(_)
@@ -216,14 +265,23 @@ impl<'a> Verifier<'a> {
             }
             for (n, h) in held.iter().enumerate() {
                 let against_borrow = held[..n].iter().any(|o| {
-                    o.arg != h.arg && (o.projected || h.projected) && (o.mutable || h.mutable) && overlaps(&o.path, &h.path)
+                    o.arg != h.arg
+                        && (o.projected || h.projected)
+                        && (o.mutable || h.mutable)
+                        && overlaps(&o.path, &h.path)
                 });
-                let against_write = writes.iter().any(|(p, i)| *i != h.arg && overlaps(p, &h.path));
+                let against_write = writes
+                    .iter()
+                    .any(|(p, i)| *i != h.arg && overlaps(p, &h.path));
                 if against_borrow || against_write {
                     out.push((
                         "E_ALIAS_CONFLICT",
                         e.span,
-                        format!("`{}` is borrowed and also mutably used by another argument of `{}`", h.path.join("."), callee),
+                        format!(
+                            "`{}` is borrowed and also mutably used by another argument of `{}`",
+                            h.path.join("."),
+                            callee
+                        ),
                     ));
                 }
             }
@@ -236,18 +294,27 @@ impl<'a> Verifier<'a> {
     fn check_projection_source(&self, f: &FnDecl, e: &Expr, inout: bool) -> Result<(), String> {
         let root_ok = |name: &str| {
             f.params.iter().any(|p| {
-                p.name == name && (p.ownership == Ownership::Inout || !inout && p.ownership == Ownership::View)
+                p.name == name
+                    && (p.ownership == Ownership::Inout || !inout && p.ownership == Ownership::View)
             })
         };
         let rejected = |why: &str| Err(format!("`{}` {}", e.to_source(), why));
-        if let ExprKind::Call { callee, args, type_args } = &e.kind {
+        if let ExprKind::Call {
+            callee,
+            args,
+            type_args,
+        } = &e.kind
+        {
             if callee == PLACE {
                 let mut places = Vec::new();
                 let pure = args.first().is_some_and(|a| variables(a, &mut places));
                 if type_args.first() != Some(&f.ret_ty) {
                     return rejected("does not have the declared borrowed type");
                 }
-                if !pure || places.is_empty() || !places.iter().all(|p| p.first().is_some_and(|r| root_ok(r))) {
+                if !pure
+                    || places.is_empty()
+                    || !places.iter().all(|p| p.first().is_some_and(|r| root_ok(r)))
+                {
                     return rejected("is not addressed through a borrowed parameter");
                 }
                 return Ok(());
@@ -255,7 +322,9 @@ impl<'a> Verifier<'a> {
             let Some(sig) = self.resolve_call_sig(f, e) else {
                 return rejected("is not a borrow");
             };
-            if sig.ret_ownership == Ownership::Copy || inout && sig.ret_ownership != Ownership::Inout {
+            if sig.ret_ownership == Ownership::Copy
+                || inout && sig.ret_ownership != Ownership::Inout
+            {
                 return rejected("does not return a borrow of the required kind");
             }
             if sig.ret_ty != f.ret_ty {
@@ -274,7 +343,11 @@ impl<'a> Verifier<'a> {
                     return rejected("borrows from something that does not outlive the call");
                 }
             }
-            return if roots == 0 { rejected("borrows from no parameter") } else { Ok(()) };
+            return if roots == 0 {
+                rejected("borrows from no parameter")
+            } else {
+                Ok(())
+            };
         }
         if inout {
             return rejected("must be `mem.place` or an `-> inout` call");
@@ -290,8 +363,13 @@ impl<'a> Verifier<'a> {
             return rejected("is not rooted in a `view`/`inout` parameter");
         }
         let through_slice = fields.len() > 1
-            && !matches!(self.resolve_field_chain_type(&param.ty, &fields[..fields.len() - 1]), Some(Type::Struct(_)));
-        if through_slice || self.resolve_field_chain_type(&param.ty, &fields).as_ref() != Some(&f.ret_ty) {
+            && !matches!(
+                self.resolve_field_chain_type(&param.ty, &fields[..fields.len() - 1]),
+                Some(Type::Struct(_))
+            );
+        if through_slice
+            || self.resolve_field_chain_type(&param.ty, &fields).as_ref() != Some(&f.ret_ty)
+        {
             return rejected("is not a field with the declared borrowed type");
         }
         Ok(())
@@ -302,15 +380,18 @@ impl<'a> Verifier<'a> {
         let Some(ret_ty) = ret_ty else {
             return Err(format!("`{}` is not a borrow", e.to_source()));
         };
-        let probe = FnDecl { ret_ty, ..f.clone() };
+        let probe = FnDecl {
+            ret_ty,
+            ..f.clone()
+        };
         self.check_projection_source(&probe, e, inout)
     }
 
     fn check_definition(&self, f: &FnDecl, stmts: &[Stmt], out: &mut Vec<Finding>) {
         let borrowed_param = |name: &str| {
-            f.params
-                .iter()
-                .any(|p| p.name == name && matches!(p.ownership, Ownership::View | Ownership::Inout))
+            f.params.iter().any(|p| {
+                p.name == name && matches!(p.ownership, Ownership::View | Ownership::Inout)
+            })
         };
         let is_param = |name: &str| f.params.iter().any(|p| p.name == name);
         for s in stmts {
@@ -319,11 +400,20 @@ impl<'a> Verifier<'a> {
                 StmtKind::LetMatch { name, arms, .. } => std::iter::once(name.as_str())
                     .chain(arms.iter().filter_map(|a| a.binding.as_deref()))
                     .collect(),
-                StmtKind::Match { arms, .. } => arms.iter().filter_map(|a| a.binding.as_deref()).collect(),
+                StmtKind::Match { arms, .. } => {
+                    arms.iter().filter_map(|a| a.binding.as_deref()).collect()
+                }
                 _ => Vec::new(),
             };
             for name in bindings.into_iter().filter(|n| is_param(n)) {
-                escape(out, s.span, format!("projection `{}` cannot shadow its parameter `{}`", f.name, name));
+                escape(
+                    out,
+                    s.span,
+                    format!(
+                        "projection `{}` cannot shadow its parameter `{}`",
+                        f.name, name
+                    ),
+                );
             }
             let target = match &s.kind {
                 StmtKind::Assign { name, .. } => Some(name),
@@ -335,12 +425,17 @@ impl<'a> Verifier<'a> {
                 out.push((
                     "E_VIEW_MUTATE",
                     s.span,
-                    format!("projection `{}` cannot mutate `{}`: callers keep their facts about it", f.name, name),
+                    format!(
+                        "projection `{}` cannot mutate `{}`: callers keep their facts about it",
+                        f.name, name
+                    ),
                 ));
             }
             for_each_stmt_expr(s, &mut |e| self.check_projection_mutation(f, e, out));
             if let StmtKind::Return(e) = &s.kind {
-                if let Err(why) = self.check_projection_source(f, e, f.ret_ownership == Ownership::Inout) {
+                if let Err(why) =
+                    self.check_projection_source(f, e, f.ret_ownership == Ownership::Inout)
+                {
                     escape(out, s.span, why);
                 }
             }
@@ -352,7 +447,10 @@ impl<'a> Verifier<'a> {
 
     fn check_projection_mutation(&self, f: &FnDecl, e: &Expr, out: &mut Vec<Finding>) {
         if let ExprKind::Call { callee, args, .. } = &e.kind {
-            if let Some(sig) = self.resolve_call_sig(f, e).filter(|s| s.ret_ownership == Ownership::Copy) {
+            if let Some(sig) = self
+                .resolve_call_sig(f, e)
+                .filter(|s| s.ret_ownership == Ownership::Copy)
+            {
                 for (p, a) in sig.params.iter().zip(args) {
                     let mutates = p.ownership == Ownership::Inout
                         || p.ownership != Ownership::View
@@ -365,15 +463,20 @@ impl<'a> Verifier<'a> {
                                     | Type::TypeParam(_)
                             );
                     let rooted = field_root(a).is_some_and(|r| {
-                        f.params
-                            .iter()
-                            .any(|q| q.name == r && matches!(q.ownership, Ownership::View | Ownership::Inout))
+                        f.params.iter().any(|q| {
+                            q.name == r && matches!(q.ownership, Ownership::View | Ownership::Inout)
+                        })
                     });
                     if mutates && rooted {
                         out.push((
                             "E_VIEW_MUTATE",
                             a.span,
-                            format!("projection `{}` cannot mutate `{}` through `{}`", f.name, a.to_source(), callee),
+                            format!(
+                                "projection `{}` cannot mutate `{}` through `{}`",
+                                f.name,
+                                a.to_source(),
+                                callee
+                            ),
                         ));
                     }
                 }
@@ -391,12 +494,21 @@ impl<'a> Verifier<'a> {
             _ => Allow::View,
         };
         for s in stmts {
-            let allow = if matches!(s.kind, StmtKind::Return(_)) { returns } else { Allow::No };
+            let allow = if matches!(s.kind, StmtKind::Return(_)) {
+                returns
+            } else {
+                Allow::No
+            };
             for_each_stmt_expr(s, &mut |e| {
                 self.check_use(f, e, allow, out);
                 self.check_call_aliasing(f, e, out);
             });
-            if let StmtKind::While { invariants, decreases, .. } = &s.kind {
+            if let StmtKind::While {
+                invariants,
+                decreases,
+                ..
+            } = &s.kind
+            {
                 for e in invariants.iter().chain(decreases) {
                     self.check_use(f, e, Allow::No, out);
                 }
@@ -414,7 +526,15 @@ impl<'a> Verifier<'a> {
                 || f.ret_ty.is_linear()
                 || self.types.contains_slice(&f.crate_name, &f.ret_ty, 0)
             {
-                escape(&mut found, f.span, format!("`{}` cannot return a borrow of `{}`", f.name, f.ret_ty.display()));
+                escape(
+                    &mut found,
+                    f.span,
+                    format!(
+                        "`{}` cannot return a borrow of `{}`",
+                        f.name,
+                        f.ret_ty.display()
+                    ),
+                );
             }
             self.check_definition(f, &f.body, &mut found);
         }
@@ -424,7 +544,14 @@ impl<'a> Verifier<'a> {
         }
         found.dedup();
         for (code, span, message) in found {
-            self.emit_fn_diag(f, code, &span, message, None, "borrows are second-class: use them in place".to_string());
+            self.emit_fn_diag(
+                f,
+                code,
+                &span,
+                message,
+                None,
+                "borrows are second-class: use them in place".to_string(),
+            );
         }
     }
 }

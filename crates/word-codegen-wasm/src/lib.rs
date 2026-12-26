@@ -283,7 +283,10 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     }
     for (i, func) in module.functions.iter().enumerate() {
         if func.id.0 as usize != i {
-            return Err(format!("wasm: function '{}' has a non-dense FuncId", func.name));
+            return Err(format!(
+                "wasm: function '{}' has a non-dense FuncId",
+                func.name
+            ));
         }
     }
 
@@ -368,7 +371,10 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         let index = env.func_index(i as u32)?;
         if func.is_extern_c {
             let name = func.export_name.as_deref().ok_or_else(|| {
-                format!("wasm: extern \"C\" function '{}' has no export name", func.name)
+                format!(
+                    "wasm: extern \"C\" function '{}' has no export name",
+                    func.name
+                )
             })?;
             let (sig, body) = abi::export_wrapper(func, index)?;
             let wrapper = env.imports.len() + fn_type_indices.len();
@@ -765,6 +771,7 @@ fn emit_inst(
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     match inst {
+        Inst::SourceLine(_) => {}
         Inst::ConstInt { dst, val, .. } => {
             emit_i64_const(out, *val);
             emit_local_set(out, layout.local(*dst)?);
@@ -806,7 +813,10 @@ fn emit_inst(
                 || args.len() != arg_tys.len()
                 || (dst.is_some() && *ret_ty == IrType::Unit)
             {
-                return Err(format!("wasm: signature mismatch calling extern '{}'", name));
+                return Err(format!(
+                    "wasm: signature mismatch calling extern '{}'",
+                    name
+                ));
             }
             for (&arg, &ty) in args.iter().zip(arg_tys) {
                 abi::push_c_value(out, layout.local(arg)?, ty)?;

@@ -1,12 +1,12 @@
 use crate::call::CallCx;
+use crate::call_user::UserCall;
 use crate::smt_bridge::Obligation;
-use std::collections::HashMap;
-use word_ast::ast::*;
-use word_smt::LinExpr;
 use crate::state::{ResourceStatus, VerifyState};
 use crate::summary::{field_path, field_root, paths_overlap, place_root_var};
 use crate::Verifier;
-use crate::call_user::UserCall;
+use std::collections::HashMap;
+use word_ast::ast::*;
+use word_smt::LinExpr;
 
 #[derive(Default)]
 pub(crate) struct ArgEffects {
@@ -30,13 +30,22 @@ struct ArgSite<'a> {
 }
 
 impl<'a> Verifier<'a> {
-    pub(crate) fn judge_user_args(&mut self, call: &UserCall<'_>, st: &mut VerifyState) -> ArgEffects {
+    pub(crate) fn judge_user_args(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+    ) -> ArgEffects {
         let CallCx { args, .. } = *call.cx;
         let sig = call.sig;
         let mut fx = ArgEffects::default();
         for (i, (param, arg)) in sig.params.iter().zip(args.iter()).enumerate() {
             let p_ty = self.resolve_type(&param.ty, &sig.name, &sig.crate_name, &param.span);
-            let site = ArgSite { i, param, arg, p_ty: &p_ty };
+            let site = ArgSite {
+                i,
+                param,
+                arg,
+                p_ty: &p_ty,
+            };
             self.judge_arg_transfer(call, st, &site, &mut fx);
             self.judge_slice_arg(call, &site, &mut fx);
             self.judge_aggregate_arg(call, st, &site, &mut fx);
@@ -47,9 +56,26 @@ impl<'a> Verifier<'a> {
         fx
     }
 
-    fn judge_arg_transfer(&mut self, call: &UserCall<'_>, st: &mut VerifyState, site: &ArgSite<'_>, fx: &mut ArgEffects) {
-        let CallCx { f, callee, arg_infos, arg_lins, .. } = *call.cx;
-        let ArgSite { i, param, arg, p_ty } = *site;
+    fn judge_arg_transfer(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        site: &ArgSite<'_>,
+        fx: &mut ArgEffects,
+    ) {
+        let CallCx {
+            f,
+            callee,
+            arg_infos,
+            arg_lins,
+            ..
+        } = *call.cx;
+        let ArgSite {
+            i,
+            param,
+            arg,
+            p_ty,
+        } = *site;
         if p_ty.is_float() {
             let value = arg_infos[i].float_value.as_ref();
             if let Some(bound) = value.and_then(|v| st.float_input(&param.name, p_ty, v)) {
@@ -84,7 +110,11 @@ impl<'a> Verifier<'a> {
                     callee
                 ),
                 Some(format!("backing buffer of `{}` live", arg.to_source())),
-                format!("do not pass `{}` to `{}` after freeing its backing buffer", arg.to_source(), callee),
+                format!(
+                    "do not pass `{}` to `{}` after freeing its backing buffer",
+                    arg.to_source(),
+                    callee
+                ),
             );
         }
         if param.ownership != Ownership::Inout {
@@ -93,8 +123,18 @@ impl<'a> Verifier<'a> {
     }
 
     fn judge_slice_arg(&mut self, call: &UserCall<'_>, site: &ArgSite<'_>, fx: &mut ArgEffects) {
-        let CallCx { f, callee, arg_infos, .. } = *call.cx;
-        let ArgSite { i, param, arg, p_ty } = *site;
+        let CallCx {
+            f,
+            callee,
+            arg_infos,
+            ..
+        } = *call.cx;
+        let ArgSite {
+            i,
+            param,
+            arg,
+            p_ty,
+        } = *site;
         if let Type::Slice(ref p_elem) = p_ty {
             let (arg_slen, arg_is_view) = if let ExprKind::Str(lit) = &arg.kind {
                 if **p_elem == Type::U8 {
@@ -125,14 +165,31 @@ impl<'a> Verifier<'a> {
                 let fp = field_path(arg);
                 let is_indexed = fp.is_none();
                 let key = fp.or_else(|| place_root_var(arg).map(str::to_string));
-                fx.mutated_container_args.push((key, i, p_ty.clone(), arg.span, is_indexed));
+                fx.mutated_container_args
+                    .push((key, i, p_ty.clone(), arg.span, is_indexed));
             }
         }
     }
 
-    fn judge_aggregate_arg(&mut self, call: &UserCall<'_>, st: &mut VerifyState, site: &ArgSite<'_>, fx: &mut ArgEffects) {
-        let CallCx { f, callee, arg_infos, .. } = *call.cx;
-        let ArgSite { i, param, arg, p_ty } = *site;
+    fn judge_aggregate_arg(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        site: &ArgSite<'_>,
+        fx: &mut ArgEffects,
+    ) {
+        let CallCx {
+            f,
+            callee,
+            arg_infos,
+            ..
+        } = *call.cx;
+        let ArgSite {
+            i,
+            param,
+            arg,
+            p_ty,
+        } = *site;
         if let Some((sname, sargs)) = match &p_ty {
             Type::Struct(s) => Some((s.clone(), Vec::new())),
             Type::Generic { name: s, args } if self.structs.contains_key(s) => {
@@ -180,25 +237,57 @@ impl<'a> Verifier<'a> {
                 }
                 fx.seen_struct_args.push((arg_path.clone(), is_mut_param));
                 if is_mut_param {
-                    fx.mutated_struct_args.push((arg_path.clone(), param.name.clone(), sname.clone(), sargs.clone(), i));
+                    fx.mutated_struct_args.push((
+                        arg_path.clone(),
+                        param.name.clone(),
+                        sname.clone(),
+                        sargs.clone(),
+                        i,
+                    ));
                 }
-                self.bind_struct_arg_subst_generic(st, &arg_path, &param.name, &sname, &sargs, &mut fx.subst);
-            } else if let ExprKind::StructLit { name: lit_name, fields: lit_fields, type_args: lit_targs } = &arg.kind {
-                let eff_args = if lit_targs.is_empty() { sargs.as_slice() } else { lit_targs.as_slice() };
-                self.bind_struct_lit_subst_generic(st, &param.name, lit_name, eff_args, lit_fields, &mut fx.subst);
+                self.bind_struct_arg_subst_generic(
+                    st,
+                    &arg_path,
+                    &param.name,
+                    &sname,
+                    &sargs,
+                    &mut fx.subst,
+                );
+            } else if let ExprKind::StructLit {
+                name: lit_name,
+                fields: lit_fields,
+                type_args: lit_targs,
+            } = &arg.kind
+            {
+                let eff_args = if lit_targs.is_empty() {
+                    sargs.as_slice()
+                } else {
+                    lit_targs.as_slice()
+                };
+                self.bind_struct_lit_subst_generic(
+                    st,
+                    &param.name,
+                    lit_name,
+                    eff_args,
+                    lit_fields,
+                    &mut fx.subst,
+                );
                 st.bind_float_fields(&param.name, &arg_infos[i].struct_field_ssas, &mut fx.subst);
                 if is_mut_param {
-                    fx.mutated_container_args.push((None, i, p_ty.clone(), arg.span, false));
+                    fx.mutated_container_args
+                        .push((None, i, p_ty.clone(), arg.span, false));
                 }
             } else if is_mut_param {
                 let key = place_root_var(arg).map(str::to_string);
-                fx.mutated_container_args.push((key, i, p_ty.clone(), arg.span, true));
+                fx.mutated_container_args
+                    .push((key, i, p_ty.clone(), arg.span, true));
             }
         } else if matches!(&p_ty, Type::TypeParam(_)) {
             let is_mut_param = param.ownership != Ownership::View;
             let arg_is_view = arg_infos[i].is_view
                 || !arg_infos[i].ro_struct_fields.is_empty()
-                || field_root(arg).is_some_and(|r| st.var_ownership.get(r) == Some(&Ownership::View));
+                || field_root(arg)
+                    .is_some_and(|r| st.var_ownership.get(r) == Some(&Ownership::View));
             if arg_is_view {
                 fx.any_view_tp_arg = true;
             }
@@ -243,17 +332,35 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn judge_value_container_arg(&mut self, call: &UserCall<'_>, site: &ArgSite<'_>, fx: &mut ArgEffects) {
-        let CallCx { f, callee, arg_infos, .. } = *call.cx;
-        let ArgSite { i, param, arg, p_ty } = *site;
-        if matches!(&p_ty, Type::Enum(_) | Type::Array(_, _) | Type::NamedArray(_, _))
-            || self.is_generic_enum(p_ty)
+    fn judge_value_container_arg(
+        &mut self,
+        call: &UserCall<'_>,
+        site: &ArgSite<'_>,
+        fx: &mut ArgEffects,
+    ) {
+        let CallCx {
+            f,
+            callee,
+            arg_infos,
+            ..
+        } = *call.cx;
+        let ArgSite {
+            i,
+            param,
+            arg,
+            p_ty,
+        } = *site;
+        if matches!(
+            &p_ty,
+            Type::Enum(_) | Type::Array(_, _) | Type::NamedArray(_, _)
+        ) || self.is_generic_enum(p_ty)
         {
             if param.ownership != Ownership::View {
                 let fp = field_path(arg);
                 let is_indexed = fp.is_none();
                 let key = fp.or_else(|| place_root_var(arg).map(str::to_string));
-                fx.mutated_container_args.push((key, i, p_ty.clone(), arg.span, is_indexed));
+                fx.mutated_container_args
+                    .push((key, i, p_ty.clone(), arg.span, is_indexed));
             }
             if arg_infos[i].is_view {
                 fx.any_view_enum_arg = true;
@@ -276,12 +383,32 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn judge_refined_arg(&mut self, call: &UserCall<'_>, st: &mut VerifyState, site: &ArgSite<'_>, fx: &mut ArgEffects) {
-        let CallCx { f, callee, arg_lins, .. } = *call.cx;
+    fn judge_refined_arg(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        site: &ArgSite<'_>,
+        fx: &mut ArgEffects,
+    ) {
+        let CallCx {
+            f,
+            callee,
+            arg_lins,
+            ..
+        } = *call.cx;
         let sig = call.sig;
-        let ArgSite { i, param, arg, p_ty } = *site;
+        let ArgSite {
+            i,
+            param,
+            arg,
+            p_ty,
+        } = *site;
         if let Some(ref p_ref) = param.refinement {
-            let float_value = fx.subst.get(&param.name).filter(|_| p_ty.is_float()).cloned();
+            let float_value = fx
+                .subst
+                .get(&param.name)
+                .filter(|_| p_ty.is_float())
+                .cloned();
             if let Some(le) = float_value.or_else(|| arg_lins[i].clone()) {
                 let mut p_subst = fx.subst.clone();
                 p_subst.insert(param.name.clone(), le.clone());
@@ -308,10 +435,20 @@ impl<'a> Verifier<'a> {
                             &goal,
                             Obligation {
                                 code: "E_PRECOND_FAIL",
-                                msg: &format!("argument `{}` violates parameter refinement `{}` of `{}`", arg.to_source(), p_ref.to_source(), callee),
+                                msg: &format!(
+                                    "argument `{}` violates parameter refinement `{}` of `{}`",
+                                    arg.to_source(),
+                                    p_ref.to_source(),
+                                    callee
+                                ),
                                 violated: Some(p_ref.to_source()),
                                 span: &arg.span,
-                                hint: &format!("guard `{}` to satisfy `{}` before calling `{}`", arg.to_source(), p_ref.to_source(), callee),
+                                hint: &format!(
+                                    "guard `{}` to satisfy `{}` before calling `{}`",
+                                    arg.to_source(),
+                                    p_ref.to_source(),
+                                    callee
+                                ),
                             },
                         );
                     }
@@ -325,7 +462,9 @@ impl<'a> Verifier<'a> {
 
     fn judge_linear_arg(&mut self, call: &UserCall<'_>, st: &mut VerifyState, site: &ArgSite<'_>) {
         let CallCx { f, callee, .. } = *call.cx;
-        let ArgSite { param, arg, p_ty, .. } = *site;
+        let ArgSite {
+            param, arg, p_ty, ..
+        } = *site;
         if let Type::Enum(ref en) = p_ty {
             if is_builtin_os_result_enum(en) {
                 if let ExprKind::Var(vname) = &arg.kind {
@@ -352,13 +491,23 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
-        if let Type::Resource { name: exp_r, state: exp_s } = &p_ty {
-            if param.ownership != Ownership::Own && !matches!(arg.kind, ExprKind::Var(_) | ExprKind::FieldAccess(..)) {
+        if let Type::Resource {
+            name: exp_r,
+            state: exp_s,
+        } = &p_ty
+        {
+            if param.ownership != Ownership::Own
+                && !matches!(arg.kind, ExprKind::Var(_) | ExprKind::FieldAccess(..))
+            {
                 self.emit_fn_diag(
                     f,
                     "E_RESOURCE_LEAK",
                     &arg.span,
-                    format!("linear resource leak: temporary `{}` is only borrowed by `{}`", arg.to_source(), callee),
+                    format!(
+                        "linear resource leak: temporary `{}` is only borrowed by `{}`",
+                        arg.to_source(),
+                        callee
+                    ),
                     Some(format!("linear value `{}` consumed", p_ty.display())),
                     "bind it with `let` and consume it".to_string(),
                 );
@@ -370,7 +519,10 @@ impl<'a> Verifier<'a> {
                             f,
                             "E_VIEW_MOVE",
                             &arg.span,
-                            format!("cannot move `view` resource '{}' into `own` parameter '{}'", vname, param.name),
+                            format!(
+                                "cannot move `view` resource '{}' into `own` parameter '{}'",
+                                vname, param.name
+                            ),
                             Some(format!("own {}", param.name)),
                             format!("change '{}' to `own` or pass to a `view` function", vname),
                         );

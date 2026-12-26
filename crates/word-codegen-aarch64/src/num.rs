@@ -47,12 +47,20 @@ fn ftype(ty: IrType) -> u32 {
 }
 
 pub(crate) fn enc_fmov_from_gpr(fd: u32, rn: u32, ty: IrType) -> u32 {
-    let base = if ty == IrType::F64 { 0x9E67_0000 } else { 0x1E27_0000 };
+    let base = if ty == IrType::F64 {
+        0x9E67_0000
+    } else {
+        0x1E27_0000
+    };
     base | ((rn & 31) << 5) | (fd & 31)
 }
 
 pub(crate) fn enc_fmov_to_gpr(rd: u32, fn_: u32, ty: IrType) -> u32 {
-    let base = if ty == IrType::F64 { 0x9E66_0000 } else { 0x1E26_0000 };
+    let base = if ty == IrType::F64 {
+        0x9E66_0000
+    } else {
+        0x1E26_0000
+    };
     base | ((fn_ & 31) << 5) | (rd & 31)
 }
 
@@ -80,7 +88,11 @@ fn enc_float_to_int(unsigned: bool, wide: bool, from: IrType, rd: u32, fn_: u32)
 }
 
 fn enc_fcvt(to: IrType, fd: u32, fn_: u32) -> u32 {
-    let base = if to == IrType::F64 { 0x1E22_C000 } else { 0x1E62_4000 };
+    let base = if to == IrType::F64 {
+        0x1E22_C000
+    } else {
+        0x1E62_4000
+    };
     base | ((fn_ & 31) << 5) | (fd & 31)
 }
 
@@ -232,9 +244,17 @@ impl CodegenAArch64 {
             IrBinOp::BitAnd if n != 0 && n.wrapping_add(1).is_power_of_two() => {
                 0xD340_0000 | ((n.count_ones() - 1) << 10) | (lhs << 5) | dst
             }
-            IrBinOp::BitOr | IrBinOp::BitXor if n.is_power_of_two() => {
-                let op = if op == IrBinOp::BitOr { 0xB240_0000 } else { 0xD240_0000 };
-                op | (((64 - n.trailing_zeros()) % 64) << 16) | (lhs << 5) | dst
+            IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
+                if n.leading_zeros() + n.count_ones() + n.trailing_zeros() == 32 =>
+            {
+                let opcode = match op {
+                    IrBinOp::BitAnd => 0x9240_0000,
+                    IrBinOp::BitOr => 0xB240_0000,
+                    IrBinOp::BitXor => 0xD240_0000,
+                    _ => unreachable!(),
+                };
+                let rotation = (64 - n.trailing_zeros()) % 64;
+                opcode | (rotation << 16) | ((n.count_ones() - 1) << 10) | (lhs << 5) | dst
             }
             _ => {
                 let Some(cond) = comparison(op, ty).filter(|_| !op.is_float()) else {

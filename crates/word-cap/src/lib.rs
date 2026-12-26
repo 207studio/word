@@ -22,8 +22,19 @@ pub struct CrateCapPolicy {
 impl CrateCapPolicy {
     /// True when `eff` is sealed by `callee_crate` and therefore invisible to `caller_crate`.
     pub fn hides(&self, caller_crate: &str, callee_crate: &str, eff: &str) -> bool {
-        let named = |c: &str| if c.is_empty() { self.crate_name.clone() } else { c.to_string() };
-        sealed_across(&self.sealed, &named(caller_crate), &named(callee_crate), eff)
+        let named = |c: &str| {
+            if c.is_empty() {
+                self.crate_name.clone()
+            } else {
+                c.to_string()
+            }
+        };
+        sealed_across(
+            &self.sealed,
+            &named(caller_crate),
+            &named(callee_crate),
+            eff,
+        )
     }
 
     pub fn unrestricted() -> Self {
@@ -60,9 +71,7 @@ impl CrateCapPolicy {
             }
         }
         if let Some(ref allowed) = self.allowed_effects {
-            if self.crate_name.is_empty()
-                || crate_name.is_empty()
-                || self.crate_name == crate_name
+            if self.crate_name.is_empty() || crate_name.is_empty() || self.crate_name == crate_name
             {
                 return Some(allowed);
             }
@@ -153,32 +162,46 @@ pub struct Generics {
 impl Generics {
     /// True when `type_key` is (part of) a type argument of the instance `fn_key`.
     pub fn is_type_argument(&self, fn_key: &str, type_key: &str) -> bool {
-        let Some(instance) = self.instances.get(fn_key) else { return false };
-        let instance = instance.rsplit_once("::").map_or(instance.as_str(), |(_, n)| n);
-        let Some(start) = instance.find("__") else { return false };
+        let Some(instance) = self.instances.get(fn_key) else {
+            return false;
+        };
+        let instance = instance
+            .rsplit_once("::")
+            .map_or(instance.as_str(), |(_, n)| n);
+        let Some(start) = instance.find("__") else {
+            return false;
+        };
         let arguments = &instance[start..];
         let short = type_key.rsplit_once("::").map_or(type_key, |(_, n)| n);
-        [short.to_string(), type_key.replace("::", "__")].iter().any(|name| {
-            arguments.match_indices(name.as_str()).any(|(at, _)| {
-                let before = &arguments[..at];
-                let after = &arguments[at + name.len()..];
-                (before.ends_with("__") || before.ends_with("arr_"))
-                    && (after.is_empty()
-                        || after.starts_with("__")
-                        || after.strip_prefix('_').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())))
+        [short.to_string(), type_key.replace("::", "__")]
+            .iter()
+            .any(|name| {
+                arguments.match_indices(name.as_str()).any(|(at, _)| {
+                    let before = &arguments[..at];
+                    let after = &arguments[at + name.len()..];
+                    (before.ends_with("__") || before.ends_with("arr_"))
+                        && (after.is_empty()
+                            || after.starts_with("__")
+                            || after
+                                .strip_prefix('_')
+                                .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())))
+                })
             })
-        })
     }
 
     /// The dropped type when `caller -> callee` drops a value of one of `caller`'s type arguments.
     fn dropped_argument(&self, caller: &str, callee: &str) -> Option<&str> {
         let dropped = self.drop_types.get(callee)?;
-        self.is_type_argument(caller, dropped).then_some(dropped.as_str())
+        self.is_type_argument(caller, dropped)
+            .then_some(dropped.as_str())
     }
 
     /// True when `source` is charged to the users of the instance `fn_key` rather than to it.
     pub fn inherited(&self, fn_key: &str, source: &EffectSource) -> bool {
-        source.via_type.as_deref().is_some_and(|t| self.is_type_argument(fn_key, t))
+        source
+            .via_type
+            .as_deref()
+            .is_some_and(|t| self.is_type_argument(fn_key, t))
     }
 }
 
@@ -197,14 +220,11 @@ pub fn intrinsic_required_effects(callee: &str) -> &'static [&'static str] {
         "io.println" | "io.print" | "io.write_str" | "io.write_slice" | "io.write"
         | "io.print_i64" => &["io"],
         "clock.now_ns" => &["clock"],
-        "mem.alloc"
-        | "mem.free"
-        | "slice.from_buf"
-        | "slice.store_u8"
-        | "slice.store_i64"
+        "mem.alloc" | "mem.free" | "slice.from_buf" | "slice.store_u8" | "slice.store_i64"
         | "slice.set" => &["mem"],
         "mem.size_of" | "rt.trap" => &[],
-        "mem.realloc" | "mem.take" | "mem.copy" | "mem.place" | "mem.put" | "mem.slice" | "mem.move_bytes" => &["mem", "raw_mem"],
+        "mem.realloc" | "mem.take" | "mem.copy" | "mem.place" | "mem.put" | "mem.slice"
+        | "mem.move_bytes" => &["mem", "raw_mem"],
         "thread.spawn" => &["thread", "mem"],
         "thread.join" => &["thread"],
         c if c.starts_with("atomic.") => &["sync", "raw_mem"],
@@ -233,7 +253,11 @@ struct MayFacts {
 }
 
 impl MayFacts {
-    fn union_into(self, slice_vars: &mut BTreeSet<String>, var_structs: &mut BTreeMap<String, String>) {
+    fn union_into(
+        self,
+        slice_vars: &mut BTreeSet<String>,
+        var_structs: &mut BTreeMap<String, String>,
+    ) {
         slice_vars.extend(self.slice_vars);
         for (k, v) in self.var_structs {
             var_structs.entry(k).or_insert(v);
@@ -263,7 +287,10 @@ struct CapCollectCtx<'a> {
 
 impl<'a> CapCollectCtx<'a> {
     fn exits(&self) -> Exits<'a> {
-        Exits { enums: self.enum_variants, fn_crate: self.fn_crate }
+        Exits {
+            enums: self.enum_variants,
+            fn_crate: self.fn_crate,
+        }
     }
 
     fn enter_branch(&self) -> Self {
@@ -281,7 +308,8 @@ impl<'a> CapCollectCtx<'a> {
     fn join(&mut self, branches: Vec<(Self, &[Stmt])>, may_skip_all: bool) {
         let mut merged = may_skip_all.then(|| self.alloc_vars.clone());
         for (mut branch, body) in branches {
-            std::mem::take(&mut branch.breaks).union_into(&mut self.breaks.slice_vars, &mut self.breaks.var_structs);
+            std::mem::take(&mut branch.breaks)
+                .union_into(&mut self.breaks.slice_vars, &mut self.breaks.var_structs);
             if self.exits().definitely_exits(body) {
                 continue;
             }
@@ -296,7 +324,10 @@ impl<'a> CapCollectCtx<'a> {
                 Some(prev) => prev.intersection(&branch.alloc_vars).cloned().collect(),
                 None => branch.alloc_vars,
             });
-            let facts = MayFacts { slice_vars: branch.slice_vars, var_structs: branch.var_structs };
+            let facts = MayFacts {
+                slice_vars: branch.slice_vars,
+                var_structs: branch.var_structs,
+            };
             facts.union_into(&mut self.slice_vars, &mut self.var_structs);
         }
         if let Some(alloc_vars) = merged {
@@ -480,7 +511,9 @@ fn collect_expr_freed_allocs(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_expr_freed_allocs(a, out);
             collect_expr_freed_allocs(i, out);
         }
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
+        ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } => {
             collect_expr_freed_allocs(p, out);
         }
         _ => {}
@@ -555,7 +588,10 @@ fn collect_stmt_direct_calls_and_effects(
                 }
                 if let (
                     Some(Expr {
-                        kind: ExprKind::EnumVariant { enum_name, variant, .. },
+                        kind:
+                            ExprKind::EnumVariant {
+                                enum_name, variant, ..
+                            },
                         ..
                     }),
                     Some(bname),
@@ -671,7 +707,10 @@ fn collect_stmt_direct_calls_and_effects(
                 }
                 if let (
                     Some(Expr {
-                        kind: ExprKind::EnumVariant { enum_name, variant, .. },
+                        kind:
+                            ExprKind::EnumVariant {
+                                enum_name, variant, ..
+                            },
                         ..
                     }),
                     Some(bname),
@@ -725,7 +764,10 @@ fn collect_stmt_direct_calls_and_effects(
             collect_expr_direct_calls_and_effects(e, ctx, callees, intrinsic_effs);
         }
         StmtKind::Break => {
-            let facts = MayFacts { slice_vars: ctx.slice_vars.clone(), var_structs: ctx.var_structs.clone() };
+            let facts = MayFacts {
+                slice_vars: ctx.slice_vars.clone(),
+                var_structs: ctx.var_structs.clone(),
+            };
             facts.union_into(&mut ctx.breaks.slice_vars, &mut ctx.breaks.var_structs);
         }
         StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
@@ -812,7 +854,9 @@ fn collect_expr_direct_calls_and_effects(
             }
             let qualified = format!("{}::{}", ctx.fn_crate, name);
             let struct_defaults = ctx.struct_defaults;
-            let defaults = struct_defaults.get_key_value(&qualified).or_else(|| struct_defaults.get_key_value(name));
+            let defaults = struct_defaults
+                .get_key_value(&qualified)
+                .or_else(|| struct_defaults.get_key_value(name));
             if let Some((key, defaults)) = defaults {
                 let mut queue = ctx.default_queue.borrow_mut();
                 for (field, value) in defaults {
@@ -826,7 +870,9 @@ fn collect_expr_direct_calls_and_effects(
             collect_expr_direct_calls_and_effects(a, ctx, callees, intrinsic_effs);
             collect_expr_direct_calls_and_effects(i, ctx, callees, intrinsic_effs);
         }
-        ExprKind::EnumVariant { payload: Some(p), .. } => {
+        ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } => {
             collect_expr_direct_calls_and_effects(p, ctx, callees, intrinsic_effs);
         }
         ExprKind::Int(_)
@@ -856,18 +902,31 @@ fn iface_method_key(iface: &IfaceDecl, method: &str) -> String {
 }
 
 fn iface_method_keys(prog: &Program, caller_crate: &str, callee: &str) -> Vec<String> {
-    let Some((name, method)) = callee.strip_prefix(IFACE_CALL).and_then(|c| c.rsplit_once("::")) else {
+    let Some((name, method)) = callee
+        .strip_prefix(IFACE_CALL)
+        .and_then(|c| c.rsplit_once("::"))
+    else {
         return Vec::new();
     };
     let flat = |n: &str| n.replace("::", "__");
     let named: Vec<&IfaceDecl> = prog
         .ifaces
         .iter()
-        .filter(|i| flat(&i.name) == flat(name) || flat(&format!("{}::{}", i.crate_name, i.name)) == flat(name))
+        .filter(|i| {
+            flat(&i.name) == flat(name)
+                || flat(&format!("{}::{}", i.crate_name, i.name)) == flat(name)
+        })
         .collect();
-    let own: Vec<&IfaceDecl> = named.iter().copied().filter(|i| i.crate_name == caller_crate).collect();
+    let own: Vec<&IfaceDecl> = named
+        .iter()
+        .copied()
+        .filter(|i| i.crate_name == caller_crate)
+        .collect();
     let chosen = if own.is_empty() { named } else { own };
-    chosen.into_iter().map(|i| iface_method_key(i, method)).collect()
+    chosen
+        .into_iter()
+        .map(|i| iface_method_key(i, method))
+        .collect()
 }
 
 /// Computes deterministic direct & transitive effect maps for every function in `prog`.
@@ -879,7 +938,10 @@ pub fn compute_transitive_effects(
     sealed: &BTreeMap<String, BTreeSet<String>>,
     root_crate: &str,
     generics: &Generics,
-) -> (BTreeMap<String, BTreeSet<String>>, BTreeMap<String, FnEffects>) {
+) -> (
+    BTreeMap<String, BTreeSet<String>>,
+    BTreeMap<String, FnEffects>,
+) {
     // Map lookup names (both `crate::name` and unqualified `name`) -> canonical key.
     let mut name_to_key: BTreeMap<String, String> = BTreeMap::new();
     let mut fn_ret_is_slice: BTreeSet<String> = BTreeSet::new();
@@ -887,7 +949,9 @@ pub fn compute_transitive_effects(
     for f in &prog.functions {
         let key = fn_canonical_key(f);
         name_to_key.insert(key.clone(), key.clone());
-        name_to_key.entry(f.name.clone()).or_insert_with(|| key.clone());
+        name_to_key
+            .entry(f.name.clone())
+            .or_insert_with(|| key.clone());
         if matches!(f.ret_ty, Type::Slice(_)) {
             fn_ret_is_slice.insert(key);
         } else if let Type::Struct(ref sname) = f.ret_ty {
@@ -929,7 +993,8 @@ pub fn compute_transitive_effects(
             if matches!(v.payload, Some(Type::Slice(_))) {
                 enum_slice_variants.insert((e.name.clone(), v.name.clone()));
                 if !e.crate_name.is_empty() {
-                    enum_slice_variants.insert((format!("{}::{}", e.crate_name, e.name), v.name.clone()));
+                    enum_slice_variants
+                        .insert((format!("{}::{}", e.crate_name, e.name), v.name.clone()));
                 }
             } else if let Some(Type::Struct(ref sname)) = v.payload {
                 enum_struct_variants.insert((e.name.clone(), v.name.clone()), sname.clone());
@@ -949,7 +1014,10 @@ pub fn compute_transitive_effects(
     let mut instances_of: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for f in &prog.functions {
         if let Some(origin) = &f.mono_origin {
-            instances_of.entry(origin).or_default().push(fn_canonical_key(f));
+            instances_of
+                .entry(origin)
+                .or_default()
+                .push(fn_canonical_key(f));
         }
     }
 
@@ -989,18 +1057,27 @@ pub fn compute_transitive_effects(
             collect_stmt_direct_calls_and_effects(s, &mut ctx, &mut raw_callees, &mut effs);
         }
         loop {
-            let Some(value) = default_queue.borrow_mut().pending.pop() else { break };
+            let Some(value) = default_queue.borrow_mut().pending.pop() else {
+                break;
+            };
             collect_expr_direct_calls_and_effects(value, &mut ctx, &mut raw_callees, &mut effs);
         }
         let mut resolved: BTreeSet<(String, bool)> = BTreeSet::new();
         for c in raw_callees {
             let same_crate = format!("{}::{}", f.crate_name, c);
-            if !f.crate_name.is_empty() && !c.contains("::") && name_to_key.contains_key(&same_crate) {
+            if !f.crate_name.is_empty()
+                && !c.contains("::")
+                && name_to_key.contains_key(&same_crate)
+            {
                 resolved.insert((same_crate, false));
             } else if let Some(target) = name_to_key.get(&c) {
                 resolved.insert((target.clone(), false));
             } else if c.starts_with(IFACE_CALL) {
-                resolved.extend(iface_method_keys(prog, &f.crate_name, &c).into_iter().map(|k| (k, false)));
+                resolved.extend(
+                    iface_method_keys(prog, &f.crate_name, &c)
+                        .into_iter()
+                        .map(|k| (k, false)),
+                );
             } else {
                 let instances = instances_of.get(c.as_str()).into_iter().flatten();
                 resolved.extend(instances.map(|k| (k.clone(), true)));
@@ -1014,7 +1091,11 @@ pub fn compute_transitive_effects(
         .functions
         .iter()
         .map(|f| {
-            let name = if f.crate_name.is_empty() { root_crate } else { &f.crate_name };
+            let name = if f.crate_name.is_empty() {
+                root_crate
+            } else {
+                &f.crate_name
+            };
             (fn_canonical_key(f), name)
         })
         .collect();
@@ -1024,19 +1105,41 @@ pub fn compute_transitive_effects(
         let origin = crate_of.get(k).copied().unwrap_or(root_crate);
         let own = effs
             .iter()
-            .map(|e| (EffectSource { effect: e.clone(), origin: origin.to_string(), via_type: None }, None))
+            .map(|e| {
+                (
+                    EffectSource {
+                        effect: e.clone(),
+                        origin: origin.to_string(),
+                        via_type: None,
+                    },
+                    None,
+                )
+            })
             .collect();
         effects.insert(k.clone(), own);
     }
 
     for iface in &prog.ifaces {
-        let origin = if iface.crate_name.is_empty() { root_crate } else { &iface.crate_name };
+        let origin = if iface.crate_name.is_empty() {
+            root_crate
+        } else {
+            &iface.crate_name
+        };
         for m in &iface.methods {
-            let declared = m
-                .effects
-                .iter()
-                .map(|e| (EffectSource { effect: e.clone(), origin: origin.to_string(), via_type: None }, None));
-            effects.entry(iface_method_key(iface, &m.name)).or_default().extend(declared);
+            let declared = m.effects.iter().map(|e| {
+                (
+                    EffectSource {
+                        effect: e.clone(),
+                        origin: origin.to_string(),
+                        via_type: None,
+                    },
+                    None,
+                )
+            });
+            effects
+                .entry(iface_method_key(iface, &m.name))
+                .or_default()
+                .extend(declared);
         }
     }
 
@@ -1053,7 +1156,9 @@ pub fn compute_transitive_effects(
             let caller = crate_of.get(k).copied().unwrap_or(root_crate);
             let mut additions: Vec<(EffectSource, String)> = Vec::new();
             for (callee_key, for_template) in &direct_callees[k] {
-                let Some(callee_effects) = effects.get(callee_key) else { continue };
+                let Some(callee_effects) = effects.get(callee_key) else {
+                    continue;
+                };
                 let argument = generics.dropped_argument(k, callee_key);
                 for source in callee_effects.keys() {
                     if sealed_across(sealed, caller, &source.origin, &source.effect)
@@ -1100,7 +1205,9 @@ fn charged_effects(
     let mut charged = BTreeMap::new();
     for (source, via) in fn_effects.get(fn_key).into_iter().flatten() {
         if !generics.inherited(fn_key, source) {
-            let first = charged.entry(source.effect.clone()).or_insert_with(|| via.clone());
+            let first = charged
+                .entry(source.effect.clone())
+                .or_insert_with(|| via.clone());
             if via.is_none() {
                 *first = None;
             }
@@ -1198,9 +1305,13 @@ pub fn audit_program_effects_sealed(
             f.crate_name.clone()
         };
 
-        let budget = budgets
-            .get(&f.crate_name)
-            .or_else(|| if f.crate_name.is_empty() { budgets.get("root") } else { None });
+        let budget = budgets.get(&f.crate_name).or_else(|| {
+            if f.crate_name.is_empty() {
+                budgets.get("root")
+            } else {
+                None
+            }
+        });
 
         let entry = crates
             .entry(crate_label.clone())
@@ -1221,7 +1332,8 @@ pub fn audit_program_effects_sealed(
         }
 
         if let Some(allowed) = budget {
-            let found = fn_budget_violations(f, &crate_label, allowed, &fn_effects, &items.generics);
+            let found =
+                fn_budget_violations(f, &crate_label, allowed, &fn_effects, &items.generics);
             entry.violations.extend(found.iter().cloned());
             all_violations.extend(found);
         }

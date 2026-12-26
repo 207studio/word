@@ -5,13 +5,13 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use word_ast::ast::Program;
-use word_parse::lexer::tokenize;
-use word_parse::parser::Parser;
 use word_codegen_pe64::{compile_ir_to_pe64_bytes, compile_to_pe64_bytes};
 use word_ir_interp::{
     interpret_entry_with_hosts, interpret_fn_with_hosts, HostRegistry, InterpVal,
 };
 use word_ir_lower::{compile_to_ir, compile_to_ir_with_opt, LowerOptions, OptLevel};
+use word_parse::lexer::tokenize;
+use word_parse::parser::Parser;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -247,7 +247,10 @@ fn int_program(ty: &str, a: i64, b: i64) -> String {
             "if true {{ let x: {ty} = t_i64({x}) as {ty}; let y: {ty} = t_i64({y}) as {ty};"
         );
         for op in ["==", "!=", "<", "<=", ">", ">="] {
-            let _ = writeln!(body, "if x {op} y {{ io.println(1); }} else {{ io.println(0); }}");
+            let _ = writeln!(
+                body,
+                "if x {op} y {{ io.println(1); }} else {{ io.println(0); }}"
+            );
         }
         for f in ["min", "max", "wrapping_add", "wrapping_sub", "wrapping_mul"] {
             let _ = writeln!(body, "io.println({f}(x, y) as i64);");
@@ -256,7 +259,10 @@ fn int_program(ty: &str, a: i64, b: i64) -> String {
             let _ = writeln!(body, "io.println(sat_sub(x, y) as i64);");
         }
         for op in ["/", "%", "&", "|", "^"] {
-            let _ = writeln!(body, "if true {{ let r: {ty} = x {op} y; io.println(r as i64); }}");
+            let _ = writeln!(
+                body,
+                "if true {{ let r: {ty} = x {op} y; io.println(r as i64); }}"
+            );
         }
         body.push_str("}\n");
     }
@@ -275,22 +281,53 @@ fn float_program(ty: &str) -> String {
     let bits = if ty == "f32" { "t_bits32" } else { "t_bits64" };
     let id = if ty == "f32" { "t_f32" } else { "t_f64" };
     let values = [
-        "0.0", "1.5", "-2.25", "1.0 / z", "-1.0 / z", "z / z", "3.0e9", "1.0e19", "2.0e19",
-        "-9.3e18", "9.3e18", "100000.7", "-100000.7", "255.9", "-0.9", "4294967296.5",
+        "0.0",
+        "1.5",
+        "-2.25",
+        "1.0 / z",
+        "-1.0 / z",
+        "z / z",
+        "3.0e9",
+        "1.0e19",
+        "2.0e19",
+        "-9.3e18",
+        "9.3e18",
+        "100000.7",
+        "-100000.7",
+        "255.9",
+        "-0.9",
+        "4294967296.5",
     ];
     let mut body = String::new();
     let _ = writeln!(body, "let z: {ty} = {id}(0.0);");
     for (i, v) in values.iter().enumerate() {
         let _ = writeln!(body, "let v{i}: {ty} = {id}({v});");
         let _ = writeln!(body, "io.println({bits}(v{i})); io.println({bits}(-v{i}));");
-        for to in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize"] {
+        for to in [
+            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize",
+        ] {
             let _ = writeln!(body, "io.println((v{i} as {to}) as i64);");
         }
-        let _ = writeln!(body, "io.println(t_bits32(v{i} as f32)); io.println(t_bits64(v{i} as f64));");
+        let _ = writeln!(
+            body,
+            "io.println(t_bits32(v{i} as f32)); io.println(t_bits64(v{i} as f64));"
+        );
     }
-    for (a, b) in [(1, 2), (2, 1), (1, 1), (5, 1), (1, 5), (5, 5), (3, 4), (0, 5)] {
+    for (a, b) in [
+        (1, 2),
+        (2, 1),
+        (1, 1),
+        (5, 1),
+        (1, 5),
+        (5, 5),
+        (3, 4),
+        (0, 5),
+    ] {
         for op in ["+", "-", "*", "/"] {
-            let _ = writeln!(body, "if true {{ let r: {ty} = v{a} {op} v{b}; io.println({bits}(r)); }}");
+            let _ = writeln!(
+                body,
+                "if true {{ let r: {ty} = v{a} {op} v{b}; io.println({bits}(r)); }}"
+            );
         }
         for op in ["==", "!=", "<", "<=", ">", ">="] {
             let _ = writeln!(
@@ -372,8 +409,17 @@ fn main() -> i64 eff { io, ffi } {
     ));
     let mut casts = String::new();
     for (i, v) in [
-        "0", "1", "-1", "9007199254740993", "9223372036854775807", "-9223372036854775807",
-        "-9223372036854774783", "4611686293305294849", "-4611686293305294849", "16777217", "-1025",
+        "0",
+        "1",
+        "-1",
+        "9007199254740993",
+        "9223372036854775807",
+        "-9223372036854775807",
+        "-9223372036854774783",
+        "4611686293305294849",
+        "-4611686293305294849",
+        "16777217",
+        "-1025",
     ]
     .iter()
     .enumerate()
@@ -389,7 +435,9 @@ fn main() -> i64 eff { io, ffi } {
     }
     out.push((
         "conversion_rounding".into(),
-        with(&format!("fn main() -> i64 eff {{ io, ffi }} {{\n{casts}\nret 0; }}")),
+        with(&format!(
+            "fn main() -> i64 eff {{ io, ffi }} {{\n{casts}\nret 0; }}"
+        )),
     ));
     out.push((
         "extern_abi".into(),
@@ -500,10 +548,13 @@ fn executed_images_match_interpreter() {
 
 #[test]
 fn mixed_spill_cycle_on_loop_and_exit_edges() {
-    use word_ir::{BasicBlock, BlockId, Inst, IntrinsicKind, IrBinOp, IrType, Terminator, ValueId as V};
+    use word_ir::{
+        BasicBlock, BlockId, Inst, IntrinsicKind, IrBinOp, IrType, Terminator, ValueId as V,
+    };
 
     let prog = parse("fn main() -> i64 { ret 0; }");
-    let mut module = compile_to_ir_with_opt(&prog, LowerOptions::default(), OptLevel::Fast).unwrap();
+    let mut module =
+        compile_to_ir_with_opt(&prog, LowerOptions::default(), OptLevel::Fast).unwrap();
     module.used_intrinsics.insert(IntrinsicKind::IoPrintln);
     let func = &mut module.functions[0];
     func.value_types = vec![IrType::I64; 40];
@@ -515,24 +566,39 @@ fn mixed_spill_cycle_on_loop_and_exit_edges() {
         BasicBlock {
             id: BlockId(0),
             params: vec![],
-            insts: (0..14).map(|id| Inst::ConstInt {
-                dst: V(id),
-                val: match id {
-                    11 => 0,
-                    12 => 1,
-                    13 => 3,
-                    _ => 100 + i64::from(id),
-                },
-                ty: IrType::I64,
-            }).collect(),
-            term: Terminator::Jump { target: BlockId(1), args: (0..12).map(V).collect() },
+            insts: (0..14)
+                .map(|id| Inst::ConstInt {
+                    dst: V(id),
+                    val: match id {
+                        11 => 0,
+                        12 => 1,
+                        13 => 3,
+                        _ => 100 + i64::from(id),
+                    },
+                    ty: IrType::I64,
+                })
+                .collect(),
+            term: Terminator::Jump {
+                target: BlockId(1),
+                args: (0..12).map(V).collect(),
+            },
         },
         BasicBlock {
             id: BlockId(1),
             params: params(14),
             insts: vec![
-                Inst::BinOp { dst: V(26), op: IrBinOp::Add, lhs: V(25), rhs: V(12) },
-                Inst::BinOp { dst: V(27), op: IrBinOp::Lt, lhs: V(26), rhs: V(13) },
+                Inst::BinOp {
+                    dst: V(26),
+                    op: IrBinOp::Add,
+                    lhs: V(25),
+                    rhs: V(12),
+                },
+                Inst::BinOp {
+                    dst: V(27),
+                    op: IrBinOp::Lt,
+                    lhs: V(26),
+                    rhs: V(13),
+                },
             ],
             term: Terminator::Branch {
                 cond: V(27),
@@ -545,13 +611,18 @@ fn mixed_spill_cycle_on_loop_and_exit_edges() {
         BasicBlock {
             id: BlockId(2),
             params: params(28),
-            insts: (28..40).map(|id| Inst::Intrinsic {
-                kind: IntrinsicKind::IoPrintln,
-                dst: None,
-                dst_len: None,
-                args: vec![V(id)],
-            }).collect(),
-            term: Terminator::Return { val: Some(V(39)), len: None },
+            insts: (28..40)
+                .map(|id| Inst::Intrinsic {
+                    kind: IntrinsicKind::IoPrintln,
+                    dst: None,
+                    dst_len: None,
+                    args: vec![V(id)],
+                })
+                .collect(),
+            term: Terminator::Return {
+                val: Some(V(39)),
+                len: None,
+            },
         },
     ];
     check_ir_execution(&module, 102);
@@ -572,13 +643,22 @@ fn check_ir_execution(module: &word_ir::IrModule, code: i64) {
 
 #[test]
 fn memmove_preserves_swapped_and_repeated_pointer_operands() {
-    use word_ir::{Inst, IntrinsicKind, IrBinOp, IrType, MemWidth, SlotId, StackSlot, Terminator, ValueId as V};
+    use word_ir::{
+        Inst, IntrinsicKind, IrBinOp, IrType, MemWidth, SlotId, StackSlot, Terminator, ValueId as V,
+    };
 
     let prog = parse("fn main() -> i64 { ret 0; }");
-    let mut module = compile_to_ir_with_opt(&prog, LowerOptions::default(), OptLevel::Fast).unwrap();
+    let mut module =
+        compile_to_ir_with_opt(&prog, LowerOptions::default(), OptLevel::Fast).unwrap();
     module.used_intrinsics.insert(IntrinsicKind::MemMove);
     let func = &mut module.functions[0];
-    func.slots = (0..3).map(|id| StackSlot { id: SlotId(id), size: 8, align: 32 }).collect();
+    func.slots = (0..3)
+        .map(|id| StackSlot {
+            id: SlotId(id),
+            size: 8,
+            align: 32,
+        })
+        .collect();
     func.value_types = vec![IrType::I64; 10];
     func.value_types[..3].fill(IrType::Ptr);
     let copy = |dst| Inst::Intrinsic {
@@ -587,25 +667,69 @@ fn memmove_preserves_swapped_and_repeated_pointer_operands() {
         dst_len: None,
         args: vec![dst, V(2), V(3)],
     };
-    let load = |dst, addr| Inst::Load { dst, addr, offset: 0, width: MemWidth::I64 };
+    let load = |dst, addr| Inst::Load {
+        dst,
+        addr,
+        offset: 0,
+        width: MemWidth::I64,
+    };
     func.blocks[0].insts = vec![
-        Inst::SlotAddr { dst: V(0), slot: SlotId(0) },
-        Inst::SlotAddr { dst: V(1), slot: SlotId(1) },
-        Inst::SlotAddr { dst: V(2), slot: SlotId(2) },
-        Inst::ConstInt { dst: V(3), val: 8, ty: IrType::I64 },
-        Inst::ConstInt { dst: V(4), val: 21, ty: IrType::I64 },
-        Inst::Store { addr: V(2), val: V(4), offset: 0, width: MemWidth::I64 },
+        Inst::SlotAddr {
+            dst: V(0),
+            slot: SlotId(0),
+        },
+        Inst::SlotAddr {
+            dst: V(1),
+            slot: SlotId(1),
+        },
+        Inst::SlotAddr {
+            dst: V(2),
+            slot: SlotId(2),
+        },
+        Inst::ConstInt {
+            dst: V(3),
+            val: 8,
+            ty: IrType::I64,
+        },
+        Inst::ConstInt {
+            dst: V(4),
+            val: 21,
+            ty: IrType::I64,
+        },
+        Inst::Store {
+            addr: V(2),
+            val: V(4),
+            offset: 0,
+            width: MemWidth::I64,
+        },
         Inst::MemZero { dst: V(1), size: 8 },
         copy(V(1)),
         copy(V(2)),
-        Inst::MemCopy { dst: V(0), src: V(1), size: 8 },
+        Inst::MemCopy {
+            dst: V(0),
+            src: V(1),
+            size: 8,
+        },
         load(V(5), V(0)),
         load(V(6), V(1)),
         load(V(7), V(2)),
-        Inst::BinOp { dst: V(8), op: IrBinOp::Add, lhs: V(5), rhs: V(6) },
-        Inst::BinOp { dst: V(9), op: IrBinOp::Add, lhs: V(8), rhs: V(7) },
+        Inst::BinOp {
+            dst: V(8),
+            op: IrBinOp::Add,
+            lhs: V(5),
+            rhs: V(6),
+        },
+        Inst::BinOp {
+            dst: V(9),
+            op: IrBinOp::Add,
+            lhs: V(8),
+            rhs: V(7),
+        },
     ];
-    func.blocks[0].term = Terminator::Return { val: Some(V(9)), len: None };
+    func.blocks[0].term = Terminator::Return {
+        val: Some(V(9)),
+        len: None,
+    };
     check_ir_execution(&module, 63);
 }
 
@@ -709,8 +833,37 @@ fn exported_functions_follow_the_c_abi() {
     let mut line = |v: i64| {
         let _ = writeln!(want, "{v}");
     };
-    line(call("x_add", &[1000, g | 0xfb, g | 200, g | 1, g | 0xfffe, 0xFFFF_FFFF_0000_0007_u64 as i64]).0);
-    line(call("x_fmix", &[d(1.5), s(2.25), -3, d(4.125), s(5.5), d(-6.75), g | 250, g | 1, g | 0x80]).0);
+    line(
+        call(
+            "x_add",
+            &[
+                1000,
+                g | 0xfb,
+                g | 200,
+                g | 1,
+                g | 0xfffe,
+                0xFFFF_FFFF_0000_0007_u64 as i64,
+            ],
+        )
+        .0,
+    );
+    line(
+        call(
+            "x_fmix",
+            &[
+                d(1.5),
+                s(2.25),
+                -3,
+                d(4.125),
+                s(5.5),
+                d(-6.75),
+                g | 250,
+                g | 1,
+                g | 0x80,
+            ],
+        )
+        .0,
+    );
     line(call("x_f32", &[s(1.5), s(-0.25)]).0);
     line(call("x_bool", &[5]).0);
     line(call("x_bool", &[-5]).0);
@@ -781,7 +934,10 @@ fn imports(pe: &[u8]) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     while u32_at(pe, at + 12) != 0 {
         let (ilt, iat) = (u32_at(pe, at), u32_at(pe, at + 16));
-        assert!(iat >= iat_rva && iat < iat_rva + iat_size, "IAT outside directory 12");
+        assert!(
+            iat >= iat_rva && iat < iat_rva + iat_size,
+            "IAT outside directory 12"
+        );
         let mut names = Vec::new();
         for i in 0.. {
             let a = u64_at(pe, offset(pe, ilt) + 8 * i);
@@ -814,8 +970,14 @@ fn exports(pe: &[u8]) -> Vec<String> {
         .map(|i| {
             let code = u32_at(pe, offset(pe, u32_at(pe, dir + 28)) + 4 * i);
             assert!(code >= 0x1000 && code < rva, "export must point into .text");
-            assert_eq!(u16_at(pe, offset(pe, u32_at(pe, dir + 36)) + 2 * i) as usize, i);
-            cstr(pe, offset(pe, u32_at(pe, offset(pe, u32_at(pe, dir + 32)) + 4 * i)))
+            assert_eq!(
+                u16_at(pe, offset(pe, u32_at(pe, dir + 36)) + 2 * i) as usize,
+                i
+            );
+            cstr(
+                pe,
+                offset(pe, u32_at(pe, offset(pe, u32_at(pe, dir + 32)) + 4 * i)),
+            )
         })
         .collect()
 }
@@ -829,7 +991,11 @@ fn objdump(bytes: &[u8], flag: &str) -> String {
         .arg(&path)
         .output()
         .expect("objdump");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
@@ -884,8 +1050,17 @@ fn export_directory_lists_c_functions_sorted() {
     assert_eq!(
         exports(&pe),
         [
-            "x_add", "x_bool", "x_busy", "x_const", "x_const32", "x_f32", "x_fmix", "x_inout",
-            "x_narrow", "x_slice", "x_u64"
+            "x_add",
+            "x_bool",
+            "x_busy",
+            "x_const",
+            "x_const32",
+            "x_f32",
+            "x_fmix",
+            "x_inout",
+            "x_narrow",
+            "x_slice",
+            "x_u64"
         ]
     );
     let dump = objdump(&pe, "-p");
@@ -898,7 +1073,10 @@ fn disassembly_uses_sse2_and_unsigned_forms() {
     for (name, src) in programs() {
         let pe = compile_to_pe64_bytes(&parse(&src)).unwrap_or_else(|e| panic!("{name}: {e}"));
         let text = objdump(&pe, "-d");
-        assert!(!text.contains("<unknown>") && !text.contains("(bad)"), "{name}");
+        assert!(
+            !text.contains("<unknown>") && !text.contains("(bad)"),
+            "{name}"
+        );
         asm.push_str(&text);
     }
     let insns: Vec<(String, String)> = asm

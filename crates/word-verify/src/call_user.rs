@@ -1,13 +1,13 @@
 use crate::call::CallCx;
+use crate::call_args::ArgEffects;
+use crate::call_post::PostSubst;
+use crate::cap::fn_canonical_key;
 use crate::smt_bridge::Obligation;
+use crate::state::{ExprInfo, VerifyState};
+use crate::Verifier;
 use std::collections::{BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
-use crate::cap::fn_canonical_key;
-use crate::state::{ExprInfo, VerifyState};
-use crate::Verifier;
-use crate::call_args::ArgEffects;
-use crate::call_post::PostSubst;
 
 pub(crate) struct UserCall<'a> {
     pub(crate) cx: &'a CallCx<'a>,
@@ -23,7 +23,14 @@ pub(crate) struct ArgProv {
 
 impl<'a> Verifier<'a> {
     pub(crate) fn judge_user_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, callee, type_args, target, .. } = *cx;
+        let CallCx {
+            f,
+            expr,
+            callee,
+            type_args,
+            target,
+            ..
+        } = *cx;
         let resolved_sig = self.target_sig(f, target, callee, type_args);
 
         let Some(sig) = resolved_sig else {
@@ -38,11 +45,24 @@ impl<'a> Verifier<'a> {
             return ExprInfo::none();
         };
         let callee_key = fn_canonical_key(&sig);
-        self.judge_resolved_call(&UserCall { cx, sig: &sig, callee_key: &callee_key }, st)
+        self.judge_resolved_call(
+            &UserCall {
+                cx,
+                sig: &sig,
+                callee_key: &callee_key,
+            },
+            st,
+        )
     }
 
     fn admit_user_call(&mut self, call: &UserCall<'_>) -> bool {
-        let CallCx { f, expr, callee, args, .. } = *call.cx;
+        let CallCx {
+            f,
+            expr,
+            callee,
+            args,
+            ..
+        } = *call.cx;
         let sig = call.sig;
         let callee_key = call.callee_key;
         let is_mono_pub_iface_dispatch = f.mono_origin.is_some()
@@ -67,16 +87,26 @@ impl<'a> Verifier<'a> {
                     sig.crate_name, sig.name, f.crate_name
                 ),
                 Some(format!("pub fn {}::{}", sig.crate_name, sig.name)),
-                format!("mark `fn {}` in crate `{}` as `pub fn`", sig.name, sig.crate_name),
+                format!(
+                    "mark `fn {}` in crate `{}` as `pub fn`",
+                    sig.name, sig.crate_name
+                ),
             );
         }
 
         let required = self.required_from(f, callee_key).unwrap_or_else(|| {
             let declared = sig.effects.iter();
-            declared.filter(|e| !self.cap_policy.hides(&f.crate_name, &sig.crate_name, e)).cloned().collect()
+            declared
+                .filter(|e| !self.cap_policy.hides(&f.crate_name, &sig.crate_name, e))
+                .cloned()
+                .collect()
         });
         for req_eff in &required {
-            if !f.effects.iter().any(|e| e == req_eff || (req_eff == "io" && e == "io.out")) {
+            if !f
+                .effects
+                .iter()
+                .any(|e| e == req_eff || (req_eff == "io" && e == "io.out"))
+            {
                 self.emit_fn_diag(
                     f,
                     "E_EFFECT_DENIED",
@@ -94,7 +124,12 @@ impl<'a> Verifier<'a> {
                 f,
                 "E_ARITY_MISMATCH",
                 &expr.span,
-                format!("'{}' expects {} args, got {}", callee, sig.params.len(), args.len()),
+                format!(
+                    "'{}' expects {} args, got {}",
+                    callee,
+                    sig.params.len(),
+                    args.len()
+                ),
                 None,
                 format!("pass {} arguments to '{}'", sig.params.len(), callee),
             );
@@ -104,7 +139,9 @@ impl<'a> Verifier<'a> {
     }
 
     fn judge_resolved_call(&mut self, call: &UserCall<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, callee, .. } = *call.cx;
+        let CallCx {
+            f, expr, callee, ..
+        } = *call.cx;
         let sig = call.sig;
         if !self.admit_user_call(call) {
             return ExprInfo::none();
@@ -152,7 +189,8 @@ impl<'a> Verifier<'a> {
             st.bind_ssa(av, fresh.clone());
             ens_subst.insert(param_name, LinExpr::var(&fresh));
         }
-        let mut mutated_paths = self.havoc_struct_args(call, st, mutated_struct_args, &prov, &mut ens_subst);
+        let mut mutated_paths =
+            self.havoc_struct_args(call, st, mutated_struct_args, &prov, &mut ens_subst);
 
         self.havoc_container_args(call, st, mutated_container_args, &prov);
 
@@ -163,7 +201,17 @@ impl<'a> Verifier<'a> {
 
         st.terms.borrow_mut().set_havocking(false);
 
-        self.assume_call_postconditions(call, st, &ret, PostSubst { pre_call, ens_subst, rr_subst, is_projection });
+        self.assume_call_postconditions(
+            call,
+            st,
+            &ret,
+            PostSubst {
+                pre_call,
+                ens_subst,
+                rr_subst,
+                is_projection,
+            },
+        );
         mutated_paths.sort();
         mutated_paths.dedup();
         for path in &mutated_paths {
@@ -171,15 +219,20 @@ impl<'a> Verifier<'a> {
             self.prove_invariants_above(f, st, path, &what, &expr.span);
         }
 
-        let any_view_arg = any_view_slice_arg
-            || any_view_struct_arg
-            || any_view_enum_arg
-            || any_view_tp_arg;
+        let any_view_arg =
+            any_view_slice_arg || any_view_struct_arg || any_view_enum_arg || any_view_tp_arg;
         self.call_result_info(call, st, ret, prov, any_view_arg)
     }
 
-    fn check_call_preconditions(&mut self, call: &UserCall<'_>, st: &mut VerifyState, subst: &HashMap<String, LinExpr>) {
-        let CallCx { f, expr, callee, .. } = *call.cx;
+    fn check_call_preconditions(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) {
+        let CallCx {
+            f, expr, callee, ..
+        } = *call.cx;
         let sig = call.sig;
         let callee_key = call.callee_key;
         let mut req_st_view = st.clone();
@@ -204,10 +257,18 @@ impl<'a> Verifier<'a> {
                         &goal,
                         Obligation {
                             code: "E_PRECOND_FAIL",
-                            msg: &format!("precondition `req {}` of `{}` not satisfied at call site", req.to_source(), callee),
+                            msg: &format!(
+                                "precondition `req {}` of `{}` not satisfied at call site",
+                                req.to_source(),
+                                callee
+                            ),
                             violated: Some(format!("req {}", req.to_source())),
                             span: &expr.span,
-                            hint: &format!("prove `{}` holds before calling `{}`", req.to_source(), callee),
+                            hint: &format!(
+                                "prove `{}` holds before calling `{}`",
+                                req.to_source(),
+                                callee
+                            ),
                         },
                     );
                 }
@@ -218,12 +279,12 @@ impl<'a> Verifier<'a> {
         // Recursion termination check (direct & mutual recursion via SCC):
         // Every recursive call in a non-`eff { diverge }` function MUST strictly decrease `dec >= 0`.
         let caller_key = fn_canonical_key(f);
-        if self.call_graph.in_same_recursive_scc(&caller_key, callee_key)
+        if self
+            .call_graph
+            .in_same_recursive_scc(&caller_key, callee_key)
             && !f.effects.iter().any(|e| e == "diverge")
         {
-            if let (Some(callee_dec), Some(entry_dec)) =
-                (&sig.decreases, st.fn_dec_entry.clone())
-            {
+            if let (Some(callee_dec), Some(entry_dec)) = (&sig.decreases, st.fn_dec_entry.clone()) {
                 if let Some(call_dec) = self.expr_to_lin(callee_dec, &req_st_view, subst) {
                     let goal = Formula::And(vec![
                         Formula::ge(call_dec.clone(), LinExpr::constant(0)),
@@ -279,7 +340,13 @@ impl<'a> Verifier<'a> {
     }
 
     fn apply_callee_frees(&mut self, call: &UserCall<'_>, st: &mut VerifyState) {
-        let CallCx { f, callee, args, arg_infos, .. } = *call.cx;
+        let CallCx {
+            f,
+            callee,
+            args,
+            arg_infos,
+            ..
+        } = *call.cx;
         let callee_key = call.callee_key;
         if let Some(freed_idxs) = self.fn_frees_params.get(callee_key).cloned() {
             let replaces = self.fn_replaces_params.get(callee_key).cloned();
@@ -398,8 +465,17 @@ impl<'a> Verifier<'a> {
                     return;
                 }
                 visiting.push(sname.clone());
-                for (fname, fty, _) in self.struct_fields_substituted(sname, &[]).unwrap_or_default() {
-                    self.bind_unbound_inner(st, &format!("{}.{}", key, fname), &fty, subst, visiting);
+                for (fname, fty, _) in self
+                    .struct_fields_substituted(sname, &[])
+                    .unwrap_or_default()
+                {
+                    self.bind_unbound_inner(
+                        st,
+                        &format!("{}.{}", key, fname),
+                        &fty,
+                        subst,
+                        visiting,
+                    );
                 }
                 visiting.pop();
             }
@@ -413,8 +489,17 @@ impl<'a> Verifier<'a> {
                     return;
                 }
                 visiting.push(tkey);
-                for (fname, fty, _) in self.struct_fields_substituted(sname, args).unwrap_or_default() {
-                    self.bind_unbound_inner(st, &format!("{}.{}", key, fname), &fty, subst, visiting);
+                for (fname, fty, _) in self
+                    .struct_fields_substituted(sname, args)
+                    .unwrap_or_default()
+                {
+                    self.bind_unbound_inner(
+                        st,
+                        &format!("{}.{}", key, fname),
+                        &fty,
+                        subst,
+                        visiting,
+                    );
                 }
                 visiting.pop();
             }
@@ -424,7 +509,9 @@ impl<'a> Verifier<'a> {
 }
 
 fn collect_arg_prov(cx: &CallCx<'_>, st: &VerifyState) -> ArgProv {
-    let CallCx { args, arg_infos, .. } = *cx;
+    let CallCx {
+        args, arg_infos, ..
+    } = *cx;
     let any_stack_arg = arg_infos
         .iter()
         .any(|ai| ai.is_stack_slice || !ai.stack_struct_fields.is_empty());
@@ -435,7 +522,11 @@ fn collect_arg_prov(cx: &CallCx<'_>, st: &VerifyState) -> ArgProv {
         if ai.is_freed_slice {
             any_freed_arg = true;
         }
-        if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.get(idx) {
+        if let Some(Expr {
+            kind: ExprKind::Var(bname),
+            ..
+        }) = args.get(idx)
+        {
             if st.buf_caps.contains_key(bname) || st.freed_bufs.contains(bname) {
                 all_arg_buf_origins.insert(bname.clone());
                 if st.freed_bufs.contains(bname) {
@@ -444,5 +535,9 @@ fn collect_arg_prov(cx: &CallCx<'_>, st: &VerifyState) -> ArgProv {
             }
         }
     }
-    ArgProv { any_stack_arg, all_arg_buf_origins, any_freed_arg }
+    ArgProv {
+        any_stack_arg,
+        all_arg_buf_origins,
+        any_freed_arg,
+    }
 }

@@ -23,7 +23,11 @@ pub(crate) struct Intrinsic {
     pub result: ResultRule,
 }
 
-const fn row(name: &'static str, kind: IntrinsicKind, result: ResultRule) -> (&'static str, Intrinsic) {
+const fn row(
+    name: &'static str,
+    kind: IntrinsicKind,
+    result: ResultRule,
+) -> (&'static str, Intrinsic) {
     (name, Intrinsic { kind, result })
 }
 

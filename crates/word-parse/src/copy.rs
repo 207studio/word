@@ -34,7 +34,10 @@ pub(crate) fn fold_type<T>(root: &Type, mut build: impl FnMut(&Type, Vec<T>) -> 
 
 pub(crate) fn with_children(ty: &Type, children: Vec<Type>) -> Type {
     if let Type::Generic { name, .. } = ty {
-        return Type::Generic { name: name.clone(), args: children };
+        return Type::Generic {
+            name: name.clone(),
+            args: children,
+        };
     }
     match (ty, children.into_iter().next()) {
         (Type::Array(_, len), Some(e)) => Type::Array(Box::new(e), *len),
@@ -83,9 +86,15 @@ pub(crate) fn copy_expr(e: &Expr) -> Expr {
         spine.push((*op, r, cur.span));
         cur = l;
     }
-    let mut out = Expr { kind: copy_operand(&cur.kind), span: cur.span };
+    let mut out = Expr {
+        kind: copy_operand(&cur.kind),
+        span: cur.span,
+    };
     while let Some((op, r, span)) = spine.pop() {
-        out = Expr { kind: ExprKind::BinOp(op, Box::new(out), boxed(r)), span };
+        out = Expr {
+            kind: ExprKind::BinOp(op, Box::new(out), boxed(r)),
+            span,
+        };
     }
     out
 }
@@ -107,29 +116,54 @@ fn copy_operand(kind: &ExprKind) -> ExprKind {
 fn copy_wide(kind: &ExprKind) -> ExprKind {
     match kind {
         ExprKind::ArrayLit(es) => ExprKind::ArrayLit(copy_all(es)),
-        ExprKind::Call { callee, args, type_args } => ExprKind::Call {
+        ExprKind::Call {
+            callee,
+            args,
+            type_args,
+        } => ExprKind::Call {
             callee: callee.clone(),
             args: copy_all(args),
             type_args: copy_types(type_args),
         },
-        ExprKind::MethodCall { receiver, method, args, type_args } => ExprKind::MethodCall {
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            type_args,
+        } => ExprKind::MethodCall {
             receiver: boxed(receiver),
             method: method.clone(),
             args: copy_all(args),
             type_args: copy_types(type_args),
         },
-        ExprKind::StructLit { name, fields, type_args } => ExprKind::StructLit {
+        ExprKind::StructLit {
+            name,
+            fields,
+            type_args,
+        } => ExprKind::StructLit {
             name: name.clone(),
-            fields: fields.iter().map(|(f, v)| (f.clone(), copy_expr(v))).collect(),
+            fields: fields
+                .iter()
+                .map(|(f, v)| (f.clone(), copy_expr(v)))
+                .collect(),
             type_args: copy_types(type_args),
         },
-        ExprKind::EnumVariant { enum_name, variant, payload, type_args } => ExprKind::EnumVariant {
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+            type_args,
+        } => ExprKind::EnumVariant {
             enum_name: enum_name.clone(),
             variant: variant.clone(),
             payload: payload.as_deref().map(boxed),
             type_args: copy_types(type_args),
         },
-        ExprKind::IfExpr { cond, then_body, else_body } => ExprKind::IfExpr {
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => ExprKind::IfExpr {
             cond: boxed(cond),
             then_body: copy_block(then_body),
             else_body: copy_block(else_body),
@@ -143,19 +177,38 @@ fn copy_wide(kind: &ExprKind) -> ExprKind {
 }
 
 pub(crate) fn copy_block(stmts: &[Stmt]) -> Vec<Stmt> {
-    stmts.iter().map(|s| Stmt { kind: copy_stmt(&s.kind), span: s.span }).collect()
+    stmts
+        .iter()
+        .map(|s| Stmt {
+            kind: copy_stmt(&s.kind),
+            span: s.span,
+        })
+        .collect()
 }
 
 fn copy_stmt(kind: &StmtKind) -> StmtKind {
     match kind {
-        StmtKind::Let { name, ownership, ty, refinement, value } => StmtKind::Let {
+        StmtKind::Let {
+            name,
+            ownership,
+            ty,
+            refinement,
+            value,
+        } => StmtKind::Let {
             name: name.clone(),
             ownership: *ownership,
             ty: copy_type(ty),
             refinement: refinement.as_ref().map(copy_expr),
             value: copy_expr(value),
         },
-        StmtKind::LetMatch { name, ownership, ty, refinement, scrutinee, arms } => StmtKind::LetMatch {
+        StmtKind::LetMatch {
+            name,
+            ownership,
+            ty,
+            refinement,
+            scrutinee,
+            arms,
+        } => StmtKind::LetMatch {
             name: name.clone(),
             ownership: *ownership,
             ty: copy_type(ty),
@@ -163,18 +216,33 @@ fn copy_stmt(kind: &StmtKind) -> StmtKind {
             scrutinee: copy_expr(scrutinee),
             arms: copy_arms(arms),
         },
-        StmtKind::Assign { name, value } => StmtKind::Assign { name: name.clone(), value: copy_expr(value) },
-        StmtKind::FieldAssign { target, fields, value } => StmtKind::FieldAssign {
+        StmtKind::Assign { name, value } => StmtKind::Assign {
+            name: name.clone(),
+            value: copy_expr(value),
+        },
+        StmtKind::FieldAssign {
+            target,
+            fields,
+            value,
+        } => StmtKind::FieldAssign {
             target: target.clone(),
             fields: fields.clone(),
             value: copy_expr(value),
         },
-        StmtKind::IndexAssign { array, index, value } => StmtKind::IndexAssign {
+        StmtKind::IndexAssign {
+            array,
+            index,
+            value,
+        } => StmtKind::IndexAssign {
             array: array.clone(),
             index: copy_expr(index),
             value: copy_expr(value),
         },
-        StmtKind::If { cond, then_body, else_body } => StmtKind::If {
+        StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } => StmtKind::If {
             cond: copy_expr(cond),
             then_body: copy_block(then_body),
             else_body: copy_block(else_body),
@@ -183,7 +251,12 @@ fn copy_stmt(kind: &StmtKind) -> StmtKind {
             scrutinee: copy_expr(scrutinee),
             arms: copy_arms(arms),
         },
-        StmtKind::While { cond, invariants, decreases, body } => StmtKind::While {
+        StmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            body,
+        } => StmtKind::While {
             cond: copy_expr(cond),
             invariants: copy_all(invariants),
             decreases: decreases.as_ref().map(copy_expr),

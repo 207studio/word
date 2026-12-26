@@ -1,9 +1,9 @@
+use crate::state::VerifyState;
+use crate::{Owner, Verifier};
 use std::collections::HashMap;
 use std::rc::Rc;
 use word_ast::ast::*;
 use word_smt::LinExpr;
-use crate::state::VerifyState;
-use crate::{Owner, Verifier};
 
 mod liskov;
 fn short_name(name: &str) -> &str {
@@ -152,7 +152,9 @@ fn rename_vars_in_stmts(stmts: &[Stmt], map: &HashMap<String, String>) -> Vec<St
                     name: name.clone(),
                     ownership: *ownership,
                     ty: ty.clone(),
-                    refinement: refinement.as_ref().map(|r| rename_vars_in_expr(r, &ref_map)),
+                    refinement: refinement
+                        .as_ref()
+                        .map(|r| rename_vars_in_expr(r, &ref_map)),
                     value: v,
                 }
             }
@@ -186,7 +188,9 @@ fn rename_vars_in_stmts(stmts: &[Stmt], map: &HashMap<String, String>) -> Vec<St
                     name: name.clone(),
                     ownership: *ownership,
                     ty: ty.clone(),
-                    refinement: refinement.as_ref().map(|r| rename_vars_in_expr(r, &ref_map)),
+                    refinement: refinement
+                        .as_ref()
+                        .map(|r| rename_vars_in_expr(r, &ref_map)),
                     scrutinee: scr,
                     arms: new_arms,
                 }
@@ -262,7 +266,10 @@ fn rename_vars_in_stmts(stmts: &[Stmt], map: &HashMap<String, String>) -> Vec<St
     out
 }
 
-fn mangle_ty_suffix(ty: &Type, const_env: &std::collections::BTreeMap<String, crate::state::ConstVal>) -> String {
+fn mangle_ty_suffix(
+    ty: &Type,
+    const_env: &std::collections::BTreeMap<String, crate::state::ConstVal>,
+) -> String {
     match ty {
         Type::Array(e, n) => format!("arr_{}_{}", mangle_ty_suffix(e, const_env), n),
         Type::NamedArray(e, name) => {
@@ -276,7 +283,10 @@ fn mangle_ty_suffix(ty: &Type, const_env: &std::collections::BTreeMap<String, cr
         Type::Struct(n) | Type::Enum(n) => n.replace("::", "__"),
         Type::Resource { name, state } => format!("res_{}_{}", name.replace("::", "__"), state),
         Type::Generic { name, args } => {
-            let parts: Vec<String> = args.iter().map(|a| mangle_ty_suffix(a, const_env)).collect();
+            let parts: Vec<String> = args
+                .iter()
+                .map(|a| mangle_ty_suffix(a, const_env))
+                .collect();
             format!("{}__{}", name.replace("::", "__"), parts.join("__"))
         }
         Type::Unit => "unit".to_string(),
@@ -442,9 +452,7 @@ impl<'a> Verifier<'a> {
             .ifaces
             .iter()
             .filter(|i| {
-                crate_filter.is_empty()
-                    || i.crate_name.is_empty()
-                    || i.crate_name == crate_filter
+                crate_filter.is_empty() || i.crate_name.is_empty() || i.crate_name == crate_filter
             })
             .cloned()
             .collect();
@@ -472,13 +480,14 @@ impl<'a> Verifier<'a> {
                     span: m.span,
                 };
                 self.unmodeled_assumption = false;
-        let mut st = VerifyState::new();
+                let mut st = VerifyState::new();
                 st.crate_name = iface.crate_name.clone();
                 for p in &m.params {
                     let p_ty = self.resolve_type(&p.ty, &synth_fn.name, &iface.crate_name, &p.span);
                     st.var_types.insert(p.name.clone(), p_ty);
                 }
-                let ret_ty = self.resolve_type(&m.ret_ty, &synth_fn.name, &iface.crate_name, &m.span);
+                let ret_ty =
+                    self.resolve_type(&m.ret_ty, &synth_fn.name, &iface.crate_name, &m.span);
                 for p in &m.params {
                     if let Some(ref r) = p.refinement {
                         let p_ty = st.var_types.get(&p.name).cloned();
@@ -529,11 +538,20 @@ impl<'a> Verifier<'a> {
                     if b.iface != "Copy" && self.find_iface_decl(&b.iface).is_none() {
                         self.emit_diag(
                             "E_IFACE_UNKNOWN",
-                            Owner { function: &fname, crate_hint: &cname },
+                            Owner {
+                                function: &fname,
+                                crate_hint: &cname,
+                            },
                             &b.span,
-                            format!("unknown interface `{}` in bound on type parameter `{}`", b.iface, tp),
+                            format!(
+                                "unknown interface `{}` in bound on type parameter `{}`",
+                                b.iface, tp
+                            ),
                             None,
-                            format!("declare `iface {}` or import it before using it as a bound", b.iface),
+                            format!(
+                                "declare `iface {}` or import it before using it as a bound",
+                                b.iface
+                            ),
                         );
                     }
                 }
@@ -564,10 +582,7 @@ impl<'a> Verifier<'a> {
             (Type::NamedArray(x, m), Type::NamedArray(y, n)) => {
                 m == n && self.liskov_types_equal(crate_name, x, y)
             }
-            (
-                Type::Generic { name: na, args: aa },
-                Type::Generic { name: nb, args: ab },
-            ) => {
+            (Type::Generic { name: na, args: aa }, Type::Generic { name: nb, args: ab }) => {
                 aa.len() == ab.len()
                     && (na == nb
                         || self.assignable_in_crate(
@@ -585,8 +600,14 @@ impl<'a> Verifier<'a> {
                     && self.assignable_in_crate(crate_name, b, a)
             }
             (
-                Type::Resource { name: na, state: sa },
-                Type::Resource { name: nb, state: sb },
+                Type::Resource {
+                    name: na,
+                    state: sa,
+                },
+                Type::Resource {
+                    name: nb,
+                    state: sb,
+                },
             ) => {
                 sa == sb
                     && (na == nb
@@ -644,12 +665,11 @@ impl<'a> Verifier<'a> {
                 });
                 n_val == Some(*m) && self.types_unify_impl(x, y, subst, depth + 1)
             }
-            (
-                Type::Generic { name: na, args: aa },
-                Type::Generic { name: nb, args: ab },
-            ) => {
+            (Type::Generic { name: na, args: aa }, Type::Generic { name: nb, args: ab }) => {
                 aa.len() == ab.len()
-                    && (na == nb || short_name(na) == short_name(nb) && (na == nb || !na.contains("__") || !nb.contains("__")))
+                    && (na == nb
+                        || short_name(na) == short_name(nb)
+                            && (na == nb || !na.contains("__") || !nb.contains("__")))
                     && aa
                         .iter()
                         .zip(ab)
@@ -657,8 +677,14 @@ impl<'a> Verifier<'a> {
             }
             (Type::Struct(na), Type::Struct(nb)) | (Type::Enum(na), Type::Enum(nb)) => na == nb,
             (
-                Type::Resource { name: na, state: sa },
-                Type::Resource { name: nb, state: sb },
+                Type::Resource {
+                    name: na,
+                    state: sa,
+                },
+                Type::Resource {
+                    name: nb,
+                    state: sb,
+                },
             ) => na == nb && sa == sb,
             _ => false,
         }
@@ -677,9 +703,10 @@ impl<'a> Verifier<'a> {
             Type::Array(e, n) => {
                 Type::Array(Box::new(Self::resolve_unify_ty(e, subst, depth + 1)), *n)
             }
-            Type::NamedArray(e, n) => {
-                Type::NamedArray(Box::new(Self::resolve_unify_ty(e, subst, depth + 1)), n.clone())
-            }
+            Type::NamedArray(e, n) => Type::NamedArray(
+                Box::new(Self::resolve_unify_ty(e, subst, depth + 1)),
+                n.clone(),
+            ),
             Type::Generic { name, args } => Type::Generic {
                 name: name.clone(),
                 args: args
@@ -746,14 +773,16 @@ impl<'a> Verifier<'a> {
         let impls = self.program.iface_impls.clone();
 
         for imp in &impls {
-            let is_local = only_crate.is_empty()
-                || imp.crate_name.is_empty()
-                || imp.crate_name == only_crate;
+            let is_local =
+                only_crate.is_empty() || imp.crate_name.is_empty() || imp.crate_name == only_crate;
             let Some(iface) = self.find_iface_decl(&imp.iface_name).cloned() else {
                 if is_local {
                     self.emit_diag(
                         "E_IFACE_UNKNOWN",
-                        Owner { function: &imp.target_base, crate_hint: &imp.crate_name },
+                        Owner {
+                            function: &imp.target_base,
+                            crate_hint: &imp.crate_name,
+                        },
                         &imp.span,
                         format!("unknown interface `{}` in `impl`", imp.iface_name),
                         None,
@@ -772,9 +801,9 @@ impl<'a> Verifier<'a> {
                 format!("{}::{}", iface.crate_name, iface.name)
             };
 
-            let overlaps = seen_impls
-                .iter()
-                .any(|(prev_iface, prev_imp)| prev_iface == &iface_key && self.impls_overlap(prev_imp, imp));
+            let overlaps = seen_impls.iter().any(|(prev_iface, prev_imp)| {
+                prev_iface == &iface_key && self.impls_overlap(prev_imp, imp)
+            });
             if overlaps {
                 let diag_crate = if is_local || only_crate.is_empty() {
                     imp.crate_name.as_str()
@@ -783,7 +812,10 @@ impl<'a> Verifier<'a> {
                 };
                 self.emit_diag(
                     "E_IFACE_DUPLICATE_IMPL",
-                    Owner { function: &imp.target_base, crate_hint: diag_crate },
+                    Owner {
+                        function: &imp.target_base,
+                        crate_hint: diag_crate,
+                    },
                     &imp.span,
                     format!(
                         "overlapping or duplicate implementation of interface `{}` for `{}`",
@@ -821,14 +853,20 @@ impl<'a> Verifier<'a> {
                 let Some(&impl_fn_name) = impl_map.get(im.name.as_str()) else {
                     self.emit_diag(
                         "E_IFACE_MISSING_METHOD",
-                        Owner { function: &imp.target_base, crate_hint: &imp.crate_name },
+                        Owner {
+                            function: &imp.target_base,
+                            crate_hint: &imp.crate_name,
+                        },
                         &imp.span,
                         format!(
                             "`impl {} for {}` is missing required method `{}`",
                             iface.name, imp.target_base, im.name
                         ),
                         Some(format!("fn {} in iface {}", im.name, iface.name)),
-                        format!("implement `fn {}` inside `impl {} for {}`", im.name, iface.name, imp.target_base),
+                        format!(
+                            "implement `fn {}` inside `impl {} for {}`",
+                            im.name, iface.name, imp.target_base
+                        ),
                     );
                     continue;
                 };
@@ -846,14 +884,20 @@ impl<'a> Verifier<'a> {
                     }
                     self.emit_diag(
                         "E_IFACE_MISSING_METHOD",
-                        Owner { function: &imp.target_base, crate_hint: &imp.crate_name },
+                        Owner {
+                            function: &imp.target_base,
+                            crate_hint: &imp.crate_name,
+                        },
                         &imp.span,
                         format!(
                             "`impl {} for {}` references missing method function `{}`",
                             iface.name, imp.target_base, impl_fn_name
                         ),
                         None,
-                        format!("ensure `fn {}` is defined in `impl {} for {}`", im.name, iface.name, imp.target_base),
+                        format!(
+                            "ensure `fn {}` is defined in `impl {} for {}`",
+                            im.name, iface.name, imp.target_base
+                        ),
                     );
                     continue;
                 };
@@ -919,7 +963,11 @@ impl<'a> Verifier<'a> {
     ) -> (Vec<String>, crate::VerifyReport) {
         self.ensure_consts_evaluated();
         self.emit_item_diags(crate_filter);
-        if self.diagnostics.iter().any(|d| d.code == "E_RECURSIVE_TYPE") {
+        if self
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_RECURSIVE_TYPE")
+        {
             return (
                 Vec::new(),
                 crate::VerifyReport {
