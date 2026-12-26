@@ -107,30 +107,30 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - runs_on: [self-hosted, macOS, mac-mini]
             target: macos-arm64
-          - os: ubuntu-24.04-arm
-            target: linux-arm64
-          - os: windows-latest
+          - runs_on: [self-hosted, Windows, workstation]
             target: windows-x64
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runs_on }}
     steps:
       - uses: actions/checkout@v4
       - uses: 207studio-oss/houston@v1
 
       - name: Select Cargo toolchain
         shell: bash
-        run: echo "HSTN_CARGO=$(rustup which cargo | tr -d '\r')" >> "$GITHUB_ENV"
+        run: |
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          echo "HSTN_CARGO=$(rustup which cargo | tr -d '\r')" >> "$GITHUB_ENV"
 
       - name: Build release compiler
         run: hstn cargo build --frozen --release --bin wordc
 
       - name: ARM64 runtime, collections and native showcase
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           case "$(uname -sm)" in
-            "Darwin arm64"|"Linux aarch64") ;;
+            "Darwin arm64") ;;
             *) exit 1 ;;
           esac
           hstn cargo test --frozen -p word-codegen-aarch64 --lib runtime_tests -- --show-output | tee "$RUNNER_TEMP/arm-tests.log"
@@ -144,7 +144,7 @@ jobs:
         run: WORDC="$CARGO_TARGET_DIR/release/wordc" bash std/word-ui/macos-host/build_macos.sh --check
 
       - name: Compare interpreter and native fast and release output
-        if: runner.os != 'Windows'
+        if: runner.os == 'macOS'
         run: python3 tools/diff_fuzz.py --wordc ./target/release/wordc --cases 40 --seed 2026 --min-acceptance 1.0 --release --oracles interp,${{ matrix.target }} --require-oracle ${{ matrix.target }}
 
       - name: Test PE64 and run the native showcase
@@ -169,3 +169,31 @@ jobs:
           $app.WaitForExit()
           if ($app.ExitCode -ne 0) { exit $app.ExitCode }
           if ($stdout -cne "144`n47`n7`n42`n254`n1`n") { throw "Unexpected showcase output: $stdout" }
+
+  native-linux-arm64:
+    name: Native execution (linux-arm64)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: 207studio-oss/houston@v1
+
+      - name: Select Cargo toolchain
+        shell: bash
+        run: echo "HSTN_CARGO=$(rustup which cargo | tr -d '\r')" >> "$GITHUB_ENV"
+
+      - name: Build release compiler
+        run: hstn cargo build --frozen --release --bin wordc
+
+      - name: ARM64 runtime, collections and native showcase
+        shell: bash
+        run: |
+          test "$(uname -sm)" = "Linux aarch64"
+          hstn cargo test --frozen -p word-codegen-aarch64 --lib runtime_tests -- --show-output | tee "$RUNNER_TEMP/arm-tests.log"
+          test "$(grep -c '^test runtime_tests::.* \.\.\. ok$' "$RUNNER_TEMP/arm-tests.log")" -ge 13
+          ./target/release/wordc test examples/collections_test.word --std=std/word-std --release
+          ./target/release/wordc run examples/verified_v1_showcase.word > showcase.txt
+          printf '144\n47\n7\n42\n254\n1\n' | cmp - showcase.txt
+
+      - name: Compare interpreter and native fast and release output
+        run: python3 tools/diff_fuzz.py --wordc ./target/release/wordc --cases 40 --seed 2026 --min-acceptance 1.0 --release --oracles interp,linux-arm64 --require-oracle linux-arm64
